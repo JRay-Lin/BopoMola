@@ -37,8 +37,8 @@
 5. `ci.yml` 的 `windows-msi` 兩個分片都建 setup 並跑 `check-setup.ps1 -Arch <arch>`；ARM64 的 setup 測試照舊只在 x64 跑（runner 是 x64），ARM64 只建置與靜態檢查。ARM64 setup 的輸出位置照 x64 分片的寫法（x64 直接寫進 `build/msi/out`），不另設暫存步驟。
 6. `release.yml`：
    - `build-windows` 也建 ARM64 setup 並跑 `check-setup.ps1 -Arch arm64`；它自己的產物清單（`$wantReleaseFiles`）列 8 個名字，「恰好 6 個檔」的核對改成 8。
-   - `publish`：env 加 `WIN_ARM64_SETUP`，`WIN_ASSETS` 加這一項與它的 `.sha256`（`EXPECTED_WIN` 本來就由 `WIN_ASSETS` 推出，變成 8）；上傳與重跑比對用的 `ASSETS` 改成由兩份清單推出 `ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")`，不再手寫；「exact 6」的註解一起改。
-   - `publish` 只在推 tag 時跑、乾跑碰不到，所以把 `updater.rs` 的那個測試改成合併前就跑得到的靜態檢查：先切出 `build-windows:` 與 `publish:` 兩個 job 的文字再各自檢查，不對整個 release.yml 做 `contains`（x64 的檔名範本在 `sign-windows-feed`、`verify-windows-feed` 也有）。publish：四個 `WIN_*` env 行逐字相同、`WIN_ASSETS=(…)` 這一行逐字相同、`ASSETS` 由 MAC 與 WIN 兩份推出；build-windows：`$wantReleaseFiles` 列出 8 個名字而且有 `-ne 8`。
+   - `publish`：env 加 `WIN_ARM64_SETUP`，`WIN_ASSETS` 加 `"$WIN_ARM64_SETUP"`（它的 `.sha256` 由 `EXPECTED_WIN` 從 `WIN_ASSETS` 推出，`EXPECTED_WIN` 變成 8）；上傳與重跑比對用的 `ASSETS` 改成由兩份清單推出 `ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")`，不再手寫；「exact 6」的註解一起改。
+   - `publish` 只在推 tag 時跑、乾跑碰不到，所以把 `updater.rs` 的那個測試改成合併前就跑得到的靜態檢查：先切出 `build-windows:` 與 `publish:` 兩個 job 的文字再各自檢查，不對整個 release.yml 做 `contains`（x64 的檔名範本在 `sign-windows-feed`、`verify-windows-feed` 也有）。publish：四個檔名的 `WIN_*` env 行逐字相同、`WIN_ASSETS=(…)` 這一行逐字相同、`ASSETS` 由 MAC 與 WIN 兩份推出；build-windows：`$wantReleaseFiles` 列出 8 個名字而且有 `-ne 8`。
 
 ### 1.2 MSI 換上善解自己的圖
 
@@ -63,7 +63,7 @@
 
 ## 2. 怎麼看到它有效（誰看）
 
-- main 在 188 的 Win11 x64 測試 VM 與 hermit 上的 Win11 ARM VMware Fusion VM，用這個 PR 的 CI 產物實測並截圖；維護者看截圖（MSI 的新圖由維護者看過才合併，圖不滿意就照維護者指出的改，一輪只改指出的地方）。
+- main 在 188 的 Win11 x64 測試 VM 與 Win11 ARM VMware Fusion VM，用這個 PR 的 CI 產物實測並截圖；維護者看截圖（MSI 的新圖由維護者看過才合併，圖不滿意就照維護者指出的改，一輪只改指出的地方）。
 - Fusion VM 的 Windows 登入由維護者做（密碼不代打）。
 
 ## 3. 驗收
