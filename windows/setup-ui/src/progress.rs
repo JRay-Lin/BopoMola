@@ -312,9 +312,132 @@ pub fn format_error(op: OperationKind, code: u32) -> ErrorDisplay {
     }
 }
 
+/// Which page is showing, without any Win32 or payload types, so the page-to-label and keyboard rules
+/// below are testable on every host (`ui::Page::kind` maps the real page onto this).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKind {
+    WelcomeInstall,
+    WelcomeUpgrade,
+    WelcomeMaintain,
+    NewerInstalled,
+    NotInstalled,
+    UninstallConfirm,
+    Progress(OperationKind),
+    Finish(OperationKind),
+    Error(OperationKind),
+}
+
+/// A control by role; `ui.rs` maps each role to its control id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Primary,
+    Secondary,
+    Tertiary,
+    Disclosure,
+    CopyError,
+    KeepSettings,
+    KeepMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscAction {
+    Click(Role),
+    CloseWindow,
+    Nothing,
+}
+
+impl PageKind {
+    /// Middle label of the step indicator; the operation actually being done (aligned with the page headings).
+    pub const fn step_label(self) -> &'static str {
+        match self {
+            Self::WelcomeInstall | Self::NewerInstalled => OperationKind::Install.step_label(),
+            Self::WelcomeUpgrade => OperationKind::Upgrade.step_label(),
+            Self::WelcomeMaintain | Self::NotInstalled => "管理",
+            Self::UninstallConfirm => OperationKind::Uninstall.step_label(),
+            Self::Progress(op) | Self::Finish(op) | Self::Error(op) => op.step_label(),
+        }
+    }
+
+    /// Where keyboard focus lands on a page change. Windows wizard convention is the default (primary) button.
+    /// The uninstall confirmation instead starts on the first checkbox: the destructive action is then not the
+    /// first thing a keyboard user lands on, and the choices above it are read first. The progress page has no
+    /// control to focus.
+    pub const fn initial_focus(self) -> Option<Role> {
+        match self {
+            Self::UninstallConfirm => Some(Role::KeepSettings),
+            Self::Progress(_) => None,
+            _ => Some(Role::Primary),
+        }
+    }
+
+    /// Esc: the page's cancel button, or the close path (which asks for confirmation mid-operation).
+    pub const fn esc_action(self) -> EscAction {
+        match self {
+            Self::WelcomeInstall | Self::WelcomeUpgrade | Self::UninstallConfirm => EscAction::Click(Role::Secondary),
+            Self::WelcomeMaintain => EscAction::Click(Role::Tertiary),
+            Self::Progress(_) => EscAction::CloseWindow,
+            Self::NewerInstalled | Self::NotInstalled | Self::Finish(_) | Self::Error(_) => EscAction::Click(Role::Primary),
+        }
+    }
+
+    /// Enter: a focused push button presses itself; anywhere else (checkbox, nothing) presses the primary button.
+    pub const fn enter_target(self, focused: Option<Role>) -> Option<Role> {
+        match (self, focused) {
+            (Self::Progress(_), _) => None,
+            (_, Some(r @ (Role::Primary | Role::Secondary | Role::Tertiary | Role::Disclosure | Role::CopyError))) => Some(r),
+            _ => Some(Role::Primary),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_to_step_label() {
+        use OperationKind::*;
+        for (k, want) in [
+            (PageKind::UninstallConfirm, "解除安裝"),
+            (PageKind::WelcomeMaintain, "管理"),
+            (PageKind::NotInstalled, "管理"),
+            (PageKind::WelcomeUpgrade, "更新"),
+            (PageKind::WelcomeInstall, "安裝"),
+            (PageKind::NewerInstalled, "安裝"),
+            (PageKind::Progress(Uninstall), "解除安裝"),
+            (PageKind::Finish(Uninstall), "解除安裝"),
+            (PageKind::Error(Uninstall), "解除安裝"),
+            (PageKind::Progress(Repair), "修復"),
+            (PageKind::Finish(Repair), "修復"),
+            (PageKind::Error(Install), "安裝"),
+            (PageKind::Progress(Upgrade), "更新"),
+        ] {
+            assert_eq!(k.step_label(), want, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn initial_focus_per_page() {
+        assert_eq!(PageKind::UninstallConfirm.initial_focus(), Some(Role::KeepSettings));
+        assert_eq!(PageKind::Progress(OperationKind::Install).initial_focus(), None);
+        assert_eq!(PageKind::WelcomeInstall.initial_focus(), Some(Role::Primary));
+        assert_eq!(PageKind::Finish(OperationKind::Repair).initial_focus(), Some(Role::Primary));
+    }
+
+    #[test]
+    fn esc_and_enter_rules() {
+        assert_eq!(PageKind::WelcomeInstall.esc_action(), EscAction::Click(Role::Secondary));
+        assert_eq!(PageKind::WelcomeMaintain.esc_action(), EscAction::Click(Role::Tertiary));
+        assert_eq!(PageKind::UninstallConfirm.esc_action(), EscAction::Click(Role::Secondary));
+        assert_eq!(PageKind::Progress(OperationKind::Install).esc_action(), EscAction::CloseWindow);
+        assert_eq!(PageKind::Finish(OperationKind::Install).esc_action(), EscAction::Click(Role::Primary));
+        let u = PageKind::UninstallConfirm;
+        assert_eq!(u.enter_target(Some(Role::KeepMemory)), Some(Role::Primary));
+        assert_eq!(u.enter_target(Some(Role::Secondary)), Some(Role::Secondary));
+        assert_eq!(u.enter_target(None), Some(Role::Primary));
+        assert_eq!(PageKind::WelcomeInstall.enter_target(Some(Role::Disclosure)), Some(Role::Disclosure));
+        assert_eq!(PageKind::Progress(OperationKind::Repair).enter_target(None), None);
+    }
 
     #[test]
     fn step_label_per_operation() {

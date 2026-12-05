@@ -150,22 +150,43 @@ pub const fn pt_to_lf_height(pt: i32, dpi: u32) -> i32 {
     -((pt * d + 36) / 72)
 }
 
-/// Whether themed checkboxes must fall back to classic painting.
-/// comctl32 v6 draws a themed checkbox's text itself (black) and ignores `SetTextColor` from
-/// `WM_CTLCOLORBTN`, which is unreadable on the dark background; the classic (theme-less) look obeys it.
-/// Light mode keeps the native themed checkbox untouched.
-pub const fn checkbox_needs_classic_paint(dark: bool) -> bool {
-    dark
+/// Themed-checkbox box state for `BP_CHECKBOX` (`CBS_*` values: unchecked 1–4, checked 5–8, in the order
+/// normal, hot, pressed, disabled).
+pub const fn checkbox_state(checked: bool, hot: bool, pressed: bool, disabled: bool) -> i32 {
+    let base = if disabled {
+        4
+    } else if pressed {
+        3
+    } else if hot {
+        2
+    } else {
+        1
+    };
+    if checked {
+        base + 4
+    } else {
+        base
+    }
 }
+
+/// Gap between the themed box and the label, in DIP. Not measured against the native control on a VM yet;
+/// tune against a capture of a system checkbox if it looks off.
+pub const CHECKBOX_TEXT_GAP_DIP: i32 = 6;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn checkbox_classic_only_in_dark() {
-        assert!(checkbox_needs_classic_paint(true));
-        assert!(!checkbox_needs_classic_paint(false));
+    fn checkbox_state_matches_cbs_values() {
+        assert_eq!(checkbox_state(false, false, false, false), 1);
+        assert_eq!(checkbox_state(false, true, false, false), 2);
+        assert_eq!(checkbox_state(false, true, true, false), 3);
+        assert_eq!(checkbox_state(false, false, false, true), 4);
+        assert_eq!(checkbox_state(true, false, false, false), 5);
+        assert_eq!(checkbox_state(true, true, false, false), 6);
+        assert_eq!(checkbox_state(true, true, true, false), 7);
+        assert_eq!(checkbox_state(true, true, true, true), 8);
     }
 
     #[test]

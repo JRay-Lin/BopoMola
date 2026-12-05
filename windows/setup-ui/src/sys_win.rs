@@ -196,21 +196,43 @@ pub fn apply_window_theme(hwnd: HWND, subapp: &str) {
     }
 }
 
-/// Switches a control between the classic (theme-less, honours `WM_CTLCOLOR*` text colour) and the default visual style.
-pub fn set_classic_paint(hwnd: HWND, classic: bool) {
-    type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+/// Draws the system-themed checkbox square (`BP_CHECKBOX`, state `CBS_*`) vertically centred at the left of `rc`.
+/// Returns the square's width in pixels (theme size at the window's DPI), or `None` when the theme API is unavailable.
+pub fn draw_themed_checkbox_box(hwnd: HWND, hdc: windows_sys::Win32::Graphics::Gdi::HDC, rc: &windows_sys::Win32::Foundation::RECT, state: i32) -> Option<i32> {
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::HDC;
+    type OpenFn = unsafe extern "system" fn(HWND, *const u16) -> isize;
+    type CloseFn = unsafe extern "system" fn(isize) -> i32;
+    type SizeFn = unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, i32, *mut SIZE) -> i32;
+    type DrawFn = unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, *const RECT) -> i32;
+    const BP_CHECKBOX: i32 = 3;
+    const TS_DRAW: i32 = 2;
     let h = load_system32_dll("uxtheme.dll");
     if h.is_null() {
-        return;
+        return None;
     }
-    let empty = wide_nul("");
-    let p = if classic { empty.as_ptr() } else { std::ptr::null() };
-    // SAFETY: standard `SetWindowTheme` signature; ("","") = classic, (NULL,NULL) = restore default; failure tolerated.
+    let cls = wide_nul("BUTTON");
+    // SAFETY: documented uxtheme signatures; every failure path closes the theme handle and returns None.
     unsafe {
-        if let Some(f) = GetProcAddress(h, b"SetWindowTheme\0".as_ptr()) {
-            let f: SetWindowThemeFn = std::mem::transmute(f);
-            let _ = f(hwnd, p, p);
+        let open: OpenFn = std::mem::transmute(GetProcAddress(h, b"OpenThemeData\0".as_ptr())?);
+        let close: CloseFn = std::mem::transmute(GetProcAddress(h, b"CloseThemeData\0".as_ptr())?);
+        let size: SizeFn = std::mem::transmute(GetProcAddress(h, b"GetThemePartSize\0".as_ptr())?);
+        let draw: DrawFn = std::mem::transmute(GetProcAddress(h, b"DrawThemeBackground\0".as_ptr())?);
+        let theme = open(hwnd, cls.as_ptr());
+        if theme == 0 {
+            return None;
         }
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        let mut out = None;
+        if size(theme, hdc, BP_CHECKBOX, state, std::ptr::null(), TS_DRAW, &mut sz) >= 0 && sz.cx > 0 {
+            let top = rc.top + ((rc.bottom - rc.top) - sz.cy) / 2;
+            let box_rc = RECT { left: rc.left, top, right: rc.left + sz.cx, bottom: top + sz.cy };
+            if draw(theme, hdc, BP_CHECKBOX, state, &box_rc, std::ptr::null()) >= 0 {
+                out = Some(sz.cx);
+            }
+        }
+        close(theme);
+        out
     }
 }
 
