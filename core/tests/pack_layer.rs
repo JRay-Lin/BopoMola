@@ -491,17 +491,17 @@ fn check_mask(r: &Real, mask: u32) -> Vec<String> {
 
 /// docs/spec/lexicon-and-packs.md §1: for every pack mask the lexicon with the packs as a layer answers as the lexicon parsed from one text.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "builds 64 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
+#[cfg_attr(debug_assertions, ignore = "builds 82 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
 fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text() {
     let bad = all_masks(&real());
-    assert!(bad.is_empty(), "{} of 224 comparisons differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(bad.is_empty(), "{} of {} comparisons differ:\n{}", bad.len(), MASKS.len() * 7, bad.join("\n"));
 }
 
-/// docs/spec/lexicon-binary.md §8: the same 32 masks with the core mapped from `lexicon-core.sjlx`, and that core against the one built from the
+/// docs/spec/lexicon-binary.md §8: the same 41 masks with the core mapped from `lexicon-core.sjlx`, and that core against the one built from the
 /// text (syllables, every reading's entries and scores bit for bit, every word's by_word answer, the manual set).
 #[cfg(unix)]
 #[test]
-#[cfg_attr(debug_assertions, ignore = "builds 64 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
+#[cfg_attr(debug_assertions, ignore = "builds 82 lexicons of the real data and walks every prediction bucket: far too slow in an opt-level 1 debug build; the release core job and make test-rust run it")]
 fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_core() {
     let r = real_with(mapped_core());
     assert_eq!(r.core_capped.index_source(), if std::env::var_os("SHANJIE_TEST_ROOT").is_some() { "mmap" } else { "text" });
@@ -513,10 +513,35 @@ fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_cor
         panic!("the mapped core differs from the text-built core: {e}");
     }
     let bad = all_masks(&r);
-    assert!(bad.is_empty(), "{} of 224 comparisons differ over the mapped core:\n{}", bad.len(), bad.join("\n"));
+    assert!(bad.is_empty(), "{} of {} comparisons differ over the mapped core:\n{}", bad.len(), MASKS.len() * 7, bad.join("\n"));
 }
 
-/// `check_mask` for every pack mask, on up to 8 threads; the differences.
+/// The pack masks compared (docs/spec/lexicon-and-packs.md §4.1): all of 0–31, and the medical (32), legal (64) and both (96) bits added to the masks 0, 29 (the
+/// App's default) and 31: 41 masks. All 128 masks took 3,860 s of user time against 931 s for 0–31 (one run each on a loaded 12-core Mac, 623 s and 143 s of
+/// wall time; 1,438 s inside a whole `make test-rust`), more than the 10 extra minutes the 0–127 comparison was allowed to cost. While `data/packs` has no
+/// `medical-add.tsv` and `legal-add.tsv`, a mask with those bits reads as the same mask without them.
+const MASKS: [u32; 41] = {
+    let mut m = [0u32; 41];
+    let mut i = 0;
+    while i < 32 {
+        m[i] = i as u32;
+        i += 1;
+    }
+    let (bases, extras) = ([0u32, 29, 31], [32u32, 64, 96]);
+    let mut b = 0;
+    while b < 3 {
+        let mut e = 0;
+        while e < 3 {
+            m[i] = bases[b] + extras[e];
+            i += 1;
+            e += 1;
+        }
+        b += 1;
+    }
+    m
+};
+
+/// `check_mask` for every mask of `MASKS`, on up to 8 threads; the differences.
 fn all_masks(r: &Real) -> Vec<String> {
     let next = std::sync::atomic::AtomicU32::new(0);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
@@ -526,10 +551,8 @@ fn all_masks(r: &Real) -> Vec<String> {
                 s.spawn(|| {
                     let mut bad = Vec::new();
                     loop {
-                        let mask = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if mask > 31 {
-                            return bad;
-                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+                        let Some(&mask) = MASKS.get(i) else { return bad };
                         bad.extend(check_mask(r, mask));
                     }
                 })
