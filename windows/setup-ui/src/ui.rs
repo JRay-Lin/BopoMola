@@ -86,7 +86,8 @@ const ID_CHK_KEEP_MEMORY: usize = 107;
 const ID_PROGRESS_BAR: usize = 108;
 const ID_DETAIL_EDIT: usize = 109;
 
-const STEPS: [&str; 3] = ["歡迎", "安裝", "完成"];
+const STEP_FIRST: &str = "歡迎";
+const STEP_LAST: &str = "完成";
 
 const WELCOME_DETAILS_TEXT: &str = "安裝位置：C:\\Program Files\\Shanjie\\（供這台電腦的所有使用者使用，安裝與移除時會由系統請求管理員權限）。\r\n升級與修復會保留原有的設定與選字記憶；隨時可於「設定 → 應用程式 → 已安裝的應用程式」中修復或解除安裝。\r\n授權：程式 Apache-2.0；詞庫 MIT（小麥注音）；語言模型與擴充詞庫 CC BY-SA 4.0。";
 
@@ -134,6 +135,7 @@ enum Page {
         op: OperationKind,
     },
     Error {
+        op: OperationKind,
         display: ErrorDisplay,
         copied: bool,
     },
@@ -150,6 +152,17 @@ impl Page {
             | Self::UninstallConfirm { .. } => 0,
             Self::Progress { .. } | Self::Error { .. } => 1,
             Self::Finish { .. } => 2,
+        }
+    }
+
+    /// Middle step label: the operation actually being done (aligned with the page headings).
+    fn step_label(&self) -> &'static str {
+        match self {
+            Self::WelcomeInstall { .. } | Self::NewerInstalled { .. } => OperationKind::Install.step_label(),
+            Self::WelcomeUpgrade { .. } => OperationKind::Upgrade.step_label(),
+            Self::WelcomeMaintain { .. } | Self::NotInstalledNotice => "管理",
+            Self::UninstallConfirm { .. } => OperationKind::Uninstall.step_label(),
+            Self::Progress { op, .. } | Self::Finish { op } | Self::Error { op, .. } => op.step_label(),
         }
     }
 
@@ -646,10 +659,11 @@ fn rebuild_page_controls() {
                 s.fonts.small,
                 s.fonts.detail,
                 s.cfg.facts.is_plain_medium_user(),
+                s.palette.dark,
             )
         })
     });
-    let Some((hwnd, hinst, dpi, page, small_font, detail_font, is_medium)) = snapshot else {
+    let Some((hwnd, hinst, dpi, page, small_font, detail_font, is_medium, dark)) = snapshot else {
         return;
     };
 
@@ -792,6 +806,9 @@ fn rebuild_page_controls() {
                 SendMessageW(chk1, BM_SETCHECK, if *keep_settings { BST_CHECKED as usize } else { 0 }, 0);
                 SendMessageW(chk2, BM_SETCHECK, if *keep_memory { BST_CHECKED as usize } else { 0 }, 0);
             }
+            for chk in [chk1, chk2] {
+                sys_win::set_classic_paint(chk, theme::checkbox_needs_classic_paint(dark));
+            }
             created.push((ID_CHK_KEEP_SETTINGS, chk1));
             created.push((ID_CHK_KEEP_MEMORY, chk2));
             let back_label = if *can_back { "返回" } else { "取消" };
@@ -834,7 +851,7 @@ fn rebuild_page_controls() {
                 add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成", 92)]);
             }
         }
-        Page::Error { display, copied } => {
+        Page::Error { display, copied, .. } => {
             let box_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 56);
             let box_h = sc(DETAIL_HEIGHT_DIP);
             let ed = create_child(
@@ -1314,6 +1331,7 @@ fn handle_op_done() {
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.page = Page::Error {
+                    op,
                     display: progress::format_error(op, code),
                     copied: false,
                 };
@@ -1323,6 +1341,7 @@ fn handle_op_done() {
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.page = Page::Error {
+                    op,
                     display: progress::format_error(op, code),
                     copied: false,
                 };
@@ -1367,7 +1386,7 @@ fn paint_header_icon(hdc: HDC, x: i32, y: i32, dpi: u32, icon: HICON) {
     }
 }
 
-fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fonts: &Fonts, current: usize) {
+fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fonts: &Fonts, current: usize, step_mid: &str) {
     let dot = theme::scale_dip(STEP_DOT_SIZE_DIP, dpi);
     let dot_gap = theme::scale_dip(DOT_LABEL_SPACING_DIP, dpi);
     let item_gap = theme::scale_dip(INDICATOR_SPACING_DIP, dpi);
@@ -1377,7 +1396,7 @@ fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fon
     // SAFETY: standard GDI drawing with matched object cleanup.
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        for (idx, label) in STEPS.iter().enumerate() {
+        for (idx, label) in [STEP_FIRST, step_mid, STEP_LAST].into_iter().enumerate() {
             let label_w = wide_nul(label);
             let font = if idx == current { fonts.small_bold } else { fonts.small };
             let old_f = SelectObject(hdc, font as HGDIOBJ);
@@ -1449,7 +1468,7 @@ fn handle_paint(hwnd: HWND) {
         let top_y = sc(VERTICAL_INSET_DIP);
         let content_w = (client.right - client.left - 2 * margin).max(sc(200));
 
-        paint_step_indicator(hdc, margin, top_y, dpi, &st.palette, &st.fonts, st.page.step_index());
+        paint_step_indicator(hdc, margin, top_y, dpi, &st.palette, &st.fonts, st.page.step_index(), st.page.step_label());
 
         let header_y = top_y + sc(18 + AFTER_INDICATOR_DIP);
         let (heading, body) = page_texts(&st.page, &st.cfg.bundled_version.display());
@@ -1665,13 +1684,21 @@ fn handle_theme_refresh(hwnd: HWND) {
     let accent = sys_win::system_accent_color();
     let pal = Palette::for_theme(dark, accent);
     sys_win::apply_dark_title_bar(hwnd, dark);
-    UI.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.brushes.destroy();
-            st.palette = pal;
-            st.brushes = Brushes::create(&pal);
-        }
+    let checks = UI.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(st) = g.as_mut() else { return Vec::new() };
+        st.brushes.destroy();
+        st.palette = pal;
+        st.brushes = Brushes::create(&pal);
+        st.children
+            .iter()
+            .filter(|(id, _)| matches!(*id, ID_CHK_KEEP_SETTINGS | ID_CHK_KEEP_MEMORY))
+            .map(|&(_, h)| h)
+            .collect::<Vec<_>>()
     });
+    for chk in checks {
+        sys_win::set_classic_paint(chk, theme::checkbox_needs_classic_paint(dark));
+    }
     // SAFETY: repaints window with updated palette.
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
 }

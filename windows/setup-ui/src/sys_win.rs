@@ -196,6 +196,24 @@ pub fn apply_window_theme(hwnd: HWND, subapp: &str) {
     }
 }
 
+/// Switches a control between the classic (theme-less, honours `WM_CTLCOLOR*` text colour) and the default visual style.
+pub fn set_classic_paint(hwnd: HWND, classic: bool) {
+    type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+    let h = load_system32_dll("uxtheme.dll");
+    if h.is_null() {
+        return;
+    }
+    let empty = wide_nul("");
+    let p = if classic { empty.as_ptr() } else { std::ptr::null() };
+    // SAFETY: standard `SetWindowTheme` signature; ("","") = classic, (NULL,NULL) = restore default; failure tolerated.
+    unsafe {
+        if let Some(f) = GetProcAddress(h, b"SetWindowTheme\0".as_ptr()) {
+            let f: SetWindowThemeFn = std::mem::transmute(f);
+            let _ = f(hwnd, p, p);
+        }
+    }
+}
+
 /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
 pub fn is_dark_mode() -> bool {
     read_hkcu_dword(

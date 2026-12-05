@@ -25,6 +25,16 @@ impl OperationKind {
         }
     }
 
+    /// Middle label of the step indicator (aligned with `progress_heading`).
+    pub const fn step_label(self) -> &'static str {
+        match self {
+            Self::Install => "安裝",
+            Self::Upgrade => "更新",
+            Self::Repair => "修復",
+            Self::Uninstall => "解除安裝",
+        }
+    }
+
     pub const fn progress_status(self, is_rollback: bool) -> &'static str {
         if is_rollback {
             return "正在還原…";
@@ -305,6 +315,14 @@ pub fn format_error(op: OperationKind, code: u32) -> ErrorDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_label_per_operation() {
+        assert_eq!(OperationKind::Install.step_label(), "安裝");
+        assert_eq!(OperationKind::Upgrade.step_label(), "更新");
+        assert_eq!(OperationKind::Repair.step_label(), "修復");
+        assert_eq!(OperationKind::Uninstall.step_label(), "解除安裝");
+    }
 
     #[test]
     fn progress_handles_msi_null_integer_zero_total_negative_and_overflow() {

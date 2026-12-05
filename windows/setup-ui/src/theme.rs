@@ -150,9 +150,23 @@ pub const fn pt_to_lf_height(pt: i32, dpi: u32) -> i32 {
     -((pt * d + 36) / 72)
 }
 
+/// Whether themed checkboxes must fall back to classic painting.
+/// comctl32 v6 draws a themed checkbox's text itself (black) and ignores `SetTextColor` from
+/// `WM_CTLCOLORBTN`, which is unreadable on the dark background; the classic (theme-less) look obeys it.
+/// Light mode keeps the native themed checkbox untouched.
+pub const fn checkbox_needs_classic_paint(dark: bool) -> bool {
+    dark
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkbox_classic_only_in_dark() {
+        assert!(checkbox_needs_classic_paint(true));
+        assert!(!checkbox_needs_classic_paint(false));
+    }
 
     #[test]
     fn palette_matches_spec_vermilion_and_fallback_accent() {
