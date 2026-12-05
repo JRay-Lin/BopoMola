@@ -28,6 +28,8 @@ pub const VAL_ENGLISH: &str = "English";
 pub const VAL_ENGLISH_REVERSAL_GUARD: &str = "EnglishReversalGuard";
 pub const VAL_ENGLISH_KEY_ORDER: &str = "EnglishKeyOrder";
 pub const VAL_ENGLISH_OVERWRITE: &str = "EnglishOverwrite";
+pub const VAL_SHIFT_TOGGLE: &str = "ShiftToggle";
+pub const VAL_SHIFT_SIDE: &str = "ShiftSide";
 pub const VAL_CJK_SPACING: &str = "CjkSpacing";
 pub const VAL_DEMOTE_SENSITIVE: &str = "DemoteSensitive";
 pub const VAL_RERANK: &str = "Rerank";
@@ -142,6 +144,9 @@ pub struct Settings {
     pub english_reversal_guard: bool,
     pub english_key_order: bool,
     pub english_overwrite: bool,
+    pub shift_toggle: bool,
+    /// 0 both / 1 right / 2 left (default 0).
+    pub shift_side: u8,
     pub cjk_spacing: bool,
     pub demote_sensitive: bool,
     pub rerank: bool,
@@ -185,6 +190,8 @@ impl Default for Settings {
             english_reversal_guard: true,
             english_key_order: true,
             english_overwrite: false,
+            shift_toggle: false,
+            shift_side: 0,
             cjk_spacing: false,
             demote_sensitive: true,
             rerank: true,
@@ -277,6 +284,8 @@ impl Settings {
             english_reversal_guard: clamp_bool(get(VAL_ENGLISH_REVERSAL_GUARD), def.english_reversal_guard),
             english_key_order: clamp_bool(get(VAL_ENGLISH_KEY_ORDER), def.english_key_order),
             english_overwrite: clamp_bool(get(VAL_ENGLISH_OVERWRITE), def.english_overwrite),
+            shift_toggle: clamp_bool(get(VAL_SHIFT_TOGGLE), def.shift_toggle),
+            shift_side: clamp_enum(get(VAL_SHIFT_SIDE), 2, def.shift_side),
             cjk_spacing: clamp_bool(get(VAL_CJK_SPACING), def.cjk_spacing),
             demote_sensitive: clamp_bool(get(VAL_DEMOTE_SENSITIVE), def.demote_sensitive),
             rerank: clamp_bool(get(VAL_RERANK), def.rerank),
@@ -325,6 +334,8 @@ impl Settings {
             punct_layout: self.punct_layout.min(1),
             half_punct_mask: self.effective_half_punct_mask(),
             english: self.english,
+            shift_toggle: self.shift_toggle,
+            shift_side: self.shift_side.min(2),
             cjk_spacing: self.cjk_spacing,
             prediction: self.prediction,
             browser_first_syllable: self.browser_first_syllable,
@@ -388,6 +399,8 @@ mod tests {
         assert!(s.english_reversal_guard);
         assert!(s.english_key_order);
         assert!(!s.english_overwrite);
+        assert!(!s.shift_toggle);
+        assert_eq!(s.shift_side, 0);
         assert!(!s.cjk_spacing);
         assert!(s.demote_sensitive);
         assert!(s.rerank);
@@ -411,6 +424,8 @@ mod tests {
         m.insert(VAL_HALF_PUNCT_MASK, 0xFFFF_FFFF);
         m.insert(VAL_PROFILE_MODE, 3);
         m.insert(VAL_PREDICTION, 2);
+        m.insert(VAL_SHIFT_TOGGLE, 2);
+        m.insert(VAL_SHIFT_SIDE, 3);
         m.insert("LegacyUnusedToggle", 1);
         m.insert(VAL_RERANK, 5);
         m.insert(VAL_RERANK_LEVEL, 3);
@@ -428,6 +443,8 @@ mod tests {
         assert_eq!(s.half_punct_mask, HALF_PUNCT_ALL_MASK);
         assert_eq!(s.profile_mode, def.profile_mode);
         assert_eq!(s.prediction, def.prediction);
+        assert_eq!(s.shift_toggle, def.shift_toggle);
+        assert_eq!(s.shift_side, def.shift_side);
         assert_eq!(s.rerank, def.rerank);
         assert_eq!(s.rerank_level, def.rerank_level);
         assert_eq!(s.fuzzy_flags, 0);
@@ -479,5 +496,33 @@ mod tests {
             mask |= 1 << bit;
         }
         assert_eq!(mask, HALF_PUNCT_ALL_MASK);
+    }
+
+    #[test]
+    fn shift_toggle_and_side_parse_clamp_project_and_affect_client_config() {
+        let def = Settings::default();
+        for side in 0u32..=2 {
+            let mut m = HashMap::new();
+            m.insert(VAL_SHIFT_TOGGLE, 1u32);
+            m.insert(VAL_SHIFT_SIDE, side);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert!(s.shift_toggle);
+            assert_eq!(s.shift_side, side as u8);
+
+            let cc = s.to_client_config(1, 0, 0);
+            assert!(cc.shift_toggle);
+            assert_eq!(cc.shift_side, side as u8);
+            assert!(s.affects_client_config(&def));
+            assert!(!s.affects_w1_engine_setter(&def));
+            assert!(!s.affects_w1_packs(&def));
+        }
+
+        // Changing only shift_side affects ClientConfig, and out-of-range shift_side clamps in to_client_config too.
+        let mut s1 = Settings::default();
+        s1.shift_side = 1;
+        assert!(s1.affects_client_config(&def));
+        let mut s_oob = Settings::default();
+        s_oob.shift_side = 9;
+        assert_eq!(s_oob.to_client_config(1, 0, 0).shift_side, 2);
     }
 }

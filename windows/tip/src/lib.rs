@@ -16,6 +16,7 @@ pub mod langbar;
 pub mod leftctx;
 pub mod poll;
 pub mod privacy_gate;
+pub mod shift_tap;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cand;
@@ -31,7 +32,7 @@ mod doc;
 mod guard;
 #[cfg(windows)]
 mod guids;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod modehint;
 #[cfg(windows)]
 mod pipeio;

@@ -7,7 +7,8 @@ use shanjie_win_proto::ids::IDS;
 use shanjie_win_proto::settings::{
     self, APP_PROFILES_MAX, FUZZY_ALL_MASK, HALF_PUNCT_ALL_MASK, VAL_ABBREVIATION, VAL_BROWSER_FIRST_SYLLABLE, VAL_CANDIDATE_VERTICAL, VAL_CJK_SPACING, VAL_DEMOTE_SENSITIVE, VAL_DIAG_LOG,
     VAL_ENGLISH, VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LAYOUT, VAL_PACK_ACG,
-    VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_TONE3_SANDHI,
+    VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE,
+    VAL_TONE3_SANDHI,
 };
 use shanjie_win_proto::{ClientConfig, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
 use std::collections::BTreeMap;
@@ -484,6 +485,7 @@ pub(crate) fn validate_settings_dword(val_name: &str, value: u32) -> Option<u32>
         | VAL_ENGLISH_REVERSAL_GUARD
         | VAL_ENGLISH_KEY_ORDER
         | VAL_ENGLISH_OVERWRITE
+        | VAL_SHIFT_TOGGLE
         | VAL_CJK_SPACING
         | VAL_DEMOTE_SENSITIVE
         | VAL_RERANK
@@ -498,11 +500,33 @@ pub(crate) fn validate_settings_dword(val_name: &str, value: u32) -> Option<u32>
         // 2-choice enums (`0..=1`)
         VAL_KEY_SCHEME | VAL_LAYOUT | VAL_PUNCT_LAYOUT => Some(value.min(1)),
         // 3-choice enums (`0..=2`)
-        VAL_PROFILE_MODE | VAL_RERANK_LEVEL => Some(value.min(2)),
+        VAL_PROFILE_MODE | VAL_SHIFT_SIDE | VAL_RERANK_LEVEL => Some(value.min(2)),
         // Bitmasks
         VAL_HALF_PUNCT_MASK => Some(value & HALF_PUNCT_ALL_MASK),
         VAL_FUZZY_FLAGS => Some(value & FUZZY_ALL_MASK),
         _ => None,
+    }
+}
+
+/// Classifies Windows `HKCU\Keyboard Layout\Toggle` hotkey values into a closed enum string:
+/// `"alt_shift"`, `"ctrl_shift"`, `"both"`, or `"none"`.
+///
+/// Uses `lang_hotkey` when `Some` and non-empty after trimming, otherwise falls back to
+/// `legacy_hotkey`, and evaluates `layout_hotkey` alongside it (`"1"` = Left Alt+Shift,
+/// `"2"` = Ctrl+Shift; `"3"`, `"4"`, or any other/missing value = neither).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn classify_win_shift_hotkey(lang_hotkey: Option<&str>, legacy_hotkey: Option<&str>, layout_hotkey: Option<&str>) -> &'static str {
+    fn clean(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let effective_lang = clean(lang_hotkey).or_else(|| clean(legacy_hotkey));
+    let effective_layout = clean(layout_hotkey);
+    let has = |code: &str| effective_lang == Some(code) || effective_layout == Some(code);
+    match (has("1"), has("2")) {
+        (true, true) => "both",
+        (true, false) => "alt_shift",
+        (false, true) => "ctrl_shift",
+        (false, false) => "none",
     }
 }
 
@@ -986,5 +1010,42 @@ mod tests {
         // 257th distinct entry rejected; updating an existing entry at 256 still succeeds.
         assert!(validate_and_upsert_app_profile(&mut map, "overflow.exe", 0).is_err());
         assert_eq!(validate_and_upsert_app_profile(&mut map, "notepad.exe", 0).as_deref(), Ok("notepad.exe"));
+    }
+
+    #[test]
+    fn classify_win_shift_hotkey_handles_all_codes_fallbacks_and_edge_cases() {
+        // Missing / empty / whitespace / unassigned / grave accent -> "none"
+        assert_eq!(classify_win_shift_hotkey(None, None, None), "none");
+        assert_eq!(classify_win_shift_hotkey(Some(""), Some("  "), Some("")), "none");
+        assert_eq!(classify_win_shift_hotkey(Some("3"), None, Some("3")), "none");
+        assert_eq!(classify_win_shift_hotkey(Some("4"), None, Some("3")), "none");
+        assert_eq!(classify_win_shift_hotkey(Some("garbage"), Some("99"), Some("0")), "none");
+
+        // Primary Language Hotkey ("1" -> alt_shift, "2" -> ctrl_shift)
+        assert_eq!(classify_win_shift_hotkey(Some("1"), None, None), "alt_shift");
+        assert_eq!(classify_win_shift_hotkey(Some(" 1 "), None, Some("3")), "alt_shift");
+        assert_eq!(classify_win_shift_hotkey(Some("2"), None, None), "ctrl_shift");
+        assert_eq!(classify_win_shift_hotkey(Some("2"), None, Some("4")), "ctrl_shift");
+
+        // Layout Hotkey alone ("1" -> alt_shift, "2" -> ctrl_shift)
+        assert_eq!(classify_win_shift_hotkey(None, None, Some("1")), "alt_shift");
+        assert_eq!(classify_win_shift_hotkey(Some("3"), None, Some("2")), "ctrl_shift");
+
+        // Legacy Hotkey fallback ONLY when Language Hotkey is missing or empty/whitespace
+        assert_eq!(classify_win_shift_hotkey(None, Some("1"), None), "alt_shift");
+        assert_eq!(classify_win_shift_hotkey(Some(""), Some("2"), None), "ctrl_shift");
+        assert_eq!(classify_win_shift_hotkey(Some("   "), Some("1"), None), "alt_shift");
+        // Non-empty Language Hotkey "3" overrides legacy "1"
+        assert_eq!(classify_win_shift_hotkey(Some("3"), Some("1"), None), "none");
+        assert_eq!(classify_win_shift_hotkey(Some("2"), Some("1"), None), "ctrl_shift");
+
+        // Both active -> "both"
+        assert_eq!(classify_win_shift_hotkey(Some("1"), None, Some("2")), "both");
+        assert_eq!(classify_win_shift_hotkey(Some("2"), None, Some("1")), "both");
+        assert_eq!(classify_win_shift_hotkey(None, Some("1"), Some("2")), "both");
+
+        // Same hotkey on both Language and Layout -> single mode, not "both"
+        assert_eq!(classify_win_shift_hotkey(Some("1"), None, Some("1")), "alt_shift");
+        assert_eq!(classify_win_shift_hotkey(Some("2"), None, Some("2")), "ctrl_shift");
     }
 }

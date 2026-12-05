@@ -201,6 +201,8 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
         punct_layout: 1,
         half_punct_mask: HALF_PUNCT_ALL_MASK,
         english: true,
+        shift_toggle: false,
+        shift_side: 0,
         cjk_spacing: false,
         prediction: false,
         browser_first_syllable: false,
@@ -296,6 +298,18 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
         return Some(' ');
     }
     None
+}
+
+/// Returns `true` for typing keys (printable ASCII letters/digits/symbols without Ctrl/Alt/Win/Caps,
+/// or Space without Ctrl/Alt/Win) used by `IdleModeHintTracker` (docs/spec/keys-and-composition.md §9.4).
+pub fn is_typing_key(vk: u32, m: Mods) -> bool {
+    if m.ctrl || m.alt || m.win {
+        return false;
+    }
+    if vk == 0x20 {
+        return true;
+    }
+    !m.caps && passthrough_ascii(vk, m).is_some()
 }
 
 #[cfg(test)]
@@ -772,5 +786,33 @@ mod tests {
                 assert_eq!(passthrough_ascii(vk, m), None, "non-printable vk {vk:#x}");
             }
         }
+    }
+
+    #[test]
+    fn is_typing_key_matches_printable_and_space_and_rejects_shortcuts_and_nav() {
+        let plain = plain();
+        let shift = Mods { shift: true, ..plain };
+        let caps = Mods { caps: true, ..plain };
+        let ctrl = Mods { ctrl: true, ..plain };
+        let alt = Mods { alt: true, ..plain };
+        let win = Mods { win: true, ..plain };
+
+        assert!(is_typing_key(0x41, plain));
+        assert!(is_typing_key(0x41, shift));
+        assert!(is_typing_key(0x31, plain));
+        assert!(is_typing_key(0xBA, plain));
+        assert!(is_typing_key(0x20, plain));
+        assert!(is_typing_key(0x20, caps));
+
+        assert!(!is_typing_key(0x41, caps));
+        assert!(!is_typing_key(0x41, ctrl));
+        assert!(!is_typing_key(0x41, alt));
+        assert!(!is_typing_key(0x41, win));
+        assert!(!is_typing_key(0x20, ctrl));
+        assert!(!is_typing_key(0x0D, plain));
+        assert!(!is_typing_key(0x1B, plain));
+        assert!(!is_typing_key(0x08, plain));
+        assert!(!is_typing_key(0x25, plain));
+        assert!(!is_typing_key(0x70, plain));
     }
 }

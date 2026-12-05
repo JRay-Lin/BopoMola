@@ -211,6 +211,8 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     punct_layout: 0,
     half_punct_mask: 0,
     english: true,
+    shift_toggle: false,
+    shift_side: 0,
     cjk_spacing: false,
     prediction: true,
     browser_first_syllable: false,
