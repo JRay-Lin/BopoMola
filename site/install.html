@@ -48,12 +48,12 @@
 <p class="sub">支援 macOS 26（Tahoe）以上（Apple 晶片）與 <a href="#windows">Windows 10 22H2／11（x64、ARM64）</a>。善解是開源軟體（Apache-2.0），除了檢查更新不連網。</p>
 
 <ul class="toc" aria-label="本頁目錄">
-  <li><a href="#download">安裝程式</a></li><li><a href="#homebrew">Homebrew</a></li><li><a href="#first-use">第一次使用</a></li>
-  <li><a href="#update">更新</a></li><li><a href="#switch">換安裝方式</a></li><li><a href="#uninstall">解除安裝</a></li>
+  <li><a href="#download">macOS 安裝程式</a></li><li><a href="#homebrew">Homebrew</a></li><li><a href="#first-use">第一次使用（macOS）</a></li>
+  <li><a href="#update">更新（macOS）</a></li><li><a href="#switch">換安裝方式（macOS）</a></li><li><a href="#uninstall">解除安裝（macOS）</a></li>
   <li><a href="#windows">Windows 版</a></li>
 </ul>
 
-<h2 id="download">安裝程式（推薦）</h2>
+<h2 id="download">macOS 安裝程式（推薦）</h2>
 <p>到 GitHub Releases 下載 <code>bopomola-&lt;版本&gt;-macos-installer.zip</code>（v1.0.0 為 <code>bopomola-installer-&lt;版本&gt;.zip</code>，v0.9.1 及以前為 <code>shanjie-installer-&lt;版本&gt;.zip</code>），解壓縮後打開「安裝善解輸入法」，照四個步驟：歡迎、安裝、到系統設定加入、試打。</p>
 <div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/latest">到 GitHub Releases 下載最新版</a></div>
 <p>歡迎頁有兩個並列的選項，沒有預設：</p>
@@ -84,7 +84,7 @@
   <a class="btn sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">在 Patreon 贊助</a>
 </section>
 
-<h2 id="first-use">第一次使用</h2>
+<h2 id="first-use">第一次使用（macOS）</h2>
 <ul>
 <li>在選單列的輸入法選單選「善解輸入法」。選單裡找不到時，到「系統設定 → 鍵盤 → 輸入方式」按「+」，在「繁體中文」裡加入「善解輸入法」。</li>
 <li>標準／倚天鍵盤在善解自己的選單裡切換。</li>
@@ -92,7 +92,7 @@
 <li>怎麼打字、每個功能的預設值與開關，見<a href="/guide">使用說明</a>。</li>
 </ul>
 
-<h2 id="update">更新</h2>
+<h2 id="update">更新（macOS）</h2>
 <p>設定的「關於」頁有版本、內附模型的列表、「自動檢查更新」（預設開）與「立即檢查」。開著時善解每天最多連線一次，到 GitHub 讀取有沒有新版本；有新版本時，「關於」頁多一顆「更新到 X」、輸入選單多一項「有新版本 X，按此更新…」，按下才下載，安裝前驗證簽章。v0.8.0 起，有新版本時也會發一則系統通知提醒（每天最多一則，可以在「關於」頁關掉）。善解不會自己跳出視窗，也不會沒經過你按下就安裝。連線的細節見<a href="/privacy#update-check">隱私與資料</a>。</p>
 <ul>
 <li>v0.4.6 以前的版本還沒有自動更新，要照當初安裝的方式手動升級一次：安裝程式重新裝，或 <code>brew upgrade --cask nanako0129/tap/bopomola</code>（要指名，一般的 <code>brew upgrade</code> 可能略過這個 cask）。</li>
@@ -101,12 +101,12 @@
 <li>更新後如果某個 App 打不出字，把那個 App 完全結束（<kbd>⌘</kbd><kbd>Q</kbd>）再打開。</li>
 </ul>
 
-<h2 id="switch">換安裝方式</h2>
+<h2 id="switch">換安裝方式（macOS）</h2>
 <p>兩種方式不要混用。從 Homebrew 換成安裝程式，先執行：</p>
 <pre><code>brew uninstall --cask nanako0129/tap/bopomola</code></pre>
 <p>從安裝程式換成 Homebrew，先刪掉 <code>~/Library/Input Methods/善解輸入法.app</code>；裝給「這台 Mac」的那份要用管理員刪（見下面的解除安裝）。</p>
 
-<h2 id="uninstall">解除安裝與資料位置</h2>
+<h2 id="uninstall">解除安裝與資料位置（macOS）</h2>
 <p>只有我的帳號：</p>
 <pre><code>rm -rf "$HOME/Library/Input Methods/善解輸入法.app" "$HOME/Library/Input Methods/.shanjie-previous"</code></pre>
 <p>這台 Mac（要管理員）：</p>
@@ -130,6 +130,7 @@
   <ul>
     <li>按鍵預設照微軟注音習慣（設定的「按鍵習慣」可切回 Mac；小麥注音標點排列與自訂半形符號只在 Mac 習慣下生效）。</li>
     <li>目前沒有單按 <kbd>Shift</kbd> 切換中英（中英切換請按 <kbd>Ctrl</kbd>＋空白鍵、點工作列「解／英」圖示，或開 Caps Lock 打大寫英文）；切換輸入法用 <kbd>Win</kbd>＋空白鍵（Caps Lock 不切換輸入法）。</li>
+    <li>組字中途按 <kbd>Shift</kbd>＋字母只插入一個半形大寫字母（照微軟注音），不開英文段；要打整段英文，請在組字區空著時以 <kbd>Shift</kbd>＋字母起頭、切到英文（<kbd>Ctrl</kbd>＋空白鍵或工作列「解／英」圖示），或將按鍵習慣改回 Mac。</li>
     <li>沒有毛玻璃透明度設定；有新版時由系統通知或設定 → 關於提示，需自行從 GitHub Releases 下載安裝檔更新。</li>
     <li>Windows 系統設定的「鍵盤選項」開不了善解設定，請從工作列「解／英」圖示按右鍵或開始功能表的「善解輸入法設定」開啟。</li>
   </ul>
