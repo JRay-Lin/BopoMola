@@ -16,7 +16,7 @@
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
 //! `--sinit-stretches FILE` writes the per-stretch numbers of the rule 10 stretches (`cli::replay::format_sinit_stretches`); each shows in the summary tag only when given, and with `--learn on` a `sinit:` line of counters goes to stderr.
-//! `--packs LIST` (research only; a comma list of acg, it, quotes, meme, beauty) replaces the App's default `acg,it,meme,beauty`; omitted, output is unchanged.
+//! `--packs LIST` (research only; a comma list of acg, it, quotes, meme, beauty, medical, legal) replaces the App's default `acg,it,meme,beauty`; omitted, output is unchanged.
 //! `--strict` (evaluation only) compares the first display, the sent text and the `--correct` target character for character, not through
 //! `core::eval::char_map` and eval/variants.tsv; the tag ends `+strict` only then, and without it the output is unchanged.
 //!
@@ -43,14 +43,15 @@
 //! (`cli::replay::format_key_times`); the summary line does not change.
 //!
 //! The word boost (docs/spec/decoder.md §4.8) is on when `data/lexicon/word-boost.tsv` is there (the engine reads it, as in the App): the tag then has
-//! `+wb:<first 8 hex of the file's SHA-256>` right after the reading marks. `--no-word-boost` (evaluation only, `Engine::set_word_boost(false, …)`) leaves the
+//! `+wb:<first 8 hex of the file's SHA-256>` right after the reading marks, and `+pb:<pack>:<sha8>` after it for each `--packs` pack that has a
+//! `data/packs/<pack>-boost.tsv` (they work without `word-boost.tsv` too). `--no-word-boost` (evaluation only, `Engine::set_word_boost(false, …)`) leaves the
 //! term and the mark out, the output of a data folder without the file; `--word-boost V` (evaluation only, V > 0, not with `--no-word-boost`, needs the
 //! file) replaces `WORD_BOOST` and the mark becomes `+wb:<sha8>:bV` off the default.
 //! Third-tone and colloquial sandhi (docs/spec/decoder.md §6.6) are on, as in the App, and the tag ends `+t3c` after the reading marks; `--no-tone3` (evaluation only,
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
 use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
-use core::engine::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PACK_QUOTES};
+use core::engine::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 use core::eval::sha256_hex;
 use core::learn_store::{Opened, FILE};
 use core::lm::Profile;
@@ -177,7 +178,9 @@ fn run() -> Result<(), String> {
                         "quotes" => Ok(PACK_QUOTES),
                         "meme" => Ok(PACK_MEME),
                         "beauty" => Ok(PACK_BEAUTY),
-                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty"),
+                        "medical" => Ok(PACK_MEDICAL),
+                        "legal" => Ok(PACK_LEGAL),
+                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal"),
                     })
                     .try_fold(0, |m, b| b.map(|b| m | b))?
             }
@@ -249,12 +252,14 @@ fn run() -> Result<(), String> {
         co8.as_ref().map_or(String::new(), |h| format!(" colloquial.sjlm:{h}"))
     );
     let packs = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}{}",
         if packs_mask & PACK_ACG != 0 { "+acg" } else { "" },
         if packs_mask & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs_mask & PACK_IT != 0 { "+it" } else { "" },
         if packs_mask & PACK_MEME != 0 { "+meme" } else { "" },
-        if packs_mask & PACK_BEAUTY != 0 { "+beauty" } else { "" }
+        if packs_mask & PACK_BEAUTY != 0 { "+beauty" } else { "" },
+        if packs_mask & PACK_MEDICAL != 0 { "+medical" } else { "" },
+        if packs_mask & PACK_LEGAL != 0 { "+legal" } else { "" }
     );
     if lexicon_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lexicon-bin: file not found".into());
@@ -281,7 +286,7 @@ fn run() -> Result<(), String> {
     e.set_reading_decode(reading_decode);
     e.set_recur(recur);
     if word_boost_value.is_some() && !e.word_boost_loaded() {
-        return Err("--word-boost needs data/lexicon/word-boost.tsv".into());
+        return Err("--word-boost needs data/lexicon/word-boost.tsv or a --packs pack's boost table".into());
     }
     e.set_word_boost(word_boost, word_boost_value.unwrap_or(core::lm::WORD_BOOST));
     e.set_pool_recur(pool_recur);
