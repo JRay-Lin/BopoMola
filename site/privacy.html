@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>隱私與資料：除了檢查更新不連網｜善解輸入法</title>
-<meta name="description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta name="description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
 <meta property="og:title" content="隱私與資料：除了檢查更新不連網｜善解輸入法">
-<meta property="og:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta property="og:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/privacy">
 <meta property="og:site_name" content="善解輸入法">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="隱私與資料：除了檢查更新不連網｜善解輸入法">
-<meta name="twitter:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta name="twitter:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=3">
 <link rel="canonical" href="https://bopomola.dev/privacy">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -53,12 +53,12 @@
 
 <h2 id="learning">選字記憶（學習檔）</h2>
 <ul>
-<li>善解只在你用候選窗改字、或從預測列選詞時學習，學習檔只存在這台 Mac。</li>
+<li>善解只在你用候選窗改字、或從預測列選詞時學習，學習檔只存在你的電腦本機。</li>
 <li>檔案裡有：你選的詞和它前面最多 2 個漢字；你逐字改選拼出來的 2–4 字新詞，包括一起送出、但你沒改選的相鄰字（可能包含人名）；讀音、權重和日期。之後再打到這個新詞，會更新它的權重和日期。</li>
-<li>位置：每個帳號自己的沙盒資料夾 <code>~/Library/Containers/com.nyanako.inputmethod.shanjie</code>（設定也在這裡）。</li>
-<li>忘記與清除：在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞（新詞的單字改選紀錄要另外忘記）；輸入選單的「清除選字記憶…」會全部刪掉，刪之前會先確認。</li>
+<li>位置：macOS 在每個帳號自己的沙盒資料夾 <code>~/Library/Containers/com.nyanako.inputmethod.shanjie</code>（設定也在這裡）；Windows 在目前使用者的 <code>%LOCALAPPDATA%\Shanjie\learning</code>（設定存在 <code>HKCU</code> 登錄檔）。</li>
+<li>忘記與清除：macOS 在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞（新詞的單字改選紀錄要另外忘記），輸入選單的「清除選字記憶…」可全部刪掉；Windows 可在設定程式的「選字記憶」頁全部清除，或解除安裝時勾選移除。</li>
 <li>學習檔不受 macOS 的隱私權限保護，靠 FileVault 加密；預設會進 Time Machine，可以在選單排除；清除不會刪掉已經備份的副本。</li>
-<li>密碼欄與安全輸入模式下停止學習。</li>
+<li>密碼欄與安全輸入模式下停止學習；Windows 版另針對密碼／PIN 欄與常見密碼管理器停用學習及前文讀取。</li>
 </ul>
 
 <h2 id="diagnostics">診斷紀錄（v0.7.0 起）</h2>
@@ -67,7 +67,7 @@
 <li>v0.9.0 起另外記下每段期間 Shift 等修飾鍵是否都送到了輸入法：和系統的總次數比對，只記全部、部分或沒有，不記次數與哪個鍵。輸入法察覺到安全輸入的那一段，這一項不記。</li>
 <li>時間加上匯出的時刻可以換算出每件事發生的時刻，紀錄可能涵蓋好幾天。</li>
 <li>只在輸入法的記憶體裡：Shift 最多 200 筆、其他最多 800 筆，輸入法結束就沒了；不寫檔、不進系統日誌。密碼欄與安全輸入時不記 Shift 本身，單按 Shift 造成的中英切換照記。</li>
-<li>不會自動送出。只有你在設定→診斷按「複製診斷紀錄…」、看過全文、按「複製」，它才放進這台 Mac 的剪貼簿（不經通用剪貼板，並標成剪貼簿管理程式不保留），之後由你決定貼到哪裡。</li>
+<li>不會自動送出。只有你在設定→診斷按「複製診斷紀錄…」、看過全文、按「複製」，它才放進本機剪貼簿（macOS 不經通用剪貼板，並標成剪貼簿管理程式不保留），之後由你決定貼到哪裡。</li>
 <li>預設開，在設定→診斷可以關，關掉立刻清空。</li>
 </ul>
 
@@ -80,6 +80,8 @@
 <h2 id="update-check">檢查更新的連線細節</h2>
 <p>設定→關於的「自動檢查更新」開著時（預設開），每天最多一次連到 GitHub（<code>raw.githubusercontent.com</code>）讀取更新清單 <code>appcast.xml</code>。GitHub 會看到你的 IP 位址與請求標頭：User-Agent 裡有善解與 Sparkle 的版本號，Accept-Language 是你系統的語言偏好（例如 <code>zh-TW</code>），其餘是一般的連線標頭。不送出任何輸入內容、選字記憶或其他系統資訊。</p>
 <p>自動檢查可以在設定→關於關掉；按「立即檢查」時一定會連線。按「更新到 X」時先再讀一次更新清單，然後從 GitHub Releases 下載新版（<code>github.com</code>，轉到 <code>release-assets.githubusercontent.com</code>）；更新檔由 EdDSA 簽章把關，安裝前驗證，簽章不符就不安裝。v0.5.0 起由不在沙盒裡、只會更新善解的「善解更新」下載與安裝。善解不會自己跳出視窗，也不會沒經過你按下就安裝。</p>
+
+<p>上述自動下載與 EdDSA 簽章更新為 macOS 版機制；Windows 版不會在背景自動下載或安裝，有新版時由使用者自行從 GitHub Releases 下載新的安裝檔更新。</p>
 
 <h2 id="data">模型用了哪些資料</h2>
 <p>詞庫、詞包與模型的來源與授權都寫在<a href="/licenses">開源與授權</a>；出貨的模型不含任何私人對話。</p>
