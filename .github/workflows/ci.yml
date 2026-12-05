@@ -1070,7 +1070,9 @@ jobs:
           # 4g. build-msi.ps1 setup -Arch arm64 on the x64 MSI stops before cargo: the MSI's platform is x64.
           $outWrong = pwsh -NoProfile -File scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msi -Out 'build/msi/setup-neg/wrong-arch-setup.exe' 2>&1 | Out-String
           $rcWrong = $LASTEXITCODE
-          if ($rcWrong -eq 0 -or -not $outWrong.Contains("needs 'Arm64'") -or (Test-Path -LiteralPath 'build/msi/setup-neg/wrong-arch-setup.exe')) {
+          # pwsh wraps the error record at the console width and marks each continuation with '|', so fold that before matching.
+          $flatWrong = ($outWrong -replace '\s*\|\s*', ' ') -replace '\s+', ' '
+          if ($rcWrong -eq 0 -or -not $flatWrong.Contains("needs 'Arm64'") -or (Test-Path -LiteralPath 'build/msi/setup-neg/wrong-arch-setup.exe')) {
             throw "build-msi.ps1 setup -Arch arm64 did not refuse the x64 MSI: $outWrong"
           }
 
