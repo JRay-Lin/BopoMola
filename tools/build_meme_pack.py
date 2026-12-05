@@ -41,7 +41,6 @@
 """
 import argparse
 import collections
-import glob
 import json
 import os
 import random
@@ -136,13 +135,23 @@ def have_words():
     return frozenset(B.lexicon_words())
 
 
+# 「其他詞包」逐包寫死（docs/spec/lexicon-and-packs.md §4.5）：去重與 (c) 的既有詞用這個組合，不讀 data/packs 裡的萬用字元，所以預設關的詞包
+# （醫學、法律）的檔存在與否，不改預設開的詞包的輸出。美妝與迷因維持原本在資料夾裡讀到的組合（動漫、經典台詞、資訊與彼此）。
+OTHER_PACKS = {"meme": ("acg", "quotes", "it", "beauty"), "beauty": ("acg", "quotes", "it", "meme"),
+               "medical": ("acg", "quotes", "it", "meme", "beauty"), "legal": ("acg", "quotes", "it", "meme", "beauty", "medical")}
+
+
 def pack_words(packs_dir=PACKS, tag=TAG):
-    """data/packs 裡每個詞包檔（動漫、資訊、經典台詞…，除了本詞包自己）的詞。"""
+    """OTHER_PACKS[tag] 裡每個詞包檔的詞（本詞包自己不算）。美妝與迷因缺檔就略過（照舊）；醫學與法律缺檔就停（組合是寫死的，缺檔是目錄錯了）。"""
     out = set()
-    for f in sorted(glob.glob(os.path.join(packs_dir, "*-add.tsv"))):
-        if os.path.basename(f) != f"{tag}-add.tsv":
-            with open(f, encoding="utf-8") as fh:
-                out |= {l.split("\t")[1] for l in fh if l.strip() and not l.startswith("#")}
+    for name in OTHER_PACKS[tag]:
+        f = os.path.join(packs_dir, name + "-add.tsv")
+        if not os.path.exists(f):
+            if tag in ("medical", "legal"):
+                raise SystemExit(f"{f} is missing: --pack {tag} dedupes against {', '.join(OTHER_PACKS[tag])}")
+            continue
+        with open(f, encoding="utf-8") as fh:
+            out |= {l.split("\t")[1] for l in fh if l.strip() and not l.startswith("#")}
     return frozenset(out)
 
 
