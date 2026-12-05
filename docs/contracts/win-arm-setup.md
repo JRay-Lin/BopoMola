@@ -1,6 +1,6 @@
 # 契約：ARM64 也出自製安裝程式，MSI 換上善解自己的圖（WIN-ARM-SETUP）
 
-狀態：修訂一（2026-12-07，第一次 plan 審查 REVISE 四項全收：防呆的呼叫位置、build-windows 的 6→8 與合併前的靜態檢查、文件清單補齊與歷史檔排除、安全審查）。讀的樹：公開 `origin/main`。標〔推〕的沒有量過。
+狀態：修訂二（2026-12-07，安全審查 F1–F8 全收，見第 8 節；修訂一：第一次 plan 審查 REVISE 四項全收：防呆的呼叫位置、build-windows 的 6→8 與合併前的靜態檢查、文件清單補齊與歷史檔排除、安全審查）。讀的樹：公開 `origin/main`。標〔推〕的沒有量過。
 級別：程式（改 `windows/`、`scripts/windows/`、`.github/workflows/`、文件；不在發版凍結的綁定路徑內）。
 
 ## 0. 起點
@@ -21,17 +21,24 @@
 
 ### 1.1 ARM64 自製安裝程式
 
-1. `build-msi.ps1 setup` 加 `-Arch x64|arm64`（預設 x64）：`arm64` 時以 `--target aarch64-pc-windows-msvc` 建 `shanjie-setup`，內嵌同一次建的 ARM64 MSI，產出 `bopomola-<版本>-arm64-setup.exe`。輸入 MSI 的架構（SummaryInformation 的 Template）必須和 `-Arch` 相符，不符就失敗。
-2. `setup-ui` 的暫存 MSI 檔名依建置目標：`bopomola-<版本>-x64.msi`／`bopomola-<版本>-arm64.msi`（以 `cfg(target_arch)` 決定，不在執行期猜）。
-3. 架構防呆：用 `IsWow64Process2`（kernel32，已在匯入白名單內）取得本機架構。
-   - 位置：`setup-ui/src/lib.rs` 的 `run_common` 裡，S1 `harden_process_startup` 與 S5 `parse_cli` 之後、`--uninstall --quiet` 分支之後，只在要顯示介面的路徑上檢查（在 S10 單一實例互斥鎖之前或之後由實作決定，PR 說明寫明）。`--uninstall --quiet` 照舊完全不開視窗，無效的 CLI 照舊直接回 87、不開視窗。
-   - x64 安裝程式在 ARM64 Windows 上：顯示一個訊息框，說明這台電腦要用 ARM64 版、給出檔名 `bopomola-<版本>-arm64-setup.exe`，按確定就結束，不解出、不安裝。
+1. `build-msi.ps1 setup` 加 `-Arch x64|arm64`（預設 x64）：`arm64` 時以 `--target aarch64-pc-windows-msvc` 建 `shanjie-setup`（建置產物路徑跟著改成 `aarch64-pc-windows-msvc\release\shanjie-setup.exe`），內嵌同一次建的 ARM64 MSI，產出 `bopomola-<版本>-arm64-setup.exe`。輸入 MSI 的架構（SummaryInformation 的 Template）必須和 `-Arch` 相符，不符就失敗。
+2. `setup-ui` 的暫存 MSI 檔名依建置目標：`bopomola-<版本>-x64.msi`／`bopomola-<版本>-arm64.msi`。
+   - 寫成帶架構參數的純函式（版本、架構 → 檔名），建置時以 `cfg(target_arch)` 決定傳入哪個架構，Windows 上其他 `target_arch` 一律 `compile_error!`；不在執行期猜。
+   - 兩種檔名的測試直接呼叫純函式，不依賴跑測試的主機架構（在 Apple Silicon 的 Mac 與 x64 Windows 上結果相同）。
+   - 檔名照舊只由數字與常數組成；暫存資料夾的權限、建立方式與雜湊比對不變。說明註解（`extract.rs` 提到 x64 檔名的幾處）一起更新。
+3. 架構防呆：
+   - 只編進 x64 的安裝程式、只在安裝程式執行：條件是 `cfg(target_arch = "x86_64")` 而且 `mode == AppMode::Setup`。維護程式 `shanjie-maintain.exe` 不經過這段（使用者在 ARM64 上直接裝了 x64 MSI 時，「設定 → 應用程式」的解除安裝與修改照舊能用），ARM64 版不編入這段。
+   - 取法：照 `has_package_identity` 的寫法，用 `GetModuleHandleW("kernel32.dll")` 加 `GetProcAddress` 動態取得 `IsWow64Process2`，DLL 層級的匯入不變（`check-setup.ps1` 的 `[Imports]` 只看 DLL 名稱，PR 說明另列函式層級的匯入差異）。
+   - 判斷：只用 `pNativeMachine == 0xAA64`（`IMAGE_FILE_MACHINE_ARM64`）。不用 `pProcessMachine`，也不拿 `GetNativeSystemInfo`、`IsWow64Process` 或環境變數當備援（模擬執行時它們回報 AMD64，或可被上層程序改）。寫成純函式 `should_block(native: Option<u16>) -> bool`，只有 `Some(0xAA64)` 回 true；取不到函式或呼叫失敗傳 `None`，照現行行為繼續（x64 機器上才會發生）。
+   - 位置：`setup-ui/src/lib.rs` 的 `run_common` 裡，S1 `harden_process_startup` 與 S5 `parse_cli` 之後、`--uninstall --quiet` 分支之後；涵蓋所有非 quiet 的動作（預設安裝、`--uninstall`、`--modify`、`--repair`），因為 x64 安裝程式在 ARM64 上的安裝或修復會把已裝的 ARM64 版換成 x64 版。在 S10 單一實例互斥鎖之前或之後由實作決定，PR 說明寫明。`--uninstall --quiet` 照舊完全不開視窗，無效的 CLI 照舊直接回 87、不開視窗。
+   - 被擋下時：顯示一個訊息框（擁有者視窗 NULL、`MB_OK | MB_ICONINFORMATION`），說明這台電腦要用 ARM64 版、給出檔名 `bopomola-<版本>-arm64-setup.exe`；文字只用常數加編譯時的版本字串，不用 argv、環境變數或自己的路徑。按確定後回結束碼 1633（`ERROR_INSTALL_PLATFORM_UNSUPPORTED`），不解出、不安裝。
    - ARM64 安裝程式在 x64 Windows 上本來就跑不起來（系統拒絕），不另外處理。
-   - 呼叫失敗（極舊系統沒有這個 API）時照現行行為繼續，不擋。
-   - 維護程式 `shanjie-maintain.exe` 不加這個檢查（它跟著 MSI 裝進去，架構必然相符）。
-4. `check-setup.ps1` 加 `-Arch x64|arm64`：`[Headers]` 對 `arm64` 要求機器碼 AA64，其他檢查（匯入白名單、匯出、版本資訊、manifest、內嵌 MSI 雜湊）兩種架構相同。
-5. `ci.yml` 的 `windows-msi` 兩個分片都建 setup 並跑 `check-setup.ps1 -Arch <arch>`；ARM64 的 setup 測試照舊只在 x64 跑（runner 是 x64），ARM64 只建置與靜態檢查。
-6. `release.yml`：`build-windows` 也建 ARM64 setup 並跑 `check-setup.ps1 -Arch arm64`，它自己的「恰好 6 個檔」核對改成 8；`publish` 的 `WIN_ASSETS`／`EXPECTED_WIN` 改成恰好 8 個 Windows 檔（兩種架構各 MSI、setup.exe 與各自的 `.sha256`）。`publish` 只在推 tag 時跑、乾跑碰不到，所以 `updater.rs` 的那個測試擴充成合併前就跑得到的靜態檢查：要求四種檔名範本都出現在 release.yml 的 `build-windows` 產物清單與 `publish` 的 `WIN_ASSETS`，少一個就失敗。
+4. `check-setup.ps1` 加 `-Arch x64|arm64`：`[Headers]` 對 `arm64` 要求機器碼 AA64；另外核對內嵌 MSI 的 Template 架構和 `-Arch` 相符。其他檢查（匯入白名單、匯出、版本資訊、manifest、內嵌 MSI 雜湊）兩種架構相同。
+5. `ci.yml` 的 `windows-msi` 兩個分片都建 setup 並跑 `check-setup.ps1 -Arch <arch>`；ARM64 的 setup 測試照舊只在 x64 跑（runner 是 x64），ARM64 只建置與靜態檢查。ARM64 setup 先建到自己的暫存資料夾，再複製進產物資料夾，和 x64 的做法一樣。
+6. `release.yml`：
+   - `build-windows` 也建 ARM64 setup 並跑 `check-setup.ps1 -Arch arm64`；它自己的產物清單（`$wantReleaseFiles`）列 8 個名字，「恰好 6 個檔」的核對改成 8。
+   - `publish`：env 加 `WIN_ARM64_SETUP`，`WIN_ASSETS` 加這一項與它的 `.sha256`（`EXPECTED_WIN` 本來就由 `WIN_ASSETS` 推出，變成 8）；上傳與重跑比對用的 `ASSETS` 改成由兩份清單推出 `ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")`，不再手寫；「exact 6」的註解一起改。
+   - `publish` 只在推 tag 時跑、乾跑碰不到，所以把 `updater.rs` 的那個測試改成合併前就跑得到的靜態檢查：先切出 `build-windows:` 與 `publish:` 兩個 job 的文字再各自檢查，不對整個 release.yml 做 `contains`（x64 的檔名範本在 `sign-windows-feed`、`verify-windows-feed` 也有）。publish：四個 `WIN_*` env 行逐字相同、`WIN_ASSETS=(…)` 這一行逐字相同、`ASSETS` 由 MAC 與 WIN 兩份推出；build-windows：`$wantReleaseFiles` 列出 8 個名字而且有 `-ne 8`。
 
 ### 1.2 MSI 換上善解自己的圖
 
@@ -62,11 +69,11 @@
 ## 3. 驗收
 
 1. **ARM64 安裝程式**（Fusion VM，乾淨狀態）：`bopomola-<版本>-arm64-setup.exe` 走完安裝 → 輸入法清單出現「善解輸入法」→ 記事本打 ㄘㄜˋㄕˋ 得「測試」並叫出候選窗 → 設定程式打得開 → 用「設定 → 應用程式」或維護程式解除安裝成功，輸入法清單與 `Program Files` 沒有殘留。每一步截圖。
-2. **架構防呆**（Fusion VM）：執行 x64 setup.exe 顯示說明訊息框（截圖），按確定後結束；`%TEMP%` 底下沒有解出的 MSI、系統沒有新安裝的產品。同一台 VM 上，x64 setup.exe 帶 `--uninstall --quiet` 不出現任何視窗（照現行行為回傳結束碼），帶無效參數時回 87、也不出現視窗。單元測試涵蓋防呆的判斷函式（ARM64／x64／呼叫失敗三種輸入）。
+2. **架構防呆**（Fusion VM）：執行 x64 setup.exe 顯示說明訊息框（截圖），按確定後結束；`%TEMP%` 底下沒有解出的 MSI、系統沒有新安裝的產品。同一台 VM 上，x64 setup.exe 帶 `--uninstall --quiet` 不出現任何視窗（照現行行為回傳結束碼），帶無效參數時回 87、也不出現視窗。被擋下時的結束碼是 1633。單元測試涵蓋 `should_block` 的三種輸入（`Some(0xAA64)`、`Some(0x8664)`、`None`），以及維護程式模式不經過這段判斷；暫存 MSI 檔名的兩種架構測試在 Mac 與 Windows 主機上都通過。
 3. **x64 不退步**（188 Win11 x64 VM）：x64 setup.exe 安裝、打「測試」、解除安裝照舊；`check-setup.ps1`、`check-msi.ps1` 兩種架構都過。
 4. **MSI 的圖**：x64 與 ARM64 的 MSI 直接開啟，歡迎頁、中間任一頁的橫幅、完成頁都是新圖（各截一張，兩種架構）；`check-msi.ps1` 的 Binary 比對過；故意換一個不同的 BMP 建 MSI，`check-msi.ps1` 會 FAIL（CI 的壞副本檢查加一份）。
 5. **靜態**：ARM64 setup.exe 的機器碼是 AA64、匯入只在白名單內；內嵌 MSI 的雜湊等於同一次建的 ARM64 MSI；`-Arch arm64` 配 x64 MSI 時 `build-msi.ps1 setup` 失敗。
-6. **發版流程**：main 上的 release 乾跑全綠，`build-windows` 量到恰好 8 個 Windows 檔、檔名照第 1.1 節；乾跑的 ARM64 setup.exe 在 Fusion VM 重走驗收 1。`publish` 的 8 檔驗證要到推下一個 tag 時才實際執行；合併前由第 1.1 節第 6 項的靜態測試把關（故意從 `WIN_ASSETS` 拿掉 ARM64 setup.exe，CI 的 Rust 測試會失敗）。
+6. **發版流程**：main 上的 release 乾跑全綠，`build-windows` 量到恰好 8 個 Windows 檔、檔名照第 1.1 節；乾跑的 ARM64 setup.exe 在 Fusion VM 重走驗收 1。`publish` 的 8 檔驗證要到推下一個 tag 時才實際執行；合併前由第 1.1 節第 6 項的靜態測試把關（三種故意弄壞各做一次，Rust 測試都要失敗：從 `WIN_ASSETS` 拿掉 ARM64 setup.exe、把 `ASSETS` 改回手寫並漏掉它、只在 `sign-windows-feed` 段留下檔名範本）。
 7. **安全審查**：第 8 節的 security-reviewer 發現在合併的 head 上都已處置。
 8. `windows/` 的 Rust 測試、`make test-rust` 中 Windows 相關的部分、CI 全綠；第 1.3 節的 grep 在合併的 head 上除了明寫排除的歷史檔以外沒有殘留的舊說法。
 
@@ -87,4 +94,18 @@
 
 ## 8. 安全審查
 
-改到已強化的安裝程式啟動流程（架構防呆的訊息框）、`setup-ui` 的暫存 MSI 路徑與發版 `publish` 的檔案白名單，送 `pilotfish:security-reviewer` 審第 1.1 節第 2、3、6 項。發現與處置記在這一節（待補）。
+送 `pilotfish:security-reviewer` 審第 1.1 節第 2、3、6 項（修訂一 3169c623）：沒有 P0／P1。處置：
+
+| 編號 | 嚴重度 | 發現 | 處置 |
+|---|---|---|---|
+| F1 | P2 | `publish` 另有上傳與重跑比對用的 `ASSETS`，只改 `WIN_ASSETS` 時 ARM64 setup.exe 會靜靜不上傳 | 收：第 1.1 節第 6 項，`ASSETS` 由兩份清單推出 |
+| F2 | P3 | 靜態測試對整份 release.yml 做 `contains`，會被別的 job 滿足 | 收：先切出 job 再檢查，驗收 6 三種故意弄壞 |
+| F3 | P4 | ARM64 setup.exe 沒有簽章清單綁定 | 收為說明：和現在的 ARM64 MSI 同等級；用戶端不下載安裝檔，目前沒有暴露面 |
+| F4 | P3 | 防呆沒限定只在 x64 安裝程式執行，維護程式會被擋 | 收：`cfg(target_arch = "x86_64")` 且 `mode == AppMode::Setup`，涵蓋所有非 quiet 動作 |
+| F5 | P3 | 被擋下時的結束碼沒定 | 收：回 1633 |
+| F6 | P3 | API 取法與判斷依據沒寫死 | 收：動態取得、只看 `pNativeMachine`、不用備援、純函式 |
+| F7 | P4 | 訊息框的文字來源與參數 | 收：常數加編譯時版本字串，`MB_OK | MB_ICONINFORMATION`、擁有者 NULL |
+| F8 | P4 | 暫存檔名依 `cfg` 決定會讓測試隨主機架構翻轉 | 收：純函式＋`compile_error!`，測試不依主機架構 |
+| 附帶 | P4 | `build-msi.ps1` 的產物路徑、`check-setup` 只靠流程恰好同一份 MSI | 收：第 1.1 節第 1、4 項 |
+
+審查認為可以接受、不改的：失敗時繼續（`IsWow64Process2` 在每一版 ARM64 Windows 都有，失敗只會發生在 x64 機器上）；訊息框在 S1 強化之後才載入的 DLL 受 `SetDefaultDllDirectories(SYSTEM32)` 限制；暫存資料夾的權限、建立方式與 TOCTOU 保護不受檔名改動影響；放寬檔案白名單不會讓其他檔混進 Release（驗證是完整相等、遞迴計數）。
