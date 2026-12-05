@@ -34,7 +34,7 @@
    - 被擋下時：顯示一個訊息框（擁有者視窗 NULL、`MB_OK | MB_ICONINFORMATION`），說明這台電腦要用 ARM64 版、給出檔名 `bopomola-<版本>-arm64-setup.exe`；文字只用常數加編譯時的版本字串，不用 argv、環境變數或自己的路徑。按確定後回結束碼 1633（`ERROR_INSTALL_PLATFORM_UNSUPPORTED`），不解出、不安裝。
    - ARM64 安裝程式在 x64 Windows 上本來就跑不起來（系統拒絕），不另外處理。
 4. `check-setup.ps1` 加 `-Arch x64|arm64`：`[Headers]` 對 `arm64` 要求機器碼 AA64；另外核對內嵌 MSI 的 Template 架構和 `-Arch` 相符。其他檢查（匯入白名單、匯出、版本資訊、manifest、內嵌 MSI 雜湊）兩種架構相同。
-5. `ci.yml` 的 `windows-msi` 兩個分片都建 setup 並跑 `check-setup.ps1 -Arch <arch>`；ARM64 的 setup 測試照舊只在 x64 跑（runner 是 x64），ARM64 只建置與靜態檢查。ARM64 setup 先建到自己的暫存資料夾，再複製進產物資料夾，和 x64 的做法一樣。
+5. `ci.yml` 的 `windows-msi` 兩個分片都建 setup 並跑 `check-setup.ps1 -Arch <arch>`；ARM64 的 setup 測試照舊只在 x64 跑（runner 是 x64），ARM64 只建置與靜態檢查。ARM64 setup 的輸出位置照 x64 分片的寫法（x64 直接寫進 `build/msi/out`），不另設暫存步驟。
 6. `release.yml`：
    - `build-windows` 也建 ARM64 setup 並跑 `check-setup.ps1 -Arch arm64`；它自己的產物清單（`$wantReleaseFiles`）列 8 個名字，「恰好 6 個檔」的核對改成 8。
    - `publish`：env 加 `WIN_ARM64_SETUP`，`WIN_ASSETS` 加這一項與它的 `.sha256`（`EXPECTED_WIN` 本來就由 `WIN_ASSETS` 推出，變成 8）；上傳與重跑比對用的 `ASSETS` 改成由兩份清單推出 `ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")`，不再手寫；「exact 6」的註解一起改。
@@ -45,13 +45,13 @@
 7. 新增 `windows/installer/assets/banner.bmp`（493×58）與 `dialog.bmp`（493×312），24 位元 BMP。圖由 repo 裡的產生器建（放在 `scripts/windows/`，和 `gen-icon.py` 同一套印章「解」與配色），產生器與產出的 BMP 一起進版控；產生器重跑要逐位元組相同。
    - 橫幅：左側留白給 WiX 畫標題與說明文字（文字是黑色，左側要淺色），右側放印章。
    - 歡迎／完成頁：左側 164 px 是圖，其餘留白給文字。
-8. `build-msi.ps1 msi` 給 light 傳 `-dWixUIBannerBmp=<banner.bmp>` 與 `-dWixUIDialogBmp=<dialog.bmp>`（或在 wxs 用 `WixVariable`），覆寫 WixUIExtension 的預設圖；**不**自己定義 `WixUI_Bmp_Banner`／`WixUI_Bmp_Dialog` 這兩個 Binary（會撞 LGHT0091）。x64、ARM64 兩種 MSI 都換。
+8. 在 `shanjie.wxs` 用 `WixVariable`（`WixUIBannerBmp`、`WixUIDialogBmp`，路徑相對於 repo 的 `windows/installer/assets/`）覆寫；不用 light 的 `-d`，因為 CI 的壞副本機制是改 wxs 裡的一段字串，用 `WixVariable` 才能做出「換成另一張 BMP」的壞副本。這樣覆寫 WixUIExtension 的預設圖；**不**自己定義 `WixUI_Bmp_Banner`／`WixUI_Bmp_Dialog` 這兩個 Binary（會撞 LGHT0091）。x64、ARM64 兩種 MSI 都換。
 9. `check-msi.ps1` 加一項：MSI 的 `Binary` 表裡 `WixUI_Bmp_Banner`、`WixUI_Bmp_Dialog` 的內容和 repo 的兩個 BMP 逐位元組相同；不同就 FAIL。
 10. 自製安裝程式的介面不改（它不用 WiX 對話框）。
 
 ### 1.3 文件
 
-11. 把所有寫「ARM64 只出 MSI」「6 個 Windows 檔」「setup.exe 只有 x64」「點陣圖是 WixUIExtension 內建的」的地方 grep 出來一起改。至少：第 0 節列的檔；`windows/setup/Cargo.toml`、`windows/setup/src/main.rs`、`release.yml` 開頭的註解；`README.md`、`README.en.md`（ARM64「無 setup.exe」／「There is no setup.exe」）；`docs/spec/release-and-ci.md` 的「5 個安裝檔」「共 10 檔」（改成 6 個、12 檔）；`docs/spec/windows-tip.md` §6.2、`scripts/windows/build-msi.ps1` 開頭註解、`windows/installer/shanjie.wxs` 第 194–195 行附近說點陣圖來自 WixUIExtension 的註解。grep 字樣至少包含：`ARM64`、`arm64`、`setup.exe`、`無 setup`、`沒有 setup`、`no setup.exe`、`x64 only`、`只出 MSI`、`6 個`、`共 10 檔`、`5 個安裝檔`、`點陣圖`、`bitmap`、`WixUI_Bmp`，一律帶 `-- ':!eval/holdout'`。PR 說明列出 grep 指令與每一處的處置。
+11. 把所有寫「ARM64 只出 MSI」「6 個 Windows 檔」「setup.exe 只有 x64」「點陣圖是 WixUIExtension 內建的」的地方 grep 出來一起改。至少：第 0 節列的檔；`windows/setup/Cargo.toml`、`windows/setup/src/main.rs`、`release.yml` 開頭的註解；`README.md`、`README.en.md`（ARM64「無 setup.exe」／「There is no setup.exe」）；`docs/spec/release-and-ci.md` 的「5 個安裝檔」「共 10 檔」（改成 6 個、12 檔）；`docs/spec/windows-tip.md` §6.2、`scripts/windows/build-msi.ps1` 開頭註解、`windows/installer/shanjie.wxs` 第 194–195 行附近說點陣圖來自 WixUIExtension 的註解。grep 字樣至少包含：`ARM64`、`arm64`、`setup.exe`、`無 setup`、`沒有 setup`、`no setup.exe`、`x64 only`、`只出 MSI`、`6 個`、`共 10 檔`、`5 個安裝檔`、`點陣圖`、`bitmap`、`WixUI_Bmp`、`十八`、`eighteen`（CI 壞副本的份數，在 `ci.yml`、`release-and-ci.md`、`windows-tip.md`；加一份後跟著改），一律帶 `-- ':!eval/holdout'`。PR 說明列出 grep 指令與每一處的處置。
     - 歷史紀錄不改：`docs/releases/v1.0.0.md` 等已發佈版本的發版說明、`appcast.xml`、`site/updates.html` 裡 v1.0.0 與更早的各節。
 12. `docs/windows/install.md` 與 `site/install.html` 只改到事實正確（兩種架構都有 setup.exe、ARM64 使用者下載哪個）；圖文逐步教學是另一片，不在這裡重寫。
 
@@ -73,7 +73,10 @@
 3. **x64 不退步**（188 Win11 x64 VM）：x64 setup.exe 安裝、打「測試」、解除安裝照舊；`check-setup.ps1`、`check-msi.ps1` 兩種架構都過。
 4. **MSI 的圖**：x64 與 ARM64 的 MSI 直接開啟，歡迎頁、中間任一頁的橫幅、完成頁都是新圖（各截一張，兩種架構）；`check-msi.ps1` 的 Binary 比對過；故意換一個不同的 BMP 建 MSI，`check-msi.ps1` 會 FAIL（CI 的壞副本檢查加一份）。
 5. **靜態**：ARM64 setup.exe 的機器碼是 AA64、匯入只在白名單內；內嵌 MSI 的雜湊等於同一次建的 ARM64 MSI；`-Arch arm64` 配 x64 MSI 時 `build-msi.ps1 setup` 失敗。
-6. **發版流程**：main 上的 release 乾跑全綠，`build-windows` 量到恰好 8 個 Windows 檔、檔名照第 1.1 節；乾跑的 ARM64 setup.exe 在 Fusion VM 重走驗收 1。`publish` 的 8 檔驗證要到推下一個 tag 時才實際執行；合併前由第 1.1 節第 6 項的靜態測試把關（三種故意弄壞各做一次，Rust 測試都要失敗：從 `WIN_ASSETS` 拿掉 ARM64 setup.exe、把 `ASSETS` 改回手寫並漏掉它、只在 `sign-windows-feed` 段留下檔名範本）。
+6. **發版流程**，分兩段：
+   - (a) 合併前（PR head 上）：CI `windows-msi` 的 arm64 分片建出 setup 並通過 `check-setup.ps1 -Arch arm64`；第 1.1 節第 6 項的靜態測試通過，三種故意弄壞各做一次、Rust 測試都要失敗（從 `WIN_ASSETS` 拿掉 ARM64 setup.exe、把 `ASSETS` 改回手寫並漏掉它、只在 `sign-windows-feed` 段留下檔名範本）。
+   - (b) 合併後：main 上的 release 乾跑（`workflow_dispatch` 只在 main 跑）全綠，`build-windows` 量到恰好 8 個 Windows 檔、檔名照第 1.1 節；乾跑的 ARM64 setup.exe 在 Fusion VM 重走驗收 1。`publish` 的 8 檔驗證要到推下一個 tag 時才實際執行。
+   - 回退：(b) 通過前不推任何 `v*` tag。(b) 不過時，下一個 tag 之前在 main 上 revert 這個 PR 的 merge commit，或用後續 PR 修好並重跑 (b)。
 7. **安全審查**：第 8 節的 security-reviewer 發現在合併的 head 上都已處置。
 8. `windows/` 的 Rust 測試、`make test-rust` 中 Windows 相關的部分、CI 全綠；第 1.3 節的 grep 在合併的 head 上除了明寫排除的歷史檔以外沒有殘留的舊說法。
 
