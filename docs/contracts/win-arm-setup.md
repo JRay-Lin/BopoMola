@@ -104,7 +104,7 @@
 | F4 | P3 | 防呆沒限定只在 x64 安裝程式執行，維護程式會被擋 | 收：`cfg(target_arch = "x86_64")` 且 `mode == AppMode::Setup`，涵蓋所有非 quiet 動作 |
 | F5 | P3 | 被擋下時的結束碼沒定 | 收：回 1633 |
 | F6 | P3 | API 取法與判斷依據沒寫死 | 收：動態取得、只看 `pNativeMachine`、不用備援、純函式 |
-| F7 | P4 | 訊息框的文字來源與參數 | 收：常數加編譯時版本字串，`MB_OK | MB_ICONINFORMATION`、擁有者 NULL |
+| F7 | P4 | 訊息框的文字來源與參數 | 收：常數加編譯時版本字串，`MB_OK`＋`MB_ICONINFORMATION`、擁有者 NULL |
 | F8 | P4 | 暫存檔名依 `cfg` 決定會讓測試隨主機架構翻轉 | 收：純函式＋`compile_error!`，測試不依主機架構 |
 | 附帶 | P4 | `build-msi.ps1` 的產物路徑、`check-setup` 只靠流程恰好同一份 MSI | 收：第 1.1 節第 1、4 項 |
 
