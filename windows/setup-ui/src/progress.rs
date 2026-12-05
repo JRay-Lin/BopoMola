@@ -370,7 +370,8 @@ impl PageKind {
         }
     }
 
-    /// Esc: the page's cancel button, or the close path (which asks for confirmation mid-operation).
+    /// Esc: the page's cancel (or back) button; a single-button page (finish / close) presses that one button
+    /// (its primary); the progress page takes the close path (which asks for confirmation mid-operation).
     pub const fn esc_action(self) -> EscAction {
         match self {
             Self::WelcomeInstall | Self::WelcomeUpgrade | Self::UninstallConfirm => EscAction::Click(Role::Secondary),
@@ -387,6 +388,17 @@ impl PageKind {
             (_, Some(r @ (Role::Primary | Role::Secondary | Role::Tertiary | Role::Disclosure | Role::CopyError))) => Some(r),
             _ => Some(Role::Primary),
         }
+    }
+}
+
+/// Which control gets keyboard focus when the main window becomes active again (after being switched away from,
+/// or after a modal `MessageBoxW` it owns closes). Same rule as a dialog: the control that had focus when the window
+/// was deactivated, if it still exists and is visible and enabled; otherwise the page's initial focus. Generic over
+/// the control identity so `ui.rs` can use control ids (the error-code box has no `Role`).
+pub fn activation_focus<T>(saved: Option<T>, saved_usable: bool, initial: Option<T>) -> Option<T> {
+    match saved {
+        Some(s) if saved_usable => Some(s),
+        _ => initial,
     }
 }
 
@@ -437,6 +449,38 @@ mod tests {
         assert_eq!(u.enter_target(None), Some(Role::Primary));
         assert_eq!(PageKind::WelcomeInstall.enter_target(Some(Role::Disclosure)), Some(Role::Disclosure));
         assert_eq!(PageKind::Progress(OperationKind::Repair).enter_target(None), None);
+    }
+
+    #[test]
+    fn esc_per_page_is_pinned_individually() {
+        use OperationKind::*;
+        // Pages with a cancel / back button: Esc presses it, never the primary (action) button.
+        assert_eq!(PageKind::WelcomeInstall.esc_action(), EscAction::Click(Role::Secondary));
+        assert_eq!(PageKind::WelcomeUpgrade.esc_action(), EscAction::Click(Role::Secondary));
+        assert_ne!(PageKind::WelcomeUpgrade.esc_action(), EscAction::Click(Role::Primary));
+        assert_eq!(PageKind::WelcomeMaintain.esc_action(), EscAction::Click(Role::Tertiary));
+        assert_eq!(PageKind::UninstallConfirm.esc_action(), EscAction::Click(Role::Secondary));
+        // Single-button pages: Esc presses that one button (close / finish).
+        assert_eq!(PageKind::NewerInstalled.esc_action(), EscAction::Click(Role::Primary));
+        assert_eq!(PageKind::NotInstalled.esc_action(), EscAction::Click(Role::Primary));
+        for op in [Install, Upgrade, Repair, Uninstall] {
+            assert_eq!(PageKind::Finish(op).esc_action(), EscAction::Click(Role::Primary), "{op:?}");
+            assert_eq!(PageKind::Error(op).esc_action(), EscAction::Click(Role::Primary), "{op:?}");
+            assert_eq!(PageKind::Progress(op).esc_action(), EscAction::CloseWindow, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn activation_restores_saved_focus_only_when_usable() {
+        // Saved control still there: back to it, not to the page default.
+        assert_eq!(activation_focus(Some(107), true, Some(106)), Some(107));
+        // Saved control destroyed / hidden / disabled: page default.
+        assert_eq!(activation_focus(Some(107), false, Some(106)), Some(106));
+        // Nothing saved (first activation, focus was outside our controls): page default.
+        assert_eq!(activation_focus(None, false, Some(101)), Some(101));
+        // Progress page has no default: nothing to focus.
+        assert_eq!(activation_focus::<usize>(None, false, None), None);
+        assert_eq!(activation_focus(Some(1), false, None), None);
     }
 
     #[test]

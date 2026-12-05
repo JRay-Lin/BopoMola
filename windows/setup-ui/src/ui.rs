@@ -28,7 +28,7 @@ use crate::theme::{
 use crate::version::{self, InstallRelation, Version};
 use crate::AppMode;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
@@ -91,10 +91,12 @@ use windows_sys::Win32::UI::Controls::{
     CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT,
     NMCUSTOMDRAW, NM_CUSTOMDRAW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsChild, IsDialogMessageW, BM_CLICK, UISF_HIDEFOCUS, WM_KEYDOWN, WM_NOTIFY, WM_QUERYUISTATE,
-    WS_EX_CONTROLPARENT,
+    CallWindowProcW, IsChild, IsDialogMessageW, IsWindowVisible, BM_CLICK, DLGC_HASSETSEL, DLGC_WANTARROWS,
+    DLGC_WANTCHARS, GWLP_WNDPROC, UISF_HIDEACCEL, UISF_HIDEFOCUS, UIS_CLEAR, UIS_INITIALIZE, UIS_SET, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHANGEUISTATE, WM_GETDLGCODE, WM_KEYDOWN, WM_NOTIFY, WM_QUERYUISTATE, WM_UPDATEUISTATE,
+    WNDPROC, WS_EX_CONTROLPARENT,
 };
 
 /// `ODS_NOFOCUSRECT` (DRAWITEMSTRUCT.itemState): the keyboard-cue state says to hide the focus rectangle.
@@ -308,6 +310,9 @@ struct UiState {
     window_title: &'static str,
     /// Page kind the current controls were built for (to keep focus across same-page rebuilds).
     focus_kind: Option<PageKind>,
+    /// Control id that had keyboard focus when the window was last deactivated (restored on reactivation).
+    /// Cleared whenever the controls are rebuilt (page change), since the controls it names are gone.
+    saved_focus: Option<usize>,
 }
 
 impl UiState {
@@ -722,6 +727,110 @@ fn click_role(r: Role) -> bool {
     }
 }
 
+fn child_by_id(id: usize) -> Option<HWND> {
+    UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.children.iter().find(|&&(cid, _)| cid == id).map(|&(_, h)| h))
+    })
+}
+
+/// A plain top-level window (unlike a dialog, whose `DefDlgProc` does this) never initialises the keyboard-cue
+/// state, so every child starts with focus rectangles shown even after a mouse launch. `UIS_INITIALIZE` lets the
+/// system pick from the last input device and the "show keyboard cues" setting; Tab / Alt later clear
+/// `UISF_HIDEFOCUS` (`IsDialogMessageW` sends `WM_CHANGEUISTATE` to the window, `DefWindowProc` forwards it as
+/// `WM_UPDATEUISTATE` to every child, which repaints).
+fn init_ui_state(hwnd: HWND) {
+    // SAFETY: plain message to our own window; `MAKEWPARAM(UIS_INITIALIZE, 0)` = `UIS_INITIALIZE`.
+    unsafe { SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0) };
+}
+
+/// Controls created after `init_ui_state` (page changes) copy the window's current keyboard-cue state explicitly,
+/// so they never start with a different state than the controls already on screen.
+fn sync_ui_state(parent: HWND, child: HWND) {
+    // SAFETY: `parent` / `child` are live windows of this thread.
+    unsafe {
+        let st = SendMessageW(parent, WM_QUERYUISTATE, 0, 0) as u32;
+        for flag in [UISF_HIDEFOCUS, UISF_HIDEACCEL] {
+            let action = if st & flag != 0 { UIS_SET } else { UIS_CLEAR };
+            SendMessageW(child, WM_UPDATEUISTATE, (action | (flag << 16)) as usize, 0);
+        }
+    }
+}
+
+/// WM_ACTIVATE. Deactivation remembers which of our controls had focus; activation puts focus back on it (see
+/// `progress::activation_focus`), which also covers the first activation and a closed `MessageBoxW`. `DefWindowProc`
+/// would otherwise move focus to the window itself. True = handled (caller returns 0).
+fn handle_activate(hwnd: HWND, wparam: WPARAM) -> bool {
+    if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+        // SAFETY: plain focus query on the UI thread.
+        let f = unsafe { GetFocus() };
+        // SAFETY: `hwnd` is our live window.
+        let ours = !f.is_null() && unsafe { IsChild(hwnd, f) } != 0;
+        UI.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.saved_focus = if ours {
+                    st.children.iter().find(|&&(_, h)| h == f).map(|&(id, _)| id)
+                } else {
+                    None
+                };
+            }
+        });
+        return true;
+    }
+    if (wparam >> 16) & 0xFFFF != 0 {
+        return true; // activated while minimised: leave focus alone (as DefWindowProc does)
+    }
+    let Some((saved, initial)) = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|st| (st.saved_focus, st.page.kind().initial_focus().map(role_id)))
+    }) else {
+        return false;
+    };
+    // SAFETY: visibility / enabled queries on a live child.
+    let usable = saved
+        .and_then(child_by_id)
+        .is_some_and(|h| unsafe { IsWindowVisible(h) != 0 && IsWindowEnabled(h) != 0 });
+    match progress::activation_focus(saved, usable, initial).and_then(child_by_id) {
+        Some(h) => {
+            // SAFETY: focuses a live child of the main window; no UI RefCell borrow is held.
+            unsafe { SetFocus(h) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Original window procedure of the (single) error-code box, kept for `detail_edit_proc`.
+static DETAIL_EDIT_PREV_PROC: AtomicIsize = AtomicIsize::new(0);
+
+/// The read-only multi-line error-code box must not swallow Tab: otherwise a keyboard user who tabs into it to select
+/// the text cannot tab out again (the main window is not a dialog, so nothing handles the Tab the box keeps).
+/// Reporting only arrows / chars / select-all-on-focus lets `IsDialogMessageW` own Tab and Shift+Tab, while arrows
+/// still scroll the text and Tab focus still selects it all for copying. Everything else is the stock EDIT behaviour.
+unsafe extern "system" fn detail_edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_GETDLGCODE {
+        return (DLGC_HASSETSEL | DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT;
+    }
+    let prev = DETAIL_EDIT_PREV_PROC.load(Ordering::Acquire);
+    // SAFETY: `prev` is the EDIT class's own window procedure, stored before this one was installed.
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wparam, lparam) }
+}
+
+fn subclass_detail_edit(ed: HWND) {
+    if ed.is_null() {
+        return;
+    }
+    // SAFETY: subclasses a window of this thread; the original procedure is stored before the new one is installed
+    // (the UI thread dispatches no message in between).
+    unsafe {
+        let prev = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(ed, GWLP_WNDPROC);
+        DETAIL_EDIT_PREV_PROC.store(prev, Ordering::Release);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(ed, GWLP_WNDPROC, detail_edit_proc as *const () as isize);
+    }
+}
+
 /// Enter / Esc for the current page (see `PageKind::enter_target` / `esc_action`). True = key consumed.
 fn handle_page_key(vk: u16, hwnd: HWND) -> bool {
     let Some(kind) = UI.with(|cell| cell.borrow().as_ref().map(|st| st.page.kind())) else {
@@ -964,6 +1073,7 @@ fn rebuild_page_controls() {
                 ID_DETAIL_EDIT,
                 detail_font,
             );
+            subclass_detail_edit(ed);
             created.push((ID_DETAIL_EDIT, ed));
 
             let copy_label = if *copied { "已拷貝" } else { "拷貝錯誤代碼" };
@@ -993,8 +1103,12 @@ fn rebuild_page_controls() {
         _ => kind.initial_focus(),
     };
     let focus_h = focus_role.and_then(|r| created.iter().find(|&&(id, _)| id == role_id(r)).map(|&(_, h)| h));
+    for &(_, h) in &created {
+        sync_ui_state(hwnd, h);
+    }
     UI.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            st.saved_focus = None;
             st.children = created;
             st.progress_marquee = is_marquee;
             st.focus_kind = Some(kind);
@@ -1963,6 +2077,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             handle_dpi_changed(hwnd, new_dpi);
             0
         }
+        WM_ACTIVATE => {
+            if handle_activate(hwnd, wparam) {
+                0
+            } else {
+                // SAFETY: nothing to focus (e.g. the progress page): default handling.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_CLOSE => {
             handle_close(hwnd);
             0
@@ -2072,10 +2194,14 @@ pub fn run(cfg: UiConfig) -> i32 {
                 progress_marquee: false,
                 window_title: title_str,
                 focus_kind: None,
+                saved_focus: None,
             });
         });
 
+        init_ui_state(hwnd);
         rebuild_page_controls();
+        // Showing activates the window; `WM_ACTIVATE` then puts focus on the page's initial control (the
+        // `SetFocus` inside the rebuild above ran while the window was not yet active).
         ShowWindow(hwnd, SW_SHOW);
         let _ = EnableWindow(hwnd, 1);
 
