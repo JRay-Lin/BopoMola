@@ -450,6 +450,11 @@ pub struct SplitProbe {
     /// `lp_z` of a tail that is one unfinished unit: scoring the seen words and adding (`Scorer::split_total`); any other tail: the loop over the
     /// compatible words.
     pub score_ns: u64,
+    /// Plain-context `split_find` only (contract digits-plain-reuse §1 step 0; 0 elsewhere): the successors of the context walked by the filter
+    /// (`ctx.seen()`), how many of those `seen_lp` walks a chain for (a word with more than one reading), and the time of that filter alone.
+    pub walked: usize,
+    pub chain: usize,
+    pub walk_ns: u64,
     /// The tail as symbols (a closing Space as `_`).
     pub tail: String,
 }
@@ -532,7 +537,7 @@ impl Scorer<'_> {
         rec.bucket = self.idx.probe_first_bucket_len(units);
         if let Some(p) = self.split_unit(units) {
             let t0 = Instant::now();
-            let found = self.split_find(c, digit_ctx, p);
+            let found = self.split_find_probe(c, digit_ctx, p, rec);
             rec.scan_ns = t0.elapsed().as_nanos() as u64;
             rec.compat = found.as_ref().map_or(0, Found::scored);
             let t1 = Instant::now();
@@ -553,6 +558,29 @@ impl Scorer<'_> {
         }
         rec.score_ns = t1.elapsed().as_nanos() as u64;
         if tot > 0.0 { tot.log10() } else { f64::NEG_INFINITY }
+    }
+
+    /// `split_find` with the plain-context walk counted and timed into `rec` (feature `pred-probe`): the same filter as `split_find`'s, so the same
+    /// `Found`; the chain count is a second, untimed pass so it does not stretch `walk_ns`.
+    #[cfg(feature = "pred-probe")]
+    fn split_find_probe(&self, c: &str, digit_ctx: bool, p: &[char], rec: &mut SplitProbe) -> Option<Found<'_>> {
+        if digit_ctx {
+            return self.split_find(c, digit_ctx, p);
+        }
+        let prof = (self.cfg.profile == Some(Profile::Formal)) as usize;
+        let sums = self.idx.prefix_sums(p, prof)?;
+        let pid = self.idx.pid(p)?;
+        let ctx = self.lm.plain_ctx(self.lm.context_of(c));
+        let t = Instant::now();
+        let seen: Vec<(u32, u32, f64)> = ctx.seen().filter_map(|(wid, k)| self.idx.seen_lp(wid, p, pid).map(|lp| (wid, k, lp))).collect();
+        rec.walk_ns = t.elapsed().as_nanos() as u64;
+        let (mut walked, mut chain) = (0, 0);
+        for (wid, _) in ctx.seen() {
+            walked += 1;
+            chain += usize::from(self.idx.probe_seen_walks_chain(wid));
+        }
+        (rec.walked, rec.chain) = (walked, chain);
+        Some(Found::Plain { sums, ctx, seen })
     }
 
     /// lpD (docs/spec/english-mixed.md §7.3): 0 with no digit key; else log P(D | C) + log P_len(d | ended) + the log P_ch of the first d keys, in key order.
@@ -1315,6 +1343,12 @@ mod lpz_tests {
                             assert_eq!(rec.bucket, idx.probe_first_bucket_len(&u));
                             assert!(rec.compat < rec.bucket, "{c:?} {p} digit {digit}: {} seen words scored of a bucket of {}", rec.compat, rec.bucket);
                             assert_eq!(rec.digit_branch, digit);
+                            // Contract digits-plain-reuse step 0: the plain walk is counted (and only it), every seen word is walked.
+                            if digit {
+                                assert_eq!((rec.walked, rec.chain, rec.walk_ns), (0, 0, 0));
+                            } else {
+                                assert!(rec.chain <= rec.walked && rec.compat <= rec.walked, "{c:?} {p}");
+                            }
                         }
                     }
                 }
