@@ -58,7 +58,7 @@
 <p>整句打注音，善解每一鍵都在本機重新選出整句；組字區的字都還能改，按 Enter 才送出。</p>
 <ul>
 <li>鍵盤：標準與倚天（v0.1.0），在善解的選單裡切換。</li>
-<li><kbd>Enter</kbd> 送出整句；<kbd>Shift</kbd><kbd>Enter</kbd> 送出後再換行。只打了注音、還沒選字時按 Enter，照畫面上顯示的送出（v0.4.0）。</li>
+<li><kbd>Enter</kbd> 送出整句。Mac 按鍵習慣下，<kbd>Shift</kbd><kbd>Enter</kbd> 送出後再換行，只打注音還沒選字時按 <kbd>Enter</kbd> 照畫面上顯示的送出（v0.4.0）；Windows 預設微軟注音習慣下，<kbd>Shift</kbd><kbd>Enter</kbd> 照原樣送出組字不換行，未完成音節時按 <kbd>Enter</kbd> 不動作（音節留著）。</li>
 <li>音節還沒打完時，<kbd>Backspace</kbd> 逐個刪注音符號；打完的字一次刪一個（v0.2.1）。<kbd>Esc</kbd> 清空組字區。</li>
 <li>組字區是空的時候按聲調鍵，打出聲調符號（v0.2.0）。</li>
 <li>組字區最多留 128 個單位才把前段送出（v0.6.0，之前是 40）。</li>
@@ -66,33 +66,34 @@
 </ul>
 
 <h2 id="candidates">候選窗</h2>
-<p>組字區有字時，按空白鍵或 <kbd>↓</kbd> 開候選窗，改選游標所在的那一段。改選之後，其他已經顯示的字固定不動（v0.5.0）。</p>
+<p>組字區有字時，按 <kbd>↓</kbd> 開候選窗（Mac 按鍵習慣下空白鍵也可以；Windows 預設微軟注音習慣下空白鍵是在組字裡插入空白），改選游標所在的那一段。改選之後，其他已經顯示的字固定不動（v0.5.0）。</p>
 <div class="table">
 <table>
-<thead><tr><th>按鍵</th><th>橫排（預設）</th><th>直排</th></tr></thead>
+<thead><tr><th>按鍵</th><th>Mac 橫排（預設）</th><th>Mac 直排</th><th>Windows 直排（預設微軟注音習慣）</th></tr></thead>
 <tbody>
-<tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>選這一列的第幾個</td><td>選看得到的第幾個</td></tr>
-<tr><td><kbd>↓</kbd></td><td>往下疊出更多候選列，每列 9 個（v0.2.0）</td><td>下一個</td></tr>
-<tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>上一個、下一個</td><td>上一個、下一個</td></tr>
-<tr><td>空白鍵</td><td>下一頁</td><td>下一個</td></tr>
-<tr><td><kbd>Enter</kbd></td><td colspan="2">選目前反白的</td></tr>
-<tr><td><kbd>Esc</kbd>、<kbd>Backspace</kbd></td><td colspan="2">關閉候選窗，組字區不變</td></tr>
-<tr><td><kbd>⌘</kbd><kbd>⌫</kbd></td><td colspan="2">忘記反白的詞（選字記憶），窗保持開著</td></tr>
+<tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>選這一列的第幾個</td><td>選看得到的第幾個</td><td>選這一頁的第幾個</td></tr>
+<tr><td><kbd>↓</kbd></td><td>往下疊出更多候選列，每列 9 個（v0.2.0）</td><td>下一個</td><td>下一個</td></tr>
+<tr><td><kbd>↑</kbd></td><td>上一個</td><td>上一個（第一個時不動）</td><td>上一個（在第一項時循環跳到最後一頁最後一項）</td></tr>
+<tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>上一個、下一個</td><td>上一個、下一個</td><td><kbd>→</kbd> 候選超過 9 個時展開成三欄（同 <kbd>Tab</kbd>、<kbd>Shift</kbd>+<kbd>Tab</kbd>）</td></tr>
+<tr><td>空白鍵</td><td>下一頁</td><td>下一個</td><td>翻整頁並選第一項（同 <kbd>Page Down</kbd>；<kbd>Page Up</kbd> 往前翻並循環）</td></tr>
+<tr><td><kbd>Enter</kbd></td><td colspan="3">選目前反白的</td></tr>
+<tr><td><kbd>Esc</kbd>、<kbd>Backspace</kbd></td><td colspan="2">關閉候選窗，組字區不變</td><td><kbd>Esc</kbd> 或 <kbd>Shift</kbd>+<kbd>Enter</kbd> 關閉候選窗，組字區不變（<kbd>Backspace</kbd> 不動作）</td></tr>
+<tr><td><kbd>⌘</kbd><kbd>⌫</kbd></td><td colspan="2">忘記反白的詞（選字記憶），窗保持開著（僅 macOS）</td><td>無（請至設定程式「選字記憶」頁全部清除）</td></tr>
 </tbody>
 </table>
 </div>
 <ul>
-<li>方向：設定視窗的「候選窗方向」選橫排或直排（v0.4.0），直排的按鍵照蘋果注音的直排。</li>
-<li>候選窗跟著 App 的深淺色（v0.3.0）；玻璃的深淺在設定視窗調。</li>
+<li>方向：設定視窗的「候選窗方向」可選橫排或直排（v0.4.0）。macOS 預設橫排、直排按鍵照蘋果注音；Windows 預設直排（照微軟注音整頁直排，設成 Mac 按鍵習慣後照 Mac 規則）。</li>
+<li>候選窗跟著系統／App 的深淺色（v0.3.0）；macOS 可在設定視窗調整玻璃透明度（Windows 版沒有毛玻璃透明度設定）。</li>
 </ul>
 
 <h2 id="punctuation">標點</h2>
 <ul>
-<li>標點留在組字區、和字一起送出；游標左邊是標點時開候選窗，列出同類的標點，附上和蘋果相同的名稱（v0.1.0、v0.2.0）。</li>
-<li><code>[</code>、<code>]</code>、<code>\</code>、<code>`</code> 不按 Shift 也打出標點，標準鍵盤的 <code>'</code>、<code>=</code> 也是（比照蘋果注音；倚天鍵盤這兩個鍵是注音）。</li>
-<li>標點排列（v1.0.0 起，預設「macOS 注音」，設定 → 一般 → 鍵盤）：選「小麥注音」後，<code>'</code> 打「、」、<kbd>Shift</kbd>＋<code>'</code> 打「；」、<code>\</code> 打「＼」，<kbd>Shift</kbd>＋<code>2</code>～<code>8</code> 打全形的 ＠＃＄％︿＆＊；其他鍵不變，改了馬上生效。</li>
-<li>部分符號使用半形（v1.0.0 起，預設關閉，設定 → 一般 → 鍵盤）：開啟後，勾選的符號鍵（預設 14 個程式／指令常用鍵如 <code>~</code>、<code>!</code>、<code>_</code>、<code>+</code>、<code>=</code>、<code>|</code> 等，其餘可在「自訂半形符號」勾選；倚天排列的 <code>'</code> 與 <code>=</code> 維持注音）直接送出半形並留在組字區，中英混打關著也有效；全形仍可用 <kbd>Option</kbd> 組合鍵或按 <kbd>↓</kbd> 選取。</li>
-<li><kbd>Option</kbd> 加符號鍵照蘋果注音打出全形字與中文標點（v0.9.0 起）：中文模式下 <kbd>Option</kbd>＋<kbd>;</kbd> 是「；」、<kbd>Option</kbd>＋<kbd>Shift</kbd>＋<kbd>;</kbd> 是「：」，<kbd>Option</kbd>＋<kbd>,</kbd> 是「，」、<kbd>Option</kbd>＋<kbd>[</kbd> 是「「」、<kbd>Option</kbd>＋<kbd>\</kbd> 是「、」，數字與字母出全形。組字區有字時照樣插入；有還沒打完的音節時這一鍵不作用。英數模式出一般的半形字。</li>
+<li>標點留在組字區、和字一起送出。Mac 按鍵習慣下，游標左邊是標點時開候選窗，列出同類標點（macOS 附和蘋果相同的名稱，Windows 使用內建標點表）；Windows 預設微軟注音習慣不展開標點候選表。</li>
+<li>Mac 按鍵習慣下，<code>[</code>、<code>]</code>、<code>\</code>、<code>`</code> 不按 Shift 也打出全形標點，標準鍵盤的 <code>'</code>、<code>=</code> 也是（比照蘋果注音；倚天鍵盤這兩個鍵是注音）。Windows 預設微軟注音習慣下，單按與 <kbd>Shift</kbd> 加符號鍵一律送出半形 ASCII（倚天 <code>'</code>、<code>=</code> 維持注音），全形標點改用 <kbd>Ctrl</kbd>＋<code>,</code>（，）、<code>.</code>（。）、<code>;</code>（；）、<code>'</code>（、）、<code>[</code>（【）、<code>]</code>（】）。</li>
+<li>標點排列（v1.0.0 起，預設「macOS 注音」，設定 → 一般 → 鍵盤；僅在 Mac 按鍵習慣下生效，Windows 預設微軟習慣無作用）：選「小麥注音」後，<code>'</code> 打「、」、<kbd>Shift</kbd>＋<code>'</code> 打「；」、<code>\</code> 打「＼」，<kbd>Shift</kbd>＋<code>2</code>～<code>8</code> 打全形的 ＠＃＄％︿＆＊；其他鍵不變，改了馬上生效。</li>
+<li>部分符號使用半形（v1.0.0 起，預設關閉，設定 → 一般 → 鍵盤；僅在 Mac 按鍵習慣下生效）：開啟後，勾選的符號鍵（預設 14 個程式／指令常用鍵如 <code>~</code>、<code>!</code>、<code>_</code>、<code>+</code>、<code>=</code>、<code>|</code> 等，其餘可在「自訂半形符號」勾選；倚天排列的 <code>'</code> 與 <code>=</code> 維持注音）直接送出半形並留在組字區，中英混打關著也有效；全形仍可用 macOS <kbd>Option</kbd> 組合鍵或按 <kbd>↓</kbd> 選取。</li>
+<li>macOS：<kbd>Option</kbd> 加符號鍵照蘋果注音打出全形字與中文標點（v0.9.0 起；Windows 無 <kbd>Option</kbd> 組合鍵）：中文模式下 <kbd>Option</kbd>＋<kbd>;</kbd> 是「；」、<kbd>Option</kbd>＋<kbd>Shift</kbd>＋<kbd>;</kbd> 是「：」，<kbd>Option</kbd>＋<kbd>,</kbd> 是「，」、<kbd>Option</kbd>＋<kbd>[</kbd> 是「「」、<kbd>Option</kbd>＋<kbd>\</kbd> 是「、」，數字與字母出全形。組字區有字時照樣插入；有還沒打完的音節時這一鍵不作用。英數模式出一般的半形字。</li>
 </ul>
 
 <h2 id="prediction">即時預測</h2>
@@ -132,7 +133,7 @@
 <li>只從候選窗的改選與預測列的選取學習，依前文分開記；單字只在前文完全相同時套用（v0.2.0、v0.3.0）。</li>
 <li>句首學到的詞要後面接的音相同才加分，單字只在緊接兩個漢字的前文後面記（v0.4.2）；v0.7.0 起，在句首改選的單一個字也會記住，語意校正開著時，下次在句首、後面接同樣的音，它比較容易被選上。</li>
 <li>逐字改選拼出的 2–4 字詞學成新詞，下次直接打得出來（v0.5.0）。</li>
-<li>在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞；選單的「清除選字記憶…」全部刪掉，刪之前會先確認。</li>
+<li>忘記與清除：macOS 在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞，輸入選單的「清除選字記憶…」可全部刪掉（刪之前會先確認）；Windows 版無單詞忘記快捷鍵，可在設定程式的「選字記憶」頁全部清除。</li>
 <li>密碼欄與安全輸入時停止學習。學習檔放在哪、裡面有什麼，見<a href="/privacy#learning">隱私與資料</a>。</li>
 </ul>
 
@@ -181,8 +182,8 @@
 
 <h2 id="update">更新</h2>
 <ul>
-<li>「自動檢查更新」：每天最多連線一次，到 GitHub 讀取有沒有新版本；有新版本時，設定 → 關於與輸入選單會顯示，按下才更新。</li>
-<li>「有新版本時通知我」（macOS v0.8.0 起，設定 → 關於，預設開；要先開著「自動檢查更新」）：有新版本時發一則系統通知，每天最多一則，直到更新；點了就開始更新，和輸入選單的「有新版本 X，按此更新…」一樣。第一次會由系統詢問是否允許通知；系統設定裡關了通知時，關於頁會提示並附「打開通知設定」。Windows 版不會在背景自動下載或安裝，新版請到 GitHub Releases 下載新的安裝檔執行。</li>
+<li>「自動檢查更新」（macOS 與 Windows 預設皆開，設定 → 關於）：每天最多連線一次，到 GitHub 讀取有沒有新版本；有新版本時於設定 → 關於（macOS 亦於輸入選單）顯示。</li>
+<li>「有新版本時通知我」（設定 → 關於，預設開；要先開著「自動檢查更新」，macOS v0.8.0 起與 Windows v1.0.0 皆有）：有新版本時發送系統通知。macOS 點了就開始下載更新，第一次會由系統詢問是否允許通知（系統設定關了通知時，關於頁會提示並附「打開通知設定」）；Windows 不會在背景自動下載或安裝，點擊通知或「前往下載」會打開 GitHub Releases 頁面，由你自行下載新的安裝檔執行。</li>
 </ul>
 
 <p class="next"><a href="/faq">常見問題 →</a><a href="/how">怎麼選字 →</a></p>
