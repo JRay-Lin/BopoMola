@@ -78,10 +78,13 @@
 </ul>
 
 <h2 id="update-check">檢查更新的連線細節</h2>
-<p>設定→關於的「自動檢查更新」開著時（預設開），每天最多一次連到 GitHub（<code>raw.githubusercontent.com</code>）讀取更新清單 <code>appcast.xml</code>。GitHub 會看到你的 IP 位址與請求標頭：User-Agent 裡有善解與 Sparkle 的版本號，Accept-Language 是你系統的語言偏好（例如 <code>zh-TW</code>），其餘是一般的連線標頭。不送出任何輸入內容、選字記憶或其他系統資訊。</p>
+<h3>macOS 版</h3>
+<p>設定→關於的「自動檢查更新」開著時（預設開），每天最多一次以 GET 連到 GitHub（<code>raw.githubusercontent.com</code>）讀取更新清單 <code>appcast.xml</code>。GitHub 會看到你的 IP 位址與請求標頭：User-Agent 裡有善解與 Sparkle 的版本號，Accept-Language 是你系統的語言偏好（例如 <code>zh-TW</code>），其餘是一般的連線標頭。不送出任何輸入內容、選字記憶或其他系統資訊。</p>
 <p>自動檢查可以在設定→關於關掉；按「立即檢查」時一定會連線。按「更新到 X」時先再讀一次更新清單，然後從 GitHub Releases 下載新版（<code>github.com</code>，轉到 <code>release-assets.githubusercontent.com</code>）；更新檔由 EdDSA 簽章把關，安裝前驗證，簽章不符就不安裝。v0.5.0 起由不在沙盒裡、只會更新善解的「善解更新」下載與安裝。善解不會自己跳出視窗，也不會沒經過你按下就安裝。</p>
 
-<p>上述自動下載與 EdDSA 簽章更新為 macOS 版機制；Windows 版不會在背景自動下載或安裝，有新版時由使用者自行從 GitHub Releases 下載新的安裝檔更新。</p>
+<h3>Windows 版</h3>
+<p>設定 → 關於的「自動檢查更新」開著時（預設開），每天最多一次透過 WinHTTP 送出 GET 連線到 <code>https://raw.githubusercontent.com/Nanako0129/BopoMola/main/windows-update.txt</code>（不帶 cookie、不跟隨重導向、沒有額外自訂標頭），User-Agent 固定為 <code>Shanjie-Updater</code>；不送出任何輸入內容、選字記憶或其他系統資訊。自動檢查與系統通知皆可在設定 → 關於關掉；按「立即檢查更新」時會手動連線檢查。</p><!-- public-ok: 公開說明 Windows 更新程式實際送出的 User-Agent 2027-12-31 -->
+<p>抓回來的更新清單會先以內建的 Ed25519 公鑰驗證簽章，通過後才比對版本；發現新版本時只會在設定 → 關於顯示並發送系統通知，不會在背景下載或執行安裝檔，點擊通知或「前往下載」會打開瀏覽器前往 GitHub Releases 由你手動下載更新。</p>
 
 <h2 id="data">模型用了哪些資料</h2>
 <p>詞庫、詞包與模型的來源與授權都寫在<a href="/licenses">開源與授權</a>；出貨的模型不含任何私人對話。</p>
