@@ -208,6 +208,7 @@
 - 作用：詞庫裡已經有、模型也看過，卻輸給同讀音字串的詞（學校縮寫：屏大→坪大、世新→是新），在詞庫裡加分沒有用（模型看過的詞照模型封頂，§2.2）。這張表指定（讀音, 詞），解碼器在路徑用到它時直接在路徑分數上加一個固定的值。
 - **檔案**：`data/lexicon/word-boost.tsv`，選用。四欄以 Tab 分隔：`詞<TAB>讀音<TAB>層<TAB>備註`；讀音的音節以一個空白分隔；層是 `base`（基底或 `overlay-add.tsv` 的詞）或 `school-list`（名單層標籤 `school-list` 的列）；`#` 開頭與空行略過。只收學校縮寫；不收詞包的詞，名單層只收 `school-list` 列。CC0，隨 App 與 Windows 安裝檔內附。
 - **缺檔**：這一項關閉，解碼與所有輸出和沒有這個功能逐位元組相同，不回錯誤。
+- **詞包加分表**（`data/packs/<詞包>-boost.tsv`，詞包名稱是詞包檔 `<詞包>-add.tsv` 去掉 `-add.tsv`；目前的詞包位元是醫學 32、法律 64，`docs/spec/lexicon-and-packs.md` §4.1）：每個詞包可以帶自己的一張表，**只在那個詞包位元開著時讀、生效**；格式與檢查同 `word-boost.tsv`，差別三點：層欄只能是 `base`（`school-list` 是載入失敗）；同一個（讀音, 詞）在這張表與 `word-boost.tsv` 或較早讀的詞包加分表出現是載入失敗（詞包依 `PACK_FILES` 的順序）；缺檔是「這個詞包沒有加分表」，不是錯誤，沒有 `word-boost.tsv` 時詞包加分表照樣生效。用途：詞包不能重收詞庫已有的（讀音, 詞）（同一個（讀音, 詞）重複會載入失敗），詞庫已有卻輸給同讀音一般詞的領域詞改放這裡。載入失敗的錯誤指出那張表的檔名與列號；`new_packs`、`new_shared` 載入失敗回 3，殼的退回（`docs/spec/lexicon-and-packs.md` §4.3）把壞的加分表當成那個詞包的檔壞了。詞包位元關掉時不讀它，解碼與所有輸出和沒有這張表逐位元組相同。
 - **檢查**（`engine::load_word_boost`，引擎建立、評測 CLI 都走這個函式）：檔案在時，下列任何一種都是載入失敗（建立引擎回 `LoadFailed`，C ABI 回傳 3），錯誤訊息指出列號：
   - 不是四欄、詞不是純漢字、讀音有空的音節（連續空白、開頭或結尾的空白）或用 `-` 相接、字數不等於音節數；
   - 層欄不是 `base` 或 `school-list`；
@@ -225,9 +226,9 @@
   - 傳給語意校正的 n-gram 分數 `ng` 與 τ 閘門：含（`ng` 就是解碼器的路徑分數，`docs/spec/semantic-rerank.md` §1）。
   - 中英混合詞的邊（§4.7）：S 是同一次解碼裡一般路徑的分數，含那條路徑自己用到的加分；邊上不另外加。
   - 不含：使用者固定的詞（改選後的詞不經光束，它的 δ 只有降權）、預測列、數字層（`CappedLexicon::readings()` 不變）、英文與注音的比較、候選窗（只照詞庫順序，和降權、前文重現項相同）、沒有語言模型的引擎（`decode_beam`）。
-- **讀檔時機**：建立引擎時讀一次（`Engine::new*`）；`new_shared` 再讀一次（`docs/spec/c-abi.md` §5.4：檔案的位元組和來源引擎讀到的相同時沿用它檢查過的表，不同就重新檢查）；`load_lm` 不再讀，把建立時讀到的表交給封頂後的詞庫。
+- **讀檔時機**：建立引擎時讀一次（`Engine::new*`；`engine::load_word_boosts` 讀 `word-boost.tsv` 與遮罩內詞包的加分表，合成一張交給解碼器，兩者各自檢查，每張詞包加分表各逐行讀一次 `mcbpmf-data.txt` 與 `overlay-add.tsv`，約 45 ms）；`new_shared` 再讀一次（`docs/spec/c-abi.md` §5.4：`word-boost.tsv` 的位元組和來源引擎讀到的相同時沿用它檢查過的表，不同就重新檢查；共用部分只存 `word-boost.tsv` 的表，詞包加分表依新引擎自己的遮罩每次重讀、重新合成，所以從開著醫學切到關掉時新引擎不帶醫學的列）；`load_lm` 不再讀，把建立時讀到的表交給封頂後的詞庫。
 - **常數**：`WORD_BOOST` 是 `core/src/lm.rs` 的具名常數，一個值，聊天與書面、三檔語意校正強度、語意校正開或關都一樣，沒有使用者開關，不在 `shanjie.h`。選法：格點 {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0}，在學校檢查集（`eval/dev/names/schools.txt`）這張表與重排保護詞處理的列上、出貨的聊天設定，取第一名打出最多的值（同數取最小）：2.0（22 列中 10 列；不加分 4 列；同一個值只開 n-gram 17 列，其餘被語意校正與常談換成常用詞）。
-- **評測開關**：評測 CLI 與重播的 `--no-word-boost` 關掉這一項（輸出等於缺檔）；`--word-boost V`（V > 0）換掉 `WORD_BOOST`，選值的格點用它跑、不重編；引擎端是 `Engine::set_word_boost(on, value)`（只有 Rust API，不在 `shanjie.h`，換世代號）。摘要行標記見 §9。
+- **評測開關**：評測 CLI 與重播的 `--no-word-boost` 關掉這一項（含詞包加分表；輸出等於缺檔）；`--word-boost V`（V > 0，前提是至少載入一張加分表）換掉 `WORD_BOOST`（含詞包加分表），選值的格點用它跑、不重編；引擎端是 `Engine::set_word_boost(on, value)`（只有 Rust API，不在 `shanjie.h`，換世代號）。摘要行標記見 §9。
 - Python 參考實作不實作這一項（§9）；和 Python 逐位元組比較的 golden 帶 `--no-word-boost`。
 
 ## 5. 讀音項
@@ -453,8 +454,8 @@
 
 - `reference/proto/lm.py`、`trigram.py`、`ime.py` 實作 bigram、詞類、KN、trigram、異體排序表（`ime.py` 的 `load_variant_order`、`lm.py` 的 `cap_overlay`）、降權表（`load_demote`）、詞包詞當未知詞與前後同樣的合併規則，與 Rust 逐位元組相同；`fuzzy_ref.py` 是容錯表的對照。Python **不實作**讀音項、指定詞加分（§4.8）、模糊輸入的解碼、學習。golden 由 Python 產生、Rust 比對。
 - 評測 CLI `shanjie-eval --lm MODEL --profile chat|formal`：預設載入 `classes.sjc`、旁邊的 `kn.sjkn` 與該設定自己的 trigram 表；旗標 `--context`（用每列前文定出第一個詞的歷史，摘要行設定欄寫成 `lm-chat+ctx`／`lm-formal+ctx`）、`--no-demote`、`--no-classes`、`--no-kn`、`--no-tri`、`--no-reading-decode`、`--no-word-boost`、`--word-boost`（§4.8）、`--no-recur`、`--no-pool-recur`、`--pool-mask-diff`、`--fuzzy`、`--fuzzy-delta-sound`、`--no-tone3`、`--tone3-delta`、`--neutral-delta`（§6.6）、`--unseen-ceiling`（§2.2）、`--packs`、`--rowstats`、`--dump`、`--picks`（每列送出的句子與它的名次），以及語意校正的 `--tinylm`、`--tinylm-paired`（`docs/spec/semantic-rerank.md` §4.6、§10）。
-- 摘要行標記一覽：`+recur`（有 `--context` 且沒有 `--no-recur`，緊接在 `+ctx` 之後；有 `--tinylm` 而且沒有 `--no-pool-recur` 時是 `+recur+pr`，`docs/spec/semantic-rerank.md` §3.1.1）、`-nodemote`、`-noclasses`、`+kn:<sha8>:θ<θ>:β<β>`、`+tri:<sha8>`、`+fz:<flags>[:d<δ>]`、`+rd+rx:<sha8>+rm+rn`、`+wb:<sha8>[:b<V>]`（讀到 `word-boost.tsv` 而且沒有 `--no-word-boost` 時，緊接在讀音項標記之後；`<sha8>` 是那個檔 SHA-256 的前 8 碼，`:b<V>` 只在值不等於 `WORD_BOOST` 時出現，`<V>` 為 Rust `f64` `Display` 寫法；§4.8）、`+uc:<K>`（有 `--unseen-ceiling K` 時，在讀音項標記與 `+wb` 之後、`+t3c` 之前；`<K>` 為 Rust `f64` `Display` 寫法；§2.2）、`+t3c[:d<δ>][:n<δ>]`（三聲變調與口語變調開著時，在讀音項標記與 `+uc` 之後；§6.6）。
-- 重播程式（`shanjie-replay`）走引擎的 `load_lm`（三聲變調與口語變調照引擎預設開，`--no-tone3` 關），標記與模型列同 CLI（`+recur` 在讀音項標記之前，有小模型時是 `+recur+pr`，`--no-pool-recur` 時只有 `+recur`，`--no-recur` 時都沒有；`+wb:<sha8>[:b<V>]` 同 CLI，在讀音項標記之後、`+t3c` 之前，`--no-word-boost` 時沒有），另列出實際載入的每個模型檔。
+- 摘要行標記一覽：`+recur`（有 `--context` 且沒有 `--no-recur`，緊接在 `+ctx` 之後；有 `--tinylm` 而且沒有 `--no-pool-recur` 時是 `+recur+pr`，`docs/spec/semantic-rerank.md` §3.1.1）、`-nodemote`、`-noclasses`、`+kn:<sha8>:θ<θ>:β<β>`、`+tri:<sha8>`、`+fz:<flags>[:d<δ>]`、`+rd+rx:<sha8>+rm+rn`、`+wb:<sha8>[:b<V>]`（讀到 `word-boost.tsv` 而且沒有 `--no-word-boost` 時，緊接在讀音項標記之後；`<sha8>` 是那個檔 SHA-256 的前 8 碼，`:b<V>` 只在值不等於 `WORD_BOOST` 時出現，`<V>` 為 Rust `f64` `Display` 寫法；§4.8）、`+pb:<詞包>:<sha8>`（載入了詞包加分表時，依 `PACK_FILES` 的順序每張一段，接在 `+wb…` 之後，`word-boost.tsv` 不在時在同一個位置；`<詞包>` 是 CLI 的詞包名稱，`<sha8>` 是那張表 SHA-256 的前 8 碼；`:b<V>` 接在這一串標記的第一段後面，所以有 `word-boost.tsv` 時照舊是 `+wb:<sha8>:b<V>+pb:…`；沒有載入任何詞包加分表時整段不出現，標記一字不變；§4.8）、`+uc:<K>`（有 `--unseen-ceiling K` 時，在讀音項標記與 `+wb` 之後、`+t3c` 之前；`<K>` 為 Rust `f64` `Display` 寫法；§2.2）、`+t3c[:d<δ>][:n<δ>]`（三聲變調與口語變調開著時，在讀音項標記與 `+uc` 之後；§6.6）。
+- 重播程式（`shanjie-replay`）走引擎的 `load_lm`（三聲變調與口語變調照引擎預設開，`--no-tone3` 關），標記與模型列同 CLI（`+recur` 在讀音項標記之前，有小模型時是 `+recur+pr`，`--no-pool-recur` 時只有 `+recur`，`--no-recur` 時都沒有；`+wb:<sha8>[:b<V>]` 與 `+pb:…` 同 CLI，在讀音項標記之後、`+t3c` 之前，`--no-word-boost` 時沒有），另列出實際載入的每個模型檔。
 
 ## 10. 驗證
 

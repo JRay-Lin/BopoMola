@@ -160,7 +160,7 @@ fn window_first(packs: Option<(&Path, u32)>, syls: &[&str]) -> Vec<String> {
 #[test]
 fn the_it_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_IT, 4);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL);
     let syls = ["ㄊㄨˊ", "ㄒㄧㄤˋ", "ㄕㄥ", "ㄔㄥˊ"];
     let (both, none) = (tempdir("it-both", Some(PACK)), tempdir("it-none", None));
     std::fs::write(both.join("it-add.tsv"), IT_PACK).unwrap();
@@ -187,7 +187,7 @@ const BEAUTY_PACK: &str = "ㄅㄧˋ-ㄌㄧˇ-ㄐㄧㄥ-ㄏㄨㄚˊ\t碧莉菁華
 #[test]
 fn the_beauty_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_BEAUTY, 16);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL);
     let syls = ["ㄅㄧˋ", "ㄌㄧˇ", "ㄐㄧㄥ", "ㄏㄨㄚˊ"];
     let (both, none) = (tempdir("beauty-both", Some(PACK)), tempdir("beauty-none", None));
     std::fs::write(both.join("beauty-add.tsv"), BEAUTY_PACK).unwrap();
@@ -207,6 +207,50 @@ fn the_beauty_pack_has_its_own_bit_and_file() {
     }
 }
 
+/// docs/spec/lexicon-and-packs.md §4.1: the medical pack is bit 5 (`PACK_MEDICAL`, 32) and the legal pack bit 6 (`PACK_LEGAL`, 64); they read `medical-add.tsv` and
+/// `legal-add.tsv`, appended after the beauty pack in that order. Each has its own bit and file, off (bit clear, or no file) is the engine without it (every output
+/// of `run`-style typing, both profiles), and each sits beside the others. The fixture rows are made-up words the base lexicon cannot spell (fixtures, so the test
+/// does not depend on a shipped pack file), scored like the IT row.
+const MEDICAL_PACK: &str = "ㄒㄧㄣ-ㄍㄨㄢˇ-ㄔㄠ-ㄕㄥ\t心管超聲\t-6.60980192\tmedical\n";
+const LEGAL_PACK: &str = "ㄑㄩㄢˊ-ㄈㄚˇ-ㄩㄢˋ-ㄉㄧㄢˇ\t權法院典\t-6.60980192\tlegal\n";
+
+#[test]
+fn the_medical_and_legal_packs_have_their_own_bits_and_files() {
+    assert_eq!((PACK_MEDICAL, PACK_LEGAL), (32, 64));
+    assert_eq!(PACK_FILES[5], (PACK_MEDICAL, "medical-add.tsv"));
+    assert_eq!(PACK_FILES[6], (PACK_LEGAL, "legal-add.tsv"));
+    assert_eq!(PACK_FILES.len(), 7);
+    let m_syls = ["ㄒㄧㄣ", "ㄍㄨㄢˇ", "ㄔㄠ", "ㄕㄥ"];
+    let l_syls = ["ㄑㄩㄢˊ", "ㄈㄚˇ", "ㄩㄢˋ", "ㄉㄧㄢˇ"];
+    let (both, none) = (tempdir("ml-both", Some(PACK)), tempdir("ml-none", None));
+    std::fs::write(both.join("medical-add.tsv"), MEDICAL_PACK).unwrap();
+    std::fs::write(both.join("legal-add.tsv"), LEGAL_PACK).unwrap();
+    std::fs::write(both.join("it-add.tsv"), IT_PACK).unwrap();
+    let (m_plain, l_plain) = (window_first(None, &m_syls), window_first(None, &l_syls));
+    assert!(m_plain.iter().all(|w| w != "心管超聲") && l_plain.iter().all(|w| w != "權法院典"), "a fixture word is already the first candidate without its pack: {m_plain:?} {l_plain:?}");
+    // Bit clear with the files present, and the bit set with no file: both are the engine without the pack.
+    let not_ml = PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY;
+    assert_eq!(window_first(Some((&both, not_ml)), &m_syls), m_plain, "medical-add.tsv was read without the medical bit");
+    assert_eq!(window_first(Some((&both, not_ml)), &l_syls), l_plain, "legal-add.tsv was read without the legal bit");
+    assert_eq!(window_first(Some((&both, PACK_LEGAL)), &m_syls), m_plain, "medical-add.tsv was read with the legal bit");
+    assert_eq!(window_first(Some((&both, PACK_MEDICAL)), &l_syls), l_plain, "legal-add.tsv was read with the medical bit");
+    assert_eq!(window_first(Some((&none, PACK_MEDICAL)), &m_syls), m_plain, "a missing medical-add.tsv changes the engine");
+    assert_eq!(window_first(Some((&none, PACK_LEGAL)), &l_syls), l_plain, "a missing legal-add.tsv changes the engine");
+    // On: each bit gives its word (chat and formal), alone and with the other packs.
+    assert_eq!(window_first(Some((&both, PACK_MEDICAL)), &m_syls), vec!["心管超聲"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_LEGAL)), &l_syls), vec!["權法院典"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_ALL)), &m_syls), vec!["心管超聲"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_ALL)), &l_syls), vec!["權法院典"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_ALL)), &["ㄊㄨˊ", "ㄒㄧㄤˋ", "ㄕㄥ", "ㄔㄥˊ"]), vec!["圖像生成"; 2], "the IT pack's word beside them");
+    // Whole outputs (every key, the window, the prediction row, both profiles): a missing file with the bit set, or the bit clear, is the engine without the pack.
+    let (plain, without) = (run(None), tempdir_files("ml-without", &[("acg-add.tsv", PACK), ("it-add.tsv", IT_PACK)]));
+    assert!(run(Some((&none, PACK_MEDICAL | PACK_LEGAL))) == plain, "missing medical and legal files change the engine");
+    assert!(run(Some((&both, not_ml))) == run(Some((&without, not_ml))), "medical-add.tsv or legal-add.tsv was read with their bits clear");
+    for d in [both, none, without] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// docs/spec/lexicon-and-packs.md §4.1, §9.3: the meme pack is bit 3 (`PACK_MEME`, value 8) and reads `meme-add.tsv`, appended after the IT pack and before the beauty pack.
 /// Same checks as the beauty pack: its own bit and file, off (bit clear, or no file) is the engine without it, and it sits beside the others.
 /// The fixture row is a made-up word the base lexicon cannot spell (a fixture, so the test does not depend on the generated data/packs/meme-add.tsv), scored like the IT row.
@@ -215,7 +259,7 @@ const MEME_PACK: &str = "ㄇㄧˊ-ㄧㄣ-ㄍㄨㄥˇ-ㄕˋ\t迷因公式\t-6.609
 #[test]
 fn the_meme_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_MEME, 8);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL);
     // read in bit order: the meme pack after the IT pack and before the beauty pack (docs/spec/lexicon-and-packs.md §4.1)
     assert_eq!(PACK_FILES[3], (PACK_MEME, "meme-add.tsv"));
     assert_eq!(PACK_FILES[4], (PACK_BEAUTY, "beauty-add.tsv"));
@@ -295,9 +339,11 @@ fn the_meme_pack_offers_whole_words_in_the_prediction_row() {
 #[test]
 fn an_unknown_pack_bit_is_refused() {
     let d = tempdir("bit", None);
-    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, 32))), Err(EngineError::LoadFailed)));
+    // Bits 5 and 6 are the medical and legal packs; the first bit outside the known ones is 128.
+    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, 128))), Err(EngineError::LoadFailed)));
+    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, PACK_ALL | 128))), Err(EngineError::LoadFailed)));
     assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, PACK_ALL << 1))), Err(EngineError::LoadFailed)));
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL);
     let _ = std::fs::remove_dir_all(d);
 }
 
