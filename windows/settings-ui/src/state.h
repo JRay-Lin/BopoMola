@@ -39,6 +39,8 @@ struct SettingsData {
     bool english_reversal_guard = true;
     bool english_key_order = true;
     bool english_overwrite = false;
+    bool shift_toggle = false;
+    uint8_t shift_side = 0;
     bool cjk_spacing = false;
     bool demote_sensitive = true;
     bool rerank = true;
@@ -81,6 +83,7 @@ struct AppState {
     UpdateState update;
     HostState host;
     std::optional<std::string> acg_date;
+    std::string win_shift_hotkey_mode = "none";
     std::vector<ModelRow> models;
     std::vector<std::string> running_apps;
     std::vector<HalfPunctItem> half_punct_items;
@@ -181,6 +184,8 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("english_reversal_guard")) dst.english_reversal_guard = p->AsBool(true);
         if (auto* p = s->Get("english_key_order")) dst.english_key_order = p->AsBool(true);
         if (auto* p = s->Get("english_overwrite")) dst.english_overwrite = p->AsBool(false);
+        if (auto* p = s->Get("shift_toggle")) dst.shift_toggle = p->AsBool(false);
+        if (auto* p = s->Get("shift_side")) dst.shift_side = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("cjk_spacing")) dst.cjk_spacing = p->AsBool(false);
         if (auto* p = s->Get("demote_sensitive")) dst.demote_sensitive = p->AsBool(true);
         if (auto* p = s->Get("rerank")) dst.rerank = p->AsBool(true);
@@ -204,6 +209,9 @@ inline AppState LoadInitialState() {
     }
     if (auto* d = root.Get("acg_date"); d && d->IsString()) {
         out.acg_date = d->AsString();
+    }
+    if (auto* m = root.Get("win_shift_hotkey_mode"); m && m->IsString()) {
+        out.win_shift_hotkey_mode = m->AsString();
     }
     if (auto* ms = root.Get("models"); ms && ms->IsArray()) {
         for (auto const& item : ms->AsArray()) {

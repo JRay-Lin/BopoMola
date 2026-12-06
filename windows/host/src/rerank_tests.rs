@@ -2119,3 +2119,66 @@ fn config_cache_refreshes_learning_flags_after_in_place_setter_auto_commit() {
     engine::release(a);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// WIN-SHIFT-TOGGLE §3.1: hot-reloading `ShiftToggle` / `ShiftSide` updates `ClientConfig` in-place
+/// (increments `config_gen`, syncs `CONFIG_CACHE`, zero engine rebuild, reflected in `client_config_for`),
+/// and flipping `ShiftToggle` back to `false` does NOT clear active `ascii` / `T_SET_ASCII`.
+#[test]
+fn shift_toggle_hot_reload_updates_client_config_in_place_without_rebuild_or_clearing_ascii() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    engine::apply_settings_in_place(&base);
+
+    let discord = Some(AppIdentity::from_name("discord.exe"));
+    let cc0 = engine::client_config_for(discord);
+    check(!cc0.shift_toggle && cc0.shift_side == 0, "default ClientConfig has shift_toggle=false, shift_side=0");
+
+    let eng_gen0 = probe::eng_gen();
+    let cfg_gen0 = engine::config_gen();
+
+    // Start composition and enter ASCII mode via `set_ascii(true)`.
+    let a = owner(310);
+    let _ = type_keys(a, "s u 3");
+    let a_on = match engine::set_ascii(a, true) {
+        Answer::Out(o) => o,
+        _ => fail("expected Out from set_ascii(true)"),
+    };
+    check(!a_on.core_error && a_on.handled, "set_ascii(true) succeeds");
+    let o_x = key(a, Key { kind: 1, ch: u32::from('x'), modifiers: 0 });
+    check(o_x.preedit == w("你x") && o_x.english_run_utf16_len == 1, "active ascii accepts 'x'");
+
+    // Hot-reload ShiftToggle=true, ShiftSide=1: no rebuild, no core setters, config_gen bumped, CONFIG_CACHE synced.
+    let mut on_right = base.clone();
+    on_right.shift_toggle = true;
+    on_right.shift_side = 1;
+    check(!engine::affects_rebuild(&base, &on_right), "ShiftToggle/ShiftSide never trigger engine rebuild");
+    check(!engine::affects_in_place_setter(&base, &on_right), "ShiftToggle/ShiftSide are not core setters");
+    check(engine::affects_anything(&base, &on_right), "ShiftToggle/ShiftSide affect host ClientConfig");
+    let gen1 = engine::apply_settings_in_place(&on_right);
+    check(gen1 > cfg_gen0 && gen1 == engine::config_gen(), "apply_settings_in_place bumps config_gen");
+    check(probe::eng_gen() == eng_gen0, "engine NOT rebuilt when ShiftToggle/ShiftSide change");
+    let cc1 = engine::client_config_for(discord);
+    check(cc1.shift_toggle && cc1.shift_side == 1 && cc1.config_gen == gen1, "client_config_for reflects ShiftToggle=true, ShiftSide=1");
+    check(cc1.app_chat_state == proto::APP_CHAT_CHAT, "client_config_for preserves app_chat_state overlay");
+
+    // Flipping ShiftToggle back to false (and ShiftSide=2) updates in place and MUST NOT clear active ascii.
+    let mut off_left = on_right.clone();
+    off_left.shift_toggle = false;
+    off_left.shift_side = 2;
+    let gen2 = engine::apply_settings_in_place(&off_left);
+    check(gen2 > gen1 && gen2 == engine::config_gen(), "flipping ShiftToggle=false bumps config_gen");
+    check(probe::eng_gen() == eng_gen0, "still zero engine rebuild");
+    let cc2 = engine::client_config_for(discord);
+    check(!cc2.shift_toggle && cc2.shift_side == 2 && cc2.config_gen == gen2, "client_config_for reflects ShiftToggle=false, ShiftSide=2");
+
+    let o_y = key(a, Key { kind: 1, ch: u32::from('y'), modifiers: 0 });
+    check(o_y.preedit == w("你xy") && o_y.english_run_utf16_len == 2, "flipping ShiftToggle back to false does NOT clear active ascii");
+
+    engine::release(a);
+    restore_test_baseline();
+}

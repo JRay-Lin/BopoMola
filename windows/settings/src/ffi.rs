@@ -116,6 +116,8 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings) {
     o.kv_bool("english_reversal_guard", s.english_reversal_guard);
     o.kv_bool("english_key_order", s.english_key_order);
     o.kv_bool("english_overwrite", s.english_overwrite);
+    o.kv_bool("shift_toggle", s.shift_toggle);
+    o.kv_u8("shift_side", s.shift_side);
     o.kv_bool("cjk_spacing", s.cjk_spacing);
     o.kv_bool("demote_sensitive", s.demote_sensitive);
     o.kv_bool("rerank", s.rerank);
@@ -140,6 +142,7 @@ pub(crate) fn build_state_json(
     acg_date: Option<&str>,
     models: &[ModelRow],
     running_apps: &[String],
+    win_shift_hotkey_mode: &str,
 ) -> String {
     let mut j = JsonWriter::new();
     j.obj(|o| {
@@ -147,6 +150,7 @@ pub(crate) fn build_state_json(
         o.kv_obj("update", |uo| write_update_fields(uo, update));
         o.kv_obj("host", |ho| write_host_fields(ho, host_cfg, diag_empty));
         o.kv_opt_str("acg_date", acg_date);
+        o.kv_str("win_shift_hotkey_mode", win_shift_hotkey_mode);
         o.kv_arr("models", |a| {
             for m in models {
                 let short_hash = &m.sha256[..8.min(m.sha256.len())];
@@ -417,7 +421,17 @@ pub extern "C" fn sj_settings_load_state_json() -> *mut c_char {
             let acg_date = helpers::read_acg_data_date();
             let models = crate::models::load_installed_models();
             let running_apps = me.as_ref().map(helpers::enumerate_same_user_running_apps).unwrap_or_default();
-            into_c_str(build_state_json(&settings, &update, host_cfg, diag_empty, acg_date.as_deref(), &models, &running_apps))
+            let win_shift_hotkey_mode = crate::reg::read_win_shift_hotkey_mode();
+            into_c_str(build_state_json(
+                &settings,
+                &update,
+                host_cfg,
+                diag_empty,
+                acg_date.as_deref(),
+                &models,
+                &running_apps,
+                win_shift_hotkey_mode,
+            ))
         }
         #[cfg(not(windows))]
         {
@@ -750,7 +764,7 @@ mod tests {
     use shanjie_win_proto::settings::{
         VAL_ABBREVIATION, VAL_BROWSER_FIRST_SYLLABLE, VAL_CANDIDATE_VERTICAL, VAL_CJK_SPACING, VAL_DEMOTE_SENSITIVE, VAL_DIAG_LOG, VAL_ENGLISH, VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE,
         VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LAYOUT, VAL_PACK_ACG, VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_MEME, VAL_PACK_QUOTES,
-        VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_TONE3_SANDHI,
+        VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_TONE3_SANDHI,
     };
 
     #[test]
@@ -758,6 +772,8 @@ mod tests {
         let mut s = Settings::default();
         s.app_profiles.insert("code.exe".to_owned(), 1);
         s.app_profiles.insert("notepad.exe".to_owned(), 0);
+        s.shift_toggle = true;
+        s.shift_side = 1;
 
         let upd = UpdateState {
             auto_check: true,
@@ -781,10 +797,12 @@ mod tests {
         }];
         let running = vec!["notepad.exe".to_owned(), "wt.exe".to_owned()];
 
-        let json = build_state_json(&s, &upd, host_cfg, false, Some("2026-10-22"), &models, &running);
+        let json = build_state_json(&s, &upd, host_cfg, false, Some("2026-10-22"), &models, &running, "alt_shift");
         assert!(json.contains(r#""key_scheme":1,"layout":0,"punct_layout":0"#));
         assert!(json.contains(r#""half_punct_default_mask":6330879"#));
         assert!(json.contains(r#""app_profiles":[{"name":"code.exe","mode":1},{"name":"notepad.exe","mode":0}]"#));
+        assert!(json.contains(r#""english_overwrite":false,"shift_toggle":true,"shift_side":1,"cjk_spacing":false"#));
+        assert!(json.contains(r#""win_shift_hotkey_mode":"alt_shift""#));
         assert!(json.contains(r#""status":"available","available_version":[1,2,3],"status_text":"更新狀態：有新版本可用（1.2.3）。""#));
         assert!(json.contains(r#""connected":true,"learning_status_flags":0"#));
         assert!(json.contains(r#""rerank_levels_mask":7,"rerank_level_enabled_by_host":true,"diag_empty":false"#));
@@ -816,8 +834,8 @@ mod tests {
     }
 
     #[test]
-    fn dword_allowlist_accepts_all_26_settings_keys_and_rejects_unknown_or_update_keys() {
-        let all_26 = [
+    fn dword_allowlist_accepts_all_28_settings_keys_and_rejects_unknown_or_update_keys() {
+        let all_28 = [
             VAL_KEY_SCHEME,
             VAL_LAYOUT,
             VAL_PUNCT_LAYOUT,
@@ -831,6 +849,8 @@ mod tests {
             VAL_ENGLISH_REVERSAL_GUARD,
             VAL_ENGLISH_KEY_ORDER,
             VAL_ENGLISH_OVERWRITE,
+            VAL_SHIFT_TOGGLE,
+            VAL_SHIFT_SIDE,
             VAL_CJK_SPACING,
             VAL_DEMOTE_SENSITIVE,
             VAL_RERANK,
@@ -845,12 +865,19 @@ mod tests {
             VAL_CANDIDATE_VERTICAL,
             VAL_DIAG_LOG,
         ];
-        for key in all_26 {
+        assert_eq!(all_28.len(), 28);
+        for key in all_28 {
             assert!(helpers::validate_settings_dword(key, 1).is_some(), "{key} must be allowlisted");
         }
         assert_eq!(helpers::validate_settings_dword(VAL_KEY_SCHEME, 99), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_PROFILE_MODE, 99), Some(2));
         assert_eq!(helpers::validate_settings_dword(VAL_RERANK_LEVEL, 99), Some(2));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_TOGGLE, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_TOGGLE, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_SIDE, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_SIDE, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_SIDE, 2), Some(2));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_SIDE, 99), Some(2));
         assert_eq!(helpers::validate_settings_dword(VAL_HALF_PUNCT_MASK, 0xFFFF_FFFF), Some(0x07FF_FFFF));
         assert_eq!(helpers::validate_settings_dword(VAL_FUZZY_FLAGS, 0xFFFF_FFFF), Some(0x3F));
         assert_eq!(helpers::validate_settings_dword(VAL_PREDICTION, 42), Some(1));

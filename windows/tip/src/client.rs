@@ -85,6 +85,8 @@ pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig 
     cfg.candidate_vertical = true;
     cfg.prediction = false;
     cfg.english = false;
+    cfg.shift_toggle = false;
+    cfg.shift_side = 0;
     cfg.browser_first_syllable = false;
     cfg.abbreviation = false;
     cfg.cjk_spacing = false;
@@ -1234,6 +1236,41 @@ pub fn set_ascii(ctx: u64, on: bool) -> Reply {
     .unwrap_or(Reply::Pass)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) trait ShiftTapConfigPort {
+    fn blocked(&self) -> bool;
+    fn peek_alive(&self, core: &ConnState) -> bool;
+    fn get_config(&mut self, core: &mut ConnState) -> bool;
+    fn connect_existing(&mut self) -> Option<ConnState>;
+}
+
+/// Non-spawning config refresh for lone-Shift release:
+/// - If `slot` is connected and alive, refreshes via `get_config` (40 ms timeout); on dead pipe or
+///   failed `get_config`, drops `slot` and tries `connect_existing` once.
+/// - If `slot` is `None` (fresh window or 60 s idle close), connects to an ALREADY running host
+///   via `connect_existing` (never launches `shanjie-host.exe` / `CreateProcessW`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn config_for_shift_tap_conn(
+    slot: &mut Option<ConnState>,
+    port: &mut impl ShiftTapConfigPort,
+) -> Option<ClientConfig> {
+    if port.blocked() {
+        return None;
+    }
+    if let Some(core) = slot.as_mut() {
+        if core.pending_key.is_some() {
+            return Some(core.config);
+        }
+        if !port.peek_alive(core) || !port.get_config(core) {
+            *slot = None;
+        }
+    }
+    if slot.is_none() && !port.blocked() {
+        *slot = port.connect_existing();
+    }
+    slot.as_ref().map(|c| c.config)
+}
+
 /// Refreshes this thread's cached `ClientConfig` from the host if already connected (WIN-W1 §1.2, W1-05).
 /// Called from `OnSetThreadFocus` and `OnSetFocus` when no composition is open. 40 ms timeout; never opens
 /// a new connection, never starts the host, and never trips the key circuit breaker.
@@ -1249,6 +1286,36 @@ pub fn get_config() {
             *slot = None;
         }
     });
+}
+
+/// Non-spawning `ClientConfig` refresh used on lone-Shift key-up (`handle_shift_up`).
+/// Never calls `launch()` / `CreateProcessW` and never trips the key circuit breaker when the host
+/// is not running, while still picking up `ShiftToggle`/`ShiftSide` flips after 60 s idle disconnects.
+#[cfg(windows)]
+pub fn config_for_shift_tap() -> Option<ClientConfig> {
+    if blocked() {
+        return None;
+    }
+    let me = me()?;
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return None };
+        if let Some(link) = slot.as_mut() {
+            if link.core.pending_key.is_some() {
+                return Some(link.core.config);
+            }
+            // SAFETY: a pipe handle this connection owns; no buffers.
+            let alive = unsafe { PeekNamedPipe(link.pipe.handle(), None, 0, None, None, None) }.is_ok();
+            if !alive || !get_config_on(link) {
+                *slot = None;
+            }
+        }
+        if slot.is_none() && !blocked() {
+            *slot = connect_existing(me);
+        }
+        slot.as_ref().map(|l| l.core.config)
+    })
+    .ok()
+    .flatten()
 }
 
 /// One poll for the rerank of the composition in `ctx` (docs/spec/windows-tip.md §5.4), from an asynchronous edit session: `acked` is the number of the last snapshot written.
@@ -1367,10 +1434,19 @@ pub fn config() -> Option<ClientConfig> {
 }
 
 /// The live connection's `ClientConfig` if connected, else the most recent sanitized `ClientConfig` observed on this thread
-/// (preserves `cjk_spacing` across 60 s idle pipe closes without waking the host).
+/// (preserves `cjk_spacing` / `shift_toggle` across 60 s idle pipe closes without waking the host).
 #[cfg(windows)]
 pub fn last_config() -> Option<ClientConfig> {
     config().or_else(|| LAST_CONFIG.try_with(|c| c.try_borrow().ok().and_then(|g| *g)).ok().flatten())
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_test_last_config(cfg: Option<ClientConfig>) {
+    let _ = LAST_CONFIG.try_with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            *g = cfg;
+        }
+    });
 }
 
 /// A message without an answer (`Release`, `Reset`); a failed write closes the connection.
@@ -1486,6 +1562,16 @@ fn handshake(link: &mut Link, pid: u32, tid: u32) -> bool {
 
 #[cfg(windows)]
 fn connect(me: &Me) -> Option<Link> {
+    connect_inner(me, true)
+}
+
+#[cfg(windows)]
+fn connect_existing(me: &Me) -> Option<Link> {
+    connect_inner(me, false)
+}
+
+#[cfg(windows)]
+fn connect_inner(me: &Me, allow_launch: bool) -> Option<Link> {
     if !me.may_connect {
         passed(pass::NO_CONNECT);
         return None;
@@ -1493,7 +1579,9 @@ fn connect(me: &Me) -> Option<Link> {
     let pipe = match open(&me.pipe) {
         Ok(p) => p,
         Err(e) if e == ERROR_FILE_NOT_FOUND.0 => {
-            launch(me);
+            if allow_launch {
+                launch(me);
+            }
             return None;
         }
         Err(e) if e == ERROR_PIPE_BUSY.0 => {
@@ -1997,6 +2085,8 @@ mod tests {
             candidate_vertical: false,
             prediction: true,
             english: true,
+            shift_toggle: true,
+            shift_side: 2,
             browser_first_syllable: true,
             abbreviation: true,
             cjk_spacing: true,
@@ -2005,6 +2095,7 @@ mod tests {
         server.write_all(&proto::encode_server(3, &ServerMsg::Config(raw_cfg_v2)).unwrap(), soon()).expect("config written");
         assert!(super::get_config_on(&mut l));
         assert!(l.core.config.candidate_vertical && !l.core.config.prediction && !l.core.config.english);
+        assert!(!l.core.config.shift_toggle && l.core.config.shift_side == 0);
         assert!(!l.core.config.browser_first_syllable && !l.core.config.abbreviation && !l.core.config.cjk_spacing);
         assert!(l.core.config.key_scheme == 0 && l.core.config.layout == 1 && l.core.config.config_gen == 8);
 
@@ -2566,6 +2657,8 @@ mod guard_tests {
             candidate_vertical: false,
             prediction: true,
             english: true,
+            shift_toggle: true,
+            shift_side: 1,
             browser_first_syllable: true,
             abbreviation: true,
             cjk_spacing: true,
@@ -2578,6 +2671,8 @@ mod guard_tests {
         assert!(sanitized.candidate_vertical);
         assert!(!sanitized.prediction);
         assert!(!sanitized.english);
+        assert!(!sanitized.shift_toggle);
+        assert_eq!(sanitized.shift_side, 0);
         assert!(!sanitized.browser_first_syllable);
         assert!(!sanitized.abbreviation);
         assert!(!sanitized.cjk_spacing);
@@ -3236,5 +3331,96 @@ mod pending_key_tests {
         p2.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("ㄊ", true))).unwrap()));
         assert!(matches!(p2.send_key(&mut slot2, 7, Key { kind: 1, ch: 'w' as u32, modifiers: 0 }, false), Reply::Out(_)));
         assert_eq!(p2.timeouts, 0, "ServerMsg::Out resets TIMEOUTS to 0");
+    }
+
+    struct MockShiftTapConfigPort {
+        pipe: MockPipe,
+        pipe_alive: bool,
+        host_pipe_present: bool,
+        welcome_cfg: ClientConfig,
+        launched: bool,
+        connect_existing_calls: u32,
+    }
+
+    impl MockShiftTapConfigPort {
+        fn new(host_pipe_present: bool, welcome_cfg: ClientConfig) -> Self {
+            Self {
+                pipe: MockPipe::new(1_000),
+                pipe_alive: true,
+                host_pipe_present,
+                welcome_cfg,
+                launched: false,
+                connect_existing_calls: 0,
+            }
+        }
+    }
+
+    impl ShiftTapConfigPort for MockShiftTapConfigPort {
+        fn blocked(&self) -> bool {
+            self.pipe.blocked()
+        }
+        fn peek_alive(&self, _core: &ConnState) -> bool {
+            self.pipe_alive
+        }
+        fn get_config(&mut self, core: &mut ConnState) -> bool {
+            core.get_config_on(&mut self.pipe)
+        }
+        fn connect_existing(&mut self) -> Option<ConnState> {
+            self.connect_existing_calls += 1;
+            if !self.host_pipe_present {
+                // ERROR_FILE_NOT_FOUND in connect_inner(..., allow_launch=false):
+                // returns None immediately without setting `launched` or tripping circuit breaker.
+                return None;
+            }
+            let mut cs = ConnState::new();
+            cs.config = self.welcome_cfg;
+            self.pipe.last_cfg = Some(self.welcome_cfg);
+            Some(cs)
+        }
+    }
+
+    #[test]
+    fn config_for_shift_tap_refreshes_live_reconnects_after_60s_idle_and_never_launches_host() {
+        // (a) Live connection refreshes stale shift_toggle / shift_side via T_GET_CONFIG.
+        let stale_cfg = ClientConfig { config_gen: 1, shift_toggle: false, shift_side: 0, ..ClientConfig::default() };
+        let fresh_cfg = ClientConfig { config_gen: 2, shift_toggle: true, shift_side: 1, ..ClientConfig::default() };
+        let mut port_a = MockShiftTapConfigPort::new(true, fresh_cfg);
+        let mut slot_a = Some(ConnState { config: stale_cfg, ..ConnState::new() });
+        port_a.pipe.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Config(fresh_cfg)).unwrap()));
+        let got_a = config_for_shift_tap_conn(&mut slot_a, &mut port_a).expect("live config");
+        assert!(got_a.shift_toggle && got_a.shift_side == 1 && got_a.config_gen == 2);
+        assert!(port_a.pipe.last_cfg == Some(fresh_cfg));
+        assert_eq!(port_a.connect_existing_calls, 0);
+        assert!(!port_a.launched);
+
+        // (b) Disconnected after 60 s idle (slot == None) with stale LAST_CONFIG (shift_toggle = false)
+        //     reconnects via connect_existing, picks up flipped shift_toggle = true, and updates LAST_CONFIG.
+        let flipped_cfg = ClientConfig { config_gen: 3, shift_toggle: true, shift_side: 2, ..ClientConfig::default() };
+        let mut port_b = MockShiftTapConfigPort::new(true, flipped_cfg);
+        port_b.pipe.last_cfg = Some(stale_cfg);
+        let mut slot_b = None;
+        let got_b = config_for_shift_tap_conn(&mut slot_b, &mut port_b).expect("reconnected existing host");
+        assert!(got_b.shift_toggle && got_b.shift_side == 2);
+        assert!(port_b.pipe.last_cfg == Some(flipped_cfg));
+        assert_eq!(port_b.connect_existing_calls, 1);
+        assert!(!port_b.launched);
+
+        // (c) No running host pipe returns None, NEVER launches host (`launched == false`), and never trips breaker.
+        let mut port_c = MockShiftTapConfigPort::new(false, fresh_cfg);
+        let mut slot_c = None;
+        assert!(config_for_shift_tap_conn(&mut slot_c, &mut port_c).is_none());
+        assert!(slot_c.is_none());
+        assert!(!port_c.launched, "config_for_shift_tap must NEVER spawn shanjie-host.exe");
+        assert_eq!(port_c.pipe.timeouts, 0);
+        assert!(!port_c.blocked());
+
+        // (d) Dead live pipe falls back once to connect_existing.
+        let mut port_d = MockShiftTapConfigPort::new(true, flipped_cfg);
+        port_d.pipe_alive = false;
+        let mut slot_d = Some(ConnState { config: stale_cfg, ..ConnState::new() });
+        let got_d = config_for_shift_tap_conn(&mut slot_d, &mut port_d).expect("reconnect on dead peek");
+        assert!(got_d.shift_toggle && got_d.shift_side == 2);
+        assert_eq!(port_d.connect_existing_calls, 1);
+        assert!(!port_d.launched);
     }
 }

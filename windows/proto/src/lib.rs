@@ -43,7 +43,9 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// 6 (WIN-W12): extends `ClientConfig` with 5 fixed-width, zero-string fields (`demote_sensitive`, `rerank`, `loaded_packs_mask`,
 /// `app_chat_state`, `update_avail`) and adds `T_MENU_ACTION (0x0C / 12)` (`ClientMsg::MenuAction { action: u8 }`, closed enum `0..=10`),
 /// while preserving `T_PAGE (0x0B / 11)`. A PROTO 5 host answers a PROTO 6 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 6;
+/// 7 (WIN-SHIFT-TOGGLE): extends `ClientConfig` to 22 fixed-width fields (`shift_toggle`, `shift_side` after `english`).
+/// A PROTO 6 host answers a PROTO 7 `Hello` with `Refuse { 1 }`, and vice versa.
+pub const PROTO: u16 = 7;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -185,6 +187,9 @@ pub struct ClientConfig {
     /// Effective 27-bit half-width punctuation mask (`0` when `HalfPunct == 0`; high 5 bits must be 0).
     pub half_punct_mask: u32,
     pub english: bool,
+    pub shift_toggle: bool,
+    /// 0 both / 1 right / 2 left.
+    pub shift_side: u8,
     pub cjk_spacing: bool,
     pub prediction: bool,
     pub browser_first_syllable: bool,
@@ -350,6 +355,8 @@ impl Enc {
         self.u8(c.punct_layout);
         self.u32(c.half_punct_mask);
         self.flag(c.english);
+        self.flag(c.shift_toggle);
+        self.u8(c.shift_side);
         self.flag(c.cjk_spacing);
         self.flag(c.prediction);
         self.flag(c.browser_first_syllable);
@@ -568,6 +575,8 @@ impl<'a> Dec<'a> {
         let punct_layout = self.u8().filter(|&v| v <= 1)?;
         let half_punct_mask = self.u32().filter(|&v| v <= settings::HALF_PUNCT_ALL_MASK)?;
         let english = self.flag()?;
+        let shift_toggle = self.flag()?;
+        let shift_side = self.u8().filter(|&v| v <= 2)?;
         let cjk_spacing = self.flag()?;
         let prediction = self.flag()?;
         let browser_first_syllable = self.flag()?;
@@ -589,6 +598,8 @@ impl<'a> Dec<'a> {
             punct_layout,
             half_punct_mask,
             english,
+            shift_toggle,
+            shift_side,
             cjk_spacing,
             prediction,
             browser_first_syllable,
@@ -882,6 +893,8 @@ mod tests {
             punct_layout: 1,
             half_punct_mask: settings::HALF_PUNCT_DEFAULT_MASK,
             english: true,
+            shift_toggle: true,
+            shift_side: 2,
             cjk_spacing: true,
             prediction: true,
             browser_first_syllable: true,
@@ -1065,16 +1078,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_6_version_and_refuse_and_pushed() {
-        assert!(PROTO == 6);
+    fn proto_7_version_and_refuse_and_pushed() {
+        assert!(PROTO == 7);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 6, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 7, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // PROTO 5 Hello gets VersionMismatch (Refuse { 1 }), and PROTO 6 client reads PROTO 5 Refuse { 1 }.
-        for old_proto in [4u16, 5u16] {
+        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 7 client reads older Refuse { 1 }.
+        for old_proto in [4u16, 5u16, 6u16] {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1123,11 +1136,12 @@ mod tests {
     fn client_config_rejects_every_out_of_range_field() {
         let base = cfg();
         assert!(decode_server(&encode_server(1, &ServerMsg::Config(base)).unwrap()).is_some());
-        let bad: [fn(&mut ClientConfig); 12] = [
+        let bad: [fn(&mut ClientConfig); 13] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 2,
             |c| c.punct_layout = 2,
             |c| c.half_punct_mask = 0x0800_0000,
+            |c| c.shift_side = 3,
             |c| c.profile_mode = 3,
             |c| c.rerank_levels_mask = 8,
             |c| c.learning_status_flags = 4,
@@ -1145,8 +1159,8 @@ mod tests {
             let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: c }).unwrap();
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
-        // Invalid bool bytes in ClientConfig (english, demote_sensitive, rerank).
-        for offset in [15usize, 25, 26] {
+        // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank).
+        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28] {
             let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
             f[HEADER_LEN + offset] = 2;
             assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");

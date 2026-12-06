@@ -187,14 +187,14 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of an older protocol (PROTO 4 or PROTO 5) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3).
+/// A client of an older protocol (PROTO 4, 5, or 6) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3).
 #[test]
 fn a_proto_5_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-    for old_proto in [4u16, 5u16] {
+    for old_proto in [4u16, 5u16, 6u16] {
         // SAFETY: NUL-terminated name.
         let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
         let pipe = Pipe::new(h).need("event");
@@ -2805,9 +2805,9 @@ fn learning_status_flags_reports_cannot_save_live_and_rejects_reserved_bits() {
     check(engine::clear_learning(), "clear_learning succeeds after removing obstacle");
     check(engine::client_config().learning_status_flags == 0, "learning_status_flags returns to 0 after successful clear");
 
-    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 24 in PROTO 6).
+    // Verify wire decoder rejects any reserved bit in `learning_status_flags` (body offset 26 in PROTO 7).
     let mut cfg_frame = proto::encode_server(7, &ServerMsg::Config(engine::client_config())).need("encode Config");
-    let flags_off = proto::HEADER_LEN + 24;
+    let flags_off = proto::HEADER_LEN + 26;
     for bad in [4u8, 8, 0x80, 0xFF] {
         cfg_frame[flags_off] = bad;
         check(proto::decode_server(&cfg_frame).is_none(), "reserved learning_status_flags bit rejected by decode_server");

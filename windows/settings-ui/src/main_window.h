@@ -143,6 +143,9 @@ private:
         ToggleBinding engRevGuardToggle{};
         ToggleBinding engKeyOrderToggle{};
         ToggleBinding engOverwriteToggle{};
+        winrt::Microsoft::UI::Xaml::Controls::ToggleSwitch shiftToggle{nullptr};
+        winrt::Microsoft::UI::Xaml::Controls::ComboBox shiftSide{nullptr};
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock shiftConflictNote{nullptr};
         ToggleBinding rerankToggle{};
         winrt::Microsoft::UI::Xaml::Controls::ComboBox rerankLevelCombo{nullptr};
         winrt::Microsoft::UI::Xaml::Controls::CheckBox fuzzyAdjacentCheck{nullptr};

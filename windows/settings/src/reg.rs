@@ -261,6 +261,33 @@ pub fn is_dark_mode() -> bool {
     rc == ERROR_SUCCESS.0 && data == 0
 }
 
+/// Strictly read-only, anti-symlink reader for Windows `Keyboard Layout\Toggle` hotkey settings.
+pub fn read_win_shift_hotkey_mode_under(root: HKEY, subkey_path: &str) -> &'static str {
+    let Ok(key) = open_path_nolink(root, subkey_path, KEY_READ) else {
+        return "none";
+    };
+    let lang = query_sz_bounded(key.0, "Language Hotkey", 32);
+    let legacy = query_sz_bounded(key.0, "Hotkey", 32);
+    let layout = query_sz_bounded(key.0, "Layout Hotkey", 32);
+    crate::helpers::classify_win_shift_hotkey(lang.as_deref(), legacy.as_deref(), layout.as_deref())
+}
+
+/// Reads Windows system Shift hotkey mode from `HKCU\Keyboard Layout\Toggle` (strictly read-only,
+/// anti-symlink) and maps it to a closed static enum string (`"alt_shift"`, `"ctrl_shift"`, `"both"`, or `"none"`).
+pub fn read_win_shift_hotkey_mode() -> &'static str {
+    #[cfg(windows)]
+    {
+        match open_hkcu(KEY_READ) {
+            Ok(hkcu) => read_win_shift_hotkey_mode_under(hkcu.0, r"Keyboard Layout\Toggle"),
+            Err(_) => "none",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "none"
+    }
+}
+
 // ---- Update subkey (`HKCU\<IDS.settings_key>\Update`, anti-symlink, NEVER stores URLs, W9-02) ----
 
 pub const SUBKEY_UPDATE: &str = "Update";
@@ -517,6 +544,63 @@ mod tests {
         // SAFETY: volatile test key cleanup.
         unsafe {
             let _ = RegDeleteTreeW(hkcu.0, PCWSTR(rel_w.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn win_shift_hotkey_mode_reads_toggle_values_and_rejects_reg_link() {
+        let pid = std::process::id();
+        let hkcu = open_hkcu(KEY_READ | KEY_WRITE).expect("RegOpenCurrentUser");
+        let target_rel = format!(r"Software\shanjie-toggle-test-{pid}");
+        let link_rel = format!(r"Software\shanjie-toggle-link-{pid}");
+        let target_w = wide_nul(&target_rel);
+        let link_w = wide_nul(&link_rel);
+
+        // Missing key returns "none".
+        assert_eq!(read_win_shift_hotkey_mode_under(hkcu.0, &target_rel), "none");
+
+        let mut h_target = HKEY::default();
+        // SAFETY: volatile key under HKCU, cleaned up below.
+        assert_eq!(
+            unsafe { RegCreateKeyExW(hkcu.0, PCWSTR(target_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut h_target, None) },
+            ERROR_SUCCESS
+        );
+        let key = RegKey(h_target);
+        assert!(write_sz_key(key.0, "Language Hotkey", "1").is_ok());
+        assert!(write_sz_key(key.0, "Layout Hotkey", "2").is_ok());
+        assert_eq!(read_win_shift_hotkey_mode_under(hkcu.0, &target_rel), "both");
+
+        assert!(write_sz_key(key.0, "Language Hotkey", "3").is_ok());
+        assert!(write_sz_key(key.0, "Hotkey", "1").is_ok());
+        // Language Hotkey "3" overrides legacy Hotkey "1"; Layout Hotkey is still "2" -> "ctrl_shift".
+        assert_eq!(read_win_shift_hotkey_mode_under(hkcu.0, &target_rel), "ctrl_shift");
+
+        // Empty Language Hotkey falls back to legacy Hotkey "1"; Layout Hotkey "3" is unassigned -> "alt_shift".
+        assert!(write_sz_key(key.0, "Language Hotkey", "").is_ok());
+        assert!(write_sz_key(key.0, "Layout Hotkey", "3").is_ok());
+        assert_eq!(read_win_shift_hotkey_mode_under(hkcu.0, &target_rel), "alt_shift");
+
+        // REG_LINK pointing to target must be rejected and return "none".
+        let facts = token::process_facts().expect("own token");
+        let sid = token::sid_string(&facts.user).expect("user sid");
+        let sym_target: Vec<u8> = format!(r"\Registry\User\{sid}\{target_rel}").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut h_link = HKEY::default();
+        // SAFETY: volatile REG_LINK key under current user's HKCU, cleaned up safely below.
+        assert_eq!(
+            unsafe { RegCreateKeyExW(hkcu.0, PCWSTR(link_w.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK, KEY_WRITE, None, &mut h_link, None) },
+            ERROR_SUCCESS
+        );
+        // SAFETY: UTF-16LE bytes without trailing NUL.
+        assert_eq!(unsafe { RegSetValueExW(h_link, w!("SymbolicLinkValue"), None, REG_LINK, Some(&sym_target)) }, ERROR_SUCCESS);
+        assert_eq!(read_win_shift_hotkey_mode_under(hkcu.0, &link_rel), "none");
+
+        drop(key);
+        // SAFETY: neutralise link value first, then delete volatile test keys.
+        unsafe {
+            let _ = RegDeleteValueW(h_link, w!("SymbolicLinkValue"));
+            let _ = RegCloseKey(h_link);
+            let _ = RegDeleteKeyW(hkcu.0, PCWSTR(link_w.as_ptr()));
+            let _ = RegDeleteTreeW(hkcu.0, PCWSTR(target_w.as_ptr()));
         }
     }
 }

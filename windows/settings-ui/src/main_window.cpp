@@ -502,6 +502,13 @@ void MainWindow::UpdateDynamicControls() {
     setToggleEnabled(m_ctrls.engKeyOrderToggle, stdLayout && s.english);
     setToggleEnabled(m_ctrls.engRevGuardToggle, stdLayout && s.english && s.english_key_order);
     setToggleEnabled(m_ctrls.engOverwriteToggle, stdLayout && s.english);
+    if (m_ctrls.shiftSide) {
+        m_ctrls.shiftSide.IsEnabled(s.shift_toggle);
+    }
+    if (m_ctrls.shiftConflictNote) {
+        m_ctrls.shiftConflictNote.Visibility(
+            s.shift_toggle ? mux::Visibility::Visible : mux::Visibility::Collapsed);
+    }
 
     setToggleEnabled(m_ctrls.rerankToggle, s.demote_sensitive);
     if (m_ctrls.rerankLevelCombo) {
@@ -1354,7 +1361,7 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         root.Children().Append(MakeCard(cardStack));
     }
 
-    // Section: 中英混打與切換 (NO 308/309 single-Shift!)
+    // Section: 中英混打與切換
     root.Children().Append(MakeSectionHeader(L"中英混打與切換"));
     root.Children().Append(MakeBoolToggleCard(
         L"中英混打",
@@ -1384,6 +1391,60 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         s.english_overwrite,
         "EnglishOverwrite",
         &m_ctrls.engOverwriteToggle));
+    {
+        ToggleBinding shiftBinding;
+        root.Children().Append(MakeBoolToggleCard(
+            L"單按 Shift 切換中英",
+            L"按下並放開 Shift（中間不按其他鍵）切換目前視窗的中英模式；與工作列「解／英」圖示及 Ctrl+Space 同步。預設關閉。",
+            308,
+            s.shift_toggle,
+            "ShiftToggle",
+            &shiftBinding));
+        m_ctrls.shiftToggle = shiftBinding.toggle;
+    }
+    {
+        auto shiftSideCombo = MakeCombo(
+            309,
+            L"Shift 鍵位置",
+            {L"兩側皆可", L"右 Shift", L"左 Shift"},
+            s.shift_side,
+            [&s](int idx) {
+                s.shift_side = static_cast<uint8_t>(std::clamp(idx, 0, 2));
+                sj_settings_write_dword("ShiftSide", s.shift_side);
+            });
+        m_ctrls.shiftSide = shiftSideCombo;
+        root.Children().Append(MakeSettingCard(
+            L"Shift 鍵位置",
+            L"若與系統或其他工具的左 Shift 衝突，可改選僅用右 Shift。",
+            shiftSideCombo));
+    }
+    {
+        wchar_t const* noteText =
+            L"提示：若與 Windows 系統或第三方工具的 Shift 快速鍵衝突，可改選「右 Shift」，或至「Windows 設定 → 時間與語言 → 輸入 → 進階鍵盤設定 → 輸入語言快速鍵」調整。";
+        if (m_state.win_shift_hotkey_mode == "alt_shift") {
+            noteText =
+                L"偵測到 Windows 目前啟用「左 Alt+Shift」切換輸入語言／配置。若單按 Shift 仍誤觸系統切換，可上方改選「右 Shift」，或至「Windows 設定 → 時間與語言 → 輸入 → 進階鍵盤設定 → 輸入語言快速鍵」關閉或更改系統熱鍵。";
+        } else if (m_state.win_shift_hotkey_mode == "ctrl_shift") {
+            noteText =
+                L"偵測到 Windows 目前啟用「Ctrl+Shift」切換輸入語言／配置。若使用時誤觸系統切換，可上方改選「右 Shift」，或至「Windows 設定 → 時間與語言 → 輸入 → 進階鍵盤設定 → 輸入語言快速鍵」關閉或更改系統熱鍵。";
+        } else if (m_state.win_shift_hotkey_mode == "both") {
+            noteText =
+                L"偵測到 Windows 目前啟用「左 Alt+Shift」與「Ctrl+Shift」切換輸入語言／配置。若誤觸系統切換，可上方改選「右 Shift」，或至「Windows 設定 → 時間與語言 → 輸入 → 進階鍵盤設定 → 輸入語言快速鍵」關閉或更改系統熱鍵。";
+        }
+        muxc::TextBlock shiftNote;
+        muxa::AutomationProperties::SetAutomationId(shiftNote, L"328");
+        shiftNote.Text(noteText);
+        shiftNote.FontFamily(FontText());
+        shiftNote.FontSize(12.0);
+        shiftNote.TextWrapping(mux::TextWrapping::Wrap);
+        shiftNote.Margin({4.0, 0.0, 4.0, 2.0});
+        if (auto br = ThemeBrush(L"TextFillColorSecondaryBrush")) {
+            shiftNote.Foreground(br);
+        }
+        m_themedSubtitles.push_back(shiftNote);
+        m_ctrls.shiftConflictNote = shiftNote;
+        root.Children().Append(shiftNote);
+    }
     root.Children().Append(MakeBoolToggleCard(
         L"中英文之間自動加空格",
         L"送出混合中英文句子時自動補上空白分隔",

@@ -31,6 +31,8 @@ use crate::modehint;
 #[cfg(windows)]
 use crate::poll::{self, ApplyEffect, Asked, Poller, Presentation, WriteOutcome};
 use crate::poll::RowAction;
+#[cfg(windows)]
+use crate::shift_tap::{self, IdleModeHintTracker, ShiftTap};
 use crate::timing;
 #[cfg(windows)]
 use crate::token;
@@ -70,11 +72,11 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 #[cfg(windows)]
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
-    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl,
-    ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr,
-    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr, ITfComposition, ITfCompositionSink,
+    ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunction,
+    ITfFunctionProvider, ITfFunctionProvider_Impl, ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfUIElementMgr, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, TF_TMAE_SECUREMODE,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, KillTimer, SetTimer, USER_TIMER_MINIMUM};
@@ -490,8 +492,120 @@ pub(crate) fn classify_cand_action_pending(peek: PeekPending) -> CandPendingActi
     }
 }
 
-pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, keyboard_open: bool, has_pending_key: bool) -> bool {
-    !active || blocked || !keyboard_open || has_pending_key
+pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, has_pending_key: bool) -> bool {
+    !active || blocked || has_pending_key
+}
+
+/// Pure decision for `ITfCompartmentEventSink::OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)` (WIN-SHIFT-TOGGLE §2.1).
+/// Never calls `ITfCompartment::SetValue` re-entrantly inside `OnChange`; S0 idle English mode keeps
+/// `OPENCLOSE = 0` in lockstep with `ascii_dims`, so `Ctrl+Space` flips `0 <-> 1` natively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenCloseAction {
+    /// `0 -> 1` while idle (no active composition / pending key): clear `ascii_dims` on `focused_dim()`,
+    /// show `「中」` hint, and sync taskbar icon to Chinese.
+    SyncChineseIdle,
+    /// `1 -> 0` while idle (no active composition / pending key): add `focused_dim()` to `ascii_dims`,
+    /// show `「英」` hint, and sync taskbar icon to English.
+    SyncEnglishIdle,
+    /// While composing or `PendingKey` is in flight: never call `SYNC_WRITE` inside `OnChange`;
+    /// only sync the taskbar icon.
+    SyncIconOnly,
+}
+
+pub(crate) fn decide_openclose_change(
+    open: bool,
+    composing: bool,
+    has_pending_key: bool,
+) -> OpenCloseAction {
+    if composing || has_pending_key {
+        OpenCloseAction::SyncIconOnly
+    } else if open {
+        OpenCloseAction::SyncChineseIdle
+    } else {
+        OpenCloseAction::SyncEnglishIdle
+    }
+}
+
+/// Portable abstraction of `toggle_doc_english_mode` so `REOPEN` composing (`T_SET_ASCII(false)`) and
+/// `SYNC_WRITE` refusal rollback (`OPENCLOSE = 0`, restore `had_ad`) run identically in tests on macOS and Windows.
+pub(crate) trait ToggleDocModePort {
+    fn keyboard_open(&self) -> bool;
+    fn set_keyboard_open(&mut self, open: bool);
+    fn remove_ascii_dim(&mut self) -> bool;
+    fn add_ascii_dim(&mut self);
+    fn toggle_ascii_dim(&mut self) -> bool;
+    fn has_comp(&self) -> bool;
+    fn sync_read_show_hint(&mut self, ascii: bool);
+    fn sync_write_set_ascii(&mut self, new_on: bool) -> std::result::Result<(), ()>;
+    fn on_toggle_shown(&mut self);
+    fn sync_langbar_icon(&mut self);
+}
+
+pub(crate) fn run_toggle_doc_english_mode<P: ToggleDocModePort>(port: &mut P) {
+    if !port.keyboard_open() {
+        let had_ad = port.remove_ascii_dim();
+        port.set_keyboard_open(true);
+        if port.has_comp() {
+            if port.sync_write_set_ascii(false).is_err() {
+                port.set_keyboard_open(false);
+                if had_ad {
+                    port.add_ascii_dim();
+                }
+                return;
+            }
+        } else {
+            port.sync_read_show_hint(false);
+        }
+        port.on_toggle_shown();
+        port.sync_langbar_icon();
+        return;
+    }
+    let new_on = port.toggle_ascii_dim();
+    if port.has_comp() {
+        if port.sync_write_set_ascii(new_on).is_err() {
+            let _ = port.toggle_ascii_dim();
+            return;
+        }
+        // If SYNC_WRITE ended composition (e.g. Eten/abbreviation committed before entering English),
+        // close OPENCLOSE now so Ctrl+Space sees OC=0 and returns to Chinese in a single press.
+        if new_on && !port.has_comp() {
+            port.set_keyboard_open(false);
+        }
+    } else {
+        // S0 idle: keep GUID_COMPARTMENT_KEYBOARD_OPENCLOSE in lockstep with ascii_dims (OC=0 for
+        // English, OC=1 for Chinese) so Ctrl+Space flips 0 -> 1 natively with zero re-entrant
+        // SetValue inside ITfCompartmentEventSink::OnChange.
+        if new_on {
+            port.set_keyboard_open(false);
+        }
+        port.sync_read_show_hint(new_on);
+    }
+    port.on_toggle_shown();
+    port.sync_langbar_icon();
+}
+
+pub(crate) fn should_show_post_key_idle_hint(idle_due: bool, post_key_cfg: Option<ClientConfig>, blocks_hint: bool) -> bool {
+    idle_due && post_key_cfg.is_some_and(|c| c.shift_toggle) && !blocks_hint
+}
+
+/// Pure gate for `CjkSpacing` while `OPENCLOSE == 0`: only idle state (no active composition,
+/// no open candidate/prediction selection, no in-flight `PendingKey`) may eat a strict ASCII
+/// alnum after Han; while composing or pending, `!open` always passes through.
+pub(crate) fn closed_openclose_allows_cjk_spacing(
+    has_comp: bool,
+    sel_open: bool,
+    has_pending_key: bool,
+    cjk_spacing_active: bool,
+    last_is_han: bool,
+    strict_alnum: bool,
+) -> bool {
+    !has_comp && !sel_open && !has_pending_key && cjk_spacing_active && last_is_han && strict_alnum
+}
+
+/// Pure decision for whether focus landed on a different document (or after `OnUninitDocumentMgr`
+/// cleared `last_focus_dim`), requiring `open_if_new` to restore the incoming document's `OPENCLOSE`.
+pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_arg_differs: bool) -> bool {
+    !tracked_same_as_incoming.unwrap_or(false) || prev_arg_differs
 }
 
 /// Pure `OnTestKeyDown` decision after context/keyboard-open gates (R2: no `Debug` because variant carries `Key`).
@@ -576,6 +690,7 @@ static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
     ITfThreadFocusSink,
     ITfKeyEventSink,
     ITfCompositionSink,
+    ITfCompartmentEventSink,
     ITfDisplayAttributeProvider,
     ITfFunctionProvider,
     ITfFnConfigure
@@ -588,6 +703,14 @@ pub struct TextService {
     key_sink_on: Cell<bool>,
     mgr_cookie: Cell<Option<u32>>,
     focus_cookie: Cell<Option<u32>>,
+    /// `ITfSource` of `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and its advise cookie (broken in `unadvise()`).
+    openclose_source: RefCell<Option<ITfSource>>,
+    openclose_cookie: Cell<Option<u32>>,
+    /// Re-entrancy guard set while programmatic `OPENCLOSE` writes run (`set_open_val`).
+    reconciling_openclose: Cell<bool>,
+    /// Last `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` state observed or written by this instance
+    /// (belt-and-suspenders reconciliation if an external `Ctrl+Space` transition arrives before `OnChange`).
+    last_openclose: Cell<bool>,
     /// `TfGuidAtom` of the composition's dashed underline attribute (`DISPLAY_ATTR_COMPOSING`).
     atom: Cell<u32>,
     /// `TfGuidAtom` of the active word/span or English-run highlight attribute (`DISPLAY_ATTR_ACTIVE`).
@@ -613,6 +736,10 @@ pub struct TextService {
     last_field_sensitive: Cell<bool>,
     /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
     langbar: RefCell<Option<ComObject<LangBarButton>>>,
+    /// Lone Shift tap state machine (`shift_tap.rs`).
+    shift_tap: RefCell<ShiftTap>,
+    /// Focus-switch and >= 30 s idle reminder tracker (`shift_tap.rs`, docs/spec/keys-and-composition.md §9.4).
+    idle_hint: RefCell<IdleModeHintTracker>,
     /// Memory-only previous-character category for `CjkSpacing` (strictly zero TSF `GetText` calls).
     last_char_kind: Cell<LastCharKind>,
     /// When to ask the host for the rerank / prediction of the open composition (docs/spec/windows-tip.md §5.4).
@@ -806,6 +933,10 @@ impl TextService {
             key_sink_on: Cell::new(false),
             mgr_cookie: Cell::new(None),
             focus_cookie: Cell::new(None),
+            openclose_source: RefCell::new(None),
+            openclose_cookie: Cell::new(None),
+            reconciling_openclose: Cell::new(false),
+            last_openclose: Cell::new(true),
             atom: Cell::new(0),
             atom_active: Cell::new(0),
             comp: RefCell::new(None),
@@ -817,6 +948,8 @@ impl TextService {
             last_focus_dim: RefCell::new(None),
             last_field_sensitive: Cell::new(false),
             langbar: RefCell::new(None),
+            shift_tap: RefCell::new(ShiftTap::default()),
+            idle_hint: RefCell::new(IdleModeHintTracker::default()),
             last_char_kind: Cell::new(LastCharKind::Unknown),
             poller: RefCell::new(Poller::default()),
             presentation: RefCell::new(Presentation::default()),
@@ -1355,6 +1488,8 @@ impl TextService_Impl {
             self.clear_pending_key_meta();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
+            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
+            let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -1369,6 +1504,8 @@ impl TextService_Impl {
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
+            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
+            let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -1628,6 +1765,9 @@ impl TextService_Impl {
                     p.key_answered(applied.pending && comp_open, applied.pred_pending && comp_open, client::now_ms(), applied.t_out, timing::record);
                 }
                 self.poll_sync();
+                if !comp_open {
+                    self.sync_openclose_if_idle_ascii();
+                }
             }
             TimerReapOutcome::StillPending => {
                 self.poll_sync();
@@ -1642,6 +1782,7 @@ impl TextService_Impl {
                 }
                 cand::hide_later();
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
             }
             TimerReapOutcome::NoPending => {
                 if let Ok(mut p) = self.poller.try_borrow_mut() {
@@ -1744,8 +1885,50 @@ impl TextService_Impl {
         }
     }
 
+    fn add_ascii_dim(&self, dim: &ITfDocumentMgr) {
+        let mut dims = self.ascii_dims.borrow_mut();
+        if !dims.iter().any(|x| same_com_identity(x, dim)) {
+            dims.push(dim.clone());
+        }
+    }
+
+    fn remove_ascii_dim(&self, dim: &ITfDocumentMgr) -> bool {
+        let mut dims = self.ascii_dims.borrow_mut();
+        if let Some(pos) = dims.iter().position(|x| same_com_identity(x, dim)) {
+            dims.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     fn current_ascii_mode(&self) -> bool {
-        self.focused_dim().is_some_and(|d| self.is_ascii_dim(&d))
+        !self.keyboard_open() || self.focused_dim().is_some_and(|d| self.is_ascii_dim(&d))
+    }
+
+    fn show_idle_mode_hint(&self, ctx: &ITfContext, ascii: bool) {
+        let target = Rc::new(Cell::new(None));
+        let (t2, ctx2) = (target.clone(), ctx.clone());
+        let granted = doc::request(ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+            t2.set(modehint::capture_from_context(ec, &ctx2, None));
+            Ok(())
+        });
+        if granted.is_ok() {
+            if let Some(hint_target) = target.take() {
+                modehint::show(hint_target, ascii);
+            }
+        }
+    }
+
+    fn maybe_show_passthrough_idle_hint(&self, ctx: &ITfContext, vk: u32, mods: Mods, ascii: bool) {
+        if !keys::is_typing_key(vk, mods) {
+            return;
+        }
+        let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
+        let composing_now = self.comp.borrow().is_some() || self.sel_open.get() || client::has_pending_key();
+        if self.idle_hint.borrow_mut().on_typing_key(shift_toggle_on, composing_now, client::now_ms()) {
+            self.show_idle_mode_hint(ctx, ascii);
+        }
     }
 
     /// Registers the taskbar mode indicator button (`GUID_LBI_INPUTMODE`) when permitted by `S6`.
@@ -1780,10 +1963,95 @@ impl TextService_Impl {
         }
     }
 
+    /// Shared mode-toggle entry point for both taskbar `OnClick` and lone Shift release (WIN-SHIFT-TOGGLE §2.1).
+    /// When `keyboard_open()` is false (Ctrl+Space closed keyboard), executes `REOPEN` back to Chinese (`OPENCLOSE = 1`
+    /// and `T_SET_ASCII(false)` if composing, rolling back on `SYNC_WRITE` refusal).
+    fn toggle_doc_english_mode(&self, dim: &ITfDocumentMgr, ctx_opt: Option<&ITfContext>) {
+        if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), client::has_pending_key()) {
+            return;
+        }
+        let _ = self.sync_observed_openclose();
+        struct RealToggleDocPort<'a> {
+            svc: &'a TextService_Impl,
+            dim: &'a ITfDocumentMgr,
+            ctx_opt: Option<&'a ITfContext>,
+        }
+        impl ToggleDocModePort for RealToggleDocPort<'_> {
+            fn keyboard_open(&self) -> bool {
+                self.svc.keyboard_open()
+            }
+            fn set_keyboard_open(&mut self, open: bool) {
+                if let Some(mgr) = self.svc.thread_mgr.borrow().clone() {
+                    let _ = self.svc.set_open_val(&mgr, self.svc.tid.get(), open);
+                }
+            }
+            fn remove_ascii_dim(&mut self) -> bool {
+                self.svc.remove_ascii_dim(self.dim)
+            }
+            fn add_ascii_dim(&mut self) {
+                self.svc.add_ascii_dim(self.dim);
+            }
+            fn toggle_ascii_dim(&mut self) -> bool {
+                self.svc.toggle_ascii_dim(self.dim)
+            }
+            fn has_comp(&self) -> bool {
+                self.svc.comp.borrow().is_some()
+            }
+            fn sync_read_show_hint(&mut self, ascii: bool) {
+                if let Some(ctx) = self.ctx_opt {
+                    self.svc.show_idle_mode_hint(ctx, ascii);
+                }
+            }
+            fn sync_write_set_ascii(&mut self, new_on: bool) -> std::result::Result<(), ()> {
+                let Some(ctx) = self.svc.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                    return Ok(());
+                };
+                self.svc.poller.borrow_mut().key();
+                self.svc.invalidate_presentation();
+                let tid = self.svc.tid.get();
+                let me = ctx_id(&ctx);
+                let atoms = self.svc.atoms();
+                let sink: ITfCompositionSink = self.svc.to_interface();
+                let svc = self.svc.to_object();
+                let spacing_on = self.svc.cjk_spacing_active();
+                let outcome = Rc::new(Cell::new(Outcome::default()));
+                let (o2, ctx2) = (outcome.clone(), ctx.clone());
+                let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                    let svc = svc.get();
+                    let reply = client::set_ascii(me, new_on);
+                    let t_out = timing::now_us();
+                    let mut port = RealSetAsciiPort { svc, ec, ctx: &ctx2, tid, me, atoms, sink: &sink, spacing_on };
+                    o2.set(process_set_ascii_reply(&mut port, reply, t_out));
+                    Ok(())
+                });
+                if let Err(e) = &granted {
+                    timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+                    return Err(());
+                }
+                let o = outcome.take();
+                if o.ran {
+                    cand::prewarm();
+                }
+                if let Some(hint_target) = finish_set_ascii(self.svc, true, o) {
+                    modehint::show(hint_target, new_on);
+                }
+                Ok(())
+            }
+            fn on_toggle_shown(&mut self) {
+                self.svc.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
+            }
+            fn sync_langbar_icon(&mut self) {
+                self.svc.sync_langbar_icon(false);
+            }
+        }
+        let mut port = RealToggleDocPort { svc: self, dim, ctx_opt };
+        run_toggle_doc_english_mode(&mut port);
+    }
+
     /// Left-click handler from `LangBarButton::OnClick` (WIN-W12 §1.1, S10).
     /// Toggles Chinese/English for the focused document across Win32/MSIX/Elevated/AppContainer apps.
     pub(crate) fn toggle_ascii_from_langbar(&self) {
-        if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), self.keyboard_open(), client::has_pending_key()) {
+        if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), client::has_pending_key()) {
             return;
         }
         let Some(dim) = self.focused_dim() else {
@@ -1796,62 +2064,7 @@ impl TextService_Impl {
                 return;
             }
         }
-        let new_on = self.toggle_ascii_dim(&dim);
-        let tid = self.tid.get();
-        let comp_ctx = self.comp.borrow().as_ref().map(|c| c.ctx.clone());
-        let Some(ctx) = comp_ctx else {
-            // Empty composition: do NOT send `T_SET_ASCII`; show floating mode hint when a context is available.
-            if let Some(ctx) = top_ctx {
-                let target = Rc::new(Cell::new(None));
-                let (t2, ctx2) = (target.clone(), ctx.clone());
-                let granted = doc::request(&ctx, tid, doc::SYNC_READ, move |ec| {
-                    t2.set(modehint::capture_from_context(ec, &ctx2, None));
-                    Ok(())
-                });
-                if granted.is_ok() {
-                    if let Some(hint_target) = target.take() {
-                        modehint::show(hint_target, new_on);
-                    }
-                }
-            }
-            self.sync_langbar_icon(false);
-            return;
-        };
-
-        // Composition is open: send `T_SET_ASCII` inside a synchronous write edit session.
-        self.poller.borrow_mut().key();
-        self.invalidate_presentation();
-        let me = ctx_id(&ctx);
-        let atoms = self.atoms();
-        let sink: ITfCompositionSink = self.to_interface();
-        let svc = self.to_object();
-        let spacing_on = self.cjk_spacing_active();
-        let outcome = Rc::new(Cell::new(Outcome::default()));
-        let (o2, ctx2) = (outcome.clone(), ctx.clone());
-        let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
-            let svc = svc.get();
-            let reply = client::set_ascii(me, new_on);
-            let t_out = timing::now_us();
-            let mut port = RealSetAsciiPort { svc, ec, ctx: &ctx2, tid, me, atoms, sink: &sink, spacing_on };
-            o2.set(process_set_ascii_reply(&mut port, reply, t_out));
-            Ok(())
-        });
-        if granted.is_err() {
-            // Edit session refused: revert local per-document toggle so TIP and host do not diverge.
-            let _ = self.toggle_ascii_dim(&dim);
-            if let Err(e) = &granted {
-                timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
-            }
-            return;
-        }
-        let o = outcome.take();
-        if o.ran {
-            cand::prewarm();
-        }
-        if let Some(hint_target) = finish_set_ascii(self, granted.is_ok(), o) {
-            modehint::show(hint_target, new_on);
-        }
-        self.sync_langbar_icon(false);
+        self.toggle_doc_english_mode(&dim, top_ctx.as_ref());
     }
 
     /// Samples whether personal learning is paused for the active field or host process (`InitMenu` Item 1, WIN-W12 §1.2).
@@ -1954,13 +2167,25 @@ impl TextService_Impl {
             self.atom_active.set(cats.RegisterGUID(&DISPLAY_ATTR_ACTIVE)?);
             // The keyboard is "open"; while this compartment reads closed, the key sinks pass keys through.
             Self::set_open(mgr, tid);
+            self.last_openclose.set(true);
+            // Subscribe to OPENCLOSE changes on the compartment's own ITfSource (fail-soft).
+            if let Ok(cm) = mgr.cast::<ITfCompartmentMgr>() {
+                if let Ok(comp) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
+                    if let Ok(oc_src) = comp.cast::<ITfSource>() {
+                        if let Ok(sink) = self.to_interface::<ITfCompartmentEventSink>().cast::<IUnknown>() {
+                            if let Ok(cookie) = oc_src.AdviseSink(&ITfCompartmentEventSink::IID, &sink) {
+                                *self.openclose_source.borrow_mut() = Some(oc_src);
+                                self.openclose_cookie.set(Some(cookie));
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Sets the thread's keyboard compartment to open (docs/spec/windows-tip.md §3.5: this slice is always in Chinese mode). Windows keeps the open state per
-    /// window, so a newly focused window can read closed: called on ActivateEx and on every focus change to this thread or document.
-    /// Returns whether it read closed before.
+    /// Sets the thread's keyboard compartment to open (called from `advise` before compartment sink registration).
     fn set_open(mgr: &ITfThreadMgr, tid: u32) -> bool {
         let Ok(cm) = mgr.cast::<ITfCompartmentMgr>() else { return false };
         let was_closed = flag(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) == Some(false);
@@ -1973,10 +2198,67 @@ impl TextService_Impl {
         was_closed
     }
 
+    /// Writes `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` (`1` or `0`) under a re-entrancy guard on
+    /// `reconciling_openclose`, returning whether the compartment previously read closed.
+    fn set_open_val(&self, mgr: &ITfThreadMgr, tid: u32, open: bool) -> bool {
+        struct ReconcileGuard<'a>(&'a Cell<bool>, bool);
+        impl Drop for ReconcileGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _guard = ReconcileGuard(&self.reconciling_openclose, self.reconciling_openclose.replace(true));
+        let Ok(cm) = mgr.cast::<ITfCompartmentMgr>() else { return false };
+        let was_closed = flag(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) == Some(false);
+        // SAFETY: live interfaces; a failure leaves the compartment as it was.
+        let wrote_ok = unsafe {
+            cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
+                .and_then(|c| c.SetValue(tid, &VARIANT::from(if open { 1i32 } else { 0i32 })))
+                .is_ok()
+        };
+        if wrote_ok {
+            self.last_openclose.set(open);
+        }
+        was_closed
+    }
+
+    /// Reads `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and reconciles `ascii_dims` + taskbar icon
+    /// if the compartment changed externally (e.g. `Ctrl+Space`) without a prior `OnChange` call.
+    fn sync_observed_openclose(&self) -> bool {
+        let open = self.keyboard_open();
+        let prev = self.last_openclose.replace(open);
+        if open != prev && self.comp.borrow().is_none() && !client::has_pending_key() {
+            if let Some(d) = self.focused_dim() {
+                if open {
+                    let _ = self.remove_ascii_dim(&d);
+                } else {
+                    self.add_ascii_dim(&d);
+                }
+            }
+            self.sync_langbar_icon(false);
+        }
+        open
+    }
+
+    /// After a composition finishes, if the focused document is still in `ascii_dims` (user toggled
+    /// English mid-composition and then committed), close `OPENCLOSE` so `OC` stays in lockstep
+    /// with `ascii_dims` while idle.
+    fn sync_openclose_if_idle_ascii(&self) {
+        if !self.active.get() || self.comp.borrow().is_some() || client::has_pending_key() {
+            return;
+        }
+        if self.keyboard_open() && self.focused_dim().is_some_and(|d| self.is_ascii_dim(&d)) {
+            if let Some(mgr) = self.thread_mgr.borrow().clone() {
+                let _ = self.set_open_val(&mgr, self.tid.get(), false);
+            }
+        }
+    }
+
     /// On a focus change to this thread or to a document: the first time a document manager gets focus, open the keyboard (see
-    /// `set_open`); later visits keep whatever state it has (the open state follows the window, as Microsoft Zhuyin's does, W0).
+    /// `set_open_val`); when switching between two previously-seen documents on the same thread, restore that document's
+    /// `ascii_dims` state into `OPENCLOSE` so per-document English/Chinese mode stays in lockstep with `Ctrl+Space`.
     /// `dim` None means "the thread's current focus".
-    fn open_if_new(&self, dim: Option<&ITfDocumentMgr>) {
+    fn open_if_new(&self, dim: Option<&ITfDocumentMgr>, sync_existing_doc: bool) {
         if !self.active.get() {
             return;
         }
@@ -1990,13 +2272,29 @@ impl TextService_Impl {
         let new = !self.seen_dims.borrow().iter().any(|x| same_com_identity(x, &d));
         if new {
             self.seen_dims.borrow_mut().push(d);
-            if Self::set_open(&m, self.tid.get()) {
+            if self.set_open_val(&m, self.tid.get(), true) {
                 timing::diag(timing::EV_REOPENED);
+            }
+        } else if sync_existing_doc {
+            let want_open = !self.is_ascii_dim(&d);
+            if self.keyboard_open() != want_open {
+                let _ = self.set_open_val(&m, self.tid.get(), want_open);
+            } else {
+                self.last_openclose.set(want_open);
             }
         }
     }
 
     fn unadvise(&self) {
+        // Take BOTH `openclose_source` and `openclose_cookie` out of their cells BEFORE `UnadviseSink` (zero `RefCell` borrows held).
+        let oc_src = self.openclose_source.borrow_mut().take();
+        let oc_cookie = self.openclose_cookie.take();
+        if let (Some(src), Some(cookie)) = (oc_src, oc_cookie) {
+            // SAFETY: live `ITfSource` on `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE`; zero `RefCell` borrows held.
+            unsafe {
+                let _ = src.UnadviseSink(cookie);
+            }
+        }
         let mgr = self.thread_mgr.borrow().clone();
         // Take `langbar` out of `RefCell` BEFORE calling `RemoveItem` or `detach()` (S8/S9).
         let old_langbar = self.langbar.borrow_mut().take();
@@ -2048,6 +2346,8 @@ impl TextService_Impl {
     fn deactivate(&self) -> Result<()> {
         self.guarded(|| {
             self.end_own_composition();
+            self.shift_tap.borrow_mut().interrupt();
+            self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             cand::destroy();
@@ -2060,6 +2360,7 @@ impl TextService_Impl {
             self.ascii_dims.borrow_mut().clear();
             *self.last_focus_dim.borrow_mut() = None;
             *self.thread_mgr.borrow_mut() = None;
+            self.last_openclose.set(true);
             self.active.set(false);
             Ok(())
         })
@@ -2078,15 +2379,31 @@ impl TextService_Impl {
         }
     }
 
-    /// Pure Shift key-down never eats, never bumps the poller, and must not overwrite
-    /// `last_char_kind` before `Shift+A..Z` arrives (preserving `CjkSpacing` across Han -> Shift+A).
-    fn is_shift_vk(vk: u32) -> bool {
-        matches!(vk, 0x10 | 0xA0 | 0xA1)
+    /// Observes a Shift key-down (from either `OnTestKeyDown` or `OnKeyDown`) or interrupts any
+    /// in-progress lone-Shift press on a non-Shift key. Returns `true` iff `vk` is a Shift key.
+    fn observe_shift_or_interrupt_down(&self, vk: u32, lparam: LPARAM) -> bool {
+        if !shift_tap::is_shift_vk(vk) {
+            self.shift_tap.borrow_mut().interrupt();
+            return false;
+        }
+        let msg_side = shift_tap::shift_side_from_msg(vk, lparam.0);
+        let zero_sc = shift_tap::is_zero_scancode_shift(vk, lparam.0);
+        let env = shift_tap::read_env();
+        match shift_tap::resolve_down_side(msg_side, zero_sc, env) {
+            Some(side) => self.shift_tap.borrow_mut().on_shift_down(
+                side,
+                shift_tap::is_repeat_lparam(lparam.0),
+                env,
+                client::now_ms(),
+            ),
+            None => self.shift_tap.borrow_mut().interrupt(),
+        }
+        true
     }
 
-    fn test_key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
+    fn test_key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
         let vk = wparam.0 as u32;
-        if Self::is_shift_vk(vk) {
+        if self.observe_shift_or_interrupt_down(vk, lparam) {
             return Ok(false);
         }
 
@@ -2103,8 +2420,27 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?;
-        if !self.keyboard_open() {
-            self.last_char_kind.set(LastCharKind::Unknown);
+        let open = self.sync_observed_openclose();
+        if !open {
+            if Self::context_usable(ctx) {
+                let mods = read_mods();
+                if closed_openclose_allows_cjk_spacing(
+                    self.comp.borrow().is_some(),
+                    self.sel_open.get(),
+                    client::has_pending_key(),
+                    self.cjk_spacing_active(),
+                    self.last_char_kind.get() == LastCharKind::Han,
+                    cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+                ) {
+                    // SAFETY: no preconditions.
+                    timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                    return Ok(true);
+                }
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
+            } else {
+                self.last_char_kind.set(LastCharKind::Unknown);
+            }
             timing::diag(timing::EV_TEST_CLOSED);
             return Ok(false);
         }
@@ -2140,6 +2476,7 @@ impl TextService_Impl {
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                     return Ok(false);
                 }
                 // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one.
@@ -2149,28 +2486,68 @@ impl TextService_Impl {
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 } else {
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 }
                 Ok(eat)
             }
             TestKeyDecision::PassKeepKind => Ok(false),
             TestKeyDecision::PassUpdateKind => {
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 Ok(false)
             }
         }
     }
 
-    fn test_key_up(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn key_up(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<bool> {
+    /// Handles a Shift key-up (from either `OnTestKeyUp` or `OnKeyUp`).
+    /// `ShiftTap::on_shift_up` consumes `self.press.take()?` atomically so duplicate
+    /// `OnTestKeyUp` + `OnKeyUp` notifications toggle at most once. Always returns `Ok(false)`.
+    fn handle_shift_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
         let vk = wparam.0 as u32;
-        if Self::is_shift_vk(vk) {
+        if !shift_tap::is_shift_vk(vk) {
+            return Ok(false);
+        }
+        let msg_side = shift_tap::shift_side_from_msg(vk, lparam.0);
+        let zero_sc = shift_tap::is_zero_scancode_shift(vk, lparam.0);
+        let env = shift_tap::read_env();
+        let Some(side) = self.shift_tap.borrow().resolve_up_side(msg_side, zero_sc, env) else {
+            self.shift_tap.borrow_mut().interrupt();
+            return Ok(false);
+        };
+        let Some(side) = self.shift_tap.borrow_mut().on_shift_up(side, env, client::now_ms()) else {
+            return Ok(false);
+        };
+        if !self.active.get() || client::blocked() || client::has_pending_key() {
+            return Ok(false);
+        }
+        let ctx = pic.ok()?.clone();
+        if !Self::context_usable(&ctx) {
+            return Ok(false);
+        }
+        let Some(cfg) = client::config_for_shift_tap() else {
+            return Ok(false);
+        };
+        if !cfg.shift_toggle || !shift_tap::side_allowed(cfg.shift_side, side) {
+            return Ok(false);
+        }
+        let Some(dim) = self.doc_mgr_for(&ctx) else {
+            return Ok(false);
+        };
+        self.toggle_doc_english_mode(&dim, Some(&ctx));
+        Ok(false)
+    }
+
+    fn test_key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        self.handle_shift_up(pic, wparam, lparam)
+    }
+
+    fn key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        self.handle_shift_up(pic, wparam, lparam)
+    }
+
+    fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        let vk = wparam.0 as u32;
+        if self.observe_shift_or_interrupt_down(vk, lparam) {
             return Ok(false);
         }
         let t0 = timing::now_us();
@@ -2191,18 +2568,35 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?.clone();
-        if !self.keyboard_open() {
-            self.last_char_kind.set(LastCharKind::Unknown);
-            timing::diag(timing::EV_KD_CLOSED);
-            return Ok(false);
+        let open = self.sync_observed_openclose();
+        let mods = read_mods();
+        if !open {
+            if !Self::context_usable(&ctx) {
+                self.last_char_kind.set(LastCharKind::Unknown);
+                timing::diag(timing::EV_KD_CLOSED);
+                return Ok(false);
+            }
+            if !closed_openclose_allows_cjk_spacing(
+                self.comp.borrow().is_some(),
+                self.sel_open.get(),
+                client::has_pending_key(),
+                self.cjk_spacing_active(),
+                self.last_char_kind.get() == LastCharKind::Han,
+                cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+            ) {
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
+                timing::diag(timing::EV_KD_CLOSED);
+                return Ok(false);
+            }
         }
         if !Self::context_usable(&ctx) {
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_KD_CONTEXT);
             return Ok(false);
         }
-        let mods = read_mods();
-        let ascii_mode = self.is_ascii_mode(&ctx);
+        let ascii_mode = !open || self.is_ascii_mode(&ctx);
+        let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
@@ -2221,6 +2615,7 @@ impl TextService_Impl {
                 client::escape_pending_key();
                 self.clear_pending_key_meta();
                 self.end_own_composition();
+                self.sync_openclose_if_idle_ascii();
                 if let Err(e) = &granted {
                     timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
                 }
@@ -2228,9 +2623,13 @@ impl TextService_Impl {
             }
             self.cand_closed();
             self.poll_ended();
+            self.sync_openclose_if_idle_ascii();
             return Ok(true);
         }
         if client::has_pending_key() {
+            if keys::is_typing_key(vk, mods) {
+                let _ = self.idle_hint.borrow_mut().on_typing_key(shift_toggle_on, true, client::now_ms());
+            }
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
             let atoms = self.atoms();
@@ -2313,6 +2712,7 @@ impl TextService_Impl {
             if o.pass {
                 self.cand_closed();
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
                 return Ok(o.eaten);
             }
             if o.ran || o.eaten {
@@ -2330,13 +2730,20 @@ impl TextService_Impl {
                 let comp_open = self.comp.borrow().is_some();
                 self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                 self.poll_sync();
+                if !comp_open {
+                    self.sync_openclose_if_idle_ascii();
+                }
             } else if o.eaten {
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
             }
             return Ok(o.eaten);
         }
         let window = self.sel_open.get();
         let composing_now = self.comp.borrow().is_some() || window;
+        // Defer shift_toggle evaluation until after client::key() may connect and cache Welcome.config.
+        let idle_due = keys::is_typing_key(vk, mods)
+            && self.idle_hint.borrow_mut().on_typing_key(true, composing_now, client::now_ms());
         if ascii_mode && !composing_now {
             if self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han {
                 if let Some(ch) = cjk_spacing::strict_ascii_alnum(vk, mods) {
@@ -2345,25 +2752,40 @@ impl TextService_Impl {
                     let ctx2 = ctx.clone();
                     let ok = Rc::new(Cell::new(false));
                     let ok2 = ok.clone();
+                    let hint_target = Rc::new(Cell::new(None));
+                    let ht2 = hint_target.clone();
                     let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
                         let svc = svc.get();
                         let mut kind = svc.last_char_kind.get();
                         let r = doc::insert_spaced_ascii(ec, &ctx2, ch, &mut kind);
                         svc.last_char_kind.set(if r.is_ok() { kind } else { LastCharKind::Unknown });
                         ok2.set(r.is_ok());
+                        if r.is_ok() && idle_due && shift_toggle_on {
+                            ht2.set(modehint::capture_from_context(ec, &ctx2, None));
+                        }
                         r
                     });
                     if let Err(e) = &granted {
                         self.last_char_kind.set(LastCharKind::Unknown);
                         timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+                    } else if ok.get() {
+                        if let Some(target) = hint_target.take() {
+                            modehint::show(target, true);
+                        }
                     }
                     return Ok(granted.is_ok() && ok.get());
                 }
+            }
+            if idle_due && shift_toggle_on {
+                self.show_idle_mode_hint(&ctx, true);
             }
             self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             return Ok(false);
         }
         let Some(raw_k) = map_key(vk, mods, self.page_keys_open.get()) else {
+            if idle_due && shift_toggle_on {
+                self.show_idle_mode_hint(&ctx, ascii_mode);
+            }
             if !composing_now {
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             }
@@ -2500,12 +2922,19 @@ impl TextService_Impl {
                     let page_keys_open = keys::page_keys_open(&out);
                     let sel_open = out.candidate_selected >= 0;
                     let action = capture_action(ec, &ctx2, &svc.comp, &out, t_out, privacy.suppress_cand);
+                    let mode_hint = if should_show_post_key_idle_hint(idle_due, client::last_config(), privacy.blocks_hint()) {
+                        let hint_comp = svc.comp.borrow().clone();
+                        modehint::capture_from_context(ec, &ctx2, hint_comp.as_ref().map(|c| &c.composition))
+                    } else {
+                        None
+                    };
                     o2.set(Outcome {
                         ran: true,
                         eaten,
                         page_keys_open,
                         sel_open,
                         action,
+                        mode_hint,
                         pending: out.pending,
                         pred_pending: out.pred_pending,
                         keep_ui: false,
@@ -2557,6 +2986,11 @@ impl TextService_Impl {
                 self.cand_closed();
             }
         }
+        if granted.is_ok() {
+            if let Some(hint_target) = o.mode_hint {
+                modehint::show(hint_target, ascii_mode);
+            }
+        }
         if o.ran {
             // Event 3 ends after the window is updated: the DLL's whole share of one key.
             timing::record(timing::EV_KEY, t0, timing::now_us());
@@ -2570,9 +3004,13 @@ impl TextService_Impl {
             let comp_open = granted.is_ok() && self.comp.borrow().is_some();
             self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
             self.poll_sync();
+            if !comp_open {
+                self.sync_openclose_if_idle_ascii();
+            }
         } else if o.eaten {
             // The composition was ended because the host was out of reach (§5.6).
             self.poll_ended();
+            self.sync_openclose_if_idle_ascii();
         }
         Ok(o.eaten && granted.is_ok())
     }
@@ -2659,9 +3097,13 @@ impl TextService_Impl {
                                     let comp_open = self.comp.borrow().is_some();
                                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                                     self.poll_sync();
+                                    if !comp_open {
+                                        self.sync_openclose_if_idle_ascii();
+                                    }
                                 } else if o.pass {
                                     self.cand_closed();
                                     self.poll_ended();
+                                    self.sync_openclose_if_idle_ascii();
                                 } else {
                                     if let Ok(mut p) = self.poller.try_borrow_mut() {
                                         p.clear_pending_key();
@@ -2856,8 +3298,12 @@ impl TextService_Impl {
                     let comp_open = granted.is_ok() && self.comp.borrow().is_some();
                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                     self.poll_sync();
+                    if !comp_open {
+                        self.sync_openclose_if_idle_ascii();
+                    }
                 } else if o.eaten {
                     self.poll_ended();
+                    self.sync_openclose_if_idle_ascii();
                 }
             },
             || {
@@ -2865,6 +3311,8 @@ impl TextService_Impl {
                 client::reset_after_panic();
                 drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
                 let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
+                let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
+                let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
                 self.last_char_kind.set(LastCharKind::Unknown);
                 self.cand_closed();
                 modehint::hide();
@@ -2875,6 +3323,8 @@ impl TextService_Impl {
 
     fn composition_terminated(&self, ecwrite: u32, pcomposition: Ref<'_, ITfComposition>) -> Result<()> {
         self.guarded(|| {
+            self.shift_tap.borrow_mut().interrupt();
+            self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             // Only the composition this instance holds (the same interface pointer) is cleared; any other one is not ours to touch.
             let Ok(done) = pcomposition.ok() else { return Ok(()) };
@@ -2906,6 +3356,7 @@ impl TextService_Impl {
                     }
                 }
                 process_focus_transfer(&mut WinFocusPort(self), Some(ctx_id(&c.ctx)));
+                self.sync_openclose_if_idle_ascii();
             }
             Ok(())
         })
@@ -2932,7 +3383,11 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
 #[cfg(windows)]
 impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, _fforeground: BOOL) -> Result<()> {
-        Ok(())
+        self.guarded(|| {
+            let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
+            let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
+            Ok(())
+        })
     }
     fn OnTestKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.guarded_key(|| self.test_key_down(pic, wparam, lparam))
@@ -2989,15 +3444,31 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         })
     }
     /// A different document got the focus: the composition of the old one ends, its text stays.
-    fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, _pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+    fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
+            self.shift_tap.borrow_mut().interrupt();
+            self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
             if let Ok(d) = pdimfocus.ok() {
+                let prev_tracked = self.last_focus_dim.borrow().clone();
+                let switched_doc = focus_doc_switched(
+                    prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)),
+                    pdimprevfocus.ok().is_ok_and(|prev| !same_com_identity(prev, d)),
+                );
+                if !switched_doc {
+                    let _ = self.sync_observed_openclose();
+                }
                 *self.last_focus_dim.borrow_mut() = Some(d.clone());
-                self.open_if_new(Some(d));
+                self.open_if_new(Some(d), switched_doc);
+                if !switched_doc {
+                    self.sync_openclose_if_idle_ascii();
+                }
+            } else {
+                let _ = self.sync_observed_openclose();
+                self.sync_openclose_if_idle_ascii();
             }
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
@@ -3024,15 +3495,28 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
+            self.shift_tap.borrow_mut().interrupt();
+            self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
-            if let Some(m) = self.thread_mgr.borrow().clone() {
+            let cur_dim = self
+                .thread_mgr
+                .borrow()
+                .clone()
                 // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
-                if let Ok(d) = unsafe { m.GetFocus() } {
-                    *self.last_focus_dim.borrow_mut() = Some(d);
-                }
+                .and_then(|m| unsafe { m.GetFocus() }.ok());
+            let prev_tracked = self.last_focus_dim.borrow().clone();
+            let switched_doc = cur_dim
+                .as_ref()
+                .is_some_and(|d| focus_doc_switched(prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)), false));
+            if let Some(d) = cur_dim.as_ref() {
+                *self.last_focus_dim.borrow_mut() = Some(d.clone());
             }
-            self.open_if_new(None);
+            self.open_if_new(cur_dim.as_ref(), switched_doc);
+            if !switched_doc {
+                let _ = self.sync_observed_openclose();
+                self.sync_openclose_if_idle_ascii();
+            }
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
                 let release_ctx = pending_ctx.as_ref().map(ctx_id);
@@ -3049,10 +3533,69 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     /// The focus went to another thread (another window of the same process included).
     fn OnKillThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
+            self.shift_tap.borrow_mut().interrupt();
+            self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
+            self.sync_openclose_if_idle_ascii();
+            Ok(())
+        })
+    }
+}
+
+#[cfg(windows)]
+impl ITfCompartmentEventSink_Impl for TextService_Impl {
+    fn OnChange(&self, rguid: *const GUID) -> Result<()> {
+        self.guarded(|| {
+            if rguid.is_null() {
+                return Ok(());
+            }
+            // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+            let guid = unsafe { *rguid };
+            if guid != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+                return Ok(());
+            }
+            if !self.active.get() || self.reconciling_openclose.get() {
+                return Ok(());
+            }
+            let open = self.keyboard_open();
+            self.last_openclose.set(open);
+            let composing = self.comp.borrow().is_some();
+            let has_pending_key = client::has_pending_key();
+            let dim = self.focused_dim();
+            match decide_openclose_change(open, composing, has_pending_key) {
+                OpenCloseAction::SyncChineseIdle => {
+                    if let Some(d) = dim {
+                        let _ = self.remove_ascii_dim(&d);
+                        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+                        if let Ok(ctx) = unsafe { d.GetTop() } {
+                            if Self::context_usable(&ctx) {
+                                self.show_idle_mode_hint(&ctx, false);
+                            }
+                        }
+                    }
+                    self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
+                    self.sync_langbar_icon(false);
+                }
+                OpenCloseAction::SyncEnglishIdle => {
+                    if let Some(d) = dim {
+                        self.add_ascii_dim(&d);
+                        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+                        if let Ok(ctx) = unsafe { d.GetTop() } {
+                            if Self::context_usable(&ctx) {
+                                self.show_idle_mode_hint(&ctx, true);
+                            }
+                        }
+                    }
+                    self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
+                    self.sync_langbar_icon(false);
+                }
+                OpenCloseAction::SyncIconOnly => {
+                    self.sync_langbar_icon(false);
+                }
+            }
             Ok(())
         })
     }
@@ -3786,11 +4329,210 @@ mod tests {
 
     #[test]
     fn pending_key_row7_langbar_set_ascii_guard_blocks_before_flipping_ascii_dims() {
-        assert!(!should_ignore_langbar_ascii_toggle(true, false, true, false));
-        assert!(should_ignore_langbar_ascii_toggle(true, false, true, true), "PendingKey blocks SetAscii before toggle_ascii_dim");
-        assert!(should_ignore_langbar_ascii_toggle(false, false, true, false));
-        assert!(should_ignore_langbar_ascii_toggle(true, true, true, false));
-        assert!(should_ignore_langbar_ascii_toggle(true, false, false, false));
+        assert!(!should_ignore_langbar_ascii_toggle(true, false, false));
+        assert!(should_ignore_langbar_ascii_toggle(true, false, true), "PendingKey blocks SetAscii before toggle_ascii_dim");
+        assert!(should_ignore_langbar_ascii_toggle(false, false, false));
+        assert!(should_ignore_langbar_ascii_toggle(true, true, false));
+    }
+
+    #[test]
+    fn openclose_change_decision_covers_bidirectional_ctrl_space_rules() {
+        // 0 -> 1 while idle: clear ascii_dims, show 「中」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(true, false, false), OpenCloseAction::SyncChineseIdle);
+        // 1 -> 0 while idle: add ascii_dims, show 「英」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(false, false, false), OpenCloseAction::SyncEnglishIdle);
+        // While composing or PendingKey: never SYNC_WRITE or touch ascii_dims in OnChange; sync icon only.
+        assert_eq!(decide_openclose_change(false, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(false, false, true), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, false, true), OpenCloseAction::SyncIconOnly);
+    }
+
+    #[test]
+    fn closed_openclose_cjk_spacing_and_focus_doc_switch_gates() {
+        // Idle + CjkSpacing + Han + strict alnum -> allowed even when OPENCLOSE == 0.
+        assert!(closed_openclose_allows_cjk_spacing(false, false, false, true, true, true));
+        // Composing, open candidate selection, or PendingKey -> MUST pass through when OPENCLOSE == 0.
+        assert!(!closed_openclose_allows_cjk_spacing(true, false, false, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, true, false, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, true, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, false, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, true, false, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, true, true, false));
+
+        // After OnUninitDocumentMgr clears last_focus_dim (None) -> treated as switched doc.
+        assert!(focus_doc_switched(None, false));
+        // Different tracked doc -> switched.
+        assert!(focus_doc_switched(Some(false), false));
+        // Same tracked doc but pdimprevfocus differs -> switched.
+        assert!(focus_doc_switched(Some(true), true));
+        // Same tracked doc and same/no prev -> NOT switched.
+        assert!(!focus_doc_switched(Some(true), false));
+    }
+
+    struct MockToggleDocPort {
+        keyboard_open: bool,
+        in_ascii_dim: bool,
+        has_comp: bool,
+        sync_write_ok: bool,
+        hints_shown: Vec<bool>,
+        set_ascii_calls: Vec<bool>,
+        toggle_shown_calls: u32,
+        sync_icon_calls: u32,
+    }
+
+    impl ToggleDocModePort for MockToggleDocPort {
+        fn keyboard_open(&self) -> bool {
+            self.keyboard_open
+        }
+        fn set_keyboard_open(&mut self, open: bool) {
+            self.keyboard_open = open;
+        }
+        fn remove_ascii_dim(&mut self) -> bool {
+            let had = self.in_ascii_dim;
+            self.in_ascii_dim = false;
+            had
+        }
+        fn add_ascii_dim(&mut self) {
+            self.in_ascii_dim = true;
+        }
+        fn toggle_ascii_dim(&mut self) -> bool {
+            self.in_ascii_dim = !self.in_ascii_dim;
+            self.in_ascii_dim
+        }
+        fn has_comp(&self) -> bool {
+            self.has_comp
+        }
+        fn sync_read_show_hint(&mut self, ascii: bool) {
+            self.hints_shown.push(ascii);
+        }
+        fn sync_write_set_ascii(&mut self, new_on: bool) -> std::result::Result<(), ()> {
+            self.set_ascii_calls.push(new_on);
+            if self.sync_write_ok {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        fn on_toggle_shown(&mut self) {
+            self.toggle_shown_calls += 1;
+        }
+        fn sync_langbar_icon(&mut self) {
+            self.sync_icon_calls += 1;
+        }
+    }
+
+    #[test]
+    fn toggle_doc_english_mode_reopen_composing_sends_set_ascii_false_and_rolls_back_on_refusal() {
+        // 1. REOPEN while idle (Ctrl+Space closed keyboard, OC=0, ad=0): reopens OC=1, shows 「中」.
+        let mut p_idle = MockToggleDocPort {
+            keyboard_open: false,
+            in_ascii_dim: false,
+            has_comp: false,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_idle);
+        assert!(p_idle.keyboard_open && !p_idle.in_ascii_dim);
+        assert!(p_idle.set_ascii_calls.is_empty());
+        assert_eq!(p_idle.hints_shown, vec![false]);
+        assert_eq!(p_idle.toggle_shown_calls, 1);
+        assert_eq!(p_idle.sync_icon_calls, 1);
+
+        // 2. REOPEN while composing (OC=0, ad=1, comp=true): clears ad, sets OC=1, sends T_SET_ASCII(false).
+        let mut p_comp_ok = MockToggleDocPort {
+            keyboard_open: false,
+            in_ascii_dim: true,
+            has_comp: true,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_comp_ok);
+        assert!(p_comp_ok.keyboard_open && !p_comp_ok.in_ascii_dim);
+        assert_eq!(p_comp_ok.set_ascii_calls, vec![false]);
+        assert_eq!(p_comp_ok.toggle_shown_calls, 1);
+        assert_eq!(p_comp_ok.sync_icon_calls, 1);
+
+        // 3. REOPEN while composing when SYNC_WRITE is refused: rolls back BOTH OC=0 AND had_ad=true!
+        let mut p_comp_refused = MockToggleDocPort {
+            keyboard_open: false,
+            in_ascii_dim: true,
+            has_comp: true,
+            sync_write_ok: false,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_comp_refused);
+        assert!(!p_comp_refused.keyboard_open, "SYNC_WRITE refusal must roll back OPENCLOSE=0");
+        assert!(p_comp_refused.in_ascii_dim, "SYNC_WRITE refusal must restore had_ad=true");
+        assert_eq!(p_comp_refused.set_ascii_calls, vec![false]);
+        assert_eq!(p_comp_refused.toggle_shown_calls, 0);
+        assert_eq!(p_comp_refused.sync_icon_calls, 0);
+
+        // 4. OPEN while composing when SYNC_WRITE is refused: reverts ascii_dims toggle.
+        let mut p_open_refused = MockToggleDocPort {
+            keyboard_open: true,
+            in_ascii_dim: false,
+            has_comp: true,
+            sync_write_ok: false,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_open_refused);
+        assert!(p_open_refused.keyboard_open);
+        assert!(!p_open_refused.in_ascii_dim, "OPEN SYNC_WRITE refusal must revert ascii_dims");
+        assert_eq!(p_open_refused.set_ascii_calls, vec![true]);
+        assert_eq!(p_open_refused.toggle_shown_calls, 0);
+        assert_eq!(p_open_refused.sync_icon_calls, 0);
+
+        // 5. S0 idle Chinese -> English via Shift / taskbar: sets BOTH in_ascii_dim=true AND keyboard_open=false
+        // so a single subsequent Ctrl+Space flips 0 -> 1 back to Chinese natively (zero re-entrant SetValue).
+        let mut p_idle_to_en = MockToggleDocPort {
+            keyboard_open: true,
+            in_ascii_dim: false,
+            has_comp: false,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_idle_to_en);
+        assert!(!p_idle_to_en.keyboard_open, "S0 idle EN must close OPENCLOSE=0 for native Ctrl+Space parity");
+        assert!(p_idle_to_en.in_ascii_dim);
+        assert!(p_idle_to_en.set_ascii_calls.is_empty());
+        assert_eq!(p_idle_to_en.hints_shown, vec![true]);
+        assert_eq!(p_idle_to_en.toggle_shown_calls, 1);
+        assert_eq!(p_idle_to_en.sync_icon_calls, 1);
+
+        // 6. S2 composing Chinese -> English: keeps keyboard_open=true while composition stays open so TSF
+        // continues delivering keys into the composition.
+        let mut p_comp_to_en = MockToggleDocPort {
+            keyboard_open: true,
+            in_ascii_dim: false,
+            has_comp: true,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_comp_to_en);
+        assert!(p_comp_to_en.keyboard_open, "mid-comp EN must keep OPENCLOSE=1 while composing");
+        assert!(p_comp_to_en.in_ascii_dim);
+        assert_eq!(p_comp_to_en.set_ascii_calls, vec![true]);
+        assert_eq!(p_comp_to_en.toggle_shown_calls, 1);
+        assert_eq!(p_comp_to_en.sync_icon_calls, 1);
     }
 
     #[test]
@@ -3995,6 +4737,62 @@ mod tests {
         assert_eq!(p_focus.released_ctxs, vec![0xABCD]);
     }
 
+    #[test]
+    fn post_key_idle_hint_uses_welcome_shift_toggle_even_when_pre_connect_config_was_empty_or_stale() {
+        #[cfg(not(windows))]
+        use crate::shift_tap::IdleModeHintTracker;
+
+        let typing_mods = Mods::default();
+        assert!(keys::is_typing_key(0x41, typing_mods));
+
+        // 1. Pre-connect last_config() is None (shift_toggle_on = false), then client::key() connects
+        //    and receives Welcome { shift_toggle: true } -> first-key reminder MUST show once.
+        let mut tracker = IdleModeHintTracker::default();
+        let pre_connect_none: Option<ClientConfig> = None;
+        assert!(!pre_connect_none.is_some_and(|c| c.shift_toggle));
+        let idle_due_1 = keys::is_typing_key(0x41, typing_mods) && tracker.on_typing_key(true, false, 1_000);
+        assert!(idle_due_1);
+        assert_eq!(tracker.last_typing_ms(), Some(1_000));
+        let (welcome_on, mismatch_on) = client::apply_welcome(
+            shanjie_win_proto::BUILD_HASH,
+            ClientConfig { shift_toggle: true, ..ClientConfig::default() },
+        );
+        assert!(!mismatch_on);
+        assert!(should_show_post_key_idle_hint(idle_due_1, Some(welcome_on), false));
+        // Immediate second key must not duplicate the reminder.
+        let idle_due_2 = keys::is_typing_key(0x42, typing_mods) && tracker.on_typing_key(true, false, 1_050);
+        assert!(!idle_due_2);
+        assert!(!should_show_post_key_idle_hint(idle_due_2, Some(welcome_on), false));
+
+        // 2. Stale pre-connect config (shift_toggle: true) followed by Welcome { shift_toggle: false }
+        //    after focus reset -> post-connect reminder MUST be suppressed.
+        tracker.on_focus_or_deactivate();
+        let idle_due_3 = keys::is_typing_key(0x41, typing_mods) && tracker.on_typing_key(true, false, 2_000);
+        assert!(idle_due_3);
+        let (welcome_off, mismatch_off) = client::apply_welcome(
+            shanjie_win_proto::BUILD_HASH,
+            ClientConfig { shift_toggle: false, ..ClientConfig::default() },
+        );
+        assert!(!mismatch_off);
+        assert!(!should_show_post_key_idle_hint(idle_due_3, Some(welcome_off), false));
+
+        // 3. Stale pre-connect config (shift_toggle: false) followed by Welcome { shift_toggle: true }
+        //    after focus reset -> reminder shows when !privacy.blocks_hint(), suppressed when blocked.
+        tracker.on_focus_or_deactivate();
+        let idle_due_4 = keys::is_typing_key(0x41, typing_mods) && tracker.on_typing_key(true, false, 3_000);
+        assert!(idle_due_4);
+        assert!(should_show_post_key_idle_hint(idle_due_4, Some(welcome_on), false));
+        assert!(!should_show_post_key_idle_hint(idle_due_4, Some(welcome_on), true));
+
+        // 4. Mismatched Welcome build_hash sanitizes shift_toggle to false -> suppressed.
+        let (welcome_mismatch, mismatch) = client::apply_welcome(
+            shanjie_win_proto::BUILD_HASH ^ 1,
+            ClientConfig { shift_toggle: true, ..ClientConfig::default() },
+        );
+        assert!(mismatch && !welcome_mismatch.shift_toggle);
+        assert!(!should_show_post_key_idle_hint(idle_due_4, Some(welcome_mismatch), false));
+    }
+
     #[cfg(windows)]
     fn well_known_sid_bytes(kind: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<u8> {
         use windows::Win32::Security::{CreateWellKnownSid, PSID};
@@ -4066,10 +4864,10 @@ mod tests {
     mod win_tests {
         use super::*;
         use std::cell::Cell;
-        use windows::Win32::Foundation::{E_NOTIMPL, RECT};
+        use windows::Win32::Foundation::{E_NOTIMPL, RECT, TRUE};
         use windows::Win32::UI::TextServices::{
-            IEnumTfContextViews, IEnumTfContexts, IEnumTfProperties, ITfContextView, ITfContext_Impl, ITfDocumentMgr_Impl, ITfEditSession, ITfProperty, ITfRange, ITfRangeBackup,
-            ITfReadOnlyProperty, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_SELECTION, TS_STATUS,
+            IEnumTfContextViews, IEnumTfContexts, IEnumTfProperties, ITfCompartmentMgr_Impl, ITfContextView, ITfContext_Impl, ITfDocumentMgr_Impl, ITfEditSession, ITfProperty, ITfRange,
+            ITfRangeBackup, ITfReadOnlyProperty, ITfThreadMgr_Impl, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_SELECTION, TS_STATUS,
         };
         use windows_core::{OutRef, HRESULT};
 
@@ -4286,10 +5084,20 @@ mod tests {
         #[implement(ITfContext)]
         struct MockContext {
             dim: ITfDocumentMgr,
+            sync_read_requests: Cell<u32>,
+        }
+
+        impl MockContext {
+            fn new(dim: ITfDocumentMgr) -> Self {
+                Self { dim, sync_read_requests: Cell::new(0) }
+            }
         }
 
         impl ITfContext_Impl for MockContext_Impl {
-            fn RequestEditSession(&self, _tid: u32, _pes: Ref<'_, ITfEditSession>, _dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS) -> Result<HRESULT> {
+            fn RequestEditSession(&self, _tid: u32, _pes: Ref<'_, ITfEditSession>, dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS) -> Result<HRESULT> {
+                if dwflags == doc::SYNC_READ {
+                    self.sync_read_requests.set(self.sync_read_requests.get() + 1);
+                }
                 Err(Error::from(E_NOTIMPL))
             }
             fn InWriteSession(&self, _tid: u32) -> Result<BOOL> {
@@ -4339,7 +5147,7 @@ mod tests {
         #[test]
         fn on_key_down_passthrough_updates_last_char_kind_identically_to_test_key_down() {
             let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
-            let ctx: ITfContext = ComObject::new(MockContext { dim: dim.clone() }).to_interface();
+            let ctx: ITfContext = ComObject::new(MockContext::new(dim.clone())).to_interface();
 
             let svc_test = ComObject::new(TextService::new());
             let svc_key = ComObject::new(TextService::new());
@@ -4411,8 +5219,49 @@ mod tests {
         }
 
         #[test]
+        fn shift_msg_scancodes_and_key_sink_on_key_down_up_paths() {
+            // Win11 RichEditD2DPT sends VK_SHIFT (0x10) with hardware scan code 0x2A (LShift) or 0x36 (RShift).
+            let l_down = 0x002A_0001isize;
+            let l_up = 0xC02A_0001u32 as i32 as isize;
+            let r_down = 0x0036_0001isize;
+            let r_up = 0xC036_0001u32 as i32 as isize;
+            assert_eq!(shift_tap::shift_side_from_msg(0x10, l_down), Some(shift_tap::ShiftSide::Left));
+            assert_eq!(shift_tap::shift_side_from_msg(0x10, l_up), Some(shift_tap::ShiftSide::Left));
+            assert_eq!(shift_tap::shift_side_from_msg(0x10, r_down), Some(shift_tap::ShiftSide::Right));
+            assert_eq!(shift_tap::shift_side_from_msg(0x10, r_up), Some(shift_tap::ShiftSide::Right));
+
+            let svc = ComObject::new(TextService::new());
+            // Non-Shift OnKeyDown interrupts an in-progress Shift press even without OnTestKeyDown.
+            svc.shift_tap.borrow_mut().on_shift_down(
+                shift_tap::ShiftSide::Left,
+                false,
+                shift_tap::ShiftEnv { left_down: true, ..Default::default() },
+                1000,
+            );
+            assert!(!svc.observe_shift_or_interrupt_down(0x41, LPARAM(0x001E_0001)));
+            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
+            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x41), LPARAM(0xC01E_0001u32 as i32 as isize)).unwrap(), FALSE);
+            // Direct Shift observation returns true for Shift VKs and OnKeyUp returns Ok(FALSE).
+            assert!(svc.observe_shift_or_interrupt_down(0x10, LPARAM(l_down)));
+            assert_eq!(svc.OnKeyUp(Ref::default(), WPARAM(0x10), LPARAM(l_up)).unwrap(), FALSE);
+        }
+
+        #[test]
         fn shift_key_down_skips_poller_bump_and_key_up_returns_false() {
             let svc = ComObject::new(TextService::new());
+            svc.shift_tap.borrow_mut().on_shift_down(
+                shift_tap::ShiftSide::Left,
+                false,
+                shift_tap::ShiftEnv { left_down: true, ..Default::default() },
+                1000,
+            );
+            assert!(svc.idle_hint.borrow_mut().on_typing_key(true, false, 1000));
+            assert!(!svc.idle_hint.borrow_mut().on_typing_key(true, false, 1050));
+            <TextService_Impl as ITfKeyEventSink_Impl>::OnSetFocus(&svc, TRUE).unwrap();
+            let env_up = shift_tap::ShiftEnv::default();
+            assert_eq!(svc.shift_tap.borrow_mut().on_shift_up(shift_tap::ShiftSide::Left, env_up, 1060), None);
+            assert!(svc.idle_hint.borrow_mut().on_typing_key(true, false, 1070), "OnSetFocus resets idle_hint");
+
             svc.last_char_kind.set(LastCharKind::Han);
             let l_down = 0x002A_0001isize;
             let l_up = 0xC02A_0001u32 as i32 as isize;
@@ -4512,6 +5361,134 @@ mod tests {
             let _ = unsafe { src.UnadviseSink(cookie) };
             btn.detach();
             *svc.langbar.borrow_mut() = None;
+        }
+
+        #[implement(windows::Win32::UI::TextServices::ITfCompartment)]
+        struct MockClosedCompartment;
+
+        impl windows::Win32::UI::TextServices::ITfCompartment_Impl for MockClosedCompartment_Impl {
+            fn SetValue(&self, _tid: u32, _pvarvalue: *const VARIANT) -> Result<()> {
+                Ok(())
+            }
+            fn GetValue(&self) -> Result<VARIANT> {
+                Ok(VARIANT::from(0i32))
+            }
+        }
+
+        #[implement(ITfThreadMgr, ITfCompartmentMgr)]
+        struct MockClosedThreadMgr;
+
+        impl ITfThreadMgr_Impl for MockClosedThreadMgr_Impl {
+            fn Activate(&self) -> Result<u32> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn Deactivate(&self) -> Result<()> {
+                Ok(())
+            }
+            fn CreateDocumentMgr(&self) -> Result<ITfDocumentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn EnumDocumentMgrs(&self) -> Result<windows::Win32::UI::TextServices::IEnumTfDocumentMgrs> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn GetFocus(&self) -> Result<ITfDocumentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn SetFocus(&self, _pdimfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+                Ok(())
+            }
+            fn AssociateFocus(&self, _hwnd: HWND, _pdimnew: Ref<'_, ITfDocumentMgr>) -> Result<ITfDocumentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn IsThreadFocus(&self) -> Result<BOOL> {
+                Ok(TRUE)
+            }
+            fn GetFunctionProvider(&self, _clsid: *const GUID) -> Result<ITfFunctionProvider> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn EnumFunctionProviders(&self) -> Result<windows::Win32::UI::TextServices::IEnumTfFunctionProviders> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn GetGlobalCompartment(&self) -> Result<ITfCompartmentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+        }
+
+        impl ITfCompartmentMgr_Impl for MockClosedThreadMgr_Impl {
+            fn GetCompartment(&self, rguid: *const GUID) -> Result<windows::Win32::UI::TextServices::ITfCompartment> {
+                // SAFETY: caller passes valid GUID pointer in test.
+                if !rguid.is_null() && unsafe { *rguid } == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+                    Ok(ComObject::new(MockClosedCompartment).to_interface())
+                } else {
+                    Err(Error::from(E_NOTIMPL))
+                }
+            }
+            fn ClearCompartment(&self, _tid: u32, _rguid: *const GUID) -> Result<()> {
+                Ok(())
+            }
+            fn EnumCompartments(&self) -> Result<windows::Win32::System::Com::IEnumGUID> {
+                Err(Error::from(E_NOTIMPL))
+            }
+        }
+
+        struct LastConfigGuard(Option<ClientConfig>);
+        impl Drop for LastConfigGuard {
+            fn drop(&mut self) {
+                client::set_test_last_config(self.0);
+            }
+        }
+
+        #[test]
+        fn test_key_down_passthrough_fires_idle_hint_once_without_key_down_double_fire() {
+            let _guard = LastConfigGuard(client::last_config());
+            client::set_test_last_config(Some(ClientConfig { shift_toggle: true, ..ClientConfig::default() }));
+
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+
+            // (a) !keyboard_open() passthrough in OnTestKeyDown fires idle_hint once & stamps last_typing_ms;
+            //     a subsequent OnKeyDown for the same key does NOT double-fire.
+            let ctx_closed_obj = ComObject::new(MockContext::new(dim.clone()));
+            let ctx_closed: ITfContext = ctx_closed_obj.to_interface();
+            let svc_closed = ComObject::new(TextService::new());
+            svc_closed.active.set(true);
+            *svc_closed.thread_mgr.borrow_mut() = Some(ComObject::new(MockClosedThreadMgr).to_interface());
+            assert!(!svc_closed.keyboard_open());
+            assert_eq!(svc_closed.idle_hint.borrow().last_typing_ms(), None);
+
+            assert_eq!(svc_closed.OnTestKeyDown(Ref::from(&ctx_closed), WPARAM(0x41), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(ctx_closed_obj.sync_read_requests.get(), 1, "!keyboard_open OnTestKeyDown must fire idle_hint once");
+            assert!(svc_closed.idle_hint.borrow().last_typing_ms().is_some(), "OnTestKeyDown must stamp last_typing_ms");
+
+            assert_eq!(svc_closed.OnKeyDown(Ref::from(&ctx_closed), WPARAM(0x41), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(ctx_closed_obj.sync_read_requests.get(), 1, "subsequent OnKeyDown must not double-fire idle_hint");
+
+            // (b) ascii_mode == true passthrough in OnTestKeyDown fires idle_hint once & stamps last_typing_ms;
+            //     a subsequent OnKeyDown for the same key does NOT double-fire.
+            let ctx_ascii_obj = ComObject::new(MockContext::new(dim.clone()));
+            let ctx_ascii: ITfContext = ctx_ascii_obj.to_interface();
+            let svc_ascii = ComObject::new(TextService::new());
+            svc_ascii.active.set(true);
+            svc_ascii.ascii_dims.borrow_mut().push(dim.clone());
+            assert!(svc_ascii.keyboard_open());
+            assert_eq!(svc_ascii.idle_hint.borrow().last_typing_ms(), None);
+
+            assert_eq!(svc_ascii.OnTestKeyDown(Ref::from(&ctx_ascii), WPARAM(0x41), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(ctx_ascii_obj.sync_read_requests.get(), 1, "ascii_mode OnTestKeyDown must fire idle_hint once");
+            assert!(svc_ascii.idle_hint.borrow().last_typing_ms().is_some(), "OnTestKeyDown must stamp last_typing_ms");
+
+            assert_eq!(svc_ascii.OnKeyDown(Ref::from(&ctx_ascii), WPARAM(0x41), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(ctx_ascii_obj.sync_read_requests.get(), 1, "subsequent OnKeyDown must not double-fire idle_hint");
+
+            // (c) shift_toggle == false stamps last_typing_ms without firing idle_hint.
+            client::set_test_last_config(Some(ClientConfig { shift_toggle: false, ..ClientConfig::default() }));
+            let ctx_off_obj = ComObject::new(MockContext::new(dim.clone()));
+            let ctx_off: ITfContext = ctx_off_obj.to_interface();
+            let svc_off = ComObject::new(TextService::new());
+            svc_off.active.set(true);
+            svc_off.ascii_dims.borrow_mut().push(dim);
+            assert_eq!(svc_off.OnTestKeyDown(Ref::from(&ctx_off), WPARAM(0x41), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(ctx_off_obj.sync_read_requests.get(), 0, "shift_toggle == false must not fire idle_hint");
+            assert!(svc_off.idle_hint.borrow().last_typing_ms().is_some());
         }
     }
 }

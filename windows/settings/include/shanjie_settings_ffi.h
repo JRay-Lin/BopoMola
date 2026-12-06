@@ -37,6 +37,7 @@ const char* sj_settings_app_version(void);
 //     "app_profiles": [ {"name": "...", "mode": 0|1}, ... ],
 //     "prediction": bool, "browser_first_syllable": bool, "abbreviation": bool,
 //     "english": bool, "english_reversal_guard": bool, "english_key_order": bool, "english_overwrite": bool,
+//     "shift_toggle": bool, "shift_side": 0|1|2,
 //     "cjk_spacing": bool,
 //     "demote_sensitive": bool, "rerank": bool, "rerank_level": 0|1|2,
 //     "pack_acg": bool, "pack_quotes": bool, "pack_it": bool, "pack_meme": bool, "pack_beauty": bool,
@@ -59,6 +60,7 @@ const char* sj_settings_app_version(void);
 //     "diag_empty": bool
 //   },
 //   "acg_date": "YYYY-MM-DD" | null,
+//   "win_shift_hotkey_mode": "none"|"alt_shift"|"ctrl_shift"|"both",
 //   "models": [ {"code": "...", "role": "...", "file": "...", "sha256_short": "..."}, ... ],
 //   "running_apps": [ "app.exe", ... ],
 //   "half_punct_items": [ {"bit": u8, "label": "...", "group": 0|1|2}, ... ]
