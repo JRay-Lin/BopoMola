@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>隱私與資料：除了檢查更新不連網｜善解輸入法</title>
-<meta name="description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta name="description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記單詞（macOS）或全部清除；密碼欄與安全輸入時停止學習。">
 <meta property="og:title" content="隱私與資料：除了檢查更新不連網｜善解輸入法">
-<meta property="og:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta property="og:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記單詞（macOS）或全部清除；密碼欄與安全輸入時停止學習。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/privacy">
 <meta property="og:site_name" content="善解輸入法">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="隱私與資料：除了檢查更新不連網｜善解輸入法">
-<meta name="twitter:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在這台 Mac 的沙盒資料夾，可以忘記一個詞或全部清除；密碼欄與安全輸入時停止學習。">
+<meta name="twitter:description" content="善解輸入法除了檢查更新不連網；打的字不寫進任何日誌；選字記憶只存在你的電腦本機（macOS 沙盒資料夾／Windows 使用者目錄），可以忘記單詞（macOS）或全部清除；密碼欄與安全輸入時停止學習。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=3">
 <link rel="canonical" href="https://bopomola.dev/privacy">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -37,6 +37,7 @@
   <a href="/try">試打</a>
   <a href="/how">怎麼選字</a>
   <a href="/install">安裝</a>
+  <a href="/start">新手教學</a>
   <a href="/guide">使用說明</a>
   <a href="/updates">更新紀錄</a>
   <a class="nav-sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">贊助</a>
@@ -53,33 +54,47 @@
 
 <h2 id="learning">選字記憶（學習檔）</h2>
 <ul>
-<li>善解只在你用候選窗改字、或從預測列選詞時學習，學習檔只存在這台 Mac。</li>
+<li>善解只在你用候選窗改字、或從預測列選詞時學習，學習檔只存在你的電腦本機。</li>
 <li>檔案裡有：你選的詞和它前面最多 2 個漢字；你逐字改選拼出來的 2–4 字新詞，包括一起送出、但你沒改選的相鄰字（可能包含人名）；讀音、權重和日期。之後再打到這個新詞，會更新它的權重和日期。</li>
-<li>位置：每個帳號自己的沙盒資料夾 <code>~/Library/Containers/com.nyanako.inputmethod.shanjie</code>（設定也在這裡）。</li>
-<li>忘記與清除：在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞（新詞的單字改選紀錄要另外忘記）；輸入選單的「清除選字記憶…」會全部刪掉，刪之前會先確認。</li>
-<li>學習檔不受 macOS 的隱私權限保護，靠 FileVault 加密；預設會進 Time Machine，可以在選單排除；清除不會刪掉已經備份的副本。</li>
-<li>密碼欄與安全輸入模式下停止學習。</li>
+<li>位置：macOS 在每個帳號自己的沙盒資料夾 <code>~/Library/Containers/com.nyanako.inputmethod.shanjie</code>（設定也在這裡）；Windows 在目前使用者的 <code>%LOCALAPPDATA%\Shanjie\learning</code>（設定存在 <code>HKCU</code> 登錄檔）。</li>
+<li>忘記與清除：macOS 在候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記一個詞（新詞的單字改選紀錄要另外忘記），輸入選單的「清除選字記憶…」可全部刪掉；Windows 可在設定程式的「選字記憶」頁或工作列「解／英」圖示右鍵選單的「清除選字記憶…」全部清除，解除安裝時「保留選字記憶」預設打勾，取消勾選才會一併刪除。</li>
+<li>macOS：學習檔不受系統的隱私權限保護，靠 FileVault 加密；預設會進 Time Machine，可以在輸入選單排除；清除不會刪掉已經備份的副本。</li>
+<li>密碼欄與安全輸入模式下停止學習；Windows 版另針對密碼／PIN 欄與常見密碼管理器停用學習及前文讀取。</li>
 </ul>
 
 <h2 id="diagnostics">診斷紀錄（v0.7.0 起）</h2>
+<h3>macOS 版</h3>
 <ul>
 <li>為了查偶發的問題（例如單按 Shift 偶爾卡在英文），善解記下放開 Shift 時的判斷（左右、算不算單按；按著 Shift 打字時不記）、切換中英、換 App 的時間與 App 的識別碼（例如 <code>com.apple.TextEdit</code>）。不記你打的字、組字、候選、前文或按了哪個字元。</li>
 <li>v0.9.0 起另外記下每段期間 Shift 等修飾鍵是否都送到了輸入法：和系統的總次數比對，只記全部、部分或沒有，不記次數與哪個鍵。輸入法察覺到安全輸入的那一段，這一項不記。</li>
 <li>時間加上匯出的時刻可以換算出每件事發生的時刻，紀錄可能涵蓋好幾天。</li>
 <li>只在輸入法的記憶體裡：Shift 最多 200 筆、其他最多 800 筆，輸入法結束就沒了；不寫檔、不進系統日誌。密碼欄與安全輸入時不記 Shift 本身，單按 Shift 造成的中英切換照記。</li>
-<li>不會自動送出。只有你在設定→診斷按「複製診斷紀錄…」、看過全文、按「複製」，它才放進這台 Mac 的剪貼簿（不經通用剪貼板，並標成剪貼簿管理程式不保留），之後由你決定貼到哪裡。</li>
-<li>預設開，在設定→診斷可以關，關掉立刻清空。</li>
+<li>不會自動送出。只有你在設定 → 診斷按「複製診斷紀錄…」、看過全文、按「複製」，它才放進這台 Mac 的剪貼簿（不經通用剪貼板，並標成剪貼簿管理程式不保留），之後由你決定貼到哪裡。</li>
+<li>預設開，在設定 → 診斷可以關，關掉立刻清空。</li>
+</ul>
+<h3>Windows 版</h3>
+<ul>
+<li>不記單按 Shift，也不比對修飾鍵。只記錄主機端可驗證的事件：切換 App 時的程式檔名（<code>app_switch app=&lt;exe 檔名&gt;</code>）、設定熱重載摘要（<code>settings_reload</code>，含 <code>gen</code>、按鍵習慣、語意校正、詞包與重建結果）、工作列中英切換（<code>ascii_on</code>／<code>ascii_off</code>），以及常駐程序啟動時的程序優先權讀數。不記你打的字、組字、候選、前文或按了哪個字元。</li>
+<li>只在常駐程序（<code>shanjie-host.exe</code>）的記憶體裡（中英切換最多 200 筆、其他最多 800 筆），不寫檔；切換設定 → 診斷開關或常駐程序結束時立刻清空。</li>
+<li>不會自動送出。只有在設定 → 診斷按「複製診斷紀錄…」、看過唯讀預覽並按「複製」後，才會寫入本機剪貼簿，並標記略過 Windows 剪貼簿歷程與雲端同步，之後由你決定貼到哪裡。</li>
+<li>預設開，在設定 → 診斷可以關，開關任一方向切換都會立刻清空緩衝。</li>
 </ul>
 
 <h2 id="sandbox">沙盒與權限</h2>
 <ul>
-<li>v0.5.0 起輸入法在 macOS 的 App 沙盒裡執行，只開三個權限：沙盒本身、對外連線（只為了檢查更新）、註冊輸入法的連線。沙盒擋不住輸入法把輸入內容送出去；它限制的是程式被攻破時碰得到的檔案與程式。</li>
-<li>不申請「輸入監控」與「輔助使用」權限。系統的輸入法框架本來就會把按鍵交給輸入法，不需要監看整個系統。不需要權限，會讀系統的滑鼠按下時間（判斷 Shift 是不是單按）與修飾鍵事件的累計數（診斷紀錄，只比成全部、部分或沒有）。</li>
+<li>macOS：v0.5.0 起輸入法在 macOS 的 App 沙盒裡執行，只開三個權限：沙盒本身、對外連線（只為了檢查更新）、註冊輸入法的連線。沙盒擋不住輸入法把輸入內容送出去；它限制的是程式被攻破時碰得到的檔案與程式。</li>
+<li>macOS：不申請「輸入監控」與「輔助使用」權限。系統的輸入法框架本來就會把按鍵交給輸入法，不需要監看整個系統。不需要權限，會讀系統的滑鼠按下時間（判斷 Shift 是不是單按）與修飾鍵事件的累計數（診斷紀錄，只比成全部、部分或沒有）。</li>
+<li>Windows：TSF 文字服務在各 App 內執行並透過本機命名管線連到一般使用者（Medium）權限的常駐程序 <code>shanjie-host.exe</code>，不設全域鍵盤鉤子；僅安裝與解除安裝需要系統管理員權限，高權限或沙箱 App 不讀前文也不寫入學習檔。</li>
 </ul>
 
 <h2 id="update-check">檢查更新的連線細節</h2>
-<p>設定→關於的「自動檢查更新」開著時（預設開），每天最多一次連到 GitHub（<code>raw.githubusercontent.com</code>）讀取更新清單 <code>appcast.xml</code>。GitHub 會看到你的 IP 位址與請求標頭：User-Agent 裡有善解與 Sparkle 的版本號，Accept-Language 是你系統的語言偏好（例如 <code>zh-TW</code>），其餘是一般的連線標頭。不送出任何輸入內容、選字記憶或其他系統資訊。</p>
+<h3>macOS 版</h3>
+<p>設定→關於的「自動檢查更新」開著時（預設開），每天最多一次以 GET 連到 GitHub（<code>raw.githubusercontent.com</code>）讀取更新清單 <code>appcast.xml</code>。GitHub 會看到你的 IP 位址與請求標頭：User-Agent 裡有善解與 Sparkle 的版本號，Accept-Language 是你系統的語言偏好（例如 <code>zh-TW</code>），其餘是一般的連線標頭。不送出任何輸入內容、選字記憶或其他系統資訊。</p>
 <p>自動檢查可以在設定→關於關掉；按「立即檢查」時一定會連線。按「更新到 X」時先再讀一次更新清單，然後從 GitHub Releases 下載新版（<code>github.com</code>，轉到 <code>release-assets.githubusercontent.com</code>）；更新檔由 EdDSA 簽章把關，安裝前驗證，簽章不符就不安裝。v0.5.0 起由不在沙盒裡、只會更新善解的「善解更新」下載與安裝。善解不會自己跳出視窗，也不會沒經過你按下就安裝。</p>
+
+<h3>Windows 版</h3>
+<p>設定 → 關於的「自動檢查更新」開著時（預設開），每天最多一次透過 WinHTTP 送出 GET 連線到 <code>https://raw.githubusercontent.com/Nanako0129/BopoMola/main/windows-update.txt</code>（不帶 cookie、不跟隨重導向、沒有額外自訂標頭），User-Agent 固定為 <code>Shanjie-Updater</code>；不送出任何輸入內容、選字記憶或其他系統資訊。自動檢查與系統通知皆可在設定 → 關於關掉；按「立即檢查更新」時會手動連線檢查。</p><!-- public-ok: 公開說明 Windows 更新程式實際送出的 User-Agent 2027-12-31 -->
+<p>抓回來的更新清單會先以內建的 Ed25519 公鑰驗證簽章，通過後才比對版本；發現新版本時會在設定 → 關於與工作列「解／英」圖示右鍵選單顯示並發送系統通知，不會在背景下載或執行安裝檔，點擊通知或「前往下載」會打開瀏覽器前往 GitHub Releases 由你手動下載更新。</p>
 
 <h2 id="data">模型用了哪些資料</h2>
 <p>詞庫、詞包與模型的來源與授權都寫在<a href="/licenses">開源與授權</a>；出貨的模型不含任何私人對話。</p>
@@ -95,6 +110,7 @@
         <li><a href="/">首頁</a></li>
         <li><a href="/try">線上試打</a></li>
         <li><a href="/install">安裝</a></li>
+        <li><a href="/start">新手教學</a></li>
         <li><a href="/guide">使用說明</a></li>
         <li><a href="/faq">常見問題</a></li>
       </ul>

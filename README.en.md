@@ -122,7 +122,7 @@ On v1.0.0 measured on a MacBook Air M1, replaying `dev302` gives **3.83 ms** per
 
 Requires **macOS 26 (Tahoe) or later** on **Apple Silicon**. Choose one installation method below and do not mix them. Full installation, switching, and uninstall steps are at [bopomola.dev/install](https://bopomola.dev/install).
 
-**Installer (recommended)**: Download `bopomola-installer-<version>.zip` (`shanjie-installer-<version>.zip` for v0.9.1 and earlier) from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest), unzip it, and open **安裝善解輸入法** (BopoMola Installer). The welcome screen offers two installation scopes:
+**Installer (recommended)**: Download `bopomola-<version>-macos-installer.zip` (`bopomola-installer-<version>.zip` for v1.0.0, `shanjie-installer-<version>.zip` for v0.9.1 and earlier) from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest), unzip it, and open **安裝善解輸入法** (BopoMola Installer). The welcome screen offers two installation scopes:
 
 - **This Mac** (`/Library/Input Methods`): available to every account on the Mac and stays active when an app enables Secure Input (password managers, Terminal secure keyboard entry); prompts for an administrator password on install and update.
 - **Only my account** (`~/Library/Input Methods`): installs without a password and updates in one click; macOS pauses user-scoped input methods while Secure Input is active.
@@ -136,7 +136,7 @@ brew install --cask nanako0129/tap/bopomola
 
 The second command registers and enables BopoMola if macOS has not registered it yet. If it exits with code `3`, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
 
-**Manual** (current user account only): Download `bopomola-<version>.zip` (`shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
+**Manual** (current user account only): Download `bopomola-<version>-macos.zip` (`bopomola-<version>.zip` for v1.0.0, `shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
 
 After installing, select **善解輸入法** from the menu bar input menu and open **善解設定…** (Settings) from the same menu. Built-in Sparkle updates are available under **Settings → About** and the input menu; when enabled, BopoMola checks GitHub at most once per day and verifies the EdDSA signature before installing.
 
@@ -147,7 +147,7 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**).
 > **Unsigned installer notice:** The Windows installers are currently **unsigned**. Windows SmartScreen will block execution—click **"More info" → "Run anyway"**—and the UAC prompt will show **"Unknown publisher"**. Check the `.sha256` file on the release page before installing (`Get-FileHash .\<installer-file> -Algorithm SHA256` in PowerShell).
 
 - **x64**: Download `bopomola-<version>-x64-setup.exe` from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and run it. For bulk deployment, use `bopomola-<version>-x64.msi` with `msiexec /i bopomola-<version>-x64.msi /qn`.
-- **ARM64**: There is no `setup.exe` for ARM64; download `bopomola-<version>-arm64.msi` from Releases and run it as administrator (or `msiexec /i bopomola-<version>-arm64.msi /qn`).
+- **ARM64**: Download `bopomola-<version>-arm64-setup.exe` from the same page and run it. For bulk deployment, use `bopomola-<version>-arm64.msi` with `msiexec /i bopomola-<version>-arm64.msi /qn`. On an ARM64 PC use the `arm64` files: the x64 installer shows a notice on ARM64 and exits.
 - **Using & updating**: Press `Win + Space` to select **善解輸入法 (BopoMola)**. Left-click the taskbar **解 / 英** icon to toggle Chinese/English, right-click for quick switches and settings, or open **善解輸入法設定** from the Start menu. Updating on Windows is manual by running a newer installer; settings and selection memory are preserved. Full Windows guide: [bopomola.dev/install#windows](https://bopomola.dev/install#windows).
 
 ---

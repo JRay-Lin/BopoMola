@@ -320,21 +320,21 @@ kbd {
   color: var(--seal-hover);
 }
 
-@media (max-width: 390px) {
-  .site-nav {
-    gap: 10px;
-  }
-  .site-nav a {
-    font-size: 13px;
-  }
-}
-
-@media (max-width: 350px) {
+@media (max-width: 420px) {
   .site-nav {
     gap: 8px;
   }
   .site-nav a {
     font-size: 12.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .site-nav {
+    gap: 6px;
+  }
+  .site-nav a {
+    font-size: 12px;
   }
 }
 
@@ -3052,6 +3052,10 @@ h2 {
   .install-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 22px;
+  }
+
+  .install-panel-full {
+    grid-column: 1 / -1;
   }
 }
 

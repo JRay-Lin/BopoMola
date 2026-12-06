@@ -37,6 +37,7 @@
   <a href="/try">試打</a>
   <a href="/how">怎麼選字</a>
   <a href="/install">安裝</a>
+  <a href="/start">新手教學</a>
   <a href="/guide">使用說明</a>
   <a href="/updates">更新紀錄</a>
   <a class="nav-sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">贊助</a>
@@ -54,34 +55,34 @@
 <h2 id="install">安裝與切換</h2>
 
 <h3 id="not-in-menu">選單裡找不到善解</h3>
-<p>到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。升級時系統偶爾會把它移出已啟用清單，照同樣步驟加回來。第一次裝給「這台 Mac」時，要先登出再登入一次，才加得進去。</p>
+<p>macOS：到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。升級時系統偶爾會把它移出已啟用清單，照同樣步驟加回來；第一次裝給「這台 Mac」時，要先登出再登入一次，才加得進去。Windows：按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 切換；清單裡沒有時，到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」（見<a href="/install#windows">安裝頁 Windows 版</a>）。</p>
 
 <h3 id="greyed-out">善解反灰、只剩 ABC 能用</h3>
 <p>有程式開著「安全輸入」時（密碼欄、密碼管理器、終端機的「加密的鍵盤輸入」），macOS 會暫時停用裝在個人帳號的輸入法。離開密碼欄、或結束開著安全輸入的程式之後就會恢復。不想再遇到的話，用安裝程式重裝並選「這台 Mac」，有安全輸入時善解照常能用（見<a href="/install#download">安裝</a>）。</p>
 
 <h3 id="caps-lock">Caps Lock 切換不了任何輸入法</h3>
-<p>到「系統設定 → 輔助使用 → 鍵盤」打開「慢速按鍵」，按一次 Caps Lock，再關掉「慢速按鍵」。</p>
+<p>macOS：到「系統設定 → 輔助使用 → 鍵盤」打開「慢速按鍵」，按一次 Caps Lock，再關掉「慢速按鍵」。Windows：善解的 Caps Lock 不切換輸入法，請用 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 切換輸入法，或點工作列「解／英」圖示切換中英。</p>
 
 <h3 id="app-no-input">更新後某個 App 打不出字</h3>
-<p>把那個 App 完全結束（<kbd>⌘</kbd><kbd>Q</kbd>）再打開。</p>
+<p>把那個 App 完全結束（macOS 按 <kbd>⌘</kbd><kbd>Q</kbd>，Windows 關閉整個程式）再打開。</p>
 
 <h2 id="typing">打字與選字</h2>
 
 <h3 id="wrong-word-sticks">改選過一次，那個字之後一直跑出來</h3>
-<p>選字記憶依前文分開記，單一個字只在前文相同時才套用。不想要某個記住的詞時，在候選窗選到它按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記它；輸入選單的「清除選字記憶…」會全部刪掉，刪之前會先確認。見<a href="/guide#learning">選字記憶</a>。</p>
+<p>選字記憶依前文分開記，單一個字只在前文相同時才套用。macOS 不想要某個記住的詞時，在候選窗選到它按 <kbd>⌘</kbd><kbd>⌫</kbd> 忘記它，輸入選單的「清除選字記憶…」可全部刪掉；Windows 可在設定程式「選字記憶」頁或工作列「解／英」圖示右鍵選單的「清除選字記憶…」全部清除。見<a href="/guide#learning">選字記憶</a>。</p>
 
 <h3 id="english-mixup">想打注音卻變成英文，或想打英文卻變成注音</h3>
 <ul>
 <li>打的鍵不可能是注音時，善解會直接變回原本打的英文（<code>ok</code>、<code>gta6</code>）。還沒按空白、或是善解自己判斷成英文的那一段，變錯了就立刻按 Esc 變回注音；按空白整串送出的英文（例如 hello），按 Esc 是清掉組字區。</li>
-<li>快打時同一個字的注音鍵先後顛倒（例如 ㄍㄜˋ 打成 ㄜㄍˋ），「快打時鍵序顛倒不當英文」開著時照注音處理；這時 <code>ls</code>、<code>mv</code> 這類字要按 Shift 打；v0.9.0 起，其中英文明顯比較可能的（例如 <code>ls</code>）按空白完成時不按 Shift 也會打成英文。</li>
-<li>這幾個開關在設定 → 選字；單按 Shift 切換中英也可以在設定裡關掉。見<a href="/guide#english">中英混打</a>。</li>
+<li>快打時同一個字的注音鍵先後顛倒（例如 ㄍㄜˋ 打成 ㄜㄍˋ），「快打時鍵序顛倒不當英文」開著時照注音處理；這時 <code>ls</code>、<code>mv</code> 這類字要按 <kbd>Shift</kbd> 打（Mac 按鍵習慣，或 Windows 組字區空著時起頭；Windows 預設微軟習慣在組字中途按 <kbd>Shift</kbd>＋字母只插入單一大寫字母）；v0.9.0 起，其中英文明顯比較可能的（例如 <code>ls</code>）按空白完成時不按 Shift 也會打成英文。</li>
+<li>這幾個開關在設定 → 選字；macOS 的單按 Shift 切換中英也可以在設定裡關掉，Windows 版目前沒有單按 Shift 切換。見<a href="/guide#english">中英混打</a>。</li>
 </ul>
 
 <h3 id="google-docs">在 Google 文件裡，預測列或「英／中」提示跑到視窗左上角</h3>
-<p>Chrome 156 以前的 Google 文件會把第一個字的預測列擺到左上角；Chrome 157 起位置正確。還在用舊版 Chrome（或同代的 Edge、Brave 等）的話，到設定 → 選字打開「在瀏覽器裡，第一個字不顯示預測」，組字區只有一個字時就不顯示預測列。v0.6.1 這個開關預設開，v0.7.0 起預設關。組字區空著或只有一個字時的「英／中」提示在 Chrome 157 還沒量過，列在<a href="/updates#known-issues">已知問題</a>。</p>
+<p>Chrome 156 以前的 Google 文件會把第一個字的預測列擺到左上角；Chrome 157 起位置正確。還在用舊版 Chrome（或同代的 Edge、Brave 等）的話，到設定 → 選字打開「在瀏覽器裡，第一個字不顯示預測」，組字區只有一個字時就不顯示預測列。v0.6.1 這個開關預設開，v0.7.0 起預設關。組字區空著或只有一個字時的「英／中」提示（macOS）在 Chrome 157 還沒量過，列在<a href="/updates#known-issues">已知問題</a>。</p>
 
 <h3 id="turn-off">想關掉即時預測或語意校正</h3>
-<p>兩個都可以在輸入選單或設定視窗關掉；語意校正另有保守、標準、積極三段強度。見<a href="/guide#prediction">即時預測</a>與<a href="/guide#rerank">語意校正</a>。</p>
+<p>兩個都可以在選單（macOS 輸入選單／Windows 工作列「解／英」圖示右鍵選單）或設定視窗關掉；語意校正另有保守、標準、積極三段強度。見<a href="/guide#prediction">即時預測</a>與<a href="/guide#rerank">語意校正</a>。</p>
 
 <h2 id="adopters">採用善解的開源專案</h2>
 <p>善解希望讓開源注音輸入法的選字更正確，詞庫與模型歡迎其他專案採用。下面這些開源專案用了或可以載入善解的詞庫與模型，各自由原作者維護：</p>
@@ -93,7 +94,7 @@
 <h2 id="report">回報</h2>
 <p>選錯的字、當掉或其他問題，到 <a href="https://github.com/Nanako0129/BopoMola/issues/new/choose">GitHub Issues</a> 開一個 issue；選錯的字用「選字錯誤」範本。請附上：</p>
 <ol>
-<li>善解的版本（設定 → 關於）與 macOS 的版本。</li>
+<li>善解的版本（設定 → 關於）與作業系統版本（macOS 或 Windows）。</li>
 <li>在哪個 App 裡、用標準還是倚天鍵盤。</li>
 <li>實際按的鍵（例如 <code>su3cl3</code>）與前一句（如果有；整句轉換會看前文）。</li>
 <li>想打的句子，和善解給的結果。</li>
@@ -111,6 +112,7 @@
         <li><a href="/">首頁</a></li>
         <li><a href="/try">線上試打</a></li>
         <li><a href="/install">安裝</a></li>
+        <li><a href="/start">新手教學</a></li>
         <li><a href="/guide">使用說明</a></li>
         <li><a href="/faq" aria-current="page">常見問題</a></li>
       </ul>

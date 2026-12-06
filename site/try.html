@@ -46,6 +46,7 @@
       <a href="/try" aria-current="page">試打</a>
       <a href="/how">怎麼選字</a>
       <a href="/install">安裝</a>
+      <a href="/start">新手教學</a>
       <a href="/guide">使用說明</a>
       <a href="/updates">更新紀錄</a>
       <a class="nav-sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">贊助</a>
@@ -384,7 +385,7 @@
           <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="english">5. 中英混打與混合詞</button>
           <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="packs">6. 五類內建詞包</button>
           <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="fuzzy">7. 模糊輸入與鄰鍵容錯</button>
-          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="memory">8. 選字記憶與 ⌘⌫ 忘記</button>
+          <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="memory">8. 選字記憶</button>
           <button type="button" class="lab-tab" role="tab" aria-selected="false" data-lab-tab="profile">9. 聊天／書面・變調・標點</button>
         </div>
 
@@ -480,7 +481,7 @@
                 <p class="lab-meta-line">預設：<strong>開</strong>（選單可關）・往回找最多 5 個音節・不擅自替換畫面上的字</p>
               </div>
               <div class="seg-group" role="group" aria-label="切換即時預測範例">
-                <button type="button" class="seg-btn is-active" data-lab-pred="0">按 Shift 打「K」（實機）</button>
+                <button type="button" class="seg-btn is-active" data-lab-pred="0">組字起頭按 Shift 打「K」（實機）</button>
                 <button type="button" class="seg-btn" data-lab-pred="1">打「今天會議 ㄧˇ」接續</button>
                 <button type="button" class="seg-btn" data-lab-pred="2">打「這個 bug 明天再修」接續</button>
               </div>
@@ -504,7 +505,7 @@
           <article class="lab-pane" data-lab-pane="english">
             <div class="lab-pane-head">
               <div>
-                <h3>中英混打免切換・200+ 正式大小寫・82 個中英混合詞・單按 Shift</h3>
+                <h3>中英混打免切換・200+ 正式大小寫・82 個中英混合詞・單按 Shift（macOS）</h3>
                 <p class="lab-meta-line">預設開：英文留在組字區一起送出；數字列直打；按錯即時 <kbd>Esc</kbd> 退回注音</p>
               </div>
             </div>
@@ -530,7 +531,7 @@
                 </div>
               </div>
             </div>
-            <p class="lab-result" id="lab-en-output">點上方範例看自動轉換結果；單按 Shift 切換中英預設關（可在設定開啟，每個 App 各自記住）。</p>
+            <p class="lab-result" id="lab-en-output">點上方範例看自動轉換結果；macOS 另有單按 Shift 切換中英（預設關，可在設定開啟，每個 App 各自記住）。</p>
           </article>
 
           <!-- Lab 6: 5 Word Packs -->
@@ -592,9 +593,9 @@
             <div class="lab-pane-head">
               <div>
                 <h3>選字記憶：依前文分開記，不影響別句</h3>
-                <p class="lab-meta-line">逐字改選拼出的 2–4 字自動存成新詞；候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 就能忘掉。</p>
+                <p class="lab-meta-line">逐字改選拼出的 2–4 字自動存成新詞；macOS 候選窗按 <kbd>⌘</kbd><kbd>⌫</kbd> 就能忘掉，雙平台皆可一次清除。</p>
               </div>
-              <button type="button" class="ctrl-btn" id="lab-mem-reset">⌘⌫ 清除示範記憶</button>
+              <button type="button" class="ctrl-btn" id="lab-mem-reset">清除示範記憶</button>
             </div>
             <div class="lab-demo-grid">
               <div class="lab-card">
@@ -616,7 +617,7 @@
           <article class="lab-pane" data-lab-pane="profile">
             <div class="lab-pane-head">
               <div>
-                <h3>聊天／書面切換、變調與口語讀音、Option 全形標點</h3>
+                <h3>聊天／書面切換、變調與口語讀音、Option 全形標點（macOS）</h3>
                 <p class="lab-meta-line">聊天參考「常談」・書面看「連文」・變調與口語讀音預設開</p>
               </div>
             </div>
@@ -626,7 +627,7 @@
                 <p class="lab-result lab-pairs" id="lab-sandhi-out"><span class="lab-pair"><code>ㄨㄛˊ ㄒㄧㄤˇ</code> <span class="lab-out">→ 我想</span></span> <span class="lab-pair"><code>ㄌㄧˋ ㄏㄞ˙</code> <span class="lab-out">→ 厲害</span></span> <span class="lab-pair"><code>ㄖㄜˋ ㄊㄥ ㄊㄥ</code> <span class="lab-out">→ 熱騰騰</span></span> <span class="lab-pair"><code>ㄋㄟˋ ㄍㄜ˙</code> <span class="lab-out">→ 那個</span></span></p>
               </div>
               <div class="lab-card">
-                <span class="lab-card-label">標準／倚天排列 ＋ Option 全形標點（v0.9.0 起）</span>
+                <span class="lab-card-label">標準／倚天排列 ＋ Option 全形標點（macOS，v0.9.0 起）</span>
                 <p class="lab-example lab-pairs"><span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>;</kbd></span> <span class="lab-out">出「；」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>Shift</kbd>＋<kbd>;</kbd></span> <span class="lab-out">出「：」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>[</kbd></span> <span class="lab-out">出「「」</span></span> <span class="lab-pair"><span class="lab-keys"><kbd>Option</kbd>＋<kbd>\</kbd></span> <span class="lab-out">出「、」</span></span></p>
               </div>
             </div>
@@ -640,11 +641,11 @@
     <div class="container">
       <div class="try-cta-bar">
         <div class="try-cta-copy">
-          <h2 id="try-cta-heading">在 Mac 上完整使用善解輸入法</h2>
-          <p>需要 macOS 26 以上與 Apple 晶片・開源 Apache-2.0・除了檢查更新，善解不連網。</p>
+          <h2 id="try-cta-heading">在 Mac 與 Windows 上完整使用善解輸入法</h2>
+          <p>支援 macOS 26+（Apple 晶片）與 Windows 10 22H2／11（x64、ARM64）・Apache-2.0 開源・除了檢查更新不連網。</p>
         </div>
         <div class="try-cta-actions">
-          <a class="btn btn-primary" href="/install#download">下載 v1.0.0</a>
+          <a class="btn btn-primary" href="/install">下載 v1.0.0</a>
           <a class="btn btn-sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">贊助開發</a>
           <a class="btn btn-secondary" href="/">回首頁</a>
         </div>
@@ -662,6 +663,7 @@
           <li><a href="/">首頁</a></li>
           <li><a href="/try" aria-current="page">線上試打</a></li>
           <li><a href="/install">安裝</a></li>
+          <li><a href="/start">新手教學</a></li>
           <li><a href="/guide">使用說明</a></li>
           <li><a href="/faq">常見問題</a></li>
         </ul>
