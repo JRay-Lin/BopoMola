@@ -588,6 +588,26 @@ pub(crate) fn should_show_post_key_idle_hint(idle_due: bool, post_key_cfg: Optio
     idle_due && post_key_cfg.is_some_and(|c| c.shift_toggle) && !blocks_hint
 }
 
+/// Pure gate for `CjkSpacing` while `OPENCLOSE == 0`: only idle state (no active composition,
+/// no open candidate/prediction selection, no in-flight `PendingKey`) may eat a strict ASCII
+/// alnum after Han; while composing or pending, `!open` always passes through.
+pub(crate) fn closed_openclose_allows_cjk_spacing(
+    has_comp: bool,
+    sel_open: bool,
+    has_pending_key: bool,
+    cjk_spacing_active: bool,
+    last_is_han: bool,
+    strict_alnum: bool,
+) -> bool {
+    !has_comp && !sel_open && !has_pending_key && cjk_spacing_active && last_is_han && strict_alnum
+}
+
+/// Pure decision for whether focus landed on a different document (or after `OnUninitDocumentMgr`
+/// cleared `last_focus_dim`), requiring `open_if_new` to restore the incoming document's `OPENCLOSE`.
+pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_arg_differs: bool) -> bool {
+    !tracked_same_as_incoming.unwrap_or(false) || prev_arg_differs
+}
+
 /// Pure `OnTestKeyDown` decision after context/keyboard-open gates (R2: no `Debug` because variant carries `Key`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestKeyDecision {
@@ -1745,6 +1765,9 @@ impl TextService_Impl {
                     p.key_answered(applied.pending && comp_open, applied.pred_pending && comp_open, client::now_ms(), applied.t_out, timing::record);
                 }
                 self.poll_sync();
+                if !comp_open {
+                    self.sync_openclose_if_idle_ascii();
+                }
             }
             TimerReapOutcome::StillPending => {
                 self.poll_sync();
@@ -1759,6 +1782,7 @@ impl TextService_Impl {
                 }
                 cand::hide_later();
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
             }
             TimerReapOutcome::NoPending => {
                 if let Ok(mut p) = self.poller.try_borrow_mut() {
@@ -2143,6 +2167,7 @@ impl TextService_Impl {
             self.atom_active.set(cats.RegisterGUID(&DISPLAY_ATTR_ACTIVE)?);
             // The keyboard is "open"; while this compartment reads closed, the key sinks pass keys through.
             Self::set_open(mgr, tid);
+            self.last_openclose.set(true);
             // Subscribe to OPENCLOSE changes on the compartment's own ITfSource (fail-soft).
             if let Ok(cm) = mgr.cast::<ITfCompartmentMgr>() {
                 if let Ok(comp) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
@@ -2186,12 +2211,14 @@ impl TextService_Impl {
         let Ok(cm) = mgr.cast::<ITfCompartmentMgr>() else { return false };
         let was_closed = flag(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) == Some(false);
         // SAFETY: live interfaces; a failure leaves the compartment as it was.
-        unsafe {
-            if let Ok(c) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
-                let _ = c.SetValue(tid, &VARIANT::from(if open { 1i32 } else { 0i32 }));
-            }
+        let wrote_ok = unsafe {
+            cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
+                .and_then(|c| c.SetValue(tid, &VARIANT::from(if open { 1i32 } else { 0i32 })))
+                .is_ok()
+        };
+        if wrote_ok {
+            self.last_openclose.set(open);
         }
-        self.last_openclose.set(open);
         was_closed
     }
 
@@ -2333,6 +2360,7 @@ impl TextService_Impl {
             self.ascii_dims.borrow_mut().clear();
             *self.last_focus_dim.borrow_mut() = None;
             *self.thread_mgr.borrow_mut() = None;
+            self.last_openclose.set(true);
             self.active.set(false);
             Ok(())
         })
@@ -2396,10 +2424,14 @@ impl TextService_Impl {
         if !open {
             if Self::context_usable(ctx) {
                 let mods = read_mods();
-                if self.cjk_spacing_active()
-                    && self.last_char_kind.get() == LastCharKind::Han
-                    && cjk_spacing::strict_ascii_alnum(vk, mods).is_some()
-                {
+                if closed_openclose_allows_cjk_spacing(
+                    self.comp.borrow().is_some(),
+                    self.sel_open.get(),
+                    client::has_pending_key(),
+                    self.cjk_spacing_active(),
+                    self.last_char_kind.get() == LastCharKind::Han,
+                    cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+                ) {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                     return Ok(true);
@@ -2544,10 +2576,14 @@ impl TextService_Impl {
                 timing::diag(timing::EV_KD_CLOSED);
                 return Ok(false);
             }
-            if !(self.cjk_spacing_active()
-                && self.last_char_kind.get() == LastCharKind::Han
-                && cjk_spacing::strict_ascii_alnum(vk, mods).is_some())
-            {
+            if !closed_openclose_allows_cjk_spacing(
+                self.comp.borrow().is_some(),
+                self.sel_open.get(),
+                client::has_pending_key(),
+                self.cjk_spacing_active(),
+                self.last_char_kind.get() == LastCharKind::Han,
+                cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+            ) {
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
                 timing::diag(timing::EV_KD_CLOSED);
@@ -2579,6 +2615,7 @@ impl TextService_Impl {
                 client::escape_pending_key();
                 self.clear_pending_key_meta();
                 self.end_own_composition();
+                self.sync_openclose_if_idle_ascii();
                 if let Err(e) = &granted {
                     timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
                 }
@@ -2586,6 +2623,7 @@ impl TextService_Impl {
             }
             self.cand_closed();
             self.poll_ended();
+            self.sync_openclose_if_idle_ascii();
             return Ok(true);
         }
         if client::has_pending_key() {
@@ -2674,6 +2712,7 @@ impl TextService_Impl {
             if o.pass {
                 self.cand_closed();
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
                 return Ok(o.eaten);
             }
             if o.ran || o.eaten {
@@ -3058,9 +3097,13 @@ impl TextService_Impl {
                                     let comp_open = self.comp.borrow().is_some();
                                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                                     self.poll_sync();
+                                    if !comp_open {
+                                        self.sync_openclose_if_idle_ascii();
+                                    }
                                 } else if o.pass {
                                     self.cand_closed();
                                     self.poll_ended();
+                                    self.sync_openclose_if_idle_ascii();
                                 } else {
                                     if let Ok(mut p) = self.poller.try_borrow_mut() {
                                         p.clear_pending_key();
@@ -3313,6 +3356,7 @@ impl TextService_Impl {
                     }
                 }
                 process_focus_transfer(&mut WinFocusPort(self), Some(ctx_id(&c.ctx)));
+                self.sync_openclose_if_idle_ascii();
             }
             Ok(())
         })
@@ -3400,7 +3444,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         })
     }
     /// A different document got the focus: the composition of the old one ends, its text stays.
-    fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, _pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+    fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
@@ -3408,15 +3452,23 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
-            let _ = self.sync_observed_openclose();
             if let Ok(d) = pdimfocus.ok() {
-                let switched_doc = self
-                    .last_focus_dim
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|prev| !same_com_identity(prev, d));
+                let prev_tracked = self.last_focus_dim.borrow().clone();
+                let switched_doc = focus_doc_switched(
+                    prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)),
+                    pdimprevfocus.ok().is_ok_and(|prev| !same_com_identity(prev, d)),
+                );
+                if !switched_doc {
+                    let _ = self.sync_observed_openclose();
+                }
                 *self.last_focus_dim.borrow_mut() = Some(d.clone());
                 self.open_if_new(Some(d), switched_doc);
+                if !switched_doc {
+                    self.sync_openclose_if_idle_ascii();
+                }
+            } else {
+                let _ = self.sync_observed_openclose();
+                self.sync_openclose_if_idle_ascii();
             }
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
@@ -3447,14 +3499,24 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
-            if let Some(m) = self.thread_mgr.borrow().clone() {
+            let cur_dim = self
+                .thread_mgr
+                .borrow()
+                .clone()
                 // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
-                if let Ok(d) = unsafe { m.GetFocus() } {
-                    *self.last_focus_dim.borrow_mut() = Some(d);
-                }
+                .and_then(|m| unsafe { m.GetFocus() }.ok());
+            let prev_tracked = self.last_focus_dim.borrow().clone();
+            let switched_doc = cur_dim
+                .as_ref()
+                .is_some_and(|d| focus_doc_switched(prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)), false));
+            if let Some(d) = cur_dim.as_ref() {
+                *self.last_focus_dim.borrow_mut() = Some(d.clone());
             }
-            self.open_if_new(None, false);
-            let _ = self.sync_observed_openclose();
+            self.open_if_new(cur_dim.as_ref(), switched_doc);
+            if !switched_doc {
+                let _ = self.sync_observed_openclose();
+                self.sync_openclose_if_idle_ascii();
+            }
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
                 let release_ctx = pending_ctx.as_ref().map(ctx_id);
@@ -3477,6 +3539,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
+            self.sync_openclose_if_idle_ascii();
             Ok(())
         })
     }
@@ -4283,6 +4346,28 @@ mod tests {
         assert_eq!(decide_openclose_change(false, false, true), OpenCloseAction::SyncIconOnly);
         assert_eq!(decide_openclose_change(true, true, false), OpenCloseAction::SyncIconOnly);
         assert_eq!(decide_openclose_change(true, false, true), OpenCloseAction::SyncIconOnly);
+    }
+
+    #[test]
+    fn closed_openclose_cjk_spacing_and_focus_doc_switch_gates() {
+        // Idle + CjkSpacing + Han + strict alnum -> allowed even when OPENCLOSE == 0.
+        assert!(closed_openclose_allows_cjk_spacing(false, false, false, true, true, true));
+        // Composing, open candidate selection, or PendingKey -> MUST pass through when OPENCLOSE == 0.
+        assert!(!closed_openclose_allows_cjk_spacing(true, false, false, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, true, false, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, true, true, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, false, true, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, true, false, true));
+        assert!(!closed_openclose_allows_cjk_spacing(false, false, false, true, true, false));
+
+        // After OnUninitDocumentMgr clears last_focus_dim (None) -> treated as switched doc.
+        assert!(focus_doc_switched(None, false));
+        // Different tracked doc -> switched.
+        assert!(focus_doc_switched(Some(false), false));
+        // Same tracked doc but pdimprevfocus differs -> switched.
+        assert!(focus_doc_switched(Some(true), true));
+        // Same tracked doc and same/no prev -> NOT switched.
+        assert!(!focus_doc_switched(Some(true), false));
     }
 
     struct MockToggleDocPort {
