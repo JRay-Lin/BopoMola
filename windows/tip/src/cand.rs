@@ -569,7 +569,9 @@ struct State {
 #[cfg(windows)]
 impl State {
     fn clear_interactive_and_zero(&mut self) {
+        self.passive = false;
         self.waiting = false;
+        self.mode = None;
         self.multi_page = false;
         self.regions.clear();
         self.pressed = None;

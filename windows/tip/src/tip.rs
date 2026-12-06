@@ -1838,6 +1838,9 @@ impl TextService_Impl {
             }
             return;
         }
+        if self.layout_source.borrow().is_some() {
+            self.unadvise_layout_sink();
+        }
         *self.layout_source.borrow_mut() = Some(src);
         self.layout_cookie.set(Some(cookie));
         self.layout_ctx_key.set(Some(want_ctx_key));
@@ -3623,6 +3626,7 @@ impl TextService_Impl {
                                 client::transfer_pending_to_late();
                                 self.cand_closed();
                                 self.poll_ended();
+                                self.sync_layout_sink_for_comp();
                                 timing::record(timing::EV_PENDING_KEY, timing::pending_key_ev::PICK_DISCARD, 1);
                                 return;
                             };
@@ -3894,7 +3898,7 @@ impl TextService_Impl {
                     self.poll_ended();
                     self.sync_layout_sink_for_comp();
                     self.sync_openclose_if_idle_ascii();
-                } else if granted.is_err() {
+                } else {
                     self.sync_layout_sink_for_comp();
                 }
             },
