@@ -883,11 +883,18 @@ pub fn rect_usable(left: i32, top: i32, right: i32, bottom: i32) -> bool {
 }
 
 /// Where the window's top-left corner goes: at the bottom-left of the composition `comp`; when it does not fit below inside `work` (the work area of
-/// the monitor), above the composition, its bottom at the composition's top; never above the top of `work`; pushed left when it runs out on the
-/// right, then right when out on the left, so it starts inside `work` (the left edge wins when the window is wider than the work area).
+/// the monitor), above the composition, its bottom at the composition's top; pushed up when it runs out on the bottom, then down when out on the
+/// top (the top edge wins when the window is taller than the work area); pushed left when it runs out on the right, then right when out on the
+/// left, so it starts inside `work` (the left edge wins when the window is wider than the work area).
 /// Saturating arithmetic only.
 pub fn place(comp: Rect, w: i32, h: i32, work: Rect) -> (i32, i32) {
-    let y = if comp.bottom.saturating_add(h) <= work.bottom { comp.bottom } else { comp.top.saturating_sub(h) }.max(work.top);
+    let y = if comp.bottom.saturating_add(h) <= work.bottom {
+        comp.bottom
+    } else {
+        comp.top.saturating_sub(h)
+    }
+    .min(work.bottom.saturating_sub(h))
+    .max(work.top);
     let x = if comp.left.saturating_add(w) > work.right { work.right.saturating_sub(w) } else { comp.left };
     (x.max(work.left), y)
 }
@@ -975,6 +982,26 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_clamped_inside_the_work_area_vertically() {
+        let work = r(0, 0, 1920, 1032);
+        // (1) comp.top - h > work.bottom: completely below work area must still clamp inside [work.top, work.bottom - h].
+        assert!(place(r(500, 1400, 520, 1425), 142, 323, work) == (500, 1032 - 323));
+        // (2) comp in taskbar zone (work.bottom < comp.top < work.bottom + h) must not protrude past work.bottom.
+        assert!(place(r(500, 1050, 520, 1074), 142, 323, work) == (500, 1032 - 323));
+        assert!(place(r(500, 1200, 520, 1224), 142, 323, work) == (500, 1032 - 323));
+        // (3) comp below work.bottom AND h > work height: top edge wins (symmetric with x.max(work.left)).
+        let full = r(0, 0, 1920, 1080);
+        assert!(place(r(100, 2500, 160, 2524), 142, 2000, full) == (100, 0));
+        // (4) Negative multi-monitor work area: normal above-flip preserved and below-work comp clamped inside work.
+        let neg = r(-1920, -1080, 0, 0);
+        assert!(place(r(-500, -30, -440, -6), 142, 294, neg) == (-500, -30 - 294));
+        assert!(place(r(-500, 350, -440, 374), 142, 294, neg) == (-500, -294));
+        // (5) Mixed-DPI 1.5x over-scaled anchor on a secondary portrait work area clamps on both axes.
+        let portrait_sec = r(2560, 0, 3640, 1872);
+        assert!(place(r(4000, 2400, 4030, 2436), 142, 323, portrait_sec) == (3640 - 142, 1872 - 323));
+    }
+
+    #[test]
     fn extreme_rectangles_and_work_areas_never_panic() {
         let ext = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
         for &a in &ext {
@@ -991,7 +1018,7 @@ mod tests {
         let work = r(0, 0, 1920, 1080);
         for &a in &ext {
             let (x, y) = place(r(a, a, a, a), 142, 323, work);
-            assert!(x >= 0 && x + 142 <= 1920 && y >= 0, "left {a}: ({x}, {y})");
+            assert!(x >= 0 && x + 142 <= 1920 && y >= 0 && y + 323 <= 1080, "left {a}: ({x}, {y})");
         }
     }
 

@@ -349,7 +349,7 @@ DLL 在 App 自己的程序裡畫候選窗與即時預測列（Win32 layered pop
 - **主題與位置**：照 `AppsUseLightTheme` 與 `WM_SETTINGCHANGE` 切換淺／深色；`cand::capture` 透過 `candlayout::anchor_span` 與 `doc::sub_range` 決定錨點字元並以 `GetTextExt` 取錨點矩形（子範圍失敗或 `!candlayout::rect_usable` 時回退整段組字範圍）：
   - **被動預測列與已進入之直排預測列（`candidate_selected < 0 || candidate_vertical == 2`）**：直接取游標所在字元（`cursor_utf16 < preedit.len()` 時取 `cursor_utf16` 處單一 Unicode scalar；`cursor_utf16 == preedit.len()` 且非空時取游標前最後一個 Unicode scalar，不切破 UTF-16 代理對），不再跳回詞段開頭（`active_span_utf16_*`），因此被動預測列左緣始終跟隨游標字元，按 `Tab` 進入直排預測列時亦保持零水平跳動。
   - **一般候選窗（`candidate_selected >= 0 && candidate_vertical != 2`）**：優先取 `active_span_utf16_*` 起點首個 Unicode scalar，依序回退 `english_run_utf16_*` 首個 scalar 與上述游標字元規則；在 `key_scheme == 1` 下 `active_span_utf16_start` 已於開窗時依 §4.6 對齊游標或末字，與預測列對齊點完全重合，按 `↓` 零水平跳動。
-  - 再由 `candlayout::place` 飽和計算錨點下方／上方翻轉與螢幕工作區左右往內推（允許超出宿主視窗邊框但夾限於螢幕工作區內）。
+  - 再由 `candlayout::place` 飽和計算錨點下方／上方翻轉與螢幕工作區上下左右往內推（允許超出宿主視窗邊框但夾限於螢幕工作區內；視窗大於工作區時以左上緣優先）。
 - **候選字的保存與歸零（R2）**：`Show`、D2D hover 重畫快取與 UILess `Cache` 皆禁 derive `Debug`，於 `hide`、`hide_later`（同步立即，不等 timer）、`show_hint`、`destroy`、`WM_NCDESTROY`、`Deactivate`、`OnKillThreadFocus`、`OnSetFocus`、`OnCompositionTerminated`、`PollSession::give_up`、`show_inner` 失敗、`Drop` 與 panic 全路徑以 `write_volatile` 逐元覆寫 `0u16` 並釋放；隱藏 D2D 窗時先換上 1×1 透明內容再 `SW_HIDE`。候選字不進任何 log、計時檔、錯誤訊息、視窗標題、視窗屬性、`OutputDebugString` 或 `GetDescription`。
 - **計時事件**（DLL，只有 Medium 程序寫，§3.11）：66 一次候選窗更新（開始＝`Out` 到手，結束＝`UpdateLayeredWindow` 回來）；67 程序裡第一個窗的建立（開始＝取得 Direct2D 與 DirectWrite factory 之前，結束＝`CreateWindowExW` 之後；factory 通常已由預熱建好，所以多半不含建 factory 的時間，和預熱加入前的數字不能直接比）；68 每次顯示的位置，連續六行、兩欄相同、各是一個 `i32` 的 `u32` 表示（負的座標用二補數）：錨點矩形的 left、top、right、bottom，然後窗左上角的 x、y（螢幕像素）。只有數字。
 - **驗證**：
