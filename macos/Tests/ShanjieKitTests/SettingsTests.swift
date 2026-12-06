@@ -18,7 +18,7 @@ final class SettingsTests: XCTestCase {
         var model: SettingsModel
         var controller: Controller
         var layout: MemoryLayoutStore, demote: MemoryDemoteStore, prediction: MemoryPredictionStore, abbreviation: MemoryAbbreviationStore, english: MemoryEnglishStore
-        var acg: MemoryAcgPackStore, quote: MemoryQuotePackStore, tint: MemoryGlassTintStore, beauty: MemoryBeautyPackStore, meme: MemoryMemePackStore
+        var acg: MemoryAcgPackStore, quote: MemoryQuotePackStore, tint: MemoryGlassTintStore, beauty: MemoryBeautyPackStore, meme: MemoryMemePackStore, medical: MemoryMedicalPackStore
         var dialogs: FakeDialogs
         var shift: MemoryShiftToggleStore
     }
@@ -26,13 +26,13 @@ final class SettingsTests: XCTestCase {
     private func rig(secure: Bool = false, learning: URL? = nil, savedQuote: Bool? = nil) -> Rig {
         let shift = MemoryShiftToggleStore()
         let layout = MemoryLayoutStore(), demote = MemoryDemoteStore(), prediction = MemoryPredictionStore(), abbreviation = MemoryAbbreviationStore()
-        let acg = MemoryAcgPackStore(), quote = MemoryQuotePackStore(savedQuote), beauty = MemoryBeautyPackStore(), meme = MemoryMemePackStore(), tint = MemoryGlassTintStore(), dialogs = FakeDialogs(), english = MemoryEnglishStore(false)  // saved off: the default is on (docs/spec/english-mixed.md §1.1, §11), the tests below start from off
+        let acg = MemoryAcgPackStore(), quote = MemoryQuotePackStore(savedQuote), beauty = MemoryBeautyPackStore(), meme = MemoryMemePackStore(), medical = MemoryMedicalPackStore(), tint = MemoryGlassTintStore(), dialogs = FakeDialogs(), english = MemoryEnglishStore(false)  // saved off: the default is on (docs/spec/english-mixed.md §1.1, §11), the tests below start from off
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: layout,
                           learningDirectory: learning, dialogs: dialogs, demoteStore: demote, predictionStore: prediction, abbreviationStore: abbreviation, englishStore: english,
-                          acgPackStore: acg, quotePackStore: quote, glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), beautyPackStore: beauty, memePackStore: meme, shiftToggleStore: shift)
+                          acgPackStore: acg, quotePackStore: quote, glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, shiftToggleStore: shift)
         XCTAssertNotNil(shell.engine)
         return Rig(shell: shell, model: SettingsModel(shell: shell), controller: Controller(shell),
-                   layout: layout, demote: demote, prediction: prediction, abbreviation: abbreviation, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, dialogs: dialogs, shift: shift)
+                   layout: layout, demote: demote, prediction: prediction, abbreviation: abbreviation, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, medical: medical, dialogs: dialogs, shift: shift)
     }
 
     private func item(_ r: Rig, _ a: MenuEntry.Action) -> MenuEntry? { r.controller.session.menu.first { $0.action == a } }
@@ -412,6 +412,45 @@ final class SettingsTests: XCTestCase {
         r.model.setMemePack(true)
         XCTAssertEqual(r.meme.memePack, true)
         XCTAssertEqual(typed(r), "迷因公式", "on again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: `medicalPack` never set is off (the mask stays 29, no SHANJIE_PACK_MEDICAL, 32), the window switch stores the choice, rebuilds the engine and takes only its own bit,
+    /// the menu line follows (the fixture has no other pack file), and the typed result changes: the fixture row is the first candidate only while the switch is on.
+    func testMedicalPackSwitchFromTheWindowReachesStoreMaskAndTypedResult() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try TestData.medicalPackRow.write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+        let typed = { (r: Rig) -> String in
+            r.controller.session.activate()
+            r.controller.type(TestData.medicalPackKeys)
+            let marked = r.controller.client.marked
+            r.controller.press(Keys.esc)
+            return marked
+        }
+        let r = rig()
+        let before = r.shell.engine
+        let line = { r.controller.session.menu.packLines }
+        XCTAssertNil(r.medical.medicalPack)
+        XCTAssertFalse(r.model.medicalPack, "default off")
+        XCTAssertEqual(r.shell.packMask, 29, "an unset medicalPack is not in the mask")
+        XCTAssertNil(line())
+        XCTAssertNotEqual(typed(r), "普納藥針", "off: the base lexicon cannot spell the word")
+        r.model.setMedicalPack(true)
+        XCTAssertEqual(r.medical.medicalPack, true)
+        XCTAssertTrue(r.model.medicalPack)
+        XCTAssertTrue(r.shell.engine !== before, "no rebuild")
+        XCTAssertEqual(r.shell.packMask, 29 | CoreEngine.packMedical, "only its own bit is added")
+        XCTAssertEqual(line(), ["醫學與藥品詞"], "the menu line follows the switch")
+        XCTAssertEqual(typed(r), "普納藥針", "on: the rebuilt engine got the pack")
+        let again = r.shell.engine
+        r.model.setMedicalPack(true)
+        XCTAssertTrue(r.shell.engine === again, "the same value must not rebuild")
+        r.model.setMedicalPack(false)
+        XCTAssertEqual(r.medical.medicalPack, false)
+        XCTAssertFalse(r.model.medicalPack)
+        XCTAssertEqual(r.shell.packMask, 29)
+        XCTAssertNil(line())
+        XCTAssertNotEqual(typed(r), "普納藥針", "off again")
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the window shows the grey data-date line under the switch, also with the pack off; the menu does not.
