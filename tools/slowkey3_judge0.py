@@ -19,7 +19,7 @@ DIGIT_SYMBOLS = set("ㄅㄉˇˋㄓˊ˙ㄚㄞㄢ")
 PROFILES = ("chat", "formal")
 THRESHOLD = 0.5
 MIN_KEYS = 200
-# Z columns (pred_probe.rs write_rows): Z m tail_syms closed lpd_ns lpz_run lpz_ns digit_branch bucket compat scan_ns score_ns walked chain walk_ns tail
+# Z columns (pred_probe.rs write_rows): Z m tail_syms closed lpd_ns lpz_run lpz_ns digit_branch bucket compat scan_ns score_ns walked chain walk_ns reused tail
 Z_WALKED, Z_CHAIN, Z_WALK_NS = 12, 13, 14
 
 
