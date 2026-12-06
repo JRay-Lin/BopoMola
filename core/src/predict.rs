@@ -27,6 +27,10 @@ pub enum Mode {
     P,
     /// Union of the prefix and the abbreviation reading.
     PA,
+    /// Evaluation only (`shanjie-eval --abbr A|B --abbr-tone`), never the engine: the abbreviation reading with tones, as the iOS built-in
+    /// Zhuyin takes an initial followed by a tone key (ㄅˋ). Exactly one syllable per unit; each unit's symbols are a prefix of its syllable,
+    /// and a finished unit (a tone key, first tone `None`) also needs that tone. No prefix reading (no longer words).
+    PT,
 }
 
 /// predict.py `units_of`: a tone key (space is the first tone) completes the open unit; the next character opens a new one.
@@ -101,8 +105,9 @@ fn unit_ok(u: &Unit, s: &Syl) -> bool {
 }
 
 /// Whether `predict` in `mode` could return a word read `reading` for `units`: a cheap string test on the first
-/// syllable first, then the same compatibility test as the scan (the prefix reading, and in `PA` the abbreviation
-/// reading, `compat_prefix` / `compat_abbr`). Never false for a reading `predict` would return.
+/// syllable first, then the same compatibility test as the scan (the prefix reading, in `PA` also the abbreviation
+/// reading, `compat_prefix` / `compat_abbr`, and in `PT` the toned one-unit-per-syllable reading, `toned_ok` per unit as in `compat_toned`). Never false for a reading
+/// `predict` would return.
 pub fn reading_matches_in(units: &[Unit], reading: &[String], mode: Mode) -> bool {
     let Some(first) = units.first() else { return false };
     // Runs per learned record and start (up to 50,000 records): compare chars, allocate nothing.
@@ -110,6 +115,9 @@ pub fn reading_matches_in(units: &[Unit], reading: &[String], mode: Mode) -> boo
         || !first.chars.iter().copied().eq(reading[0].trim_start_matches('˙').chars().take(first.chars.len()))
     {
         return false;
+    }
+    if mode == Mode::PT {
+        return reading.len() == units.len() && units.iter().zip(reading).all(|(u, y)| parse_syl(y).is_some_and(|s| toned_ok(u, &s)));
     }
     let Some((_, init)) = units.split_last() else { return false };
     let abbr = mode == Mode::PA && reading.len() == units.len() && units.iter().all(|u| !u.done);
@@ -129,6 +137,15 @@ fn compat_prefix<'a>(units: &[Unit], syls: KeyIds, syl: impl Fn(u32) -> Option<&
 
 fn compat_abbr<'a>(units: &[Unit], syls: KeyIds, syl: impl Fn(u32) -> Option<&'a Syl>) -> bool {
     !units.is_empty() && syls.len() == units.len() && units.iter().all(|u| !u.done) && units.iter().zip(syls.iter()).all(|(u, s)| syl(s).is_some_and(|y| unit_ok(u, y)))
+}
+
+/// `Mode::PT`: one syllable per unit, the unit's symbols a prefix of it, and a finished unit's tone equal to the syllable's.
+fn toned_ok(u: &Unit, s: &Syl) -> bool {
+    s.chars.starts_with(&u.chars) && (!u.done || s.tone == u.tone)
+}
+
+fn compat_toned<'a>(units: &[Unit], syls: KeyIds, syl: impl Fn(u32) -> Option<&'a Syl>) -> bool {
+    !units.is_empty() && syls.len() == units.len() && units.iter().zip(syls.iter()).all(|(u, s)| syl(s).is_some_and(|y| toned_ok(u, y)))
 }
 
 /// One lexicon entry of the index, 24 bytes with no padding on 32-bit and 64-bit targets (all fields are full `f64`/`u32`, nothing is packed).
@@ -1441,7 +1458,8 @@ pub(crate) fn predict_capped(
     tiered(idx, units, mode, limit, max_chars, classify).into_iter().map(|(h, s, t)| (idx.hword(h).to_string(), s, t == 0, idx.reading_names(h))).collect()
 }
 
-/// The words compatible with `units` (prefix reading, or also the abbreviation reading in `Mode::PA`), one entry per word in bucket order,
+/// The words compatible with `units` (prefix reading, also the abbreviation reading in `Mode::PA`, or in `Mode::PT` only the toned reading with
+/// one unit per syllable), one entry per word in bucket order,
 /// split into tiers by `classify` (tier, score) from the entry (its word, `Index::hword`, is a walk into the lexicon that only a `classify`
 /// that needs it pays), each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers
 /// in order, at most `limit` in all: (entry, score, tier). When `max_chars` is `Some(mc)`, words longer than `mc` characters are skipped
@@ -1466,7 +1484,12 @@ fn tiered<'i>(
             continue;
         }
         let syls = bucket.syl_ids(&h);
-        if (compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))) && seen.insert(e.wix) {
+        let ok = if mode == Mode::PT {
+            compat_toned(units, syls, syl)
+        } else {
+            compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))
+        };
+        if ok && seen.insert(e.wix) {
             let (t, s) = classify(h);
             tiers[t].push((s, p));
         }
