@@ -456,6 +456,9 @@ pub struct SplitProbe {
     pub walked: usize,
     pub chain: usize,
     pub walk_ns: u64,
+    /// Plain-context `split_find` only: the time of the probe's own second pass (the one that counts `walked` and `chain`). It is inside the key time and
+    /// in no other column; a comparison of two trees subtracts it, because the pass runs over the list walked and that list differs between them.
+    pub count_ns: u64,
     /// Plain-context `split_find` only (step 1): the walk was the kept list of an earlier key (`PlainReuse`), so `walked` is its length.
     pub reused: bool,
     /// The tail as symbols (a closing Space as `_`).
@@ -642,7 +645,8 @@ impl Scorer<'_> {
         let (seen, reused) = self.plain_seen(cx, &ctx, p, pid, reuse.as_deref_mut());
         rec.walk_ns = t.elapsed().as_nanos() as u64;
         rec.reused = reused;
-        // Two concrete loops, no `dyn`: the not-reused one is the loop the base tree has, so this pass costs the same on both trees.
+        // Two concrete loops, no `dyn`. The pass is timed into `count_ns`: a reused call counts the kept list, any other the whole row.
+        let t_count = Instant::now();
         let (mut walked, mut chain) = (0, 0);
         match (&reuse, reused) {
             (Some(r), true) => {
@@ -659,6 +663,7 @@ impl Scorer<'_> {
             }
         }
         (rec.walked, rec.chain) = (walked, chain);
+        rec.count_ns = t_count.elapsed().as_nanos() as u64;
         Some(Found::Plain { sums, ctx, seen })
     }
 
