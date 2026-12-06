@@ -1737,6 +1737,9 @@ impl TextService_Impl {
     }
 
     fn schedule_layout_unadvise(&self) {
+        if !self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
+            return;
+        }
         let _ = LAYOUT_UNADVISE_TIMER.try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else { return };
             let existing = slot.as_ref().map_or(0, |(id, _)| *id);
@@ -1823,9 +1826,11 @@ impl TextService_Impl {
 
     fn on_layout_change(&self, pic: Ref<'_, ITfContext>, lcode: TfLayoutCode, _pview: Ref<'_, ITfContextView>) -> Result<()> {
         if lcode == TF_LC_DESTROY {
-            self.clear_layout_retry();
-            self.layout_destroy_pending.set(true);
-            self.schedule_layout_unadvise();
+            if pic.ok().is_ok_and(|p| self.layout_ctx_key.get() == Some(com_identity_key(p))) {
+                self.clear_layout_retry();
+                self.layout_destroy_pending.set(true);
+                self.schedule_layout_unadvise();
+            }
             return Ok(());
         }
         if lcode != TF_LC_CHANGE || !self.active.get() {
@@ -2253,7 +2258,12 @@ impl TextService_Impl {
             &sink,
             self.cjk_spacing_active(),
         );
-        match process_pending_timer_reap(&mut port) {
+        let outcome = process_pending_timer_reap(&mut port);
+        self.finish_pending_key_reap(expected_ui_gen, outcome);
+    }
+
+    fn finish_pending_key_reap(&self, expected_ui_gen: u64, outcome: TimerReapOutcome<PopupShow>) {
+        match outcome {
             TimerReapOutcome::Applied(applied) => {
                 self.page_keys_open.set(applied.page_keys_open);
                 self.sel_open.set(applied.sel_open);
@@ -6494,6 +6504,7 @@ mod tests {
             assert_eq!(view_obj.get_text_ext_calls.get(), 0, "ES_PASSWORD HWND must block before GetTextExt / cache / GetGUIThreadInfo");
 
             // 3. Direct GetGUIThreadInfo caret guard: hwnd_is_edit_password(hwndCaret) rejects ES_PASSWORD, allows normal Edit.
+            // SAFETY: no preconditions.
             let tid = unsafe { GetCurrentThreadId() };
             let mut gui = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
                 cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>() as u32,
@@ -6630,31 +6641,46 @@ mod tests {
                 pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 2, 1000);
                 assert_eq!(ctx_obj.unadvise_count.get(), 2, "PollSession::give_up must unadvise via timer");
 
-                // (c) pending_key_session failure
+                // (c) pending_key_session failure (TimerReapOutcome::Failed after end_stale_comp)
                 arm_retry(&svc, &ctx, &comp);
-                svc.poller.borrow_mut().enter_pending_key(100);
-                let req = svc.poller.borrow_mut().tick_pending_key(10_000, Some(comp.as_raw() as usize)).unwrap();
-                svc.pending_key_session(1, req, svc.presentation.borrow().generation());
+                drop(svc.comp.borrow_mut().take());
+                svc.finish_pending_key_reap(svc.presentation.borrow().generation(), TimerReapOutcome::Failed);
+                assert!(svc.layout_retry.borrow().is_none());
                 pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 3, 1000);
                 assert_eq!(ctx_obj.unadvise_count.get(), 3, "pending_key_session failure must unadvise via timer");
 
-                // (d) TF_LC_DESTROY
+                // (d) pending_key_session missing-context exit (comp == None && pending_ctx == None)
                 arm_retry(&svc, &ctx, &comp);
-                ctx_obj.fire_layout_change(&ctx, TF_LC_DESTROY).unwrap();
+                drop(svc.comp.borrow_mut().take());
+                svc.poller.borrow_mut().enter_pending_key(100);
+                let req = svc.poller.borrow_mut().tick_pending_key(10_000, None).unwrap();
+                svc.pending_key_session(1, req, svc.presentation.borrow().generation());
                 assert!(svc.layout_retry.borrow().is_none());
                 pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 4, 1000);
-                assert_eq!(ctx_obj.unadvise_count.get(), 4, "TF_LC_DESTROY must unadvise via timer");
+                assert_eq!(ctx_obj.unadvise_count.get(), 4, "pending_key_session missing-context exit must unadvise via timer");
 
-                // (e) guarded panic cleanup
+                // (e) TF_LC_DESTROY (matching context unadvises; unrelated context ignored)
+                arm_retry(&svc, &ctx, &comp);
+                let other_dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+                let other_ctx: ITfContext = ComObject::new(MockContext::new(other_dim)).to_interface();
+                ctx_obj.fire_layout_change(&other_ctx, TF_LC_DESTROY).unwrap();
+                assert!(svc.layout_retry.borrow().is_some(), "unrelated TF_LC_DESTROY must be ignored");
+                ctx_obj.fire_layout_change(&ctx, TF_LC_DESTROY).unwrap();
+                assert!(svc.layout_retry.borrow().is_none());
+                pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 5, 1000);
+                assert_eq!(ctx_obj.unadvise_count.get(), 5, "TF_LC_DESTROY must unadvise via timer");
+
+                // (f) guarded panic cleanup
                 arm_retry(&svc, &ctx, &comp);
                 let panicked = svc.guarded(|| -> Result<()> { panic!("simulated panic") });
                 assert!(panicked.is_err());
                 assert!(svc.layout_retry.borrow().is_none());
-                pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 5, 1000);
-                assert_eq!(ctx_obj.unadvise_count.get(), 5, "panic cleanup must unadvise via timer");
-                assert_eq!(ctx_obj.advise_count.get(), 5);
+                pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 6, 1000);
+                assert_eq!(ctx_obj.unadvise_count.get(), 6, "panic cleanup must unadvise via timer");
+                assert_eq!(ctx_obj.advise_count.get(), 6);
 
                 svc.deactivate().unwrap();
+                cand::destroy();
                 drop(svc);
                 assert!(dropped.get(), "TextService dropped with zero COM cycle after timer exits");
             }
