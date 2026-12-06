@@ -17,7 +17,7 @@
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
 //! `--sinit-stretches FILE` writes the per-stretch numbers of the rule 10 stretches (`cli::replay::format_sinit_stretches`); each shows in the summary tag only when given, and with `--learn on` a `sinit:` line of counters goes to stderr.
-//! `--packs LIST` (research only; a comma list of acg, it, quotes, meme, beauty, medical, legal) replaces the App's default `acg,it,meme,beauty`; omitted, output is unchanged.
+//! `--packs LIST` (research only; a comma list of acg, it, quotes, meme, beauty, medical, legal, or `none` for no pack) replaces the App's default `acg,it,meme,beauty`; omitted, output is unchanged.
 //! `--strict` (evaluation only) compares the first display, the sent text and the `--correct` target character for character, not through
 //! `core::eval::char_map` and eval/variants.tsv; the tag ends `+strict` only then, and without it the output is unchanged.
 //!
@@ -168,11 +168,13 @@ fn run() -> Result<(), String> {
             "--firsts" => firsts = Some(val()?),
             "--sinit-stretches" => sinit_stretches = Some(val()?),
             "--packs" => {
-                // Like shanjie-eval: a repeated `--packs` adds to the earlier ones; the first one replaces the default.
+                // Like shanjie-eval: a repeated `--packs` adds to the earlier ones; the first one replaces the default. `none` is the empty list.
                 let base = if packs_given { packs_mask } else { 0 };
                 packs_given = true;
-                packs_mask = base | val()?
+                let list = val()?;
+                packs_mask = base | list
                     .split(',')
+                    .filter(|_| list != "none")
                     .map(|n| match n {
                         "acg" => Ok(PACK_ACG),
                         "it" => Ok(PACK_IT),
@@ -181,7 +183,7 @@ fn run() -> Result<(), String> {
                         "beauty" => Ok(PACK_BEAUTY),
                         "medical" => Ok(PACK_MEDICAL),
                         "legal" => Ok(PACK_LEGAL),
-                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal"),
+                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal, or none"),
                     })
                     .try_fold(0, |m, b| b.map(|b| m | b))?
             }
