@@ -1207,8 +1207,8 @@ pub struct CappedLexicon {
     /// Atomic because the capped lexicon is shared (`Arc`) and the switch is flipped on a loaded model.
     reading_active: std::sync::atomic::AtomicBool,
     /// The word-boost table (docs/spec/decoder.md §4.8, `with_word_boost`): the entry positions (this lexicon's numbering, sorted) of its rows and
-    /// the first 8 hex digits of the file's SHA-256. `None` for a lexicon built without the table, whose arithmetic is then untouched.
-    boost: Option<(Vec<usize>, String)>,
+    /// the summary-line marks of the files it was read from (`WordBoost::marks`). `None` for a lexicon built without the table, whose arithmetic is then untouched.
+    boost: Option<(Vec<usize>, Vec<String>)>,
     /// Evaluation switch (`set_word_boost`; the CLIs' `--no-word-boost`): off, the decoder ignores `boost`. Atomic like `reading_active`.
     boost_on: std::sync::atomic::AtomicBool,
     /// The bits of the value one use of a table row adds (`WORD_BOOST`, or the CLIs' evaluation-only `--word-boost V`).
@@ -1237,6 +1237,9 @@ pub struct WordBoostRow {
 pub struct WordBoost {
     rows: Vec<(Vec<String>, String)>,
     sha256: String,
+    /// One summary-line mark per file the rows came from, in order, without the leading `+`: `wb:<sha8>` for `word-boost.tsv`, `pb:<pack>:<sha8>`
+    /// for a pack's table (docs/spec/decoder.md §4.8).
+    marks: Vec<String>,
 }
 
 impl WordBoost {
@@ -1279,7 +1282,29 @@ impl WordBoost {
 
     /// The table of `rows` (those in effect) read from the file whose bytes are `text`.
     pub fn new(rows: impl IntoIterator<Item = WordBoostRow>, text: &str) -> WordBoost {
-        WordBoost { rows: rows.into_iter().map(|r| (r.syls, r.word)).collect(), sha256: crate::eval::sha256_hex(text.as_bytes()) }
+        WordBoost::labeled(rows, text, "wb")
+    }
+
+    /// `new` for a file whose mark is `<label>:<sha8>` (`pb:<pack>` for a pack's table).
+    pub fn labeled(rows: impl IntoIterator<Item = WordBoostRow>, text: &str, label: &str) -> WordBoost {
+        let sha256 = crate::eval::sha256_hex(text.as_bytes());
+        WordBoost { rows: rows.into_iter().map(|r| (r.syls, r.word)).collect(), marks: vec![format!("{label}:{}", &sha256[..8])], sha256 }
+    }
+
+    /// The tables in `parts` as one: their rows and marks in order (the caller has checked that no (reading, word) is in two of them). Its
+    /// `sha256` is the hash of the parts' hashes, so it names the combination; nothing reads a file's bytes back from it.
+    pub fn merged<'a>(parts: impl IntoIterator<Item = &'a WordBoost>) -> WordBoost {
+        let parts: Vec<&WordBoost> = parts.into_iter().collect();
+        WordBoost {
+            rows: parts.iter().flat_map(|p| p.rows.iter().cloned()).collect(),
+            sha256: crate::eval::sha256_hex(parts.iter().map(|p| p.sha256.as_str()).collect::<String>().as_bytes()),
+            marks: parts.iter().flat_map(|p| p.marks.iter().cloned()).collect(),
+        }
+    }
+
+    /// The (syllables, word) pairs in effect.
+    pub fn rows(&self) -> &[(Vec<String>, String)] {
+        &self.rows
     }
 
     /// The SHA-256 (hex) of the file the table was read from.
@@ -1585,7 +1610,7 @@ impl CappedLexicon {
         }
         pos.sort_unstable();
         pos.dedup();
-        self.boost = Some((pos, wb.sha256[..8].to_string()));
+        self.boost = Some((pos, wb.marks.clone()));
         self
     }
 
@@ -1596,12 +1621,13 @@ impl CappedLexicon {
         self.boost_value.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The summary-line tag of the table the decoder uses: `+wb:<first 8 hex of the file's SHA-256>`, then `:b<V>` when the value is not
-    /// `WORD_BOOST`. `None` without a table or while it is switched off.
+    /// The summary-line tag of the table the decoder uses: `+wb:<first 8 hex of word-boost.tsv's SHA-256>` and `+pb:<pack>:<first 8 hex of the
+    /// pack table's SHA-256>` for each pack table, in that order; `:b<V>` ends the first of them when the value is not `WORD_BOOST`.
+    /// `None` without a table or while it is switched off.
     pub fn word_boost_tag(&self) -> Option<String> {
-        let (_, sha8) = self.boost.as_ref().filter(|_| self.boost_on.load(std::sync::atomic::Ordering::Relaxed))?;
+        let (_, marks) = self.boost.as_ref().filter(|_| self.boost_on.load(std::sync::atomic::Ordering::Relaxed))?;
         let v = f64::from_bits(self.boost_value.load(std::sync::atomic::Ordering::Relaxed));
-        Some(if v == WORD_BOOST { format!("+wb:{sha8}") } else { format!("+wb:{sha8}:b{v}") })
+        Some(marks.iter().enumerate().map(|(i, m)| if i == 0 && v != WORD_BOOST { format!("+{m}:b{v}") } else { format!("+{m}") }).collect())
     }
 
     /// The boosted entry positions and the value for one decode: `None` without a table, with it switched off, or at value 0 (the

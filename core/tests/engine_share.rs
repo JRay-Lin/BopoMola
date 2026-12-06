@@ -109,6 +109,10 @@ fn sets() -> Vec<(&'static str, Vec<Row>)> {
 fn pack_rows() -> Vec<Row> {
     let mut rows = Vec::new();
     for (_, f) in PACK_FILES {
+        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
+        if !packs().join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+            continue;
+        }
         let text = std::fs::read_to_string(packs().join(f)).unwrap();
         let ls: Vec<&str> = text.lines().collect();
         assert!(ls.len() > 12, "{f} has rows");
@@ -253,6 +257,74 @@ fn the_check_words_of_a_pack_follow_the_mask() {
     assert!(differing >= 5, "the packs' check words change the decode: {differing} of {}", words.len());
 }
 
+/// A new folder (removed by the caller) of links to every file of data/lexicon except `word-boost.tsv`, and a packs folder of links to the shipping pack files plus a
+/// medical pack fixture: one row of a made-up word, and a boost table with one row (the base word 屏大, a row the shipped `word-boost.tsv` also has, which is why the
+/// data folder here has no `word-boost.tsv`). Returns (data folder, packs folder).
+fn medical_fixture() -> (PathBuf, PathBuf) {
+    let base = std::env::temp_dir().join(format!("shanjie-share-test-{}-medical", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (data_d, packs_d) = (base.join("lexicon"), base.join("packs"));
+    std::fs::create_dir_all(&data_d).unwrap();
+    std::fs::create_dir_all(&packs_d).unwrap();
+    let link = |from: &Path, to: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(from, to).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(from, to).map(|_| ()).unwrap();
+    };
+    for f in std::fs::read_dir(data()).unwrap() {
+        let f = f.unwrap();
+        if f.file_name() != "word-boost.tsv" && f.file_type().unwrap().is_file() {
+            link(&f.path(), &data_d.join(f.file_name()));
+        }
+    }
+    for (_, f) in PACK_FILES.iter().filter(|(b, _)| b & (PACK_MEDICAL | PACK_LEGAL) == 0) {
+        link(&packs().join(f), &packs_d.join(f));
+    }
+    std::fs::write(packs_d.join("medical-add.tsv"), "ㄒㄧㄣ-ㄍㄨㄢˇ-ㄔㄠ-ㄕㄥ\t心管超聲\t-6.60980192\tmedical\n").unwrap();
+    std::fs::write(packs_d.join("medical-boost.tsv"), "# fixture\n屏大\tㄆㄧㄥˊ ㄉㄚˋ\tbase\tn\n").unwrap();
+    (data_d, packs_d)
+}
+
+/// docs/spec/c-abi.md §5.4: the medical bit (a fixture pack file and a fixture boost table) switched on and off by `new_shared`: from the default mask plus medical to the
+/// default mask, back, and again, each engine equals the engine built from the files at the same mask (every key, the window, the prediction row, both profiles, rerank
+/// off and on). The boost table is not kept in the shared parts: the engine without the medical bit has none of its rows, the one with it has them.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds engines from the files and compares rows: far too slow in an opt-level 1 debug build; the release core job (macOS) and make test-rust run it")]
+fn the_medical_bit_switches_with_its_pack_file_and_boost_table() {
+    let (data_d, packs_d) = medical_fixture();
+    let (default, with_medical) = (29, 29 | PACK_MEDICAL);
+    let syls = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+    let mut rows = vec![(String::new(), syls(&["ㄒㄧㄣ", "ㄍㄨㄢˇ", "ㄔㄠ", "ㄕㄥ"])), (String::new(), syls(&["ㄆㄧㄥˊ", "ㄉㄚˋ"])), (String::from("我就讀"), syls(&["ㄆㄧㄥˊ", "ㄉㄚˋ"]))];
+    rows.extend(all_rows().into_iter().take(if smoke() { 6 } else { 40 }));
+    let top = |e: &mut Engine, r: &[&str]| {
+        e.reset(ResetMode::Discard);
+        e.set_prediction(false).unwrap();
+        e.set_left_context("");
+        e.set_profile(Profile::Chat).unwrap();
+        let mut o = None;
+        for key in r.iter().flat_map(|s| syl_keys(s)) {
+            o = Some(e.key(key).unwrap());
+        }
+        o.unwrap().preedit
+    };
+    let mut cur = from_files_in(&data_d, &packs_d, with_medical);
+    assert_eq!(top(&mut cur, &["ㄒㄧㄣ", "ㄍㄨㄢˇ", "ㄔㄠ", "ㄕㄥ"]), "心管超聲", "premise: the fixture pack is on");
+    assert_eq!(top(&mut cur, &["ㄆㄧㄥˊ", "ㄉㄚˋ"]), "屏大", "premise: the fixture boost table acts");
+    let mut prev = with_medical;
+    for mask in [default, with_medical, default] {
+        let mut next = share_to(&cur, &packs_d, mask);
+        drop(cur);
+        assert_same(&mut next, &mut from_files_in(&data_d, &packs_d, mask), &rows, &format!("medical {prev}->{mask}"));
+        let on = mask & PACK_MEDICAL != 0;
+        assert_eq!(top(&mut next, &["ㄒㄧㄣ", "ㄍㄨㄢˇ", "ㄔㄠ", "ㄕㄥ"]) == "心管超聲", on, "{mask}: the pack word");
+        assert_eq!(top(&mut next, &["ㄆㄧㄥˊ", "ㄉㄚˋ"]) == "屏大", on, "{mask}: the boost table's word");
+        assert_eq!(next.word_boost_loaded(), on, "{mask}");
+        (cur, prev) = (next, mask);
+    }
+    let _ = std::fs::remove_dir_all(data_d.parent().unwrap());
+}
+
 // ---- the reading table (docs/spec/decoder.md §5) ----
 
 fn lexicon_of(pack_dir: &Path, mask: u32) -> std::sync::Arc<core::Lexicon> {
@@ -308,6 +380,10 @@ fn a_pack_with_a_one_syllable_reading_rebuilds_the_reading_table() {
 #[test]
 fn the_shipping_packs_have_no_one_syllable_row() {
     for (_, f) in PACK_FILES {
+        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
+        if !packs().join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+            continue;
+        }
         let text = std::fs::read_to_string(packs().join(f)).unwrap();
         assert!(text.lines().all(|l| l.split('\t').next().unwrap().contains('-')), "{f} has a one-syllable row: reading tables are then built again at every switch");
     }

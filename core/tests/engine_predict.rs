@@ -66,11 +66,11 @@ fn shared() -> &'static Shared {
         Shared { lex, lm: Arc::new(lm), capped }
     })
 }
-/// The `PACKS` environment variable (any comma list of `acg`, `quotes`, `it`, `meme`, `beauty`, the pack files' names without `-add.tsv`) as a directory and a mask; `None` when unset.
+/// The `PACKS` environment variable (any comma list of `acg`, `quotes`, `it`, `meme`, `beauty`, `medical`, `legal`, the pack files' names without `-add.tsv`) as a directory and a mask; `None` when unset.
 fn packs_from_env() -> Option<(PathBuf, u32)> {
     let v = std::env::var("PACKS").ok()?;
     let mask = v.split(',').fold(0, |m, n| {
-        m | PACK_FILES.iter().find(|(_, f)| f.strip_suffix("-add.tsv") == Some(n)).unwrap_or_else(|| panic!("PACKS takes acg, quotes, it, meme, beauty or a comma list of them, not {n:?}")).0
+        m | PACK_FILES.iter().find(|(_, f)| f.strip_suffix("-add.tsv") == Some(n)).unwrap_or_else(|| panic!("PACKS takes acg, quotes, it, meme, beauty, medical, legal or a comma list of them, not {n:?}")).0
     });
     Some((std::env::var("PACKS_DIR").map_or_else(|_| root().join("data/packs"), PathBuf::from), mask))
 }
@@ -87,7 +87,8 @@ fn expected_readings(packs: Option<(PathBuf, u32)>) -> usize {
     }
     let mut overlays: Vec<PathBuf> = ["overlay-add.tsv", "sandhi-add.tsv", "names-add.tsv"].iter().map(|f| dir.join(f)).collect();
     if let Some((pdir, mask)) = packs {
-        overlays.extend(PACK_FILES.iter().filter(|(b, _)| mask & b != 0).map(|(_, f)| pdir.join(f)));
+        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): left out only while the file is absent.
+        overlays.extend(PACK_FILES.iter().filter(|(b, _)| mask & b != 0).map(|(_, f)| pdir.join(f)).filter(|p| p.exists() || !p.ends_with("medical-add.tsv") && !p.ends_with("legal-add.tsv")));
     }
     for f in overlays {
         seen.extend(std::fs::read_to_string(f).unwrap().lines().map(|l| l.split('\t').next().unwrap().to_string()));

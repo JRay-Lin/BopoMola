@@ -196,6 +196,46 @@ pub fn apply_window_theme(hwnd: HWND, subapp: &str) {
     }
 }
 
+/// Draws the system-themed checkbox square (`BP_CHECKBOX`, state `CBS_*`) vertically centred at the left of `rc`.
+/// Returns the square's width in pixels (theme size at the window's DPI), or `None` when the theme API is unavailable.
+pub fn draw_themed_checkbox_box(hwnd: HWND, hdc: windows_sys::Win32::Graphics::Gdi::HDC, rc: &windows_sys::Win32::Foundation::RECT, state: i32) -> Option<i32> {
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::HDC;
+    type OpenFn = unsafe extern "system" fn(HWND, *const u16) -> isize;
+    type CloseFn = unsafe extern "system" fn(isize) -> i32;
+    type SizeFn = unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, i32, *mut SIZE) -> i32;
+    type DrawFn = unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, *const RECT) -> i32;
+    const BP_CHECKBOX: i32 = 3;
+    const TS_DRAW: i32 = 2;
+    let h = load_system32_dll("uxtheme.dll");
+    if h.is_null() {
+        return None;
+    }
+    let cls = wide_nul("BUTTON");
+    // SAFETY: documented uxtheme signatures; every failure path closes the theme handle and returns None.
+    unsafe {
+        let open: OpenFn = std::mem::transmute(GetProcAddress(h, b"OpenThemeData\0".as_ptr())?);
+        let close: CloseFn = std::mem::transmute(GetProcAddress(h, b"CloseThemeData\0".as_ptr())?);
+        let size: SizeFn = std::mem::transmute(GetProcAddress(h, b"GetThemePartSize\0".as_ptr())?);
+        let draw: DrawFn = std::mem::transmute(GetProcAddress(h, b"DrawThemeBackground\0".as_ptr())?);
+        let theme = open(hwnd, cls.as_ptr());
+        if theme == 0 {
+            return None;
+        }
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        let mut out = None;
+        if size(theme, hdc, BP_CHECKBOX, state, std::ptr::null(), TS_DRAW, &mut sz) >= 0 && sz.cx > 0 {
+            let top = rc.top + ((rc.bottom - rc.top) - sz.cy) / 2;
+            let box_rc = RECT { left: rc.left, top, right: rc.left + sz.cx, bottom: top + sz.cy };
+            if draw(theme, hdc, BP_CHECKBOX, state, &box_rc, std::ptr::null()) >= 0 {
+                out = Some(sz.cx);
+            }
+        }
+        close(theme);
+        out
+    }
+}
+
 /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
 pub fn is_dark_mode() -> bool {
     read_hkcu_dword(
@@ -318,6 +358,39 @@ fn has_package_identity() -> bool {
         let mut len = 0u32;
         f(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE
     }
+}
+
+/// Native machine of this Windows (`pNativeMachine` of `IsWow64Process2`, e.g. 0xAA64 on ARM64), or `None` when the function is
+/// missing or fails. Resolved like `has_package_identity`, so the static import table does not change.
+#[cfg(target_arch = "x86_64")]
+pub fn native_machine() -> Option<u16> {
+    type IsWow64Process2Fn = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> i32;
+    let k32 = wide_nul("kernel32.dll");
+    // SAFETY: kernel32.dll is already mapped in every Win32 process; the function is resolved dynamically and called with
+    // the pseudo handle of this process and two valid out pointers.
+    unsafe {
+        let h = GetModuleHandleW(k32.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"IsWow64Process2\0".as_ptr())?;
+        let f: IsWow64Process2Fn = std::mem::transmute(p);
+        let (mut process, mut native) = (0u16, 0u16);
+        if f(GetCurrentProcess(), &mut process, &mut native) == 0 {
+            return None;
+        }
+        Some(native)
+    }
+}
+
+/// Plain information box with no owner window; `text` is built from constants and the compile-time version only.
+#[cfg(target_arch = "x86_64")]
+pub fn show_arch_blocked(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    let msg = wide_nul(text);
+    let cap = wide_nul(crate::PRODUCT_NAME);
+    // SAFETY: modal MessageBoxW with NUL-terminated strings and a NULL owner.
+    unsafe { MessageBoxW(std::ptr::null_mut(), msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION) };
 }
 
 fn read_token_facts(token: HANDLE) -> Option<TokenFacts> {
