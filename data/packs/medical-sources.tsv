@@ -27,7 +27,6 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 藥事行政	專有名詞	A	177	3	176	2	heteronym	
 翼管神經	專有名詞	A	188	9	174	2	single	
 止吐	口語	A,tfda	432	71	167	13	heteronym	
-膜衣	藥名	tfda	290	47	167	11	heteronym	
 好菌	口語	A	416	53	164	11	heteronym	
 止血棉	專有名詞	A	193	26	161	8	heteronym	
 藥劑生	專有名詞	A	214	35	156	9	heteronym	
@@ -663,7 +662,6 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 青黛膏	藥名	A	16	5	9	2	single	
 非何杰金氏淋巴瘤	專有名詞	model	15	6	9	2	heteronym	
 血管型失智症	專有名詞	A	14	10	9	6	heteronym	
-袪痰	專有名詞	A,tfda	14	7	9	3	single	
 利甲康	藥名	A	13	6	9	4	single	
 美得眠	藥名	A,tfda	13	6	9	3	heteronym	
 耐福力	藥名	A,tfda	13	7	9	5	single	
