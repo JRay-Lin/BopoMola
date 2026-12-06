@@ -1,7 +1,7 @@
 # Local entry point (docs/spec/release-and-ci.md §7), modeled on syrtis's Makefile. Run from the repo root.
 # Build order matters: the Rust staticlib must exist before the Swift package links it.
 
-.PHONY: rust build test test-rust test-golden test-python test-swift test-swift-timing bundle installer selftest-bundled clean-bundle
+.PHONY: rust build test test-rust test-rust-mapped test-golden test-python test-swift test-swift-timing bundle installer selftest-bundled clean-bundle
 
 SWIFT_OUT := macos/.build/out
 # The bundle folders (docs/spec/macos-shell.md §1.3, docs/spec/install-and-update.md §2.1, §2.6, §6.1): APP_NAME for the shipping bundle ID,
@@ -28,6 +28,10 @@ test: test-rust test-python test-swift
 
 test-rust:
 	cargo test --release --locked
+
+# docs/spec/prediction-index-binary.md §7: the engine tests once more with the lexicon and the prediction index mapped.
+test-rust-mapped:
+	sh scripts/test-predidx-mapped.sh
 
 # Only the golden comparisons (eval/golden/): enough for a change that only adds rows to eval/dev/.
 test-golden:
@@ -94,7 +98,7 @@ test-python:
 	# The tw-conv guard (docs/spec/models.md §9.10, §9.8), last so the other suites report first.
 	python3 -W ignore -m unittest tools/test_tw_conv_guard.py
 
-# The tests build their lexicon-core.sjlx with target/release/shanjie-eval (macos/Tests/ShanjieKitTests/Support.swift): built here, so a fresh
+# The tests build their lexicon-core.sjlx and predidx-core.sjpi with target/release/shanjie-eval (macos/Tests/ShanjieKitTests/Support.swift): built here, so a fresh
 # tree has it and a stale one is never used.
 test-swift: rust
 	cargo build --release --locked -p cli --bin shanjie-eval
@@ -127,9 +131,9 @@ installer:
 	@[ "$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 'build/$(APP_NAME)/Contents/Info.plist' 2>/dev/null)" = '$(SHIPPING_ID)' ] || { echo "error: build/$(APP_NAME) does not have the bundle ID $(SHIPPING_ID); run make bundle BUNDLE_ID=$(SHIPPING_ID)" >&2; exit 1; }
 	scripts/check-entitlements.sh 'build/$(APP_NAME)'
 	@V=$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'build/$(APP_NAME)/Contents/Info.plist'); \
-	rm -f build/bopomola-$$V.zip; \
-	ditto -c -k --keepParent 'build/$(APP_NAME)' build/bopomola-$$V.zip; \
-	SHANJIE_VERSION=$$V scripts/build-installer.sh build build/bopomola-$$V.zip
+	rm -f build/bopomola-$$V-macos.zip; \
+	ditto -c -k --keepParent 'build/$(APP_NAME)' build/bopomola-$$V-macos.zip; \
+	SHANJIE_VERSION=$$V scripts/build-installer.sh build build/bopomola-$$V-macos.zip
 
 # The selftest from the configuration that ships: release, sandboxed, inside a .app, run from the bundle's own Resources. The
 # bundle ID is the one knob and is always a throwaway ID with no migration list (CI passes one per run); the shipping ID's

@@ -963,11 +963,13 @@ struct Cands {
     /// docs/spec/english-mixed.md §7.7: the last item is not a lexicon entry but the other reading of digit keys (the digits of a syllable
     /// that just closed, or the syllable of the last digit tokens). Judged by the item's index, never by a length field.
     dalt: Option<DigitAlt>,
+    /// docs/contracts/win-fix-e.md §3.1: locked starting syllable index for `key_scheme == 1` (`None` uses the legacy cursor-left range).
+    anchor_start: Option<usize>,
 }
 
 impl Cands {
     fn new(list: Vec<(String, usize)>, vertical: bool, ms: bool, win_expand: bool) -> Cands {
-        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None }
+        Cands { list, sel: 0, expanded: false, top: 0, vertical, first: 0, ms, win_expand, short: None, alt: HashMap::new(), zh: None, mixed: None, rows: Vec::new(), dalt: None, anchor_start: None }
     }
 
     fn scroll(&mut self) {
@@ -1057,8 +1059,8 @@ pub struct Shared {
     digit_table: Option<Arc<DigitTable>>,
     en_table: Option<Arc<EnglishTable>>,
     auto_table: Option<Arc<AutoTable>>,
-    /// The word-boost table the source engine checked against the lexicon files (docs/spec/decoder.md §4.8): reused when `word-boost.tsv` still
-    /// holds the bytes it was read from.
+    /// The table of `word-boost.tsv` alone, as the source engine checked it against the lexicon files (docs/spec/decoder.md §4.8): reused when the
+    /// file still holds the bytes it was read from. The pack tables are not kept: each engine reads those of its own packs.
     word_boost: Option<Arc<WordBoost>>,
 }
 
@@ -1084,6 +1086,8 @@ pub struct Engine {
     lex: Arc<Lexicon>,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
     data_dir: Option<PathBuf>,
+    /// Why the last `load_lm` refused the data folder's `predidx-core.sjpi` (`None`: it did not).
+    predidx_error: Option<crate::predidx::PredidxError>,
     lm: Option<LmState>,
     profile: Profile,
     /// Whether the table applies (default on; `set_demote`).
@@ -1217,9 +1221,11 @@ pub struct Engine {
     /// Whether the decoder adds the reading term (docs/spec/decoder.md §5; default on, the App's behavior). Off only from
     /// `set_reading_decode`, an evaluation switch for `shanjie-replay --no-reading-decode`; not in shanjie.h.
     reading_decode: bool,
-    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv`; `None`: no file, the feature is off)
-    /// and given to the capped lexicon by every `load_lm`, which does not read the file again.
+    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv` and the pack tables of the enabled packs, merged;
+    /// `None`: no table, the feature is off) and given to the capped lexicon by every `load_lm`, which does not read the files again.
     word_boost: Option<Arc<WordBoost>>,
+    /// `word-boost.tsv`'s table alone, what `share` hands over: a new engine merges the pack tables of its own packs into it.
+    word_boost_file: Option<Arc<WordBoost>>,
     /// Evaluation only (`set_word_boost`, `shanjie-replay --no-word-boost` and `--word-boost V`; not in shanjie.h): whether the table applies
     /// (default on) and the value of one use of a row (default `lm::WORD_BOOST`).
     word_boost_on: bool,
@@ -1377,19 +1383,29 @@ pub fn load_lexicon(data_dir: &Path) -> Result<Arc<Lexicon>, EngineError> {
 
 /// Pack bits of `Engine::new_with_packs` and `shanjie_engine_new_packs` (docs/spec/lexicon-and-packs.md §4.1, §4.2; `PACK_QUOTES`:
 /// docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2; `PACK_IT`: docs/spec/lexicon-and-packs.md §4.1; `PACK_MEME`: docs/spec/lexicon-and-packs.md §9;
-/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8).
+/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`: docs/spec/lexicon-and-packs.md §4.1).
 pub const PACK_ACG: u32 = 1;
 pub const PACK_QUOTES: u32 = 2;
 pub const PACK_IT: u32 = 4;
 pub const PACK_MEME: u32 = 8;
 pub const PACK_BEAUTY: u32 = 16;
-pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY;
+pub const PACK_MEDICAL: u32 = 32;
+pub const PACK_LEGAL: u32 = 64;
+pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL;
 /// The packs whose rows `CappedLexicon::with_packs` reads (docs/spec/decoder.md §2.5): rows tagged `lm::PACK_OOV_TAG` are
 /// unknown to the model, scored by the pack alone, not capped; the other rows are capped as overlay words, except that a word the model
-/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack and a pack added later are capped like any overlay.
+/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack and a pack added later are capped like any overlay.
 pub const PACK_OOV: u32 = PACK_ACG;
 /// A pack's overlay file inside the packs directory, in the order the packs are appended.
-pub const PACK_FILES: [(u32, &str); 5] = [(PACK_ACG, "acg-add.tsv"), (PACK_QUOTES, "quotes-add.tsv"), (PACK_IT, "it-add.tsv"), (PACK_MEME, "meme-add.tsv"), (PACK_BEAUTY, "beauty-add.tsv")];
+pub const PACK_FILES: [(u32, &str); 7] = [
+    (PACK_ACG, "acg-add.tsv"),
+    (PACK_QUOTES, "quotes-add.tsv"),
+    (PACK_IT, "it-add.tsv"),
+    (PACK_MEME, "meme-add.tsv"),
+    (PACK_BEAUTY, "beauty-add.tsv"),
+    (PACK_MEDICAL, "medical-add.tsv"),
+    (PACK_LEGAL, "legal-add.tsv"),
+];
 
 /// Why a lexicon load failed, for messages: the file that could not be read and its `ErrorKind`, or the lexicon text
 /// that did not parse (`path` is the data directory the files came from, `detail` the `Lexicon` parse error). The C ABI
@@ -1514,6 +1530,36 @@ static LEXICON_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(No
 /// Evaluation only: sets the file of `LEXICON_BIN` (call it before loading the lexicon), like `tone3::set_neutral_delta`.
 pub fn set_lexicon_bin(path: Option<PathBuf>) {
     *LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// The precompiled core part of the prediction index in the data directory (docs/spec/prediction-index-binary.md): optional; when it is there
+/// `load_lm` maps it instead of building the tables, and a file that fails any check is a load failure, never the build.
+pub const PREDIDX_BIN_FILE: &str = crate::predidx::FILE;
+
+/// Evaluation only (`shanjie-eval --pred-row-dump --predidx-bin`, `shanjie-replay --predidx-bin`): the `.sjpi` every `load_lm` of this process
+/// maps instead of looking in the data directory. `None`: the data directory decides again.
+static PREDIDX_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `PREDIDX_BIN` (call it before `load_lm`), like `set_lexicon_bin`.
+pub fn set_predidx_bin(path: Option<PathBuf>) {
+    *PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Gives the freshly capped core `capped` (of the lexicon core `core`, with the model `lm`) its part of the prediction index from the data
+/// directory's `predidx-core.sjpi` (or the `set_predidx_bin` file), when there is one: the file is mapped and checked in full
+/// (`predidx::open`) before `predict_index` can build anything, so a refusal is an error here and never a panic or a silent build. No such
+/// file: `Ok`, and `predict_index` builds the tables as before. "No such file" is, as for the lexicon file, no directory entry at all: a
+/// dangling link is a file that fails to open. A lexicon built from the text with such a file there is refused (`LexiconNotMapped`).
+#[doc(hidden)]
+pub fn attach_predidx(core: &Lexicon, capped: &crate::lm::CappedCore, data_dir: &Path, lm: &Lm) -> Result<(), crate::predidx::PredidxError> {
+    let forced = PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = forced.clone().unwrap_or_else(|| data_dir.join(PREDIDX_BIN_FILE));
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let index = crate::predidx::open(&path, Arc::new(core.core_view()), lm, capped)?;
+    capped.set_index(index);
+    Ok(())
 }
 
 /// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
@@ -1676,6 +1722,12 @@ pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoos
     }
     let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
     let rows: Vec<WordBoostRow> = WordBoost::parse_rows(&text).map_err(bad)?.into_iter().filter(|r| names || !r.school).collect();
+    check_word_boost_rows(data_dir, &path, rows, &text, "wb").map(|wb| Some(Arc::new(wb)))
+}
+
+/// The rows of a word-boost table checked against the layers of `data_dir` (the rules of `load_word_boost`), as the table whose summary mark is `<label>:<sha8 of text>`.
+fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, text: &str, label: &str) -> Result<WordBoost, LoadError> {
+    let bad = |detail: String| LoadError::Parse { path: path.to_path_buf(), detail };
     // (reading with `-` between the syllables, word) of every row of each layer, and which of them a file of its layer held (a key is in one
     // layer only: `parse_rows` refuses it twice).
     let key = |r: &WordBoostRow| (r.syls.join("-"), r.word.clone());
@@ -1717,7 +1769,46 @@ pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoos
         let why = if r.school { "a school-list row whose word under this reading is no school-list row of names-add.tsv" } else { "a base row whose word under this reading is in neither mcbpmf-data.txt nor overlay-add.tsv" };
         return Err(bad(format!("line {}: {why}", r.line)));
     }
-    Ok(Some(Arc::new(WordBoost::new(rows, &text))))
+    Ok(WordBoost::labeled(rows, text, label))
+}
+
+/// The word-boost tables of an engine (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §2.13): `word-boost.tsv` of `data_dir` (`load_word_boost`;
+/// `reuse` as there) and, for each pack of `packs`' mask whose `-add.tsv` is in the packs directory, in `PACK_FILES` order, `<pack>-boost.tsv` of the packs directory (the pack's name is its file's
+/// name without `-add.tsv`). A pack table is optional like `word-boost.tsv`; the same format and checks, except that its layer must be `base` and that
+/// no (reading, word) may be in it and in `word-boost.tsv` or an earlier pack table (a parse error naming the pack table's file and line). Returns the
+/// `word-boost.tsv` table alone (what `Shared` keeps) and all the tables as one (what the decoder gets); the two are the same table without a pack table.
+/// Each pack table is checked against the lexicon files with a pass of its own (about 45 ms, as `load_word_boost`'s).
+pub fn load_word_boosts(data_dir: &Path, packs: Option<(&Path, u32)>, names: bool, reuse: Option<&Arc<WordBoost>>) -> Result<(Option<Arc<WordBoost>>, Option<Arc<WordBoost>>), LoadError> {
+    let file = load_word_boost(data_dir, names, reuse)?;
+    let Some((pdir, mask)) = packs else { return Ok((file.clone(), file)) };
+    let mut seen: HashSet<(Vec<String>, String)> = file.iter().flat_map(|wb| wb.rows().iter().cloned()).collect();
+    let mut tables: Vec<WordBoost> = Vec::new();
+    for (bit, add_file) in PACK_FILES {
+        let (name, path) = (add_file.trim_end_matches("-add.tsv"), pdir.join(add_file.replace("-add.tsv", "-boost.tsv")));
+        // Only a pack that is loaded: its bit in the mask and its `-add.tsv` present (a missing pack file contributes nothing, docs/spec/lexicon-and-packs.md §1.1).
+        if mask & bit == 0 || !pdir.join(add_file).is_file() {
+            continue;
+        }
+        let text = match read_file(path.clone()) {
+            Ok(t) => t,
+            Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+        let rows = WordBoost::parse_rows(&text).map_err(bad)?;
+        if let Some(r) = rows.iter().find(|r| r.school) {
+            return Err(bad(format!("line {}: a pack's table takes layer base only", r.line)));
+        }
+        if let Some(r) = rows.iter().find(|r| !seen.insert((r.syls.clone(), r.word.clone()))) {
+            return Err(bad(format!("line {}: this word under this reading is in word-boost.tsv or an earlier pack table", r.line)));
+        }
+        tables.push(check_word_boost_rows(data_dir, &path, rows, &text, &format!("pb:{name}"))?);
+    }
+    if tables.is_empty() {
+        return Ok((file.clone(), file));
+    }
+    let all = WordBoost::merged(file.iter().map(|wb| &**wb).chain(&tables));
+    Ok((file, Some(Arc::new(all))))
 }
 
 /// The overlay text the lexicon is parsed with: `overlay-add.tsv` then `sandhi-add.tsv`, with a line
@@ -1767,7 +1858,8 @@ impl Engine {
         e.data_dir = Some(data_dir.to_path_buf());
         // Optional (docs/spec/decoder.md §4.8): absent leaves the feature off; a file that is there and breaks a rule is a load failure (a
         // mistyped row must not quietly boost nothing). Read here only: `load_lm` gives the capped lexicon this table.
-        e.word_boost = load_word_boost(data_dir, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
+        // The pack tables (`<pack>-boost.tsv`) of this engine's packs are merged in, read at every build (`Shared` keeps `word-boost.tsv`'s table alone).
+        (e.word_boost_file, e.word_boost) = load_word_boosts(data_dir, packs, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
         crate::lap!("word_boost");
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
         e.digit_table = match shared {
@@ -1803,6 +1895,19 @@ impl Engine {
         self.lex.core_source()
     }
 
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
+    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
+    pub fn predidx_source(&self) -> &'static str {
+        self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
+    }
+
+    /// Why the last `load_lm` (or the build from shared parts) refused `predidx-core.sjpi`; `None` when it did not fail for that. `load_lm`
+    /// itself answers `LoadFailed` as for every other file; this is for the tools' messages.
+    pub fn predidx_error(&self) -> Option<crate::predidx::PredidxError> {
+        self.predidx_error
+    }
+
     /// The parts of this engine a new engine can reuse (docs/spec/c-abi.md §5.4): only `Arc`s are copied, nothing is read. `None` without a data
     /// folder or an n-gram model (nothing to share). Owns no user input (no left context, composition, learner or candidates).
     pub fn share(&self) -> Option<Shared> {
@@ -1819,7 +1924,7 @@ impl Engine {
             digit_table: self.digit_table.clone(),
             en_table: self.en_table.clone(),
             auto_table: self.auto_table.clone(),
-            word_boost: self.word_boost.clone(),
+            word_boost: self.word_boost_file.clone(),
         })
     }
 
@@ -1857,6 +1962,7 @@ impl Engine {
         Engine {
             lex,
             data_dir: None,
+            predidx_error: None,
             lm: None,
             profile: Profile::Chat,
             demote: true,
@@ -1921,6 +2027,7 @@ impl Engine {
             colloquial: None,
             reading_decode: true,
             word_boost: None,
+            word_boost_file: None,
             word_boost_on: true,
             word_boost_value: crate::lm::WORD_BOOST,
             rerank_level: RerankLevel::Standard,
@@ -2116,7 +2223,7 @@ impl Engine {
         self.lm.as_ref().and_then(|st| st.capped.word_boost_tag()).unwrap_or_default()
     }
 
-    /// Whether the data directory had a word-boost table when the engine was built (tests).
+    /// Whether the engine had a word-boost table (`word-boost.tsv` or a pack's) when it was built (tests, `shanjie-replay`).
     pub fn word_boost_loaded(&self) -> bool {
         self.word_boost.is_some()
     }
@@ -2742,9 +2849,20 @@ impl Engine {
         // The always-on part is capped once per model and shared (`Shared`); the packs' layer is capped here. Without a shared one the overlay words
         // are read from overlay-add.tsv and names-add.tsv line by line, as bits of the core's word index (`stream_capping_word_bits`): the text
         // is never held, and neither it nor the demote table is there when the reading table and the prediction index are built below.
+        // A shared capped core brings its part of the prediction index along (and where that came from); a new one gets the data folder's
+        // `predidx-core.sjpi` here, checked in full, before anything can build the tables (docs/spec/prediction-index-binary.md §5).
+        self.predidx_error = None;
         let core = match shared.filter(|s| s.lex_core.same_core(&self.lex)) {
             Some(s) => s.capped_core.clone(),
-            None => Arc::new(capped_core_streamed(&self.lex.core_view(), dir, &lm, Some(&demote))?),
+            None => {
+                let view = self.lex.core_view();
+                let core = capped_core_streamed(&view, dir, &lm, Some(&demote))?;
+                if let Err(e) = attach_predidx(&view, &core, dir, &lm) {
+                    self.predidx_error = Some(e);
+                    return Err(EngineError::LoadFailed);
+                }
+                Arc::new(core)
+            }
         };
         crate::lap!("capped_core");
         let capped = CappedLexicon::layered(self.lex.clone(), core, &lm, Some(&demote)).ok_or(EngineError::LoadFailed)?;
@@ -4857,12 +4975,14 @@ impl Engine {
                     DigitAlt::Digits(_) => self.cursor.saturating_sub(1),
                 };
                 span_utf16(s, self.cursor)
-            } else if let Some(&(_, l)) = c.list.get(c.sel) {
+            } else if let Some((word, l)) = c.list.get(c.sel) {
                 // 2c. Remaining candidate items
-                let (s, e) = if self.cursor == 0 {
-                    (0, l.min(self.syls.len()))
+                let is_mixed_or_whole = c.mixed.as_ref().is_some_and(|m| m.0 == *word && m.1 == *l)
+                    || (*l == 2 && self.whole_item().is_some_and(|w| w.0 == *word && w.1 == *l));
+                let (s, e) = if is_mixed_or_whole {
+                    (self.cursor.saturating_sub(*l), self.cursor)
                 } else {
-                    (self.cursor.saturating_sub(l), self.cursor)
+                    self.cand_span(c.anchor_start, *l)
                 };
                 span_utf16(s, e)
             } else {
@@ -5746,12 +5866,12 @@ impl Engine {
             KeyKind::Space if ms => return self.insert_punct(' '),
             // In front of one (cursor 0) Space opens nothing: the writings list opens with Down only.
             KeyKind::Space if self.cursor == 0 && self.breaks_with_space(0) => self.nothing(old),
-            // Key scheme 1, rule 15d: Down opens the window with the item shown over its span first.
+            // Key scheme 1, rule 15d: Down opens the window anchored by cursor (`ms_down_anchor`) with the item shown over its span first.
             KeyKind::Down if ms => {
-                self.open_candidates(old);
+                self.open_candidates_with_anchor(Vec::new(), self.ms_down_anchor(), None);
                 self.shown_first();
             }
-            KeyKind::Space | KeyKind::Down => self.open_candidates(old),
+            KeyKind::Space | KeyKind::Down => self.open_candidates_with_anchor(old, None, None),
             // Key scheme 1, rule 16u: Up swaps the character before the cursor.
             KeyKind::Up if ms => return self.up_swap(old),
             KeyKind::Up => self.nothing(old),
@@ -6414,18 +6534,18 @@ impl Engine {
         self.syls[i].starts_with(PUNCT_PREFIX)
     }
 
-    /// docs/spec/keys-and-composition.md §6.1 candidate range: readings ending at the cursor (or starting at 0 when the cursor is 0),
-    /// within the run of syllables that touches it; punctuation bounds the run (docs/spec/keys-and-composition.md §6.1). An empty
-    /// run lists nothing, so space and down are ignored.
+    /// docs/spec/keys-and-composition.md §6.1 candidate range: readings ending at the cursor (or starting at 0 when the cursor is 0)
+    /// when `anchor_start` is `None`, or starting at `start` rightward when `anchor_start` is `Some(start)` (`key_scheme == 1`).
+    /// Punctuation bounds the run; an empty run lists nothing, so space and down are ignored.
     ///
     /// docs/spec/prediction.md §5: `rows` is the prediction row shown before this key; the lexicon window lists its items first.
-    fn open_candidates(&mut self, rows: Vec<Pred>) {
+    fn open_candidates_with_anchor(&mut self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) {
         let a = self.cursor;
-        let avail = self.avail();
+        let avail = self.avail_for(anchor_start);
         let mut list = Vec::new();
         // docs/spec/keys-and-composition.md §8.3: right after punctuation (or punctuation first at cursor 0), list the typed mark,
         // then its alternatives.
-        let touching = if a == 0 { 0 } else { a - 1 };
+        let touching = anchor_start.unwrap_or_else(|| if a == 0 { 0 } else { a - 1 });
         if avail == 0 && touching < self.syls.len() && self.is_punct(touching) {
             if is_space_unit(&self.syls[touching]) {
                 return; // docs/spec/english-mixed.md §5.4: a space unit has no list
@@ -6443,6 +6563,7 @@ impl Engine {
                     c.zh = Some(syl);
                 }
                 c.list = list;
+                c.anchor_start = anchor_start;
                 self.cands = Some(c);
                 return;
             }
@@ -6453,12 +6574,15 @@ impl Engine {
                 list.push((d.to_string(), 1));
                 list.push((digit_layer::full_width(d).to_string(), 1));
                 let mut c = Cands::new(Vec::new(), self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
-                if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
-                    list.push((word, 1));
-                    c.dalt = Some(DigitAlt::Syllable { n, syl });
+                if anchor_start.is_none() || self.cursor == self.syls.len() {
+                    if let Some((n, syl, word)) = self.digit_syllable_alt(touching + 1) {
+                        list.push((word, 1));
+                        c.dalt = Some(DigitAlt::Syllable { n, syl });
+                    }
                 }
                 c.list = list;
                 c.rows = rows;
+                c.anchor_start = anchor_start;
                 self.cands = Some(c);
                 return;
             }
@@ -6467,7 +6591,9 @@ impl Engine {
                 // Key scheme 1 (Win11 Microsoft Bopomofo): no punctuation candidate table (`……`, `⋯⋯`, `——`, etc.)
                 // and no half-to-full expansion; list only the typed mark.
                 list.push((typed, 1));
-                self.cands = Some(Cands::new(list, self.cand_vertical, true, self.vertical_expand));
+                let mut c = Cands::new(list, self.cand_vertical, true, self.vertical_expand);
+                c.anchor_start = anchor_start;
+                self.cands = Some(c);
                 return;
             }
             let from_half_punct = self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
@@ -6488,10 +6614,22 @@ impl Engine {
                     list.push((w, 1));
                 }
             }
-            self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand));
+            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+            c.anchor_start = anchor_start;
+            self.cands = Some(c);
             return;
         }
-        self.open_with_rows(rows);
+        self.open_with_rows_for(rows, anchor_start, max_l_cap);
+    }
+
+    fn ms_down_anchor(&self) -> Option<usize> {
+        if self.syls.is_empty() {
+            None
+        } else if self.cursor < self.syls.len() {
+            Some(self.cursor)
+        } else {
+            Some(self.syls.len() - 1)
+        }
     }
 
     /// The length of the run of syllables that touches the cursor and holds no punctuation (docs/spec/keys-and-composition.md §6.1).
@@ -6503,10 +6641,30 @@ impl Engine {
         }
     }
 
+    fn avail_for(&self, anchor_start: Option<usize>) -> usize {
+        match anchor_start {
+            None => self.avail(),
+            Some(start) => (start..self.syls.len()).take_while(|&i| !self.is_punct(i)).count(),
+        }
+    }
+
+    fn cand_span(&self, anchor_start: Option<usize>, l: usize) -> (usize, usize) {
+        match anchor_start {
+            Some(s) => (s, s.saturating_add(l).min(self.syls.len())),
+            None => {
+                if self.cursor == 0 {
+                    (0, l.min(self.syls.len()))
+                } else {
+                    (self.cursor.saturating_sub(l), self.cursor)
+                }
+            }
+        }
+    }
+
     /// docs/spec/prediction.md §5: the window's list: the row's items in their order, then (without an unfinished
     /// syllable, which has no lexicon candidates) the lexicon's entries for the syllables before the cursor, longest
     /// first, minus the words already listed.
-    fn window_list(&self, rows: Vec<Pred>) -> (Vec<(String, usize)>, HashMap<usize, Vec<String>>, Vec<Pred>, Option<(String, usize)>) {
+    fn window_list_for(&self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) -> (Vec<(String, usize)>, HashMap<usize, Vec<String>>, Vec<Pred>, Option<(String, usize)>) {
         // docs/spec/english-mixed.md §5.7: the mixed word is the first item of the list; the window then carries no row items (they are
         // told apart by being the first `rows.len()` entries), and no lexicon word has its text.
         let mixed = self.mixed_item();
@@ -6518,14 +6676,16 @@ impl Engine {
         list.extend(mixed.clone());
         list.extend(whole);
         if self.pend.iter().any(Option::is_some) {
-            self.variant_move(&mut list, &mut rows);
+            self.variant_move_for(&mut list, &mut rows, anchor_start);
             return (list, HashMap::new(), rows, None);
         }
-        let a = self.cursor;
+        let avail = self.avail_for(anchor_start);
+        let max_cap = max_l_cap.unwrap_or(usize::MAX).min(avail);
         let learner = self.read_learner();
         let today = if learner.is_some_and(Learner::has_new_words) { self.today() } else { 0 };
-        for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(self.avail())).rev() {
-            let key = if a == 0 { &self.syls[..l] } else { &self.syls[a - l..a] };
+        for l in (1..=self.lex.max_len.max(NEWWORD_MAX).min(max_cap)).rev() {
+            let (from, to) = self.cand_span(anchor_start, l);
+            let key = &self.syls[from..to];
             let lexicon = self.lex.entries_with(key, self.colloq_on());
             // docs/spec/learning.md §8.4: new words first among the same length, so ⌘⌫ reaches them (any weight: a record
             // under ACTIVE is still on disk); one the lexicon has is listed where the lexicon puts it.
@@ -6545,14 +6705,14 @@ impl Engine {
                 }
             }
         }
-        self.variant_move(&mut list, &mut rows);
+        self.variant_move_for(&mut list, &mut rows, anchor_start);
         // Fuzzy input (docs/spec/decoder.md §6.2): after every exact word, the words found through one tolerant
         // syllable, longer readings first, each reading's by score. Nothing is added with the flags 0 and only known syllables.
         // Third-tone sandhi (docs/spec/decoder.md §6.6): the sandhi words of the same span after them, from the composition's position table.
         let mut alt = HashMap::new();
         let t3 = self.t3();
-        for l in (1..=self.lex.max_len.min(self.avail())).rev() {
-            let (from, to) = if a == 0 { (0, l) } else { (a - l, a) };
+        for l in (1..=self.lex.max_len.min(max_cap)).rev() {
+            let (from, to) = self.cand_span(anchor_start, l);
             let key = &self.syls[from..to];
             for (w, reading) in self.lex.tolerant_words(key, self.effective_fuzzy(), &t3[from..to]) {
                 if seen.insert(w.to_string()) {
@@ -6593,7 +6753,7 @@ impl Engine {
     /// `rows` for the move; any other row item stays where it is. A less-typed spelling the user taught (a row item with a learned weight,
     /// the one place learning orders the window) stays where it is too: the table never overrides learning (docs/spec/decoder.md §2.3).
     /// Runs on the exact items only (the fuzzy ones are added after it).
-    fn variant_move(&self, list: &mut Vec<(String, usize)>, rows: &mut Vec<Pred>) {
+    fn variant_move_for(&self, list: &mut Vec<(String, usize)>, rows: &mut Vec<Pred>, anchor_start: Option<usize>) {
         let a = self.cursor;
         for v in self.lex.variant_rows() {
             let reading_at = |i: usize, list: &[(String, usize)], rows: &[Pred]| -> Option<Vec<String>> {
@@ -6601,8 +6761,8 @@ impl Engine {
                     Some(p) => Some(p.reading.clone()),
                     None => {
                         let l = list[i].1;
-                        let k = if a == 0 { self.syls.get(..l) } else { self.syls.get(a.checked_sub(l)?..a) };
-                        k.map(<[String]>::to_vec)
+                        let (from, to) = self.cand_span(anchor_start, l);
+                        (to - from == l).then(|| self.syls[from..to].to_vec())
                     }
                 }
             };
@@ -6633,17 +6793,22 @@ impl Engine {
         }
     }
 
-    /// Opens the window on `window_list`; an empty list opens nothing (and the row is gone, as before the prediction row).
+    /// Opens the window on `window_list_for`; an empty list opens nothing (and the row is gone, as before the prediction row).
     fn open_with_rows(&mut self, rows: Vec<Pred>) {
-        let (mut list, alt, rows, mixed) = self.window_list(rows);
+        self.open_with_rows_for(rows, None, None);
+    }
+
+    fn open_with_rows_for(&mut self, rows: Vec<Pred>, anchor_start: Option<usize>, max_l_cap: Option<usize>) {
+        let (mut list, alt, rows, mixed) = self.window_list_for(rows, anchor_start, max_l_cap);
+        let at_end = anchor_start.is_none() || self.cursor == self.syls.len();
         // docs/spec/english-mixed.md §7.7: right after a syllable the digit keys closed, its digits are the last item.
-        let digits = self.ld_now.take().filter(|_| !list.is_empty());
+        let digits = self.ld_now.take().filter(|_| at_end && !list.is_empty());
         if let Some(keys) = &digits {
             list.push((keys.clone(), 1));
         }
         // docs/spec/english-mixed.md §6: right after the syllable made from a short word's keys, that word's lower and upper case close the
         // list. Only the one syllable at position `i`, whatever range the window lists.
-        let short = self.ls_now.take().filter(|(i, _)| self.cursor == i + 1 && !list.is_empty() && digits.is_none());
+        let short = self.ls_now.take().filter(|(i, _)| at_end && self.cursor == i + 1 && !list.is_empty() && digits.is_none());
         if let Some((_, word)) = &short {
             list.push((word.to_ascii_lowercase(), 1));
             list.push((word.to_ascii_uppercase(), 1));
@@ -6655,6 +6820,7 @@ impl Engine {
             c.mixed = mixed;
             c.dalt = digits.map(DigitAlt::Digits);
             c.short = short;
+            c.anchor_start = anchor_start;
             self.cands = Some(c);
         }
     }
@@ -6664,15 +6830,16 @@ impl Engine {
     /// which turns the row off) stay first, and the items tied to the end of the list (a short word's two cases, a digit alternative) and to their positions
     /// (fuzzy readings) keep working: `alt` is renumbered and the tail is never moved.
     fn shown_first(&mut self) {
-        let a = self.cursor;
         let Some(c) = self.cands.as_ref() else { return };
         let tail = if c.short.is_some() { 2 } else { usize::from(c.dalt.is_some()) };
-        // The mixed word (docs/spec/english-mixed.md §5.7) stays the first item: the shown word goes right after it.
-        let lo = c.rows.len() + usize::from(c.mixed.is_some());
+        let whole_idx = c.rows.len() + usize::from(c.mixed.is_some());
+        let has_whole = self.whole_item().is_some_and(|w| c.list.get(whole_idx) == Some(&w));
+        // The mixed word (docs/spec/english-mixed.md §5.7) and split-whole English word (§4.3) stay first: the shown word goes right after them.
+        let lo = whole_idx + usize::from(has_whole);
         let hi = c.list.len().saturating_sub(tail);
         let found = (lo..hi).find(|&i| {
             let (w, l) = &c.list[i];
-            let (s, e) = if a == 0 { (0, *l) } else { (a.saturating_sub(*l), a) };
+            let (s, e) = self.cand_span(c.anchor_start, *l);
             e <= self.syls.len() && s < e && self.span_text(s, e) == *w
         });
         let Some(j) = found else { return };
@@ -6718,7 +6885,7 @@ impl Engine {
             }
         };
         if run.steps.is_empty() {
-            self.open_candidates(old);
+            self.open_candidates_with_anchor(Vec::new(), Some(a - 1), Some(1));
             self.shown_first();
             return self.handled();
         }
@@ -6809,7 +6976,7 @@ impl Engine {
             self.pred_probe_end(pp);
             c.rows = std::mem::take(&mut self.pred);
             c.rows.retain(|p| p.word != word);
-            (c.list, c.alt, c.rows, c.mixed) = self.window_list(std::mem::take(&mut c.rows));
+            (c.list, c.alt, c.rows, c.mixed) = self.window_list_for(std::mem::take(&mut c.rows), c.anchor_start, None);
             c.list.extend(kept);
             if c.list.is_empty() {
                 return Ok(()); // closed, as by Esc
@@ -6818,8 +6985,11 @@ impl Engine {
             self.cands = Some(c.reclamped());
             return Ok(());
         }
-        let (start, end) = if self.cursor == 0 { (0, l) } else { (self.cursor - l, self.cursor) };
-        if self.is_punct(start) {
+        if c.mixed.as_ref() == Some(&(word.clone(), l)) || (l == 2 && self.whole_item() == Some((word.clone(), l))) {
+            return Ok(());
+        }
+        let (start, end) = self.cand_span(c.anchor_start, l);
+        if start >= end || self.is_punct(start) {
             return Ok(());
         }
         // A word found through a tolerant syllable is recorded under its lexicon reading (fuzzy input, docs/spec/decoder.md §6.2).
@@ -7000,7 +7170,10 @@ impl Engine {
             }
             return Ok(());
         }
-        let (start, end) = if self.cursor == 0 { (0, l) } else { (self.cursor - l, self.cursor) };
+        let (start, end) = self.cand_span(c.anchor_start, l);
+        if start >= end {
+            return Ok(());
+        }
         // New words of the path as shown, under the readings of their records: read before the span is rewritten below (docs/spec/learning.md §8.5, bookkeeping).
         let path_new = if self.learning { self.path_new_words() } else { Vec::new() };
         // A word found through a tolerant syllable: the span becomes its lexicon reading, as `choose_pred` replaces the span by the
@@ -7070,7 +7243,11 @@ impl Engine {
         }
         self.fixed.push(Fixed { start, end, word, pre, key, pick_keys, zh, frozen: false, split_off: false, displaced_new, mixed, own: None, whole: None, from_half_punct });
         self.fixed.sort_by_key(|f| f.start);
-        self.refresh()
+        self.refresh()?;
+        if c.anchor_start.is_some() {
+            self.cursor = end.min(self.syls.len());
+        }
+        Ok(())
     }
 }
 
@@ -7130,7 +7307,7 @@ mod variant_move_tests {
         for (weight, want) in [(0.0, ["濕", "溼"]), (1.0, ["溼", "濕"])] {
             let mut rows = vec![pred("溼", weight), pred("濕", 0.0)];
             let mut list: Vec<(String, usize)> = rows.iter().map(|p| (p.word.clone(), 1)).collect();
-            e.variant_move(&mut list, &mut rows);
+            e.variant_move_for(&mut list, &mut rows, None);
             assert_eq!(list.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), want, "weight {weight}: the list");
             assert_eq!(rows.iter().map(|p| p.word.as_str()).collect::<Vec<_>>(), want, "weight {weight}: rows follow the list");
         }
@@ -7664,7 +7841,7 @@ mod core_size {
             ("ents", c.ents.n * std::mem::size_of::<crate::Ent>(), "map"),
             ("colloq", c.colloq.n * std::mem::size_of::<crate::Reading>(), "map"),
             ("overlay_bits", c.overlay_bits.n * 8, "map"),
-            ("key_pool", c.key_pool.len() * 4, "heap"),
+            ("key_pool", c.key_pool.n * 4, if c.is_mapped() { "map" } else { "heap" }),
             ("syl_names", names(&c.syl_names), "heap"),
             ("syl_ids (estimate)", map_bytes(&c.syl_ids), "heap"),
             ("colloq_syls (estimate)", map_bytes(&c.colloq_syls), "heap"),
@@ -7678,11 +7855,56 @@ mod core_size {
         }
         let sum = |k: &str| rows.iter().filter(|r| r.2 == k).map(|r| r.1).sum::<usize>();
         println!("core-size: mappable {} B {:.2} MiB, heap {} B {:.2} MiB, all {:.2} MiB", sum("map"), mib(sum("map")), sum("heap"), mib(sum("heap")), mib(sum("map") + sum("heap")));
-        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.len(), c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
+        println!("core-size: counts readings {} ents {} main_ents {} by_word {} key_pool {} syl_names {} colloq {} colloq_syls {} words {} manual {} variants {} overlay_extra {} image {}", c.readings.n, c.ents.n, c.main_ents, c.by_word.n, c.key_pool.n, c.syl_names.len(), c.colloq.n, c.colloq_syls.len(), c.words.n, c.manual.len(), c.variants.len(), c.overlay_extra.len(), c.image().len());
         // Invariant 18's self-check: whether every main entry has one character per syllable (then the check holds them to it).
         let one_per = (0..c.n_readings()).all(|r| c.range(r).all(|p| c.word(p).chars().count() == c.reading(r).key_len as usize));
         let longest = (0..c.main_ents).map(|p| c.ent(p).len).max().unwrap_or(0);
         println!("core-size: every main entry one character per syllable {one_per}, longest main word {longest} B");
         println!("core-size: tol built on the memory path (mask 29) {}", e.lex.tol.get().is_some());
+    }
+
+    /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
+    /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_index_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        let rows = std::fs::read_to_string(root.join("eval/dev/user-reported.txt")).unwrap();
+        let typable = |row: &&str| row.rsplit('|').next().unwrap().chars().all(|c| c == ' ' || Layout::Standard.key_of_symbol(c).is_some() || Layout::Standard.key_of_tone(c).is_some());
+        let rows: Vec<&str> = rows.lines().filter(typable).take(20).collect();
+        assert_eq!(rows.len(), 20);
+        for row in rows {
+            for syl in row.rsplit('|').next().unwrap().split(' ') {
+                let tone = syl.chars().find(|c| "ˊˇˋ˙".contains(*c));
+                for c in syl.chars().filter(|c| !"ˊˇˋ˙".contains(*c)) {
+                    e.key(Key::ch(Layout::Standard.key_of_symbol(c).unwrap(), 0)).unwrap();
+                }
+                e.key(tone.map_or(Key::new(KeyKind::Space), |t| Key::ch(Layout::Standard.key_of_tone(t).unwrap(), 0))).unwrap();
+            }
+            e.key(Key::new(KeyKind::Enter)).unwrap();
+        }
+        let st = e.lm.as_ref().unwrap();
+        let idx = st.capped.predict_index(&st.lm);
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        let fields = idx.field_bytes();
+        for (name, b, _) in &fields {
+            println!("index-core-size: {name} {b} B {:.2} MiB", mib(*b));
+        }
+        let mapped: usize = fields.iter().filter(|f| ["ents", "rd_to_lex", "by_prefix"].contains(&f.0)).map(|f| f.1).sum();
+        let (ents, rds, prefixes, bucket_len) = idx.field_counts();
+        println!("index-core-size: ents+rd_to_lex+by_prefix {mapped} B {:.2} MiB; counts ents {ents} rd_to_lex {rds} prefixes {prefixes} bucket positions {bucket_len}", mib(mapped));
+        let c = &*e.lex.core;
+        let mut dup = 0usize;
+        for r in 0..c.n_readings() {
+            let mut w: Vec<&str> = c.range(r).map(|p| c.word(p)).collect();
+            let n = w.len();
+            w.sort_unstable();
+            w.dedup();
+            dup += n - w.len();
+        }
+        println!("index-core-size: (reading, word) pairs listed more than once in the always-on lexicon {dup} (source {})", e.lexicon_source());
     }
 }

@@ -62,6 +62,11 @@
  *    The texts must stay: their sizes are compared, and shanjie_engine_load_lm and the reading table read them. While anything still holds the mapping
  *    (the engine, or a handle that can outlive it: ShanjieShared, ShanjiePredJob, ShanjieRerankJob when it carries the colloquial
  *    term), it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
+ *  - data_dir may hold predidx-core.sjpi (the prediction index's always-on lexicon part precompiled,
+ *    docs/spec/prediction-index-binary.md): when it is not there, shanjie_engine_load_lm builds that part as before; when it is
+ *    there, shanjie_engine_load_lm maps it read-only, and any failed check, a binding that differs (lexicon-core.sjlx, the model
+ *    or the cap), or an always-on lexicon that was not mapped from lexicon-core.sjlx fails with 3 (never a build instead).
+ *    The mapping rules are the ones of lexicon-core.sjlx above. No function or parameter changes.
  *  - data_dir must hold variant-order.tsv (docs/spec/decoder.md §2.3): `reading TAB less-typed spelling TAB more-typed spelling TAB source` rows that keep the
  *    less-typed spelling's lexicon score below the more-typed one's (the candidate window and the decoder both follow; in the window a less-typed spelling
  *    the user taught keeps its learned place). shanjie_engine_new / _new_packs read it into the lexicon: missing, unreadable, malformed, or a row naming a
@@ -128,17 +133,22 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 #define SHANJIE_PACK_IT  4u     // bit2: the IT+AI pack, docs/spec/lexicon-and-packs.md §4.1
 #define SHANJIE_PACK_MEME 8u    // bit3: the meme and livestream slang pack, docs/spec/lexicon-and-packs.md §4.1, §9
 #define SHANJIE_PACK_BEAUTY 16u // bit4: the beauty and skincare pack, docs/spec/lexicon-and-packs.md §4.1, §8
+#define SHANJIE_PACK_MEDICAL 32u // bit5: the medical and drug-name pack, docs/spec/lexicon-and-packs.md §4.1
+#define SHANJIE_PACK_LEGAL 64u   // bit6: the law and regulation pack, docs/spec/lexicon-and-packs.md §4.1
 // acg-pack (docs/spec/lexicon-and-packs.md §4.1, §4.2): word packs. packs is a bit mask (SHANJIE_PACK_ACG = ACG, packs_dir/acg-add.tsv;
-//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; the files are read
-//   in that order (ACG, quotes, IT, meme, beauty), the bits combine);
+//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; SHANJIE_PACK_MEDICAL = medical, packs_dir/medical-add.tsv; SHANJIE_PACK_LEGAL = legal, packs_dir/legal-add.tsv; the files are read
+//   in that order (ACG, quotes, IT, meme, beauty, medical, legal), the bits combine);
 //   the rows are a layer over the always-on lexicon (docs/spec/lexicon-and-packs.md §1.5), made when the engine is created, so the set
 //   is fixed for the engine's life: the shell turns a pack on or off by creating another engine (shanjie_engine_new_shared below builds
 //   one from the first one's loaded parts and its always-on lexicon: only the layer is built), like a layout
 //   change. packs 0 ignores packs_dir (may be NULL)
 //   and is exactly shanjie_engine_new; a missing pack file contributes nothing (same engine as without it).
-//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
+//   A pack may also have a word-boost table, packs_dir/<pack>-boost.tsv (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §4.4): read
+//   at engine creation only when the pack is loaded (its bit in the mask and its -add.tsv present), merged with data_dir/word-boost.tsv; a missing table contributes nothing, a table
+//   that breaks a rule of word-boost.tsv (or is a pack table with a layer other than base, or repeats a (reading, word) of another table) is 3.
+//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
 //   be read or parsed. The anime pack's words keep the pack file's score (not capped) and are unknown to the LM when decoding (pack-oov);
-//   the quote pack's, the IT+AI pack's, the meme pack's and the beauty pack's words are capped at their corpus frequency like the overlay.
+//   the quote pack's, the IT+AI pack's, the meme pack's, the beauty pack's, the medical pack's and the legal pack's words are capped at their corpus frequency like the overlay.
 int32_t shanjie_engine_new_packs(const char *data_dir, uint32_t layout, const char *packs_dir, uint32_t packs, ShanjieEngine **out);
 void    shanjie_engine_free(ShanjieEngine *engine);
 int32_t shanjie_engine_key(ShanjieEngine *engine, ShanjieKey key, ShanjieOutput **out);
@@ -211,8 +221,10 @@ int32_t shanjie_engine_set_candidate_vertical(ShanjieEngine *engine, uint32_t en
 //   `Ctrl+'` `、`, `Ctrl+[` `【`, `Ctrl+]` `】`) to full-width marks in the composition, while `Ctrl+\` and all other `Ctrl+<key>` pass through (rule 1);
 //   Shift+Enter sends the composition and is handled (no line break); Up in a composition swaps the character before the cursor
 //   (rule 16u: the third item of [the character shown, then the syllable's single characters in lexicon order], then the second, each a pick of that
-//   one character as the candidate window would make it; the third press opens the window), and Down (and that third Up) opens the window with the
-//   item the composition shows over its span first and selected (rule 15d). Where such a key would otherwise be passed on after dropping
+//   one character as the candidate window would make it; the third press opens the single-character window at `cursor - 1` with the shown character first
+//   and selected), and Down opens the window anchored by cursor (rule 15d: when `cursor < len`, starting at `cursor` rightward to the next punctuation;
+//   when `cursor == len`, taking the last unit `len - 1`; without prepending prediction-row items, and placing the item shown over its span first and
+//   selected; picking a candidate of length `l` moves `cursor` to `start + l`). Where such a key would otherwise be passed on after dropping
 //   an unfinished syllable (Shift+letter, or any rule 2m symbol with nothing but the unfinished syllable), the core puts the character in
 //   `commit` and returns handled 1 instead. Under scheme 1, opening candidates on a punctuation unit lists only the typed mark itself (no punctuation
 //   candidate table such as `……`, `⋯⋯`, `——` and no half-to-full expansion). A vertical candidate window that opens under 1 moves by whole pages
@@ -707,10 +719,13 @@ int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 //   reading them: only the packs' layer over the shared always-on lexicon is built (the layer, its capped entries, its part of the
 //   prediction index and of the digit tables). It reads the enabled pack files (whole, into one temporary text that is freed before the
 //   engine is returned; the layer keeps what the cap and the colloquial term need of its rows, not the text), demote.tsv,
-//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv, mixed-words.tsv and (when it is there) word-boost.tsv. It does not read
+//   variant-order.tsv, rerank-protect.tsv, std-exempt.tsv, mixed-words.tsv, (when it is there) word-boost.tsv and, for each enabled pack, its
+//   word-boost table packs_dir/<pack>-boost.tsv when it is there (read again at every call and merged with word-boost.tsv's table; a table
+//   of a pack that is off is not read, and the shared parts hold word-boost.tsv's table alone). It does not read
 //   mcbpmf-data.txt, overlay-add.tsv, sandhi-add.tsv or names-add.tsv (a change to them after share is not seen), except mcbpmf-data.txt
 //   when the reading table cannot be reused and is built again (line by line), and mcbpmf-data.txt, overlay-add.tsv and names-add.tsv
-//   (line by line) when word-boost.tsv no longer holds the bytes the source engine read, to check its rows against them again. The prediction index, the digit and word tables are built again for the layer. Every step must
+//   (line by line) when word-boost.tsv no longer holds the bytes the source engine read, to check its rows against them again (a pack's boost
+//   table is checked against mcbpmf-data.txt and overlay-add.tsv, line by line, at every call). The prediction index, the digit and word tables are built again for the layer. Every step must
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default

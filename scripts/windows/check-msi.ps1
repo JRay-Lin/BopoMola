@@ -3,7 +3,7 @@
 Checks a built installer against the installer contract: decompiles it with WiX's dark.exe (-sras: every action with its sequence number;
 -x: the installed files and the Binary table extracted) and reads that XML, then the extracted files with dumpbin. Prints every row it
 reads, one line per finding, and exits 1 when anything differs. Every failure line starts with "FAIL [<area>]" so a broken copy can be
-matched to the place it was broken (ci.yml's windows-msi job builds eighteen broken copies and the test package T and expects each to fail).
+matched to the place it was broken (ci.yml's windows-msi job builds nineteen broken copies and the test package T and expects each to fail).
 
   check-msi.ps1 -Msi <file.msi> [-Arch x64|arm64] [-Work <dir>]
 
@@ -248,7 +248,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
 }
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'LICENSE', 'data\models.tsv',
-    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\demote.tsv',
+    'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\predidx-core.sjpi', 'data\lexicon\demote.tsv',
     'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
@@ -367,8 +367,35 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
 }
 
+# predidx-core.sjpi (docs/spec/prediction-index-binary.md §5) is optional for the core the same way: rebuilt by the same evaluation CLI from the lexicon rebuilt above
+# (copied beside the repository's data\lexicon texts, which `predidx build` reads) and the repository's data\lm\bigram.sjlm, checked against its recorded hash first.
+Section 'predidx-core.sjpi'
+if ($files.ContainsKey('data\lexicon\predidx-core.sjpi')) {
+    $rebuiltLex = Join-Path $Work 'lexicon-core.sjlx'
+    $bigram = Join-Path $Repo 'data\lm\bigram.sjlm'
+    $bigramWant = ([IO.File]::ReadAllText((Join-Path $Repo 'data\bigram.sjlm.sha256')).Trim() -split '\s+')[0].ToLowerInvariant()
+    if (-not (Test-Path -LiteralPath $rebuiltLex -PathType Leaf)) {
+        Fail 'Files' 'cannot rebuild predidx-core.sjpi: the rebuilt lexicon-core.sjlx is missing'
+    } elseif (-not (Test-Path -LiteralPath $bigram -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $bigram).Hash.ToLowerInvariant() -ne $bigramWant) {
+        Fail 'Files' 'cannot rebuild predidx-core.sjpi: data\lm\bigram.sjlm is missing or does not match data\bigram.sjlm.sha256'
+    } else {
+        $predSrc = Join-Path $Work 'predidx-src'
+        if (Test-Path -LiteralPath $predSrc) { Remove-Item -LiteralPath $predSrc -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $Repo 'data\lexicon') -Destination $predSrc -Recurse
+        Copy-Item -LiteralPath $rebuiltLex -Destination $predSrc -Force
+        $rebuiltPred = Join-Path $Work 'predidx-core.sjpi'
+        & (Join-Path $target 'release\shanjie-eval.exe') predidx build --lexicon $predSrc --lm $bigram --out $rebuiltPred
+        if ($LASTEXITCODE -ne 0) { throw "shanjie-eval predidx build exited with $LASTEXITCODE" }
+        Remove-Item -LiteralPath $predSrc -Recurse -Force
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\lexicon\predidx-core.sjpi']).Hash.ToLowerInvariant()
+        $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuiltPred).Hash.ToLowerInvariant()
+        Write-Host "$got  data\lexicon\predidx-core.sjpi (rebuilt $want)"
+        if ($got -ne $want) { Fail 'Files' 'data\lexicon\predidx-core.sjpi differs from the one rebuilt from data\lexicon and data\lm\bigram.sjlm' }
+    }
+}
+
 # The attribution file's first paragraph names exactly these files (as scripts/build-app.sh writes them).
-$attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
+$attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'predidx-core.sjpi', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
     'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
     'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'english.tsv', 'bigram.sjlm', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
@@ -618,6 +645,18 @@ foreach ($b in Nodes '//w:Binary') {
     Write-Host "$id  PE=$pe  $path"
     if ($pe -and $id -cne 'InstallerCa') { Fail 'Binary' "$id is a program (MZ); the only custom action DLL may be InstallerCa" }
     if ($id -ceq 'InstallerCa') { $caPath = $path }
+}
+# The two dialog bitmaps are ours (shanjie.wxs WixVariable WixUIBannerBmp / WixUIDialogBmp), not WiX's: the Binary rows hold the repository's files byte for byte.
+foreach ($pair in @(@('WixUI_Bmp_Banner', 'banner.bmp'), @('WixUI_Bmp_Dialog', 'dialog.bmp'))) {
+    $bin = @(Nodes "//w:Binary[@Id='$($pair[0])']")
+    $want = Join-Path $Repo "windows\installer\assets\$($pair[1])"
+    if ($bin.Count -ne 1) { Fail 'Binary' "expected 1 Binary $($pair[0]), found $($bin.Count)"; continue }
+    $path = Extracted $bin[0]
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { Fail 'Binary' "$($pair[0]) was not extracted"; continue }
+    $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+    $wantHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $want).Hash
+    Write-Host "$($pair[0])  $gotHash  (windows/installer/assets/$($pair[1]) $wantHash)"
+    if ($gotHash -cne $wantHash) { Fail 'Binary' "$($pair[0]) is not windows/installer/assets/$($pair[1]) (SHA-256 $gotHash, expected $wantHash)" }
 }
 if (-not $caPath) { Fail 'Binary' 'no InstallerCa' }
 else {

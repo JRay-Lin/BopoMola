@@ -560,7 +560,7 @@ static int run_packs(const char *dir) {
   ShanjieEngine *e = 0;
   CHECK(701, shanjie_engine_new_packs(0, 0, 0, 0u, &e) == 1 && e == 0);
   CHECK(702, shanjie_engine_new_packs(dir, 0, 0, 1u, &e) == 1 && e == 0); /* a pack without a directory */
-  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY) << 1, &e) == 2 && e == 0); /* a bit outside the mask */
+  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL) << 1, &e) == 2 && e == 0); /* a bit outside the mask (128) */
   CHECK(704, shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 2 && e == 0);   /* layout out of range */
   CHECK(705, shanjie_engine_new_packs(dir, 0, 0, 0u, &e) == 0 && e != 0);    /* mask 0: packs_dir may be NULL */
   shanjie_engine_free(e);
@@ -568,7 +568,7 @@ static int run_packs(const char *dir) {
   CHECK(706, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", 1u, &e) == 0 && e != 0); /* a missing pack file adds nothing */
   shanjie_engine_free(e);
   e = 0;
-  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY, &e) == 0 && e != 0); /* all five bits, no files */
+  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL, &e) == 0 && e != 0); /* all seven bits, no files */
   shanjie_engine_free(e);
   return 0;
 }
@@ -686,7 +686,7 @@ static int run_share(const char *dir, const char *lm) {
   ne = (ShanjieEngine *)&dummy;
   CHECK(1210, shanjie_engine_new_shared(sh, 2, 0, 0, &ne) == 2 && ne == 0);    /* layout out of range */
   ne = (ShanjieEngine *)&dummy;
-  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 32u, &ne) == 2 && ne == 0); /* an unknown pack bit */
+  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 128u, &ne) == 2 && ne == 0); /* an unknown pack bit (32 and 64 are the medical and legal packs) */
   ne = (ShanjieEngine *)&dummy;
   CHECK(1212, shanjie_engine_new_shared(sh, 0, 0, 0, &ne) == 0 && ne != 0);
   shanjie_engine_free(src);                                              /* the handle outlives the source */

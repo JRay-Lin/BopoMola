@@ -1,6 +1,6 @@
 use cli::common::{dev_rows, dev_rows_raw, format_rowstats, levenshtein, load_accept, load_forms, load_forms_v2, load_lenient, read_rows, read_rows_raw, root, three_field_rows};
 use core::colloquial::{self, Colloquial};
-use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_lexicon_extra_detailed, load_reading_decode, load_word_boost, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEME, PACK_OOV, PACK_QUOTES};
+use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_lexicon_extra_detailed, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
 use core::eval::*;
 use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
@@ -162,7 +162,7 @@ fn load_judge(accept: Option<&str>, raw: Option<&[String]>) -> Result<JudgeV2, S
     Ok(JudgeV2 { forms, accept, tag: format!("+jv2:{a}:{b}:{c}") })
 }
 
-/// `--packs acg|quotes|it|meme|beauty` or a comma list of them: sets the pack bits; anything else is refused.
+/// `--packs acg|quotes|it|meme|beauty|medical|legal` or a comma list of them: sets the pack bits; anything else is refused.
 fn pack_flag(v: &str) -> Result<u32, String> {
     v.split(',').try_fold(0, |bits, name| match name {
         "acg" => Ok(bits | PACK_ACG),
@@ -170,19 +170,23 @@ fn pack_flag(v: &str) -> Result<u32, String> {
         "it" => Ok(bits | PACK_IT),
         "meme" => Ok(bits | PACK_MEME),
         "beauty" => Ok(bits | PACK_BEAUTY),
-        _ => Err("--packs takes acg, quotes, it, meme, beauty or a comma list of them".to_string()),
+        "medical" => Ok(bits | PACK_MEDICAL),
+        "legal" => Ok(bits | PACK_LEGAL),
+        _ => Err("--packs takes acg, quotes, it, meme, beauty, medical, legal or a comma list of them".to_string()),
     })
 }
 
-/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty` in that order; nothing with no pack (the existing golden lines are untouched).
+/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty`, `+medical`, `+legal` in that order; nothing with no pack (the existing golden lines are untouched).
 fn pack_tag(packs: u32) -> String {
     format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}{}",
         if packs & PACK_ACG != 0 { "+acg" } else { "" },
         if packs & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs & PACK_IT != 0 { "+it" } else { "" },
         if packs & PACK_MEME != 0 { "+meme" } else { "" },
-        if packs & PACK_BEAUTY != 0 { "+beauty" } else { "" }
+        if packs & PACK_BEAUTY != 0 { "+beauty" } else { "" },
+        if packs & PACK_MEDICAL != 0 { "+medical" } else { "" },
+        if packs & PACK_LEGAL != 0 { "+legal" } else { "" }
     )
 }
 
@@ -732,10 +736,10 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     } else {
         (capped, String::new())
     };
-    // The word-boost table (docs/spec/decoder.md §4.8), the engine's own loader; its mark follows the reading marks.
-    let wb = if word_boost { load_word_boost(&dir, names, None).map_err(|e| e.to_string())? } else { None };
+    // The word-boost tables (docs/spec/decoder.md §4.8: `word-boost.tsv` and the `--packs` packs' `<pack>-boost.tsv`), the engine's own loader; their marks follow the reading marks.
+    let wb = if word_boost { load_word_boosts(&dir, Some((&pdir, packs)), names, None).map_err(|e| e.to_string())?.1 } else { None };
     if word_boost_value.is_some() && wb.is_none() {
-        return Err("--word-boost needs data/lexicon/word-boost.tsv".into());
+        return Err("--word-boost needs data/lexicon/word-boost.tsv or a --packs pack's boost table".into());
     }
     let (capped, rd_tag) = match &wb {
         Some(wb) => {
@@ -1982,11 +1986,16 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal]`: types every row key by key with the prediction row on
-/// and the abbreviation composer off (macOS composition-time prediction settings) and writes `row\tkey\tcand1\t…\n` after each key. Self-contained
-/// so a baseline branch can compile it unchanged.
+/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]]`: types every
+/// row key by key with the prediction row on and the abbreviation composer off (macOS composition-time prediction settings) and writes
+/// `row\tkey\tcand1\t…\n` after each key. Self-contained so a baseline branch can compile it unchanged.
+///
+/// `--lexicon-bin FILE` maps the always-on lexicon from that `.sjlx` (docs/spec/lexicon-binary.md §5) and, with it, `--predidx-bin FILE` maps
+/// the core part of the prediction index from that `.sjpi` (docs/spec/prediction-index-binary.md §6) instead of building them: the output is
+/// unchanged; stderr says `lexicon: source=…` and `predidx: source=mmap|text`. A file that fails a check ends the run with the check's name.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
+    let (mut lexicon_bin, mut predidx_bin) = (None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -2001,10 +2010,20 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
                     _ => return Err("--profile takes chat or formal".into()),
                 };
             }
+            "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
+            "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             _ => return Err("unknown argument".into()),
         }
     }
     let (out_file, lm_path) = (out_file.ok_or("--pred-row-dump is required")?, PathBuf::from(lm_path.ok_or("--lm is required")?));
+    if predidx_bin.is_some() && lexicon_bin.is_none() {
+        return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
+    }
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin)] {
+        if p.as_deref().is_some_and(|p| !p.is_file()) {
+            return Err(format!("{flag}: file not found"));
+        }
+    }
     if files.is_empty() {
         return Err("--pred-row-dump needs --rows".into());
     }
@@ -2015,7 +2034,15 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     for f in &files {
         rows.extend(read_rows(f)?);
     }
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS)?;
+    core::engine::set_lexicon_bin(lexicon_bin);
+    core::engine::set_predidx_bin(predidx_bin);
+    // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
+    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&root().join("data/lexicon"), None) {
+        Err(why) => format!("{err}: {why}"),
+        Ok(_) => err,
+    })?;
+    eprintln!("lexicon: source={}", e.lexicon_source());
+    eprintln!("predidx: source={}", e.predidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
@@ -2471,10 +2498,44 @@ fn run_lexbin(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `shanjie-eval predidx build --lexicon DIR --lm FILE --out FILE` (docs/spec/prediction-index-binary.md §5): the core part of the prediction
+/// index of DIR (its `lexicon-core.sjlx` mapped, as the engine loads it) and the model FILE, built by the engine's code, checked like a load,
+/// and written to the output through a new file renamed over it.
+fn run_predidx(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: shanjie-eval predidx build --lexicon DIR --lm FILE --out FILE";
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("build") {
+        return Err(USAGE.into());
+    }
+    let (mut out, mut dir, mut lm) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().map(PathBuf::from).ok_or_else(|| format!("{a}: missing value"));
+        match a.as_str() {
+            "--out" => out = Some(val()?),
+            "--lexicon" => dir = Some(val()?),
+            "--lm" => lm = Some(val()?),
+            _ => return Err(format!("unknown argument {a}; {USAGE}")),
+        }
+    }
+    let (out, dir, lm) = (out.ok_or(USAGE)?, dir.ok_or(USAGE)?, lm.ok_or(USAGE)?);
+    let image = core::predidx::build_image(&dir, &lm)?;
+    core::lexbin::write_atomic(&out, &image)?;
+    eprintln!("predidx: wrote {} ({} bytes)", out.display(), image.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("predidx") {
+        return run_predidx(&all[1..]);
+    }
     if all.iter().any(|a| a == "--pred-row-dump") {
         return run_pred_row_dump(&all);
+    }
+    // Only the routes that load the model through the engine read the file (`--pred-row-dump` here, and shanjie-replay): the decode route
+    // caps its own lexicon and reads no prediction index, `--predict` builds its own.
+    if all.iter().any(|a| a == "--predidx-bin") {
+        return Err("--predidx-bin is only read by --pred-row-dump (and shanjie-replay): the decode route and --predict do not load the engine's prediction index".into());
     }
     // The abbreviated-typing measurement: drives the engine; reads no lenient table.
     if all.iter().any(|a| a == "--abbr") {
@@ -2709,6 +2770,8 @@ mod tests {
         assert_eq!(pack_flag("it"), Ok(PACK_IT));
         assert_eq!(pack_flag("meme"), Ok(PACK_MEME));
         assert_eq!(pack_flag("beauty"), Ok(PACK_BEAUTY));
+        assert_eq!((pack_flag("medical"), pack_flag("legal")), (Ok(PACK_MEDICAL), Ok(PACK_LEGAL)));
+        assert_eq!(pack_flag("acg,it,meme,beauty,medical,legal"), Ok(127 - PACK_QUOTES));
         assert_eq!(pack_flag("acg,it,meme,beauty"), Ok(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY));
         assert_eq!(pack_flag("acg,it"), Ok(PACK_ACG | PACK_IT));
         assert_eq!(pack_flag("it,quotes,acg"), Ok(PACK_ACG | PACK_QUOTES | PACK_IT));
@@ -2716,6 +2779,8 @@ mod tests {
         assert_eq!((pack_tag(0), pack_tag(PACK_QUOTES), pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT)), (String::new(), "+quotes".to_string(), "+acg+quotes+it".to_string()));
         assert_eq!(pack_tag(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+it+meme+beauty");
         assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+quotes+it+meme+beauty");
+        assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL), "+acg+quotes+it+meme+beauty+medical+legal");
+        assert_eq!((pack_tag(PACK_MEDICAL), pack_tag(PACK_LEGAL)), ("+medical".to_string(), "+legal".to_string()));
         let dir = std::env::temp_dir().join(format!("shanjie-packs-flag-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("acg-add.tsv"), "").unwrap();
@@ -2729,6 +2794,10 @@ mod tests {
         assert!(e.contains("--packs beauty") && e.contains("beauty-add.tsv"), "{e}");
         let e = packs_dir_checked(PACK_QUOTES, d()).unwrap_err();
         assert!(e.contains("--packs quotes") && e.contains("quotes-add.tsv"), "{e}");
+        let e = packs_dir_checked(PACK_MEDICAL, d()).unwrap_err();
+        assert!(e.contains("--packs medical") && e.contains("medical-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
+        let e = packs_dir_checked(PACK_LEGAL, d()).unwrap_err();
+        assert!(e.contains("--packs legal") && e.contains("legal-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

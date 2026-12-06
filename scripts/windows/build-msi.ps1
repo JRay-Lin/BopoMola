@@ -12,21 +12,24 @@ in this script.
       a package takes: shanjie_tip.dll, shanjie-host.exe, shanjie-settings.exe, shanjie-maintain.exe, installer-ca.dll.
       SHANJIE_BUILD_ID, when the caller sets it, goes into the build hash.
       It also builds the evaluation CLI (shanjie-eval, native x64 host build in the repository's own target folder, where check-msi.ps1 finds the same binary) and with it
-      <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7): data, not a program, so nothing signs it.
+      <dir>\bin\lexicon-core.sjlx from data\lexicon (docs/spec/lexicon-binary.md §7) and, from that lexicon and data\lm\bigram.sjlm (checked against
+      data\bigram.sjlm.sha256 first), <dir>\bin\predidx-core.sjpi (docs/spec/prediction-index-binary.md §5): data, not programs, so nothing signs them.
 
   build-msi.ps1 msi -Bin <dir> [-WinuiPayload <dir>] -Out <file.msi> [-Arch x64|arm64] [-Variant A|T] [-Source <wxs>] [-SkipValidation]
       Prints and checks the WiX version (the runner's WiX 3, at least 3.14.1), writes the generated files (CC-BY-SA-4.0-attribution.txt
-      and winui-payload.wxs; the dialog bitmaps and icons are WiX's own) into the work folder, and runs candle (-arch $Arch) and light
+      and winui-payload.wxs; the two dialog bitmaps are windows/installer/assets/*.bmp, made by gen-msi-bitmaps.py, and the icons are WiX's own) into the work folder, and runs candle (-arch $Arch) and light
       (zh-TW, -sice:ICE43 -sice:ICE57 for the per-machine Start Menu shortcut; plus -sice:ICE80 when -Arch arm64 because WiX 3.14
       darice.cub predates ARM64; every other ICE on, including ICE63). -WinuiPayload defaults to <Bin>\..\winui when that folder exists.
       The version is SHANJIE_VERSION and nothing else (MAJOR.MINOR.PATCH within the MSI limits 255.255.65535); without it the build fails.
       When -SkipValidation is not set, any ICE\d+ warning other than ICE61 fails the build. -Source and -SkipValidation (light -sval) are for the check's broken
       copies only (ci.yml), never for a package.
 
-  build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-TestFail]
+  build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-Arch x64|arm64] [-TestFail]
       Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
       rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
-      (e.g., bopomola-<version>-x64-setup.exe).
+      (bopomola-<version>-x64-setup.exe, or bopomola-<version>-arm64-setup.exe for `-Arch arm64`, which builds with
+      `--target aarch64-pc-windows-msvc`). The platform in the MSI's SummaryInformation Template must equal -Arch, or the stage fails
+      before cargo runs.
 
 Runs in PowerShell 7 on Windows with cargo, and WiX 3 under %WIX%.
 #>
@@ -121,12 +124,49 @@ if ($Stage -eq 'binaries') {
     Invoke-Checked 'cargo' @('build', '--release', '--locked', '--manifest-path', (Join-Path $Repo 'Cargo.toml'), '-p', 'cli', '--bin', 'shanjie-eval')
     Invoke-Checked (Get-EvalCli $Repo) @('lexbin', 'build', '--lexicon', (Join-Path $Repo 'data\lexicon'), '--out', (Join-Path $binDir 'lexicon-core.sjlx'))
     '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir 'lexicon-core.sjlx')), 'lexicon-core.sjlx'
+    # The prediction index of that lexicon (docs/spec/prediction-index-binary.md §5), bound to the .sjlx just built and to data\lm\bigram.sjlm, so the model is checked
+    # against its recorded hash first (a missing or wrong one stops the build: an index bound to another model is refused at load time on the user's machine, and a
+    # package without the file silently builds the index at run time). `predidx build` reads a folder holding the lexicon texts and the .sjlx: data\lexicon copied
+    # beside the .sjlx (the repository's data\lexicon must not hold one, the engine would map it). check-msi.ps1 rebuilds the file to compare.
+    $bigram = Join-Path $Repo 'data\lm\bigram.sjlm'
+    if (-not (Test-Path -LiteralPath $bigram -PathType Leaf)) { throw 'data\lm\bigram.sjlm is missing (scripts/fetch-models.sh)' }
+    $bigramWant = ([IO.File]::ReadAllText((Join-Path $Repo 'data\bigram.sjlm.sha256')).Trim() -split '\s+')[0].ToLowerInvariant()
+    if ((Get-Sha256 $bigram) -ne $bigramWant) { throw 'data\lm\bigram.sjlm does not match data\bigram.sjlm.sha256' }
+    $predSrc = Join-Path $outDir 'predidx-src'
+    if (Test-Path -LiteralPath $predSrc) { Remove-Item -LiteralPath $predSrc -Recurse -Force }
+    Copy-Item -LiteralPath (Join-Path $Repo 'data\lexicon') -Destination $predSrc -Recurse
+    Copy-Item -LiteralPath (Join-Path $binDir 'lexicon-core.sjlx') -Destination $predSrc -Force
+    Invoke-Checked (Get-EvalCli $Repo) @('predidx', 'build', '--lexicon', $predSrc, '--lm', $bigram, '--out', (Join-Path $binDir 'predidx-core.sjpi'))
+    Remove-Item -LiteralPath $predSrc -Recurse -Force
+    '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir 'predidx-core.sjpi')), 'predidx-core.sjpi'
     return
+}
+
+# The platform half of an MSI's SummaryInformation Template (PID_TEMPLATE, "x64;1028" or "Arm64;1028"), read through the Windows Installer COM object
+# (the same way check-msi.ps1 does).
+function Get-MsiPlatform([string]$Path) {
+    $installer = $null; $db = $null; $summary = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.GetType().InvokeMember('OpenDatabase', [Reflection.BindingFlags]::InvokeMethod, $null, $installer, [object[]]@([string]$Path, [int]0))
+        $summary = $db.GetType().InvokeMember('SummaryInformation', [Reflection.BindingFlags]::GetProperty, $null, $db, [object[]]@([int]0))
+        $tpl = [string]$summary.GetType().InvokeMember('Property', [Reflection.BindingFlags]::GetProperty, $null, $summary, [object[]]@([int]7))
+        ($tpl -split ';', 2)[0].Trim()
+    } finally {
+        foreach ($o in $summary, $db, $installer) {
+            if ($null -ne $o -and [Runtime.InteropServices.Marshal]::IsComObject($o)) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+        }
+    }
 }
 
 if ($Stage -eq 'setup') {
     if (-not $Msi) { throw '-Msi is required for the setup stage' }
     $msiPath = (Resolve-Path $Msi).Path
+    $wantPlatform = if ($Arch -eq 'arm64') { 'Arm64' } else { 'x64' }
+    $gotPlatform = Get-MsiPlatform $msiPath
+    if ($gotPlatform -ine $wantPlatform) {
+        throw "input MSI $msiPath is built for '$gotPlatform' but -Arch $Arch needs '$wantPlatform'"
+    }
     $msiItem = Get-Item -LiteralPath $msiPath
     if ($msiItem.Length -le 0 -or $msiItem.Length -gt 268435456) {
         throw "embedded MSI size $($msiItem.Length) is out of range (1..268435456)"
@@ -145,11 +185,14 @@ if ($Stage -eq 'setup') {
     $cargoDir = Join-Path $work 'cargo'
     New-Item -ItemType Directory -Force $cargoDir | Out-Null
     $features = if ($TestFail) { 'release-ids,test-fail' } else { 'release-ids' }
-    Write-Host "SHANJIE_VERSION=$version SHANJIE_EMBED_MSI=$msiPath features=$features target-dir=$cargoDir"
+    $cargoArgs = @('build', '--release', '--locked', '--target-dir', $cargoDir)
+    if ($Arch -eq 'arm64') { $cargoArgs += @('--target', 'aarch64-pc-windows-msvc') }
+    $cargoArgs += @('-p', 'shanjie-setup', '--features', $features)
+    Write-Host "SHANJIE_VERSION=$version SHANJIE_EMBED_MSI=$msiPath arch=$Arch features=$features target-dir=$cargoDir"
     $prevEmbed = $env:SHANJIE_EMBED_MSI
     $env:SHANJIE_EMBED_MSI = $msiPath
     try {
-        Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target-dir', $cargoDir, '-p', 'shanjie-setup', '--features', $features)
+        Invoke-Checked 'cargo' $cargoArgs
     } finally {
         if ($null -eq $prevEmbed) {
             Remove-Item Env:SHANJIE_EMBED_MSI -ErrorAction SilentlyContinue
@@ -157,7 +200,7 @@ if ($Stage -eq 'setup') {
             $env:SHANJIE_EMBED_MSI = $prevEmbed
         }
     }
-    $built = Join-Path $cargoDir 'release\shanjie-setup.exe'
+    $built = if ($Arch -eq 'arm64') { Join-Path $cargoDir 'aarch64-pc-windows-msvc\release\shanjie-setup.exe' } else { Join-Path $cargoDir 'release\shanjie-setup.exe' }
     Copy-Item -LiteralPath $built -Destination $setupOut -Force
     Write-Host ('{0}  {1}  (embedded MSI {2})' -f (Get-Sha256 $setupOut), [IO.Path]::GetFileName($setupOut), (Get-Sha256 $msiPath))
     return
@@ -166,7 +209,7 @@ if ($Stage -eq 'setup') {
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll', 'lexicon-core.sjlx') {
+foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi') {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }
 if (-not $WinuiPayload) {
