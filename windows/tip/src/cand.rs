@@ -1820,8 +1820,8 @@ pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<Acti
     } else {
         uielem::end_active();
     }
-    show_with_action(&v, on_action);
-    if v.needs_layout_retry {
+    let drawn = show_with_action(&v, on_action);
+    if v.needs_layout_retry && (drawn || v.rect.is_none()) {
         Some(v)
     } else {
         drop(v);
@@ -1833,22 +1833,25 @@ pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<Acti
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn show(v: Show) {
-    show_with_action(&v, None);
+    let _ = show_with_action(&v, None);
 }
 
 /// Draws `v` and shows/moves the D2D window, registering `on_action` in thread-local `STATE`.
+/// Returns `true` iff the frame was drawn and presented.
 /// On any failure (including `rect.is_none()` under `Decision::DrawD2D` or a caught panic),
 /// hides D2D, zeroes both caches, and ends any orphaned `DrawD2D` UIElement (W8-04, W8-07).
 #[cfg(windows)]
-pub fn show_with_action(v: &Show, on_action: Option<ActionCb>) {
+pub fn show_with_action(v: &Show, on_action: Option<ActionCb>) -> bool {
     uielem::bump_hide_gen_and_cancel();
-    if !guard::run(false, || show_inner(v, on_action), || {
+    let drawn = guard::run(false, || show_inner(v, on_action), || {
         hide_d2d_only();
         uielem::clear_cache_now();
-    }) {
+    });
+    if !drawn {
         hide_d2d_only();
         uielem::end_active();
     }
+    drawn
 }
 
 #[cfg(windows)]
@@ -2008,6 +2011,14 @@ fn show_hint_inner(v: HintShow) -> bool {
         timing::diag_value(timing::EV_CAND_POS, u64::from(n as u32));
     }
     true
+}
+
+/// Synchronously clears and zeroes BOTH the UILess candidate cache and D2D hover/interactive state
+/// (safe inside edit sessions; prevents stale candidate clicks before a scheduled `RowAction::Hide` timer fires).
+#[cfg(windows)]
+pub fn clear_interactive_and_zero_now() {
+    uielem::clear_cache_now();
+    clear_d2d_state_and_zero_now();
 }
 
 /// Synchronously clears and zeroes D2D hover/interactive state (safe inside edit sessions and panic paths).

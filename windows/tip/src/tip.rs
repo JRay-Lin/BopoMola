@@ -771,6 +771,8 @@ pub struct TextService {
     layout_doc_mgr_key: Cell<Option<usize>>,
     /// Set on `TF_LC_DESTROY` so `LAYOUT_UNADVISE_TIMER` unadvises even if the host didn't terminate `comp`.
     layout_destroy_pending: Cell<bool>,
+    /// Monotonic request ID generator for `OnLayoutChange` -> `ASYNC_READ` retries (prevents stale queued reads from mutating newer gates).
+    layout_retry_seq: Cell<u64>,
     /// Armed `OnLayoutChange` -> `ASYNC_READ` anchor retry state (zero `Debug`; drops/zeroes `cand::Show`).
     layout_retry: RefCell<Option<LayoutRetry>>,
     #[cfg(test)]
@@ -934,12 +936,17 @@ impl poll::Port for PollSession<'_> {
         if !changed {
             return WriteOutcome::Unchanged;
         }
-        if let Err(e) = doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out) {
-            timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::POLL_REPLACE, e.code().0 as u32 as u64);
-            return WriteOutcome::Failed;
+        match doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out) {
+            Ok(hl_applied) => {
+                *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, if hl_applied { hl } else { None });
+                self.svc.clear_layout_retry();
+                WriteOutcome::Changed
+            }
+            Err(e) => {
+                timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::POLL_REPLACE, e.code().0 as u32 as u64);
+                WriteOutcome::Failed
+            }
         }
-        *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, hl);
-        WriteOutcome::Changed
     }
     fn on_snapshot(&mut self, out: &Out) {
         self.svc.page_keys_open.set(keys::page_keys_open(out));
@@ -1020,6 +1027,7 @@ impl TextService {
             layout_ctx_key: Cell::new(None),
             layout_doc_mgr_key: Cell::new(None),
             layout_destroy_pending: Cell::new(false),
+            layout_retry_seq: Cell::new(0),
             layout_retry: RefCell::new(None),
             #[cfg(test)]
             drop_flag: RefCell::new(None),
@@ -1034,6 +1042,22 @@ impl TextService {
     fn clear_anchor_cache(&self) {
         if let Ok(mut c) = self.last_anchor.try_borrow_mut() {
             c.clear();
+        }
+    }
+
+    fn next_layout_retry_req_id(&self) -> u64 {
+        let next = self.layout_retry_seq.get().wrapping_add(1);
+        let id = if next == 0 { 1 } else { next };
+        self.layout_retry_seq.set(id);
+        id
+    }
+
+    fn record_last_preedit(&self, out: &Out, hl_applied: bool) {
+        if out.preedit.is_empty() && out.candidate_selected < 0 {
+            *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        } else {
+            let hl = if hl_applied { doc::highlight_span(out) } else { None };
+            *self.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, hl);
         }
     }
 
@@ -1070,7 +1094,7 @@ impl TextService {
         out: &Out,
         spacing_on: bool,
         last_kind: &mut LastCharKind,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !out.commit.is_empty() || out.preedit.is_empty() {
             self.clear_anchor_cache();
         }
@@ -1223,6 +1247,7 @@ struct RealPendingKeyPort<'a> {
     spacing_on: bool,
     suppress_cand: Cell<bool>,
     privacy_sampled: Cell<bool>,
+    last_hl_applied: Cell<bool>,
 }
 
 #[cfg(windows)]
@@ -1239,6 +1264,7 @@ impl<'a> RealPendingKeyPort<'a> {
             spacing_on,
             suppress_cand: Cell::new(false),
             privacy_sampled: Cell::new(false),
+            last_hl_applied: Cell::new(true),
         }
     }
 
@@ -1305,8 +1331,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32> {
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
-            Ok(()) => {
+            Ok(hl_applied) => {
                 self.svc.last_char_kind.set(kind);
+                self.last_hl_applied.set(hl_applied);
                 Ok(())
             }
             Err(e) => Err(e.code().0 as u32),
@@ -1344,11 +1371,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         self.svc.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
     }
     fn update_last_preedit(&mut self, out: &Out) {
-        if out.preedit.is_empty() && out.candidate_selected < 0 {
-            *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-        } else {
-            *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(out));
-        }
+        self.svc.record_last_preedit(out, self.last_hl_applied.get());
     }
     fn capture_ui_action(&mut self, out: &Out, t_out: u64) -> RowAction<PopupShow> {
         if !self.privacy_sampled.get() {
@@ -1534,13 +1557,9 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
     fn apply_out(&mut self, out: &Out) -> bool {
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
-            Ok(()) => {
+            Ok(hl_applied) => {
                 self.svc.last_char_kind.set(kind);
-                if out.preedit.is_empty() && out.candidate_selected < 0 {
-                    *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-                } else {
-                    *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(out));
-                }
+                self.svc.record_last_preedit(out, hl_applied);
                 true
             }
             Err(e) => {
@@ -1785,9 +1804,10 @@ impl TextService_Impl {
             return;
         };
         self.kill_layout_unadvise_timer();
-        self.layout_destroy_pending.set(false);
+        let destroy_pending = self.layout_destroy_pending.replace(false);
         let want_ctx_key = com_identity_key(&c.ctx);
-        if self.layout_ctx_key.get() == Some(want_ctx_key)
+        if !destroy_pending
+            && self.layout_ctx_key.get() == Some(want_ctx_key)
             && self.layout_source.borrow().is_some()
             && self.layout_cookie.get().is_some()
         {
@@ -1859,8 +1879,9 @@ impl TextService_Impl {
             let Some(retry) = retry_slot.as_mut() else {
                 return Ok(());
             };
-            match retry.gate.try_begin(ui_gen, comp_key, ctx_key) {
-                BeginRetry::Start => Some((ctx, ui_gen, comp_key, ctx_key)),
+            let req_id = self.next_layout_retry_req_id();
+            match retry.gate.try_begin(ui_gen, comp_key, ctx_key, req_id) {
+                BeginRetry::Start => Some((ctx, ui_gen, comp_key, ctx_key, req_id)),
                 BeginRetry::BusyOrExhausted => None,
                 BeginRetry::Stale => {
                     let _old = retry_slot.take();
@@ -1868,19 +1889,19 @@ impl TextService_Impl {
                 }
             }
         };
-        let Some((ctx, ui_gen, comp_key, ctx_key)) = req_info else {
+        let Some((ctx, ui_gen, comp_key, ctx_key, req_id)) = req_info else {
             return Ok(());
         };
         let svc = self.to_object();
         // Zero `RefCell` borrows held across `RequestEditSession` (guards synchronous `TF_ES_ASYNCDONTCARE` re-entrancy).
         let asked = doc::request(&ctx, self.tid.get(), doc::ASYNC_READ, move |ec| {
-            svc.layout_retry_session(ec, ui_gen, comp_key, ctx_key);
+            svc.layout_retry_session(ec, ui_gen, comp_key, ctx_key, req_id);
             Ok(())
         });
         if asked.is_err() {
             let mut retry_slot = self.layout_retry.borrow_mut();
             if let Some(retry) = retry_slot.as_mut() {
-                if retry.gate.matches(ui_gen, comp_key, ctx_key) && retry.gate.finish_failed_attempt() {
+                if retry.gate.matches_in_flight(ui_gen, comp_key, ctx_key, req_id) && retry.gate.finish_failed_attempt(req_id) {
                     let _old = retry_slot.take();
                 }
             }
@@ -1888,14 +1909,14 @@ impl TextService_Impl {
         Ok(())
     }
 
-    fn layout_retry_session(&self, ec: u32, ui_gen: u64, comp_key: usize, ctx_key: usize) {
+    fn layout_retry_session(&self, ec: u32, ui_gen: u64, comp_key: usize, ctx_key: usize, req_id: u64) {
         if !self.active.get() {
             self.clear_layout_retry();
             return;
         }
         let (comp, anchor_span) = {
             if self.presentation.borrow().generation() != ui_gen {
-                self.clear_layout_retry();
+                // Stale read from an earlier UI generation: do NOT clear a newer generation's `LayoutRetry`.
                 return;
             }
             let comp_guard = self.comp.borrow();
@@ -1905,8 +1926,7 @@ impl TextService_Impl {
                 return;
             };
             if com_identity_key(&c.composition) != comp_key || com_identity_key(&c.ctx) != ctx_key {
-                drop(comp_guard);
-                self.clear_layout_retry();
+                // Stale read for an older composition/context: do NOT clear the newer composition's `LayoutRetry`.
                 return;
             }
             let c_cloned = c.clone();
@@ -1916,7 +1936,7 @@ impl TextService_Impl {
             let Some(retry) = retry_guard.as_ref() else {
                 return;
             };
-            if !retry.gate.matches(ui_gen, comp_key, ctx_key) || !retry.gate.in_flight {
+            if !retry.gate.matches_in_flight(ui_gen, comp_key, ctx_key, req_id) {
                 return;
             }
             (c_cloned, retry.show.anchor_span)
@@ -1936,6 +1956,8 @@ impl TextService_Impl {
             unsafe { crate::privacy_gate::sample_range(ec, &comp.ctx, r, false).suppress_cand }
         });
         if edit_blocked || range_blocked {
+            // Immediately zero D2D & UILess candidate copies and disable click handlers before deferred Hide timer runs.
+            cand::clear_interactive_and_zero_now();
             self.clear_layout_retry();
             self.clear_anchor_cache();
             if !self.schedule_poll_action(ui_gen, RowAction::Hide) {
@@ -1982,23 +2004,33 @@ impl TextService_Impl {
             }
         }
 
-        let still_valid = self.active.get()
-            && self.presentation.borrow().generation() == ui_gen
+        if !self.active.get() || self.comp.borrow().is_none() {
+            self.clear_layout_retry();
+            return;
+        }
+        let still_same = self.presentation.borrow().generation() == ui_gen
             && self.comp.borrow().as_ref().is_some_and(|c| {
                 com_identity_key(&c.composition) == comp_key && com_identity_key(&c.ctx) == ctx_key
             });
-        if !still_valid {
-            self.clear_layout_retry();
+        if !still_same {
+            // Do not clear a newer generation's or composition's `LayoutRetry`.
             return;
         }
 
         if let Some((new_rect, owner)) = queried {
-            self.last_anchor.borrow_mut().record(comp_key, ctx_key, new_rect, owner.0 as usize);
-            let taken = self.layout_retry.borrow_mut().take();
+            let taken = {
+                let mut retry_slot = self.layout_retry.borrow_mut();
+                if retry_slot.as_ref().is_some_and(|r| r.gate.matches_in_flight(ui_gen, comp_key, ctx_key, req_id)) {
+                    retry_slot.take()
+                } else {
+                    None
+                }
+            };
             let Some(mut retry) = taken else {
                 return;
             };
-            if retry.gate.matches(ui_gen, comp_key, ctx_key) && retry.gate.should_redraw(new_rect) {
+            self.last_anchor.borrow_mut().record(comp_key, ctx_key, new_rect, owner.0 as usize);
+            if retry.gate.should_redraw(new_rect) {
                 retry.show.rect = Some(windows::Win32::Foundation::RECT {
                     left: new_rect.left,
                     top: new_rect.top,
@@ -2012,7 +2044,7 @@ impl TextService_Impl {
         } else {
             let mut retry_slot = self.layout_retry.borrow_mut();
             if let Some(retry) = retry_slot.as_mut() {
-                if retry.gate.matches(ui_gen, comp_key, ctx_key) && retry.gate.finish_failed_attempt() {
+                if retry.gate.matches_in_flight(ui_gen, comp_key, ctx_key, req_id) && retry.gate.finish_failed_attempt(req_id) {
                     let _old = retry_slot.take();
                 }
             }
@@ -2032,6 +2064,9 @@ impl TextService_Impl {
         if !scheduled {
             return false;
         }
+        // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
+        // cannot overwrite the newer `pending` action in `Presentation`.
+        self.clear_layout_retry();
         PRESENT_TIMER
             .try_with(|cell| {
                 let Ok(mut slot) = cell.try_borrow_mut() else { return false };
@@ -3424,7 +3459,7 @@ impl TextService_Impl {
             }
             let mut kind = svc.last_char_kind.get();
             match svc.apply_doc(ec, &ctx2, &sink, atoms, &out, spacing_on, &mut kind) {
-                Ok(()) => {
+                Ok(hl_applied) => {
                     let eaten = if let Some(ch) = passthrough_commit_char(composing_before, &out, vk, mods) {
                         let res = if spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
                             doc::insert_spaced_ascii(ec, &ctx2, ch, &mut kind)
@@ -3448,11 +3483,7 @@ impl TextService_Impl {
                         out.handled
                     };
                     svc.last_char_kind.set(kind);
-                    if out.preedit.is_empty() && out.candidate_selected < 0 {
-                        *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-                    } else {
-                        *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(&out));
-                    }
+                    svc.record_last_preedit(&out, hl_applied);
                     // The text rectangle can only be read inside this session; the window itself is touched after it (docs/spec/windows-tip.md §3.15).
                     let page_keys_open = keys::page_keys_open(&out);
                     let sel_open = out.candidate_selected >= 0;
@@ -3782,13 +3813,9 @@ impl TextService_Impl {
                     }
                     let mut kind = svc.last_char_kind.get();
                     match svc.apply_doc(ec, &ctx2, &sink, atoms, &out, spacing_on, &mut kind) {
-                        Ok(()) => {
+                        Ok(hl_applied) => {
                             svc.last_char_kind.set(kind);
-                            if out.preedit.is_empty() && out.candidate_selected < 0 {
-                                *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
-                            } else {
-                                *svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, doc::highlight_span(&out));
-                            }
+                            svc.record_last_preedit(&out, hl_applied);
                             let page_keys_open = keys::page_keys_open(&out);
                             let sel_open = out.candidate_selected >= 0;
                             let action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand);
@@ -5704,6 +5731,7 @@ mod tests {
             DefaultErr,
             ErrFail,
             SyncInvoke(u32),
+            Queue,
         }
 
         #[implement(ITfContext, ITfSource)]
@@ -5718,6 +5746,7 @@ mod tests {
             input_scope_prop: RefCell<Option<ITfReadOnlyProperty>>,
             async_read_mode: Cell<AsyncReadMode>,
             async_read_requests: Cell<u32>,
+            queued_reads: RefCell<Vec<ITfEditSession>>,
         }
 
         impl MockContext {
@@ -5733,6 +5762,21 @@ mod tests {
                     input_scope_prop: RefCell::new(None),
                     async_read_mode: Cell::new(AsyncReadMode::DefaultErr),
                     async_read_requests: Cell::new(0),
+                    queued_reads: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn run_next_queued_read(&self, ec: u32) -> bool {
+                let es = {
+                    let mut q = self.queued_reads.borrow_mut();
+                    if q.is_empty() { None } else { Some(q.remove(0)) }
+                };
+                if let Some(es) = es {
+                    // SAFETY: live queued edit session in test.
+                    let _ = unsafe { es.DoEditSession(ec) };
+                    true
+                } else {
+                    false
                 }
             }
 
@@ -5795,6 +5839,11 @@ mod tests {
                             let es = pes.ok()?;
                             // SAFETY: live edit session invoking synchronously per TF_ES_ASYNCDONTCARE.
                             unsafe { es.DoEditSession(ec)? };
+                            return Ok(windows::Win32::Foundation::S_OK);
+                        }
+                        AsyncReadMode::Queue => {
+                            let es = pes.ok()?;
+                            self.queued_reads.borrow_mut().push(es.clone());
                             return Ok(windows::Win32::Foundation::S_OK);
                         }
                     }
@@ -6537,6 +6586,10 @@ mod tests {
 
             assert!(svc.layout_retry.borrow().is_none(), "ASYNC_READ privacy block must drop/zero LayoutRetry");
             assert!(svc.last_anchor.borrow().is_empty(), "ASYNC_READ privacy block must clear CompAnchorCache");
+            assert!(
+                cand::interactive_cache_empty_for_test(),
+                "ASYNC_READ privacy block must immediately clear D2D candidate copy & click state before timer runs"
+            );
             let due = svc.presentation.borrow_mut().take_due();
             assert!(matches!(due, Some(RowAction::Hide)), "ASYNC_READ privacy block must schedule RowAction::Hide");
 
@@ -6670,14 +6723,25 @@ mod tests {
                 pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 5, 1000);
                 assert_eq!(ctx_obj.unadvise_count.get(), 5, "TF_LC_DESTROY must unadvise via timer");
 
+                // (e2) TF_LC_DESTROY followed by sync_layout_sink_for_comp before timer fires must unadvise old cookie and re-advise.
+                arm_retry(&svc, &ctx, &comp);
+                let prev_adv = ctx_obj.advise_count.get();
+                let prev_unadv = ctx_obj.unadvise_count.get();
+                ctx_obj.fire_layout_change(&ctx, TF_LC_DESTROY).unwrap();
+                svc.sync_layout_sink_for_comp();
+                assert_eq!(ctx_obj.unadvise_count.get(), prev_unadv + 1, "sync after TF_LC_DESTROY must unadvise destroyed sink");
+                assert_eq!(ctx_obj.advise_count.get(), prev_adv + 1, "sync after TF_LC_DESTROY must re-advise new sink");
+                assert_eq!(ctx_obj.sinks.borrow().len(), 1);
+                svc.unadvise_layout_sink();
+
                 // (f) guarded panic cleanup
                 arm_retry(&svc, &ctx, &comp);
                 let panicked = svc.guarded(|| -> Result<()> { panic!("simulated panic") });
                 assert!(panicked.is_err());
                 assert!(svc.layout_retry.borrow().is_none());
-                pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 6, 1000);
-                assert_eq!(ctx_obj.unadvise_count.get(), 6, "panic cleanup must unadvise via timer");
-                assert_eq!(ctx_obj.advise_count.get(), 6);
+                let expect_unadv = ctx_obj.advise_count.get();
+                pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == expect_unadv, 1000);
+                assert_eq!(ctx_obj.unadvise_count.get(), expect_unadv, "panic cleanup must unadvise via timer");
 
                 svc.deactivate().unwrap();
                 cand::destroy();
@@ -6696,7 +6760,7 @@ mod tests {
                 {
                     let guard = svc.layout_retry.borrow();
                     let retry = guard.as_ref().expect("retry remains after 1st request Err");
-                    assert!(!retry.gate.in_flight, "in_flight MUST roll back on doc::request Err");
+                    assert!(!retry.gate.in_flight(), "in_flight MUST roll back on doc::request Err");
                     assert_eq!(retry.gate.attempts, 1);
                 }
 
@@ -6725,6 +6789,114 @@ mod tests {
                 drop(svc);
                 assert!(dropped.get(), "TextService dropped with zero COM cycle");
             }
+        }
+
+        /// Regression tests for queued `ASYNC_READ` race conditions:
+        /// 1. Same-gen `schedule_poll_action` invalidates prior `LayoutRetry` so stale A cannot overwrite pending B.
+        /// 2. FIFO queued old read #1 failing does not clear newer read #2's `active_req_id` on same `(ui_gen, comp, ctx)`.
+        /// 3. Stale `ui_gen` read does not wipe a newer generation's `LayoutRetry`.
+        #[test]
+        fn layout_retry_queued_reads_stale_gen_and_same_gen_poll_invalidation() {
+            let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let normal_edit = create_test_edit_hwnd(false);
+            let cfg = ClientConfig::default();
+
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx_obj = ComObject::new(MockContext::new(dim));
+            let ctx: ITfContext = ctx_obj.to_interface();
+            let view_obj = ComObject::new(MockContextView::new(normal_edit.0, None));
+            *ctx_obj.view.borrow_mut() = Some(view_obj.to_interface());
+            let range: ITfRange = ComObject::new(MockRange { ctx: ctx.clone() }).to_interface();
+            let comp: ITfComposition = ComObject::new(MockComposition { range }).to_interface();
+            let svc = ComObject::new(TextService::new());
+            svc.active.set(true);
+            *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
+
+            let mut out_a = cand_out();
+            out_a.candidates = vec!["舊".encode_utf16().collect()];
+            let mut out_b = cand_out();
+            out_b.candidates = vec!["新".encode_utf16().collect()];
+
+            // 1. Same-gen schedule_poll_action invalidates armed LayoutRetry A so queued read A cannot overwrite B.
+            let show_a = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A");
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_a))));
+            svc.sync_layout_sink_for_comp();
+            ctx_obj.async_read_mode.set(AsyncReadMode::Queue);
+            ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap();
+            assert_eq!(ctx_obj.queued_reads.borrow().len(), 1);
+
+            let ui_gen = svc.presentation.borrow().generation();
+            let show_b = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B");
+            assert!(svc.schedule_poll_action(ui_gen, RowAction::Replace(Some(PopupShow::Cand(show_b)))));
+            assert!(svc.layout_retry.borrow().is_none(), "scheduling newer same-gen snapshot must clear old LayoutRetry");
+
+            // Now let A's queued ASYNC_READ run with a valid rect: it MUST NOT overwrite pending B.
+            view_obj.rect.set(Some(RECT { left: 200, top: 300, right: 216, bottom: 324 }));
+            assert!(ctx_obj.run_next_queued_read(11));
+            match svc.presentation.borrow_mut().take_due() {
+                Some(RowAction::Replace(Some(PopupShow::Cand(s)))) => {
+                    assert_eq!(s.items, vec!["新".encode_utf16().collect::<Vec<u16>>()], "pending B must not be overwritten by stale A");
+                }
+                _ => panic!("expected pending B to remain intact"),
+            }
+
+            // 2. Old queued read #1 fails before new read #2 on same (ui_gen, comp_key, ctx_key):
+            //    #1 must NOT clear #2's active_req_id; #2 still queries and succeeds.
+            svc.clear_anchor_cache();
+            view_obj.rect.set(None);
+            let show_a2 = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A2");
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_a2))));
+            ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues read #1
+
+            let show_b2 = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B2");
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_b2)))); // same ui_gen!
+            ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues read #2
+            assert_eq!(ctx_obj.queued_reads.borrow().len(), 2);
+
+            // Execute read #1 while rect is None (fails): must NOT clear #2's in_flight state.
+            assert!(ctx_obj.run_next_queued_read(12));
+            assert!(svc.layout_retry.borrow().as_ref().is_some_and(|r| r.gate.in_flight()), "stale read #1 must not clear #2 in_flight");
+
+            // Now set a valid rect and execute read #2: #2 must succeed and schedule redraw of B2.
+            let real_rect = RECT { left: 310, top: 410, right: 326, bottom: 434 };
+            view_obj.rect.set(Some(real_rect));
+            assert!(ctx_obj.run_next_queued_read(13));
+            assert!(svc.layout_retry.borrow().is_none(), "read #2 must take and finish LayoutRetry");
+            match svc.presentation.borrow_mut().take_due() {
+                Some(RowAction::Replace(Some(PopupShow::Cand(s)))) => {
+                    assert_eq!(s.items, vec!["新".encode_utf16().collect::<Vec<u16>>()]);
+                    assert_eq!(s.rect, Some(real_rect));
+                    assert!(!s.needs_layout_retry);
+                }
+                _ => panic!("read #2 must schedule updated Show for B2"),
+            }
+
+            // 3. Stale ui_gen read must NOT clear a newer generation's LayoutRetry.
+            svc.clear_anchor_cache();
+            view_obj.rect.set(None);
+            let show_g1 = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G1");
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_g1))));
+            ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues stale gen read
+            svc.invalidate_presentation(); // bumps ui_gen
+            let show_g2 = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G2");
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_g2))));
+            assert!(svc.layout_retry.borrow().is_some());
+            assert!(ctx_obj.run_next_queued_read(14)); // runs stale gen read
+            assert!(svc.layout_retry.borrow().is_some(), "stale ui_gen read must NOT clear newer generation's LayoutRetry");
+
+            // 4. Failed active-highlight SetValue (hl_applied == false) keeps attrs retriable without rewriting text.
+            let mut hl_out = cand_out();
+            hl_out.active_span_utf16_start = 0;
+            hl_out.active_span_utf16_len = 1;
+            svc.record_last_preedit(&hl_out, false);
+            let retry_plan = svc.compute_doc_edit_plan(&ctx, &hl_out);
+            assert!(!retry_plan.set_text && retry_plan.set_attrs && !retry_plan.set_caret, "failed highlight must retry attrs only");
+            svc.record_last_preedit(&hl_out, true);
+            let steady_plan = svc.compute_doc_edit_plan(&ctx, &hl_out);
+            assert!(!steady_plan.set_text && !steady_plan.set_attrs && !steady_plan.set_caret, "applied highlight skips attrs");
+
+            svc.deactivate().unwrap();
+            cand::destroy();
         }
     }
 }

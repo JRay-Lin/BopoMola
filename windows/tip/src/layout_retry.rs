@@ -101,14 +101,6 @@ pub enum BeginRetry {
     Stale,
 }
 
-/// Portable representation of `TfLayoutCode` events handled by `OnLayoutChange`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LayoutEvent {
-    Change,
-    Destroy,
-    Other,
-}
-
 /// Pure state machine guarding `OnLayoutChange` -> `ASYNC_READ` retries for a single `cand::Show`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LayoutRetryGate {
@@ -116,14 +108,19 @@ pub struct LayoutRetryGate {
     pub comp_key: usize,
     pub ctx_key: usize,
     pub attempts: u8,
-    pub in_flight: bool,
+    pub active_req_id: Option<u64>,
     pub shown_rect: Option<Rect>,
 }
 
 impl LayoutRetryGate {
     /// Creates a new armed gate for `(ui_gen, comp_key, ctx_key)` and the rectangle already drawn (if any).
     pub fn new(ui_gen: u64, comp_key: usize, ctx_key: usize, shown_rect: Option<Rect>) -> Self {
-        Self { ui_gen, comp_key, ctx_key, attempts: 0, in_flight: false, shown_rect }
+        Self { ui_gen, comp_key, ctx_key, attempts: 0, active_req_id: None, shown_rect }
+    }
+
+    /// Returns `true` iff an `ASYNC_READ` attempt is currently in flight on this gate.
+    pub fn in_flight(&self) -> bool {
+        self.active_req_id.is_some()
     }
 
     /// Returns `true` iff this gate still belongs to the active `(ui_gen, comp_key, ctx_key)`.
@@ -131,53 +128,37 @@ impl LayoutRetryGate {
         self.ui_gen == ui_gen && self.comp_key == comp_key && self.ctx_key == ctx_key
     }
 
-    /// Validates an `OnLayoutChange(TF_LC_CHANGE)` event and, if eligible, marks a new attempt in flight.
-    pub fn try_begin(&mut self, ui_gen: u64, comp_key: usize, ctx_key: usize) -> BeginRetry {
+    /// Returns `true` iff this gate matches `(ui_gen, comp_key, ctx_key)` and `req_id` is its active in-flight request.
+    pub fn matches_in_flight(&self, ui_gen: u64, comp_key: usize, ctx_key: usize, req_id: u64) -> bool {
+        self.matches(ui_gen, comp_key, ctx_key) && self.active_req_id == Some(req_id)
+    }
+
+    /// Validates an `OnLayoutChange(TF_LC_CHANGE)` event and, if eligible, marks `req_id` in flight.
+    pub fn try_begin(&mut self, ui_gen: u64, comp_key: usize, ctx_key: usize, req_id: u64) -> BeginRetry {
         if !self.matches(ui_gen, comp_key, ctx_key) {
             return BeginRetry::Stale;
         }
-        if self.in_flight || self.attempts >= MAX_LAYOUT_RETRY_ATTEMPTS {
+        if self.active_req_id.is_some() || self.attempts >= MAX_LAYOUT_RETRY_ATTEMPTS {
             return BeginRetry::BusyOrExhausted;
         }
         self.attempts += 1;
-        self.in_flight = true;
+        self.active_req_id = Some(req_id);
         BeginRetry::Start
     }
 
-    /// Clears `in_flight` after `doc::request` returns `Err` or `ASYNC_READ` still gets no usable rect.
-    /// Returns `true` iff `attempts >= MAX_LAYOUT_RETRY_ATTEMPTS` (caller must drop and zero `LayoutRetry`).
-    pub fn finish_failed_attempt(&mut self) -> bool {
-        self.in_flight = false;
+    /// Clears `active_req_id` iff it matches `req_id` after `doc::request` returns `Err` or `ASYNC_READ`
+    /// still gets no usable rect. Returns `true` iff that request matched and `attempts >= MAX_LAYOUT_RETRY_ATTEMPTS`.
+    pub fn finish_failed_attempt(&mut self, req_id: u64) -> bool {
+        if self.active_req_id != Some(req_id) {
+            return false;
+        }
+        self.active_req_id = None;
         self.attempts >= MAX_LAYOUT_RETRY_ATTEMPTS
     }
 
     /// Returns `true` iff `new_rect` is usable and differs from `shown_rect` (avoids redundant redraws).
     pub fn should_redraw(&self, new_rect: Rect) -> bool {
         rect_usable(new_rect.left, new_rect.top, new_rect.right, new_rect.bottom) && self.shown_rect != Some(new_rect)
-    }
-}
-
-/// Applies a `LayoutEvent` to an optional `LayoutRetryGate` slot, returning `true` iff an `ASYNC_READ` attempt should start.
-pub fn step_gate_on_event(gate: &mut Option<LayoutRetryGate>, event: LayoutEvent, ui_gen: u64, comp_key: usize, ctx_key: usize) -> bool {
-    match event {
-        LayoutEvent::Destroy => {
-            *gate = None;
-            false
-        }
-        LayoutEvent::Other => false,
-        LayoutEvent::Change => {
-            let Some(g) = gate.as_mut() else {
-                return false;
-            };
-            match g.try_begin(ui_gen, comp_key, ctx_key) {
-                BeginRetry::Start => true,
-                BeginRetry::BusyOrExhausted => false,
-                BeginRetry::Stale => {
-                    *gate = None;
-                    false
-                }
-            }
-        }
     }
 }
 
@@ -269,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_retry_gate_gen_mismatch_in_flight_rollback_cap_destroy_and_same_rect_skip() {
+    fn layout_retry_gate_gen_mismatch_req_id_isolation_rollback_cap_and_same_rect_skip() {
         let r_fallback = Rect { left: 100, top: 200, right: 116, bottom: 222 };
         let r_moved = Rect { left: 100, top: 240, right: 116, bottom: 262 };
 
@@ -281,51 +262,45 @@ mod tests {
         let g_none = LayoutRetryGate::new(5, 1, 2, None);
         assert!(g_none.should_redraw(r_fallback), "Fallback C (None) must draw on first usable rect");
 
-        // 2. Generation mismatch or comp/ctx mismatch clears stale gate.
-        let mut slot = Some(LayoutRetryGate::new(5, 1, 2, Some(r_fallback)));
-        assert!(!step_gate_on_event(&mut slot, LayoutEvent::Change, 6, 1, 2), "stale ui_gen must fail and clear");
-        assert!(slot.is_none());
+        // 2. Generation mismatch or comp/ctx mismatch returns Stale without incrementing attempts.
+        let mut g = LayoutRetryGate::new(5, 1, 2, Some(r_fallback));
+        assert_eq!(g.try_begin(6, 1, 2, 10), BeginRetry::Stale, "stale ui_gen must return Stale");
+        assert_eq!(g.try_begin(5, 99, 2, 11), BeginRetry::Stale, "mismatched comp_key must return Stale");
+        assert_eq!(g.try_begin(5, 1, 99, 12), BeginRetry::Stale, "mismatched ctx_key must return Stale");
+        assert_eq!(g.attempts, 0);
+        assert!(!g.in_flight());
 
-        let mut slot = Some(LayoutRetryGate::new(5, 1, 2, Some(r_fallback)));
-        assert!(!step_gate_on_event(&mut slot, LayoutEvent::Change, 5, 99, 2), "mismatched comp_key must clear");
-        assert!(slot.is_none());
-
-        // 3. in_flight guard prevents concurrent re-entry; Err rollback restores in_flight=false; 3-attempt cap exhausts & clears.
-        let mut slot = Some(LayoutRetryGate::new(5, 1, 2, None));
-        // Attempt 1 starts.
-        assert!(step_gate_on_event(&mut slot, LayoutEvent::Change, 5, 1, 2));
-        assert!(slot.as_ref().unwrap().in_flight);
-        assert_eq!(slot.as_ref().unwrap().attempts, 1);
+        // 3. req_id isolation + in_flight guard + Err rollback + 3-attempt cap.
+        let mut gate = LayoutRetryGate::new(5, 1, 2, None);
+        // Attempt 1 starts with req_id = 101.
+        assert_eq!(gate.try_begin(5, 1, 2, 101), BeginRetry::Start);
+        assert!(gate.in_flight());
+        assert!(gate.matches_in_flight(5, 1, 2, 101));
+        assert!(!gate.matches_in_flight(5, 1, 2, 100), "foreign req_id must not match");
+        assert_eq!(gate.attempts, 1);
         // Second TF_LC_CHANGE while in_flight is ignored (does not increment attempts).
-        assert!(!step_gate_on_event(&mut slot, LayoutEvent::Change, 5, 1, 2));
-        assert_eq!(slot.as_ref().unwrap().attempts, 1);
-        // Request Err rolls back in_flight=false without exhausting (< 3).
-        assert!(!slot.as_mut().unwrap().finish_failed_attempt());
-        assert!(!slot.as_ref().unwrap().in_flight);
+        assert_eq!(gate.try_begin(5, 1, 2, 102), BeginRetry::BusyOrExhausted);
+        assert_eq!(gate.attempts, 1);
+        // Stale req_id cannot clear active_req_id=101.
+        assert!(!gate.finish_failed_attempt(100));
+        assert!(gate.matches_in_flight(5, 1, 2, 101));
+        // Matching req_id=101 failure rolls back in_flight without exhausting (< 3).
+        assert!(!gate.finish_failed_attempt(101));
+        assert!(!gate.in_flight());
 
-        // Attempt 2 starts and fails inside ASYNC_READ.
-        assert!(step_gate_on_event(&mut slot, LayoutEvent::Change, 5, 1, 2));
-        assert_eq!(slot.as_ref().unwrap().attempts, 2);
-        assert!(!slot.as_mut().unwrap().finish_failed_attempt());
+        // Attempt 2 starts with req_id = 103 and fails inside ASYNC_READ.
+        assert_eq!(gate.try_begin(5, 1, 2, 103), BeginRetry::Start);
+        assert_eq!(gate.attempts, 2);
+        assert!(!gate.finish_failed_attempt(103));
 
-        // Attempt 3 starts and fails -> reaches MAX_LAYOUT_RETRY_ATTEMPTS = 3 and exhausts.
+        // Attempt 3 starts with req_id = 104 and fails -> reaches MAX_LAYOUT_RETRY_ATTEMPTS = 3 and exhausts.
         assert_eq!(MAX_LAYOUT_RETRY_ATTEMPTS, 3);
-        assert!(step_gate_on_event(&mut slot, LayoutEvent::Change, 5, 1, 2));
-        assert_eq!(slot.as_ref().unwrap().attempts, 3);
-        assert!(slot.as_mut().unwrap().finish_failed_attempt(), "3rd failure hits cap");
-        slot = None;
-        assert!(slot.is_none());
+        assert_eq!(gate.try_begin(5, 1, 2, 104), BeginRetry::Start);
+        assert_eq!(gate.attempts, 3);
+        assert!(gate.finish_failed_attempt(104), "3rd failure hits cap");
+        assert!(!gate.in_flight());
 
-        // Also verify try_begin directly blocks a 4th attempt if gate wasn't cleared yet.
-        let mut capped = LayoutRetryGate::new(5, 1, 2, None);
-        capped.attempts = MAX_LAYOUT_RETRY_ATTEMPTS;
-        assert_eq!(capped.try_begin(5, 1, 2), BeginRetry::BusyOrExhausted);
-
-        // 4. TF_LC_DESTROY clears gate immediately; LayoutEvent::Other is ignored without clearing.
-        let mut slot = Some(LayoutRetryGate::new(5, 1, 2, Some(r_fallback)));
-        assert!(!step_gate_on_event(&mut slot, LayoutEvent::Other, 5, 1, 2));
-        assert!(slot.is_some());
-        assert!(!step_gate_on_event(&mut slot, LayoutEvent::Destroy, 5, 1, 2));
-        assert!(slot.is_none(), "TF_LC_DESTROY must clear gate");
+        // 4th attempt is blocked by cap.
+        assert_eq!(gate.try_begin(5, 1, 2, 105), BeginRetry::BusyOrExhausted);
     }
 }
