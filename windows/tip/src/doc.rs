@@ -2,6 +2,7 @@
 //! attribute, the selection. The functions take the edit cookie `ec` of a session that is already running.
 use crate::cjk_spacing::{self, LastCharKind};
 use crate::guard;
+use crate::layout_retry::DocEditPlan;
 use crate::leftctx;
 use crate::privacy_gate;
 use shanjie_win_proto::Out;
@@ -28,6 +29,8 @@ pub type CompSlot = RefCell<Option<Comp>>;
 
 /// The flags of a request made outside a key handler: write access, run at once if the host allows, else later.
 pub const ASYNC_WRITE: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_ASYNCDONTCARE.0 | TF_ES_READWRITE.0);
+/// Read-only asynchronous edit session (`OnLayoutChange` anchor re-query after `TF_E_NOLAYOUT`).
+pub const ASYNC_READ: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_ASYNCDONTCARE.0 | TF_ES_READ.0);
 /// `OnKeyDown`: the host must grant the write lock now or refuse.
 pub const SYNC_WRITE: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_CONTEXT_EDIT_CONTEXT_FLAGS(TF_ES_SYNC.0 | TF_ES_READWRITE.0);
 /// Read-only synchronous edit session (e.g. empty-composition cursor rectangle capture for `modehint`).
@@ -360,7 +363,7 @@ pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut 
 /// with the underline + active-span highlight and the caret; nothing at all with a composition open empties the range first and then ends it.
 /// A composition that stays in `slot` when this fails is ended by the caller.
 #[allow(clippy::too_many_arguments)]
-pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<()> {
+pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, plan: DocEditPlan, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<()> {
     if !out.commit.is_empty() {
         let open = slot.borrow_mut().take();
         let text: Cow<'_, [u16]> = if spacing_on {
@@ -397,6 +400,9 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
     }
     if !out.preedit.is_empty() {
         let existing = slot.borrow().clone();
+        // Defensive invariant: a newly started composition (`existing.is_none()`, including partial commit)
+        // must always write text, attributes, and caret regardless of caller plan.
+        let plan = if existing.is_none() { DocEditPlan::ALL } else { plan };
         let c = match existing {
             Some(c) => c,
             None => {
@@ -405,12 +411,20 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
                 c
             }
         };
-        // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
-        unsafe {
-            let range = c.composition.GetRange()?;
-            range.SetText(ec, 0, &out.preedit)?;
-            apply_attrs(ec, ctx, &range, atoms, out)?;
-            caret_at(ec, ctx, &range, out.cursor_utf16)?;
+        if plan.set_text || plan.set_attrs || plan.set_caret {
+            // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
+            unsafe {
+                let range = c.composition.GetRange()?;
+                if plan.set_text {
+                    range.SetText(ec, 0, &out.preedit)?;
+                }
+                if plan.set_attrs {
+                    apply_attrs(ec, ctx, &range, atoms, out)?;
+                }
+                if plan.set_caret {
+                    caret_at(ec, ctx, &range, out.cursor_utf16)?;
+                }
+            }
         }
     } else {
         let open = slot.borrow_mut().take();
