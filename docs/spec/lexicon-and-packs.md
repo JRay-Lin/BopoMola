@@ -19,8 +19,8 @@
 | 資訊與 AI 詞包 | `it-add.tsv` | `it` | `tools/build_it_pack.py` | 當作沒有這個詞包 |
 | 迷因與實況用語詞包 | `meme-add.tsv` | `meme` | `tools/build_meme_pack.py` | 當作沒有這個詞包 |
 | 美妝與保養詞包 | `beauty-add.tsv` | `beauty` | `tools/build_meme_pack.py --pack beauty` | 當作沒有這個詞包 |
-| 醫學與藥品詞包 | `medical-add.tsv` | `medical` | 還沒有（位元、載入路徑與 App 開關已有，詞包檔隨詞包資料進來；沒有檔時當作沒有這個詞包） | 當作沒有這個詞包 |
-| 法律與法規詞包 | `legal-add.tsv` | `legal` | 還沒有（同上） | 當作沒有這個詞包 |
+| 醫學與藥品詞包 | `medical-add.tsv`（另有加分表 `medical-boost.tsv`） | `medical` | `tools/build_meme_pack.py --pack medical` | 當作沒有這個詞包 |
+| 法律與法規詞包 | `legal-add.tsv` | `legal` | 還沒有（位元、載入路徑已有，詞包檔隨詞包資料進來；沒有檔時當作沒有這個詞包） | 當作沒有這個詞包 |
 
 - `variant-order.tsv`（異體排序表）也在載入時讀，缺檔或有一行不成立都是載入失敗；它的格式與規則在 `docs/spec/decoder.md`，這份不重複。
 - `rerank-protect.tsv`（重排保護詞，§2.12）不是詞庫的一層，不加詞、不改分數：上表各層合併之後才讀，缺檔或有一列不成立都是載入失敗。

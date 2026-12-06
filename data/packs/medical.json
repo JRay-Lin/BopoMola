@@ -59,6 +59,35 @@
    "tree_sha256": "bf116e7c23e0a3d0db31bc1602311c6f8315f428e68e12ba5ee5cda2d30f4f11"
   }
  },
+ "downloads": [
+  {
+   "bytes": 10109015,
+   "dataset": "衛生福利部食品藥物管理署 全部藥品許可證資料集 (data.fda.gov.tw export 36)",
+   "fetched": "2026-12-05",
+   "file": "tfda-36.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "592a7300d978601f12962d1c90d9fb438c8a80ec8baab848467ec3b8b8f78f1e",
+   "url": "https://data.fda.gov.tw/data/opendata/export/36/csv"
+  },
+  {
+   "bytes": 67802,
+   "dataset": "國家教育研究院 兩岸對照名詞－醫學學術名詞 (data.gov.tw dataset 15314)",
+   "fetched": "2026-12-05",
+   "file": "naer-15314.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "242feb13d93913ebecccccf43ab0340dd5f75ed4c6d8e4044e16db60f85d54e9",
+   "url": "https://opendata.naer.edu.tw/學術名詞/國家教育研究院-兩岸對照名詞-醫學學術名詞.csv"
+  },
+  {
+   "bytes": 80836,
+   "dataset": "國家教育研究院 兩岸對照名詞－中醫學術名詞 (data.gov.tw dataset 15269)",
+   "fetched": "2026-12-05",
+   "file": "naer-15269.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "0602034b1f6b28d2966592a3c023eb70101254632c32b1cef663cf2cac889de0",
+   "url": "https://opendata.naer.edu.tw/學術名詞/國家教育研究院-兩岸對照名詞-中醫學術名詞.csv"
+  }
+ ],
  "dropped_unreadable": 9,
  "examples_missing": [],
  "exclude": {

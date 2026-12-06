@@ -1146,6 +1146,26 @@ final class ShellTests: XCTestCase {
         XCTAssertNotEqual(c.client.marked, "普納藥針", "off: the base lexicon cannot spell the word")
     }
 
+    /// docs/spec/decoder.md §4.8, lexicon-and-packs.md §4.4: the bundled medical-boost.tsv is read only with the pack on. Rerank held, so the marked text is the n-gram's first candidate:
+    /// 新鈔 with the pack off, 心超 with it on (the boost row), 新鈔 again when it is switched off.
+    func testMedicalPackLoadsItsBoostTableOnlyWhenOn() throws {
+        try TestData.addBundledPack(to: resources, itPack: false, beautyPack: false, memePack: false, medicalPack: true)
+        let medical = MemoryMedicalPackStore()
+        let shell = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), medical: medical)
+        let typed = { () -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.medicalBoostKeys)
+            return c.client.marked
+        }
+        XCTAssertEqual(typed(), "新鈔", "off: the boost table is not read")
+        shell.setMedicalPack(true)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packMedical, CoreEngine.packMedical)
+        XCTAssertEqual(typed(), "心超", "on: the bundled boost row puts 心超 first")
+        shell.setMedicalPack(false)
+        XCTAssertEqual(typed(), "新鈔", "off again")
+    }
+
     /// docs/spec/lexicon-and-packs.md §4.2: the switch writes the preference, the mask and the typed result follow, and a new shell built on the same store (a restart) starts with it.
     func testMedicalPackSwitchIsStoredAndSurvivesARestart() throws {
         let packs = resources.appendingPathComponent("packs")
