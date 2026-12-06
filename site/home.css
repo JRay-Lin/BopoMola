@@ -320,21 +320,21 @@ kbd {
   color: var(--seal-hover);
 }
 
-@media (max-width: 390px) {
-  .site-nav {
-    gap: 10px;
-  }
-  .site-nav a {
-    font-size: 13px;
-  }
-}
-
-@media (max-width: 350px) {
+@media (max-width: 420px) {
   .site-nav {
     gap: 8px;
   }
   .site-nav a {
     font-size: 12.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .site-nav {
+    gap: 6px;
+  }
+  .site-nav a {
+    font-size: 12px;
   }
 }
 
