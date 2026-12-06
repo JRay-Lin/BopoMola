@@ -298,7 +298,7 @@ pub(crate) fn test_tri(model: &[u8], d: f64, ctxs: &[((u32, u32), u64, &[(u32, u
 
 /// A previous word as the probability function needs it: its vocabulary id (for the class term) and its
 /// bigram context row, if it has one.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Ctx {
     id: Option<u32>,
     idx: Option<usize>,
