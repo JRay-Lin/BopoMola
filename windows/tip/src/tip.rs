@@ -497,15 +497,18 @@ pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, ha
 }
 
 /// Pure decision for `ITfCompartmentEventSink::OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)` (WIN-SHIFT-TOGGLE §2.1).
+/// Never calls `ITfCompartment::SetValue` re-entrantly inside `OnChange`; S0 idle English mode keeps
+/// `OPENCLOSE = 0` in lockstep with `ascii_dims`, so `Ctrl+Space` flips `0 <-> 1` natively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenCloseAction {
-    /// `1 -> 0` while idle with `focused_dim()` in `ascii_dims`: remove `dim`, reopen `OPENCLOSE = 1`,
-    /// show `「中」` hint, and sync taskbar icon to Chinese (1-press return from English).
-    ReconcileToChinese,
-    /// `0 -> 1` while idle: clear stale `ascii_dims` entry on `focused_dim()` and sync taskbar icon.
-    ClearAsciiDimAndSyncIcon,
-    /// Any other transition (e.g. `1 -> 0` when not in `ascii_dims`, or while composing): never call
-    /// `SYNC_WRITE` inside `OnChange`; only sync the taskbar icon.
+    /// `0 -> 1` while idle (no active composition / pending key): clear `ascii_dims` on `focused_dim()`,
+    /// show `「中」` hint, and sync taskbar icon to Chinese.
+    SyncChineseIdle,
+    /// `1 -> 0` while idle (no active composition / pending key): add `focused_dim()` to `ascii_dims`,
+    /// show `「英」` hint, and sync taskbar icon to English.
+    SyncEnglishIdle,
+    /// While composing or `PendingKey` is in flight: never call `SYNC_WRITE` inside `OnChange`;
+    /// only sync the taskbar icon.
     SyncIconOnly,
 }
 
@@ -513,14 +516,13 @@ pub(crate) fn decide_openclose_change(
     open: bool,
     composing: bool,
     has_pending_key: bool,
-    focused_in_ascii_dims: bool,
 ) -> OpenCloseAction {
-    if !open && !composing && !has_pending_key && focused_in_ascii_dims {
-        OpenCloseAction::ReconcileToChinese
-    } else if open && !composing {
-        OpenCloseAction::ClearAsciiDimAndSyncIcon
-    } else {
+    if composing || has_pending_key {
         OpenCloseAction::SyncIconOnly
+    } else if open {
+        OpenCloseAction::SyncChineseIdle
+    } else {
+        OpenCloseAction::SyncEnglishIdle
     }
 }
 
@@ -564,7 +566,18 @@ pub(crate) fn run_toggle_doc_english_mode<P: ToggleDocModePort>(port: &mut P) {
             let _ = port.toggle_ascii_dim();
             return;
         }
+        // If SYNC_WRITE ended composition (e.g. Eten/abbreviation committed before entering English),
+        // close OPENCLOSE now so Ctrl+Space sees OC=0 and returns to Chinese in a single press.
+        if new_on && !port.has_comp() {
+            port.set_keyboard_open(false);
+        }
     } else {
+        // S0 idle: keep GUID_COMPARTMENT_KEYBOARD_OPENCLOSE in lockstep with ascii_dims (OC=0 for
+        // English, OC=1 for Chinese) so Ctrl+Space flips 0 -> 1 natively with zero re-entrant
+        // SetValue inside ITfCompartmentEventSink::OnChange.
+        if new_on {
+            port.set_keyboard_open(false);
+        }
         port.sync_read_show_hint(new_on);
     }
     port.on_toggle_shown();
@@ -675,6 +688,9 @@ pub struct TextService {
     openclose_cookie: Cell<Option<u32>>,
     /// Re-entrancy guard set while programmatic `OPENCLOSE` writes run (`set_open_val`).
     reconciling_openclose: Cell<bool>,
+    /// Last `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` state observed or written by this instance
+    /// (belt-and-suspenders reconciliation if an external `Ctrl+Space` transition arrives before `OnChange`).
+    last_openclose: Cell<bool>,
     /// `TfGuidAtom` of the composition's dashed underline attribute (`DISPLAY_ATTR_COMPOSING`).
     atom: Cell<u32>,
     /// `TfGuidAtom` of the active word/span or English-run highlight attribute (`DISPLAY_ATTR_ACTIVE`).
@@ -900,6 +916,7 @@ impl TextService {
             openclose_source: RefCell::new(None),
             openclose_cookie: Cell::new(None),
             reconciling_openclose: Cell::new(false),
+            last_openclose: Cell::new(true),
             atom: Cell::new(0),
             atom_active: Cell::new(0),
             comp: RefCell::new(None),
@@ -1929,6 +1946,7 @@ impl TextService_Impl {
         if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), client::has_pending_key()) {
             return;
         }
+        let _ = self.sync_observed_openclose();
         struct RealToggleDocPort<'a> {
             svc: &'a TextService_Impl,
             dim: &'a ITfDocumentMgr,
@@ -2173,13 +2191,47 @@ impl TextService_Impl {
                 let _ = c.SetValue(tid, &VARIANT::from(if open { 1i32 } else { 0i32 }));
             }
         }
+        self.last_openclose.set(open);
         was_closed
     }
 
+    /// Reads `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and reconciles `ascii_dims` + taskbar icon
+    /// if the compartment changed externally (e.g. `Ctrl+Space`) without a prior `OnChange` call.
+    fn sync_observed_openclose(&self) -> bool {
+        let open = self.keyboard_open();
+        let prev = self.last_openclose.replace(open);
+        if open != prev && self.comp.borrow().is_none() && !client::has_pending_key() {
+            if let Some(d) = self.focused_dim() {
+                if open {
+                    let _ = self.remove_ascii_dim(&d);
+                } else {
+                    self.add_ascii_dim(&d);
+                }
+            }
+            self.sync_langbar_icon(false);
+        }
+        open
+    }
+
+    /// After a composition finishes, if the focused document is still in `ascii_dims` (user toggled
+    /// English mid-composition and then committed), close `OPENCLOSE` so `OC` stays in lockstep
+    /// with `ascii_dims` while idle.
+    fn sync_openclose_if_idle_ascii(&self) {
+        if !self.active.get() || self.comp.borrow().is_some() || client::has_pending_key() {
+            return;
+        }
+        if self.keyboard_open() && self.focused_dim().is_some_and(|d| self.is_ascii_dim(&d)) {
+            if let Some(mgr) = self.thread_mgr.borrow().clone() {
+                let _ = self.set_open_val(&mgr, self.tid.get(), false);
+            }
+        }
+    }
+
     /// On a focus change to this thread or to a document: the first time a document manager gets focus, open the keyboard (see
-    /// `set_open_val`); later visits keep whatever state it has (the open state follows the window, as Microsoft Zhuyin's does, W0).
+    /// `set_open_val`); when switching between two previously-seen documents on the same thread, restore that document's
+    /// `ascii_dims` state into `OPENCLOSE` so per-document English/Chinese mode stays in lockstep with `Ctrl+Space`.
     /// `dim` None means "the thread's current focus".
-    fn open_if_new(&self, dim: Option<&ITfDocumentMgr>) {
+    fn open_if_new(&self, dim: Option<&ITfDocumentMgr>, sync_existing_doc: bool) {
         if !self.active.get() {
             return;
         }
@@ -2195,6 +2247,13 @@ impl TextService_Impl {
             self.seen_dims.borrow_mut().push(d);
             if self.set_open_val(&m, self.tid.get(), true) {
                 timing::diag(timing::EV_REOPENED);
+            }
+        } else if sync_existing_doc {
+            let want_open = !self.is_ascii_dim(&d);
+            if self.keyboard_open() != want_open {
+                let _ = self.set_open_val(&m, self.tid.get(), want_open);
+            } else {
+                self.last_openclose.set(want_open);
             }
         }
     }
@@ -2333,10 +2392,22 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?;
-        if !self.keyboard_open() {
-            self.last_char_kind.set(LastCharKind::Unknown);
+        let open = self.sync_observed_openclose();
+        if !open {
             if Self::context_usable(ctx) {
-                self.maybe_show_passthrough_idle_hint(ctx, vk, read_mods(), true);
+                let mods = read_mods();
+                if self.cjk_spacing_active()
+                    && self.last_char_kind.get() == LastCharKind::Han
+                    && cjk_spacing::strict_ascii_alnum(vk, mods).is_some()
+                {
+                    // SAFETY: no preconditions.
+                    timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                    return Ok(true);
+                }
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
+            } else {
+                self.last_char_kind.set(LastCharKind::Unknown);
             }
             timing::diag(timing::EV_TEST_CLOSED);
             return Ok(false);
@@ -2465,21 +2536,30 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?.clone();
-        if !self.keyboard_open() {
-            self.last_char_kind.set(LastCharKind::Unknown);
-            if Self::context_usable(&ctx) {
-                self.maybe_show_passthrough_idle_hint(&ctx, vk, read_mods(), true);
+        let open = self.sync_observed_openclose();
+        let mods = read_mods();
+        if !open {
+            if !Self::context_usable(&ctx) {
+                self.last_char_kind.set(LastCharKind::Unknown);
+                timing::diag(timing::EV_KD_CLOSED);
+                return Ok(false);
             }
-            timing::diag(timing::EV_KD_CLOSED);
-            return Ok(false);
+            if !(self.cjk_spacing_active()
+                && self.last_char_kind.get() == LastCharKind::Han
+                && cjk_spacing::strict_ascii_alnum(vk, mods).is_some())
+            {
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
+                timing::diag(timing::EV_KD_CLOSED);
+                return Ok(false);
+            }
         }
         if !Self::context_usable(&ctx) {
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_KD_CONTEXT);
             return Ok(false);
         }
-        let mods = read_mods();
-        let ascii_mode = self.is_ascii_mode(&ctx);
+        let ascii_mode = !open || self.is_ascii_mode(&ctx);
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
@@ -2611,8 +2691,12 @@ impl TextService_Impl {
                 let comp_open = self.comp.borrow().is_some();
                 self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                 self.poll_sync();
+                if !comp_open {
+                    self.sync_openclose_if_idle_ascii();
+                }
             } else if o.eaten {
                 self.poll_ended();
+                self.sync_openclose_if_idle_ascii();
             }
             return Ok(o.eaten);
         }
@@ -2881,9 +2965,13 @@ impl TextService_Impl {
             let comp_open = granted.is_ok() && self.comp.borrow().is_some();
             self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
             self.poll_sync();
+            if !comp_open {
+                self.sync_openclose_if_idle_ascii();
+            }
         } else if o.eaten {
             // The composition was ended because the host was out of reach (§5.6).
             self.poll_ended();
+            self.sync_openclose_if_idle_ascii();
         }
         Ok(o.eaten && granted.is_ok())
     }
@@ -3167,8 +3255,12 @@ impl TextService_Impl {
                     let comp_open = granted.is_ok() && self.comp.borrow().is_some();
                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                     self.poll_sync();
+                    if !comp_open {
+                        self.sync_openclose_if_idle_ascii();
+                    }
                 } else if o.eaten {
                     self.poll_ended();
+                    self.sync_openclose_if_idle_ascii();
                 }
             },
             || {
@@ -3316,9 +3408,15 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             self.last_field_sensitive.set(false);
             modehint::hide();
             self.end_own_composition();
+            let _ = self.sync_observed_openclose();
             if let Ok(d) = pdimfocus.ok() {
+                let switched_doc = self
+                    .last_focus_dim
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|prev| !same_com_identity(prev, d));
                 *self.last_focus_dim.borrow_mut() = Some(d.clone());
-                self.open_if_new(Some(d));
+                self.open_if_new(Some(d), switched_doc);
             }
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
@@ -3355,7 +3453,8 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                     *self.last_focus_dim.borrow_mut() = Some(d);
                 }
             }
-            self.open_if_new(None);
+            self.open_if_new(None, false);
+            let _ = self.sync_observed_openclose();
             if self.active.get() && self.comp.borrow().is_none() {
                 let pending_ctx = self.pending_ctx.borrow_mut().take();
                 let release_ctx = pending_ctx.as_ref().map(ctx_id);
@@ -3399,17 +3498,14 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                 return Ok(());
             }
             let open = self.keyboard_open();
+            self.last_openclose.set(open);
             let composing = self.comp.borrow().is_some();
             let has_pending_key = client::has_pending_key();
             let dim = self.focused_dim();
-            let focused_in_ascii_dims = dim.as_ref().is_some_and(|d| self.is_ascii_dim(d));
-            match decide_openclose_change(open, composing, has_pending_key, focused_in_ascii_dims) {
-                OpenCloseAction::ReconcileToChinese => {
+            match decide_openclose_change(open, composing, has_pending_key) {
+                OpenCloseAction::SyncChineseIdle => {
                     if let Some(d) = dim {
                         let _ = self.remove_ascii_dim(&d);
-                        if let Some(mgr) = self.thread_mgr.borrow().clone() {
-                            let _ = self.set_open_val(&mgr, self.tid.get(), true);
-                        }
                         // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
                         if let Ok(ctx) = unsafe { d.GetTop() } {
                             if Self::context_usable(&ctx) {
@@ -3420,10 +3516,17 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                     self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                     self.sync_langbar_icon(false);
                 }
-                OpenCloseAction::ClearAsciiDimAndSyncIcon => {
+                OpenCloseAction::SyncEnglishIdle => {
                     if let Some(d) = dim {
-                        let _ = self.remove_ascii_dim(&d);
+                        self.add_ascii_dim(&d);
+                        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+                        if let Ok(ctx) = unsafe { d.GetTop() } {
+                            if Self::context_usable(&ctx) {
+                                self.show_idle_mode_hint(&ctx, true);
+                            }
+                        }
                     }
+                    self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                     self.sync_langbar_icon(false);
                 }
                 OpenCloseAction::SyncIconOnly => {
@@ -4171,18 +4274,15 @@ mod tests {
 
     #[test]
     fn openclose_change_decision_covers_bidirectional_ctrl_space_rules() {
-        // 1 -> 0 while idle and focused doc is in ascii_dims: reconcile back to Chinese in 1 press.
-        assert_eq!(decide_openclose_change(false, false, false, true), OpenCloseAction::ReconcileToChinese);
-        // 1 -> 0 while idle and focused doc is NOT in ascii_dims: stay closed (English), sync icon only.
-        assert_eq!(decide_openclose_change(false, false, false, false), OpenCloseAction::SyncIconOnly);
-        // 1 -> 0 while composing or PendingKey: never SYNC_WRITE / reconcile in OnChange; sync icon only.
-        assert_eq!(decide_openclose_change(false, true, false, true), OpenCloseAction::SyncIconOnly);
-        assert_eq!(decide_openclose_change(false, false, true, true), OpenCloseAction::SyncIconOnly);
-        // 0 -> 1 while idle: clear stale ascii_dims on focused doc and sync icon.
-        assert_eq!(decide_openclose_change(true, false, false, true), OpenCloseAction::ClearAsciiDimAndSyncIcon);
-        assert_eq!(decide_openclose_change(true, false, false, false), OpenCloseAction::ClearAsciiDimAndSyncIcon);
-        // 0 -> 1 while composing: sync icon only.
-        assert_eq!(decide_openclose_change(true, true, false, true), OpenCloseAction::SyncIconOnly);
+        // 0 -> 1 while idle: clear ascii_dims, show 「中」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(true, false, false), OpenCloseAction::SyncChineseIdle);
+        // 1 -> 0 while idle: add ascii_dims, show 「英」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(false, false, false), OpenCloseAction::SyncEnglishIdle);
+        // While composing or PendingKey: never SYNC_WRITE or touch ascii_dims in OnChange; sync icon only.
+        assert_eq!(decide_openclose_change(false, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(false, false, true), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, false, true), OpenCloseAction::SyncIconOnly);
     }
 
     struct MockToggleDocPort {
@@ -4309,6 +4409,45 @@ mod tests {
         assert_eq!(p_open_refused.set_ascii_calls, vec![true]);
         assert_eq!(p_open_refused.toggle_shown_calls, 0);
         assert_eq!(p_open_refused.sync_icon_calls, 0);
+
+        // 5. S0 idle Chinese -> English via Shift / taskbar: sets BOTH in_ascii_dim=true AND keyboard_open=false
+        // so a single subsequent Ctrl+Space flips 0 -> 1 back to Chinese natively (zero re-entrant SetValue).
+        let mut p_idle_to_en = MockToggleDocPort {
+            keyboard_open: true,
+            in_ascii_dim: false,
+            has_comp: false,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_idle_to_en);
+        assert!(!p_idle_to_en.keyboard_open, "S0 idle EN must close OPENCLOSE=0 for native Ctrl+Space parity");
+        assert!(p_idle_to_en.in_ascii_dim);
+        assert!(p_idle_to_en.set_ascii_calls.is_empty());
+        assert_eq!(p_idle_to_en.hints_shown, vec![true]);
+        assert_eq!(p_idle_to_en.toggle_shown_calls, 1);
+        assert_eq!(p_idle_to_en.sync_icon_calls, 1);
+
+        // 6. S2 composing Chinese -> English: keeps keyboard_open=true while composition stays open so TSF
+        // continues delivering keys into the composition.
+        let mut p_comp_to_en = MockToggleDocPort {
+            keyboard_open: true,
+            in_ascii_dim: false,
+            has_comp: true,
+            sync_write_ok: true,
+            hints_shown: Vec::new(),
+            set_ascii_calls: Vec::new(),
+            toggle_shown_calls: 0,
+            sync_icon_calls: 0,
+        };
+        run_toggle_doc_english_mode(&mut p_comp_to_en);
+        assert!(p_comp_to_en.keyboard_open, "mid-comp EN must keep OPENCLOSE=1 while composing");
+        assert!(p_comp_to_en.in_ascii_dim);
+        assert_eq!(p_comp_to_en.set_ascii_calls, vec![true]);
+        assert_eq!(p_comp_to_en.toggle_shown_calls, 1);
+        assert_eq!(p_comp_to_en.sync_icon_calls, 1);
     }
 
     #[test]

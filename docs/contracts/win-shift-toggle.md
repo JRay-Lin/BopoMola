@@ -71,24 +71,23 @@ comp.is_some()？"}
 顯示朱紅「中／英」並同步圖示"]
 ```
 
-上圖涵蓋 `REOPEN` 閒置與組字中兩條路徑，確保 TIP 與 host `core::Engine.ascii` 不會分歧。當系統 `Ctrl+Space` 變更 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 觸發 `ITfCompartmentEventSink::OnChange`（且 `!reconciling_openclose`）時，雙向規則如下：
+上圖涵蓋 `REOPEN` 閒置與組字中兩條路徑，確保 TIP 與 host `core::Engine.ascii` 不會分歧。實作上 S0 閒置切英時同步設定 `OPENCLOSE = 0`（組字中維持 `OPENCLOSE = 1` 以繼續收鍵，組字結束後若仍在 `ascii_dims` 則同步收成 `OPENCLOSE = 0`；同執行緒換文件焦點時依目標文件 `ascii_dims` 同步 `OPENCLOSE`），讓 `Ctrl+Space` 直接在 `0 <-> 1` 之間原生切換、絕不在 `OnChange` 內重入呼叫 `SetValue`（並以 `last_openclose` 追蹤防漏檢）。當系統 `Ctrl+Space` 變更 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 觸發 `ITfCompartmentEventSink::OnChange`（且 `!reconciling_openclose`）時，雙向規則如下：
 
 | `OnChange(OPENCLOSE)` 方向 | 條件 | 動作 |
 |---|---|---|
-| `1 -> 0`（系統關閉鍵盤） | 閒置（`comp.is_none()` 且 `!has_pending_key`）且 `focused_dim()` 原在 `ascii_dims` 中 | 視為使用者欲自英文切回中文：移除 `focused_dim()` 的 `ascii_dims`、在 `reconciling_openclose` 守衛下設 `OPENCLOSE=1`、`SYNC_READ` 顯示朱紅「中」、呼叫 `sync_langbar_icon(false)`（一次即回中文） |
-| `1 -> 0`（系統關閉鍵盤） | `focused_dim()` 不在 `ascii_dims`，或正在組字中（`comp.is_some()`） | 不於 `OnChange` 內呼叫 `SYNC_WRITE`；維持 `OPENCLOSE=0`，呼叫 `sync_langbar_icon(false)` 使圖示立即反映為「英」 |
-| `0 -> 1`（系統重開鍵盤） | 閒置（`comp.is_none()`） | 移除 `focused_dim()` 的 `ascii_dims`（避免同執行緒跨文件 A／B 切換後殘留 `ad(A)=1` 導致須按兩次 `Ctrl+Space`），呼叫 `sync_langbar_icon(false)` 使圖示立即反映為「解」 |
-| `0 -> 1`（系統重開鍵盤） | 組字中（`comp.is_some()`） | 不於 `OnChange` 內呼叫 `SYNC_WRITE`；僅呼叫 `sync_langbar_icon(false)` |
+| `1 -> 0`（系統關閉鍵盤） | 閒置（`comp.is_none()` 且 `!has_pending_key`） | 加入 `focused_dim()` 至 `ascii_dims`、`SYNC_READ` 顯示朱紅「英」、呼叫 `sync_langbar_icon(false)`（絕不於 `OnChange` 內重入 `SetValue`） |
+| `0 -> 1`（系統重開鍵盤） | 閒置（`comp.is_none()` 且 `!has_pending_key`） | 移除 `focused_dim()` 的 `ascii_dims`、`SYNC_READ` 顯示朱紅「中」、呼叫 `sync_langbar_icon(false)`（單按 Shift／工作列點英後按一次 `Ctrl+Space` 即原生回中文） |
+| 任一方向 | 組字中（`comp.is_some()`）或 `has_pending_key` | 不於 `OnChange` 內呼叫 `SYNC_WRITE`；僅呼叫 `sync_langbar_icon(false)` |
 
 | 起始狀態 | 操作 1 | 結果與圖示 | 操作 2 | 結果與圖示 |
 |---|---|---|---|---|
-| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=1, ad=1`、「英」） | 單按 Shift | 中文（`OC=1, ad=0`、「解」） |
-| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=1, ad=1`、「英」） | 點工作列「英」 | 中文（`OC=1, ad=0`、「解」） |
-| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=1, ad=1`、「英」） | `Ctrl+Space`（S0 閒置） | 中文（`OC=1, ad=0`、「解」，`1 -> 0` 調和） |
-| 中文（`OC=1, ad=0`） | 點工作列「解」 | 英文（`OC=1, ad=1`、「英」） | 單按 Shift（開啟） | 中文（`OC=1, ad=0`、「解」） |
-| 中文（`OC=1, ad=0`） | `Ctrl+Space` | 英文（`OC=0, ad=0`、「英」） | 單按 Shift（開啟） | 中文（`OC=1, ad=0`、「解」，`REOPEN`） |
-| 中文（`OC=1, ad=0`） | `Ctrl+Space` | 英文（`OC=0, ad=0`、「英」） | 點工作列「英」 | 中文（`OC=1, ad=0`、「解」，`REOPEN`） |
-| 文件 A 曾切英（`ad(A)=1`）、於文件 B 按 `Ctrl+Space`（`OC=0`） | 切回文件 A（`OC=0, ad(A)=1`、「英」） | 英文（「英」） | `Ctrl+Space`（`0 -> 1`） | 中文（`OC=1, ad(A)=0`、「解」，`0 -> 1` 清除 `ad(A)`） |
+| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=0, ad=1`、「英」） | 單按 Shift | 中文（`OC=1, ad=0`、「解」） |
+| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=0, ad=1`、「英」） | 點工作列「英」 | 中文（`OC=1, ad=0`、「解」） |
+| 中文（`OC=1, ad=0`） | 單按 Shift（開啟） | 英文（`OC=0, ad=1`、「英」） | `Ctrl+Space`（S0 閒置） | 中文（`OC=1, ad=0`、「解」，原生 `0 -> 1`） |
+| 中文（`OC=1, ad=0`） | 點工作列「解」 | 英文（`OC=0, ad=1`、「英」） | 單按 Shift（開啟） | 中文（`OC=1, ad=0`、「解」） |
+| 中文（`OC=1, ad=0`） | `Ctrl+Space` | 英文（`OC=0, ad=1`、「英」） | 單按 Shift（開啟） | 中文（`OC=1, ad=0`、「解」，`REOPEN`） |
+| 中文（`OC=1, ad=0`） | `Ctrl+Space` | 英文（`OC=0, ad=1`、「英」） | 點工作列「英」 | 中文（`OC=1, ad=0`、「解」，`REOPEN`） |
+| 文件 A 曾切英（`ad(A)=1`）、於文件 B 中文（`OC=1, ad(B)=0`） | 切回文件 A（`OnSetFocus` 同步 `OC=0`） | 英文（`OC=0, ad(A)=1`、「英」） | `Ctrl+Space`（`0 -> 1`） | 中文（`OC=1, ad(A)=0`、「解」，清除 `ad(A)`） |
 | 組字中已切英（`OC=1, ad=1, engine.ascii=true`） | `Ctrl+Space`（`1 -> 0`） | `OC=0, ad=1`、「英」 | 單按 Shift 或點工作列「英」 | `REOPEN` 送 `T_SET_ASCII(false)` 並回中文（`OC=1, ad=0, engine.ascii=false`、「解」）；若 `SYNC_WRITE` 遭拒則回滾 `OC=0, ad=1` |
 
 ### 2.2 各組字狀態行為對照（對齊 `docs/spec/windows-tip.md` §4.6 微軟注音實測）
