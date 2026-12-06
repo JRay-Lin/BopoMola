@@ -324,6 +324,7 @@ figure.shot figcaption strong { color: var(--ink); }
 
 /* 基準測試頁「和其他注音輸入法比」的長條圖：顏色與 SVG 內文字跟隨深淺色 */
 .cmp-wrap { max-width: 760px; margin: 12px 0 0; }
+.cmp-wrap + .cmp-wrap { margin-top: 16px; }
 .cmp-chart { width: 100%; height: auto; display: block; }
 .cmp-chart .grid { stroke: var(--line); stroke-width: 1; }
 .cmp-chart text { fill: var(--ink-2); font: 12px var(--sans); }
