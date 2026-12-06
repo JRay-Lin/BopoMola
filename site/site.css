@@ -112,15 +112,16 @@ kbd { font: 14px var(--mono); padding: 0 6px; border: 1px solid var(--line); bor
   .site-nav .in > a:not(.home):not(.dl) { order: 2; font-size: 14px; }
 }
 @media (max-width: 480px) {
-  .site-nav .in { gap: 6px 12px; }
+  .site-nav .in { gap: 6px 8px; }
+  .site-nav .in > a:not(.home):not(.dl) { font-size: 12.5px; }
   .site-nav .brand-en { display: none; }
   .site-nav .end { gap: 6px; }
   .theme-opt { padding: 3px 6px; font-size: 11px; }
   .site-nav .btn { padding: 2px 10px; font-size: 13px; }
 }
 @media (max-width: 360px) {
-  .site-nav .in { gap: 6px 8px; }
-  .site-nav .in > a:not(.home):not(.dl) { font-size: 12.5px; }
+  .site-nav .in { gap: 6px 6px; }
+  .site-nav .in > a:not(.home):not(.dl) { font-size: 12px; }
 }
 
 /* 按鈕：主＝朱紅底，次＝框線 */
@@ -309,3 +310,14 @@ pre.cite { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sponsor-box-copy .sponsor-box-title { margin: 0 0 4px; font-family: var(--serif); font-weight: 900; font-size: 18px; color: var(--ink); }
 .btn.sponsor { background: var(--seal-soft); border-color: var(--seal); color: var(--ink); font-weight: 600; flex-shrink: 0; }
 .btn.sponsor:hover { background: var(--seal); color: var(--seal-ink); border-color: var(--seal); }
+
+/* 教學截圖卡片（新手教學頁） */
+.shot-grid { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); gap: 16px; align-items: start; margin: 20px 0 0; max-width: 1120px; }
+figure.shot { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-elevated); display: flex; flex-direction: column; gap: 10px; }
+figure.shot.shot-single { max-width: var(--prose-max); margin: 16px 0 0; }
+figure.shot a { display: block; text-decoration: none; }
+figure.shot img { display: block; width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
+figure.shot.shot-mac img { border: 0; background: transparent; }
+figure.shot figcaption { font-size: 14px; line-height: 1.55; color: var(--ink-2); }
+figure.shot figcaption strong { color: var(--ink); }
+@media (max-width: 820px) { .shot-grid { grid-template-columns: 1fr; max-width: var(--prose-max); } }
