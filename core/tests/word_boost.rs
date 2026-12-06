@@ -469,6 +469,12 @@ fn a_pack_table_acts_only_while_its_pack_is_on_and_is_marked_after_word_boost_ts
     let mut e = engine_packs(&dwb.0, Some((&pd2.0, PACK_LEGAL)));
     assert_eq!(e.word_boost_tag(), format!("+wb:{}{}+pb:legal:{}", sha8_of(&wb_text), v_suffix(), sha8_of(l2)));
     assert_ne!(typed(&mut e, READING), WORD);
+    // The bit set but the pack file missing: the pack is not loaded, so its table is not read either (docs/spec/lexicon-and-packs.md §1.1).
+    let pd3 = packs_dir("act3", &[("medical-boost.tsv", &m_table)]);
+    let mut e = engine_packs(&none.0, Some((&pd3.0, PACK_MEDICAL)));
+    assert!(!e.word_boost_loaded(), "a boost table was read for a pack whose -add.tsv is missing");
+    assert_eq!(e.word_boost_tag(), "");
+    assert_eq!(typed(&mut e, READING), typed(&mut plain, READING));
 }
 
 /// A pack table breaks the load (`LoadFailed`, the C ABI's 3) naming its own file and line: the rules of `word-boost.tsv`, a layer other than `base`, and a (reading, word)

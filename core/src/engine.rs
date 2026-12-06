@@ -1773,7 +1773,7 @@ fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, 
 }
 
 /// The word-boost tables of an engine (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §2.13): `word-boost.tsv` of `data_dir` (`load_word_boost`;
-/// `reuse` as there) and, for each pack of `packs`' mask in `PACK_FILES` order, `<pack>-boost.tsv` of the packs directory (the pack's name is its file's
+/// `reuse` as there) and, for each pack of `packs`' mask whose `-add.tsv` is in the packs directory, in `PACK_FILES` order, `<pack>-boost.tsv` of the packs directory (the pack's name is its file's
 /// name without `-add.tsv`). A pack table is optional like `word-boost.tsv`; the same format and checks, except that its layer must be `base` and that
 /// no (reading, word) may be in it and in `word-boost.tsv` or an earlier pack table (a parse error naming the pack table's file and line). Returns the
 /// `word-boost.tsv` table alone (what `Shared` keeps) and all the tables as one (what the decoder gets); the two are the same table without a pack table.
@@ -1785,7 +1785,8 @@ pub fn load_word_boosts(data_dir: &Path, packs: Option<(&Path, u32)>, names: boo
     let mut tables: Vec<WordBoost> = Vec::new();
     for (bit, add_file) in PACK_FILES {
         let (name, path) = (add_file.trim_end_matches("-add.tsv"), pdir.join(add_file.replace("-add.tsv", "-boost.tsv")));
-        if mask & bit == 0 {
+        // Only a pack that is loaded: its bit in the mask and its `-add.tsv` present (a missing pack file contributes nothing, docs/spec/lexicon-and-packs.md §1.1).
+        if mask & bit == 0 || !pdir.join(add_file).is_file() {
             continue;
         }
         let text = match read_file(path.clone()) {
