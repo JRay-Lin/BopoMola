@@ -239,6 +239,12 @@ cp data/packs/it-add.tsv data/packs/it-sources.tsv data/packs/it.json "$RES/pack
 cp data/packs/beauty-add.tsv data/packs/beauty-sources.tsv data/packs/beauty.json "$RES/packs/"
 # The meme pack (docs/spec/lexicon-and-packs.md §4.4, §9.3), same arrangement (build inputs meme-allow.tsv, meme-collisions.tsv and meme-extra-readings.tsv stay out). CC BY-SA 4.0: its paragraph is in the attribution file below.
 cp data/packs/meme-add.tsv data/packs/meme-sources.tsv data/packs/meme.json "$RES/packs/"
+# The medical pack (docs/spec/lexicon-and-packs.md §4.4), same arrangement plus the pack's word-boost table medical-boost.tsv (build inputs medical-manual.tsv, medical-exclude.tsv,
+# medical-collisions.tsv and medical-readings.tsv stay out). Off until chosen. Each file is copied when it is in data/packs and skipped when not (a tree that does not carry the pack yet);
+# check-app.sh checks a bundled medical.json against the files, and the attribution paragraph below is appended only with the pack.
+for f in medical-add.tsv medical-boost.tsv medical-sources.tsv medical.json; do
+  if [ -f "data/packs/$f" ]; then cp "data/packs/$f" "$RES/packs/"; fi
+done
 while IFS=$'\t' read -r mf _; do cp -L "data/lm/$mf" "$RES/"; done < data/models.tsv   # -L: the worktree's model may be a symlink; models.tsv is the one list
 cp data/models.tsv "$RES/"
 swift scripts/make-icon.swift "$RES/shanjie.tiff"
@@ -442,6 +448,21 @@ The name-suggestion-index notice (names-add.tsv, source 1), in full:
 
 EOF
 cat LICENSES/name-suggestion-index-BSD-3-Clause.txt >> "$RES/LICENSES/CC-BY-SA-4.0-attribution.txt"
+# The medical pack's paragraph (docs/spec/lexicon-and-packs.md §4.4), after the notices above and only in a bundle that carries the pack: scripts/windows/build-msi.ps1 reads the text between
+# the two lines above and requires the next line to be the one just above, so the Windows installer, which does not bundle this pack, is not touched.
+if [ -f data/packs/medical-add.tsv ]; then
+cat >> "$RES/LICENSES/CC-BY-SA-4.0-attribution.txt" <<'EOF'
+
+packs/medical-add.tsv, packs/medical-boost.tsv, packs/medical-sources.tsv and packs/medical.json: the optional medical and drug-name word pack (words and
+  readings only, no definitions), licensed under CC BY-SA 4.0 like the files in the first paragraph. Sources, listed per word in packs/medical-sources.tsv:
+  (1) the National Academy for Educational Research (國家教育研究院) terminology datasets and (2) the Taiwan Food and Drug Administration
+  (衛生福利部食品藥物管理署) drug permit dataset, both released under the Open Government Data License v1 (政府資料開放授權條款第 1 版,
+  https://data.gov.tw/license ), with the datasets' identifiers, sizes and hashes in packs/medical.json; (3) titles of Chinese Wikipedia articles in medical
+  categories (Wikipedia contributors, CC BY-SA 4.0); (4) word counts from a public Taiwanese web forum (counted only, no original text); (5) a hand-written
+  list by the project (CC0) and candidate strings suggested by language models (strings only).
+  Attribution: 國家教育研究院 and 衛生福利部食品藥物管理署 (Open Government Data License v1), Wikipedia contributors.
+EOF
+fi
 
 # One input mode (docs/spec/macos-shell.md §7); the keyboard layout is chosen in its menu, not by mode.
 MODE="$BUNDLE_ID.zhuyin"

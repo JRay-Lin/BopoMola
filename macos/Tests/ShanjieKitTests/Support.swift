@@ -92,6 +92,10 @@ enum TestData {
     /// The meme selftest word's row, verbatim from data/packs/meme-add.tsv (Selftest.memeWord), so the selftest tests do not depend on the generated file.
     static let memeSelftestRow = "ㄎㄜˇ-ㄧˇ-ㄙㄜˋ-ㄙㄜˋ\t可以色色\t-3.60980192\tmeme\n"
     static let memePackKeys = "au6up ej/3g4"
+    /// The medical pack's one row, a made-up word the base lexicon cannot spell (same score as `memePackRow`, so it is the first candidate only with the pack). A fixture row, so the tests
+    /// do not depend on the generated data/packs/medical-add.tsv (a file the app bundle has when the pack ships; the pack is off until chosen, so no test needs the real one). Typed as `medicalPackKeys`.
+    static let medicalPackRow = "ㄆㄨˇ-ㄋㄚˋ-ㄧㄠˋ-ㄓㄣ\t普納藥針\t-6.60980192\tmedical\n"
+    static let medicalPackKeys = "qj3s84ul45p "
 
     /// Adds Resources/packs/acg-add.tsv (a symlink to the repo's pack) like the app bundle has it. Opt-in: tests
     /// that write their own pack file into `packs` must not get a link through which they would overwrite the repo's.
