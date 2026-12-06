@@ -95,7 +95,7 @@
 }
 </script>
 <script src="/home-init.js"></script>
-<link rel="stylesheet" href="/home.css">
+<link rel="stylesheet" href="/home.css?v=2">
 </head>
 <body>
 <a class="skip-link" href="#main-content">跳到主要內容</a>
@@ -130,60 +130,80 @@
 </header>
 
 <main id="main-content">
-  <!-- Section 1: Clean Single-Column Editorial Hero -->
+  <!-- Section 1: Editorial Hero + Full Intro Video Facade -->
   <section class="hero hero-single" aria-labelledby="hero-heading">
     <div class="container">
-      <div class="hero-single-inner">
-        <div class="hero-mark">
-          <img class="app-icon" src="/assets/shanjie-icon-256.png" alt="善解輸入法 Liquid Glass 圖示" width="64" height="64" decoding="async">
-          <h1 id="hero-heading"><span class="h1-brand">善解輸入法（BopoMola）</span><span class="h1-tagline">打完一整句，不用回頭改同音字</span></h1>
-        </div>
+      <div class="hero-split-grid">
+        <div class="hero-single-inner">
+          <div class="hero-mark">
+            <img class="app-icon" src="/assets/shanjie-icon-256.png" alt="善解輸入法 Liquid Glass 圖示" width="64" height="64" decoding="async">
+            <h1 id="hero-heading"><span class="h1-brand">善解輸入法（BopoMola）</span><span class="h1-tagline">打完一整句，不用回頭改同音字</span></h1>
+          </div>
 
-        <p class="hero-lead lede">原名 shanjie。看游標前文整句解碼，停頓時本機小模型重排前 8 名；除了檢查更新，善解不連網。</p>
+          <p class="hero-lead lede">原名 shanjie。看游標前文整句解碼，停頓時本機小模型重排前 8 名；除了檢查更新，善解不連網。</p>
 
-        <div class="hero-actions">
-          <a class="btn btn-primary btn-lg" href="/install#download">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 3v12"></path>
-              <path d="M7 10l5 5 5-5"></path>
-              <path d="M4 19h16"></path>
-            </svg>
-            <span>下載 v1.0.0</span>
-          </a>
-
-          <a class="btn btn-secondary btn-lg" href="/try">
-            <span>線上試打</span>
-            <span aria-hidden="true">→</span>
-          </a>
-
-          <button type="button" class="brew-pill" data-copy="brew install --cask nanako0129/tap/bopomola" aria-label="複製 macOS Homebrew 安裝指令">
-            <code>brew install --cask nanako0129/tap/bopomola</code>
-            <span class="copy-state" aria-live="polite">
-              <svg class="copy-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" href="/install#download">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12"></path>
+                <path d="M7 10l5 5 5-5"></path>
+                <path d="M4 19h16"></path>
               </svg>
-              <span class="copy-label">複製</span>
-            </span>
-          </button>
+              <span>下載 v1.0.0</span>
+            </a>
+
+            <a class="btn btn-secondary btn-lg" href="/try">
+              <span>線上試打</span>
+              <span aria-hidden="true">→</span>
+            </a>
+
+            <button type="button" class="brew-pill" data-copy="brew install --cask nanako0129/tap/bopomola" aria-label="複製 macOS Homebrew 安裝指令">
+              <code>brew install --cask nanako0129/tap/bopomola</code>
+              <span class="copy-state" aria-live="polite">
+                <svg class="copy-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <span class="copy-label">複製</span>
+              </span>
+            </button>
+          </div>
+
+          <p class="hero-req">macOS 26 以上・Apple 晶片・Windows 10 22H2／11（x64、ARM64）・開源 Apache-2.0・<a class="hero-sponsor-link" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">Patreon 贊助開發</a></p>
+
+          <dl class="hero-metrics" aria-label="v1.0.0 實測關鍵指標">
+            <div class="metric">
+              <dt>開發集整句（聊天）</dt>
+              <dd>95.0%</dd>
+            </div>
+            <div class="metric">
+              <dt>保留集口語・新聞</dt>
+              <dd>90.0%・87.3%</dd>
+            </div>
+            <div class="metric">
+              <dt>每鍵 p95（MBA M1）</dt>
+              <dd>3.8 ms</dd>
+            </div>
+          </dl>
         </div>
 
-        <p class="hero-req">macOS 26 以上・Apple 晶片・Windows 10 22H2／11（x64、ARM64）・開源 Apache-2.0・<a class="hero-sponsor-link" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">Patreon 贊助開發</a></p>
-
-        <dl class="hero-metrics" aria-label="v1.0.0 實測關鍵指標">
-          <div class="metric">
-            <dt>開發集整句（聊天）</dt>
-            <dd>95.0%</dd>
+        <div class="hero-media">
+          <div class="yt-card" data-yt-id="ufH-sukUDU8" data-yt-title="善解輸入法（BopoMola）v1.0.0 完整實機對照介紹影片">
+            <div class="yt-stage">
+              <button type="button" class="yt-trigger" aria-label="播放善解輸入法 v1.0.0 完整實機對照影片（2 分 22 秒，點擊後載入 youtube-nocookie.com 播放器）">
+                <img src="/assets/yt-full-poster.webp" width="1280" height="720" decoding="async" fetchpriority="high" alt="善解輸入法 v1.0.0 完整介紹片縮圖：macOS 注音打成「明天的血亞五點」，善解 v1.0.0 打出「明天的 meeting 改成 1 月 15 日下午 3 點」">
+                <span class="yt-play-btn" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"></path></svg>
+                </span>
+                <span class="yt-duration" aria-hidden="true">2:22 · 4K60</span>
+              </button>
+            </div>
+            <div class="yt-meta">
+              <span><strong>v1.0.0 完整實測</strong>・9 段實機對照・點播放才載入 YouTube</span>
+              <a class="yt-ext" href="https://youtu.be/ufH-sukUDU8" target="_blank" rel="noopener noreferrer">前往 YouTube 觀看 ↗</a>
+            </div>
           </div>
-          <div class="metric">
-            <dt>保留集口語・新聞</dt>
-            <dd>90.0%・87.3%</dd>
-          </div>
-          <div class="metric">
-            <dt>每鍵 p95（MBA M1）</dt>
-            <dd>3.8 ms</dd>
-          </div>
-        </dl>
+        </div>
       </div>
     </div>
   </section>
@@ -822,6 +842,6 @@
   </div>
 </footer>
 
-<script src="/home.js" defer></script>
+<script src="/home.js?v=2" defer></script>
 </body>
 </html>

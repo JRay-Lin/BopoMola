@@ -2277,6 +2277,29 @@
   }
 
   /* =========================================================
+   * 10b. Click-to-Play YouTube Facade (youtube-nocookie.com)
+   * ========================================================= */
+  document.querySelectorAll(".yt-card[data-yt-id]").forEach(function (card) {
+    var ytId = (card.getAttribute("data-yt-id") || "").trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(ytId)) return;
+    var stage = card.querySelector(".yt-stage");
+    var trigger = card.querySelector(".yt-trigger");
+    if (!stage || !trigger) return;
+    trigger.addEventListener("click", function () {
+      var iframe = document.createElement("iframe");
+      iframe.className = "yt-iframe";
+      iframe.src = "https://www.youtube-nocookie.com/embed/" + ytId + "?autoplay=1&rel=0";
+      iframe.title = card.getAttribute("data-yt-title") || "YouTube 影片播放器";
+      iframe.setAttribute("allow", "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share");
+      iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+      iframe.setAttribute("allowfullscreen", "");
+      stage.textContent = "";
+      stage.appendChild(iframe);
+      iframe.focus();
+    });
+  });
+
+  /* =========================================================
    * 11. Initial Boot
    * ========================================================= */
   function applyInitialQueryParams() {
