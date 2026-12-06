@@ -396,3 +396,162 @@ fn a_mixed_word_edge_scores_the_boosted_ordinary_path_and_adds_nothing() {
     let total = e.total_score().unwrap();
     assert!((total - (score1 + MIXED_BONUS)).abs() < 1e-9, "the boosted path plus the bonus, no second boost: {total} vs {score1} + {MIXED_BONUS}");
 }
+
+// ---- pack tables: `<pack>-boost.tsv` (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §4.4), fixtures only ----
+
+/// A new packs directory holding `files` (name, text).
+fn packs_dir(tag: &str, files: &[(&str, &str)]) -> Dir {
+    let d = std::env::temp_dir().join(format!("shanjie-word-boost-packs-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, t) in files {
+        std::fs::write(d.join(f), t).unwrap();
+    }
+    Dir(d)
+}
+fn sha8_of(text: &str) -> String {
+    core::eval::sha256_hex(text.as_bytes())[..8].to_string()
+}
+/// The engine of `dir` with `packs`, the n-gram model, chat, the prediction row off, and the boost at `V`.
+fn engine_packs(dir: &Path, packs: Option<(&Path, u32)>) -> Engine {
+    let mut e = Engine::new_with_packs(dir, Layout::Standard, packs).unwrap();
+    e.load_lm(&lm_file("bigram.sjlm")).unwrap();
+    e.set_profile(Profile::Chat).unwrap();
+    e.set_prediction(false).unwrap();
+    e.set_word_boost(true, V);
+    e
+}
+/// `V` as the tag writes it after the first mark: nothing at the shipped value.
+fn v_suffix() -> String {
+    if V == WORD_BOOST { String::new() } else { format!(":b{V}") }
+}
+
+/// A pack's table acts while its pack is on and not otherwise: with the bit clear the file is not read (so the outputs, the mark and `word_boost_loaded` are those of a
+/// folder without it); with it set the table's word is first. It works with no `word-boost.tsv` at all, and with one it is merged: both tables' words act, the marks
+/// are `+wb:` then `+pb:<pack>:` in `PACK_FILES` order (medical before legal), `:b<V>` on the first.
+#[test]
+fn a_pack_table_acts_only_while_its_pack_is_on_and_is_marked_after_word_boost_tsv() {
+    let (second, second_r) = ("世新", "ㄕˋ ㄒㄧㄣ");
+    let m_table = format!("{WORD}\t{READING}\tbase\tn\n");
+    // The legal table's row only has to be a right row (its mark and the load are what is looked at).
+    let l_table = "醫大\tㄧ ㄉㄚˋ\tbase\tn\n".to_string();
+    let pd = packs_dir("act", &[("medical-add.tsv", ""), ("medical-boost.tsv", &m_table), ("legal-add.tsv", ""), ("legal-boost.tsv", &l_table)]);
+    let none = dir_with("pt-none", None);
+    let mut plain = engine_packs(&none.0, None);
+    assert_ne!(typed(&mut plain, READING), WORD, "premise: without the table the n-gram shows a homophone string");
+    // The bit clear: the file is not read.
+    for mask in [0, PACK_LEGAL, PACK_ACG] {
+        let mut e = engine_packs(&none.0, Some((&pd.0, mask)));
+        let l_on = mask & PACK_LEGAL != 0;
+        assert_eq!(typed(&mut e, READING), typed(&mut plain, READING), "mask {mask}: the medical table was read with its bit clear");
+        assert_eq!(e.word_boost_loaded(), l_on, "mask {mask}");
+        assert_eq!(e.word_boost_tag(), if l_on { format!("+pb:legal:{}{}", sha8_of(&l_table), v_suffix()) } else { String::new() }, "mask {mask}");
+    }
+    // The bit set, no word-boost.tsv: the table acts and is the only mark.
+    let mut m = engine_packs(&none.0, Some((&pd.0, PACK_MEDICAL)));
+    assert!(m.word_boost_loaded());
+    assert_eq!(typed(&mut m, READING), WORD);
+    assert_eq!(m.word_boost_tag(), format!("+pb:medical:{}{}", sha8_of(&m_table), v_suffix()));
+    // `--no-word-boost` switches the pack table off with the rest.
+    m.set_word_boost(false, V);
+    assert_ne!(typed(&mut m, READING), WORD);
+    assert_eq!(m.word_boost_tag(), "");
+    // With a word-boost.tsv: merged, the mark order is wb, then the packs in PACK_FILES order.
+    let wb_text = format!("{second}\t{second_r}\tbase\tn\n");
+    let dwb = dir_with("pt-wb", Some(&wb_text));
+    let l2 = l_table.as_str();
+    let pd2 = packs_dir("act2", &[("medical-add.tsv", ""), ("medical-boost.tsv", &m_table), ("legal-add.tsv", ""), ("legal-boost.tsv", l2)]);
+    let mut e = engine_packs(&dwb.0, Some((&pd2.0, PACK_LEGAL | PACK_MEDICAL)));
+    assert_eq!(e.word_boost_tag(), format!("+wb:{}{}+pb:medical:{}+pb:legal:{}", sha8_of(&wb_text), v_suffix(), sha8_of(&m_table), sha8_of(l2)));
+    assert_eq!(typed(&mut e, READING), WORD, "the pack table's row");
+    assert_eq!(typed(&mut e, second_r), second, "word-boost.tsv's row");
+    // The bit of one pack clear: only the other's table (and word-boost.tsv's) act.
+    let mut e = engine_packs(&dwb.0, Some((&pd2.0, PACK_LEGAL)));
+    assert_eq!(e.word_boost_tag(), format!("+wb:{}{}+pb:legal:{}", sha8_of(&wb_text), v_suffix(), sha8_of(l2)));
+    assert_ne!(typed(&mut e, READING), WORD);
+    // The bit set but the pack file missing: the pack is not loaded, so its table is not read either (docs/spec/lexicon-and-packs.md §1.1).
+    let pd3 = packs_dir("act3", &[("medical-boost.tsv", &m_table)]);
+    let mut e = engine_packs(&none.0, Some((&pd3.0, PACK_MEDICAL)));
+    assert!(!e.word_boost_loaded(), "a boost table was read for a pack whose -add.tsv is missing");
+    assert_eq!(e.word_boost_tag(), "");
+    assert_eq!(typed(&mut e, READING), typed(&mut plain, READING));
+}
+
+/// A pack table breaks the load (`LoadFailed`, the C ABI's 3) naming its own file and line: the rules of `word-boost.tsv`, a layer other than `base`, and a (reading, word)
+/// that `word-boost.tsv` or an earlier pack table has. A table of a pack that is off is not read, so even a broken one changes nothing.
+#[test]
+fn a_bad_pack_table_fails_the_load_naming_its_file_and_line_and_an_off_pack_is_not_read() {
+    let good = format!("{WORD}\t{READING}\tbase\tn\n");
+    let (school, school_r) = first_row("data/lexicon/names-add.tsv", "school-list");
+    let d = dir_with("pt-bad", Some("醫大\tㄧ ㄉㄚˋ\tbase\tn\n"));
+    // (medical table, legal table, the file named, its line, what)
+    let cases: Vec<(String, Option<String>, &str, usize, &str)> = vec![
+        (format!("# c\n{good}{good}"), None, "medical-boost.tsv", 3, "the same key twice"),
+        ("醫大\tㄧ ㄉㄚˋ\tbase\tn\n".to_string(), None, "medical-boost.tsv", 1, "a row of word-boost.tsv"),
+        ("屏屏\tㄆㄧㄥˊ ㄆㄧㄥˊ\tbase\tn\n".to_string(), None, "medical-boost.tsv", 1, "in no layer"),
+        (format!("{good}{school}\t{school_r}\tschool-list\tn\n"), None, "medical-boost.tsv", 2, "a layer other than base"),
+        (format!("{WORD}\t{READING}\tbase\n"), None, "medical-boost.tsv", 1, "three fields"),
+        (good.clone(), Some(good.clone()), "legal-boost.tsv", 1, "a row of the medical table before it"),
+    ];
+    for (i, (medical, legal, file, line, what)) in cases.iter().enumerate() {
+        let mut files = vec![("medical-add.tsv", ""), ("legal-add.tsv", ""), ("medical-boost.tsv", medical.as_str())];
+        files.extend(legal.as_deref().map(|l| ("legal-boost.tsv", l)));
+        let pd = packs_dir(&format!("bad{i}"), &files);
+        let mask = PACK_MEDICAL | PACK_LEGAL;
+        match load_word_boosts(&d.0, Some((&pd.0, mask)), true, None) {
+            Err(LoadError::Parse { path, detail }) => assert!(path.ends_with(file) && detail.starts_with(&format!("line {line}:")), "{what}: {path:?} {detail}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(matches!(Engine::new_with_packs(&d.0, Layout::Standard, Some((&pd.0, mask))), Err(EngineError::LoadFailed)), "{what}: the engine was built");
+        // The pack whose table is the broken one off: nothing is read from it.
+        let off = if legal.is_some() { PACK_MEDICAL } else { PACK_LEGAL };
+        assert!(load_word_boosts(&d.0, Some((&pd.0, off)), true, None).is_ok(), "{what}: a table of a pack that is off was read");
+        assert!(Engine::new_with_packs(&d.0, Layout::Standard, Some((&pd.0, off))).is_ok(), "{what}: the engine of the pack that is off");
+    }
+    // A table that cannot be read as text is a read error, not a missing table.
+    let pd = packs_dir("notutf8", &[("medical-add.tsv", "")]);
+    std::fs::write(pd.0.join("medical-boost.tsv"), [0xff, 0xfe]).unwrap();
+    assert!(matches!(load_word_boosts(&d.0, Some((&pd.0, PACK_MEDICAL)), true, None), Err(LoadError::Read { .. })));
+    assert!(load_word_boosts(&d.0, Some((&pd.0, PACK_LEGAL)), true, None).is_ok(), "the medical table was read with its bit clear");
+    // A missing table is no error, and no table at all is `None` for both.
+    let pd = packs_dir("missing", &[("medical-add.tsv", "")]);
+    let none = dir_with("pt-missing", None);
+    let (file, all) = load_word_boosts(&none.0, Some((&pd.0, PACK_MEDICAL | PACK_LEGAL)), true, None).unwrap();
+    assert!(file.is_none() && all.is_none());
+}
+
+/// `Shared` keeps `word-boost.tsv`'s table alone: an engine built from it with another mask reads the tables of its own packs, so switching a pack off (or on, or
+/// to another one) never carries the pack table of the source engine over; the source engine's own tag and table are untouched.
+#[test]
+fn new_shared_merges_the_pack_tables_of_its_own_mask_only() {
+    let m_table = format!("{WORD}\t{READING}\tbase\tn\n");
+    let pd = packs_dir("shared", &[("medical-add.tsv", ""), ("medical-boost.tsv", &m_table)]);
+    let wb_text = "醫大\tㄧ ㄉㄚˋ\tbase\tn\n";
+    let d = dir_with("shared-pt", Some(wb_text));
+    let mut src = engine_packs(&d.0, Some((&pd.0, PACK_MEDICAL)));
+    let shared = src.share().unwrap();
+    let wb_mark = format!("+wb:{}{}", sha8_of(wb_text), v_suffix());
+    let med_mark = format!("+pb:medical:{}", sha8_of(&m_table));
+    assert_eq!(src.word_boost_tag(), format!("{wb_mark}{med_mark}"));
+    let tag_of = |packs: Option<(&Path, u32)>| {
+        let mut e = Engine::new_shared(&shared, Layout::Standard, packs).unwrap();
+        e.set_word_boost(true, V);
+        e.load_lm(&lm_file("bigram.sjlm")).unwrap();
+        e.set_profile(Profile::Chat).unwrap();
+        (e.word_boost_tag(), typed(&mut e, READING))
+    };
+    // medical -> none -> medical -> none: each step is the engine built from files with the same mask.
+    for mask in [0, PACK_MEDICAL, 0, PACK_MEDICAL, PACK_LEGAL] {
+        let mut files = engine_packs(&d.0, Some((&pd.0, mask)));
+        let want = (files.word_boost_tag(), typed(&mut files, READING));
+        assert_eq!(tag_of(Some((&pd.0, mask))), want, "mask {mask}");
+        assert_eq!(want.0, if mask & PACK_MEDICAL != 0 { format!("{wb_mark}{med_mark}") } else { wb_mark.clone() }, "mask {mask}");
+        assert_eq!(want.1 == WORD, mask & PACK_MEDICAL != 0, "mask {mask}");
+    }
+    // The source engine kept its own table and its tag.
+    assert_eq!(src.word_boost_tag(), format!("{wb_mark}{med_mark}"));
+    // A pack table gone bad after the share fails the new engine, as `word-boost.tsv` does.
+    std::fs::write(pd.0.join("medical-boost.tsv"), "屏屏\tㄆㄧㄥˊ ㄆㄧㄥˊ\tbase\tn\n").unwrap();
+    assert!(matches!(Engine::new_shared(&shared, Layout::Standard, Some((&pd.0, PACK_MEDICAL))), Err(EngineError::LoadFailed)));
+    assert!(Engine::new_shared(&shared, Layout::Standard, Some((&pd.0, 0))).is_ok());
+}

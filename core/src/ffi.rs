@@ -218,7 +218,7 @@ pub unsafe extern "C" fn shanjie_engine_new(
 }
 
 /// Like `shanjie_engine_new`, with word packs (docs/spec/lexicon-and-packs.md §4.1, §4.2): `packs_dir` holds the pack
-/// files and `packs` is the bit mask of the packs to enable (bit 0 ACG, bit 2 IT). Mask 0 ignores `packs_dir` (may be
+/// files and `packs` is the bit mask of the packs to enable (bit 0 ACG, 1 quotes, 2 IT, 3 meme, 4 beauty, 5 medical, 6 legal; `shanjie.h` has the list). Mask 0 ignores `packs_dir` (may be
 /// NULL) and is exactly `shanjie_engine_new`. A pack whose file is missing contributes nothing. A bit outside
 /// the known ones returns 2.
 ///
@@ -3912,13 +3912,18 @@ mod tests {
         assert!(call(sh, 0, ptr::null(), 1) == (1, ptr::null_mut()), "packs_dir NULL with a mask");
         assert!(unsafe { shanjie_engine_new_shared(sh, 0, pk.as_ptr(), 1, ptr::null_mut()) } == 1, "out NULL");
         assert!(call(sh, 2, pk.as_ptr(), 1) == (2, ptr::null_mut()), "layout 2");
-        assert!(call(sh, 0, pk.as_ptr(), 32) == (2, ptr::null_mut()), "an unknown mask bit");
+        assert!(call(sh, 0, pk.as_ptr(), 128) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the legal pack's 64)");
+        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 128) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
         let bad_utf8 = CString::new(vec![0xffu8, 0xfe]).unwrap();
         assert!(call(sh, 0, bad_utf8.as_ptr(), 1) == (2, ptr::null_mut()), "packs_dir not UTF-8");
         // Mask 0 ignores packs_dir, even NULL.
         let (rc, e0) = call(sh, 0, ptr::null(), 0);
         assert!(rc == 0 && !e0.is_null() && types_nihao(e0), "mask 0, no packs_dir");
         unsafe { shanjie_engine_free(e0) };
+        // The medical and legal bits (32, 64) are known: with no file of theirs in the packs folder the engine is built and types.
+        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64);
+        assert!(rc == 0 && types_nihao(e2), "the medical and legal bits are accepted");
+        unsafe { shanjie_engine_free(e2) };
         // A pack file that exists but is broken is 3; a missing one contributes nothing.
         let bad_packs = std::env::temp_dir().join(format!("shanjie-ffi-share-{}-badpack", std::process::id()));
         std::fs::create_dir_all(&bad_packs).unwrap();

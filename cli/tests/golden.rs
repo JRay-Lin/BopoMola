@@ -313,6 +313,11 @@ fn packs_options_fail_loudly() {
     let missing = std::env::temp_dir().join("shanjie-no-such-packs");
     let err = fail(&["--packs", "acg", "--packs-dir", missing.to_str().unwrap()]);
     assert!(err.contains(missing.join("acg-add.tsv").to_str().unwrap()), "{err}");
+    // The medical and legal packs (docs/spec/lexicon-and-packs.md §4.1) fail the same way, naming the path of their own file.
+    for (name, file) in [("medical", "medical-add.tsv"), ("legal", "legal-add.tsv")] {
+        let err = fail(&["--packs", name, "--packs-dir", missing.to_str().unwrap()]);
+        assert!(err.contains(missing.join(file).to_str().unwrap()) && err.contains(&format!("--packs {name}")), "{err}");
+    }
     assert!(fail(&["--packs-dir", missing.to_str().unwrap()]).contains("--packs-dir needs --packs"));
     std::fs::remove_file(&rows).unwrap();
 }
