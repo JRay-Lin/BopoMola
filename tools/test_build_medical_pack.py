@@ -363,8 +363,8 @@ class Pins(Domain):
         self.assertEqual(files["medical-protect.tsv"].splitlines()[-1], f"心測\t{rd}\tpin; X=新側")
 
     def test_a_conflict_that_appears_only_once_the_pin_is_protected_is_caught(self):
-        # The rerank would take 心測 back out (the on decode gives 另一詞) unless the pack folder of that decode carries 心測 in its protect table; protected,
-        # it displaces the existing word 另一詞 in formal, which is (c). The (c) rounds write the round's protect table, so the conflict is seen and the pin dropped.
+        # A fake decoder whose on decode depends on the round's protect table (the real collision decodes are n-gram only, where the table moves nothing):
+        # it checks the plumbing, that every (c) round writes the protect table of the words still standing and that a decode reading it sees a (c) and drops the pin.
         prot_seen = []
 
         def dec(pairs, prof, pack=None):

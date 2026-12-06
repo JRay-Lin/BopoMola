@@ -23,9 +23,10 @@
 `--pack medical|legal`（醫學與藥品詞包、法律與法規詞包，docs/spec/lexicon-and-packs.md §10、§11）：預設關的詞包，另有自己的一套規則（`domain_main`，下面各段的差別）：
   兩棵樹的計數（--counts-all 整棵樹、--counts-domain 領域樹，各一個檔頭同美妝）加中文維基計數（--wiki-counts，tools/it_wiki_counts.py 的輸出）；用量門檻三條任一條過（整棵樹討論區 ≥ 3 且文章 ≥ 10、
   領域樹討論區 ≥ 2 且文章 ≥ 5、來源在 DOMAIN[tag]["wiki_src"] 的字串維基次數 ≥ 50）；讓不讓第一名比領域樹文章數、兩邊都 0 時比維基次數；基底與 overlay-add.tsv 已有的字串不收成列，
-  聊天第一名不是它而且勝過 X 的（讀音, 詞）收進 <pack>-boost.tsv；指定詞（手寫清單 <pack>-manual.tsv 第四欄 pin）跳過門檻與讓不讓第一名；衝突偵測「開」帶詞包與加分表。
+  聊天第一名不是它而且勝過 X 的（讀音, 詞）收進 <pack>-boost.tsv；指定詞（手寫清單 <pack>-manual.tsv 第四欄 pin）跳過門檻與讓不讓第一名，聊天或書面第一名不是它就收加分列；
+  衝突偵測「開」帶詞包、加分表與保護表。
   其他詞包逐包寫死（OTHER_PACKS）：medical＝acg,quotes,it,meme,beauty；legal＝再加 medical；解碼用的詞包 DOMAIN[tag]["decode"]。
-  輸出 <pack>-add.tsv、<pack>-boost.tsv、<pack>-sources.tsv、<pack>.json；報告（build/<pack>-pack/）<pack>-x.tsv（每個勝出的列的 X 與兩邊的數字，(c) 的例外讀它）、reading-check.tsv（走破音字路的詞與每個破音字的候選）、
+  輸出 <pack>-add.tsv、<pack>-boost.tsv、<pack>-protect.tsv（收進的指定詞，詞包開著時重排不得換掉）、<pack>-sources.tsv、<pack>.json；報告（build/<pack>-pack/）<pack>-x.tsv（每個勝出的列的 X 與兩邊的數字，(c) 的例外讀它）、reading-check.tsv（走破音字路的詞與每個破音字的候選）、
   words.txt（依四類比例抽 60）、words-all.txt、examples.txt（只有 medical）。解碼表叫 <pack>-x-decode.tsv（<pack>-x.tsv 是報告）。
   1. python3 tools/build_meme_pack.py --pack medical --cand A.tsv B.tsv --mainland M.tsv --legal-names L.tsv --emit-candidates
   2. ... --emit-x --counts-all CA1 --counts-domain CD1 --wiki-counts W1
@@ -829,7 +830,9 @@ def domain_decoder(tag, packs_dir=PACKS):
     詞包資料夾（detect_collisions 寫的臨時資料夾，裡面是 {tag}-add.tsv 與 {tag}-boost.tsv）給了就是「開」那次，`--packs` 多帶 tag。回傳第一名。
     ponytail: `--packs medical|legal` 要評測 CLI 有這兩個位元（PR-0）；沒有時真解碼會被 CLI 拒絕，單元測試用假解碼器。"""
     names = DOMAIN[tag]["decode"]
-    suffixes = ("-add.tsv", "-boost.tsv", "-protect.tsv")     # the protect table rides with the pack (PACK-PROTECT): the collision decodes are the App's
+    # The protect table travels with the pack files (PACK-PROTECT). These decodes run the n-gram only (no --tinylm), so the table changes no first
+    # place here: the n-gram's first choice holding a protected word is what the app keeps once the word is protected (the rerank may not replace it).
+    suffixes = ("-add.tsv", "-boost.tsv", "-protect.tsv")
     for name in names:
         if not os.path.exists(os.path.join(packs_dir, name + "-add.tsv")):
             raise SystemExit(f"{packs_dir}/{name}-add.tsv is missing (the shipping decode needs the {', '.join(names)} packs)")
@@ -899,7 +902,8 @@ def build_domain(tag, cands, call, cdom, wiki, x_table, c2dom, decode, base_over
         return prof == "chat"
 
     def with_boost(pack_dir_):
-        # The round's boost table and protect table (from the words and boost rows still standing), so the decode is the one the App runs.
+        # The round's boost table and protect table (from the words and boost rows still standing). The decodes are n-gram only, so the protect
+        # table does not move a first place there; it is written so the folder holds the round's pack as it would ship.
         if pack_dir_:
             with open(os.path.join(pack_dir_, f"{tag}-boost.tsv"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(boost_text(tag, boost))
