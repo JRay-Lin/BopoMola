@@ -131,6 +131,28 @@ for manifest, required in (("acg.json", "acg-add.tsv"), ("quotes.json", "quotes-
         if hashlib.sha256(data).hexdigest() != meta["sha256"] or len(data) != meta["bytes"]:
             sys.exit(name + " does not match " + manifest)
 PY
+# The medical pack (docs/spec/lexicon-and-packs.md §4.4) is optional in a bundle (off until chosen; a tree without its files builds without them), so it is checked only when
+# one of its files is there: medical.json must be too, must list medical-add.tsv and, when the bundle has it, medical-boost.tsv, and every file it lists must match.
+if [ -e "$R/packs/medical.json" ] || [ -e "$R/packs/medical-add.tsv" ] || [ -e "$R/packs/medical-boost.tsv" ]; then
+python3 - "$R/packs" <<'PY' || fail "packs/medical.json does not match the medical pack files"
+import hashlib, json, os, sys
+d = sys.argv[1]
+if not os.path.isfile(os.path.join(d, "medical.json")):
+    sys.exit("medical.json is missing although a medical pack file is bundled")
+files = json.load(open(os.path.join(d, "medical.json"), encoding="utf-8"))["files"]
+for required in ("medical-add.tsv", "medical-boost.tsv"):
+    if (required == "medical-add.tsv" or os.path.exists(os.path.join(d, required))) and required not in files:
+        sys.exit(required + " is not in medical.json")
+for name, meta in files.items():
+    path = os.path.join(d, name)
+    if not os.path.isfile(path):
+        sys.exit(name + " is listed in medical.json but not bundled")
+    data = open(path, "rb").read()
+    if hashlib.sha256(data).hexdigest() != meta["sha256"] or len(data) != meta["bytes"]:
+        sys.exit(name + " does not match medical.json")
+PY
+grep -q '^packs/medical-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/medical-add.tsv paragraph"
+fi
 grep -q 'packs/acg-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/acg-add.tsv"
 grep -q 'packs/it-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/it-add.tsv"
 grep -q '^packs/meme-add.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/meme-add.tsv paragraph"
