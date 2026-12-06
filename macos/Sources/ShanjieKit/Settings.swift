@@ -134,6 +134,8 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var beautyPack = true
     /// 迷因與實況用語 (docs/spec/lexicon-and-packs.md §4.2, §9.3): on until chosen otherwise.
     @Published public private(set) var memePack = true
+    /// 醫學與藥品詞 (docs/spec/lexicon-and-packs.md §4.2): off until chosen.
+    @Published public private(set) var medicalPack = false
     /// 單按 Shift 切換中英 (docs/spec/keys-and-composition.md §9.1). Default false since docs/spec/english-mixed.md §10.1.
     @Published public private(set) var shiftToggle = false
     /// 用哪一側的 Shift (docs/spec/keys-and-composition.md §9.1); its control is greyed while the toggle is off (`shiftSideEnabled`).
@@ -213,6 +215,7 @@ public final class SettingsModel: ObservableObject {
         itPack = shell.itPackOn
         beautyPack = shell.beautyPackOn
         memePack = shell.memePackOn
+        medicalPack = shell.medicalPackOn
         shiftToggle = shell.shiftToggleOn
         shiftSide = shell.shiftSide
         punctLayout = shell.punctLayout
@@ -279,6 +282,7 @@ public final class SettingsModel: ObservableObject {
     public func setItPack(_ on: Bool) { shell.setItPack(on) }
     public func setBeautyPack(_ on: Bool) { shell.setBeautyPack(on) }
     public func setMemePack(_ on: Bool) { shell.setMemePack(on) }
+    public func setMedicalPack(_ on: Bool) { shell.setMedicalPack(on) }
     public func setShiftToggle(_ on: Bool) { shell.applyShiftToggle(on) }
     public func setShiftSide(_ side: ShiftTap.Side) { shell.setShiftSide(side) }
     public func setPunctLayout(_ layout: PunctLayout) { shell.applyPunctLayout(layout) }

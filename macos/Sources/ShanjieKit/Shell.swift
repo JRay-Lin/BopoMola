@@ -350,6 +350,19 @@ public final class MemoryMemePackStore: MemePackStore {
     public init(_ memePack: Bool? = nil) { self.memePack = memePack }
 }
 
+/// Where the "醫學與藥品詞" switch is kept (docs/spec/lexicon-and-packs.md §4.2): `nil` means never chosen, which is **off** (like `QuotePackStore`, unlike the beauty and meme stores).
+@MainActor
+public protocol MedicalPackStore: AnyObject {
+    var medicalPack: Bool? { get set }
+}
+
+/// The in-memory MedicalPackStore.
+@MainActor
+public final class MemoryMedicalPackStore: MedicalPackStore {
+    public var medicalPack: Bool?
+    public init(_ medicalPack: Bool? = nil) { self.medicalPack = medicalPack }
+}
+
 /// Where the candidate glass tint slider is kept (docs/spec/macos-shell.md §8.7): 0...1,
 /// `nil` means never set, which is 0 (no tint). Same arrangement as `DemoteStore`.
 @MainActor
@@ -708,6 +721,9 @@ public final class Shell {
     private let memePackStore: MemePackStore
     /// The meme and livestream slang pack (default on, docs/spec/lexicon-and-packs.md §4.2, §9.3): a layer over the lexicon like the beauty pack, so a change builds another engine.
     private(set) var memePackOn = true
+    private let medicalPackStore: MedicalPackStore
+    /// The medical and drug-name pack (default off, docs/spec/lexicon-and-packs.md §4.2): a bit of the same packs mask, so a change builds another engine. Last in the settings order.
+    private(set) var medicalPackOn = false
     /// The packs in the settings order: mask bit, file in the packs directory, menu title. `packMask`, the missing-file check and the menu line all read this.
     private static let packTable: [(bit: UInt32, file: String, title: String)] = [
         (CoreEngine.packACG, "acg-add.tsv", MenuEntry.Text.acgPack),
@@ -715,10 +731,11 @@ public final class Shell {
         (CoreEngine.packIT, "it-add.tsv", MenuEntry.Text.itPack),
         (CoreEngine.packBeauty, "beauty-add.tsv", MenuEntry.Text.beautyPack),
         (CoreEngine.packMeme, "meme-add.tsv", MenuEntry.Text.memePack),
+        (CoreEngine.packMedical, "medical-add.tsv", MenuEntry.Text.medicalPack),
     ]
     /// The mask `build()` passes to `shanjie_engine_new_packs`: one bit per switch that is on. The quote switch never chosen is off and the
-    /// IT, beauty and meme switches never chosen are on, so an app that never touched any builds with the ACG, IT, meme and beauty bits (29).
-    var packMask: UInt32 { (acgPackOn ? CoreEngine.packACG : 0) | (quotePackOn ? CoreEngine.packQuotes : 0) | (itPackOn ? CoreEngine.packIT : 0) | (memePackOn ? CoreEngine.packMeme : 0) | (beautyPackOn ? CoreEngine.packBeauty : 0) }
+    /// IT, beauty and meme switches never chosen are on and the medical one is off, so an app that never touched any builds with the ACG, IT, meme and beauty bits (29).
+    var packMask: UInt32 { (acgPackOn ? CoreEngine.packACG : 0) | (quotePackOn ? CoreEngine.packQuotes : 0) | (itPackOn ? CoreEngine.packIT : 0) | (memePackOn ? CoreEngine.packMeme : 0) | (beautyPackOn ? CoreEngine.packBeauty : 0) | (medicalPackOn ? CoreEngine.packMedical : 0) }
     /// The pack bits the current engine was really built with (docs/spec/lexicon-and-packs.md §4.2, §4.3): `packMask` when that build worked, less the bits
     /// whose file is missing (the core loads nothing for them); 0 after the pack-less retry and 0 with no engine. The menu's 已開啟的詞包 section reads this, never the stored choices.
     private(set) var loadedPackMask: UInt32 = 0
@@ -1079,6 +1096,7 @@ public final class Shell {
     /// `itPackStore`: the IT+AI word pack switch (docs/spec/lexicon-and-packs.md §4.2, §4.3). Defaults to an in-memory store so the many test rigs need not name it; the app passes its own.
     /// `beautyPackStore`: the beauty and skincare word pack switch (docs/spec/lexicon-and-packs.md §4.2, §8.3). Defaults to an in-memory store like `itPackStore`; the app passes its own.
     /// `memePackStore`: the meme and livestream slang pack switch (docs/spec/lexicon-and-packs.md §4.2, §9.3). Defaults to an in-memory store like `beautyPackStore`; the app passes its own.
+    /// `medicalPackStore`: the medical and drug-name pack switch (docs/spec/lexicon-and-packs.md §4.2). Defaults to an in-memory store like `memePackStore`; the app passes its own.
     /// `glassTintStore`: the candidate glass tint (docs/spec/macos-shell.md §8.7). Required, like `demoteStore`.
     /// `candidateOrientationStore`: the candidate window's orientation (docs/spec/macos-shell.md §8.6.1). Required, like `glassTintStore`.
     /// `rerankStore`: the 語意校正 switch (docs/spec/semantic-rerank.md §8.2). Required, like `predictionStore`.
@@ -1121,6 +1139,7 @@ public final class Shell {
                 itPackStore: ItPackStore = MemoryItPackStore(),
                 beautyPackStore: BeautyPackStore = MemoryBeautyPackStore(),
                 memePackStore: MemePackStore = MemoryMemePackStore(),
+                medicalPackStore: MedicalPackStore = MemoryMedicalPackStore(),
                 shiftToggleStore: ShiftToggleStore = MemoryShiftToggleStore(),
                 shiftHint: ShiftHintPanel? = nil,
                 englishNoticeStore: EnglishNoticeStore = MemoryEnglishNoticeStore(),
@@ -1202,6 +1221,8 @@ public final class Shell {
         beautyPackOn = beautyPackStore.beautyPack ?? true
         self.memePackStore = memePackStore
         memePackOn = memePackStore.memePack ?? true
+        self.medicalPackStore = medicalPackStore
+        medicalPackOn = medicalPackStore.medicalPack ?? false
         // The preference is read before the one engine is built (about 240 MB): building first
         // and switching after would build twice.
         mode = layoutStore.layout.flatMap(InputMode.init(rawValue:)) ?? .standard
@@ -1732,6 +1753,16 @@ public final class Shell {
         packsChanged()
         changed()
         Log.shell.debug("meme pack switched")
+    }
+
+    /// The settings switch (docs/spec/lexicon-and-packs.md §4.2): the same as `setMemePack` for the medical and drug-name pack.
+    func setMedicalPack(_ on: Bool) {
+        guard on != medicalPackOn else { return }
+        medicalPackOn = on
+        medicalPackStore.medicalPack = on
+        packsChanged()
+        changed()
+        Log.shell.debug("medical pack switched")
     }
 
     /// Whether the core's ASCII state is available, so that it keeps a composition through a switch to English (its `ascii_on()`): the
