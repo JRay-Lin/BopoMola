@@ -635,14 +635,21 @@ impl Scorer<'_> {
         let (seen, reused) = self.plain_seen(cx, &ctx, p, pid, reuse.as_deref_mut());
         rec.walk_ns = t.elapsed().as_nanos() as u64;
         rec.reused = reused;
-        let wids: Box<dyn Iterator<Item = u32> + '_> = match (&reuse, reused) {
-            (Some(r), true) => Box::new(r.kept.iter().map(|x| x.0)),
-            _ => Box::new(ctx.seen().map(|x| x.0)),
-        };
+        // Two concrete loops, no `dyn`: the not-reused one is the loop the base tree has, so this pass costs the same on both trees.
         let (mut walked, mut chain) = (0, 0);
-        for wid in wids {
-            walked += 1;
-            chain += usize::from(self.idx.probe_seen_walks_chain(wid));
+        match (&reuse, reused) {
+            (Some(r), true) => {
+                for &(wid, _) in &r.kept {
+                    walked += 1;
+                    chain += usize::from(self.idx.probe_seen_walks_chain(wid));
+                }
+            }
+            _ => {
+                for (wid, _) in ctx.seen() {
+                    walked += 1;
+                    chain += usize::from(self.idx.probe_seen_walks_chain(wid));
+                }
+            }
         }
         (rec.walked, rec.chain) = (walked, chain);
         Some(Found::Plain { sums, ctx, seen })
