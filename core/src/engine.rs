@@ -1342,6 +1342,9 @@ pub struct Engine {
     digit_cache: Option<Arc<DigitCache>>,
     /// Test hook (`set_digits_reuse`, default on): whether a run keeps the successor list of its first symbol (contract digits-plain-reuse §1 step 1).
     digit_reuse: bool,
+    /// The successors of the open run's context that the first symbol of its buffer is compatible with, for the keys that add to the same unit
+    /// (contract digits-plain-reuse §1 step 1). Emptied when a run opens; the buffer is kept from run to run.
+    d_reuse: crate::digits::PlainReuse,
     /// English before Chinese (docs/spec/english-mixed.md §8): the count table (`english-next.tsv`, optional) and the best entry of every
     /// word it names, built once per (lexicon, model). Only the prediction row reads them.
     en_table: Option<Arc<EnglishTable>>,
@@ -2017,6 +2020,7 @@ impl Engine {
             en_complete: true,
             digit_cache: None,
             digit_reuse: true,
+            d_reuse: Default::default(),
             en_table: None,
             en_words: None,
             drun: None,

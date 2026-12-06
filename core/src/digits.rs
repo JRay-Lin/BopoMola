@@ -515,8 +515,9 @@ pub fn lp_z_words<'i>(lm: &Lm, idx: &'i Index, cfg: Scoring, c: &str, units: &[U
 /// §1 step 1): the words compatible with `p` (a unit of two or more symbols that starts with that symbol) are among them, so `Scorer::split_find`
 /// calls `seen_lp` for `p` on this list, in the order of `PlainCtx::seen`, instead of on the context's whole successor row (192,638 words for a sentence start).
 ///
-/// It lives in the engine's `DRun`, so a run's end (a commit, a reset, Esc, a boundary key) and a new run (another context) drop it; it is not part of
-/// `DigitCache`, which `PredJob` shares across threads. `bind` empties it when the model, the lexicon (packs) or the profile it was built under is
+/// The engine owns one (`Engine::d_reuse`) and empties it when a run opens (`new_run`), so no run reads the list of the run before it; the buffer itself
+/// stays allocated from one run to the next (a sentence-start list is about 10,000 entries, and allocating it anew on the first key of every run cost about
+/// 0.1 ms of that key on an M1). It is not part of `DigitCache`, which `PredJob` shares across threads. `bind` empties it when the model, the lexicon (packs) or the profile it was built under is
 /// no longer the engine's; `clear` is the backspace to a unit of length 0. The list does not read the learner (it holds ids and counts of the model).
 #[derive(Default)]
 pub struct PlainReuse {
@@ -534,11 +535,17 @@ pub struct PlainReuse {
 }
 
 impl PlainReuse {
-    /// The list is dropped (the backspace to a unit of length 0).
+    /// The list is dropped (the backspace to a unit of length 0); the buffer keeps its capacity.
     pub fn clear(&mut self) {
         self.built = None;
         self.q.clear();
         self.kept.clear();
+    }
+
+    /// A run opens: the list of the run before is dropped and the counts start again.
+    pub fn new_run(&mut self) {
+        self.clear();
+        (self.hits, self.max_kept) = (0, 0);
     }
 
     /// The model, lexicon and profile of the engine now: when they are not those of the list, it goes (`Weak`, so a freed model's address cannot pass for a new one).
@@ -1555,6 +1562,14 @@ mod lpz_tests {
             built(&mut r);
             r.clear();
             assert!(!same_both_ways(sc, &mut r, "下午", &p2), "after clear");
+            // A new run: the list of the run before is not walked, the counts start again, and the buffer is the same allocation.
+            built(&mut r);
+            assert!(same_both_ways(sc, &mut r, "下午", &p2));
+            let (cap, at) = (r.kept.capacity(), r.kept.as_ptr());
+            r.new_run();
+            assert_eq!((r.hits, r.max_kept), (0, 0));
+            assert!(!same_both_ways(sc, &mut r, "下午", &p2), "after new_run: the list of the run before");
+            assert!(!same_both_ways(sc, &mut r, "下午", &p1) && r.kept.capacity() == cap && r.kept.as_ptr() == at, "the buffer is kept across runs");
             // The prefix is not longer, or does not start with the kept one.
             built(&mut r);
             for p in [&p1[..], &"ㄉㄧ".chars().collect::<Vec<_>>()[..]] {
