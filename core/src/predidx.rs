@@ -1,11 +1,12 @@
 //! The core's part of the prediction index and the capped scores of the lexicon's core precompiled (docs/spec/prediction-index-binary.md):
 //! `predidx-core.sjpi`, magic `SJPI0001`, format version 2, little-endian. `encode` writes the three large tables of a built `IndexCore`
 //! (`ents`, `rd_to_lex`, the `by_prefix` table) and the two tables of the capped core they were built from (its entries and its overlay bits)
-//! into one image; `load` is the loader's order on an image: the header's bounds, the content hash, the binding to this run's lexicon file,
-//! model and cap, then every structural check, every time, and only then an `IndexCore` that reads the tables in place. The engine maps the
-//! file read-only (`open`). A file that fails anything is an error: the caller never builds the tables instead. R2: errors carry a kind only.
+//! into one image; `load` is the loader's order on an image: the header's bounds, the content hash, the binding to this run's lexicon file
+//! and model, then every structural check, every time, and only then a `CappedCore` that reads its entries in place, with an `IndexCore`
+//! that reads its tables in place already in it. The engine maps the file read-only (`open`). A file that fails anything is an error: the
+//! caller never caps the lexicon or builds the tables instead. R2: errors carry a kind only.
 
-use crate::lm::{capped_ent_from_le, CappedCore, Lm, CAPPED_ENT_BYTES};
+use crate::lm::{capped_ent_from_le, CappedCore, CappedEnts, Demote, Lm, CAPPED_ENT_BYTES};
 use crate::predict::{ent_order, Ent, Ents, IndexCore, Prefixes, SylTables, U32s, ENT_BYTES};
 use crate::{le32, le64, Lexicon};
 use std::cmp::Ordering;
@@ -80,7 +81,7 @@ pub enum PredidxError {
     Hash,
     /// Built by another version of the derivation.
     DeriveVersion,
-    /// The header says the file was built with an unseen ceiling, or this run has one.
+    /// The header says the file was built with an unseen ceiling.
     UnseenCeil,
     /// The header's lexicon hash is all zeros.
     ZeroLexHash,
@@ -90,8 +91,6 @@ pub enum PredidxError {
     LexHash,
     /// Built with another n-gram model.
     LmHash,
-    /// Built with other capping bits (overlay-add.tsv, names-add.tsv or evaluation-only rows differ).
-    CapBits,
     /// `rd_to_lex`: an index that is no main reading.
     RdRange,
     /// `rd_to_lex`: a reading with a syllable that has no zhuyin character.
@@ -174,28 +173,26 @@ impl std::ops::Deref for Image {
     }
 }
 
-/// What a file is bound to (docs/spec/prediction-index-binary.md §2), taken from what this run loaded.
+/// What a file is bound to (docs/spec/prediction-index-binary.md §2), taken from what this run loaded. The capped core is not among it: it
+/// is read from the file itself, never given to the loader, so a file's index cannot be put on another capped core; and a file is never
+/// built with an unseen ceiling nor loaded into a run that has one (the header's field is written 0 and checked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bind {
     /// The content hash in the header of the mapped `lexicon-core.sjlx`; `None` for a lexicon built from the text.
     pub(crate) lex_hash: Option<[u8; 32]>,
     /// SHA-256 of the n-gram model file.
     pub(crate) lm_hash: [u8; 32],
-    /// `CappedCore::cap_bits_sha256`.
-    pub(crate) cap_hash: [u8; 32],
-    /// Whether the capped core has an unseen ceiling.
-    pub(crate) unseen_ceil: bool,
 }
 
 impl Bind {
-    pub(crate) fn of(base: &Lexicon, lm: &Lm, capped: &CappedCore) -> Bind {
+    pub(crate) fn of(base: &Lexicon, lm: &Lm) -> Bind {
         let mut lm_hash = [0u8; 32];
         // `Lm::sha256` is 64 hex digits, taken when the model was parsed; anything else leaves zeros, which no file's field equals by accident
         // of this code (the builder writes the same value).
         for (i, pair) in lm.sha256().as_bytes().chunks_exact(2).take(32).enumerate() {
             lm_hash[i] = std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
         }
-        Bind { lex_hash: base.core_image_hash(), lm_hash, cap_hash: capped.cap_bits_sha256(), unseen_ceil: capped.unseen_ceil().is_some() }
+        Bind { lex_hash: base.core_image_hash(), lm_hash }
     }
 }
 
@@ -216,8 +213,9 @@ pub(crate) fn encode(capped: &CappedCore, idx: &IndexCore, bind: &Bind, tool: &s
     encode_tables(ents, rd_to_lex, prefixes, capped_ents, overlay_bits, bind, tool)
 }
 
-/// `encode` of the tables given.
-pub(crate) fn encode_tables(ents: &Ents, rd_to_lex: &U32s, prefixes: &Prefixes, capped_ents: &[crate::Ent], overlay_bits: &[u64], bind: &Bind, tool: &str) -> Vec<u8> {
+/// `encode` of the tables given. The header's field of the capping bits' hash (`CappedCore::cap_bits_sha256`: these overlay bits, no pack
+/// bits, no ceiling bits) is written for whoever inspects a file; loading does not compare it (the bits are in the file, under its content hash).
+pub(crate) fn encode_tables(ents: &Ents, rd_to_lex: &U32s, prefixes: &Prefixes, capped_ents: &CappedEnts, overlay_bits: &[u64], bind: &Bind, tool: &str) -> Vec<u8> {
     let lens: [usize; NSEG] = [ents.len() * ENT_BYTES, rd_to_lex.len() * 4, prefixes.chars.len() * 4, prefixes.tab.len() * 4, prefixes.pos.len() * 4, capped_ents.len() * CAPPED_ENT_BYTES, overlay_bits.len() * 8];
     let total = lens.iter().fold(HEADER_LEN, |at, len| at.next_multiple_of(8) + len);
     let mut out = Vec::with_capacity(total);
@@ -228,10 +226,10 @@ pub(crate) fn encode_tables(ents: &Ents, rd_to_lex: &U32s, prefixes: &Prefixes, 
     out[12..16].copy_from_slice(&(tool.len() as u32).to_le_bytes());
     out[TOOL_AT..TOOL_AT + tool.len()].copy_from_slice(tool);
     out[DERIVE_AT..DERIVE_AT + 4].copy_from_slice(&DERIVE_VERSION.to_le_bytes());
-    out[CEIL_AT..CEIL_AT + 4].copy_from_slice(&(bind.unseen_ceil as u32).to_le_bytes());
+    // The unseen-ceiling field (`CEIL_AT`) stays 0: only a capped core without one is written (`CappedCore::tables`).
     out[LEX_HASH_AT..LEX_HASH_AT + 32].copy_from_slice(&bind.lex_hash.unwrap_or([0; 32]));
     out[LM_HASH_AT..LM_HASH_AT + 32].copy_from_slice(&bind.lm_hash);
-    out[CAP_HASH_AT..CAP_HASH_AT + 32].copy_from_slice(&bind.cap_hash);
+    out[CAP_HASH_AT..CAP_HASH_AT + 32].copy_from_slice(&crate::eval::sha256(&crate::lm::cap_bits_bytes(overlay_bits, &[], &[])));
     let begin = |out: &mut Vec<u8>, i: usize| {
         let off = out.len().next_multiple_of(8);
         out.resize(off, 0);
@@ -245,7 +243,7 @@ pub(crate) fn encode_tables(ents: &Ents, rd_to_lex: &U32s, prefixes: &Prefixes, 
         t.all().iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     }
     begin(&mut out, SEG_CAPPED_ENTS);
-    for e in capped_ents {
+    for e in (0..capped_ents.len()).map(|p| capped_ents.get(p)) {
         out.extend_from_slice(&e.off.to_le_bytes());
         out.extend_from_slice(&e.len.to_le_bytes());
         out.extend_from_slice(&e.score.to_bits().to_le_bytes());
@@ -314,7 +312,7 @@ fn check_bind(b: &[u8], bind: &Bind) -> R<()> {
     if le32(b, DERIVE_AT) != DERIVE_VERSION {
         return Err(E::DeriveVersion);
     }
-    if le32(b, CEIL_AT) != 0 || bind.unseen_ceil {
+    if le32(b, CEIL_AT) != 0 {
         return Err(E::UnseenCeil);
     }
     if field(LEX_HASH_AT).iter().all(|&c| c == 0) {
@@ -326,9 +324,6 @@ fn check_bind(b: &[u8], bind: &Bind) -> R<()> {
     }
     if field(LM_HASH_AT) != bind.lm_hash {
         return Err(E::LmHash);
-    }
-    if field(CAP_HASH_AT) != bind.cap_hash {
-        return Err(E::CapBits);
     }
     Ok(())
 }
@@ -547,17 +542,19 @@ fn check_capped(ents: &[[u8; CAPPED_ENT_BYTES]], bits: &[u8], base: &Lexicon) ->
     Ok(())
 }
 
-/// The core's part of the prediction index over `image` (docs/spec/prediction-index-binary.md §4), for the lexicon core `base` (a lexicon
-/// without a layer), the model `lm` and the capped core `capped` that this run loaded: the header's bounds, the content hash, the binding,
-/// then every structural check, in this order and every time (a matching hash skips nothing); then the small tables and the `lp_z` tables are
-/// built from the checked tables. Nothing here panics or loops on any bytes.
-pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, capped: &CappedCore) -> R<IndexCore> {
+/// The capped core over `image` (docs/spec/prediction-index-binary.md §4), with its part of the prediction index in it, for the lexicon
+/// core `base` (a lexicon without a layer) and the model `lm` that this run loaded: the header's bounds, the content hash, the binding, then
+/// every structural check, in this order and every time (a matching hash skips nothing); then the capped core is put together from the two
+/// checked sections (`CappedCore::from_mapped`: `demote`, this run's table, is resolved on them), and the index's small tables and `lp_z`
+/// tables are built from its checked tables. The caller gets the two only together, so a file's index is never on another capped core.
+/// Nothing here panics or loops on any bytes.
+pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
     let segs = container(&image)?;
     if image[HASH_AT..HASH_AT + 32] != content_hash(&image) {
         return Err(PredidxError::Hash);
     }
     crate::lap!("predidx_hash");
-    check_bind(&image, &Bind::of(&base, lm, capped))?;
+    check_bind(&image, &Bind::of(&base, lm))?;
     let table = |i: usize| U32s::Mapped { image: image.clone(), off: segs[i].0, n: segs[i].1 / 4 };
     let ents = Ents::Mapped { image: image.clone(), off: segs[SEG_ENTS].0, n: segs[SEG_ENTS].1 / ENT_BYTES };
     let rd_to_lex = table(SEG_RD_TO_LEX);
@@ -572,11 +569,16 @@ pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, capped: &Capp
     let section = |i: usize| &image[segs[i].0..segs[i].0 + segs[i].1];
     check_capped(section(SEG_CAPPED_ENTS).as_chunks::<CAPPED_ENT_BYTES>().0, section(SEG_CAP_BITS), &base)?;
     crate::lap!("predidx_capped");
-    Ok(IndexCore::assemble(base, ents, t.syls, rd_to_lex, prefixes, lm))
+    let overlay_bits: Vec<u64> = section(SEG_CAP_BITS).as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+    let capped_ents = CappedEnts::Mapped { image: image.clone(), off: segs[SEG_CAPPED_ENTS].0, n: segs[SEG_CAPPED_ENTS].1 / CAPPED_ENT_BYTES };
+    let capped = CappedCore::from_mapped(&base, capped_ents, overlay_bits, lm, demote);
+    let fresh = capped.set_index(IndexCore::assemble(base, ents, t.syls, rd_to_lex, prefixes, lm));
+    debug_assert!(fresh, "a capped core just made has no index yet");
+    Ok(capped)
 }
 
 /// `load` of the file at `path`, mapped read-only.
-pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, capped: &CappedCore) -> R<IndexCore> {
+pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
     // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while it is mapped. The App's copy is replaced with
     // the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given to
     // `--predidx-bin` is the operator's promise. Breaking it is a SIGBUS, or bytes that change after `load` checked them: every read of the
@@ -586,7 +588,7 @@ pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, capped: &CappedCore
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
     })?;
     crate::lap!("predidx_map");
-    load(Arc::new(Image::Mapped(m)), base, lm, capped)
+    load(Arc::new(Image::Mapped(m)), base, lm, demote)
 }
 
 /// The image of the core's part of the prediction index of `data_dir` and the model at `lm_path`, built by the engine's own code: the
@@ -611,8 +613,8 @@ pub(crate) fn build_image_with(data_dir: &Path, lm: &Lm, tool: &str) -> Result<V
     let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|e| format!("cannot read {} ({:?})", data_dir.join("demote.tsv").display(), e.kind()))?;
     let demote = crate::lm::Demote::parse(&demote).ok_or("cannot parse demote.tsv")?;
     let capped = crate::engine::capped_core_streamed(&base, data_dir, lm, Some(&demote)).map_err(|_| "cannot read overlay-add.tsv or names-add.tsv")?;
-    let image = encode(&capped, &capped.index_core(base.clone(), lm), &Bind::of(&base, lm, &capped), tool);
-    load(Arc::new(Image::Owned(image.clone().into_boxed_slice())), base, lm, &capped).map_err(|e| format!("the built image fails its own checks: {e}"))?;
+    let image = encode(&capped, &capped.index_core(base.clone(), lm), &Bind::of(&base, lm), tool);
+    load(Arc::new(Image::Owned(image.clone().into_boxed_slice())), base, lm, Some(&demote)).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }
 
