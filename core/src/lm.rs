@@ -1173,6 +1173,15 @@ pub(crate) fn cap_bits_bytes(overlay: &[u64], pack: &[u64], ceil: &[u64]) -> Vec
     out
 }
 
+/// The bytes of one capped entry in `predidx-core.sjpi`, laid out like an entry of `lexicon-core.sjlx`: `off`, `len` (u32), then the bits of
+/// the score (f64), little-endian.
+pub(crate) const CAPPED_ENT_BYTES: usize = 16;
+
+#[inline]
+pub(crate) fn capped_ent_from_le(b: &[u8; CAPPED_ENT_BYTES]) -> crate::Ent {
+    crate::Ent { off: crate::le32(b, 0), len: crate::le32(b, 4), score: f64::from_bits(crate::le64(b, 8)) }
+}
+
 /// The capped entries of the lexicon's layer, laid out like `Lexicon::layer_ents` (each reading re-sorted by the capped score).
 #[derive(Default)]
 struct CappedLayer {
@@ -1511,6 +1520,13 @@ impl CappedCore {
 
     pub(crate) fn unseen_ceil(&self) -> Option<f64> {
         self.unseen_ceil
+    }
+
+    /// The two tables `predidx-core.sjpi` holds of a capped core, for `predidx::encode`: the capped entries and the overlay bits. Only the
+    /// engine's capped core is written (`with_word_masks`): no pack row and no unseen ceiling, so the other fields are empty.
+    pub(crate) fn tables(&self) -> (&[crate::Ent], &[u64]) {
+        assert!(self.unseen_ceil.is_none() && self.pack_bits.is_empty() && self.ceil_bits.is_empty() && self.packs.is_empty(), "only a capped core without pack rows and without an unseen ceiling is written");
+        (&self.ents, &self.overlay_bits)
     }
 
     /// SHA-256 over the three capping bit vectors (`overlay_bits`, `pack_bits`, `ceil_bits`, in this order): for each, one tag byte (1, 2, 3),

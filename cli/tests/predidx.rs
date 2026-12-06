@@ -1,7 +1,8 @@
 //! docs/spec/prediction-index-binary.md §5–§7: `shanjie-eval predidx build` builds the same file twice; `--pred-row-dump` with
 //! `--lexicon-bin --predidx-bin` writes the same rows as without them and says `predidx: source=mmap` on stderr where the run without says
 //! `source=text`; every refusal (another lexicon's file, a damaged file, no `--lexicon-bin`, the decode route, `--predict`, a folder without
-//! `lexicon-core.sjlx`) ends with a nonzero status that is not a panic's and names its reason.
+//! `lexicon-core.sjlx`, a folder whose overlay-add.tsv is no longer the one its `lexicon-core.sjlx` was built from) ends with a nonzero status
+//! that is not a panic's and names its reason.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -149,6 +150,16 @@ fn every_refusal_names_its_reason_and_none_is_a_panic() {
     let o = eval(&["predidx", "build", "--lexicon", s(&dir), "--lm", s(&d.join("missing.sjlm")), "--out", s(&d.join("x.sjpi"))]);
     refused("a missing model", &o, "cannot load ");
     refused("no --out", &eval(&["predidx", "build", "--lexicon", s(&dir), "--lm", s(&lm())]), "usage: shanjie-eval predidx build");
+    // overlay-add.tsv changed after `lexbin build`, its size kept (one digit of the last row's score): the capped scores would be read from
+    // a file the lexicon file was not built from, so the build holds the sources against their SHA-256 and refuses.
+    let swapped = folder(&d, "swapped", "");
+    let overlay = swapped.join("overlay-add.tsv");
+    let mut text = std::fs::read(&overlay).unwrap();
+    let at = text.iter().rposition(u8::is_ascii_digit).unwrap();
+    text[at] = if text[at] == b'9' { b'8' } else { text[at] + 1 };
+    std::fs::write(&overlay, &text).unwrap();
+    assert_eq!(std::fs::metadata(&overlay).unwrap().len(), std::fs::metadata(dir.join("overlay-add.tsv")).unwrap().len(), "premise: the size is kept");
+    refused("overlay-add.tsv changed, the same size", &build(&swapped, &d.join("x.sjpi")), "lexicon-core.sjlx was not built from this overlay-add.tsv (SHA-256 differs)");
     assert!(!d.join("x.sjpi").exists(), "a refused build writes nothing");
     std::fs::remove_dir_all(&d).unwrap();
 }

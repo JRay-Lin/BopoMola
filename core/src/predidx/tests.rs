@@ -84,7 +84,7 @@ fn toy(name: &str) -> Toy {
     assert_eq!(base.core_source(), "mmap");
     let capped = capped_of(&base, &dir, &lm);
     let built = capped.index_core(base.clone(), &lm);
-    let image = encode(&built, &Bind::of(&base, &lm, &capped), TOOL_FIXED);
+    let image = encode(&capped, &built, &Bind::of(&base, &lm, &capped), TOOL_FIXED);
     Toy { dir, base, lm, capped, built, image }
 }
 
@@ -101,7 +101,7 @@ impl Toy {
     }
     /// The tables changed by `f`, written again with the same binding: the error loading them gives.
     fn case(&self, f: impl FnOnce(&mut Parts)) -> Option<PredidxError> {
-        let mut p = Parts::of(&self.built);
+        let mut p = Parts::of(&self.built, &self.capped);
         f(&mut p);
         self.load(p.image(&Bind::of(&self.base, &self.lm, &self.capped))).err()
     }
@@ -126,19 +126,23 @@ fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// The three tables on the heap, the prefix table as (key, bucket) pairs; `tail_chars` and `tail_pos` are values put after the pools' last key.
+/// The tables on the heap, the prefix table as (key, bucket) pairs; `tail_chars` and `tail_pos` are values put after the pools' last key.
+/// `capped` and `bits` are the capped core's entries and overlay bits.
 struct Parts {
     ents: Vec<Ent>,
     rd: Vec<u32>,
     keys: Vec<(Vec<u32>, Vec<u32>)>,
     tail_chars: Vec<u32>,
     tail_pos: Vec<u32>,
+    capped: Vec<crate::Ent>,
+    bits: Vec<u64>,
 }
 
 impl Parts {
-    fn of(idx: &IndexCore) -> Parts {
+    fn of(idx: &IndexCore, capped: &CappedCore) -> Parts {
         let (ents, rd, p) = idx.tables();
-        Parts { ents: ents.iter().collect(), rd: rd.all().iter().collect(), keys: (0..p.len()).map(|i| (p.key(i).iter().collect(), p.bucket(i).iter().collect())).collect(), tail_chars: Vec::new(), tail_pos: Vec::new() }
+        let (capped, bits) = capped.tables();
+        Parts { ents: ents.iter().collect(), rd: rd.all().iter().collect(), keys: (0..p.len()).map(|i| (p.key(i).iter().collect(), p.bucket(i).iter().collect())).collect(), tail_chars: Vec::new(), tail_pos: Vec::new(), capped: capped.to_vec(), bits: bits.to_vec() }
     }
     fn image(&self, bind: &Bind) -> Vec<u8> {
         let (mut chars, mut tab, mut pos) = (Vec::new(), Vec::new(), Vec::new());
@@ -149,7 +153,7 @@ impl Parts {
         }
         chars.extend(&self.tail_chars);
         pos.extend(&self.tail_pos);
-        encode_tables(&Ents::Built(self.ents.clone()), &U32s::Built(self.rd.clone()), &Prefixes { chars: U32s::Built(chars), tab: U32s::Built(tab), pos: U32s::Built(pos) }, bind, TOOL_FIXED)
+        encode_tables(&Ents::Built(self.ents.clone()), &U32s::Built(self.rd.clone()), &Prefixes { chars: U32s::Built(chars), tab: U32s::Built(tab), pos: U32s::Built(pos) }, &self.capped, &self.bits, bind, TOOL_FIXED)
     }
     fn key(&mut self, k: &str) -> &mut (Vec<u32>, Vec<u32>) {
         let k: Vec<u32> = k.chars().map(|c| c as u32).collect();
@@ -183,7 +187,7 @@ fn queries(t: &Toy, core: IndexCore) {
 #[test]
 fn the_small_index_round_trips_and_a_mapped_file_reads_like_the_built_one() {
     let t = toy("roundtrip");
-    let p = Parts::of(&t.built);
+    let p = Parts::of(&t.built, &t.capped);
     // The premises the fixed input is there for.
     let names = |r: u32| t.base.reading_syllables(r as usize).join("-");
     let (ma, ba) = (t.base.find(&t.base.ids(&["ㄇㄚ".into()])).unwrap(), t.base.find(&t.base.ids(&["ㄅㄚ".into()])).unwrap());
@@ -201,7 +205,7 @@ fn the_small_index_round_trips_and_a_mapped_file_reads_like_the_built_one() {
     let loaded = t.load(t.image.clone()).unwrap();
     assert_eq!(loaded.source(), "mmap");
     t.built.same_as(&loaded).unwrap();
-    assert_eq!(encode(&loaded, &Bind::of(&t.base, &t.lm, &t.capped), TOOL_FIXED), t.image, "serialize(load(f)) == f");
+    assert_eq!(encode(&t.capped, &loaded, &Bind::of(&t.base, &t.lm, &t.capped), TOOL_FIXED), t.image, "serialize(load(f)) == f");
     assert_eq!(p.image(&Bind::of(&t.base, &t.lm, &t.capped)), t.image, "the tables written from the heap are the same bytes");
     queries(&t, loaded);
 
@@ -244,6 +248,10 @@ fn container_hash_and_binding_cases() {
     assert_eq!(t.raw(|b| b.truncate(HEADER_LEN - 1)), Some(E::Size));
     assert_eq!(t.raw(|b| b[0] = b'X'), Some(E::Magic));
     assert_eq!(t.raw(|b| put32(b, 8, VERSION + 1)), Some(E::Version));
+    // A file of version 1: its header is 296 bytes, shorter than this version's, and it is refused for its version whatever its length.
+    assert_eq!(t.raw(|b| put32(b, 8, 1)), Some(E::Version), "version 1");
+    assert_eq!(t.raw(|b| { put32(b, 8, 1); b.truncate(296) }), Some(E::Version), "version 1, as short as its header");
+    assert_eq!(t.raw(|b| b.truncate(11)), Some(E::Size), "too short to say its version");
     assert_eq!(t.raw(|b| b[TOOL_AT] = 1), Some(E::Header), "a control character in the tool string");
     assert_eq!(t.raw(|b| b[TOOL_AT + TOOL_MAX - 1] = b'x'), Some(E::Header), "a byte after the tool string");
     assert_eq!(t.raw(|b| put32(b, 12, TOOL_MAX as u32 + 1)), Some(E::Header), "a tool string longer than its field");
@@ -257,7 +265,7 @@ fn container_hash_and_binding_cases() {
     assert_eq!(t.raw(|b| b.extend([0; 8])), Some(E::Layout), "bytes after the last section");
     assert_eq!(t.raw(|b| b.truncate(b.len() - 4)), Some(E::Layout), "the last section cut short");
     // The hash guards the whole file, the header too.
-    for at in [HEADER_LEN + 3, LM_HASH_AT, t.image.len() - 1] {
+    for at in [HEADER_LEN + 3, LM_HASH_AT, CAP_HASH_AT, seg(&t.image, SEG_CAPPED_ENTS).0 + 9, t.image.len() - 1] {
         let mut b = t.image.clone();
         b[at] ^= 0x10;
         assert_eq!(t.load(b).err(), Some(E::Hash), "byte {at} changed, the hash not recomputed");
@@ -320,7 +328,7 @@ fn rd_to_lex_cases() {
 fn entry_cases() {
     use PredidxError as E;
     let t = toy("ents");
-    let p = Parts::of(&t.built);
+    let p = Parts::of(&t.built, &t.capped);
     let (n_rd, n_words, last) = (p.rd.len() as u32, t.base.core_word_count() as u32, p.ents.len() - 1);
     assert_eq!(t.case(|p| p.ents[last].rd = n_rd), Some(E::EntReading));
     assert_eq!(t.case(|p| p.ents[last].wix = n_words), Some(E::EntWord));
@@ -358,6 +366,79 @@ fn entry_cases() {
     assert_eq!(t.case(|p| { p.ents.pop(); }), Some(E::EntWords), "an entry short");
 }
 
+/// The two sections of the capped core (docs/spec/prediction-index-binary.md §4): one bad file per check, the hash recomputed.
+#[test]
+fn capped_section_cases() {
+    use PredidxError as E;
+    let t = toy("capped");
+    let p = Parts::of(&t.built, &t.capped);
+    let n = t.base.core_ents();
+    assert!(p.capped.len() == n && n % 64 != 0 && p.bits.len() == 1, "premise: {n} entry positions, one word of bits with spare ones");
+    let range_of = |syl: &str| t.base.range(t.base.find(&t.base.ids(&[syl.into()])).unwrap());
+    let (ma, ba) = (range_of("ㄇㄚ"), range_of("ㄅㄚ"));
+    let word = |e: &crate::Ent| t.base.str_at(e.off, e.len).to_string();
+    assert!(ma.len() >= 2 && ba.len() >= 2 && p.capped[ma.start].score > p.capped[ma.end - 1].score, "premise: two readings with several entries, ㄇㄚ's scores not all one");
+    assert!(ba.clone().all(|q| word(&p.capped[q]) != word(&p.capped[ma.start])), "premise: ㄇㄚ's best word is no word of ㄅㄚ");
+    // The sections' lengths.
+    assert_eq!(t.case(|p| { p.capped.pop(); }), Some(E::CappedLen), "one entry (16 bytes) short");
+    assert_eq!(t.case(|p| p.capped.push(p.capped[0])), Some(E::CappedLen), "one entry more");
+    assert_eq!(t.case(|p| p.capped.clear()), Some(E::CappedLen));
+    assert_eq!(t.case(|p| p.bits.push(0)), Some(E::CapBitsLen), "one word more");
+    assert_eq!(t.case(|p| p.bits.clear()), Some(E::CapBitsLen));
+    assert_eq!(t.case(|p| p.bits[0] |= 1 << 63), Some(E::CapBitsSpare), "a bit past the last entry position");
+    assert_eq!(t.case(|p| p.bits[0] |= 1 << n), Some(E::CapBitsSpare), "the first spare bit");
+    assert_eq!(t.case(|p| p.bits[0] ^= 1 << (n - 1)), None, "the last entry's own bit is any bit");
+    // The scores.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(t.case(|p| p.capped[ma.start + 1].score = bad), Some(E::CappedScore), "{bad}");
+    }
+    assert_eq!(t.case(|p| p.capped.swap(ma.start, ma.end - 1)), Some(E::CappedOrder), "a reading whose scores ascend");
+    assert_eq!(t.case(|p| p.capped[ma.end - 1].score = p.capped[ma.start].score + 1.0), Some(E::CappedOrder));
+    assert_eq!(t.case(|p| p.capped[ma.start + 1].score = p.capped[ma.start].score), None, "equal scores are in order");
+    // The strings: another reading's word, a length one more (the string then ends inside the next character or past the pool), two
+    // readings that trade an entry, one word twice.
+    let other = (p.capped[ba.start].off, p.capped[ba.start].len);
+    assert_eq!(t.case(|p| (p.capped[ma.start].off, p.capped[ma.start].len) = other), Some(E::CappedEntry), "a word of another reading");
+    assert_eq!(t.case(|p| p.capped[ma.start].len += 1), Some(E::CappedEntry), "a length one more");
+    assert_eq!(t.case(|p| p.capped[n - 1].len += 1), Some(E::CappedEntry), "the last entry, a length one more");
+    assert_eq!(t.case(|p| p.capped[0].off = u32::MAX), Some(E::CappedEntry), "an offset past the pool");
+    let trade = |p: &mut Parts| {
+        let (a, b) = ((p.capped[ma.start].off, p.capped[ma.start].len), (p.capped[ba.start].off, p.capped[ba.start].len));
+        ((p.capped[ma.start].off, p.capped[ma.start].len), (p.capped[ba.start].off, p.capped[ba.start].len)) = (b, a);
+    };
+    assert_eq!(t.case(trade), Some(E::CappedEntry), "two readings trade an entry (the scores stay)");
+    let twice = (p.capped[ma.start].off, p.capped[ma.start].len);
+    assert_eq!(t.case(|p| (p.capped[ma.start + 1].off, p.capped[ma.start + 1].len) = twice), Some(E::CappedEntry), "one word twice, another missing");
+    // A reading's entries in another order with their scores still descending is the cap's own freedom.
+    let tie = |p: &mut Parts| {
+        let s = p.capped[ma.start].score;
+        p.capped[ma.clone()].iter_mut().for_each(|e| e.score = s);
+        p.capped[ma.clone()].reverse();
+    };
+    assert_eq!(t.case(tie), None, "re-ordered within a reading");
+    assert_eq!(t.case(|_| ()), None, "the unchanged tables load");
+}
+
+/// A lexicon core of exactly 64 entry positions: the last word of the overlay bits has no spare bit, and its top bit is an entry's.
+#[test]
+fn a_core_of_64_entries_has_no_spare_overlay_bit() {
+    let more: String = (0..48u32).map(|i| format!("ㄆㄚ {} -{}\n", char::from_u32(0x4E00 + i).unwrap(), 5.0 + i as f64 / 100.0)).collect();
+    let dir = write_dir("sixty-four", &format!("{BASE}{more}"));
+    let (base, lm) = (mapped_base(&dir), toy_lm_with(2));
+    assert_eq!(base.core_ents(), 64, "premise");
+    let capped = capped_of(&base, &dir, &lm);
+    let built = capped.index_core(base.clone(), &lm);
+    let load_parts = |p: &Parts| load(Arc::new(Image::Owned(p.image(&Bind::of(&base, &lm, &capped)).into_boxed_slice())), base.clone(), &lm, &capped).err();
+    let mut p = Parts::of(&built, &capped);
+    assert_eq!((p.bits.len(), load_parts(&p)), (1, None));
+    p.bits[0] ^= 1 << 63;
+    assert_eq!(load_parts(&p), None, "bit 63 is the last entry's");
+    p.bits.push(0);
+    assert_eq!(load_parts(&p), Some(PredidxError::CapBitsLen));
+    assert_eq!(build_image_with(&dir, &lm, TOOL_FIXED).unwrap(), encode(&capped, &built, &Bind::of(&base, &lm, &capped), TOOL_FIXED));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `Lm::word_ids` is `Lm::word_id` word by word, whatever the order of the words: ascending (the lexicon's words by number, one walk),
 /// descending, repeated, the markers, words the model lacks.
 #[test]
@@ -379,7 +460,7 @@ fn word_ids_are_word_id_of_each_word() {
 fn prefix_and_bucket_cases() {
     use PredidxError as E;
     let t = toy("prefix");
-    let p = Parts::of(&t.built);
+    let p = Parts::of(&t.built, &t.capped);
     let n = p.ents.len() as u32;
     let first_of = |e: &Ent| t.base.reading_syllables(p.rd[e.rd as usize] as usize)[0].to_string();
     assert_eq!(t.case(|p| p.keys = vec![(Vec::new(), Vec::new()); MAX_KEYS]), Some(E::PrefixCount));
@@ -490,7 +571,8 @@ fn random_mutations_are_refused_or_safe_within_the_time_limit() {
 
 /// The derivation is pinned: the image of the fixed input (the small lexicon, the model made here, a fixed tool string) is these bytes. A
 /// change to how the tables are derived or laid out moves this hash; then `DERIVE_VERSION` goes up by one with it (and files of the old
-/// version are refused). Built twice, the same bytes.
+/// version are refused). Built twice, the same bytes. (Version 2 of the format, with the capped entries and the overlay bits in the file,
+/// made the derivation version 2 and moved the hash from c296b646….)
 #[test]
 fn the_fixed_input_builds_the_pinned_image() {
     let t = toy("pinned");
@@ -499,7 +581,7 @@ fn the_fixed_input_builds_the_pinned_image() {
     assert_eq!(image, t.image);
     // The scores are log10 of counts: pinned where the other float goldens are made (macOS); elsewhere the last bit is the platform's.
     if cfg!(target_os = "macos") {
-        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (1, "c296b646c1e70a5db33ebca04cb6f98c000d58a9050092ed23c2ec71a2e50aed"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
+        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (2, "e457c7448ac7ae3133b51ceeaef61dcbde93ef192a9e362e066867f7df37268a"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
     }
     // Without the lexicon file there is nothing to bind to.
     std::fs::remove_file(t.dir.join(crate::engine::LEXICON_BIN_FILE)).unwrap();
@@ -543,9 +625,9 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     let by_wix = || (0..base.core_word_count() as u32).map(|w| base.word_by_wix(w));
     assert_eq!(lm.word_ids(by_wix()), by_wix().map(|w| lm.word_id(w).unwrap_or(u32::MAX)).collect::<Vec<u32>>(), "the one walk gives every word its model id");
     let image = build_image(&d, &lm_path).unwrap();
-    assert_eq!(image, encode(&built, &Bind::of(&base, &lm, &capped), TOOL), "two builds, the same bytes");
+    assert_eq!(image, encode(&capped, &built, &Bind::of(&base, &lm, &capped), TOOL), "two builds, the same bytes");
     println!("predidx: the shipped image is {} bytes", image.len());
-    for (name, (off, len)) in ["ents", "rd_to_lex", "key_chars", "key_tab", "buckets"].iter().zip(container(&image).unwrap()) {
+    for (name, (off, len)) in ["ents", "rd_to_lex", "key_chars", "key_tab", "buckets", "capped_ents", "cap_bits"].iter().zip(container(&image).unwrap()) {
         println!("predidx: section {name} at {off}, {len} bytes");
     }
     assert!((image.len() as u64) * 2 <= MAX_FILE, "the cap stays at least twice the shipped file");
@@ -561,7 +643,7 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     drop(mapped);
     // Every entry one word (its model id with it; score, length, reading and so the order untouched), the hash recomputed: on another
     // thread, refused within 5 s.
-    let mut p = Parts::of(&built);
+    let mut p = Parts::of(&built, &capped);
     let (w0, wid0) = (p.ents[0].wix, p.ents[0].wid);
     p.ents.iter_mut().for_each(|e| (e.wix, e.wid) = (w0, wid0));
     let bad = p.image(&Bind::of(&base, &lm, &capped));
