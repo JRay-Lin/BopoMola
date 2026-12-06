@@ -30,6 +30,7 @@
   <a href="#採用善解的開源專案">開源採用</a> ·
   <a href="#給唯音輸入法使用者">唯音辭典</a> ·
   <a href="#文件與授權">文件與授權</a> ·
+  <a href="#star-趨勢">Star 趨勢</a> ·
   <a href="#贊助">贊助</a>
 </p>
 
@@ -155,6 +156,20 @@ brew install --cask nanako0129/tap/bopomola
 | 版本變化與發佈說明 | https://bopomola.dev/updates （每版變化、已合併改動與已知問題）與 [`docs/releases/`](docs/releases/) |
 | 行為規格與開發參與 | [`docs/spec/`](docs/spec/) 與 [`CONTRIBUTING.md`](CONTRIBUTING.md)（參與開發、回報選錯的字） |
 | 程式與資料授權 | 程式碼為 Apache-2.0（[`LICENSE`](LICENSE)）；App 內含的 Sparkle 為 MIT（[`LICENSES/Sparkle-MIT.txt`](LICENSES/Sparkle-MIT.txt)，含它附帶的第三方授權）；資料見 [`LICENSES/data.md`](LICENSES/data.md) 與 https://bopomola.dev/licenses |
+
+---
+
+## Star 趨勢
+
+<a href="https://www.star-history.com/?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&theme=dark&legend=top-left">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+  </picture>
+</a>
+
+Nanako0129/BopoMola 隨時間推移的 GitHub Star 成長趨勢。
 
 ---
 

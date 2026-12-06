@@ -30,6 +30,7 @@
   <a href="#open-source-projects-adopting-bopomola">Adopters</a> ·
   <a href="#for-vchewing-users">vChewing</a> ·
   <a href="#documentation-licensing--contributing">Docs &amp; Licensing</a> ·
+  <a href="#star-history">Star History</a> ·
   <a href="#sponsor">Sponsor</a>
 </p>
 
@@ -186,6 +187,20 @@ vChewing can load [`vchewing-dict-2`](https://github.com/Nanako0129/BopoMola/rel
 | Release History & Known Issues | [bopomola.dev/updates](https://bopomola.dev/updates) and [`docs/releases/`](docs/releases/) |
 | Specifications & Contributing | [`docs/spec/`](docs/spec/) and [`CONTRIBUTING.md`](CONTRIBUTING.md) (development setup and reporting misselected characters) |
 | Licenses | Code: Apache-2.0 ([`LICENSE`](LICENSE)); bundled Sparkle updater (macOS): MIT ([`LICENSES/Sparkle-MIT.txt`](LICENSES/Sparkle-MIT.txt), including third-party notices); lexicon and model data sources: [`LICENSES/data.md`](LICENSES/data.md) and [bopomola.dev/licenses](https://bopomola.dev/licenses) |
+
+---
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&theme=dark&legend=top-left">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=nanako0129%2Fbopomola&type=date&legend=top-left">
+  </picture>
+</a>
+
+Star history growth over time for Nanako0129/BopoMola.
 
 ---
 
