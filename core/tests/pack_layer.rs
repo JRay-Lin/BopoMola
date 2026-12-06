@@ -519,7 +519,7 @@ fn every_pack_mask_reads_as_the_lexicon_parsed_from_one_text_over_the_mapped_cor
 /// The pack masks compared (docs/spec/lexicon-and-packs.md §4.1): all of 0–31, and the medical (32), legal (64) and both (96) bits added to the masks 0, 29 (the
 /// App's default) and 31: 41 masks. All 128 masks took 3,860 s of user time against 931 s for 0–31 (one run each on a loaded 12-core Mac, 623 s and 143 s of
 /// wall time; 1,438 s inside a whole `make test-rust`), more than the 10 extra minutes the 0–127 comparison was allowed to cost. While `data/packs` has no
-/// `medical-add.tsv` and `legal-add.tsv`, a mask with those bits reads as the same mask without them.
+/// `legal-add.tsv`, a mask with the legal bit reads as the same mask without it.
 const MASKS: [u32; 41] = {
     let mut m = [0u32; 41];
     let mut i = 0;
@@ -590,8 +590,8 @@ fn no_shipping_pack_has_a_word_of_the_core_or_a_one_syllable_row_or_a_colloquial
     let colloq: HashSet<String> = core.colloq_rows().into_iter().map(|r| r.1).collect();
     assert!(colloq.len() > 5, "premise: the core has colloquial rows ({})", colloq.len());
     for (_, f) in PACK_FILES {
-        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
-        if !root().join("data/packs").join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+        // The legal pack file is not in the tree yet (it comes with the legal pack PR): skipped only while the file is absent.
+        if !root().join("data/packs").join(f).exists() && f == "legal-add.tsv" {
             continue;
         }
         let text = read(root().join("data/packs").join(f));
