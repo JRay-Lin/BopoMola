@@ -332,6 +332,14 @@ class Pins(Domain):
         self.assertIn(f"心超\t{R1}\tbase\tpin; X=新鈔\n", files["medical-boost.tsv"])
         self.assertEqual(self.adds(files), set())
 
+    def test_a_pinned_boost_word_displacing_its_own_x_in_formal_stays_but_one_displacing_another_word_goes(self):
+        base = {"心超": frozenset({R1}), "新鈔": frozenset({R1}), "別的詞": frozenset({"q"})}
+        kw = dict(x={"心超": ("新鈔", "新鈔")}, c2dom={"新鈔": (99, 9)}, base_over=base, pins=frozenset({"心超"}))
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "manual"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "新鈔"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), ({(R1, "心超")}, []))              # the pin pushes its own X off in both profiles: not (c)
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "manual"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "別的詞"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), (set(), [(R1, "心超", "別的詞", "formal")]))
+
     def test_x_report_has_a_row_for_every_win_with_the_method_and_both_numbers(self):
         info = {}
         base = {"心超": frozenset({R1}), "新鈔": frozenset({R1})}

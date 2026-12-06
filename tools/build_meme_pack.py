@@ -865,7 +865,11 @@ def build_domain(tag, cands, call, cdom, wiki, x_table, c2dom, decode, base_over
     ldrop, bdrop = [], 0
 
     def exempt(r, w, prof, o):
-        return prof == "chat" and (r, w) in rec and rec[(r, w)][0] == o
+        # A word that won on the count is exempt only in chat (the profile it was compared in); a pin displacing its own recorded X is never (c),
+        # in either profile (§10 指定詞: 指定就是要它在這個讀音勝出).
+        if (r, w) not in rec or rec[(r, w)][0] != o:
+            return False
+        return prof == "chat" or rec[(r, w)][4] == "pin"
 
     def with_boost(pack_dir_):
         if pack_dir_:
