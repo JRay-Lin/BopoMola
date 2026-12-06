@@ -312,7 +312,7 @@ pre.cite { white-space: pre-wrap; overflow-wrap: anywhere; }
 .btn.sponsor:hover { background: var(--seal); color: var(--seal-ink); border-color: var(--seal); }
 
 /* 教學截圖卡片（新手教學頁） */
-.shot-grid { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr); gap: 16px; align-items: start; margin: 20px 0 0; max-width: 1120px; }
+.shot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; margin: 20px 0 0; max-width: 1120px; }
 figure.shot { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-elevated); display: flex; flex-direction: column; gap: 10px; }
 figure.shot.shot-single { max-width: var(--prose-max); margin: 16px 0 0; }
 figure.shot a { display: block; text-decoration: none; }
