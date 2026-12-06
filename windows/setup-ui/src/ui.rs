@@ -16,6 +16,7 @@ use crate::progress::{
     self, ErrorDisplay, OperationKind, ERROR_INSTALL_USEREXIT_CODE,
     ERROR_SUCCESS_REBOOT_REQUIRED_CODE,
 };
+use crate::progress::{EscAction, PageKind, Role};
 use crate::sys_win::{self, wide_nul, TokenFacts};
 use crate::theme::{
     self, Palette, AFTER_INDICATOR_DIP, BODY_PT, BUTTON_GAP_DIP, BUTTON_HEIGHT_DIP,
@@ -27,7 +28,7 @@ use crate::theme::{
 use crate::version::{self, InstallRelation, Version};
 use crate::AppMode;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
@@ -86,7 +87,23 @@ const ID_CHK_KEEP_MEMORY: usize = 107;
 const ID_PROGRESS_BAR: usize = 108;
 const ID_DETAIL_EDIT: usize = 109;
 
-const STEPS: [&str; 3] = ["歡迎", "安裝", "完成"];
+use windows_sys::Win32::UI::Controls::{
+    CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT,
+    NMCUSTOMDRAW, NM_CUSTOMDRAW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, IsChild, IsDialogMessageW, IsWindowVisible, BM_CLICK, DLGC_HASSETSEL, DLGC_WANTARROWS,
+    DLGC_WANTCHARS, GWLP_WNDPROC, UISF_HIDEACCEL, UISF_HIDEFOCUS, UIS_CLEAR, UIS_INITIALIZE, UIS_SET, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHANGEUISTATE, WM_GETDLGCODE, WM_KEYDOWN, WM_NOTIFY, WM_QUERYUISTATE, WM_UPDATEUISTATE,
+    WNDPROC, WS_EX_CONTROLPARENT,
+};
+
+/// `ODS_NOFOCUSRECT` (DRAWITEMSTRUCT.itemState): the keyboard-cue state says to hide the focus rectangle.
+const ODS_NOFOCUSRECT: u32 = 0x0200;
+
+const STEP_FIRST: &str = "歡迎";
+const STEP_LAST: &str = "完成";
 
 const WELCOME_DETAILS_TEXT: &str = "安裝位置：C:\\Program Files\\Shanjie\\（供這台電腦的所有使用者使用，安裝與移除時會由系統請求管理員權限）。\r\n升級與修復會保留原有的設定與選字記憶；隨時可於「設定 → 應用程式 → 已安裝的應用程式」中修復或解除安裝。\r\n授權：程式 Apache-2.0；詞庫 MIT（小麥注音）；語言模型與擴充詞庫 CC BY-SA 4.0。";
 
@@ -134,6 +151,7 @@ enum Page {
         op: OperationKind,
     },
     Error {
+        op: OperationKind,
         display: ErrorDisplay,
         copied: bool,
     },
@@ -150,6 +168,20 @@ impl Page {
             | Self::UninstallConfirm { .. } => 0,
             Self::Progress { .. } | Self::Error { .. } => 1,
             Self::Finish { .. } => 2,
+        }
+    }
+
+    fn kind(&self) -> PageKind {
+        match self {
+            Self::WelcomeInstall { .. } => PageKind::WelcomeInstall,
+            Self::WelcomeUpgrade { .. } => PageKind::WelcomeUpgrade,
+            Self::WelcomeMaintain { .. } => PageKind::WelcomeMaintain,
+            Self::NewerInstalled { .. } => PageKind::NewerInstalled,
+            Self::NotInstalledNotice => PageKind::NotInstalled,
+            Self::UninstallConfirm { .. } => PageKind::UninstallConfirm,
+            Self::Progress { op, .. } => PageKind::Progress(*op),
+            Self::Finish { op } => PageKind::Finish(*op),
+            Self::Error { op, .. } => PageKind::Error(*op),
         }
     }
 
@@ -276,6 +308,11 @@ struct UiState {
     cancel_flag: Option<Arc<AtomicBool>>,
     progress_marquee: bool,
     window_title: &'static str,
+    /// Page kind the current controls were built for (to keep focus across same-page rebuilds).
+    focus_kind: Option<PageKind>,
+    /// Control id that had keyboard focus when the window was last deactivated (restored on reactivation).
+    /// Cleared whenever the controls are rebuilt (page change), since the controls it names are gone.
+    saved_focus: Option<usize>,
 }
 
 impl UiState {
@@ -633,7 +670,191 @@ fn create_child(
     }
 }
 
+fn role_id(r: Role) -> usize {
+    match r {
+        Role::Primary => ID_BTN_PRIMARY,
+        Role::Secondary => ID_BTN_SECONDARY,
+        Role::Tertiary => ID_BTN_TERTIARY,
+        Role::Disclosure => ID_BTN_DISCLOSURE,
+        Role::CopyError => ID_BTN_COPY_ERR,
+        Role::KeepSettings => ID_CHK_KEEP_SETTINGS,
+        Role::KeepMemory => ID_CHK_KEEP_MEMORY,
+    }
+}
+
+fn id_role(id: usize) -> Option<Role> {
+    [
+        Role::Primary,
+        Role::Secondary,
+        Role::Tertiary,
+        Role::Disclosure,
+        Role::CopyError,
+        Role::KeepSettings,
+        Role::KeepMemory,
+    ]
+    .into_iter()
+    .find(|&r| role_id(r) == id)
+}
+
+/// Role of the control that currently has keyboard focus (None when focus is elsewhere).
+fn focused_role() -> Option<Role> {
+    // SAFETY: plain query of the calling thread's focus window.
+    let f = unsafe { GetFocus() };
+    if f.is_null() {
+        return None;
+    }
+    UI.with(|cell| {
+        let g = cell.borrow();
+        let st = g.as_ref()?;
+        st.children.iter().find(|&&(_, h)| h == f).and_then(|&(id, _)| id_role(id))
+    })
+}
+
+/// Presses the control with this role (BM_CLICK keeps the normal WM_COMMAND path). Returns whether it existed.
+fn click_role(r: Role) -> bool {
+    let h = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.children.iter().find(|&&(id, _)| id == role_id(r)).map(|&(_, h)| h))
+    });
+    match h {
+        Some(h) if !h.is_null() => {
+            // SAFETY: live child button; no UI RefCell borrow held (BM_CLICK dispatches WM_COMMAND synchronously).
+            unsafe { SendMessageW(h, BM_CLICK, 0, 0) };
+            true
+        }
+        _ => false,
+    }
+}
+
+fn child_by_id(id: usize) -> Option<HWND> {
+    UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|st| st.children.iter().find(|&&(cid, _)| cid == id).map(|&(_, h)| h))
+    })
+}
+
+/// A plain top-level window (unlike a dialog, whose `DefDlgProc` does this) never initialises the keyboard-cue
+/// state, so every child starts with focus rectangles shown even after a mouse launch. `UIS_INITIALIZE` lets the
+/// system pick from the last input device and the "show keyboard cues" setting; Tab / Alt later clear
+/// `UISF_HIDEFOCUS` (`IsDialogMessageW` sends `WM_CHANGEUISTATE` to the window, `DefWindowProc` forwards it as
+/// `WM_UPDATEUISTATE` to every child, which repaints).
+fn init_ui_state(hwnd: HWND) {
+    // SAFETY: plain message to our own window; `MAKEWPARAM(UIS_INITIALIZE, 0)` = `UIS_INITIALIZE`.
+    unsafe { SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0) };
+}
+
+/// Controls created after `init_ui_state` (page changes) copy the window's current keyboard-cue state explicitly,
+/// so they never start with a different state than the controls already on screen.
+fn sync_ui_state(parent: HWND, child: HWND) {
+    // SAFETY: `parent` / `child` are live windows of this thread.
+    unsafe {
+        let st = SendMessageW(parent, WM_QUERYUISTATE, 0, 0) as u32;
+        for flag in [UISF_HIDEFOCUS, UISF_HIDEACCEL] {
+            let action = if st & flag != 0 { UIS_SET } else { UIS_CLEAR };
+            SendMessageW(child, WM_UPDATEUISTATE, (action | (flag << 16)) as usize, 0);
+        }
+    }
+}
+
+/// WM_ACTIVATE. Deactivation remembers which of our controls had focus; activation puts focus back on it (see
+/// `progress::activation_focus`), which also covers the first activation and a closed `MessageBoxW`. `DefWindowProc`
+/// would otherwise move focus to the window itself. True = handled (caller returns 0).
+fn handle_activate(hwnd: HWND, wparam: WPARAM) -> bool {
+    if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+        // SAFETY: plain focus query on the UI thread.
+        let f = unsafe { GetFocus() };
+        // SAFETY: `hwnd` is our live window.
+        let ours = !f.is_null() && unsafe { IsChild(hwnd, f) } != 0;
+        UI.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.saved_focus = if ours {
+                    st.children.iter().find(|&&(_, h)| h == f).map(|&(id, _)| id)
+                } else {
+                    None
+                };
+            }
+        });
+        return true;
+    }
+    if (wparam >> 16) & 0xFFFF != 0 {
+        return true; // activated while minimised: leave focus alone (as DefWindowProc does)
+    }
+    let Some((saved, initial)) = UI.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|st| (st.saved_focus, st.page.kind().initial_focus().map(role_id)))
+    }) else {
+        return false;
+    };
+    // SAFETY: visibility / enabled queries on a live child.
+    let usable = saved
+        .and_then(child_by_id)
+        .is_some_and(|h| unsafe { IsWindowVisible(h) != 0 && IsWindowEnabled(h) != 0 });
+    match progress::activation_focus(saved, usable, initial).and_then(child_by_id) {
+        Some(h) => {
+            // SAFETY: focuses a live child of the main window; no UI RefCell borrow is held.
+            unsafe { SetFocus(h) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Original window procedure of the (single) error-code box, kept for `detail_edit_proc`.
+static DETAIL_EDIT_PREV_PROC: AtomicIsize = AtomicIsize::new(0);
+
+/// The read-only multi-line error-code box must not swallow Tab: otherwise a keyboard user who tabs into it to select
+/// the text cannot tab out again (the main window is not a dialog, so nothing handles the Tab the box keeps).
+/// Reporting only arrows / chars / select-all-on-focus lets `IsDialogMessageW` own Tab and Shift+Tab, while arrows
+/// still scroll the text and Tab focus still selects it all for copying. Everything else is the stock EDIT behaviour.
+unsafe extern "system" fn detail_edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_GETDLGCODE {
+        return (DLGC_HASSETSEL | DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT;
+    }
+    let prev = DETAIL_EDIT_PREV_PROC.load(Ordering::Acquire);
+    // SAFETY: `prev` is the EDIT class's own window procedure, stored before this one was installed.
+    unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wparam, lparam) }
+}
+
+fn subclass_detail_edit(ed: HWND) {
+    if ed.is_null() {
+        return;
+    }
+    // SAFETY: subclasses a window of this thread; the original procedure is stored before the new one is installed
+    // (the UI thread dispatches no message in between).
+    unsafe {
+        let prev = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(ed, GWLP_WNDPROC);
+        DETAIL_EDIT_PREV_PROC.store(prev, Ordering::Release);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(ed, GWLP_WNDPROC, detail_edit_proc as *const () as isize);
+    }
+}
+
+/// Enter / Esc for the current page (see `PageKind::enter_target` / `esc_action`). True = key consumed.
+fn handle_page_key(vk: u16, hwnd: HWND) -> bool {
+    let Some(kind) = UI.with(|cell| cell.borrow().as_ref().map(|st| st.page.kind())) else {
+        return false;
+    };
+    if vk == VK_ESCAPE {
+        match kind.esc_action() {
+            EscAction::Click(r) => click_role(r),
+            EscAction::CloseWindow => {
+                // SAFETY: routes through the normal close path (which asks for confirmation mid-operation).
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                true
+            }
+            EscAction::Nothing => false,
+        }
+    } else {
+        kind.enter_target(focused_role()).is_some_and(click_role)
+    }
+}
+
 fn rebuild_page_controls() {
+    // Keep focus on the same control when only the page's contents change (e.g. the details disclosure).
+    let prev = UI.with(|cell| cell.borrow().as_ref().map(|st| st.focus_kind)).flatten();
+    let prev_role = focused_role();
     destroy_children_outside_borrow();
 
     let snapshot = UI.with(|cell| {
@@ -675,10 +896,11 @@ fn rebuild_page_controls() {
     let mut created: Vec<(usize, HWND)> = Vec::new();
     let add_btn_row = |out: &mut Vec<(usize, HWND)>, items: &[(usize, &str, i32)]| {
         // Right-aligned button row: items ordered left-to-right; rightmost is primary.
-        let mut right_x = cw - margin;
-        for &(id, label, w_dip) in items.iter().rev() {
+        // Created left-to-right so the Tab (z-)order follows the visual order.
+        let total: i32 = items.iter().map(|&(_, _, w)| sc(w)).sum::<i32>() + btn_gap * (items.len() as i32 - 1);
+        let mut x = cw - margin - total;
+        for &(id, label, w_dip) in items {
             let bw = sc(w_dip);
-            let bx = right_x - bw;
             let h = create_child(
                 hinst,
                 hwnd,
@@ -686,7 +908,7 @@ fn rebuild_page_controls() {
                 label,
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
-                bx,
+                x,
                 bottom_y,
                 bw,
                 btn_h,
@@ -694,7 +916,7 @@ fn rebuild_page_controls() {
                 small_font,
             );
             out.push((id, h));
-            right_x = bx - btn_gap;
+            x += bw + btn_gap;
         }
     };
 
@@ -834,7 +1056,7 @@ fn rebuild_page_controls() {
                 add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成", 92)]);
             }
         }
-        Page::Error { display, copied } => {
+        Page::Error { display, copied, .. } => {
             let box_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 56);
             let box_h = sc(DETAIL_HEIGHT_DIP);
             let ed = create_child(
@@ -842,7 +1064,7 @@ fn rebuild_page_controls() {
                 hwnd,
                 edit_cls.as_ptr(),
                 &display.detail_code_only,
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
                 0,
                 margin,
                 box_y,
@@ -851,6 +1073,7 @@ fn rebuild_page_controls() {
                 ID_DETAIL_EDIT,
                 detail_font,
             );
+            subclass_detail_edit(ed);
             created.push((ID_DETAIL_EDIT, ed));
 
             let copy_label = if *copied { "已拷貝" } else { "拷貝錯誤代碼" };
@@ -874,12 +1097,27 @@ fn rebuild_page_controls() {
     }
 
     let is_marquee = matches!(page, Page::Progress { percent: None, .. });
+    let kind = page.kind();
+    let focus_role = match prev_role {
+        Some(r) if prev == Some(kind) && created.iter().any(|&(id, _)| id == role_id(r)) => Some(r),
+        _ => kind.initial_focus(),
+    };
+    let focus_h = focus_role.and_then(|r| created.iter().find(|&&(id, _)| id == role_id(r)).map(|&(_, h)| h));
+    for &(_, h) in &created {
+        sync_ui_state(hwnd, h);
+    }
     UI.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            st.saved_focus = None;
             st.children = created;
             st.progress_marquee = is_marquee;
+            st.focus_kind = Some(kind);
         }
     });
+    if let Some(h) = focus_h {
+        // SAFETY: focuses a live child of the main window; no UI RefCell borrow is held.
+        unsafe { SetFocus(h) };
+    }
 
     // SAFETY: triggers repaint of main window.
     unsafe {
@@ -1314,6 +1552,7 @@ fn handle_op_done() {
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.page = Page::Error {
+                    op,
                     display: progress::format_error(op, code),
                     copied: false,
                 };
@@ -1323,6 +1562,7 @@ fn handle_op_done() {
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.page = Page::Error {
+                    op,
                     display: progress::format_error(op, code),
                     copied: false,
                 };
@@ -1367,7 +1607,7 @@ fn paint_header_icon(hdc: HDC, x: i32, y: i32, dpi: u32, icon: HICON) {
     }
 }
 
-fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fonts: &Fonts, current: usize) {
+fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fonts: &Fonts, current: usize, step_mid: &str) {
     let dot = theme::scale_dip(STEP_DOT_SIZE_DIP, dpi);
     let dot_gap = theme::scale_dip(DOT_LABEL_SPACING_DIP, dpi);
     let item_gap = theme::scale_dip(INDICATOR_SPACING_DIP, dpi);
@@ -1377,7 +1617,7 @@ fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fon
     // SAFETY: standard GDI drawing with matched object cleanup.
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        for (idx, label) in STEPS.iter().enumerate() {
+        for (idx, label) in [STEP_FIRST, step_mid, STEP_LAST].into_iter().enumerate() {
             let label_w = wide_nul(label);
             let font = if idx == current { fonts.small_bold } else { fonts.small };
             let old_f = SelectObject(hdc, font as HGDIOBJ);
@@ -1449,7 +1689,7 @@ fn handle_paint(hwnd: HWND) {
         let top_y = sc(VERTICAL_INSET_DIP);
         let content_w = (client.right - client.left - 2 * margin).max(sc(200));
 
-        paint_step_indicator(hdc, margin, top_y, dpi, &st.palette, &st.fonts, st.page.step_index());
+        paint_step_indicator(hdc, margin, top_y, dpi, &st.palette, &st.fonts, st.page.step_index(), st.page.kind().step_label());
 
         let header_y = top_y + sc(18 + AFTER_INDICATOR_DIP);
         let (heading, body) = page_texts(&st.page, &st.cfg.bundled_version.display());
@@ -1528,7 +1768,7 @@ fn handle_draw_item(dis: &DRAWITEMSTRUCT) {
         let is_disclosure = ctrl_id == ID_BTN_DISCLOSURE;
         let selected = (dis.itemState & ODS_SELECTED) != 0;
         let disabled = (dis.itemState & ODS_DISABLED) != 0;
-        let focused = (dis.itemState & ODS_FOCUS) != 0;
+        let focused = (dis.itemState & ODS_FOCUS) != 0 && (dis.itemState & ODS_NOFOCUSRECT) == 0;
 
         let mut text_buf = [0u16; 128];
         // SAFETY: reads button text from valid child HWND.
@@ -1622,6 +1862,62 @@ fn handle_draw_item(dis: &DRAWITEMSTRUCT) {
     });
 }
 
+/// Dark mode only: draws a themed checkbox with the system square and palette-coloured label (comctl32 v6 draws
+/// the label of a themed checkbox itself, in black, ignoring `SetTextColor`). Light mode and any failure fall
+/// through to the system drawing (`CDRF_DODEFAULT`).
+fn paint_dark_checkbox(nm: &NMCUSTOMDRAW) -> LRESULT {
+    if nm.dwDrawStage != CDDS_PREPAINT {
+        return 0;
+    }
+    UI.with(|cell| {
+        let g = cell.borrow();
+        let Some(st) = g.as_ref() else { return 0 };
+        if !st.palette.dark {
+            return 0;
+        }
+        let h = nm.hdr.hwndFrom;
+        let hdc = nm.hdc;
+        let rc = nm.rc;
+        // SAFETY: queries the live control; drawing uses the DC handed to us for this notification.
+        unsafe {
+            // Checked state comes from BM_GETCHECK (CDIS_CHECKED is not reliably set for checkboxes).
+            let checked = SendMessageW(h, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED as u32;
+            let disabled = nm.uItemState & CDIS_DISABLED != 0;
+            let state = theme::checkbox_state(
+                checked,
+                nm.uItemState & CDIS_HOT != 0,
+                nm.uItemState & CDIS_SELECTED != 0,
+                disabled,
+            );
+            FillRect(hdc, &rc, st.brushes.bg);
+            let Some(box_w) = sys_win::draw_themed_checkbox_box(h, hdc, &rc, state) else { return 0 };
+
+            let mut text = [0u16; 128];
+            let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, text.as_mut_ptr(), text.len() as i32);
+            let mut trc = RECT {
+                left: rc.left + box_w + theme::scale_dip(theme::CHECKBOX_TEXT_GAP_DIP, st.dpi),
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, if disabled { st.palette.secondary } else { st.palette.fg });
+            let old_f = SelectObject(hdc, st.fonts.small as HGDIOBJ);
+            DrawTextW(hdc, text.as_ptr(), len, &mut trc, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            // Focus rectangle around the label, unless keyboard cues are hidden (no keyboard use yet).
+            let hide_focus = SendMessageW(h, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0;
+            if nm.uItemState & CDIS_FOCUS != 0 && !hide_focus {
+                let mut calc = trc;
+                DrawTextW(hdc, text.as_ptr(), len, &mut calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                let frc = RECT { left: trc.left - 2, top: trc.top, right: calc.right + 2, bottom: trc.bottom };
+                DrawFocusRect(hdc, &frc);
+            }
+            SelectObject(hdc, old_f);
+        }
+        CDRF_SKIPDEFAULT as LRESULT
+    })
+}
+
 fn handle_close(hwnd: HWND) {
     let active_progress = UI.with(|cell| {
         cell.borrow().as_ref().and_then(|st| match &st.page {
@@ -1665,13 +1961,22 @@ fn handle_theme_refresh(hwnd: HWND) {
     let accent = sys_win::system_accent_color();
     let pal = Palette::for_theme(dark, accent);
     sys_win::apply_dark_title_bar(hwnd, dark);
-    UI.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.brushes.destroy();
-            st.palette = pal;
-            st.brushes = Brushes::create(&pal);
-        }
+    let checks = UI.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(st) = g.as_mut() else { return Vec::new() };
+        st.brushes.destroy();
+        st.palette = pal;
+        st.brushes = Brushes::create(&pal);
+        st.children
+            .iter()
+            .filter(|(id, _)| matches!(*id, ID_CHK_KEEP_SETTINGS | ID_CHK_KEEP_MEMORY))
+            .map(|&(_, h)| h)
+            .collect::<Vec<_>>()
     });
+    for chk in checks {
+        // SAFETY: repaints a live checkbox so the self-drawn text picks up the new palette (or the system look).
+        unsafe { InvalidateRect(chk, std::ptr::null(), 1) };
+    }
     // SAFETY: repaints window with updated palette.
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
 }
@@ -1726,6 +2031,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             brush as LRESULT
         }),
+        WM_NOTIFY => {
+            // SAFETY: for WM_NOTIFY `lparam` points to a valid NMHDR (an NMCUSTOMDRAW for NM_CUSTOMDRAW) during the call.
+            let hdr = unsafe { &*(lparam as *const windows_sys::Win32::UI::Controls::NMHDR) };
+            if hdr.code == NM_CUSTOMDRAW && matches!(hdr.idFrom, ID_CHK_KEEP_SETTINGS | ID_CHK_KEEP_MEMORY) {
+                // SAFETY: see above.
+                let nm = unsafe { &*(lparam as *const NMCUSTOMDRAW) };
+                return paint_dark_checkbox(nm);
+            }
+            // SAFETY: default handling for every other notification.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CTLCOLOREDIT => UI.with(|cell| {
             let g = cell.borrow();
             let Some(st) = g.as_ref() else { return 0 };
@@ -1760,6 +2076,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let new_dpi = (wparam & 0xFFFF) as u32;
             handle_dpi_changed(hwnd, new_dpi);
             0
+        }
+        WM_ACTIVATE => {
+            if handle_activate(hwnd, wparam) {
+                0
+            } else {
+                // SAFETY: nothing to focus (e.g. the progress page): default handling.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
         WM_CLOSE => {
             handle_close(hwnd);
@@ -1813,7 +2137,7 @@ pub fn run(cfg: UiConfig) -> i32 {
         let title_w = wide_nul(title_str);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_CONTROLPARENT,
             cls_w.as_ptr(),
             title_w.as_ptr(),
             style,
@@ -1869,10 +2193,15 @@ pub fn run(cfg: UiConfig) -> i32 {
                 cancel_flag: None,
                 progress_marquee: false,
                 window_title: title_str,
+                focus_kind: None,
+                saved_focus: None,
             });
         });
 
+        init_ui_state(hwnd);
         rebuild_page_controls();
+        // Showing activates the window; `WM_ACTIVATE` then puts focus on the page's initial control (the
+        // `SetFocus` inside the rebuild above ran while the window was not yet active).
         ShowWindow(hwnd, SW_SHOW);
         let _ = EnableWindow(hwnd, 1);
 
@@ -1882,6 +2211,19 @@ pub fn run(cfg: UiConfig) -> i32 {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            // Keyboard navigation: Enter / Esc per page, then the system's Tab / arrow / Space handling.
+            // Only messages for our window or its children are touched; MessageBoxW runs its own loop.
+            if IsWindow(hwnd) != 0 && (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd) != 0) {
+                if msg.message == WM_KEYDOWN
+                    && (msg.wParam == VK_RETURN as usize || msg.wParam == VK_ESCAPE as usize)
+                    && handle_page_key(msg.wParam as u16, hwnd)
+                {
+                    continue;
+                }
+                if IsDialogMessageW(hwnd, &msg) != 0 {
+                    continue;
+                }
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
