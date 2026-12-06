@@ -92,16 +92,29 @@ enum TestData {
     /// The meme selftest word's row, verbatim from data/packs/meme-add.tsv (Selftest.memeWord), so the selftest tests do not depend on the generated file.
     static let memeSelftestRow = "ㄎㄜˇ-ㄧˇ-ㄙㄜˋ-ㄙㄜˋ\t可以色色\t-3.60980192\tmeme\n"
     static let memePackKeys = "au6up ej/3g4"
+    /// The medical pack's one row, a made-up word the base lexicon cannot spell (same score as `memePackRow`, so it is the first candidate only with the pack). A fixture row, so the tests
+    /// do not depend on the generated data/packs/medical-add.tsv (a file the app bundle has when the pack ships; the pack is off until chosen, so no test needs the real one). Typed as `medicalPackKeys`.
+    static let medicalPackRow = "ㄆㄨˇ-ㄋㄚˋ-ㄧㄠˋ-ㄓㄣ\t普納藥針\t-6.60980192\tmedical\n"
+    static let medicalPackKeys = "qj3s84ul45p "
+    /// The medical pack's word-boost row for 心超, verbatim from data/packs/medical-boost.tsv (docs/spec/decoder.md §4.8: read only while the pack is loaded), so the test of the
+    /// bundled boost table does not depend on the generated file. Without it the n-gram's first candidate for ㄒㄧㄣ ㄔㄠ is 新鈔. Typed as `medicalBoostKeys`.
+    static let medicalBoostRow = "心超\tㄒㄧㄣ ㄔㄠ\tbase\tpin; X=新鈔\n"
+    static let medicalBoostKeys = "vup tl "
 
     /// Adds Resources/packs/acg-add.tsv (a symlink to the repo's pack) like the app bundle has it. Opt-in: tests
     /// that write their own pack file into `packs` must not get a link through which they would overwrite the repo's.
-    static func addBundledPack(to dir: URL, itPack: Bool = true, beautyPack: Bool = true, memePack: Bool = true) throws {
+    static func addBundledPack(to dir: URL, itPack: Bool = true, beautyPack: Bool = true, memePack: Bool = true, medicalPack: Bool = false) throws {
         let packs = dir.appendingPathComponent("packs", isDirectory: true)
         try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
         // The IT+AI pack's one row (the selftest word, core/tests/engine_pack.rs): a real file, so the test does not depend on the generated data/packs/it-add.tsv.
         if itPack { try itPackRow.write(to: packs.appendingPathComponent("it-add.tsv"), atomically: true, encoding: .utf8) }
         if beautyPack { try beautySelftestRow.write(to: packs.appendingPathComponent("beauty-add.tsv"), atomically: true, encoding: .utf8) }
         if memePack { try memeSelftestRow.write(to: packs.appendingPathComponent("meme-add.tsv"), atomically: true, encoding: .utf8) }
+        // The medical pack, as scripts/build-app.sh bundles it: the add table (a fixture row) and the word-boost table (the real 心超 row).
+        if medicalPack {
+            try medicalPackRow.write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+            try medicalBoostRow.write(to: packs.appendingPathComponent("medical-boost.tsv"), atomically: true, encoding: .utf8)
+        }
         try FileManager.default.createSymbolicLink(at: packs.appendingPathComponent("acg-add.tsv"),
                                                    withDestinationURL: repo.appendingPathComponent("data/packs/acg-add.tsv"))
     }

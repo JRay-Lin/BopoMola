@@ -1,0 +1,6 @@
+# 醫學與藥品詞包的手寫清單（CC0）：詞<TAB>類別<TAB>備註[<TAB>pin]。pin＝指定詞（docs/spec/lexicon-and-packs.md §10）。
+心超	口語	心臟超音波的口語簡稱	pin
+心測	口語	心臟功能檢測的口語簡稱	pin
+體檢	口語	健康檢查	pin
+瘦瘦針	熱門	減重針劑的俗稱	pin
+瘦瘦筆	熱門	減重注射筆的俗稱	pin

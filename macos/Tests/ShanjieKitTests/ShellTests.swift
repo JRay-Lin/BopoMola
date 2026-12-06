@@ -1122,9 +1122,116 @@ final class ShellTests: XCTestCase {
     }
 
     private func packShell(acg: MemoryAcgPackStore, it: MemoryItPackStore, beauty: MemoryBeautyPackStore = MemoryBeautyPackStore(false), meme: MemoryMemePackStore = MemoryMemePackStore(false),
-                           quote: MemoryQuotePackStore = MemoryQuotePackStore()) -> Shell {
+                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore()) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme)
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical)
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the medical pack is off until chosen (unlike the beauty and meme packs): an app that never touched any switch builds with mask 29, the pack's file
+    /// being there changes nothing, and the unset preference is left unset.
+    func testMedicalPackIsOffUntilChosen() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try TestData.medicalPackRow.write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+        let medical = MemoryMedicalPackStore()
+        let shell = packShell(acg: MemoryAcgPackStore(), it: MemoryItPackStore(), beauty: MemoryBeautyPackStore(), meme: MemoryMemePackStore(), medical: medical)
+        XCTAssertNotNil(shell.engine)
+        XCTAssertFalse(shell.medicalPackOn)
+        XCTAssertEqual(shell.packMask, 29, "ACG, IT, meme and beauty; no medical bit")
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packMedical, 0)
+        XCTAssertNil(medical.medicalPack, "never written by reading it")
+        let c = Controller(shell)
+        c.session.activate()
+        c.type(TestData.medicalPackKeys)
+        XCTAssertNotEqual(c.client.marked, "普納藥針", "off: the base lexicon cannot spell the word")
+    }
+
+    /// docs/spec/decoder.md §4.8, lexicon-and-packs.md §4.4: the bundled medical-boost.tsv is read only with the pack on. Rerank held, so the marked text is the n-gram's first candidate:
+    /// 新鈔 with the pack off, 心超 with it on (the boost row), 新鈔 again when it is switched off.
+    func testMedicalPackLoadsItsBoostTableOnlyWhenOn() throws {
+        try TestData.addBundledPack(to: resources, itPack: false, beautyPack: false, memePack: false, medicalPack: true)
+        let medical = MemoryMedicalPackStore()
+        let shell = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), medical: medical)
+        let typed = { () -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.medicalBoostKeys)
+            return c.client.marked
+        }
+        XCTAssertEqual(typed(), "新鈔", "off: the boost table is not read")
+        shell.setMedicalPack(true)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packMedical, CoreEngine.packMedical)
+        XCTAssertEqual(typed(), "心超", "on: the bundled boost row puts 心超 first")
+        shell.setMedicalPack(false)
+        XCTAssertEqual(typed(), "新鈔", "off again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the switch writes the preference, the mask and the typed result follow, and a new shell built on the same store (a restart) starts with it.
+    func testMedicalPackSwitchIsStoredAndSurvivesARestart() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try TestData.medicalPackRow.write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+        let medical = MemoryMedicalPackStore()
+        let typed = { (shell: Shell) -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.medicalPackKeys)
+            return c.client.marked
+        }
+        let first = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), medical: medical)
+        first.setMedicalPack(true)
+        XCTAssertEqual(medical.medicalPack, true)
+        XCTAssertEqual(first.packMask, CoreEngine.packMedical)
+        XCTAssertEqual(typed(first), "普納藥針", "on: the rebuilt engine got the pack")
+        let restarted = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), medical: medical)
+        XCTAssertTrue(restarted.medicalPackOn, "a stored true is read at startup")
+        XCTAssertEqual(typed(restarted), "普納藥針")
+        restarted.setMedicalPack(false)
+        XCTAssertEqual(medical.medicalPack, false)
+        XCTAssertEqual(restarted.packMask, 0)
+        XCTAssertFalse(packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), medical: medical).medicalPackOn, "a stored false stays off")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the menu section names the medical pack after the meme pack (the settings order), one line each, and an off medical pack is not named although its file is there.
+    func testPackLineNamesTheMedicalPackAfterMeme() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try "ㄉㄧㄥˋ-ㄩㄢˊ-ㄊㄤˊ\t碇源堂\t-7.04116568\tacg\n".write(to: packs.appendingPathComponent("acg-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.itPackRow.write(to: packs.appendingPathComponent("it-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.beautyPackRow.write(to: packs.appendingPathComponent("beauty-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.memePackRow.write(to: packs.appendingPathComponent("meme-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.medicalPackRow.write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+        let shell = { (meme: Bool, medical: Bool) -> Shell in
+            self.packShell(acg: MemoryAcgPackStore(true), it: MemoryItPackStore(true), beauty: MemoryBeautyPackStore(true), meme: MemoryMemePackStore(meme), medical: MemoryMedicalPackStore(medical))
+        }
+        XCTAssertEqual(Controller(shell(true, true)).session.menu.packLines, ["動漫與遊戲詞", "資訊與 AI 詞", "美妝與保養詞", "迷因與實況用語", "醫學與藥品詞"])
+        XCTAssertEqual(Controller(shell(false, true)).session.menu.packLines, ["動漫與遊戲詞", "資訊與 AI 詞", "美妝與保養詞", "醫學與藥品詞"], "only the loaded packs, in the settings order")
+        XCTAssertEqual(Controller(shell(true, false)).session.menu.packLines, ["動漫與遊戲詞", "資訊與 AI 詞", "美妝與保養詞", "迷因與實況用語"], "medical off, its file is there")
+        let menu = Controller(shell(true, true)).session.menu
+        let rerank = try XCTUnwrap(menu.firstIndex { $0.title == MenuEntry.Text.rerank })
+        XCTAssertEqual(menu[(rerank + 1)...].prefix(8).map { "\($0.kind):\($0.title)" },
+                       ["separator:", "header:已開啟的詞包", "item:動漫與遊戲詞", "item:資訊與 AI 詞", "item:美妝與保養詞", "item:迷因與實況用語", "item:醫學與藥品詞", "separator:"])
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.3, the fall-back: with all five on and only medical-add.tsv broken, dropping ACG, IT, beauty and then meme still fails and dropping medical works, so the menu names
+    /// the other four and the stored medical choice stays on. Builds: combined, no packs, drop ACG, drop IT, drop beauty, drop meme, drop medical.
+    func testBrokenMedicalFileKeepsTheOtherPacks() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try "ㄉㄧㄥˋ-ㄩㄢˊ-ㄊㄤˊ\t碇源堂\t-7.04116568\tacg\n".write(to: packs.appendingPathComponent("acg-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.itPackRow.write(to: packs.appendingPathComponent("it-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.beautyPackRow.write(to: packs.appendingPathComponent("beauty-add.tsv"), atomically: true, encoding: .utf8)
+        try TestData.memePackRow.write(to: packs.appendingPathComponent("meme-add.tsv"), atomically: true, encoding: .utf8)
+        try "not a row\n".write(to: packs.appendingPathComponent("medical-add.tsv"), atomically: true, encoding: .utf8)
+        let medical = MemoryMedicalPackStore(true)
+        let shell = packShell(acg: MemoryAcgPackStore(true), it: MemoryItPackStore(true), beauty: MemoryBeautyPackStore(true), meme: MemoryMemePackStore(true), medical: medical)
+        XCTAssertNotNil(shell.engine)
+        XCTAssertEqual(shell.packMask, 29 | CoreEngine.packMedical)
+        XCTAssertEqual(shell.loadedPackMask, 29, "only the broken pack is dropped")
+        XCTAssertEqual(shell.engineBuilds, 7, "combined, no packs, drop ACG, IT, beauty, meme (each still broken), drop medical (works)")
+        XCTAssertEqual(Controller(shell).session.menu.packLines, ["動漫與遊戲詞", "資訊與 AI 詞", "美妝與保養詞", "迷因與實況用語"])
+        XCTAssertTrue(shell.medicalPackOn, "Settings keeps showing the stored choice")
+        XCTAssertEqual(medical.medicalPack, true)
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2, §4.3: the menu has one non-clickable line naming the packs the engine loaded, in the settings order; none loaded, no line.

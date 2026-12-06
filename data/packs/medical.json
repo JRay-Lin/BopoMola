@@ -1,0 +1,211 @@
+{
+ "bonus": 3.0,
+ "boost": {
+  "rows": 132,
+  "sha256": "9b16e3943c43f601dd708c90affcbb632ad1a80aced4a403138a028a232aa8b8"
+ },
+ "boost_rows": 132,
+ "candidate_files": {
+  "A-medical-av.tsv": "fea00a6d11130c1e8b7ec0c4499a614b571ae848ca63f1787c42fd4b4dd1adb2",
+  "model-medical.tsv": "ddc068bbab2ebf943f84623aaf0688081a6177d39d473e5846372561e7edd890",
+  "naer.tsv": "518560fbeeba603b8a5c3b2e527228be3a183da1fecaf3d4dd1098f21bb0310f",
+  "tfda.tsv": "b43d61f3bcd887ed9105e2297c8ccf0c66ab64b05ce1e4a0bedb454ffd322404",
+  "wiki-medical.tsv": "c06ff35df933b0232b44582c9d8aaedf4f7cde2cc2e07500347622d5bab461ef"
+ },
+ "candidate_stats": {
+  "candidates": 115997,
+  "dropped_legal_names": 10,
+  "dropped_length": 2,
+  "dropped_mainland": 13,
+  "dropped_simplified": 32,
+  "lines": 118636
+ },
+ "classes": {
+  "口語": 53,
+  "專有名詞": 799,
+  "熱門": 6,
+  "藥名": 493
+ },
+ "classes_file": {
+  "sha256": "18857f854c717770c3ef856bb545fcc401d22da7650049ad6012dad89e50f376",
+  "strings": 25466
+ },
+ "classes_other": {},
+ "counts_all": {
+  "candidates": {
+   "input_sha256": "1a2172724cc73313661ff4ca3b1253d6e3735cfbefdf5ed56be57f1717ddf57d",
+   "sha256": "5227615b35620b0ec1f99e23b9bb883201e4fcd94cb1694acd19bca114ddcb51",
+   "tool_commit": "63d2ac3fa8a61693afbf5e47f5d0d525287408ba",
+   "tree_sha256": "305034b59a3439b8ac4a4b3ac7689ce1ad09207a8273b689c5ec60ce8ff75b57"
+  },
+  "x": {
+   "input_sha256": "8ce967c926b805d22bd4f62bfbafab7354e44fe0f1710f2cb40ea8ab8ca5095d",
+   "sha256": "60cfee92456f7194808b103490b40534231fa72a739aae7ffa520178ec97bc4c",
+   "tool_commit": "5523de1a693328041a54584a8a1512d6ccdc20d8",
+   "tree_sha256": "305034b59a3439b8ac4a4b3ac7689ce1ad09207a8273b689c5ec60ce8ff75b57"
+  }
+ },
+ "counts_domain": {
+  "candidates": {
+   "input_sha256": "1a2172724cc73313661ff4ca3b1253d6e3735cfbefdf5ed56be57f1717ddf57d",
+   "sha256": "c16f6f24734910d205a43770174355074f33bb1514306e4707a6d004835f6d5a",
+   "tool_commit": "63d2ac3fa8a61693afbf5e47f5d0d525287408ba",
+   "tree_sha256": "bf116e7c23e0a3d0db31bc1602311c6f8315f428e68e12ba5ee5cda2d30f4f11"
+  },
+  "x": {
+   "input_sha256": "8ce967c926b805d22bd4f62bfbafab7354e44fe0f1710f2cb40ea8ab8ca5095d",
+   "sha256": "6a6159e4ddd9f9eb3ea3d92a64560ffff8c8d4fa0585be1154cb0919361df635",
+   "tool_commit": "5523de1a693328041a54584a8a1512d6ccdc20d8",
+   "tree_sha256": "bf116e7c23e0a3d0db31bc1602311c6f8315f428e68e12ba5ee5cda2d30f4f11"
+  }
+ },
+ "downloads": [
+  {
+   "bytes": 10109015,
+   "dataset": "衛生福利部食品藥物管理署 全部藥品許可證資料集 (data.fda.gov.tw export 36)",
+   "fetched": "2026-12-05",
+   "file": "tfda-36.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "592a7300d978601f12962d1c90d9fb438c8a80ec8baab848467ec3b8b8f78f1e",
+   "url": "https://data.fda.gov.tw/data/opendata/export/36/csv"
+  },
+  {
+   "bytes": 67802,
+   "dataset": "國家教育研究院 兩岸對照名詞－醫學學術名詞 (data.gov.tw dataset 15314)",
+   "fetched": "2026-12-05",
+   "file": "naer-15314.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "242feb13d93913ebecccccf43ab0340dd5f75ed4c6d8e4044e16db60f85d54e9",
+   "url": "https://opendata.naer.edu.tw/學術名詞/國家教育研究院-兩岸對照名詞-醫學學術名詞.csv"
+  },
+  {
+   "bytes": 80836,
+   "dataset": "國家教育研究院 兩岸對照名詞－中醫學術名詞 (data.gov.tw dataset 15269)",
+   "fetched": "2026-12-05",
+   "file": "naer-15269.csv",
+   "license": "政府資料開放授權條款第 1 版 (https://data.gov.tw/license)",
+   "sha256": "0602034b1f6b28d2966592a3c023eb70101254632c32b1cef663cf2cac889de0",
+   "url": "https://opendata.naer.edu.tw/學術名詞/國家教育研究院-兩岸對照名詞-中醫學術名詞.csv"
+  }
+ ],
+ "dropped_unreadable": 9,
+ "examples_missing": [],
+ "exclude": {
+  "sha256": "67cabf04ae16d5a5be7c87a7f25bdc4fd0a56dcffcdb87d75416c8dce2c68250",
+  "strings": 23926
+ },
+ "exclude_private": {
+  "sha256": "9c2c81755cd8ea2f07993850bb79905b9fbce2b14005289a6957229e091d02b3",
+  "strings": 149
+ },
+ "files": {
+  "medical-add.tsv": {
+   "bytes": 78816,
+   "lines": 1222,
+   "sha256": "c95faaf1d31a5e66337424051b2fc3aaf66895d2ac920bd059891ca88508e143"
+  },
+  "medical-boost.tsv": {
+   "bytes": 8031,
+   "lines": 134,
+   "sha256": "9b16e3943c43f601dd708c90affcbb632ad1a80aced4a403138a028a232aa8b8"
+  },
+  "medical-sources.tsv": {
+   "bytes": 56179,
+   "lines": 1221,
+   "sha256": "47db73e7e6d73fd5525ac77da5837b2d418ad8ed6b2834e4764c76e6a55f0b12"
+  }
+ },
+ "legal_names": {
+  "sha256": "90f114c3fe761d2902d1eb524fc6c83c2483f7e642baea804520921a1493f881",
+  "strings": 8282
+ },
+ "mainland": {
+  "sha256": "aa71018d4e80281b69dbfc3507fe5608f4dedd077bf2c27b87d20bed9c1a920f",
+  "strings": 1648
+ },
+ "manual": {
+  "sha256": "c8a75b04f2752c257050d14ac073fa62e5efdbc190ee89e780478f9e5db09230",
+  "strings": 5
+ },
+ "medical_x": {
+  "medical-x-decode.tsv": "cd3a95292c4aa1c2514079d9d45f6c4361051125e2eb7deea603dfddb4545224",
+  "medical-x-strings.txt": "8ce967c926b805d22bd4f62bfbafab7354e44fe0f1710f2cb40ea8ab8ca5095d"
+ },
+ "pinned": [
+  "心測",
+  "心超",
+  "瘦瘦筆",
+  "瘦瘦針",
+  "體檢"
+ ],
+ "reading_paths": {
+  "dictionary": 2,
+  "heteronym": 663,
+  "single": 555
+ },
+ "readings_overridden": 122,
+ "rows": 1222,
+ "sources": {
+  "A": 965,
+  "manual": 4,
+  "model": 305,
+  "naer": 82,
+  "tfda": 212,
+  "wiki": 126
+ },
+ "stages": {
+  "admitted": 91774,
+  "below_threshold": 19708,
+  "boost_candidates": 4404,
+  "boost_dropped_by_c_rule": 90,
+  "candidates": 115997,
+  "dedupe_packs": 75,
+  "dedupe_sandhi_names": 27,
+  "dropped_already_right": 62951,
+  "dropped_boost_listed": 0,
+  "dropped_boost_x_not_fewer": 252,
+  "dropped_boost_x_not_fewer_wiki": 14,
+  "dropped_boost_x_other_pack": 9,
+  "dropped_by_c_rule": 247,
+  "dropped_same_reading": 16,
+  "dropped_x_not_fewer": 3285,
+  "dropped_x_not_fewer_wiki": 139,
+  "dropped_x_other_pack": 1,
+  "excluded_by_exclude": 24075,
+  "excluded_by_medical_collisions_tsv": 12,
+  "passed_all_tree": 80845,
+  "passed_domain_tree": 92926,
+  "passed_pin_only": 0,
+  "passed_wiki": 4093,
+  "pinned": 5,
+  "unreadable": 9
+ },
+ "thresholds": {
+  "all_tree": [
+   3,
+   10
+  ],
+  "domain_tree": [
+   2,
+   5
+  ],
+  "wiki": 50
+ },
+ "unresolved_collision_readings": 0,
+ "version": "c95faaf1",
+ "wiki_counts": [
+  {
+   "candidates_sha256": "1a2172724cc73313661ff4ca3b1253d6e3735cfbefdf5ed56be57f1717ddf57d",
+   "dump_sha256": "5db9052efe9ca97aa3da05ffe5b2f12c8ffe5e040f0a9d1ced82ec2fda5d7e2f",
+   "sha256": "edfd3beed5671d9628196c6f4ab2d1911a41ddc9aaa367a2394a1e7b41a658b2",
+   "tool_commit": ""
+  },
+  {
+   "candidates_sha256": "8ce967c926b805d22bd4f62bfbafab7354e44fe0f1710f2cb40ea8ab8ca5095d",
+   "dump_sha256": "5db9052efe9ca97aa3da05ffe5b2f12c8ffe5e040f0a9d1ced82ec2fda5d7e2f",
+   "sha256": "94fa9327d992dd5c7486f23234bce1ac3ac6aab8772f70d922a58269c2fec53d",
+   "tool_commit": ""
+  }
+ ],
+ "words": 1220
+}

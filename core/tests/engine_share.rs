@@ -109,8 +109,8 @@ fn sets() -> Vec<(&'static str, Vec<Row>)> {
 fn pack_rows() -> Vec<Row> {
     let mut rows = Vec::new();
     for (_, f) in PACK_FILES {
-        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
-        if !packs().join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+        // The legal pack file is not in the tree yet (it comes with the legal pack PR): skipped only while the file is absent.
+        if !packs().join(f).exists() && f == "legal-add.tsv" {
             continue;
         }
         let text = std::fs::read_to_string(packs().join(f)).unwrap();
@@ -380,8 +380,8 @@ fn a_pack_with_a_one_syllable_reading_rebuilds_the_reading_table() {
 #[test]
 fn the_shipping_packs_have_no_one_syllable_row() {
     for (_, f) in PACK_FILES {
-        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
-        if !packs().join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+        // The legal pack file is not in the tree yet (it comes with the legal pack PR): skipped only while the file is absent.
+        if !packs().join(f).exists() && f == "legal-add.tsv" {
             continue;
         }
         let text = std::fs::read_to_string(packs().join(f)).unwrap();

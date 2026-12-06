@@ -20,6 +20,18 @@
   unreadable、excluded_by_collisions_file、same_reading、x_not_fewer、x_other_pack、rule_c；收進的詞數加這份表的列數不等於清單筆數就在寫完報告後以非 0 結束（不寫 data/packs）。
   meme-sources.tsv 在 sources 後多一欄 class；meme.json 的 allow 記清單檔名、SHA-256、筆數與各類別收進的詞數；
   words-all.txt（報告）：收進的詞（讀音是 CHECK 的除外），`|詞|讀音`，照 meme-add.tsv 的順序、每詞取第一列（變調列不另列）；之後接另外的讀音各一列（--extra-readings）。
+`--pack medical|legal`（醫學與藥品詞包、法律與法規詞包，docs/spec/lexicon-and-packs.md §10、§11）：預設關的詞包，另有自己的一套規則（`domain_main`，下面各段的差別）：
+  兩棵樹的計數（--counts-all 整棵樹、--counts-domain 領域樹，各一個檔頭同美妝）加中文維基計數（--wiki-counts，tools/it_wiki_counts.py 的輸出）；用量門檻三條任一條過（整棵樹討論區 ≥ 3 且文章 ≥ 10、
+  領域樹討論區 ≥ 2 且文章 ≥ 5、來源在 DOMAIN[tag]["wiki_src"] 的字串維基次數 ≥ 50）；讓不讓第一名比領域樹文章數、兩邊都 0 時比維基次數；基底與 overlay-add.tsv 已有的字串不收成列，
+  聊天第一名不是它而且勝過 X 的（讀音, 詞）收進 <pack>-boost.tsv；指定詞（手寫清單 <pack>-manual.tsv 第四欄 pin）跳過門檻與讓不讓第一名；衝突偵測「開」帶詞包與加分表。
+  其他詞包逐包寫死（OTHER_PACKS）：medical＝acg,quotes,it,meme,beauty；legal＝再加 medical；解碼用的詞包 DOMAIN[tag]["decode"]。
+  輸出 <pack>-add.tsv、<pack>-boost.tsv、<pack>-sources.tsv、<pack>.json；報告（build/<pack>-pack/）<pack>-x.tsv（每個勝出的列的 X 與兩邊的數字，(c) 的例外讀它）、reading-check.tsv（走破音字路的詞與每個破音字的候選）、
+  words.txt（依四類比例抽 60）、words-all.txt、examples.txt（只有 medical）。解碼表叫 <pack>-x-decode.tsv（<pack>-x.tsv 是報告）。
+  1. python3 tools/build_meme_pack.py --pack medical --cand A.tsv B.tsv --mainland M.tsv --legal-names L.tsv --emit-candidates
+  2. ... --emit-x --counts-all CA1 --counts-domain CD1 --wiki-counts W1
+  3. ... --counts-all CA1 CA2 --counts-domain CD1 CD2 --wiki-counts W1 W2 --classes CLASSES.tsv [--exclude E.tsv] [--exclude-private P.tsv]
+  `--manual`（預設 <pack>-manual.tsv）、`--collisions`、`--readings`（預設 <pack>-readings.tsv）、`--work`、`--out` 同其他詞包。分類檔 `字串<TAB>類別`；任一類是 0 或詞包少於 100 個詞就以非 0 結束、不寫 data/packs。
+  `--packs medical|legal` 的真解碼要評測 CLI 有這兩個位元；單元測試用假解碼器。
 全程不連網。迷因詞包的輸出以 CC BY-SA 4.0 釋出；美妝詞包是 CC0（LICENSES/data.md）。同一份輸入建兩次，輸出逐位元組相同。
 
 候選檔（--cand，可多個，一個檔一個來源）：UTF-8 文字，一行一個，`字串<TAB>來源`；來源欄可省（用檔名去掉副檔名），`#` 開頭與空行略過。
@@ -41,7 +53,7 @@
 """
 import argparse
 import collections
-import glob
+import functools
 import json
 import os
 import random
@@ -83,9 +95,10 @@ def lines_text(items):
 
 # ---------------------------------------------------------------- 輸入
 
-def read_candidates(paths):
+def read_candidates(paths, domain=False):
     """候選檔 → ({候選: {來源}}, 統計, {給的路徑: 檔案雜湊})。整串含英數的不收（NFKC 之後比，全形英數也算）；其餘照標點切段，段落要 2–10 個漢字。
-    來源欄省略時用檔名去掉副檔名；雜湊記在給的路徑下，不同資料夾的同名檔不會互相蓋掉。"""
+    來源欄省略時用檔名去掉副檔名；雜湊記在給的路徑下，不同資料夾的同名檔不會互相蓋掉。
+    domain（醫學、法律詞包，§10）：來源 tfda 的字串先做藥名清理，所有字串先去掉括號裡的部分再判斷英數與切段。"""
     cands, files = collections.defaultdict(set), {}
     st = collections.Counter()
     for p in paths:
@@ -99,7 +112,11 @@ def read_candidates(paths):
                 s, *rest = l.split("\t")
                 src = rest[0].strip() if rest and rest[0].strip() else default
                 st["lines"] += 1
+                if domain and src == "tfda":
+                    s = clean_drug_name(s)
                 s = unicodedata.normalize("NFKC", s)            # 全形英數、康熙部首、相容表意字都先正規化，再判斷與切段
+                if domain:
+                    s = strip_brackets(s)
                 if ASCII_ALNUM.search(s):
                     st["dropped_ascii"] += 1
                     continue
@@ -136,13 +153,23 @@ def have_words():
     return frozenset(B.lexicon_words())
 
 
+# 「其他詞包」逐包寫死（docs/spec/lexicon-and-packs.md §4.5）：去重與 (c) 的既有詞用這個組合，不讀 data/packs 裡的萬用字元，所以預設關的詞包
+# （醫學、法律）的檔存在與否，不改預設開的詞包的輸出。美妝與迷因維持原本在資料夾裡讀到的組合（動漫、經典台詞、資訊與彼此）。
+OTHER_PACKS = {"meme": ("acg", "quotes", "it", "beauty"), "beauty": ("acg", "quotes", "it", "meme"),
+               "medical": ("acg", "quotes", "it", "meme", "beauty"), "legal": ("acg", "quotes", "it", "meme", "beauty", "medical")}
+
+
 def pack_words(packs_dir=PACKS, tag=TAG):
-    """data/packs 裡每個詞包檔（動漫、資訊、經典台詞…，除了本詞包自己）的詞。"""
+    """OTHER_PACKS[tag] 裡每個詞包檔的詞（本詞包自己不算）。美妝與迷因缺檔就略過（照舊）；醫學與法律缺檔就停（組合是寫死的，缺檔是目錄錯了）。"""
     out = set()
-    for f in sorted(glob.glob(os.path.join(packs_dir, "*-add.tsv"))):
-        if os.path.basename(f) != f"{tag}-add.tsv":
-            with open(f, encoding="utf-8") as fh:
-                out |= {l.split("\t")[1] for l in fh if l.strip() and not l.startswith("#")}
+    for name in OTHER_PACKS[tag]:
+        f = os.path.join(packs_dir, name + "-add.tsv")
+        if not os.path.exists(f):
+            if tag in ("medical", "legal"):
+                raise SystemExit(f"{f} is missing: --pack {tag} dedupes against {', '.join(OTHER_PACKS[tag])}")
+            continue
+        with open(f, encoding="utf-8") as fh:
+            out |= {l.split("\t")[1] for l in fh if l.strip() and not l.startswith("#")}
     return frozenset(out)
 
 
@@ -279,18 +306,20 @@ def x_rows(reading, decode):
     return [(w, " ".join(reading[w]), x, f) for w, x, f in zip(words, decode(pairs, "chat"), decode(pairs, "formal"))]
 
 
-def write_x(work, rows, tag=TAG):
+def write_x(work, rows, tag=TAG, table=None):
+    """table：解碼表的檔名（預設 {tag}-x.tsv；醫學與法律的 {tag}-x.tsv 是最後一段的報告，解碼表叫 {tag}-x-decode.tsv）。"""
+    table = table or f"{tag}-x.tsv"
     os.makedirs(work, exist_ok=True)
     tsv = "".join("\t".join(r) + "\n" for r in rows)
     strings = lines_text(r[2] for r in rows)
-    meta = {f"{tag}-x.tsv": IT.sha256_text(tsv), f"{tag}-x-strings.txt": IT.sha256_text(strings)}
-    for n, t in ((f"{tag}-x.tsv", tsv), (f"{tag}-x-strings.txt", strings), (f"{tag}-x.json", json.dumps(meta, indent=1, sort_keys=True) + "\n")):
+    meta = {table: IT.sha256_text(tsv), f"{tag}-x-strings.txt": IT.sha256_text(strings)}
+    for n, t in ((table, tsv), (f"{tag}-x-strings.txt", strings), (f"{tag}-x.json", json.dumps(meta, indent=1, sort_keys=True) + "\n")):
         with open(os.path.join(work, n), "w", encoding="utf-8", newline="\n") as f:
             f.write(t)
     return meta
 
 
-def read_x(work, tag=TAG):
+def read_x(work, tag=TAG, table=None):
     """meme-x.tsv → ([(候選, 讀音, X, 書面第一名)], 雜湊)；它或 meme-x-strings.txt 的雜湊和第一段記的不同（有人改過）就中止。"""
     def text(n):
         with open(os.path.join(work, n), encoding="utf-8") as f:
@@ -301,7 +330,7 @@ def read_x(work, tag=TAG):
     for n, sha in meta.items():
         if IT.sha256_text(text(n)) != sha:
             raise SystemExit(f"{work}/{n} does not match the SHA-256 --emit-x recorded: it was changed after the first stage")
-    return [tuple(l.split("\t")) for l in text(f"{tag}-x.tsv").splitlines()], meta
+    return [tuple(l.split("\t")) for l in text(table or f"{tag}-x.tsv").splitlines()], meta
 
 
 # ---------------------------------------------------------------- 第二段：讓不讓第一名
@@ -483,11 +512,578 @@ def check_words(info, seed=SEED, n=CHECK_N):
     return [f"|{w}|{' '.join(info['reading'][w])}\n" for w in random.Random(seed).sample(pool, min(n, len(pool)))]
 
 
+# ---------------------------------------------------------------- 醫學與法律詞包（docs/spec/lexicon-and-packs.md §10、§11）
+
+DOMAIN_MIN_BOARDS, DOMAIN_MIN_ARTICLES = 2, 5     # 用量門檻第 2 條（領域樹）；第 1 條是上面的 MIN_BOARDS／MIN_ARTICLES（整棵樹）
+WIKI_MIN = 50                                     # 用量門檻第 3 條：中文維基 ns0 的不重疊出現次數，只對 DOMAIN[tag]["wiki_src"] 的來源
+MIN_WORDS_DOMAIN = 100                            # 停止條件：詞包（列的詞加加分表的詞）少於 100 個詞就停
+MEDICAL_CLASSES = {**{c: c for c in ("口語", "熱門", "藥名")}, **{c: "專有名詞" for c in ("專有名詞", "疾病與症狀", "檢查", "科別", "器官與構造", "術式與療法", "器材")}}
+LEGAL_CLASSES = {"法規名稱": "法規名稱與簡稱", "簡稱": "法規名稱與簡稱", "法規名稱與簡稱": "法規名稱與簡稱", "術語": "術語", "程序用語": "程序用語", "口語": "口語"}
+NOT_CONTENT = ("一般詞組", "片段", "人名", "機構或網站名", "大陸寫法", "其他")      # 分類檔裡不算詞包內容的類別，只計數
+DOMAIN = {
+    "medical": {"seed": 20261207, "decode": ("acg", "it", "meme", "beauty"), "wiki_src": ("naer", "tfda", "wiki"), "taiwan_src": ("naer", "tfda", "manual"), "classes": MEDICAL_CLASSES},
+    "legal": {"seed": 20261208, "decode": ("acg", "it", "meme", "beauty", "medical"), "wiki_src": ("moj", "wiki"), "taiwan_src": ("moj", "manual"), "classes": LEGAL_CLASSES},
+}
+EXAMPLES = {"medical": ("心超", "心測", "體檢", "瘦瘦針", "瘦瘦筆")}       # examples.txt：第一批指定詞，讀音照建置用的
+# docs/spec/lexicon-and-packs.md §10：藥名尾端的劑型詞，由長到短，重複去到不能再去為止
+DOSAGE_FORMS = tuple(sorted(
+    "錠 膜衣錠 糖衣錠 腸溶錠 持續性藥效錠 口溶錠 發泡錠 咀嚼錠 膠囊 軟膠囊 硬膠囊 腸溶膠囊 注射液 注射劑 乾粉注射劑 凍晶注射劑 輸注液 口服液 內服液 液 溶液 糖漿 懸液劑 懸浮液 乳劑 軟膏 乳膏 凝膠 "
+    "外用液 點眼液 眼藥水 眼用懸液劑 點耳液 鼻噴劑 噴霧劑 吸入劑 吸入粉劑 貼片 貼布 栓劑 陰道錠 顆粒 細粒 散 粉 口含錠 喉片".split(), key=lambda f: (-len(f), f)))
+MAKER_MARK = re.compile(r'〝[^〞]*〞|"[^"]*"|“[^”]*”|「[^」]*」')
+DOSE = re.compile(r"\d+(?:\.\d+)?\s*(?:mg|mcg|μg|µg|ug|iu|ml|kg|g|l|%|毫克|微克|公克|毫升|公升|國際單位|萬單位|單位)?", re.I)
+WORD_BOOST_TSV = os.path.join(B.LEX, "word-boost.tsv")      # 已在這張表的 (讀音, 詞) 不重收進詞包加分表
+BOOST_HEAD = ("# Word-boost table of the {tag} pack (docs/spec/lexicon-and-packs.md §10, §11); loaded only while the pack is on, same columns as data/lexicon/word-boost.tsv.\n"
+              "# Each row is a (reading, word) of mcbpmf-data.txt or overlay-add.tsv that the n-gram does not put first and the pack's forum counts favour. Layer `base`; the note gives the counts.\n")
+
+
+def strip_brackets(s):
+    """NFKC 之後的字串去掉括號（全形已變半形）裡的部分。"""
+    return re.sub(r"\([^)]*\)", "", s)
+
+
+def clean_drug_name(s):
+    """§10 藥名清理（來源 tfda）：去掉品名前的廠商標記與其內容、括號內容、數字與劑量單位，再從尾端重複去掉劑型詞。"""
+    s = strip_brackets(MAKER_MARK.sub("", unicodedata.normalize("NFKC", s)))
+    s = DOSE.sub("", s).strip()
+    while True:
+        for f in DOSAGE_FORMS:
+            if s.endswith(f):
+                s = s[:-len(f)].rstrip()
+                break
+        else:
+            return s
+
+
+def simp_only():
+    """簡體專用字（build_counts.TRAD_SIMP_ONLY）；要 OpenCC 檔在快取資料夾，沒有就由 load_conv 停下並說明。"""
+    sys.path.insert(0, os.path.join(ROOT, "tools", "lib"))
+    import clean  # noqa: E402
+    return clean.load_simp_only()
+
+
+@functools.lru_cache(maxsize=1)
+def lexicon_layers():
+    """({詞: 讀音集合（音節以空白分隔）}（基底與 overlay-add.tsv，詞包可以走加分表的詞）, sandhi-add.tsv 與 names-add.tsv 的詞（不收，也不走加分表）)。"""
+    over = collections.defaultdict(set)
+    for syls, entries in B.base_lexicon().by_reading.items():
+        for w, _ in entries:
+            over[w].add(" ".join(syls))
+    with open(os.path.join(B.LEX, "overlay-add.tsv"), encoding="utf-8") as f:
+        for l in f:
+            r, w = l.split("\t")[:2]
+            over[w].add(r.replace("-", " "))
+    hard = set()
+    for name in ("sandhi-add.tsv", "names-add.tsv"):
+        with open(os.path.join(B.LEX, name), encoding="utf-8") as f:
+            hard |= {l.split("\t")[1] for l in f}
+    return {w: frozenset(r) for w, r in over.items()}, frozenset(hard)
+
+
+@functools.lru_cache(maxsize=1)
+def reading_tables():
+    """(辭典詞目（簡編本與萌典）, {破音字: 候選讀音（排序）})：破音字＝小麥破音字表的字加基底單字詞條有兩個以上讀音的字（「一」「不」不算）。要 SHANJIE_MOEDICT、SHANJIE_HETERO。"""
+    import readings as R  # noqa: E402
+    dict_words = frozenset(B.bo.load_concised()) | frozenset(R.moe_primary())
+    hetero = dict(l.split() for l in open(R.need(R.HETERO, "SHANJIE_HETERO"), encoding="utf-8") if len(l.split()) == 2)
+    cand = collections.defaultdict(set)
+    for syls, entries in B.base_lexicon().by_reading.items():
+        if len(syls) == 1:
+            for w, _ in entries:
+                if len(w) == 1:
+                    cand[w].add(syls[0])
+    poly = {c: sorted(r | ({hetero[c]} if c in hetero else set())) for c, r in cand.items() if len(r) >= 2 or c in hetero}
+    poly.update({c: sorted({hetero[c]} | cand.get(c, set())) for c in hetero if c not in poly})
+    return dict_words, {c: r for c, r in poly.items() if c not in "一不"}
+
+
+def read_manual(path, classes):
+    """`<pack>-manual.tsv`：`詞<TAB>類別<TAB>備註[<TAB>pin]` → ({詞: 類別}, 指定詞集合, SHA-256)；檔不在＝空。類別要在 classes（細類別名）裡，第四欄只能是 pin。"""
+    if not os.path.exists(path):
+        return {}, frozenset(), None
+    out, pins = {}, set()
+    with open(path, encoding="utf-8") as f:
+        for n, l in enumerate(f, 1):
+            l = l.rstrip("\n")
+            if not l.strip() or l.startswith("#"):
+                continue
+            cols = l.split("\t")
+            w = unicodedata.normalize("NFKC", cols[0].strip())
+            if not 2 <= len(cols) <= 4 or cols[1].strip() not in classes or (len(cols) == 4 and cols[3].strip() != PIN) or not B.HAN.match(w):
+                raise SystemExit(f"{path}:{n}: expected `word<TAB>class[<TAB>note[<TAB>{PIN}]]` (2–10 Han characters, class one of {'/'.join(classes)}), got {l!r}")
+            if w in out:
+                raise SystemExit(f"{path}:{n}: duplicate word {w!r}")
+            out[w] = classes[cols[1].strip()]
+            if len(cols) == 4:
+                pins.add(w)
+    return out, frozenset(pins), B.sha256_file(path)
+
+
+def read_classes(path, classes):
+    """`--classes` 分類檔 `字串<TAB>類別` → ({字串: 粗類別}, SHA-256)；分類檔給的細類別照 classes 併成四類，NOT_CONTENT 的類別原樣留著（只計數）。"""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for n, l in enumerate(f, 1):
+            l = l.rstrip("\n")
+            if not l.strip() or l.startswith("#"):
+                continue
+            cols = l.split("\t")
+            c = cols[1].strip() if len(cols) >= 2 else ""
+            if c not in classes and c not in NOT_CONTENT:
+                raise SystemExit(f"{path}:{n}: unknown class {c!r}")
+            out[unicodedata.normalize("NFKC", cols[0].strip())] = classes.get(c, c)
+    return out, B.sha256_file(path)
+
+
+def read_wiki_counts(path):
+    """it_wiki_counts.py 的輸出：第一行 `# dump_sha256=… candidates_sha256=… tool_commit=…`，之後 `字串<TAB>次數` → (檔頭, {字串: 次數})。"""
+    with open(path, encoding="utf-8") as f:
+        first = f.readline().rstrip("\n")
+        head = dict(kv.split("=", 1) for kv in first.lstrip("# ").split() if "=" in kv)
+        if not first.startswith("#") or not head.get("candidates_sha256"):
+            raise SystemExit(f"{path}: the first line must be `# dump_sha256=… candidates_sha256=… tool_commit=…` (tools/it_wiki_counts.py)")
+        return head, {s: int(n) for s, n in (l.rstrip("\n").split("\t") for l in f if l.strip())}
+
+
+def filter_domain(cands, tag, mainland, legal_names, simp):
+    """§10 候選字串：簡體專用字的不收；大陸寫法清單裡的不收，除非也出現在台灣來源；醫學詞包另外剔除法規名稱清單裡的字串（歸法律詞包）。回傳 (候選, 各規則擋下的數量)。"""
+    st, out = collections.Counter(), {}
+    for w, srcs in cands.items():
+        if any(c in simp for c in w):
+            st["dropped_simplified"] += 1
+        elif w in mainland and not srcs & set(DOMAIN[tag]["taiwan_src"]):
+            st["dropped_mainland"] += 1
+        elif w in legal_names:
+            st["dropped_legal_names"] += 1
+        else:
+            out[w] = srcs
+    return out, dict(st)
+
+
+def prepare_domain(tag, cands, call, cdom, wiki, base_over, hard, packwords, pins, readings=None, readings_tsv=None, skip=frozenset()):
+    """去重、用量門檻（三條，任一條過就算；指定詞不看）、基底與疊加層已有的詞改走加分表、讀音。call、cdom：{字串: (文章, 討論區)}（整棵樹、領域樹）；wiki：{字串: 中文維基次數}；
+    skip：{(讀音, 詞)}，已在別的加分表的列。回傳 (新詞 {詞: 讀音 list}, 檢查旗標, 加分表候選 {詞: [讀音]}, 數字 {詞: (整棵文章, 整棵討論區, 領域文章, 領域討論區)}, 統計, 讀不出的詞, 確認讀音取代的數量)。"""
+    spec = DOMAIN[tag]
+    st = {"candidates": len(cands)}
+    words = bsorted(cands)
+    st["dedupe_sandhi_names"] = sum(w in hard for w in words)
+    words = [w for w in words if w not in hard]
+    st["dedupe_packs"] = sum(w in packwords for w in words)
+    words = [w for w in words if w not in packwords]
+    nums = {w: (*call.get(w, (0, 0)), *cdom.get(w, (0, 0))) for w in words}
+    rules = {w: (nums[w][1] >= MIN_BOARDS and nums[w][0] >= MIN_ARTICLES, nums[w][3] >= DOMAIN_MIN_BOARDS and nums[w][2] >= DOMAIN_MIN_ARTICLES,
+               bool(cands[w] & set(spec["wiki_src"])) and wiki.get(w, 0) >= WIKI_MIN) for w in words}
+    ok = [w for w in words if w in pins or any(rules[w])]
+    st.update(below_threshold=len(words) - len(ok), passed_all_tree=sum(rules[w][0] for w in ok), passed_domain_tree=sum(rules[w][1] for w in ok),
+              passed_wiki=sum(rules[w][2] for w in ok), passed_pin_only=sum(w in pins and not any(rules[w]) for w in ok))
+    lexrd = {w: sorted(r for r in base_over[w] if (r, w) not in skip) for w in ok if w in base_over}
+    st["boost_candidates"] = sum(bool(v) for v in lexrd.values())
+    st["dropped_boost_listed"] = sum(not v for v in lexrd.values())
+    lexrd = {w: v for w, v in lexrd.items() if v}
+    new = [w for w in ok if w not in base_over]
+    rd = (readings or B.make_readings)(new)
+    fixed = IT.read_fixed(readings_tsv) if readings_tsv else {}
+    overridden = 0
+    for w, r in fixed.items():
+        if w in new:
+            if len(r) != len(w):
+                raise SystemExit(f"{readings_tsv}: {w} has {len(r)} syllables")
+            overridden += w in rd and rd[w][0] != r
+            rd[w] = (r, False)
+    unread = [w for w in new if w not in rd]
+    new = [w for w in new if w in rd]
+    st["unreadable"], st["admitted"] = len(unread), len(new)
+    return {w: rd[w][0] for w in new}, {w: rd[w][1] for w in new}, lexrd, nums, st, unread, overridden
+
+
+def domain_pairs(reading, lexrd):
+    """解碼的 (詞, 讀音) 清單：新詞的讀音，加上加分表候選在詞庫裡的每個讀音。"""
+    return [(w, reading[w]) for w in bsorted(reading)] + [(w, r.split()) for w in bsorted(lexrd) for r in lexrd[w]]
+
+
+def domain_x_rows(reading, lexrd, decode):
+    """(詞, 讀音, 聊天第一名 X, 書面第一名)，照 domain_pairs 的順序；聊天與書面各解一次。"""
+    pairs = domain_pairs(reading, lexrd)
+    return [(w, " ".join(s), x, f) for (w, s), x, f in zip(pairs, decode(pairs, "chat"), decode(pairs, "formal"))]
+
+
+def reading_paths(words, check, tables):
+    """§10 讀音三條路：辭典詞目走辭典路；詞裡沒有破音字、工具沒標 CHECK（確認過的讀音不再是 CHECK）走單音字路；其餘走破音字路（要人工核對）。回傳 {詞: 路徑名}。"""
+    dict_words, poly = tables
+    return {w: "dictionary" if w in dict_words else "heteronym" if check[w] or any(c in poly for c in w) else "single" for w in words}
+
+
+def reading_check_text(reading, paths, fixed, poly):
+    """build/<pack>-pack/reading-check.tsv：走破音字路的詞，`詞<TAB>工具讀音<TAB>confirmed|pending<TAB>字@位置:候選讀音,…`（confirmed＝已在 <pack>-readings.tsv）；paths 有哪些詞就列哪些詞。"""
+    out = []
+    for w in bsorted(paths):
+        if paths[w] == "heteronym":
+            cands = ";".join(f"{c}@{i}:{','.join(poly[c])}" for i, c in enumerate(w, 1) if c in poly)
+            out.append(f"{w}\t{' '.join(reading[w])}\t{'confirmed' if w in fixed else 'pending'}\t{cands}\n")
+    return "".join(out)
+
+
+def wins(w, x, nums, c2dom, wiki):
+    """§10 讓不讓第一名：比領域樹文章數，候選 > X 才收；兩邊都 0 時比中文維基次數（候選嚴格較多才收）。回傳 (收不收, 比法, 候選的數, X 的數)。"""
+    if x not in c2dom:
+        raise SystemExit(f"{x!r} (first place of {w!r}) is not in the second domain-tree counts file: the counts file does not match the X strings file")
+    cd, xd = nums[w][2], c2dom[x][0]
+    if cd == 0 and xd == 0:
+        if x not in wiki:
+            raise SystemExit(f"{x!r} (first place of {w!r}) is not in the wiki counts: count the X strings file too (--wiki-counts takes one file per strings file)")
+        return wiki.get(w, 0) > wiki[x], "wiki", wiki.get(w, 0), wiki[x]
+    return cd > xd, "domain", cd, xd
+
+
+def judge_domain(tag, nums, reading, lexrd, xt, c2dom, wiki, packwords, plus=(), pins=frozenset()):
+    """新詞的規則（和 judge 同一套次序，換了比法）與加分表。xt：{(詞, 讀音): (聊天第一名, 書面第一名)}。
+    新詞：同讀音只留領域樹文章多的（同數比整棵樹，再依字串；處置檔 `+` 列的兩個都留）；指定詞過了同讀音就收；聊天與書面都已經對的不收；X 是別的詞包的詞不收；其餘比用量。
+    加分表：詞庫讀音上聊天第一名不是它，指定詞就收，其餘 X 是別的詞包的詞不收、比用量勝過 X 才收。
+    回傳 (留下的新詞, 加分表 {(讀音, 詞): 備註}, 記錄 {(讀音, 詞): (X, 比法, 候選的數, X 的數, 一般或 pin)}, 丟掉的 [(詞, 原因, 對方, 候選數, 對方數)])。"""
+    best = {}
+    for w in sorted(reading, key=lambda w: (-nums[w][2], -nums[w][0], w.encode())):
+        best.setdefault(tuple(reading[w]), w)
+
+    def paired(w):
+        rs = " ".join(reading[w])
+        return any(r == rs and w in (a, b) and (b if w == a else a) in reading and " ".join(reading[b if w == a else a]) == rs for r, a, b in plus)
+    kept, dropped, rec, boost = [], [], {}, {}
+    for w in bsorted(reading):
+        rs = " ".join(reading[w])
+        x, f = xt[(w, rs)]
+        win = best[tuple(reading[w])]
+        if w != win and not paired(w):
+            dropped.append((w, "same_reading", win, nums[w][2], nums[win][2]))
+        elif w in pins:
+            kept.append(w)
+            if x != w:
+                rec[(rs, w)] = (x, "pin", nums[w][2], c2dom[x][0] if x in c2dom else 0, "pin")
+        elif x == w and f == w:
+            dropped.append((w, "already_right", x, nums[w][2], nums[w][2]))
+        elif x == w:
+            kept.append(w)
+        elif x in packwords:
+            dropped.append((w, "x_other_pack", x, nums[w][2], c2dom.get(x, (0, 0))[0]))
+        else:
+            ok, how, cn, xn = wins(w, x, nums, c2dom, wiki)
+            if ok:
+                kept.append(w)
+                rec[(rs, w)] = (x, how, cn, xn, "general")
+            else:
+                dropped.append((w, "x_not_fewer" if how == "domain" else "x_not_fewer_wiki", x, cn, xn))
+    for w in bsorted(lexrd):
+        for r in lexrd[w]:
+            x = xt[(w, r)][0]
+            if x == w:
+                continue
+            if w in pins:
+                boost[(r, w)] = f"pin; X={x}"
+                rec[(r, w)] = (x, "pin", nums[w][2], c2dom[x][0] if x in c2dom else 0, "pin")
+            elif x in packwords:
+                dropped.append((w, "boost_x_other_pack", x, nums[w][2], c2dom.get(x, (0, 0))[0]))
+            else:
+                ok, how, cn, xn = wins(w, x, nums, c2dom, wiki)
+                if ok:
+                    boost[(r, w)] = f"{how} {cn} vs {xn}; X={x}"
+                    rec[(r, w)] = (x, how, cn, xn, "general")
+                else:
+                    dropped.append((w, "boost_x_not_fewer" if how == "domain" else "boost_x_not_fewer_wiki", x, cn, xn))
+    return kept, boost, rec, dropped
+
+
+def boost_text(tag, boost):
+    """加分表：照 word-boost.tsv 的欄位（`詞<TAB>讀音<TAB>base<TAB>備註`），依讀音與詞的位元組排序。"""
+    return BOOST_HEAD.format(tag=tag) + "".join(f"{w}\t{r}\tbase\t{boost[(r, w)]}\n" for r, w in sorted(boost, key=lambda k: (k[0].encode(), k[1].encode())))
+
+
+def boost_pairs(path):
+    """加分表檔裡的 {(讀音, 詞)}；檔不在＝空。"""
+    return {(r[1], r[0]) for r in B.read_tsv(path)} if os.path.exists(path) else set()
+
+
+def domain_decoder(tag, packs_dir=PACKS):
+    """decode(pairs, 設定, 詞包資料夾=None)：出貨 CLI 解碼，開 DOMAIN[tag]["decode"] 的詞包（這些詞包的加分表也跟著進資料夾，CLI 依 `--packs` 讀）；
+    詞包資料夾（detect_collisions 寫的臨時資料夾，裡面是 {tag}-add.tsv 與 {tag}-boost.tsv）給了就是「開」那次，`--packs` 多帶 tag。回傳第一名。
+    ponytail: `--packs medical|legal` 要評測 CLI 有這兩個位元（PR-0）；沒有時真解碼會被 CLI 拒絕，單元測試用假解碼器。"""
+    names = DOMAIN[tag]["decode"]
+    for name in names:
+        if not os.path.exists(os.path.join(packs_dir, name + "-add.tsv")):
+            raise SystemExit(f"{packs_dir}/{name}-add.tsv is missing (the shipping decode needs the {', '.join(names)} packs)")
+
+    def decode(pairs, profile, pack=None):
+        with tempfile.TemporaryDirectory() as d:
+            for name in names:
+                for suffix in ("-add.tsv", "-boost.tsv"):
+                    if os.path.exists(os.path.join(packs_dir, name + suffix)):
+                        shutil.copy(os.path.join(packs_dir, name + suffix), os.path.join(d, name + suffix))
+            if pack:
+                for suffix in ("-add.tsv", "-boost.tsv"):
+                    if os.path.exists(os.path.join(pack, tag + suffix)):
+                        shutil.copy(os.path.join(pack, tag + suffix), os.path.join(d, tag + suffix))
+            rows, dump = os.path.join(d, "rows.txt"), os.path.join(d, "dump.txt")
+            with open(rows, "w", encoding="utf-8") as f:
+                f.writelines(f"|{w}|{' '.join(syls)}\n" for w, syls in pairs)
+            subprocess.run([B.eval_bin(), "--lm", B.LM, "--profile", profile, "--rows", rows, "--dump", dump, "--packs", ",".join([*names, *([tag] if pack else [])]),
+                            "--packs-dir", d, "--threads", str(B.THREADS), *IT.SHIP_ARGS], check=True, stdout=subprocess.DEVNULL)
+            first = {}
+            with open(dump, encoding="utf-8") as f:
+                for l in f:
+                    r, k, w, _ = l.rstrip("\n").split("\t")
+                    if k == "1":
+                        first[int(r)] = w
+            assert len(first) == len(pairs), "the evaluation CLI skipped rows"
+            return [first[i + 1] for i in range(len(pairs))]
+    return decode
+
+
+def build_domain(tag, cands, call, cdom, wiki, x_table, c2dom, decode, base_over, hard, packwords, classes, readings=None, collisions_tsv=None, readings_tsv=None,
+                 sc=None, info=None, exclude=frozenset(), pins=frozenset(), boost_skip=frozenset()):
+    """最後一段（醫學、法律）。x_table：read_x 的列 (詞, 讀音, X, 書面第一名)；classes：{詞: 粗類別}（`<pack>-manual.tsv` 與分類檔）。
+    回傳 (檔案, manifest, 未處置的 (a)(b) 衝突, 丟掉的 [(詞, 原因, 對方, 候選數, 對方數)], 讀不出的詞, 被 (c) 規則丟掉的 ldrop)。
+    (c) 的例外讀 x 記錄（聊天、主要讀音上被擠下的正是這個讀音比過用量而輸的 X，指定詞擠下自己的 X 一律不算，加分也不拿掉）；加分詞擠下別的既有詞就從加分表拿掉，重跑到沒有為止。"""
+    collisions_tsv = collisions_tsv or os.path.join(PACKS, f"{tag}-collisions.tsv")
+    new0, check0, lexrd, nums, st, unread, overridden = prepare_domain(tag, cands, call, cdom, wiki, base_over, hard, packwords, pins, readings, readings_tsv, boost_skip)
+    if sorted((w, r) for w, r, *_ in x_table) != sorted(((w, " ".join(s)) for w, s in domain_pairs(new0, lexrd))):
+        raise SystemExit(f"the candidates, counts or readings are not the ones {tag}-x-decode.tsv was made from: run --emit-x again")
+    xt = {(w, r): (x, f) for w, r, x, f in x_table}
+    pins = frozenset(w for w in pins if w in nums)
+    st["pinned"] = len(pins)
+    sc = sc or {k: round(v + BONUS, 8) for k, v in B.scores(B.base_lexicon()).items()}
+    excluded, decided = B.read_collisions(collisions_tsv)
+    reading, check = {w: r for w, r in new0.items()}, dict(check0)
+    st[f"excluded_by_{tag}_collisions_tsv"] = sum(w in excluded for w in reading)
+    ref = set(reading) - set(exclude)               # (b) 的參考名單：過了用量門檻、不在詞庫與其他詞包的候選（prepare 已篩），剔除的不算
+    st["excluded_by_exclude"] = sum(w in exclude for w in reading) + sum(w in exclude for w in lexrd)
+    gone = {**excluded, **{w: None for w in exclude}}
+    reading = {w: r for w, r in reading.items() if w not in gone}
+    lexrd = {w: r for w, r in lexrd.items() if w not in exclude}
+    plus = [(r[0], r[1], r[2][1:]) for r in (B.read_tsv(collisions_tsv) if os.path.exists(collisions_tsv) else []) if r[2].startswith("+")]
+    words, boost, rec, dropped = judge_domain(tag, nums, reading, lexrd, xt, c2dom, wiki, packwords, plus, pins)
+    reasons = collections.Counter(d[1] for d in dropped)
+    rank = B.collision_rank(B.read_tsv(collisions_tsv) if os.path.exists(collisions_tsv) else [])
+    existing = frozenset(base_over) | hard | packwords
+    pos = {w: i for i, w in enumerate(sorted(reading, key=lambda w: (-nums[w][2], -nums[w][0], w.encode())))}
+    ldrop, bdrop = [], 0
+
+    def exempt(r, w, prof, o):
+        # A word that won on the count is exempt only in chat (the profile it was compared in); a pin displacing its own recorded X is never (c),
+        # in either profile (§10 指定詞: 指定就是要它在這個讀音勝出).
+        if (r, w) not in rec or rec[(r, w)][0] != o:
+            return False
+        return prof == "chat" or rec[(r, w)][4] == "pin"
+
+    def with_boost(pack_dir_):
+        if pack_dir_:
+            with open(os.path.join(pack_dir_, f"{tag}-boost.tsv"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(boost_text(tag, boost))
+        return pack_dir_
+    for _ in range(B.LEXICON_RULE_ROUNDS):
+        order = B.ordered(words, lambda w: len(pos) - pos[w], rank, reading)
+        rows = B.pack_rows(order, reading, sc, tag=tag)
+        bw = bsorted({w for _, w in boost})
+        dread = {**{w: reading[w] for w in words}, **{w: next(r.split() for r, v in sorted(boost) if v == w) for w in bw}}
+        dextra = {w: [r.split() for r, v in sorted(boost) if v == w][1:] for w in bw}
+        found = B.detect_collisions(list(words) + bw, dread, rows, ref, lambda pairs, prof, d=None: decode(pairs, prof, with_boost(d)), existing=existing, extra=dextra, pack_file=f"{tag}-add.tsv")
+        hit, bhit = {}, {}
+        for r, v in sorted(found.items()):
+            for e in v:
+                w, cond, prof, o, _ = e
+                if cond != "c" or exempt(r, w, prof, o):
+                    continue
+                if w in reading:
+                    hit.setdefault(w, (r, e))
+                elif (r, w) in boost:
+                    bhit.setdefault((r, w), e)
+        if not hit and not bhit:
+            break
+        ldrop += [(r, w, o, prof) for w, (r, (_, _, prof, o, _)) in sorted(hit.items())] + [(r, w, e[3], e[2]) for (r, w), e in sorted(bhit.items())]
+        words = [w for w in words if w not in hit]
+        for k in bhit:
+            del boost[k]
+        bdrop += len(bhit)
+    else:
+        raise SystemExit(f"type (c) collisions not settled after {B.LEXICON_RULE_ROUNDS} rounds")
+    rec = {k: v for k, v in rec.items() if k[1] in set(words) | {w for _, w in boost}}
+    keep_now = B.first_named(rank, set(words) | {w for _, w in boost})
+    found = {r: [e for e in v if not (e[1] in ("b", "c") and exempt(r, e[0], e[2], e[3]))] for r, v in found.items()}
+    found = {r: v for r, v in found.items() if v}
+    col = B.open_collisions(found, decided, keep_now, set(), frozenset(), {(r.split("\t")[0].replace("-", " "), r.split("\t")[1]) for r in rows} | set(boost))
+    paths = reading_paths(order, check, reading_tables())
+    shipped = list(order) + bsorted({w for _, w in boost})
+    tally = collections.Counter(classes.get(w, "unclassified") for w in shipped)
+    content = tuple(dict.fromkeys(DOMAIN[tag]["classes"].values()))
+    boost_t = boost_text(tag, boost)
+    srcs = ["word\tclass\tsources\tall_articles\tall_boards\tdomain_articles\tdomain_boards\treading_path\tnote\n"]
+    for w in order:
+        n = nums[w]
+        note = ",".join(x for x in ("pin" if w in pins else "", "CHECK" if check[w] else "") if x)
+        srcs.append(f"{w}\t{classes.get(w, 'unclassified')}\t{','.join(sorted(cands[w]))}\t{n[0]}\t{n[1]}\t{n[2]}\t{n[3]}\t{paths[w]}\t{note}\n")
+    manifest = {
+        "words": len(order), "rows": len(rows), "boost_rows": len(boost), "bonus": BONUS,
+        "thresholds": {"all_tree": [MIN_BOARDS, MIN_ARTICLES], "domain_tree": [DOMAIN_MIN_BOARDS, DOMAIN_MIN_ARTICLES], "wiki": WIKI_MIN},
+        "sources": dict(sorted(collections.Counter(s for w in set(order) | {w for _, w in boost} for s in cands[w]).items())),
+        "stages": dict(st, **{"dropped_" + k: reasons.get(k, 0) for k in ("same_reading", "already_right", "x_other_pack", "x_not_fewer", "x_not_fewer_wiki", "boost_x_other_pack", "boost_x_not_fewer", "boost_x_not_fewer_wiki")},
+                       dropped_by_c_rule=len(ldrop), boost_dropped_by_c_rule=bdrop),
+        "classes": {c: tally.get(c, 0) for c in content}, "classes_other": {c: n for c, n in sorted(tally.items()) if c not in content},
+        "reading_paths": dict(sorted(collections.Counter(paths[w] for w in order).items())), "readings_overridden": overridden,
+        "unresolved_collision_readings": len(col),
+        "boost": {"rows": len(boost), "sha256": IT.sha256_text(boost_t)},
+    }
+    if info is not None:
+        info.update(order=order, reading=reading, check={w: check[w] for w in reading}, boost=sorted(boost), rec=rec, tally=tally, paths=paths, nums=nums, pins=pins,
+                    lexrd=lexrd)
+    return {f"{tag}-add.tsv": "".join(rows), f"{tag}-boost.tsv": boost_t, f"{tag}-sources.tsv": "".join(srcs)}, manifest, col, dropped, unread, ldrop
+
+
+def x_report_text(rec):
+    """build/<pack>-pack/<pack>-x.tsv：收進詞包的列與加分表的列各一列：`讀音<TAB>X<TAB>候選<TAB>比法<TAB>候選的數<TAB>X 的數<TAB>類別（general|pin）`；(c) 的例外讀這張表。"""
+    return "".join(f"{r}\t{x}\t{w}\t{how}\t{cn}\t{xn}\t{kind}\n" for (r, w), (x, how, cn, xn, kind) in sorted(rec.items(), key=lambda kv: (kv[0][0].encode(), kv[0][1].encode())))
+
+
+def check_items(info, content, class_of, seed, n=CHECK_N):
+    """檢查集 words.txt：詞包列的詞與加分表的 (詞, 讀音)（讀音 CHECK 的、沒有類別的不抽）依四類比例（最大餘數法）用固定種子抽 n 個，不到 n 個就全收。列的格式 `|詞|讀音`。"""
+    items = sorted([(w, " ".join(info["reading"][w])) for w in info["order"] if not info["check"][w]] + [(w, r) for r, w in info["boost"]], key=lambda it: (it[0].encode(), it[1]))
+    by = {c: [it for it in items if class_of(it[0]) == c] for c in content}
+    total = sum(map(len, by.values()))
+    k = min(n, total)
+    quota = {c: k * len(v) / max(total, 1) for c, v in by.items()}
+    take = {c: int(q) for c, q in quota.items()}
+    for c in sorted(quota, key=lambda c: (-(quota[c] - take[c]), content.index(c)))[:k - sum(take.values())]:
+        take[c] += 1
+    rng = random.Random(seed)
+    return [f"|{w}|{r}\n" for c in content for w, r in rng.sample(by[c], take[c])]
+
+
+def example_rows(tag, info):
+    """examples.txt（只有醫學）：第一批指定詞，讀音照建置用的（新詞用它的讀音，加分表的詞用詞庫的讀音，兩者都沒有的詞庫詞用它每個讀音）。"""
+    boost = collections.defaultdict(list)
+    for r, w in info["boost"]:
+        boost[w].append(r)
+    return [(w, r) for w in EXAMPLES.get(tag, ()) for r in ([" ".join(info["reading"][w])] if w in info["reading"] else boost.get(w) or list(info["lexrd"].get(w, ())))]
+
+
+def domain_main(a):
+    tag, spec = a.pack, DOMAIN[a.pack]
+    bad = [f for f, v in (("--allow", a.allow), ("--extra-readings", a.extra_readings), ("--native-pack", a.native_pack), ("--counts", a.counts)) if v]
+    if bad or (tag == "legal" and a.legal_names):
+        sys.exit(f"--pack {tag} does not take {', '.join(bad or ['--legal-names'])} (the counts come as --counts-all and --counts-domain; --legal-names is for --pack medical)")
+    a.work = a.work or os.path.join(ROOT, "build", f"{tag}-pack")
+    a.collisions = a.collisions or os.path.join(PACKS, f"{tag}-collisions.tsv")
+    a.readings = a.readings or os.path.join(PACKS, f"{tag}-readings.tsv")
+    classes = spec["classes"]
+    manual, pins, manual_sha = read_manual(a.manual or os.path.join(PACKS, f"{tag}-manual.tsv"), classes)
+    cands, cst, cfiles = read_candidates(a.cand, domain=True)
+    names = [os.path.basename(p) for p in cfiles]
+    if len(set(names)) != len(names):
+        sys.exit(f"--pack {tag}: the --cand files must have different names ({tag}.json records them by name)")
+    cfiles = {os.path.basename(p): h for p, h in cfiles.items()}
+    for w in manual:
+        cands.setdefault(w, set()).add("manual")
+    mainland, mainland_sha = read_exclude(a.mainland, must_exist=True)
+    legal_names, legal_sha = read_exclude(a.legal_names, must_exist=True)
+    cands, fst = filter_domain(cands, tag, mainland, legal_names, simp_only())
+    cst = dict(cst, **fst, candidates=len(cands))
+    cand_text = lines_text(cands)
+    os.makedirs(a.work, exist_ok=True)
+    if a.emit_candidates:
+        with open(os.path.join(a.work, f"{tag}-candidates.txt"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(cand_text)
+        print(f"candidates {len(cands)} ({cst}); wrote {a.work}/{tag}-candidates.txt sha256 {IT.sha256_text(cand_text)}")
+        return
+    need = 1 if a.emit_x else 2
+    for flag, got in (("--counts-all", a.counts_all), ("--counts-domain", a.counts_domain)):
+        if len(got) != need:
+            sys.exit(f"{'--emit-x' if a.emit_x else 'the final stage'} takes {need} {flag} file(s) (candidates{'' if a.emit_x else ', then X'})")
+    if not a.wiki_counts:
+        sys.exit(f"--pack {tag} needs --wiki-counts (tools/it_wiki_counts.py output for the candidates file{'' if a.emit_x else ' and the X strings file'})")
+    (ha1, call), (hd1, cdom) = read_counts(a.counts_all[0]), read_counts(a.counts_domain[0])
+    for p, h in ((a.counts_all[0], ha1), (a.counts_domain[0], hd1)):
+        if h["input_sha256"] != IT.sha256_text(cand_text):
+            sys.exit(f"{p}: input_sha256 is not that of the candidates (--emit-candidates) these --cand files give")
+    wikis = [read_wiki_counts(p) for p in a.wiki_counts]
+    wiki = {s: n for _, c in wikis for s, n in c.items()}
+    IT.check_shipping_lm()
+    base_over, hard = lexicon_layers()
+    packwords = pack_words(tag=tag)
+    dec = domain_decoder(tag)
+    skip = boost_pairs(WORD_BOOST_TSV)
+    if tag == "legal":
+        skip |= boost_pairs(os.path.join(PACKS, "medical-boost.tsv"))
+    if a.emit_x:
+        if any(h["candidates_sha256"] != IT.sha256_text(cand_text) for h, _ in wikis):
+            sys.exit("--wiki-counts: candidates_sha256 is not that of the candidates file (--emit-candidates)")
+        reading, check, lexrd, _, st, unread, _ = prepare_domain(tag, cands, call, cdom, wiki, base_over, hard, packwords, pins, B.make_readings, a.readings, skip)
+        meta = write_x(a.work, domain_x_rows(reading, lexrd, dec), tag, table=f"{tag}-x-decode.tsv")
+        fixed = IT.read_fixed(a.readings)
+        with open(os.path.join(a.work, "reading-check.tsv"), "w", encoding="utf-8", newline="\n") as f:
+            tables = reading_tables()
+            f.write(reading_check_text(reading, reading_paths(reading, check, tables), fixed, tables[1]))
+        print(f"{st}\nwrote {a.work}/{tag}-x-decode.tsv, {tag}-x-strings.txt, {tag}-x.json, reading-check.tsv: {meta}")
+        return
+    x_table, xmeta = read_x(a.work, tag, table=f"{tag}-x-decode.tsv")
+    (ha2, c2all), (hd2, c2dom) = read_counts(a.counts_all[1]), read_counts(a.counts_domain[1])
+    for p, h in ((a.counts_all[1], ha2), (a.counts_domain[1], hd2)):
+        if h["input_sha256"] != xmeta[f"{tag}-x-strings.txt"]:
+            sys.exit(f"{p}: input_sha256 is not that of {tag}-x-strings.txt")
+    for h1, h2 in ((ha1, ha2), (hd1, hd2)):
+        if h2["tree_sha256"] != h1["tree_sha256"]:
+            sys.exit("the two counts files of one tree were made from different page directories (tree_sha256)")
+    shas = {h["candidates_sha256"] for h, _ in wikis}
+    if shas != {IT.sha256_text(cand_text), xmeta[f"{tag}-x-strings.txt"]}:
+        sys.exit("--wiki-counts must be exactly two files: one for the candidates file, one for the X strings file (their candidates_sha256)")
+    ex, ex_sha = read_exclude(a.exclude or os.path.join(PACKS, f"{tag}-exclude.tsv"), must_exist=bool(a.exclude))
+    exp, exp_sha = read_exclude(a.exclude_private)
+    cls_file, cls_sha = read_classes(a.classes, classes) if a.classes else sys.exit(f"--pack {tag} needs --classes (字串<TAB>類別) in the final stage")
+    cls_all = {**cls_file, **manual}
+    info = {}
+    files, manifest, col, dropped, unread, ldrop = build_domain(tag, cands, call, cdom, wiki, x_table, c2dom, dec, base_over, hard, packwords, cls_all, readings=B.make_readings,
+                                                                collisions_tsv=a.collisions, readings_tsv=a.readings, info=info, exclude=ex | exp, pins=pins, boost_skip=skip)
+    manifest.update(version=IT.sha256_text(files[f"{tag}-add.tsv"])[:8], candidate_files=cfiles, candidate_stats=cst,
+                    counts_all={"candidates": dict(ha1, sha256=B.sha256_file(a.counts_all[0])), "x": dict(ha2, sha256=B.sha256_file(a.counts_all[1]))},
+                    counts_domain={"candidates": dict(hd1, sha256=B.sha256_file(a.counts_domain[0])), "x": dict(hd2, sha256=B.sha256_file(a.counts_domain[1]))},
+                    wiki_counts=[dict(h, sha256=B.sha256_file(p)) for p, (h, _) in zip(a.wiki_counts, wikis)], classes_file={"sha256": cls_sha, "strings": len(cls_file)},
+                    dropped_unreadable=len(unread))
+    manifest[f"{tag}_x"] = xmeta
+    for key, sha, n in (("manual", manual_sha, len(manual)), ("exclude", ex_sha, len(ex)), ("exclude_private", exp_sha, len(exp)), ("mainland", mainland_sha, len(mainland)),
+                        ("legal_names", legal_sha, len(legal_names))):
+        if sha:
+            manifest[key] = {"sha256": sha, "strings": n}
+    if pins:
+        manifest["pinned"] = sorted(pins)
+    if a.downloads:
+        with open(a.downloads, encoding="utf-8") as f:
+            manifest["downloads"] = json.load(f)
+    content = tuple(dict.fromkeys(spec["classes"].values()))
+    examples = example_rows(tag, info)
+    if tag in EXAMPLES:
+        manifest["examples_missing"] = [w for w in EXAMPLES[tag] if w not in {e[0] for e in examples}]
+    checks = sorted((w, " ".join(info["reading"][w])) for w, c in info["check"].items() if c)
+    fixed = IT.read_fixed(a.readings)
+    report = {f"{tag}-x.tsv": x_report_text(info["rec"]), "dropped.tsv": "candidate\treason\tother\tcandidate_articles\tother_articles\n" + "".join("\t".join(map(str, d)) + "\n" for d in dropped),
+              "collisions.txt": B.collisions_text(col, {"unclassified_groups": []}, ldrop), "unreadable.txt": "".join(w + "\n" for w in unread),
+              "check-readings.txt": "".join(f"{w}\t{r}\n" for w, r in checks),
+              "reading-check.tsv": reading_check_text(info["reading"], info["paths"], fixed, reading_tables()[1]),
+              "words.txt": "".join(check_items(info, content, lambda w: cls_all.get(w, "unclassified"), spec["seed"])),
+              "words-all.txt": "".join(f"|{w}|{' '.join(info['reading'][w])}\n" for w in info["order"] if not info["check"][w]) + "".join(f"|{w}|{r}\n" for r, w in info["boost"]),
+              **({"examples.txt": "".join(f"|{w}|{r}\n" for w, r in examples)} if tag in EXAMPLES else {}),
+              "report.txt": json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n"}
+    for n, t in report.items():
+        with open(os.path.join(a.work, n), "w", encoding="utf-8", newline="\n") as f:
+            f.write(t)
+    print(report["report.txt"], end="")
+    total = len(info["order"]) + len({w for _, w in info["boost"]})
+    if total < MIN_WORDS_DOMAIN:
+        sys.exit(f"STOP: {total} words, fewer than {MIN_WORDS_DOMAIN}; nothing written to {a.out}; report the per-source counts before going on")
+    empty = [c for c in content if not manifest["classes"][c]]
+    if empty:
+        sys.exit(f"STOP: no word in class {', '.join(empty)}; nothing written to {a.out}")
+    IT.write_all(files, manifest, a.out, f"{tag}.json")
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--pack", choices=sorted(SEEDS), default="meme")
+    ap.add_argument("--pack", choices=sorted(SEEDS) + sorted(DOMAIN), default="meme")
     ap.add_argument("--cand", nargs="+", required=True)
     ap.add_argument("--counts", nargs="+", default=[])
     ap.add_argument("--emit-candidates", action="store_true")
@@ -501,8 +1097,21 @@ def main():
     ap.add_argument("--extra-readings", help="只有 --pack meme、最後一段：另外的讀音 `詞<TAB>讀音`，預設 data/packs/meme-extra-readings.tsv；檔不存在就沒有")
     ap.add_argument("--exclude", help="字串<TAB>…（只讀第一欄）；beauty 預設 data/packs/beauty-exclude.tsv（不存在就是空集合），meme 預設沒有")
     ap.add_argument("--exclude-private", help="同 --exclude；beauty.json 只記它的 SHA-256 與筆數，不記路徑與內容")
+    # 只有 --pack medical|legal（§10）：兩棵樹的計數檔、中文維基計數檔、手寫清單、分類檔、大陸寫法清單、法規名稱清單
+    ap.add_argument("--counts-all", nargs="+", default=[], help="只有 medical|legal：整棵樹的計數檔（--emit-x 一個，最後一段兩個：候選、X）")
+    ap.add_argument("--counts-domain", nargs="+", default=[], help="只有 medical|legal：領域樹的計數檔，個數同 --counts-all")
+    ap.add_argument("--wiki-counts", nargs="+", default=[], help="只有 medical|legal：tools/it_wiki_counts.py 的輸出（--emit-x 一個：候選；最後一段兩個：候選、X）")
+    ap.add_argument("--manual", help="只有 medical|legal：手寫清單，預設 data/packs/<pack>-manual.tsv（不存在就沒有）")
+    ap.add_argument("--classes", help="只有 medical|legal、最後一段：分類檔 `字串<TAB>類別`")
+    ap.add_argument("--mainland", help="只有 medical|legal：大陸寫法清單（一行一個字串，只讀第一欄）")
+    ap.add_argument("--legal-names", help="只有 --pack medical：法規名稱清單（歸法律詞包，從候選剔除）")
+    ap.add_argument("--downloads", help="只有 medical|legal、最後一段：JSON，下載的資料檔的網址、大小、SHA-256、抓取日期（抓取腳本寫的），原樣記進 <pack>.json 的 downloads")
     a = ap.parse_args()
     tag = a.pack
+    if tag in DOMAIN:
+        return domain_main(a)
+    if a.counts_all or a.counts_domain or a.wiki_counts or a.manual or a.classes or a.mainland or a.legal_names or a.downloads:
+        sys.exit(f"--counts-all, --counts-domain, --wiki-counts, --manual, --classes, --mainland, --legal-names and --downloads only apply to --pack {'|'.join(DOMAIN)}")
     if a.native_pack and tag != TAG:
         sys.exit("--native-pack only applies to --pack meme (the beauty decode has no pack bit of its own to turn on)")
     if tag != TAG and a.allow:

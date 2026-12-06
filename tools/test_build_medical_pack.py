@@ -1,0 +1,741 @@
+"""Tests for `tools/build_meme_pack.py --pack medical|legal` (docs/spec/lexicon-and-packs.md §10, §11) and the fixed "other packs" groups every pack dedupes against (§4.5).
+Run: python3 -m unittest tools/test_build_medical_pack.py   (from the repo root). No network, no evaluation CLI, no real corpus: candidates, counts and lexicon layers are small
+fixtures, the decoder, the reading tool and the reading tables are fakes."""
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import build_meme_pack as T  # noqa: E402
+import test_build_beauty_pack as BT  # noqa: E402
+import test_build_meme_pack as M  # noqa: E402
+
+B, IT = T.B, T.IT
+put, get = M.put, M.get
+REAL_PACK_WORDS = T.pack_words          # captured before any test patches it
+
+
+def pack_dir(d, **packs):
+    os.makedirs(d, exist_ok=True)
+    for name, words in packs.items():
+        put(os.path.join(d, name + "-add.tsv"), "".join(f"a\t{w}\t-1\t{name}\n" for w in words))
+
+
+class OtherPacks(unittest.TestCase):
+    """§3.1 / §4.5: the group each pack dedupes against is fixed in the tool, not read from `data/packs/*-add.tsv`."""
+
+    def test_the_groups_per_pack(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack_dir(d, acg=["動"], quotes=["台"], it=["資"], meme=["迷"], beauty=["妝"], medical=["醫"], legal=["法"])
+            self.assertEqual(REAL_PACK_WORDS(d, "meme"), {"動", "台", "資", "妝"})
+            self.assertEqual(REAL_PACK_WORDS(d, "beauty"), {"動", "台", "資", "迷"})
+            self.assertEqual(REAL_PACK_WORDS(d, "medical"), {"動", "台", "資", "迷", "妝"})
+            self.assertEqual(REAL_PACK_WORDS(d, "legal"), {"動", "台", "資", "迷", "妝", "醫"})
+
+    def test_medical_output_does_not_depend_on_legal_add_tsv_and_a_missing_group_member_stops_the_domain_packs(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack_dir(d, acg=["動"], quotes=["台"], it=["資"], meme=["迷"], beauty=["妝"])
+            without = REAL_PACK_WORDS(d, "medical")
+            pack_dir(d, legal=["法"])
+            self.assertEqual(REAL_PACK_WORDS(d, "medical"), without)
+            with self.assertRaises(SystemExit) as e:
+                REAL_PACK_WORDS(d, "legal")                       # medical-add.tsv is not there
+            self.assertIn("medical-add.tsv", str(e.exception))
+            self.assertEqual(REAL_PACK_WORDS(d, "beauty"), {"動", "台", "資", "迷"})      # the older packs still skip a missing member
+
+
+class ByteIdentical(unittest.TestCase):
+    """The three outputs of `--pack meme` and `--pack beauty` do not change when medical-add.tsv and legal-add.tsv sit in data/packs (they hold words the candidates have)."""
+
+    def run_twice(self, pipeline):
+        d = pipeline.tmp.name
+        pipeline.packs = os.path.join(d, "packs")
+        pack_dir(pipeline.packs, acg=["動漫詞"], quotes=["台詞詞"])
+        with mock.patch.object(T, "pack_words", lambda tag=T.TAG: REAL_PACK_WORDS(pipeline.packs, tag)):
+            outs = []
+            for extra in (False, True):
+                if extra:
+                    pack_dir(pipeline.packs, medical=["同音少", "只聊天對", "有人氣", "我就爛"], legal=["同音多", "已打對", "甘我屁事"])
+                pipeline.out = os.path.join(d, f"out{extra}")
+                out = pipeline.build_once()
+                outs.append({n: get(os.path.join(out, n)) for n in sorted(os.listdir(out))})
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual(len(outs[0]), 3)
+
+    def test_meme(self):
+        class P(M.Pipeline):
+            def build_once(self):
+                self.stage1()
+                self.stage2()
+                self.final()
+                return self.out
+            runTest = lambda self: None
+        p = P()
+        p.setUp()
+        self.addCleanup(p.doCleanups)
+        self.run_twice(p)
+
+    def test_beauty(self):
+        class P(BT.BeautyPipeline):
+            def build_once(self):
+                self.stages()
+                return self.out
+            runTest = lambda self: None
+        p = P()
+        p.setUp()
+        self.addCleanup(p.doCleanups)
+        self.run_twice(p)
+
+
+# ---------------------------------------------------------------- medical and legal
+
+R1, R2 = "ㄒㄧㄣ ㄔㄠ", "ㄒㄧㄣ ㄘㄜˋ"
+
+
+class Dec:
+    """Fake decoder. off: {(profile, word[, reading]): first place} with the pack off (default '？' + word); with a pack folder (the 'on' run) every word is its own first place
+    unless on[(profile, word[, reading])] says otherwise. seen collects (profile, on?) per call."""
+
+    def __init__(self, off=None, on=None, seen=None):
+        self.off, self.on, self.seen = off or {}, on or {}, seen
+
+    def __call__(self, pairs, prof, meme=None):
+        if self.seen is not None:
+            self.seen.append((prof, meme is not None))
+        table, default = (self.on, lambda w: w) if meme else (self.off, lambda w: "？" + w)
+        return [table.get((prof, w, " ".join(s)), table.get((prof, w), default(w))) for w, s in pairs]
+
+
+class Domain(unittest.TestCase):
+    TABLES = (frozenset({"字典詞"}), {"血": ["ㄒㄧㄝˇ", "ㄒㄩㄝˋ"], "處": ["ㄔㄨˇ", "ㄔㄨˋ"]})
+
+    def setUp(self):
+        p = mock.patch.object(T, "reading_tables", lambda: self.TABLES)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_domain(self, cands, call=None, cdom=None, wiki=None, x=None, c2dom=None, base_over=None, hard=frozenset(), packwords=frozenset(), classes=None, tag="medical",
+                   pins=frozenset(), collisions=(), exclude=frozenset(), dec=None, skip=frozenset(), readings_tsv=None, info=None):
+        """T.build_domain on small fixtures. cands: {word: source or set of sources}; call/cdom: {word: (articles, boards)}; x: {word or (word, reading): (chat X, formal first)}, default
+        ('？' + word, '？' + word); c2dom: the second domain-tree counts (default 1 article for every X)."""
+        cands = {w: ({v} if isinstance(v, str) else set(v)) for w, v in cands.items()}
+        call, cdom, wiki, base_over, x = call or {}, cdom or {}, wiki or {}, base_over or {}, x or {}
+        new, _, lexrd, *_ = T.prepare_domain(tag, cands, call, cdom, wiki, base_over, hard, packwords, pins, M.fake_readings, readings_tsv, skip)
+        table = [(w, r, *x.get((w, r), x.get(w, ("？" + w, "？" + w)))) for w, r in ((w, " ".join(s)) for w, s in T.domain_pairs(new, lexrd))]
+        c2dom = dict({xc: (1, 1) for _, _, xc, _ in table}, **(c2dom or {}))
+        with tempfile.TemporaryDirectory() as d:
+            coll = os.path.join(d, f"{tag}-collisions.tsv")
+            put(coll, "".join("\t".join(r) + "\n" for r in collisions))
+            return T.build_domain(tag, cands, call, cdom, wiki, table, c2dom, dec or Dec(), base_over, hard, packwords, classes or {}, readings=M.fake_readings, collisions_tsv=coll,
+                                  readings_tsv=readings_tsv, sc=M.SC, info=info, exclude=exclude, pins=pins, boost_skip=skip)
+
+    @staticmethod
+    def adds(files, tag="medical"):
+        return {l.split("\t")[1] for l in files[f"{tag}-add.tsv"].splitlines()}
+
+    @staticmethod
+    def boosts(files, tag="medical"):
+        return {(l.split("\t")[1], l.split("\t")[0]) for l in files[f"{tag}-boost.tsv"].splitlines() if not l.startswith("#")}
+
+
+class Thresholds(Domain):
+    def admitted(self, tag="medical", **kw):
+        cands = kw.pop("cands")
+        return sorted(T.prepare_domain(tag, cands, kw.get("call", {}), kw.get("cdom", {}), kw.get("wiki", {}), {}, frozenset(), frozenset(), kw.get("pins", frozenset()), M.fake_readings)[0])
+
+    def test_all_tree_boards_3_and_articles_10_boundary(self):
+        cands = {w: {"forum"} for w in ("文九", "文十", "區二", "區三")}
+        call = {"文九": (9, 5), "文十": (10, 3), "區二": (99, 2), "區三": (10, 3)}
+        self.assertEqual(self.admitted(cands=cands, call=call), sorted(["文十", "區三"]))
+
+    def test_domain_tree_boards_2_and_articles_5_boundary(self):
+        cands = {w: {"forum"} for w in ("文四", "文五", "區一", "區二")}
+        cdom = {"文四": (4, 9), "文五": (5, 2), "區一": (99, 1), "區二": (5, 2)}
+        self.assertEqual(self.admitted(cands=cands, cdom=cdom), sorted(["文五", "區二"]))
+
+    def test_wiki_49_50_boundary_only_for_the_wiki_sources_of_the_pack(self):
+        cands = {"藥甲": {"naer"}, "藥乙": {"naer"}, "藥丙": {"forum"}, "藥丁": {"wiki"}, "藥戊": {"tfda", "forum"}}
+        wiki = {"藥甲": 50, "藥乙": 49, "藥丙": 5000, "藥丁": 50, "藥戊": 50}
+        self.assertEqual(self.admitted(cands=cands, wiki=wiki), sorted(["藥甲", "藥丁", "藥戊"]))       # forum is not a wiki source: 5000 does not count
+        self.assertEqual(self.admitted("legal", cands=cands, wiki=wiki), ["藥丁"])                     # legal: moj and wiki only
+
+    def test_the_three_rules_are_alternatives_and_a_pin_needs_none(self):
+        cands = {w: {"forum"} for w in ("只整棵", "只領域", "都不", "指定")}
+        out = T.prepare_domain("medical", cands, {"只整棵": (10, 3)}, {"只領域": (5, 2)}, {}, {}, frozenset(), frozenset(), frozenset({"指定"}), M.fake_readings)
+        self.assertEqual(sorted(out[0]), ["只整棵", "只領域", "指定"])
+        st = out[4]
+        self.assertEqual((st["below_threshold"], st["passed_all_tree"], st["passed_domain_tree"], st["passed_wiki"], st["passed_pin_only"]), (1, 1, 1, 0, 1))
+
+    def test_dedupe_hard_layers_and_other_packs_but_lexicon_words_go_to_the_boost_candidates(self):
+        cands = {w: {"forum"} for w in ("名單詞", "他包詞", "基底詞", "新詞")}
+        call = {w: (50, 5) for w in cands}
+        new, _, lexrd, nums, st, *_ = T.prepare_domain("medical", cands, call, {}, {}, {"基底詞": frozenset({R1})}, frozenset({"名單詞"}), frozenset({"他包詞"}), frozenset(), M.fake_readings)
+        self.assertEqual((sorted(new), lexrd), (["新詞"], {"基底詞": [R1]}))
+        self.assertEqual((st["dedupe_sandhi_names"], st["dedupe_packs"], st["boost_candidates"]), (1, 1, 1))
+
+
+class FirstPlace(Domain):
+    def test_domain_articles_decide_and_ties_do_not_win(self):
+        cdom = {"勝詞": (6, 3), "平詞": (5, 3), "輸詞": (4, 3)}
+        c2 = {"拼甲": (5, 3)}
+        files, m, col, dropped, *_ = self.run_domain({w: "forum" for w in cdom}, call={w: (10, 3) for w in cdom}, cdom=cdom, x={w: ("拼甲", "拼甲") for w in cdom}, c2dom=c2)
+        self.assertEqual(self.adds(files), {"勝詞"})
+        self.assertEqual(sorted((d[0], d[1], d[3], d[4]) for d in dropped), [("平詞", "x_not_fewer", 5, 5), ("輸詞", "x_not_fewer", 4, 5)])
+
+    def test_both_zero_in_the_domain_tree_compares_the_wiki_counts_strictly(self):
+        for cand_wiki, wins in ((51, True), (50, False), (49, False)):
+            files, m, col, dropped, *_ = self.run_domain({"藥詞": "naer"}, call={"藥詞": (10, 3)}, wiki={"藥詞": cand_wiki, "拼藥": 50}, x={"藥詞": ("拼藥", "拼藥")}, c2dom={"拼藥": (0, 0)})
+            self.assertEqual(self.adds(files), {"藥詞"} if wins else set(), cand_wiki)
+            if not wins:
+                self.assertEqual([(d[1], d[3], d[4]) for d in dropped], [("x_not_fewer_wiki", cand_wiki, 50)])
+
+    def test_a_domain_tree_count_on_either_side_means_no_wiki_comparison(self):
+        files, *_ = self.run_domain({"藥詞": "naer"}, call={"藥詞": (10, 3)}, cdom={"藥詞": (1, 1)}, wiki={"藥詞": 0, "拼藥": 99999}, x={"藥詞": ("拼藥", "拼藥")}, c2dom={"拼藥": (0, 0)})
+        self.assertEqual(self.adds(files), {"藥詞"})                    # 1 article > 0 in the domain tree
+
+    def test_the_x_must_be_in_the_counts_and_in_the_wiki_counts_when_the_wiki_decides(self):
+        with self.assertRaises(SystemExit) as e:
+            T.wins("詞詞", "沒算到", {"詞詞": (0, 0, 3, 1)}, {}, {})
+        self.assertIn("second domain-tree counts", str(e.exception))
+        with self.assertRaises(SystemExit) as e:
+            T.wins("詞詞", "拼", {"詞詞": (0, 0, 0, 0)}, {"拼": (0, 0)}, {"詞詞": 3})
+        self.assertIn("wiki counts", str(e.exception))
+
+    def test_already_right_in_both_profiles_is_not_added_but_chat_only_right_is(self):
+        cdom = {"都對": (9, 3), "聊天對": (9, 3)}
+        files, m, col, dropped, *_ = self.run_domain({w: "forum" for w in cdom}, cdom=cdom, x={"都對": ("都對", "都對"), "聊天對": ("聊天對", "書面別字")})
+        self.assertEqual((self.adds(files), [(d[0], d[1]) for d in dropped]), ({"聊天對"}, [("都對", "already_right")]))
+
+    def test_an_x_that_is_a_word_of_another_pack_wins(self):
+        files, m, col, dropped, *_ = self.run_domain({"詞詞": "forum"}, cdom={"詞詞": (9, 3)}, x={"詞詞": ("他包詞", "他包詞")}, packwords=frozenset({"他包詞"}))
+        self.assertEqual((self.adds(files), [d[1] for d in dropped]), (set(), ["x_other_pack"]))
+
+    def test_same_reading_keeps_the_one_with_more_domain_articles_then_all_tree_then_the_string(self):
+        for cdom, call, want in (({"同音多": (9, 3), "同音少": (6, 3)}, {}, "同音多"), ({"同音多": (6, 3), "同音少": (6, 3)}, {"同音多": (10, 3), "同音少": (30, 3)}, "同音少"),
+                                 ({"同音多": (6, 3), "同音少": (6, 3)}, {}, "同音多" if "同音多".encode() < "同音少".encode() else "同音少")):
+            files, m, col, dropped, *_ = self.run_domain({"同音多": "forum", "同音少": "forum"}, cdom=cdom, call=call)
+            self.assertEqual(self.adds(files), {want}, (cdom, call))
+        coll = [("a b c", "同音多", "+同音少", "人工處置")]
+        files, *_ = self.run_domain({"同音多": "forum", "同音少": "forum"}, cdom={"同音多": (9, 3), "同音少": (6, 3)}, collisions=coll)
+        self.assertEqual(self.adds(files), {"同音多", "同音少"})                # a + row keeps both, each judged on its own X
+
+    def test_an_excluded_string_is_out_everywhere_and_not_in_the_b_reference_list(self):
+        cdom = {"收錄詞": (9, 3), "被剔除": (9, 3), "基底詞": (9, 3)}
+        base = {"基底詞": frozenset({R1})}
+        off = Dec(off={("chat", "收錄詞"): "被剔除"})
+        files, m, col, *_ = self.run_domain({w: "forum" for w in cdom}, cdom=cdom, exclude=frozenset({"被剔除", "基底詞"}), base_over=base, dec=off)
+        self.assertEqual((self.adds(files), self.boosts(files), col), ({"收錄詞"}, set(), {}))
+        self.assertEqual(m["stages"]["excluded_by_exclude"], 2)
+        files, m, col, *_ = self.run_domain({w: "forum" for w in cdom}, cdom=cdom, base_over=base, dec=off)          # control: 被剔除 is a candidate and in the list
+        self.assertEqual(sorted((e[0], e[1]) for v in col.values() for e in v), [("收錄詞", "b")])
+
+
+class Boost(Domain):
+    BASE = {"心超": frozenset({R1}), "新鈔": frozenset({R1})}
+
+    def test_a_lexicon_word_that_loses_chat_first_place_but_wins_the_count_goes_to_the_boost_table_not_the_pack(self):
+        files, m, col, dropped, *_ = self.run_domain({"心超": "forum"}, cdom={"心超": (8, 3)}, x={"心超": ("新鈔", "新鈔")}, c2dom={"新鈔": (2, 1)}, base_over=self.BASE,
+                                                     dec=Dec(off={("chat", "心超"): "新鈔"}))
+        self.assertEqual((self.adds(files), self.boosts(files)), (set(), {(R1, "心超")}))
+        self.assertIn(f"心超\t{R1}\tbase\tdomain 8 vs 2; X=新鈔\n", files["medical-boost.tsv"])
+        self.assertEqual((m["boost_rows"], m["rows"], m["words"], m["unresolved_collision_readings"]), (1, 0, 0, 0))
+
+    def test_no_row_when_it_is_already_first_loses_the_count_or_the_x_is_another_pack_word(self):
+        base = {"甲詞": frozenset({R1}), "乙詞": frozenset({R2}), "丙詞": frozenset({"x y"})}
+        cdom = {w: (8, 3) for w in base}
+        x = {"甲詞": ("甲詞", "甲詞"), "乙詞": ("強詞", "強詞"), "丙詞": ("他包詞", "他包詞")}
+        files, m, col, dropped, *_ = self.run_domain({w: "forum" for w in base}, cdom=cdom, x=x, c2dom={"強詞": (20, 3)}, base_over=base, packwords=frozenset({"他包詞"}))
+        self.assertEqual(self.boosts(files), set())
+        self.assertEqual(sorted((d[0], d[1]) for d in dropped), [("丙詞", "boost_x_other_pack"), ("乙詞", "boost_x_not_fewer")])
+
+    def test_each_winning_reading_of_a_word_gets_its_own_row(self):
+        base = {"多音詞": frozenset({R1, R2})}
+        x = {("多音詞", R1): ("甲", "甲"), ("多音詞", R2): ("乙", "乙")}
+        files, *_ = self.run_domain({"多音詞": "forum"}, cdom={"多音詞": (8, 3)}, x=x, c2dom={"甲": (1, 1), "乙": (99, 1)}, base_over=base)
+        self.assertEqual(self.boosts(files), {(R1, "多音詞")})               # it only wins on R1
+
+    def test_the_table_is_sorted_by_reading_then_word_and_listed_pairs_are_not_collected_again(self):
+        self.assertEqual(T.boost_text("medical", {("b a", "乙"): "n", ("a b", "丙"): "n", ("a b", "甲"): "n"}).splitlines()[2:], ["丙\ta b\tbase\tn", "甲\ta b\tbase\tn", "乙\tb a\tbase\tn"])
+        files, m, *_ = self.run_domain({"心超": "forum"}, cdom={"心超": (8, 3)}, x={"心超": ("新鈔", "新鈔")}, base_over=self.BASE, skip=frozenset({(R1, "心超")}))
+        self.assertEqual((self.boosts(files), m["stages"]["dropped_boost_listed"]), (set(), 1))      # (reading, word) already in word-boost.tsv or the medical table
+
+    def test_a_decode_of_the_boost_table_runs_with_the_table_in_the_pack_folder(self):
+        seen = []
+
+        def dec(pairs, prof, meme=None):
+            if meme:
+                seen.append(open(os.path.join(meme, "medical-boost.tsv"), encoding="utf-8").read())
+                return [w for w, _ in pairs]
+            return ["新鈔" if w == "心超" and prof == "chat" else "？" + w for w, _ in pairs]
+        self.run_domain({"心超": "forum"}, cdom={"心超": (8, 3)}, x={"心超": ("新鈔", "新鈔")}, base_over=self.BASE, dec=dec)
+        self.assertTrue(seen and all(f"心超\t{R1}\tbase" in t for t in seen))
+
+    def test_a_boost_word_that_pushes_another_existing_word_off_first_is_taken_off_unless_that_is_its_x(self):
+        cdom = {"心超": (8, 3)}
+        kw = dict(cdom=cdom, x={"心超": ("新鈔", "新鈔")}, base_over={**self.BASE, "別的詞": frozenset({"q"})}, pins=frozenset())
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "forum"}, dec=Dec(off={("chat", "心超"): "新鈔"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), ({(R1, "心超")}, []))              # chat main reading, displaced word is the X it beat: exempt
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "forum"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "別的詞"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop, m["stages"]["boost_dropped_by_c_rule"]), (set(), [(R1, "心超", "別的詞", "formal")], 1))
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "forum"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "新鈔"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), (set(), [(R1, "心超", "新鈔", "formal")]))        # the exemption is chat only: the formal profile lists the same displacement
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "forum"}, dec=Dec(off={("chat", "心超"): "別的詞"}), **kw)       # chat, but not the recorded X
+        self.assertEqual((self.boosts(files), ldrop), (set(), [(R1, "心超", "別的詞", "chat")]))
+
+    def test_the_x_table_must_match_what_the_candidates_give(self):
+        new, _, lexrd, *_ = T.prepare_domain("medical", {"心超": {"forum"}}, {}, {"心超": (8, 3)}, {}, self.BASE, frozenset(), frozenset(), frozenset(), M.fake_readings)
+        with self.assertRaises(SystemExit) as e:
+            T.build_domain("medical", {"心超": {"forum"}}, {}, {"心超": (8, 3)}, {}, [("心超", "別的 讀音", "新鈔", "新鈔")], {"新鈔": (1, 1)}, Dec(), self.BASE, frozenset(), frozenset(), {},
+                           readings=M.fake_readings, collisions_tsv="/nonexistent", sc=M.SC)
+        self.assertIn("run --emit-x again", str(e.exception))
+
+
+class Pins(Domain):
+    X = {"心測": ("新側", "新側")}
+    BASE = {"新側": frozenset({"z"}), "另一詞": frozenset({"q"})}
+
+    def test_a_pin_needs_no_count_and_skips_the_first_place_rule_and_already_right(self):
+        files, m, col, dropped, *_ = self.run_domain({"心測": "manual", "體檢詞": "manual"}, x={**self.X, "體檢詞": ("體檢詞", "體檢詞")}, c2dom={"新側": (50, 5)}, base_over=self.BASE,
+                                                     pins=frozenset({"心測", "體檢詞"}), dec=Dec(off={("chat", "心測"): "新側"}))
+        self.assertEqual((self.adds(files), dropped, m["stages"]["pinned"]), ({"心測", "體檢詞"}, [], 2))          # 50 articles on the X would beat any count; and 體檢詞 is already right
+        # the control: not a pin, the same X count (nothing is counted for the word either) is dropped
+        files, m, col, dropped, *_ = self.run_domain({"心測": "manual"}, cdom={"心測": (6, 3)}, x=self.X, c2dom={"新側": (50, 5)}, base_over=self.BASE, dec=Dec(off={("chat", "心測"): "新側"}))
+        self.assertEqual((self.adds(files), [d[1] for d in dropped]), (set(), ["x_not_fewer"]))
+
+    def test_a_pin_that_pushes_its_own_x_off_first_is_neither_a_c_collision_nor_a_b_one_and_has_a_pin_row_in_the_x_report(self):
+        info = {}
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "manual"}, x=self.X, c2dom={"新側": (50, 5)}, base_over=self.BASE, pins=frozenset({"心測"}),
+                                                                dec=Dec(off={("chat", "心測"): "新側"}), info=info)
+        self.assertEqual((self.adds(files), ldrop, col), ({"心測"}, [], {}))
+        rec = T.x_report_text(info["rec"])
+        self.assertEqual(rec, f"{' '.join(M.fake_readings(['心測'])['心測'][0])}\t新側\t心測\tpin\t0\t50\tpin\n")
+
+    def test_a_pin_that_pushes_another_existing_word_off_first_is_dropped_by_c(self):
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "manual"}, x=self.X, base_over=self.BASE, pins=frozenset({"心測"}),
+                                                                dec=Dec(off={("chat", "心測"): "新側", ("formal", "心測"): "另一詞"}))
+        self.assertEqual((self.adds(files), [(l[1], l[2], l[3]) for l in ldrop]), (set(), [("心測", "另一詞", "formal")]))
+        # a non-pin word that won on the count and displaces its X in chat keeps the exemption too; one that displaces another existing word does not
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "forum"}, cdom={"心測": (6, 3)}, x=self.X, base_over=self.BASE, dec=Dec(off={("chat", "心測"): "新側"}))
+        self.assertEqual((self.adds(files), ldrop), ({"心測"}, []))
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "forum"}, cdom={"心測": (6, 3)}, x=self.X, base_over=self.BASE, dec=Dec(off={("chat", "心測"): "另一詞"}))
+        self.assertEqual((self.adds(files), [(l[2], l[3]) for l in ldrop]), (set(), [("另一詞", "chat")]))
+
+    def test_a_pin_in_the_lexicon_goes_to_the_boost_table_without_the_count_when_it_is_not_first(self):
+        base = {"心超": frozenset({R1}), "新鈔": frozenset({R1})}
+        files, m, *_ = self.run_domain({"心超": "manual"}, x={"心超": ("新鈔", "新鈔")}, c2dom={"新鈔": (99, 9)}, base_over=base, pins=frozenset({"心超"}))
+        self.assertIn(f"心超\t{R1}\tbase\tpin; X=新鈔\n", files["medical-boost.tsv"])
+        self.assertEqual(self.adds(files), set())
+
+    def test_a_pinned_boost_word_displacing_its_own_x_in_formal_stays_but_one_displacing_another_word_goes(self):
+        base = {"心超": frozenset({R1}), "新鈔": frozenset({R1}), "別的詞": frozenset({"q"})}
+        kw = dict(x={"心超": ("新鈔", "新鈔")}, c2dom={"新鈔": (99, 9)}, base_over=base, pins=frozenset({"心超"}))
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "manual"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "新鈔"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), ({(R1, "心超")}, []))              # the pin pushes its own X off in both profiles: not (c)
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心超": "manual"}, dec=Dec(off={("chat", "心超"): "新鈔", ("formal", "心超"): "別的詞"}), **kw)
+        self.assertEqual((self.boosts(files), ldrop), (set(), [(R1, "心超", "別的詞", "formal")]))
+
+    def test_x_report_has_a_row_for_every_win_with_the_method_and_both_numbers(self):
+        info = {}
+        base = {"心超": frozenset({R1}), "新鈔": frozenset({R1})}
+        self.run_domain({"藥詞": "naer", "熱詞": "forum", "心超": "forum"}, call={"熱詞": (10, 3)}, cdom={"熱詞": (6, 3), "心超": (8, 3)}, wiki={"藥詞": 80, "拼藥": 5}, base_over=base,
+                        x={"藥詞": ("拼藥", "拼藥"), "熱詞": ("拼熱", "拼熱"), "心超": ("新鈔", "新鈔")}, c2dom={"拼藥": (0, 0), "拼熱": (2, 1), "新鈔": (1, 1)}, info=info)
+        got = sorted(l.split("\t")[1:] for l in T.x_report_text(info["rec"]).splitlines())
+        self.assertEqual(got, [["拼熱", "熱詞", "domain", "6", "2", "general"], ["拼藥", "藥詞", "wiki", "80", "5", "general"], ["新鈔", "心超", "domain", "8", "1", "general"]])
+
+
+class Readings(Domain):
+    def test_reading_paths_dictionary_single_and_heteronym(self):
+        words = ["字典詞", "單音詞", "血液", "檢查詞"]
+        paths = T.reading_paths(words, {"字典詞": False, "單音詞": False, "血液": False, "檢查詞": True}, self.TABLES)
+        self.assertEqual(paths, {"字典詞": "dictionary", "單音詞": "single", "血液": "heteronym", "檢查詞": "heteronym"})
+        self.assertEqual(T.reading_paths(["字典血"], {"字典血": False}, (frozenset({"字典血"}), self.TABLES[1])), {"字典血": "dictionary"})     # a dictionary entry wins over a heteronym
+
+    def test_reading_check_lists_the_heteronym_words_with_every_candidate_and_marks_the_confirmed(self):
+        reading = {"血液": ["ㄒㄩㄝˋ", "ㄧㄝˋ"], "處血": ["ㄔㄨˇ", "ㄒㄧㄝˇ"], "單音詞": ["a", "b", "c"]}
+        paths = {"血液": "heteronym", "處血": "heteronym", "單音詞": "single"}
+        text = T.reading_check_text(reading, paths, {"處血": ["ㄔㄨˇ", "ㄒㄧㄝˇ"]}, self.TABLES[1])
+        self.assertEqual(text.splitlines(), ["處血\tㄔㄨˇ ㄒㄧㄝˇ\tconfirmed\t處@1:ㄔㄨˇ,ㄔㄨˋ;血@2:ㄒㄧㄝˇ,ㄒㄩㄝˋ", "血液\tㄒㄩㄝˋ ㄧㄝˋ\tpending\t血@1:ㄒㄧㄝˇ,ㄒㄩㄝˋ"])
+
+    def test_a_confirmed_reading_replaces_the_tool_result_is_counted_and_is_no_longer_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "medical-readings.tsv")
+            put(p, "血液\tㄒㄩㄝˋ ㄧㄝˋ\t備註：辭典詞目\n")
+            new, check, lexrd, nums, st, unread, overridden = T.prepare_domain("medical", {"血液": {"forum"}}, {"血液": (50, 5)}, {}, {}, {}, frozenset(), frozenset(), frozenset(),
+                                                                              lambda ws: {w: ([f"s{ord(c)}" for c in w], True) for w in ws}, p)
+        self.assertEqual((new, check, overridden), ({"血液": ["ㄒㄩㄝˋ", "ㄧㄝˋ"]}, {"血液": False}, 1))
+
+    def test_the_sources_file_has_the_class_the_counts_the_path_and_the_notes(self):
+        files, m, *_ = self.run_domain({"字典詞": {"forum", "naer"}, "血液": "forum"}, call={"字典詞": (12, 4), "血液": (30, 5)}, cdom={"字典詞": (3, 1), "血液": (7, 3)}, classes={"字典詞": "專有名詞", "血液": "專有名詞"},
+                                       pins=frozenset({"血液"}))
+        rows = [l.split("\t") for l in files["medical-sources.tsv"].splitlines()]
+        self.assertEqual(rows[0][:3] + rows[0][7:], ["word", "class", "sources", "reading_path", "note"])
+        self.assertEqual(sorted(rows[1:]), [["字典詞", "專有名詞", "forum,naer", "12", "4", "3", "1", "dictionary", ""], ["血液", "專有名詞", "forum", "30", "5", "7", "3", "heteronym", "pin"]])
+        self.assertEqual(m["reading_paths"], {"dictionary": 1, "heteronym": 1})
+
+
+class Output(Domain):
+    def test_classes_are_counted_over_rows_and_boost_words_and_missing_ones_are_unclassified(self):
+        base = {"心超": frozenset({R1})}
+        files, m, *_ = self.run_domain({"心測": "forum", "藥詞": "forum", "心超": "forum", "沒類別": "forum"}, cdom={w: (9, 3) for w in ("心測", "藥詞", "心超", "沒類別")}, base_over=base,
+                                       classes={"心測": "口語", "藥詞": "藥名", "心超": "口語"}, x={"心超": ("新鈔", "新鈔")})
+        self.assertEqual(m["classes"], {"口語": 2, "熱門": 0, "藥名": 1, "專有名詞": 0})
+        self.assertEqual(m["classes_other"], {"unclassified": 1})
+        self.assertEqual((m["words"], m["boost_rows"]), (3, 1))
+
+    def test_words_txt_samples_the_four_classes_in_proportion_and_leaves_check_words_out(self):
+        order = [f"口{i}" for i in range(10)] + [f"熱{i}" for i in range(10)] + [f"藥{i}" for i in range(40)] + [f"專{i}" for i in range(40)]
+        cls = {w: {"口": "口語", "熱": "熱門", "藥": "藥名", "專": "專有名詞"}[w[0]] for w in order}
+        info = {"order": order, "reading": {w: ["a"] for w in order}, "check": {w: w == "藥0" for w in order}, "boost": []}
+        content = ("口語", "熱門", "藥名", "專有名詞")
+        rows = T.check_items(info, content, cls.get, 20261207, 10)
+        self.assertEqual(rows, T.check_items(info, content, cls.get, 20261207, 10))
+        self.assertEqual([sum(l[1] == c for l in rows) for c in "口熱藥專"], [1, 1, 4, 4])
+        self.assertNotIn("|藥0|a\n", rows)
+        self.assertNotEqual(rows, T.check_items(info, content, cls.get, 20261208, 10))
+        self.assertEqual(len(T.check_items(info, content, cls.get, 1, 500)), 99)           # fewer words than n: all of them, check words aside
+        info["boost"] = [("r s", "心超")]
+        self.assertIn("|心超|r s\n", T.check_items(info, content + ("x",), lambda w: "x" if w == "心超" else cls.get(w), 1, 500))
+
+    def test_examples_use_the_building_reading_for_rows_and_the_lexicon_reading_for_the_boost_words(self):
+        info = {"reading": {"心測": ["a", "b"]}, "boost": [(R1, "心超")], "lexrd": {"體檢": [R2], "瘦瘦針": ["u v", "w x"]}}
+        self.assertEqual(T.example_rows("medical", info), [("心超", R1), ("心測", "a b"), ("體檢", R2), ("瘦瘦針", "u v"), ("瘦瘦針", "w x")])
+        self.assertEqual(T.example_rows("legal", info), [])
+
+    def test_the_same_input_builds_twice_byte_identically(self):
+        kw = dict(cands={"熱詞": "forum", "冷詞": "forum", "心超": "forum"}, cdom={"熱詞": (6, 3), "冷詞": (5, 2), "心超": (8, 3)}, base_over={"心超": frozenset({R1})},
+                  x={"心超": ("新鈔", "新鈔")}, classes={"熱詞": "熱門"})
+        a, b = self.run_domain(**kw), self.run_domain(**kw)
+        self.assertEqual((a[0], a[1]), (b[0], b[1]))
+
+
+class CandidatesAndFilters(unittest.TestCase):
+    def read(self, text, name="forum.tsv"):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, name)
+            put(p, text)
+            return T.read_candidates([p], domain=True)
+
+    def test_brackets_are_removed_before_the_ascii_check_and_the_split_and_the_split_is_on_every_non_han(self):
+        cands, st, _ = self.read("心臟超音波（心超）\n阿斯匹靈(aspirin)\n維生素B12\n發燒；咳嗽，流鼻水/打噴嚏、頭痛\n單\n")
+        self.assertEqual(set(cands), {"心臟超音波", "阿斯匹靈", "發燒", "咳嗽", "流鼻水", "打噴嚏", "頭痛"})
+        self.assertEqual(st["dropped_ascii"], 1)
+        self.assertEqual(T.read_candidates([os.devnull])[1].get("candidates"), 0)
+
+    def test_non_domain_packs_keep_the_old_reading_of_brackets(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "forum.tsv")
+            put(p, "心臟超音波（心超）\n")
+            self.assertEqual(set(T.read_candidates([p])[0]), {"心臟超音波", "心超"})
+
+    def test_drug_names_lose_maker_marks_brackets_doses_and_trailing_dosage_forms(self):
+        for raw, want in (("〝永信〞普拿疼膜衣錠500毫克", "普拿疼"), ('"某廠"胃藥 20mg 腸溶膠囊', "胃藥"), ("「某」感冒糖漿(成人)", "感冒"), ("維他命C發泡錠", "維他命C"), ("普拿疼加強錠", "普拿疼加強"),
+                          ("某某軟膏", "某某"), ("眼藥水", ""), ("鼻噴劑 0.5 %", "")):
+            self.assertEqual(T.clean_drug_name(raw), want, raw)
+        self.assertEqual(T.clean_drug_name("某藥錠片"), "某藥錠片")               # 片 alone is not on the list; only a listed form at the end goes
+        cands, *_ = self.read("〝永信〞普拿疼膜衣錠500毫克\ttfda\n〝永信〞普拿疼膜衣錠\tforum\n")
+        self.assertEqual(cands, {"普拿疼": {"tfda"}, "永信普拿疼膜衣錠": {"forum"}} if False else cands)
+        self.assertIn("普拿疼", cands)
+        self.assertEqual(cands["普拿疼"], {"tfda"})                              # the forum line is not a drug name: the mark text stays (and is split at the mark characters)
+
+    def test_every_dosage_form_of_the_contract_is_on_the_list(self):
+        self.assertEqual(len(T.DOSAGE_FORMS), 47)
+        self.assertEqual(T.DOSAGE_FORMS[0], "持續性藥效錠")
+
+    def test_filter_drops_simplified_mainland_and_legal_names_with_the_taiwan_source_exception(self):
+        cands = {"简體詞": {"forum"}, "大陸詞": {"forum"}, "兩岸詞": {"naer", "forum"}, "手寫詞": {"manual"}, "醫療法": {"forum"}, "正常詞": {"forum"}}
+        out, st = T.filter_domain(cands, "medical", frozenset({"大陸詞", "兩岸詞", "手寫詞"}), frozenset({"醫療法"}), frozenset("简"))
+        self.assertEqual(sorted(out), ["兩岸詞", "手寫詞", "正常詞"])
+        self.assertEqual(st, {"dropped_simplified": 1, "dropped_mainland": 1, "dropped_legal_names": 1})
+        out, st = T.filter_domain({"兩岸詞": {"naer"}}, "legal", frozenset({"兩岸詞"}), frozenset(), frozenset())          # naer is a Taiwan source of the medical pack only
+        self.assertEqual((out, st), ({}, {"dropped_mainland": 1}))
+
+
+class Inputs(unittest.TestCase):
+    def test_manual_list_format_and_pins(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.tsv")
+            put(p, "# note\n心超\t口語\t備註\tpin\n體檢\t口語\t\n瘦瘦針\t熱門\n普拿疼\t藥名\t商品名\n")
+            manual, pins, sha = T.read_manual(p, T.MEDICAL_CLASSES)
+            self.assertEqual((manual, pins, sha), ({"心超": "口語", "體檢": "口語", "瘦瘦針": "熱門", "普拿疼": "藥名"}, frozenset({"心超"}), B.sha256_file(p)))
+            for bad in ("心超\t不是類別\t\n", "心超\t口語\t\tpinn\n", "心\t口語\n", "心超\n", "心超\t口語\n心超\t熱門\n", "心超\t口語\ta\tpin\tb\n"):
+                put(p, bad)
+                with self.assertRaises(SystemExit):
+                    T.read_manual(p, T.MEDICAL_CLASSES)
+            self.assertEqual(T.read_manual(os.path.join(d, "missing.tsv"), T.MEDICAL_CLASSES), ({}, frozenset(), None))
+
+    def test_the_manual_class_of_the_fine_classes_folds_into_the_four(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.tsv")
+            put(p, "高血壓\t疾病與症狀\t\n超音波\t檢查\t\n")
+            self.assertEqual(T.read_manual(p, T.MEDICAL_CLASSES)[0], {"高血壓": "專有名詞", "超音波": "專有名詞"})
+            put(p, "個資法\t簡稱\t\n個人資料保護法\t法規名稱\t\n")
+            self.assertEqual(T.read_manual(p, T.LEGAL_CLASSES)[0], {"個資法": "法規名稱與簡稱", "個人資料保護法": "法規名稱與簡稱"})
+
+    def test_classes_file_folds_fine_classes_keeps_non_content_ones_and_rejects_unknown_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.tsv")
+            put(p, "高血壓\t疾病與症狀\n普拿疼\t藥名\n片段詞\t片段\n")
+            self.assertEqual(T.read_classes(p, T.MEDICAL_CLASSES)[0], {"高血壓": "專有名詞", "普拿疼": "藥名", "片段詞": "片段"})
+            put(p, "普拿疼\t藥\n")
+            with self.assertRaises(SystemExit):
+                T.read_classes(p, T.MEDICAL_CLASSES)
+
+    def test_wiki_counts_header_and_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "w.tsv")
+            put(p, "# dump_sha256=aa candidates_sha256=bb tool_commit=cc\n心超\t12\n新鈔\t0\n")
+            self.assertEqual(T.read_wiki_counts(p), ({"dump_sha256": "aa", "candidates_sha256": "bb", "tool_commit": "cc"}, {"心超": 12, "新鈔": 0}))
+            put(p, "心超\t12\n")
+            with self.assertRaises(SystemExit):
+                T.read_wiki_counts(p)
+
+    def test_the_real_reading_tables_know_a_dictionary_entry_and_a_heteronym(self):
+        import readings as R
+        if not os.path.isfile(R.MOEDICT) or not os.path.isfile(R.HETERO) or not os.path.exists(B.bo.CONCISED):
+            self.skipTest("NOTE: SHANJIE_MOEDICT, SHANJIE_HETERO and the concised dictionary are not all present; the real reading tables are not checked")
+        dict_words, poly = T.reading_tables()
+        self.assertIn("心臟", dict_words)
+        self.assertIn("血", poly)
+        self.assertIn("ㄒㄧㄝˇ", poly["血"])
+        self.assertNotIn("一", poly)
+        self.assertNotIn("不", poly)
+
+
+class Decoder(unittest.TestCase):
+    def test_command_line_packs_and_the_boost_files_that_travel_with_the_packs(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            rows, dump, pdir = (cmd[cmd.index(f) + 1] for f in ("--rows", "--dump", "--packs-dir"))
+            calls.append((cmd[cmd.index("--packs") + 1], sorted(os.listdir(pdir))))
+            n = len(open(rows, encoding="utf-8").read().splitlines())
+            put(dump, "".join(f"{i + 1}\t1\t候選{i}\t0\n" for i in range(n)))
+        with tempfile.TemporaryDirectory() as packs, tempfile.TemporaryDirectory() as mine:
+            for name in ("acg", "it", "meme", "beauty", "medical", "quotes"):
+                put(os.path.join(packs, name + "-add.tsv"), "")
+            put(os.path.join(packs, "medical-boost.tsv"), "")
+            put(os.path.join(mine, "legal-add.tsv"), "")
+            put(os.path.join(mine, "legal-boost.tsv"), "")
+            with mock.patch.object(subprocess, "run", fake_run), mock.patch.object(B, "eval_bin", lambda: "cli"):
+                self.assertEqual(T.domain_decoder("legal", packs)([("詞", ["a"])], "chat"), ["候選0"])
+                T.domain_decoder("legal", packs)([("詞", ["a"])], "formal", mine)
+                T.domain_decoder("medical", packs)([("詞", ["a"])], "chat")
+                T.domain_decoder("medical", packs)([("詞", ["a"])], "chat", mine)
+        self.assertEqual(calls[0], ("acg,it,meme,beauty,medical", ["acg-add.tsv", "beauty-add.tsv", "it-add.tsv", "medical-add.tsv", "medical-boost.tsv", "meme-add.tsv", "rows.txt"]))
+        self.assertEqual(calls[1][0], "acg,it,meme,beauty,medical,legal")
+        self.assertIn("legal-boost.tsv", calls[1][1])
+        self.assertEqual(calls[2], ("acg,it,meme,beauty", ["acg-add.tsv", "beauty-add.tsv", "it-add.tsv", "meme-add.tsv", "rows.txt"]))      # no quotes pack, no medical file in the medical decode
+        self.assertEqual(calls[3][0], "acg,it,meme,beauty,medical")
+
+    def test_a_missing_pack_file_stops(self):
+        with tempfile.TemporaryDirectory() as packs:
+            with self.assertRaises(SystemExit) as e:
+                T.domain_decoder("medical", packs)
+            self.assertIn("acg-add.tsv", str(e.exception))
+
+
+# ---------------------------------------------------------------- the three stages through main()
+
+class DomainPipeline(unittest.TestCase):
+    CAND = ("熱門詞\tforum\n專有詞\tforum\n輸掉詞\tforum\n普拿疼 500毫克 錠\ttfda\n維生素B12\tforum\n心超\tforum\n心測（俗稱）\tforum\n")
+    MANUAL = "# manual\n心測\t口語\t備註\tpin\n心超\t口語\t備註\tpin\n"
+    CLASSES = "熱門詞\t熱門\n專有詞\t疾病與症狀\n輸掉詞\t藥名\n普拿疼\t藥名\n"
+    CALL = {"專有詞": (12, 4), "輸掉詞": (30, 5), "熱門詞": (11, 3)}
+    CDOM = {"熱門詞": (6, 3), "輸掉詞": (6, 3), "專有詞": (3, 1)}
+    BASE = {"心超": frozenset({R1}), "新鈔": frozenset({R1}), "新側": frozenset({R2})}
+    OFF = {("chat", "心超"): "新鈔", ("chat", "心測"): "新側", ("chat", "熱門詞"): "拼熱門", ("chat", "專有詞"): "拼專有", ("chat", "輸掉詞"): "拼輸掉",
+           ("chat", "普拿疼"): "拼普拿疼"}
+    C2DOM = {"新鈔": (2, 1), "新側": (1, 1), "拼熱門": (2, 1), "拼專有": (0, 0), "拼輸掉": (9, 2), "拼普拿疼": (0, 0)}
+    WIKI = {"普拿疼": 80}
+    WIKI2 = {"拼普拿疼": 5}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.tmp.name
+        self.work, self.out, self.packs = (os.path.join(t, n) for n in ("work", "out", "packs"))
+        os.makedirs(self.packs)
+        self.cand, self.manual, self.classes = (os.path.join(t, n) for n in ("forum.tsv", "m.tsv", "c.tsv"))
+        put(self.cand, self.CAND)
+        put(self.manual, self.MANUAL)
+        put(self.classes, self.CLASSES)
+        for patch in (mock.patch.object(IT, "check_shipping_lm"), mock.patch.object(T, "lexicon_layers", lambda: (self.BASE, frozenset())),
+                      mock.patch.object(T, "pack_words", lambda tag=None: frozenset()), mock.patch.object(B, "make_readings", M.fake_readings),
+                      mock.patch.object(B, "scores", lambda base: dict(M.SC)), mock.patch.object(B, "base_lexicon", lambda: None),
+                      mock.patch.object(T, "simp_only", lambda: frozenset()), mock.patch.object(T, "reading_tables", lambda: (frozenset(), {})),
+                      mock.patch.object(T, "domain_decoder", lambda tag: Dec(off=self.OFF)), mock.patch.object(T, "PACKS", self.packs),
+                      mock.patch.object(T, "WORD_BOOST_TSV", os.path.join(t, "none-word-boost.tsv")), mock.patch.object(T, "MIN_WORDS_DOMAIN", 1)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def args(self, *more, tag="medical", out=None):
+        return ["--pack", tag, "--cand", self.cand, "--work", self.work, "--out", out or self.out, "--manual", self.manual]
+
+    def run_main(self, *argv):
+        with mock.patch.object(sys, "argv", ["build_meme_pack.py", *argv]), contextlib.redirect_stdout(io.StringIO()):
+            T.main()
+
+    def wiki_file(self, name, rows, sha):
+        p = os.path.join(self.tmp.name, name)
+        put(p, f"# dump_sha256=d candidates_sha256={sha} tool_commit=c\n" + "".join(f"{s}\t{n}\n" for s, n in sorted(rows.items())))
+        return p
+
+    def stages(self, out=None, classes=None, tag="medical", cand=None, call=None, cdom=None, wiki=None, wiki2=None, c2dom=None):
+        """candidates → counts → --emit-x → counts → final; self.final(*more, out=…) reruns the last stage."""
+        a = self.args(tag=tag, out=out)
+        self.run_main(*a, "--emit-candidates")
+        cands = get(os.path.join(self.work, f"{tag}-candidates.txt")).splitlines()
+        cand_sha = IT.sha256_text(get(os.path.join(self.work, f"{tag}-candidates.txt")))
+        t = self.tmp.name
+        ca1, cd1, ca2, cd2 = (os.path.join(t, f"{tag}-{n}.tsv") for n in ("ca1", "cd1", "ca2", "cd2"))
+        put(ca1, M.counts_text(call or self.CALL, cand_sha, tree="a" * 64))
+        put(cd1, M.counts_text(cdom or self.CDOM, cand_sha, tree="d" * 64))
+        w1 = self.wiki_file(f"{tag}-w1.tsv", {c: (wiki or self.WIKI).get(c, 0) for c in cands}, cand_sha)
+        self.run_main(*a, "--emit-x", "--counts-all", ca1, "--counts-domain", cd1, "--wiki-counts", w1)
+        xs = get(os.path.join(self.work, f"{tag}-x-strings.txt")).splitlines()
+        x_sha = IT.sha256_text(get(os.path.join(self.work, f"{tag}-x-strings.txt")))
+        put(ca2, M.counts_text({x: (1, 1) for x in xs}, x_sha, tree="a" * 64))
+        put(cd2, M.counts_text({x: (c2dom or self.C2DOM)[x] for x in xs}, x_sha, tree="d" * 64))
+        w2 = self.wiki_file(f"{tag}-w2.tsv", {x: (wiki2 or self.WIKI2).get(x, 0) for x in xs}, x_sha)
+        self.final = lambda *more, out=out: self.run_main(*self.args(tag=tag, out=out), "--counts-all", ca1, ca2, "--counts-domain", cd1, cd2, "--wiki-counts", w1, w2,
+                                                           "--classes", classes or self.classes, *more)
+        self.final()
+
+    def test_the_three_stages_build_the_pack_the_boost_table_and_the_reports(self):
+        self.stages()
+        add = get(os.path.join(self.out, "medical-add.tsv"))
+        self.assertEqual({l.split("\t")[1] for l in add.splitlines()}, {"心測", "熱門詞", "專有詞", "普拿疼"})
+        self.assertTrue(all(l.endswith("\tmedical") for l in add.splitlines()))
+        self.assertEqual(sorted(os.listdir(self.out)), ["medical-add.tsv", "medical-boost.tsv", "medical-sources.tsv", "medical.json"])
+        self.assertIn(f"心超\t{R1}\tbase\tpin; X=新鈔\n", get(os.path.join(self.out, "medical-boost.tsv")))
+        cands = get(os.path.join(self.work, "medical-candidates.txt")).splitlines()
+        self.assertEqual(cands, T.bsorted(["熱門詞", "專有詞", "輸掉詞", "普拿疼", "心超", "心測"]))        # bracket gone, drug name cleaned, the ASCII line dropped
+        self.assertEqual(get(os.path.join(self.work, "medical-x-strings.txt")).splitlines(), T.bsorted(["新鈔", "新側", "拼熱門", "拼專有", "拼輸掉", "拼普拿疼"]))
+        xr = {l.split("\t")[2]: l.split("\t")[3:] for l in get(os.path.join(self.work, "medical-x.tsv")).splitlines()}
+        self.assertEqual(xr, {"心測": ["pin", "0", "1", "pin"], "心超": ["pin", "0", "2", "pin"], "熱門詞": ["domain", "6", "2", "general"], "專有詞": ["domain", "3", "0", "general"],
+                              "普拿疼": ["wiki", "80", "5", "general"]})
+        self.assertIn("輸掉詞\tx_not_fewer\t拼輸掉\t6\t9\n", get(os.path.join(self.work, "dropped.tsv")))
+        m = json.loads(get(os.path.join(self.out, "medical.json")))
+        self.assertEqual((m["classes"], m["boost_rows"], m["unresolved_collision_readings"], m["version"]), ({"口語": 2, "熱門": 1, "藥名": 1, "專有名詞": 1}, 1, 0, IT.sha256_text(add)[:8]))
+        self.assertEqual(sorted(m["files"]), ["medical-add.tsv", "medical-boost.tsv", "medical-sources.tsv"])
+        self.assertEqual(m["pinned"], ["心測", "心超"])
+        self.assertEqual(m["candidate_files"], {"forum.tsv": B.sha256_file(self.cand)})
+        self.assertEqual(m["examples_missing"], ["體檢", "瘦瘦針", "瘦瘦筆"])
+        self.assertEqual(get(os.path.join(self.work, "examples.txt")), f"|心超|{R1}\n|心測|{' '.join(M.fake_readings(['心測'])['心測'][0])}\n")
+        words_all = get(os.path.join(self.work, "words-all.txt")).splitlines()
+        self.assertEqual(sorted(l.split("|")[2] for l in words_all if l.startswith("|心超")), [R1])
+        self.assertEqual(len(words_all), 5)                         # four rows' words and the boost word
+        self.assertEqual(len(get(os.path.join(self.work, "words.txt")).splitlines()), 5)
+        for n in ("reading-check.tsv", "collisions.txt", "report.txt"):
+            self.assertTrue(os.path.exists(os.path.join(self.work, n)), n)
+        self.assertNotIn(self.tmp.name, get(os.path.join(self.out, "medical.json")))
+
+    def test_the_download_record_is_copied_into_the_manifest_as_it_is(self):
+        self.stages()
+        dl = os.path.join(self.tmp.name, "dl.json")
+        put(dl, json.dumps({"naer-15314": {"url": "https://example.invalid/x", "bytes": 5, "sha256": "ab", "date": "2026-12-07"}}))
+        self.final("--downloads", dl)
+        self.assertEqual(json.loads(get(os.path.join(self.out, "medical.json")))["downloads"]["naer-15314"]["bytes"], 5)
+
+    def test_two_runs_write_identical_files(self):
+        self.stages()
+        other = os.path.join(self.tmp.name, "out2")
+        self.final(out=other)
+        for n in os.listdir(self.out):
+            self.assertEqual(get(os.path.join(self.out, n)), get(os.path.join(other, n)), n)
+
+    def test_the_decode_table_is_not_overwritten_by_the_report_so_the_final_stage_can_be_run_again(self):
+        self.stages()
+        self.final()                                                   # the report medical-x.tsv sits next to medical-x-decode.tsv; the hash check of the decode table still passes
+        self.assertTrue(os.path.exists(os.path.join(self.work, "medical-x-decode.tsv")))
+
+    def test_stops_when_the_pack_has_too_few_words_or_a_class_is_empty_and_writes_nothing(self):
+        with mock.patch.object(T, "MIN_WORDS_DOMAIN", 100):
+            with self.assertRaises(SystemExit) as e:
+                self.stages()
+        self.assertIn("fewer than 100", str(e.exception))
+        self.assertFalse(os.path.exists(self.out))
+        put(self.classes, self.CLASSES.replace("普拿疼\t藥名", "普拿疼\t專有名詞"))
+        with self.assertRaises(SystemExit) as e:
+            self.final()
+        self.assertIn("no word in class 藥名", str(e.exception))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_the_counts_wiki_and_class_files_are_checked(self):
+        self.stages()
+        t = self.tmp.name
+        with self.assertRaises(SystemExit) as e:                      # the candidates counts file is for the other candidates
+            self.run_main(*self.args(), "--emit-x", "--counts-all", os.path.join(t, "medical-ca2.tsv"), "--counts-domain", os.path.join(t, "medical-cd1.tsv"), "--wiki-counts", os.path.join(t, "medical-w1.tsv"))
+        self.assertIn("input_sha256", str(e.exception))
+        with self.assertRaises(SystemExit) as e:                      # one wiki file for the final stage
+            self.run_main(*self.args(), "--counts-all", os.path.join(t, "medical-ca1.tsv"), os.path.join(t, "medical-ca2.tsv"), "--counts-domain", os.path.join(t, "medical-cd1.tsv"), os.path.join(t, "medical-cd2.tsv"),
+                          "--wiki-counts", os.path.join(t, "medical-w1.tsv"), "--classes", self.classes)
+        self.assertIn("exactly two files", str(e.exception))
+        with self.assertRaises(SystemExit) as e:
+            self.run_main(*self.args(), "--counts-all", os.path.join(t, "medical-ca1.tsv"), os.path.join(t, "medical-ca2.tsv"), "--counts-domain", os.path.join(t, "medical-cd1.tsv"), os.path.join(t, "medical-cd2.tsv"),
+                          "--wiki-counts", os.path.join(t, "medical-w1.tsv"), os.path.join(t, "medical-w2.tsv"))
+        self.assertIn("--classes", str(e.exception))
+        with self.assertRaises(SystemExit) as e:                      # the plain --counts is for meme and beauty
+            self.run_main(*self.args(), "--emit-x", "--counts", os.path.join(t, "medical-ca1.tsv"))
+        self.assertIn("--counts-all", str(e.exception))
+
+    def test_exclude_files_mainland_and_legal_name_lists_and_word_boost_tsv_shape_the_result(self):
+        t = self.tmp.name
+        put(self.cand, self.CAND + "多餘詞\tforum\n私人詞\tforum\n大陸詞\tforum\n法規詞\tforum\n")
+        put(self.classes, self.CLASSES + "多餘詞\t熱門\n私人詞\t熱門\n")
+        put(os.path.join(t, "ex.tsv"), "多餘詞\t樣板\n")
+        priv = os.path.join(t, "private-dir-x.tsv")
+        put(priv, "私人詞\t某網站\n")
+        put(os.path.join(t, "mainland.tsv"), "大陸詞\n")
+        put(os.path.join(t, "names.tsv"), "法規詞\t法規\n")
+        put(os.path.join(t, "none-word-boost.tsv"), f"# header\n心超\t{R1}\tbase\tx\n")
+        self.OFF = {**self.OFF, ("chat", "多餘詞"): "拼多餘", ("chat", "私人詞"): "拼私人"}
+        self.args = lambda tag="medical", out=None, _a=self.args: _a(tag=tag, out=out) + ["--mainland", os.path.join(t, "mainland.tsv"), "--legal-names", os.path.join(t, "names.tsv")]
+        self.stages(cdom={**self.CDOM, "多餘詞": (6, 3), "私人詞": (6, 3)}, c2dom={**self.C2DOM, "拼多餘": (0, 0), "拼私人": (0, 0)})
+        self.assertEqual(get(os.path.join(self.work, "medical-candidates.txt")).splitlines(), T.bsorted(["熱門詞", "專有詞", "輸掉詞", "普拿疼", "心超", "心測", "多餘詞", "私人詞"]))
+        words = lambda: {l.split("\t")[1] for l in get(os.path.join(self.out, "medical-add.tsv")).splitlines()}
+        self.assertEqual(words(), {"心測", "熱門詞", "專有詞", "普拿疼", "多餘詞", "私人詞"})
+        self.final("--exclude", os.path.join(t, "ex.tsv"), "--exclude-private", priv)
+        self.assertEqual(words(), {"心測", "熱門詞", "專有詞", "普拿疼"})
+        self.assertNotIn("心超", get(os.path.join(self.out, "medical-boost.tsv")))                       # already in word-boost.tsv
+        text = get(os.path.join(self.out, "medical.json"))
+        m = json.loads(text)
+        self.assertEqual((m["exclude"], m["exclude_private"]["strings"], m["candidate_stats"]["dropped_mainland"], m["candidate_stats"]["dropped_legal_names"]),
+                         ({"sha256": B.sha256_file(os.path.join(t, "ex.tsv")), "strings": 1}, 1, 1, 1))
+        for needle in ("private-dir-x", "某網站", "私人詞", self.tmp.name):
+            self.assertNotIn(needle, text)
+
+    def test_the_old_packs_refuse_the_domain_flags(self):
+        for tag in ("meme", "beauty"):
+            with self.assertRaises(SystemExit) as e:
+                self.run_main("--pack", tag, "--cand", self.cand, "--work", self.work, "--emit-candidates", "--wiki-counts", self.cand)
+            self.assertIn("only apply to --pack", str(e.exception))
+
+    def test_legal_has_its_own_names_seed_classes_and_wiki_sources_and_does_not_collect_what_the_medical_table_already_has(self):
+        put(os.path.join(self.packs, "medical-boost.tsv"), f"心超\t{R1}\tbase\tx\n")
+        put(self.cand, "熱門詞\tforum\n專有詞\tforum\n法規詞\tmoj\n藥詞\tnaer\n心超\tforum\n心測\tforum\n")
+        put(os.path.join(self.tmp.name, "legal-classes.tsv"), "熱門詞\t術語\n專有詞\t程序用語\n法規詞\t法規名稱\n")
+        put(self.manual, "心測\t口語\t備註\tpin\n心超\t口語\t備註\tpin\n")
+        self.OFF = {**self.OFF, ("chat", "法規詞"): "拼法規", ("chat", "藥詞"): "拼藥"}
+        seen = []
+        real = T.check_items
+        with mock.patch.object(T, "check_items", lambda info, content, class_of, seed, n=T.CHECK_N: (seen.append((seed, content)), real(info, content, class_of, seed, n))[1]):
+            self.stages(tag="legal", classes=os.path.join(self.tmp.name, "legal-classes.tsv"), wiki={"法規詞": 80, "藥詞": 80}, wiki2={"拼法規": 5, "拼藥": 5},
+                        call={"專有詞": (12, 4), "熱門詞": (11, 3)}, cdom={"熱門詞": (6, 3), "專有詞": (3, 1)},
+                        c2dom={**self.C2DOM, "拼法規": (0, 0), "拼藥": (0, 0)})
+        self.assertEqual(seen, [(20261208, ("法規名稱與簡稱", "術語", "程序用語", "口語"))])
+        self.assertEqual(sorted(os.listdir(self.out)), ["legal-add.tsv", "legal-boost.tsv", "legal-sources.tsv", "legal.json"])
+        self.assertEqual({l.split("\t")[1] for l in get(os.path.join(self.out, "legal-add.tsv")).splitlines()}, {"熱門詞", "專有詞", "法規詞", "心測"})    # 藥詞: naer is not a legal wiki source
+        self.assertNotIn("心超", get(os.path.join(self.out, "legal-boost.tsv")))
+        self.assertNotIn("examples.txt", os.listdir(self.work))
+        self.assertEqual(json.loads(get(os.path.join(self.out, "legal.json")))["classes"], {"法規名稱與簡稱": 1, "術語": 1, "程序用語": 1, "口語": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

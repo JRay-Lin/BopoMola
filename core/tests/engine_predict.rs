@@ -76,6 +76,8 @@ fn packs_from_env() -> Option<(PathBuf, u32)> {
 }
 /// The distinct readings of the base lexicon, the three always-on overlay files and the enabled pack files, counted from the files, not from the
 /// engine's loader: with `PACKS` set the latency run asserts the loaded lexicon has exactly this many, so a pack that did not load cannot pass.
+/// The colloquial rows (tag `tone3::COLLOQ_TAG`, sandhi-add.tsv) are left out: the loader keeps them in a table of their own that
+/// `Lexicon::reading_count` does not count (docs/spec/decoder.md §8.7).
 fn expected_readings(packs: Option<(PathBuf, u32)>) -> usize {
     let dir = root().join("data/lexicon");
     let mut seen = std::collections::HashSet::new();
@@ -91,7 +93,7 @@ fn expected_readings(packs: Option<(PathBuf, u32)>) -> usize {
         overlays.extend(PACK_FILES.iter().filter(|(b, _)| mask & b != 0).map(|(_, f)| pdir.join(f)).filter(|p| p.exists() || !p.ends_with("medical-add.tsv") && !p.ends_with("legal-add.tsv")));
     }
     for f in overlays {
-        seen.extend(std::fs::read_to_string(f).unwrap().lines().map(|l| l.split('\t').next().unwrap().to_string()));
+        seen.extend(std::fs::read_to_string(f).unwrap().lines().filter(|l| l.split('\t').nth(3) != Some(core::tone3::COLLOQ_TAG)).map(|l| l.split('\t').next().unwrap().to_string()));
     }
     seen.len()
 }
