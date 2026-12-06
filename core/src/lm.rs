@@ -1569,6 +1569,24 @@ impl CappedCore {
     fn all_found(&self) -> bool {
         self.found.iter().all(|&f| f)
     }
+
+    /// The bytes of each field (`core_size` prints them), each with `map` when it is read from a mapped file and `heap` otherwise; the
+    /// entry count; and how many entry scores are not finite.
+    #[cfg(test)]
+    pub(crate) fn field_bytes(&self) -> (Vec<(&'static str, usize, &'static str)>, usize, usize) {
+        let legal = self.legal.get().map_or(Vec::new(), |l| l.set_bytes().to_vec());
+        let mut rows = vec![
+            ("ents", self.ents.capacity() * std::mem::size_of::<crate::Ent>(), "heap"),
+            ("deltas", self.deltas.capacity() * std::mem::size_of::<(usize, f64)>(), "heap"),
+            ("found", self.found.capacity(), "heap"),
+            ("overlay_bits", self.overlay_bits.capacity() * 8, "heap"),
+            ("pack_bits", self.pack_bits.capacity() * 8, "heap"),
+            ("ceil_bits", self.ceil_bits.capacity() * 8, "heap"),
+            ("packs", self.packs.capacity() * 8, "heap"),
+        ];
+        rows.extend(legal.into_iter().map(|(name, b)| (name, b, "heap")));
+        (rows, self.ents.len(), self.ents.iter().filter(|e| !e.score.is_finite()).count())
+    }
 }
 
 impl CappedLexicon {

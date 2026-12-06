@@ -7870,15 +7870,8 @@ mod core_size {
         println!("core-size: tol built on the memory path (mask 29) {}", e.lex.tol.get().is_some());
     }
 
-    /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
-    /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "loads the models")]
-    fn the_index_core_fields_of_the_shipped_data() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
-        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
-        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+    /// Types the first 20 typable rows of eval/dev/user-reported.txt, each sent with Enter.
+    fn type_20_sentences(e: &mut Engine, root: &std::path::Path) {
         let rows = std::fs::read_to_string(root.join("eval/dev/user-reported.txt")).unwrap();
         let typable = |row: &&str| row.rsplit('|').next().unwrap().chars().all(|c| c == ' ' || Layout::Standard.key_of_symbol(c).is_some() || Layout::Standard.key_of_tone(c).is_some());
         let rows: Vec<&str> = rows.lines().filter(typable).take(20).collect();
@@ -7893,6 +7886,43 @@ mod core_size {
             }
             e.key(Key::new(KeyKind::Enter)).unwrap();
         }
+    }
+
+    /// Step 0 of the capped-core mapping (docs/spec/prediction-index-binary.md §8): the bytes of every field of the capped core of the shipped
+    /// data and of the core's part of the digits layer's legal tails after 20 typed sentences, the `CapMask` `load_lm` builds to cap it (built
+    /// again here: it is dropped when the cap is done), and how many capped scores are not finite.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_capped_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        type_20_sentences(&mut e, &root);
+        let st = e.lm.as_ref().unwrap();
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        let (rows, n, not_finite) = st.capped.core().field_bytes();
+        for (name, b, kind) in &rows {
+            println!("capped-core-size: {name} {b} B {:.2} MiB {kind}", mib(*b));
+        }
+        let cap = stream_capping_word_bits(&e.lex.core_view(), &dir).unwrap();
+        let extra = cap.extra.capacity() * 25 + cap.extra.iter().map(|s| s.capacity()).sum::<usize>();
+        println!("capped-core-size: CapMask.bits {} B {:.2} MiB heap (load time only)", cap.bits.capacity() * 8, mib(cap.bits.capacity() * 8));
+        println!("capped-core-size: CapMask.extra {extra} B {:.2} MiB heap (load time only; {} words)", mib(extra), cap.extra.len());
+        println!("capped-core-size: counts ents {n} scores not finite {not_finite} (lexicon {})", e.lexicon_source());
+        assert_eq!(not_finite, 0, "a capped score that is NaN or infinite");
+    }
+
+    /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
+    /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_index_core_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        type_20_sentences(&mut e, &root);
         let st = e.lm.as_ref().unwrap();
         let idx = st.capped.predict_index(&st.lm);
         let mib = |b: usize| b as f64 / (1 << 20) as f64;
