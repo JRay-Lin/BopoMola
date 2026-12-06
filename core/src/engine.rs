@@ -1059,8 +1059,8 @@ pub struct Shared {
     digit_table: Option<Arc<DigitTable>>,
     en_table: Option<Arc<EnglishTable>>,
     auto_table: Option<Arc<AutoTable>>,
-    /// The word-boost table the source engine checked against the lexicon files (docs/spec/decoder.md §4.8): reused when `word-boost.tsv` still
-    /// holds the bytes it was read from.
+    /// The table of `word-boost.tsv` alone, as the source engine checked it against the lexicon files (docs/spec/decoder.md §4.8): reused when the
+    /// file still holds the bytes it was read from. The pack tables are not kept: each engine reads those of its own packs.
     word_boost: Option<Arc<WordBoost>>,
 }
 
@@ -1221,9 +1221,11 @@ pub struct Engine {
     /// Whether the decoder adds the reading term (docs/spec/decoder.md §5; default on, the App's behavior). Off only from
     /// `set_reading_decode`, an evaluation switch for `shanjie-replay --no-reading-decode`; not in shanjie.h.
     reading_decode: bool,
-    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv`; `None`: no file, the feature is off)
-    /// and given to the capped lexicon by every `load_lm`, which does not read the file again.
+    /// The word-boost table (docs/spec/decoder.md §4.8), read when the engine is built (`word-boost.tsv` and the pack tables of the enabled packs, merged;
+    /// `None`: no table, the feature is off) and given to the capped lexicon by every `load_lm`, which does not read the files again.
     word_boost: Option<Arc<WordBoost>>,
+    /// `word-boost.tsv`'s table alone, what `share` hands over: a new engine merges the pack tables of its own packs into it.
+    word_boost_file: Option<Arc<WordBoost>>,
     /// Evaluation only (`set_word_boost`, `shanjie-replay --no-word-boost` and `--word-boost V`; not in shanjie.h): whether the table applies
     /// (default on) and the value of one use of a row (default `lm::WORD_BOOST`).
     word_boost_on: bool,
@@ -1381,19 +1383,29 @@ pub fn load_lexicon(data_dir: &Path) -> Result<Arc<Lexicon>, EngineError> {
 
 /// Pack bits of `Engine::new_with_packs` and `shanjie_engine_new_packs` (docs/spec/lexicon-and-packs.md §4.1, §4.2; `PACK_QUOTES`:
 /// docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2; `PACK_IT`: docs/spec/lexicon-and-packs.md §4.1; `PACK_MEME`: docs/spec/lexicon-and-packs.md §9;
-/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8).
+/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`: docs/spec/lexicon-and-packs.md §4.1).
 pub const PACK_ACG: u32 = 1;
 pub const PACK_QUOTES: u32 = 2;
 pub const PACK_IT: u32 = 4;
 pub const PACK_MEME: u32 = 8;
 pub const PACK_BEAUTY: u32 = 16;
-pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY;
+pub const PACK_MEDICAL: u32 = 32;
+pub const PACK_LEGAL: u32 = 64;
+pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL;
 /// The packs whose rows `CappedLexicon::with_packs` reads (docs/spec/decoder.md §2.5): rows tagged `lm::PACK_OOV_TAG` are
 /// unknown to the model, scored by the pack alone, not capped; the other rows are capped as overlay words, except that a word the model
-/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack and a pack added later are capped like any overlay.
+/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack and a pack added later are capped like any overlay.
 pub const PACK_OOV: u32 = PACK_ACG;
 /// A pack's overlay file inside the packs directory, in the order the packs are appended.
-pub const PACK_FILES: [(u32, &str); 5] = [(PACK_ACG, "acg-add.tsv"), (PACK_QUOTES, "quotes-add.tsv"), (PACK_IT, "it-add.tsv"), (PACK_MEME, "meme-add.tsv"), (PACK_BEAUTY, "beauty-add.tsv")];
+pub const PACK_FILES: [(u32, &str); 7] = [
+    (PACK_ACG, "acg-add.tsv"),
+    (PACK_QUOTES, "quotes-add.tsv"),
+    (PACK_IT, "it-add.tsv"),
+    (PACK_MEME, "meme-add.tsv"),
+    (PACK_BEAUTY, "beauty-add.tsv"),
+    (PACK_MEDICAL, "medical-add.tsv"),
+    (PACK_LEGAL, "legal-add.tsv"),
+];
 
 /// Why a lexicon load failed, for messages: the file that could not be read and its `ErrorKind`, or the lexicon text
 /// that did not parse (`path` is the data directory the files came from, `detail` the `Lexicon` parse error). The C ABI
@@ -1710,6 +1722,12 @@ pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoos
     }
     let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
     let rows: Vec<WordBoostRow> = WordBoost::parse_rows(&text).map_err(bad)?.into_iter().filter(|r| names || !r.school).collect();
+    check_word_boost_rows(data_dir, &path, rows, &text, "wb").map(|wb| Some(Arc::new(wb)))
+}
+
+/// The rows of a word-boost table checked against the layers of `data_dir` (the rules of `load_word_boost`), as the table whose summary mark is `<label>:<sha8 of text>`.
+fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, text: &str, label: &str) -> Result<WordBoost, LoadError> {
+    let bad = |detail: String| LoadError::Parse { path: path.to_path_buf(), detail };
     // (reading with `-` between the syllables, word) of every row of each layer, and which of them a file of its layer held (a key is in one
     // layer only: `parse_rows` refuses it twice).
     let key = |r: &WordBoostRow| (r.syls.join("-"), r.word.clone());
@@ -1751,7 +1769,46 @@ pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoos
         let why = if r.school { "a school-list row whose word under this reading is no school-list row of names-add.tsv" } else { "a base row whose word under this reading is in neither mcbpmf-data.txt nor overlay-add.tsv" };
         return Err(bad(format!("line {}: {why}", r.line)));
     }
-    Ok(Some(Arc::new(WordBoost::new(rows, &text))))
+    Ok(WordBoost::labeled(rows, text, label))
+}
+
+/// The word-boost tables of an engine (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §2.13): `word-boost.tsv` of `data_dir` (`load_word_boost`;
+/// `reuse` as there) and, for each pack of `packs`' mask whose `-add.tsv` is in the packs directory, in `PACK_FILES` order, `<pack>-boost.tsv` of the packs directory (the pack's name is its file's
+/// name without `-add.tsv`). A pack table is optional like `word-boost.tsv`; the same format and checks, except that its layer must be `base` and that
+/// no (reading, word) may be in it and in `word-boost.tsv` or an earlier pack table (a parse error naming the pack table's file and line). Returns the
+/// `word-boost.tsv` table alone (what `Shared` keeps) and all the tables as one (what the decoder gets); the two are the same table without a pack table.
+/// Each pack table is checked against the lexicon files with a pass of its own (about 45 ms, as `load_word_boost`'s).
+pub fn load_word_boosts(data_dir: &Path, packs: Option<(&Path, u32)>, names: bool, reuse: Option<&Arc<WordBoost>>) -> Result<(Option<Arc<WordBoost>>, Option<Arc<WordBoost>>), LoadError> {
+    let file = load_word_boost(data_dir, names, reuse)?;
+    let Some((pdir, mask)) = packs else { return Ok((file.clone(), file)) };
+    let mut seen: HashSet<(Vec<String>, String)> = file.iter().flat_map(|wb| wb.rows().iter().cloned()).collect();
+    let mut tables: Vec<WordBoost> = Vec::new();
+    for (bit, add_file) in PACK_FILES {
+        let (name, path) = (add_file.trim_end_matches("-add.tsv"), pdir.join(add_file.replace("-add.tsv", "-boost.tsv")));
+        // Only a pack that is loaded: its bit in the mask and its `-add.tsv` present (a missing pack file contributes nothing, docs/spec/lexicon-and-packs.md §1.1).
+        if mask & bit == 0 || !pdir.join(add_file).is_file() {
+            continue;
+        }
+        let text = match read_file(path.clone()) {
+            Ok(t) => t,
+            Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+        let rows = WordBoost::parse_rows(&text).map_err(bad)?;
+        if let Some(r) = rows.iter().find(|r| r.school) {
+            return Err(bad(format!("line {}: a pack's table takes layer base only", r.line)));
+        }
+        if let Some(r) = rows.iter().find(|r| !seen.insert((r.syls.clone(), r.word.clone()))) {
+            return Err(bad(format!("line {}: this word under this reading is in word-boost.tsv or an earlier pack table", r.line)));
+        }
+        tables.push(check_word_boost_rows(data_dir, &path, rows, &text, &format!("pb:{name}"))?);
+    }
+    if tables.is_empty() {
+        return Ok((file.clone(), file));
+    }
+    let all = WordBoost::merged(file.iter().map(|wb| &**wb).chain(&tables));
+    Ok((file, Some(Arc::new(all))))
 }
 
 /// The overlay text the lexicon is parsed with: `overlay-add.tsv` then `sandhi-add.tsv`, with a line
@@ -1801,7 +1858,8 @@ impl Engine {
         e.data_dir = Some(data_dir.to_path_buf());
         // Optional (docs/spec/decoder.md §4.8): absent leaves the feature off; a file that is there and breaks a rule is a load failure (a
         // mistyped row must not quietly boost nothing). Read here only: `load_lm` gives the capped lexicon this table.
-        e.word_boost = load_word_boost(data_dir, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
+        // The pack tables (`<pack>-boost.tsv`) of this engine's packs are merged in, read at every build (`Shared` keeps `word-boost.tsv`'s table alone).
+        (e.word_boost_file, e.word_boost) = load_word_boosts(data_dir, packs, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
         crate::lap!("word_boost");
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
         e.digit_table = match shared {
@@ -1866,7 +1924,7 @@ impl Engine {
             digit_table: self.digit_table.clone(),
             en_table: self.en_table.clone(),
             auto_table: self.auto_table.clone(),
-            word_boost: self.word_boost.clone(),
+            word_boost: self.word_boost_file.clone(),
         })
     }
 
@@ -1969,6 +2027,7 @@ impl Engine {
             colloquial: None,
             reading_decode: true,
             word_boost: None,
+            word_boost_file: None,
             word_boost_on: true,
             word_boost_value: crate::lm::WORD_BOOST,
             rerank_level: RerankLevel::Standard,
@@ -2164,7 +2223,7 @@ impl Engine {
         self.lm.as_ref().and_then(|st| st.capped.word_boost_tag()).unwrap_or_default()
     }
 
-    /// Whether the data directory had a word-boost table when the engine was built (tests).
+    /// Whether the engine had a word-boost table (`word-boost.tsv` or a pack's) when it was built (tests, `shanjie-replay`).
     pub fn word_boost_loaded(&self) -> bool {
         self.word_boost.is_some()
     }

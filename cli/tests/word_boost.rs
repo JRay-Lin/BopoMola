@@ -146,3 +146,118 @@ fn replay_marks_the_table_and_takes_the_two_options() {
         assert!(!o.status.success() && o.stdout.is_empty(), "{args:?}");
     }
 }
+
+// ---- a pack's boost table (`<pack>-boost.tsv`, docs/spec/decoder.md §4.8), fixtures only: no pack ships one yet ----
+
+/// A row of the base lexicon that the n-gram alone does not put first (it picks 一手), and the value at which a table makes it first.
+const PACK_WORD: &str = "義守";
+const PACK_READING: &str = "ㄧˋ ㄕㄡˇ";
+const PACK_V: &str = "4";
+
+/// A packs folder (removed with the guard) holding `files`.
+fn packs_dir(tag: &str, files: &[(&str, &str)]) -> Dir {
+    let d = Dir(std::env::temp_dir().join(format!("shanjie-cli-pack-boost-{}-{tag}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&d.0);
+    std::fs::create_dir_all(&d.0).unwrap();
+    for (f, t) in files {
+        std::fs::write(d.0.join(f), t).unwrap();
+    }
+    d
+}
+fn sha8_of(text: &str) -> String {
+    core::eval::sha256_hex(text.as_bytes())[..8].to_string()
+}
+/// The evaluation CLI on the one check row, with `extra` options; the whole output (stdout, stderr) and whether it succeeded.
+fn eval_row(rows: &Path, extra: &[&str]) -> (bool, String, String) {
+    let mut args = vec!["--lm", "data/lm/bigram.sjlm", "--profile", "chat", "--rows", rows.to_str().unwrap()];
+    args.extend(extra);
+    let o = run(EVAL, &args);
+    (o.status.success(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+}
+fn tag_and_top1(out: &str) -> (String, usize) {
+    let line = out.lines().find(|l| l.starts_with("## ")).unwrap_or_else(|| panic!("no summary line: {out}"));
+    let mut it = line.splitn(3, "  ");
+    let (_, tag, rest) = (it.next().unwrap(), it.next().unwrap().to_string(), it.next().unwrap());
+    (tag, top1(rest))
+}
+
+/// `--packs medical` with a boost table in the packs folder: the table's word is first at `V`, the mark is `+pb:medical:<sha8>` after `+wb:<sha8>` (`:bV` on the first
+/// mark), `--no-word-boost` leaves the table unread and the marks out, and a run without the medical pack (the table in the folder or not) has the line and the rowstats
+/// of a folder without it, byte for byte.
+#[test]
+fn eval_reads_a_packs_boost_table_marks_it_and_leaves_it_alone_without_the_pack() {
+    let table = format!("# fixture\n{PACK_WORD}\t{PACK_READING}\tbase\tn\n");
+    let with = packs_dir("with", &[("acg-add.tsv", ""), ("medical-add.tsv", ""), ("medical-boost.tsv", &table)]);
+    let without = packs_dir("without", &[("acg-add.tsv", "")]);
+    let rows = with.0.join("rows.txt");
+    std::fs::write(&rows, format!("|{PACK_WORD}|{PACK_READING}\n")).unwrap();
+    let (wb, pb) = (format!("+wb:{}", sha8()), format!("+pb:medical:{}", sha8_of(&table)));
+    let d = |p: &Dir| p.0.to_str().unwrap().to_string();
+
+    let (ok, out, err) = eval_row(&rows, &["--packs", "medical", "--packs-dir", &d(&with), "--word-boost", PACK_V]);
+    assert!(ok, "{err}");
+    let (tag, n) = tag_and_top1(&out);
+    assert_eq!(n, 1, "the table's word is first at {PACK_V}: {tag}");
+    assert!(tag.contains(&format!("{wb}:b{PACK_V}{pb}+t3c")) && tag.contains("+medical"), "{tag}");
+    // The shipped value: the marks without `:b`; the value reaches the pack table (at 4 the word is first, at the default it need not be).
+    let (_, out_default, _) = eval_row(&rows, &["--packs", "medical", "--packs-dir", &d(&with)]);
+    assert!(tag_and_top1(&out_default).0.contains(&format!("{wb}{pb}+t3c")) || WORD_BOOST != 2.0, "{out_default}");
+    let (_, out_off, _) = eval_row(&rows, &["--packs", "medical", "--packs-dir", &d(&with), "--no-word-boost"]);
+    let (tag_off, n_off) = tag_and_top1(&out_off);
+    assert!(!tag_off.contains("+wb") && !tag_off.contains("+pb") && n_off == 0, "{tag_off}");
+    // Without the medical pack the table is not read: the same bytes as the folder without it (stdout, and the rowstats file).
+    let stats = |p: &Dir, name: &str| {
+        let f = p.0.join(name);
+        let (ok, out, _) = eval_row(&rows, &["--packs", "acg", "--packs-dir", &d(p), "--rowstats", f.to_str().unwrap()]);
+        assert!(ok);
+        (out, std::fs::read(&f).unwrap())
+    };
+    let (a, b) = (stats(&with, "a.rowstats"), stats(&without, "b.rowstats"));
+    assert!(!a.0.contains("+pb") && a == b, "a pack that is off changed the line or the rowstats:\n{}\n{}", a.0, b.0);
+    // `--packs medical` asks for the pack file itself (docs/spec/lexicon-and-packs.md §4.1): a folder with only the table is refused.
+    let no_add = packs_dir("noadd", &[("medical-boost.tsv", &table)]);
+    let (ok, _, err) = eval_row(&rows, &["--packs", "medical", "--packs-dir", &d(&no_add)]);
+    assert!(!ok && err.contains("medical-add.tsv"), "--packs medical needs the pack file: {err}");
+}
+
+/// A pack table that breaks a rule stops the run naming its file and line: the same (reading, word) as `word-boost.tsv` (屏大), a layer other than `base`; the run
+/// without `--packs medical`, and with `--no-word-boost`, does not read it.
+#[test]
+fn eval_stops_on_a_bad_pack_table_naming_its_file_and_line() {
+    let rows = packs_dir("rows", &[("rows.txt", &format!("|{PACK_WORD}|{PACK_READING}\n"))]);
+    let rows_file = rows.0.join("rows.txt");
+    let cases = [
+        ("屏大\tㄆㄧㄥˊ ㄉㄚˋ\tbase\tn\n", "line 1:"),
+        (&format!("{PACK_WORD}\t{PACK_READING}\tbase\tn\n{PACK_WORD}\t{PACK_READING}\tbase\tn\n") as &str, "line 2:"),
+        ("藝大\tㄧˋ ㄉㄚˋ\tschool-list\tn\n", "line 1:"),
+    ];
+    for (i, (table, line)) in cases.iter().enumerate() {
+        let d = packs_dir(&format!("bad{i}"), &[("medical-add.tsv", ""), ("medical-boost.tsv", table)]);
+        let dir = d.0.to_str().unwrap();
+        let (ok, out, err) = eval_row(&rows_file, &["--packs", "medical", "--packs-dir", dir]);
+        assert!(!ok && out.is_empty() && err.contains("medical-boost.tsv") && err.contains(line), "case {i}: {err}");
+        let (ok, _, err) = eval_row(&rows_file, &["--packs", "medical", "--packs-dir", dir, "--no-word-boost"]);
+        assert!(ok, "case {i}: --no-word-boost reads no table: {err}");
+    }
+}
+
+/// The replay builds the real engine from the checkout's `data/packs`: `--packs` takes `medical` and `legal` (the mark is `+medical`, `+legal` after `+beauty`),
+/// and with no pack file for them the line is the one without them apart from that mark (no boost table, so no `+pb`).
+#[test]
+fn replay_takes_the_medical_and_legal_packs() {
+    assert!(!root().join("data/packs/medical-boost.tsv").exists() || root().join("data/packs/medical-add.tsv").exists(), "premise");
+    let replay = |packs: &str| {
+        let args = ["--rows", ROWS, "--profile", "chat", "--no-tinylm", "--packs", packs];
+        line(REPLAY, &args)
+    };
+    let base = "acg,it,meme,beauty";
+    let (tag0, rest0) = replay(base);
+    let (tag1, rest1) = replay(&format!("{base},medical,legal"));
+    if !root().join("data/packs/medical-add.tsv").exists() && !root().join("data/packs/legal-add.tsv").exists() {
+        assert_eq!(tag1, tag0.replace("+beauty", "+beauty+medical+legal"), "{tag0} / {tag1}");
+        assert_eq!(rest0, rest1, "no pack file: no pick changes");
+    }
+    assert!(!tag1.contains("+pb:") || root().join("data/packs/medical-boost.tsv").exists() || root().join("data/packs/legal-boost.tsv").exists());
+    let o = run(REPLAY, &["--rows", ROWS, "--profile", "chat", "--no-tinylm", "--packs", "medical,nonesuch"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("medical, legal"));
+}
