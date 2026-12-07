@@ -536,6 +536,68 @@ const MS_CTRL_SHIFT_PUNCT: [(char, char); 5] = [
     (']', '｝'),
 ];
 
+/// Key scheme 1 rule 2b (docs/spec/keys-and-composition.md §4.1.1, Win11 25H2 Microsoft Bopomofo empirical measurement 2026-12-08):
+/// the 21 plain symbol/digit follow-up keys after the backtick (`` ` ``) leader key.
+const MS_BACKTICK_PLAIN: [(char, char); 21] = [
+    ('`', '‵'),
+    ('1', '１'),
+    ('2', '２'),
+    ('3', '３'),
+    ('4', '４'),
+    ('5', '５'),
+    ('6', '６'),
+    ('7', '７'),
+    ('8', '８'),
+    ('9', '９'),
+    ('0', '０'),
+    ('-', '－'),
+    ('=', '＝'),
+    ('[', '［'),
+    (']', '］'),
+    ('\\', '＼'),
+    (';', '；'),
+    ('\'', '、'),
+    (',', '，'),
+    ('.', '。'),
+    ('/', '／'),
+];
+
+/// Key scheme 1 rule 2b (docs/spec/keys-and-composition.md §4.1.1, Win11 25H2 Microsoft Bopomofo empirical measurement 2026-12-08):
+/// the 21 `Shift+<symbol/digit>` follow-up keys after the backtick (`` ` ``) leader key.
+const MS_BACKTICK_SHIFT: [(char, char); 21] = [
+    ('`', '～'),
+    ('1', '！'),
+    ('2', '＠'),
+    ('3', '＃'),
+    ('4', '＄'),
+    ('5', '％'),
+    ('6', '︿'),
+    ('7', '＆'),
+    ('8', '＊'),
+    ('9', '（'),
+    ('0', '）'),
+    ('-', '＿'),
+    ('=', '＋'),
+    ('[', '｛'),
+    (']', '｝'),
+    ('\\', '｜'),
+    (';', '：'),
+    ('\'', '＂'),
+    (',', '＜'),
+    ('.', '＞'),
+    ('/', '？'),
+];
+
+fn ms_backtick_of(ch: char, m: u32) -> Option<char> {
+    if m == 0 {
+        MS_BACKTICK_PLAIN.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+    } else if m == MOD_SHIFT {
+        MS_BACKTICK_SHIFT.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+    } else {
+        None
+    }
+}
+
 /// All 27 non-Zhuyin symbol keys controlled by `Engine::set_half_punct` (bits 0..=26).
 pub const HALF_PUNCT_ALL_MASK: u32 = (1u32 << 27) - 1;
 /// Default 14 half-width punctuation keys when partial half-width punctuation is enabled:
@@ -622,12 +684,14 @@ const DEFAULT_PUNCT: [(char, &[&str]); 10] = [
 /// Built-in punctuation alternatives for marks introduced by key scheme 1 (MS Bopomofo)
 /// that are not keys of `DEFAULT_PUNCT`. Consulted ONLY when `key_scheme == 1` and
 /// `set_punctuation` has not installed a custom table, keeping `key_scheme == 0` untouched.
-const MS_DEFAULT_PUNCT: [(char, &[&str]); 5] = [
+const MS_DEFAULT_PUNCT: [(char, &[&str]); 7] = [
     ('【', &["「", "『", "（", "《", "〔", "｛", "〈", "〖"]),
     ('】', &["」", "』", "）", "》", "〕", "｝", "〉", "〗"]),
     ('；', &["："]),
     ('｛', &["（", "「", "『", "【", "《", "〔", "〈"]),
     ('｝', &["）", "」", "』", "】", "》", "〕", "〉"]),
+    ('［', &["「", "『", "【", "（", "《", "〔", "｛", "〈"]),
+    ('］', &["」", "』", "】", "）", "》", "〕", "｝", "〉"]),
 ];
 
 fn ms_default_punct_for(c: char) -> Option<Vec<String>> {
@@ -1136,6 +1200,8 @@ pub struct Engine {
     pend: [Option<char>; 3],
     /// Key scheme 1 (S1 tone key on an incomplete/lexicon-missing syllable): unconverted tone mark (1..=4) shown on `pend` while highlighting the segment.
     pend_tone: Option<usize>,
+    /// Key scheme 1 rule 2b: plain backtick (`` ` ``) leader active, showing underlined `` ` `` at `cursor` until a follow-up symbol, `Enter`, `Esc`, or `Backspace`.
+    backtick_leader: bool,
     /// docs/spec/prediction.md §6: with the abbreviation composer on, the unfinished units before `pend` (the last one),
     /// in typing order. Never empty units; non-empty only while `pend` is.
     pend_prev: Vec<[Option<char>; 3]>,
@@ -2021,6 +2087,7 @@ impl Engine {
             cursor: 0,
             pend: [None; 3],
             pend_tone: None,
+            backtick_leader: false,
             pend_prev: Vec::new(),
             fixed: Vec::new(),
             display: String::new(),
@@ -3067,6 +3134,7 @@ impl Engine {
         self.setting_changed();
         if scheme == 0 {
             self.pend_tone = None;
+            self.backtick_leader = false;
         }
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
@@ -3402,6 +3470,9 @@ impl Engine {
             return self.handled();
         }
         self.ascii = on;
+        if on {
+            self.backtick_leader = false;
+        }
         if !on {
             return self.settle_run();
         }
@@ -4171,6 +4242,7 @@ impl Engine {
     fn clear_pend(&mut self) {
         self.pend = [None; 3];
         self.pend_tone = None;
+        self.backtick_leader = false;
         self.pend_prev.clear();
         self.clear_shadow();
     }
@@ -4626,7 +4698,7 @@ impl Engine {
             return None;
         }
         let n = self.syls.len();
-        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none()) else { return None };
+        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none() && !self.backtick_leader) else { return None };
         // Built here, on the key path, as before: the job's thread never builds it.
         let idx = st.capped.predict_index(&st.lm);
         let cfg = st.lm.scoring(self.profile);
@@ -4917,6 +4989,9 @@ impl Engine {
     }
 
     fn pending(&self) -> String {
+        if self.backtick_leader {
+            return "`".to_string();
+        }
         let mut s: String = self.pend_prev.iter().chain([&self.pend]).flatten().flatten().collect();
         if let Some(t) = self.pend_tone {
             s.push_str(TONE_MARKS[t]);
@@ -5642,7 +5717,7 @@ impl Engine {
         // every later output is what it would be without the key (`eaten`, `mark_noop`; the row, the Up run and all else are left as rule 1 leaves them).
         if !self.ascii && is_char && m & !MOD_SHIFT == MOD_OPTION {
             if let Some(p) = option_char(k.ch, m & MOD_SHIFT != 0) {
-                if self.pend.iter().any(Option::is_some) || !self.pend_prev.is_empty() || self.cands.is_some() || self.pred_sel.is_some() || !self.run.is_empty() || self.drun.is_some() {
+                if self.pend.iter().any(Option::is_some) || !self.pend_prev.is_empty() || self.backtick_leader || self.cands.is_some() || self.pred_sel.is_some() || !self.run.is_empty() || self.drun.is_some() {
                     self.eaten = true;
                     self.mark_noop();
                     return self.handled();
@@ -5743,9 +5818,42 @@ impl Engine {
         if !self.run.is_empty() {
             return self.run_key(k);
         }
+        if self.backtick_leader {
+            debug_assert!(self.key_scheme == 1 && self.cands.is_none() && !self.ascii);
+            match k.kind {
+                KeyKind::Esc | KeyKind::Backspace => {
+                    self.backtick_leader = false;
+                    return self.handled();
+                }
+                KeyKind::Enter => {
+                    let first = self.insert_punct('`')?.commit;
+                    let rest = self.take_commit();
+                    return Ok(self.view(true, first + &rest));
+                }
+                KeyKind::Char => {
+                    if let Some(p) = ms_backtick_of(k.ch, m) {
+                        return self.insert_punct(p);
+                    }
+                }
+                _ => {}
+            }
+            self.nothing(old);
+            return self.handled();
+        }
         if ms {
+            // Key scheme 1, rule 2b (docs/spec/keys-and-composition.md §4.1.1): plain backtick (`` ` ``) outside ASCII
+            // mode opens the backtick leader (dropping any unfinished syllable in S1; eaten no-op in S3).
+            if !self.ascii && is_char && m == 0 && k.ch == '`' {
+                if self.cands.is_some() {
+                    self.mark_noop();
+                    return self.handled();
+                }
+                self.clear_pend();
+                self.backtick_leader = true;
+                return self.handled();
+            }
             // Key scheme 1, rule 2m (docs/spec/keys-and-composition.md §4.1.1, step 7): all 21 Shift+<symbol> keys and
-            // 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII (half_punct_of and Mac rule 2 do not run).
+            // 5 plain non-Zhuyin/non-tone symbol keys (`[ ] \ ' =`) produce half-width ASCII (half_punct_of and Mac rule 2 do not run).
             // With a window open they are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it
             // goes and the character is committed, never passed on (K9; IMM32 drops a claimed-then-passed key,
             // docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor (K10, K9a).
@@ -6217,14 +6325,15 @@ impl Engine {
         self.layout.symbol_of(ch).is_some() || self.layout.tone_of(ch).is_some()
     }
 
-    /// Key scheme 1 rule 2m: all 21 Shift+<symbol> keys and 6 plain non-Zhuyin/non-tone symbol keys produce half-width ASCII.
+    /// Key scheme 1 rule 2m: all 21 Shift+<symbol> keys and 5 plain non-Zhuyin/non-tone symbol keys (`[ ] \ ' =`) produce half-width ASCII.
+    /// Plain backtick (`` ` ``) is handled by rule 2b (leader key) instead.
     pub(super) fn ms_punct_of(&self, ch: char, m: u32, is_char: bool) -> Option<char> {
         if !is_char {
             return None;
         }
         if m == MOD_SHIFT {
             HALF_PUNCT_SHIFT.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
-        } else if m == 0 && !self.is_zhuyin_or_tone(ch) {
+        } else if m == 0 && ch != '`' && !self.is_zhuyin_or_tone(ch) {
             HALF_PUNCT_PLAIN.iter().find(|e| e.keycap == ch).map(|e| e.ascii)
         } else {
             None
