@@ -6644,6 +6644,9 @@ impl Engine {
             let alts_key = half_full.map(|(f, _)| f).or_else(|| typed.chars().next());
             let alts = alts_key
                 .and_then(|c| {
+                    if self.key_scheme == 1 && c.is_ascii() {
+                        return None;
+                    }
                     self.punct
                         .get(&c)
                         .cloned()

@@ -895,13 +895,30 @@ fn scheme_1_punctuation_shortcuts_and_candidates() {
         assert_eq!(kk(&mut e_win, KeyKind::Enter).commit, target);
     }
 
-    // 4. Rule 2m half-width ASCII marks in S2 still list ONLY themselves on Down (no half-to-full expansion in scheme 1).
+    // 3b. Reopening punctuation candidates in scheme 1 puts the currently shown mark first (`shown_first`, rule 15d)
+    //     while retaining the original typed mark in the list.
+    e_win.reset(ResetMode::Discard);
+    k(&mut e_win, ctl('.'));
+    let _ = kk(&mut e_win, KeyKind::Down);
+    let picked = k(&mut e_win, Key::ch('9', 0));
+    assert_eq!(picked.preedit, "…");
+    let reopened = kk(&mut e_win, KeyKind::Down);
+    assert_eq!(reopened.candidates.first().map(String::as_str), Some("…"));
+    assert_eq!(reopened.selected, Some(0));
+    assert!(reopened.candidates.iter().any(|w| w == "。"));
+
+    // 4. Rule 2m half-width ASCII marks in S2 still list ONLY themselves on Down (no half-to-full expansion in scheme 1),
+    //    even if a caller installs a custom table containing an ASCII key like "?\t？\n"; full-width Ctrl+Shift+/ still looks up the table.
     let mut e_half = eng(30, Some(1));
-    assert!(e_half.set_punctuation(custom_table));
+    assert!(e_half.set_punctuation("?\t？\n？\t⁈\t⁉\n"));
     base_of(&mut e_half);
     let _ = k(&mut e_half, sh('/')); // '?' in S2
     let d_half = kk(&mut e_half, KeyKind::Down);
     assert_eq!(d_half.candidates, vec!["?"]);
+    e_half.reset(ResetMode::Discard);
+    let _ = k(&mut e_half, ctls('/')); // '？' full-width via Ctrl+Shift+/
+    let d_full = kk(&mut e_half, KeyKind::Down);
+    assert_eq!(d_full.candidates, vec!["？", "⁈", "⁉"]);
 
     // 5. Scheme 0 (Mac): DEFAULT_PUNCT (strictly 10 rows) and set_punctuation remain 100% unchanged!
     //    Specifically verify `Option+;` (rule 1o -> `；`) and `punct_layout == 1` `Shift+'` (`；`) without

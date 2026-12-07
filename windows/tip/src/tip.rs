@@ -524,9 +524,10 @@ pub(crate) fn should_defer_null_focus(has_comp: bool, has_pending_ctx: bool) -> 
 }
 
 /// Returns `true` iff an arriving `OnSetFocus(Some(d))` is still within the deferred `OnSetFocus(NULL)`
-/// grace window, even if a fast key on the same context disarmed the timer before `OnSetFocus(Some(d))` fired.
-pub(crate) fn was_null_focus_deferred(timer_was_armed: bool, since_ms: Option<u64>, now_ms: u64) -> bool {
-    timer_was_armed || since_ms.is_some_and(|t| now_ms.saturating_sub(t) <= u64::from(NULL_FOCUS_GRACE_MS))
+/// grace window (`NULL_FOCUS_GRACE_MS`). Always checks `since_ms` against `now_ms` rather than trusting
+/// whether `NULL_FOCUS_TIMER` is still armed, because low-priority `WM_TIMER` delivery may lag past the deadline.
+pub(crate) fn was_null_focus_deferred(since_ms: Option<u64>, now_ms: u64) -> bool {
+    since_ms.is_some_and(|t| now_ms.saturating_sub(t) <= u64::from(NULL_FOCUS_GRACE_MS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4325,9 +4326,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             if let Ok(d) = pdimfocus.ok() {
-                let timer_was_armed = self.cancel_null_focus_timer();
+                let _ = self.cancel_null_focus_timer();
                 let since = self.null_focus_since_ms.take();
-                let was_deferred = was_null_focus_deferred(timer_was_armed, since, client::now_ms());
+                let was_deferred = was_null_focus_deferred(since, client::now_ms());
                 let prev_tracked = self.last_focus_dim.borrow().clone();
                 let switched_doc = focus_doc_switched(
                     prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)),
@@ -5292,23 +5293,23 @@ mod tests {
         assert!(should_defer_null_focus(false, true));
         assert!(should_defer_null_focus(true, true));
 
-        // Sequence 1: OnSetFocus(NULL) -> timer still armed -> OnSetFocus(same_dim, same_ctx) -> PreserveComp.
-        assert!(was_null_focus_deferred(true, Some(1000), 1002));
+        // Sequence 1: OnSetFocus(NULL) -> OnSetFocus(same_dim, same_ctx) within NULL_FOCUS_GRACE_MS -> PreserveComp.
+        assert!(was_null_focus_deferred(Some(1000), 1002));
         assert_eq!(decide_null_focus_return(true, false, true), NullFocusReturnAction::PreserveComp);
 
-        // Sequence 2: OnSetFocus(NULL) -> fast key on SAME ctx disarms timer (timer_was_armed=false) ->
-        // OnSetFocus(same_dim) within NULL_FOCUS_GRACE_MS -> still PreserveComp!
-        assert!(was_null_focus_deferred(false, Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS)));
+        // Sequence 2: Exact grace boundary (inclusive) -> still PreserveComp (even if fast same-ctx key disarmed timer).
+        assert!(was_null_focus_deferred(Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS)));
         assert_eq!(
-            decide_null_focus_return(was_null_focus_deferred(false, Some(1000), 1002), false, true),
+            decide_null_focus_return(was_null_focus_deferred(Some(1000), 1002), false, true),
             NullFocusReturnAction::PreserveComp
         );
 
-        // Sequence 3: After NULL_FOCUS_GRACE_MS expires -> EndComp.
-        assert!(!was_null_focus_deferred(false, Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS) + 1));
+        // Sequence 3: After NULL_FOCUS_GRACE_MS expires (including low-priority WM_TIMER lag at +100 ms) -> EndComp.
+        assert!(!was_null_focus_deferred(Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS) + 1));
+        assert!(!was_null_focus_deferred(Some(1000), 1100));
         assert_eq!(
             decide_null_focus_return(
-                was_null_focus_deferred(false, Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS) + 1),
+                was_null_focus_deferred(Some(1000), 1100),
                 false,
                 true,
             ),
@@ -5316,7 +5317,7 @@ mod tests {
         );
 
         // Sequence 4: Different doc, different top ctx, or no prior NULL deferral (e.g. key on different ctx cleared since_ms) -> EndComp.
-        assert!(!was_null_focus_deferred(false, None, 1002));
+        assert!(!was_null_focus_deferred(None, 1002));
         assert_eq!(decide_null_focus_return(true, true, true), NullFocusReturnAction::EndComp);
         assert_eq!(decide_null_focus_return(true, false, false), NullFocusReturnAction::EndComp);
         assert_eq!(decide_null_focus_return(false, false, true), NullFocusReturnAction::EndComp);
@@ -6462,11 +6463,11 @@ mod tests {
         }
 
         /// WIN-W12 §1.1: verifies that taskbar `OnClick` toggles per-document ASCII mode and fires
-        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP)`, and that `ascii_dims` survives across focus checks.
+        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS)`, and that `ascii_dims` survives across focus checks.
         #[test]
         fn langbar_onclick_toggles_ascii_mode_and_notifies_sink() {
             use windows::Win32::Foundation::POINT;
-            use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_TOOLTIP};
+            use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_TOOLTIP};
 
             let svc = ComObject::new(TextService::new());
             svc.active.set(true);
@@ -6487,7 +6488,7 @@ mod tests {
             // SAFETY: live COM object, left click.
             unsafe { btn_if.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null()) }.expect("OnClick 1");
             assert!(svc.is_ascii_dim(&dim), "left click must switch document to English mode");
-            assert_eq!(sink_obj.flags.borrow().last().copied(), Some(TF_LBI_ICON | TF_LBI_TOOLTIP));
+            assert_eq!(sink_obj.flags.borrow().last().copied(), Some(TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS));
 
             // Second left click returns to Chinese mode.
             // SAFETY: live COM object, left click.
