@@ -396,6 +396,13 @@ impl Lm {
         self.raw.is_mapped()
     }
 
+    /// The bytes of the two tables built when the model is parsed (`core_size` prints them): the word-offset table and the contexts'
+    /// back-off weights; and how many of those weights are NaN or infinite.
+    #[cfg(test)]
+    pub(crate) fn index_bytes(&self) -> ([(&'static str, usize); 2], usize) {
+        ([("voff", self.voff.capacity() * 4), ("ctx_back", self.ctx_back.capacity() * 8)], self.ctx_back.iter().filter(|b| !b.is_finite()).count())
+    }
+
     #[cfg(test)]
     pub(crate) fn classes_is_mapped(&self) -> Option<bool> {
         self.classes.as_ref().map(|c| c.raw.is_mapped())

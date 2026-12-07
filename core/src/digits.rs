@@ -152,6 +152,21 @@ impl DigitTable {
         })
     }
 
+    /// The heap bytes of each section (`core_size` prints them): the arena, then every array as length × element size; and the row counts.
+    #[cfg(test)]
+    pub(crate) fn field_bytes(&self) -> Vec<(&'static str, usize, usize)> {
+        use std::mem::size_of;
+        vec![
+            ("arena", self.arena.len(), self.arena.len()),
+            ("d", self.d.len() * size_of::<(Span, u64, u64)>(), self.d.len()),
+            ("w", self.w.len() * size_of::<(Span, u64)>(), self.w.len()),
+            ("q", self.q.len() * size_of::<(Span, u64)>(), self.q.len()),
+            ("p_outer", self.p_outer.len() * size_of::<(Span, u32, u32)>(), self.p_outer.len()),
+            ("p_inner", self.p_inner.len() * size_of::<(Span, u64)>(), self.p_inner.len()),
+            ("c", self.c.len() * size_of::<(char, u64)>(), self.c.len()),
+        ]
+    }
+
     fn s(&self, sp: Span) -> &str {
         &self.arena[sp.off as usize..sp.off as usize + sp.len as usize]
     }

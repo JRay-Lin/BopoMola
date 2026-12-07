@@ -74,6 +74,19 @@ fn intern(arena: &mut String, s: &str) -> Option<Span> {
 }
 
 impl AutoTable {
+    /// The heap bytes of each section (`core_size` prints them): the arena, then every array as length × element size; and the row counts.
+    #[cfg(test)]
+    pub(crate) fn field_bytes(&self) -> Vec<(&'static str, usize, usize)> {
+        use std::mem::size_of;
+        vec![
+            ("arena", self.arena.len(), self.arena.len()),
+            ("d", self.d.len() * size_of::<(Span, u64, u64)>(), self.d.len()),
+            ("e", self.e.len() * size_of::<(Span, u64)>(), self.e.len()),
+            ("g3", self.g3.len() * size_of::<([u8; 3], u64)>(), self.g3.len()),
+            ("g2", self.g2.len() * size_of::<([u8; 2], u64)>(), self.g2.len()),
+        ]
+    }
+
     pub fn parse(text: &str) -> Option<AutoTable> {
         let (mut t, mut n, mut a, mut l) = (0, 0, 0, [0; MAX_LEN + 1]);
         let (mut d, mut e, mut g3): (Vec<(&str, u64, u64)>, Vec<(&str, u64)>, Vec<([u8; 3], u64)>) = (Vec::new(), Vec::new(), Vec::new());

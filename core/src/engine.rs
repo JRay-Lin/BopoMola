@@ -7967,6 +7967,59 @@ mod core_size {
         assert_eq!(not_finite, 0, "a capped score that is NaN or infinite");
     }
 
+    /// Step 0 of mapping the digit table and the model's two built tables (MAP-3 §1): after 20 typed sentences on the engine of
+    /// `pack_switch_bench memory` (mask 29, the models, the rerank on), the bytes of `voff` and `ctx_back` of the main model and of the
+    /// colloquial table's, of every section of the digit table and of the English-or-Zhuyin table, and of the English follower table when the
+    /// data has one; and how many back-off weights are NaN or infinite (none: the mapped file compares them by their bits).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the models")]
+    fn the_digit_table_and_model_index_fields_of_the_shipped_data() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let (dir, packs, lm) = (root.join("data/lexicon"), root.join("data/packs"), root.join("data/lm"));
+        let mut e = Engine::new_with_packs(&dir, Layout::Standard, Some((&packs, 29))).unwrap();
+        e.load_lm(&lm.join("bigram.sjlm")).unwrap();
+        e.load_tinylm(&lm.join("tinylm.sjtl")).unwrap();
+        e.load_colloquial(&lm.join("colloquial.sjlm")).unwrap();
+        e.set_rerank(true).unwrap();
+        type_20_sentences(&mut e, &root);
+        let mib = |b: usize| b as f64 / (1 << 20) as f64;
+        let mut not_finite = 0;
+        let mut both = 0;
+        let models = [("bigram.sjlm", &*e.lm.as_ref().unwrap().lm), ("colloquial.sjlm", e.colloquial.as_ref().unwrap().table().lm())];
+        for (file, m) in models {
+            let (rows, bad) = m.index_bytes();
+            for (name, b) in rows {
+                println!("map3-size: {file} {name} {b} B {:.2} MiB heap", mib(b));
+            }
+            let sum = rows.iter().map(|r| r.1).sum::<usize>();
+            println!("map3-size: {file} voff+ctx_back {sum} B {:.2} MiB; ctx_back not finite {bad}", mib(sum));
+            not_finite += bad;
+            if file == "bigram.sjlm" {
+                both += sum;
+            }
+        }
+        let table = |name: &str, rows: Option<Vec<(&'static str, usize, usize)>>| {
+            let Some(rows) = rows else {
+                println!("map3-size: {name} not loaded");
+                return 0;
+            };
+            for (sec, b, n) in &rows {
+                println!("map3-size: {name} {sec} {b} B {:.2} MiB heap ({n} elements)", mib(*b));
+            }
+            let sum = rows.iter().map(|r| r.1).sum::<usize>();
+            println!("map3-size: {name} all sections {sum} B {:.2} MiB", mib(sum));
+            sum
+        };
+        let digits = table("digits.tsv", e.digit_table.as_ref().map(|t| t.field_bytes()));
+        table("english.tsv", e.auto_table.as_ref().map(|t| t.field_bytes()));
+        match e.en_table.as_ref().map(|t| t.heap_bytes()) {
+            Some((b, words, rows)) => println!("map3-size: english-next.tsv (estimate) {b} B {:.2} MiB heap ({words} English words, {rows} rows)", mib(b)),
+            None => println!("map3-size: english-next.tsv not loaded (no such file in the data folder: {})", !dir.join("english-next.tsv").exists()),
+        }
+        println!("map3-size: digit table + the main model's voff and ctx_back {} B {:.2} MiB (lexicon {}, capped {})", digits + both, mib(digits + both), e.lexicon_source(), e.capped_source());
+        assert_eq!(not_finite, 0, "a back-off weight that is NaN or infinite");
+    }
+
     /// Step 0 of the predidx contract: the bytes of every field of the core's part of the prediction index on the shipped data, the `words`
     /// cache after 20 typed sentences, and how many (reading, word) pairs the always-on lexicon holds more than once.
     #[test]
