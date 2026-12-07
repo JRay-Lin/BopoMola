@@ -46,8 +46,7 @@ use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::rc::Rc;
-#[cfg(windows)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
@@ -499,19 +498,83 @@ pub(crate) fn should_ignore_langbar_ascii_toggle(active: bool, blocked: bool, ha
     !active || blocked || has_pending_key
 }
 
+/// Grace window (ms) for deferring composition teardown on `OnSetFocus(NULL)` so Excel's
+/// 0.67–1.25 ms Ready->Edit focus bounce (`OnSetFocus(NULL) -> OnSetFocus(same_dim)`) keeps
+/// the first keystroke's composition alive instead of dropping it.
+pub(crate) const NULL_FOCUS_GRACE_MS: u32 = 35;
+
+/// Process-wide latch set immediately before any `thread_local!` timer static in this module
+/// (`POLLING`, `PRESENT_TIMER`, `INERTIA_TIMER`, `LAYOUT_UNADVISE_TIMER`, `NULL_FOCUS_TIMER`)
+/// is accessed via `try_with`, preventing `DllCanUnloadNow` from unloading `shanjie_tip.dll`
+/// while a thread-local destructor is registered.
+static TIMER_TLS_TOUCHED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn attempted() -> bool {
+    TIMER_TLS_TOUCHED.load(Ordering::Acquire)
+}
+
+#[inline]
+fn mark_timer_tls_touched() {
+    TIMER_TLS_TOUCHED.store(true, Ordering::Release);
+}
+
+/// Returns `true` iff `OnSetFocus(NULL)` should defer composition teardown behind `NULL_FOCUS_TIMER`.
+pub(crate) fn should_defer_null_focus(has_comp: bool, has_pending_ctx: bool) -> bool {
+    has_comp || has_pending_ctx
+}
+
+/// Returns `true` iff an arriving `OnSetFocus(Some(d))` is still within the deferred `OnSetFocus(NULL)`
+/// grace window (`NULL_FOCUS_GRACE_MS`). Always checks `since_ms` against `now_ms` rather than trusting
+/// whether `NULL_FOCUS_TIMER` is still armed, because low-priority `WM_TIMER` delivery may lag past the deadline.
+pub(crate) fn was_null_focus_deferred(since_ms: Option<u64>, now_ms: u64) -> bool {
+    since_ms.is_some_and(|t| now_ms.saturating_sub(t) <= u64::from(NULL_FOCUS_GRACE_MS))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullFocusReturnAction {
+    PreserveComp,
+    EndComp,
+}
+
+/// Pure decision on `OnSetFocus(Some(d))`: preserves the live composition ONLY when returning from
+/// a deferred `OnSetFocus(NULL)` within the grace window to the exact same document and top context.
+pub(crate) fn decide_null_focus_return(
+    was_deferred_null: bool,
+    switched_doc: bool,
+    same_top_ctx: bool,
+) -> NullFocusReturnAction {
+    if was_deferred_null && !switched_doc && same_top_ctx {
+        NullFocusReturnAction::PreserveComp
+    } else {
+        NullFocusReturnAction::EndComp
+    }
+}
+
+/// Pure guard for recording an external `OPENCLOSE = 0` transition into `ascii_dims`:
+/// ignores unseen documents (pre-focus window construction) and unfocused threads.
+pub(crate) fn should_record_external_english(dim_seen: bool, thread_unfocused: bool) -> bool {
+    dim_seen && !thread_unfocused
+}
+
+/// Pure decision for whether `OnSetFocus(Some(d))` must restore `d`'s saved `ascii_dims` state
+/// into `OPENCLOSE` instead of reading a potentially stale external `OPENCLOSE`.
+pub(crate) fn should_restore_doc_openclose(switched_doc: bool, returning_from_thread_loss: bool) -> bool {
+    switched_doc || returning_from_thread_loss
+}
+
 /// Pure decision for `ITfCompartmentEventSink::OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)` (WIN-SHIFT-TOGGLE §2.1).
 /// Never calls `ITfCompartment::SetValue` re-entrantly inside `OnChange`; S0 idle English mode keeps
 /// `OPENCLOSE = 0` in lockstep with `ascii_dims`, so `Ctrl+Space` flips `0 <-> 1` natively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenCloseAction {
-    /// `0 -> 1` while idle (no active composition / pending key): clear `ascii_dims` on `focused_dim()`,
+    /// `0 -> 1` while idle (no active composition / pending key, thread focused): clear `ascii_dims` on `focused_dim()`,
     /// show `「中」` hint, and sync taskbar icon to Chinese.
     SyncChineseIdle,
-    /// `1 -> 0` while idle (no active composition / pending key): add `focused_dim()` to `ascii_dims`,
-    /// show `「英」` hint, and sync taskbar icon to English.
+    /// `1 -> 0` while idle (no active composition / pending key, thread focused): add `focused_dim()` to `ascii_dims`
+    /// if already seen, show `「英」` hint, and sync taskbar icon to English.
     SyncEnglishIdle,
-    /// While composing or `PendingKey` is in flight: never call `SYNC_WRITE` inside `OnChange`;
-    /// only sync the taskbar icon.
+    /// While composing, `PendingKey` is in flight, or this thread is unfocused: never call `SYNC_WRITE`
+    /// or mutate `ascii_dims` inside `OnChange`; only sync the taskbar icon.
     SyncIconOnly,
 }
 
@@ -519,8 +582,9 @@ pub(crate) fn decide_openclose_change(
     open: bool,
     composing: bool,
     has_pending_key: bool,
+    thread_unfocused: bool,
 ) -> OpenCloseAction {
-    if composing || has_pending_key {
+    if composing || has_pending_key || thread_unfocused {
         OpenCloseAction::SyncIconOnly
     } else if open {
         OpenCloseAction::SyncChineseIdle
@@ -775,6 +839,16 @@ pub struct TextService {
     layout_retry_seq: Cell<u64>,
     /// Armed `OnLayoutChange` -> `ASYNC_READ` anchor retry state (zero `Debug`; drops/zeroes `cand::Show`).
     layout_retry: RefCell<Option<LayoutRetry>>,
+    /// True after `OnKillThreadFocus` until focus returns to a concrete document or keystroke on this thread.
+    thread_unfocused: Cell<bool>,
+    /// Monotonic ms timestamp recorded when `OnSetFocus(NULL)` deferred composition teardown (decoupled from timer arming).
+    null_focus_since_ms: Cell<Option<u64>>,
+    /// Per-slot armed guards so disarm/kill paths never initialize `thread_local!` timer slots on untouched threads.
+    poll_timer_armed: Cell<bool>,
+    present_timer_armed: Cell<bool>,
+    inertia_timer_armed: Cell<bool>,
+    layout_unadvise_timer_armed: Cell<bool>,
+    null_focus_armed: Cell<bool>,
     #[cfg(test)]
     drop_flag: RefCell<Option<Rc<Cell<bool>>>>,
 }
@@ -789,6 +863,8 @@ thread_local! {
     static INERTIA_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
     /// UI thread one-shot timer for unadvising `ITfTextLayoutSink` outside edit sessions and `OnLayoutChange(TF_LC_DESTROY)`.
     static LAYOUT_UNADVISE_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
+    /// UI thread one-shot timer (`NULL_FOCUS_GRACE_MS`) for deferred composition teardown on `OnSetFocus(NULL)`.
+    static NULL_FOCUS_TIMER: RefCell<Option<(usize, ComObject<TextService>)>> = const { RefCell::new(None) };
 }
 
 /// The poll timer (a thread timer: it runs on this UI thread, from the host app's message loop, never inside a key's exchange). A timer whose instance is
@@ -798,6 +874,7 @@ unsafe extern "system" fn poll_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u
     guard::run(
         (),
         || {
+            mark_timer_tls_touched();
             let svc = POLLING.try_with(|cell| cell.try_borrow().ok().and_then(|slot| slot.as_ref().filter(|(timer, _)| *timer == id).map(|(_, svc)| svc.clone()))).ok().flatten();
             match svc {
                 Some(svc) => svc.poll_tick(),
@@ -820,6 +897,7 @@ unsafe extern "system" fn present_timer(_hwnd: HWND, _msg: u32, id: usize, _time
             unsafe {
                 let _ = KillTimer(None, id);
             }
+            mark_timer_tls_touched();
             let svc = PRESENT_TIMER
                 .try_with(|cell| {
                     cell.try_borrow_mut().ok().and_then(|mut slot| {
@@ -833,6 +911,7 @@ unsafe extern "system" fn present_timer(_hwnd: HWND, _msg: u32, id: usize, _time
                 .ok()
                 .flatten();
             if let Some(svc) = svc {
+                svc.present_timer_armed.set(false);
                 svc.flush_presentation();
             }
         },
@@ -849,6 +928,7 @@ unsafe extern "system" fn inertia_timer(_hwnd: HWND, _msg: u32, id: usize, _time
             unsafe {
                 let _ = KillTimer(None, id);
             }
+            mark_timer_tls_touched();
             let svc = INERTIA_TIMER
                 .try_with(|cell| {
                     cell.try_borrow_mut().ok().and_then(|mut slot| {
@@ -862,6 +942,7 @@ unsafe extern "system" fn inertia_timer(_hwnd: HWND, _msg: u32, id: usize, _time
                 .ok()
                 .flatten();
             if let Some(svc) = svc {
+                svc.inertia_timer_armed.set(false);
                 svc.check_inertia();
             }
         },
@@ -878,6 +959,7 @@ unsafe extern "system" fn layout_unadvise_timer(_hwnd: HWND, _msg: u32, id: usiz
             unsafe {
                 let _ = KillTimer(None, id);
             }
+            mark_timer_tls_touched();
             let svc = LAYOUT_UNADVISE_TIMER
                 .try_with(|cell| {
                     cell.try_borrow_mut().ok().and_then(|mut slot| {
@@ -891,7 +973,40 @@ unsafe extern "system" fn layout_unadvise_timer(_hwnd: HWND, _msg: u32, id: usiz
                 .ok()
                 .flatten();
             if let Some(svc) = svc {
+                svc.layout_unadvise_timer_armed.set(false);
                 svc.flush_layout_unadvise();
+            }
+        },
+        || {},
+    );
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn null_focus_timer(_hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+    guard::run(
+        (),
+        || {
+            // SAFETY: a timer of this thread.
+            unsafe {
+                let _ = KillTimer(None, id);
+            }
+            mark_timer_tls_touched();
+            let svc = NULL_FOCUS_TIMER
+                .try_with(|cell| {
+                    cell.try_borrow_mut().ok().and_then(|mut slot| {
+                        if slot.as_ref().is_some_and(|(timer, _)| *timer == id) {
+                            slot.take().map(|(_, svc)| svc)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(svc) = svc {
+                svc.null_focus_armed.set(false);
+                svc.null_focus_since_ms.set(None);
+                svc.flush_null_focus_timeout();
             }
         },
         || {},
@@ -1029,6 +1144,13 @@ impl TextService {
             layout_destroy_pending: Cell::new(false),
             layout_retry_seq: Cell::new(0),
             layout_retry: RefCell::new(None),
+            thread_unfocused: Cell::new(false),
+            null_focus_since_ms: Cell::new(None),
+            poll_timer_armed: Cell::new(false),
+            present_timer_armed: Cell::new(false),
+            inertia_timer_armed: Cell::new(false),
+            layout_unadvise_timer_armed: Cell::new(false),
+            null_focus_armed: Cell::new(false),
             #[cfg(test)]
             drop_flag: RefCell::new(None),
         }
@@ -1139,7 +1261,7 @@ pub(crate) fn com_identity_key<T: Interface>(obj: &T) -> usize {
 
 /// Canonical COM object identity comparison via `QueryInterface(IID_IUnknown)` (falls back to raw pointer if QI fails).
 #[cfg(windows)]
-fn same_com_identity<T: Interface>(a: &T, b: &T) -> bool {
+pub(crate) fn same_com_identity<T: Interface>(a: &T, b: &T) -> bool {
     com_identity_key(a) == com_identity_key(b)
 }
 
@@ -1664,6 +1786,7 @@ impl TextService_Impl {
     /// A COM method body: panics become a bare failure code, the host is told to reset and the composition object dropped (docs/spec/windows-tip.md §3.9).
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
+            self.clear_null_focus_defer();
             self.clear_pending_key_meta();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
@@ -1684,6 +1807,7 @@ impl TextService_Impl {
     /// A key method: on a panic or any error the answer is "not eaten", never an error code (the out parameter would stay unset).
     fn guarded_key(&self, f: impl FnOnce() -> Result<bool>) -> Result<BOOL> {
         let eaten = guard::run(false, || f().unwrap_or(false), || {
+            self.clear_null_focus_defer();
             self.clear_pending_key_meta();
             client::reset_after_panic();
             drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
@@ -1704,6 +1828,10 @@ impl TextService_Impl {
     }
 
     fn kill_present_timer(&self) {
+        if !self.present_timer_armed.replace(false) {
+            return;
+        }
+        mark_timer_tls_touched();
         let _ = PRESENT_TIMER.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 if let Some((id, _)) = slot.take() {
@@ -1717,6 +1845,10 @@ impl TextService_Impl {
     }
 
     fn kill_inertia_timer(&self) {
+        if !self.inertia_timer_armed.replace(false) {
+            return;
+        }
+        mark_timer_tls_touched();
         let _ = INERTIA_TIMER.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 if let Some((id, _)) = slot.take() {
@@ -1730,19 +1862,25 @@ impl TextService_Impl {
     }
 
     fn arm_inertia_timer(&self, delay_ms: u32) {
+        mark_timer_tls_touched();
         let _ = INERTIA_TIMER.try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else { return };
             let existing = slot.as_ref().map_or(0, |(id, _)| *id);
             let delay = delay_ms.max(USER_TIMER_MINIMUM);
-            // SAFETY: thread timer; procedure is guarded and DLL stays loaded once a connection existed.
+            // SAFETY: thread timer; procedure is guarded and DLL stays loaded (`tip::attempted()`).
             let id = unsafe { SetTimer(None, existing, delay, Some(inertia_timer)) };
             if id != 0 {
                 *slot = Some((id, self.to_object()));
+                self.inertia_timer_armed.set(true);
             }
         });
     }
 
     fn kill_layout_unadvise_timer(&self) {
+        if !self.layout_unadvise_timer_armed.replace(false) {
+            return;
+        }
+        mark_timer_tls_touched();
         let _ = LAYOUT_UNADVISE_TIMER.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 if let Some((id, _)) = slot.take() {
@@ -1759,15 +1897,98 @@ impl TextService_Impl {
         if !self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
             return;
         }
+        mark_timer_tls_touched();
         let _ = LAYOUT_UNADVISE_TIMER.try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else { return };
             let existing = slot.as_ref().map_or(0, |(id, _)| *id);
-            // SAFETY: thread timer (`SetTimer(None, ...)` needs no `HWND`); procedure is guarded and DLL stays loaded.
+            // SAFETY: thread timer (`SetTimer(None, ...)` needs no `HWND`); procedure is guarded and DLL stays loaded (`tip::attempted()`).
             let id = unsafe { SetTimer(None, existing, USER_TIMER_MINIMUM, Some(layout_unadvise_timer)) };
             if id != 0 {
                 *slot = Some((id, self.to_object()));
+                self.layout_unadvise_timer_armed.set(true);
             }
         });
+    }
+
+    /// Arms the deferred `OnSetFocus(NULL)` teardown timer; returns `true` iff scheduled.
+    fn arm_null_focus_timer(&self, delay_ms: u32) -> bool {
+        mark_timer_tls_touched();
+        NULL_FOCUS_TIMER
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else { return false };
+                let existing = slot.as_ref().map_or(0, |(id, _)| *id);
+                let delay = delay_ms.max(USER_TIMER_MINIMUM);
+                // SAFETY: thread timer; procedure is guarded and DLL stays loaded (`tip::attempted()`).
+                let id = unsafe { SetTimer(None, existing, delay, Some(null_focus_timer)) };
+                if id != 0 {
+                    *slot = Some((id, self.to_object()));
+                    self.null_focus_armed.set(true);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
+    fn cancel_null_focus_timer(&self) -> bool {
+        if !self.null_focus_armed.replace(false) {
+            return false;
+        }
+        mark_timer_tls_touched();
+        let _ = NULL_FOCUS_TIMER.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some((id, _)) = slot.take() {
+                    // SAFETY: a thread timer set by this thread.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// Cancels `NULL_FOCUS_TIMER` AND clears `null_focus_since_ms`.
+    fn clear_null_focus_defer(&self) {
+        let _ = self.cancel_null_focus_timer();
+        self.null_focus_since_ms.set(None);
+    }
+
+    /// Fired when `NULL_FOCUS_GRACE_MS` elapsed after `OnSetFocus(NULL)` without returning to the same doc+context.
+    fn flush_null_focus_timeout(&self) {
+        let _ = self.guarded(|| {
+            modehint::hide();
+            self.end_own_composition();
+            self.sync_openclose_if_idle_ascii();
+            self.sync_langbar_icon(false);
+            Ok(())
+        });
+    }
+
+    /// Returns `true` iff any live composition or `pending_ctx` belongs to `ctx`.
+    fn active_comp_matches_ctx(&self, ctx: &ITfContext) -> bool {
+        if let Some(c) = self.comp.borrow().as_ref() {
+            return same_com_identity(&c.ctx, ctx);
+        }
+        if let Some(pc) = self.pending_ctx.borrow().as_ref() {
+            return same_com_identity(pc, ctx);
+        }
+        false
+    }
+
+    /// Called on entering `test_key_down` / `key_down`: clears `thread_unfocused` and resolves any pending
+    /// `OnSetFocus(NULL)` deferral (disarming the timer; keeping `null_focus_since_ms` only for a matching `ctx`).
+    fn on_key_focus_reconcile(&self, ctx: &ITfContext) {
+        self.thread_unfocused.set(false);
+        let was_armed = self.cancel_null_focus_timer();
+        if was_armed || self.null_focus_since_ms.get().is_some() {
+            if !self.active_comp_matches_ctx(ctx) {
+                self.null_focus_since_ms.set(None);
+                self.end_own_composition();
+            }
+        }
     }
 
     fn flush_layout_unadvise(&self) {
@@ -2070,6 +2291,7 @@ impl TextService_Impl {
         // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
         // cannot overwrite the newer `pending` action in `Presentation`.
         self.clear_layout_retry();
+        mark_timer_tls_touched();
         PRESENT_TIMER
             .try_with(|cell| {
                 let Ok(mut slot) = cell.try_borrow_mut() else { return false };
@@ -2078,6 +2300,7 @@ impl TextService_Impl {
                 let id = unsafe { SetTimer(None, existing, USER_TIMER_MINIMUM, Some(present_timer)) };
                 if id != 0 {
                     *slot = Some((id, self.to_object()));
+                    self.present_timer_armed.set(true);
                     true
                 } else {
                     false
@@ -2182,15 +2405,21 @@ impl TextService_Impl {
     /// Starts or stops this thread's poll timer to match the poller. Not from inside an edit session's poll (the poller is borrowed there): the next tick does it.
     fn poll_sync(&self) {
         let Ok(armed) = self.poller.try_borrow().map(|p| p.armed()) else { return };
+        if !armed && !self.poll_timer_armed.get() {
+            return;
+        }
+        mark_timer_tls_touched();
         let _ = POLLING.try_with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else { return };
             if armed && slot.is_none() {
-                // SAFETY: a thread timer; its procedure is guarded, and this DLL never unloads once a connection existed (the flag comes from one).
+                // SAFETY: a thread timer; its procedure is guarded, and this DLL never unloads (`tip::attempted()`).
                 let id = unsafe { SetTimer(None, 0, poll::TICK_MS, Some(poll_timer)) };
                 if id != 0 {
                     *slot = Some((id, self.to_object()));
+                    self.poll_timer_armed.set(true);
                 }
             } else if !armed {
+                self.poll_timer_armed.set(false);
                 if let Some((id, _svc)) = slot.take() {
                     // SAFETY: a timer this thread set.
                     unsafe {
@@ -2418,6 +2647,10 @@ impl TextService_Impl {
         }
     }
 
+    fn is_seen_dim(&self, dim: &ITfDocumentMgr) -> bool {
+        self.seen_dims.borrow().iter().any(|x| same_com_identity(x, dim))
+    }
+
     fn is_ascii_dim(&self, dim: &ITfDocumentMgr) -> bool {
         self.ascii_dims.borrow().iter().any(|x| same_com_identity(x, dim))
     }
@@ -2605,22 +2838,25 @@ impl TextService_Impl {
     }
 
     /// Left-click handler from `LangBarButton::OnClick` (WIN-W12 §1.1, S10).
-    /// Toggles Chinese/English for the focused document across Win32/MSIX/Elevated/AppContainer apps.
+    /// Toggles Chinese/English for the focused document across Win32/MSIX/Elevated/AppContainer apps,
+    /// including disabled/empty contexts (e.g. Excel Ready mode) and no-focus start screens (e.g. Word).
     pub(crate) fn toggle_ascii_from_langbar(&self) {
         if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), client::has_pending_key()) {
             return;
         }
-        let Some(dim) = self.focused_dim() else {
-            return;
-        };
-        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
-        let top_ctx = unsafe { dim.GetTop() }.ok();
-        if let Some(ctx) = top_ctx.as_ref() {
-            if !Self::context_usable(ctx) {
-                return;
+        if let Some(dim) = self.focused_dim() {
+            // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+            let top_ctx = unsafe { dim.GetTop() }.ok();
+            let hint_ctx = top_ctx.as_ref().filter(|ctx| Self::context_usable(ctx));
+            self.toggle_doc_english_mode(&dim, hint_ctx);
+        } else if self.comp.borrow().is_none() {
+            if let Some(mgr) = self.thread_mgr.borrow().clone() {
+                let want_open = !self.keyboard_open();
+                let _ = self.set_open_val(&mgr, self.tid.get(), want_open);
+                self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
+                self.sync_langbar_icon(true);
             }
         }
-        self.toggle_doc_english_mode(&dim, top_ctx.as_ref());
     }
 
     /// Samples whether personal learning is paused for the active field or host process (`InitMenu` Item 1, WIN-W12 §1.2).
@@ -2827,6 +3063,7 @@ impl TextService_Impl {
         let Some(d) = focus else { return };
         let new = !self.seen_dims.borrow().iter().any(|x| same_com_identity(x, &d));
         if new {
+            let _ = self.remove_ascii_dim(&d);
             self.seen_dims.borrow_mut().push(d);
             if self.set_open_val(&m, self.tid.get(), true) {
                 timing::diag(timing::EV_REOPENED);
@@ -2888,6 +3125,7 @@ impl TextService_Impl {
 
     /// Ends this instance's own composition in its own context (underline off, text stays) and tells the host to let go of it.
     fn end_own_composition(&self) {
+        self.clear_null_focus_defer();
         let open = self.comp.borrow_mut().take();
         let pending_ctx = self.pending_ctx.borrow_mut().take();
         *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
@@ -2905,6 +3143,8 @@ impl TextService_Impl {
 
     fn deactivate(&self) -> Result<()> {
         self.guarded(|| {
+            self.clear_null_focus_defer();
+            self.thread_unfocused.set(false);
             self.end_own_composition();
             self.clear_anchor_cache();
             self.clear_layout_retry();
@@ -2983,6 +3223,7 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?;
+        self.on_key_focus_reconcile(ctx);
         let open = self.sync_observed_openclose();
         if !open {
             if Self::context_usable(ctx) {
@@ -3131,6 +3372,7 @@ impl TextService_Impl {
             return Ok(false);
         }
         let ctx = pic.ok()?.clone();
+        self.on_key_focus_reconcile(&ctx);
         let open = self.sync_observed_openclose();
         let mods = read_mods();
         if !open {
@@ -3903,6 +4145,7 @@ impl TextService_Impl {
                 }
             },
             || {
+                self.clear_null_focus_defer();
                 self.clear_pending_key_meta();
                 client::reset_after_panic();
                 drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
@@ -3938,6 +4181,7 @@ impl TextService_Impl {
                 }
             };
             if let Some(c) = open {
+                self.clear_null_focus_defer();
                 *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                 self.clear_anchor_cache();
                 self.clear_layout_retry();
@@ -4027,6 +4271,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         self.guarded(|| {
             let mut removed_ascii = false;
             let mut matches_layout_doc_mgr = false;
+            let mut matches_last_focus = false;
             if let Ok(d) = pdim.ok() {
                 matches_layout_doc_mgr = self.layout_doc_mgr_key.get() == Some(com_identity_key(d));
                 self.seen_dims.borrow_mut().retain(|x| !same_com_identity(x, d));
@@ -4040,7 +4285,14 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                     let mut last = self.last_focus_dim.borrow_mut();
                     if last.as_ref().is_some_and(|x| same_com_identity(x, d)) {
                         *last = None;
+                        matches_last_focus = true;
                     }
+                }
+            }
+            if matches_last_focus {
+                self.clear_null_focus_defer();
+                if self.comp.borrow().is_some() || self.pending_ctx.borrow().is_some() {
+                    self.end_own_composition();
                 }
             }
             if removed_ascii {
@@ -4064,42 +4316,64 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         })
     }
     /// A different document got the focus: the composition of the old one ends, its text stays.
+    /// When Excel transitions Ready->Edit via `OnSetFocus(NULL) -> (~1 ms) -> OnSetFocus(same_dim)`,
+    /// defers composition teardown behind `NULL_FOCUS_TIMER` (`NULL_FOCUS_GRACE_MS`) and preserves
+    /// the live composition if focus returns to the exact same document and top context in time.
     fn OnSetFocus(&self, pdimfocus: Ref<'_, ITfDocumentMgr>, pdimprevfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
-            modehint::hide();
-            self.end_own_composition();
             if let Ok(d) = pdimfocus.ok() {
+                let _ = self.cancel_null_focus_timer();
+                let since = self.null_focus_since_ms.take();
+                let was_deferred = was_null_focus_deferred(since, client::now_ms());
                 let prev_tracked = self.last_focus_dim.borrow().clone();
                 let switched_doc = focus_doc_switched(
                     prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)),
                     pdimprevfocus.ok().is_ok_and(|prev| !same_com_identity(prev, d)),
                 );
-                if !switched_doc {
+                // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+                let same_top_ctx = unsafe { d.GetTop() }.ok().is_some_and(|top| self.active_comp_matches_ctx(&top));
+                let preserve = decide_null_focus_return(was_deferred, switched_doc, same_top_ctx) == NullFocusReturnAction::PreserveComp;
+                if !preserve {
+                    modehint::hide();
+                    self.end_own_composition();
+                }
+                let returning = self.thread_unfocused.replace(false);
+                let restore_doc = should_restore_doc_openclose(switched_doc, returning);
+                if !restore_doc {
                     let _ = self.sync_observed_openclose();
                 }
                 *self.last_focus_dim.borrow_mut() = Some(d.clone());
-                self.open_if_new(Some(d), switched_doc);
-                if !switched_doc {
+                self.open_if_new(Some(d), restore_doc);
+                if !restore_doc {
                     self.sync_openclose_if_idle_ascii();
                 }
+                if !preserve && self.active.get() && self.comp.borrow().is_none() && self.pending_ctx.borrow().is_none() {
+                    process_focus_transfer(&mut WinFocusPort(self), None);
+                    client::get_config();
+                }
+                self.sync_langbar_icon(true);
             } else {
+                let has_comp = self.comp.borrow().is_some();
+                let has_pending_ctx = self.pending_ctx.borrow().is_some();
+                if should_defer_null_focus(has_comp, has_pending_ctx) && self.arm_null_focus_timer(NULL_FOCUS_GRACE_MS) {
+                    self.null_focus_since_ms.set(Some(client::now_ms()));
+                    return Ok(());
+                }
+                self.clear_null_focus_defer();
+                modehint::hide();
+                self.end_own_composition();
                 let _ = self.sync_observed_openclose();
                 self.sync_openclose_if_idle_ascii();
-            }
-            if self.active.get() && self.comp.borrow().is_none() {
-                let pending_ctx = self.pending_ctx.borrow_mut().take();
-                let release_ctx = pending_ctx.as_ref().map(ctx_id);
-                process_focus_transfer(&mut WinFocusPort(self), release_ctx);
-                if pending_ctx.is_some() {
-                    self.poll_ended();
+                if self.active.get() && self.comp.borrow().is_none() && self.pending_ctx.borrow().is_none() {
+                    process_focus_transfer(&mut WinFocusPort(self), None);
+                    client::get_config();
                 }
-                client::get_config();
+                self.sync_langbar_icon(false);
             }
-            self.sync_langbar_icon(false);
             Ok(())
         })
     }
@@ -4118,10 +4392,16 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .borrow()
                 .as_ref()
                 .is_some_and(|c| com_identity_key(&c.ctx) == popped_key);
-            if matches_layout || matches_comp {
+            let matches_pending = self
+                .pending_ctx
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| com_identity_key(c) == popped_key);
+            if matches_layout || matches_comp || matches_pending {
                 self.clear_anchor_cache();
                 self.clear_layout_retry();
-                if matches_comp {
+                if matches_comp || matches_pending {
+                    self.clear_null_focus_defer();
                     self.end_own_composition();
                 } else {
                     self.unadvise_layout_sink();
@@ -4153,34 +4433,26 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                 .clone()
                 // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
                 .and_then(|m| unsafe { m.GetFocus() }.ok());
-            let prev_tracked = self.last_focus_dim.borrow().clone();
-            let switched_doc = cur_dim
-                .as_ref()
-                .is_some_and(|d| focus_doc_switched(prev_tracked.as_ref().map(|prev| same_com_identity(prev, d)), false));
             if let Some(d) = cur_dim.as_ref() {
+                self.thread_unfocused.set(false);
                 *self.last_focus_dim.borrow_mut() = Some(d.clone());
             }
-            self.open_if_new(cur_dim.as_ref(), switched_doc);
-            if !switched_doc {
-                let _ = self.sync_observed_openclose();
-                self.sync_openclose_if_idle_ascii();
-            }
-            if self.active.get() && self.comp.borrow().is_none() {
-                let pending_ctx = self.pending_ctx.borrow_mut().take();
-                let release_ctx = pending_ctx.as_ref().map(ctx_id);
-                process_focus_transfer(&mut WinFocusPort(self), release_ctx);
-                if pending_ctx.is_some() {
-                    self.poll_ended();
-                }
+            // Regaining focus from another thread always restores this document's saved mode into OPENCLOSE;
+            // never call `sync_observed_openclose()` here so another window's OPENCLOSE=0 cannot poison `ascii_dims`.
+            self.open_if_new(cur_dim.as_ref(), true);
+            if self.active.get() && self.comp.borrow().is_none() && self.pending_ctx.borrow().is_none() {
+                process_focus_transfer(&mut WinFocusPort(self), None);
                 client::get_config();
             }
-            self.sync_langbar_icon(false);
+            self.sync_langbar_icon(true);
             Ok(())
         })
     }
     /// The focus went to another thread (another window of the same process included).
     fn OnKillThreadFocus(&self) -> Result<()> {
         self.guarded(|| {
+            self.thread_unfocused.set(true);
+            self.clear_null_focus_defer();
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
             self.last_char_kind.set(LastCharKind::Unknown);
@@ -4212,8 +4484,9 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
             self.last_openclose.set(open);
             let composing = self.comp.borrow().is_some();
             let has_pending_key = client::has_pending_key();
+            let thread_unfocused = self.thread_unfocused.get();
             let dim = self.focused_dim();
-            match decide_openclose_change(open, composing, has_pending_key) {
+            match decide_openclose_change(open, composing, has_pending_key, thread_unfocused) {
                 OpenCloseAction::SyncChineseIdle => {
                     if let Some(d) = dim {
                         let _ = self.remove_ascii_dim(&d);
@@ -4229,15 +4502,17 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                 }
                 OpenCloseAction::SyncEnglishIdle => {
                     if let Some(d) = dim {
-                        self.add_ascii_dim(&d);
-                        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
-                        if let Ok(ctx) = unsafe { d.GetTop() } {
-                            if Self::context_usable(&ctx) {
-                                self.show_idle_mode_hint(&ctx, true);
+                        if should_record_external_english(self.is_seen_dim(&d), thread_unfocused) {
+                            self.add_ascii_dim(&d);
+                            // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+                            if let Ok(ctx) = unsafe { d.GetTop() } {
+                                if Self::context_usable(&ctx) {
+                                    self.show_idle_mode_hint(&ctx, true);
+                                }
                             }
+                            self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                         }
                     }
-                    self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                     self.sync_langbar_icon(false);
                 }
                 OpenCloseAction::SyncIconOnly => {
@@ -4985,15 +5260,120 @@ mod tests {
 
     #[test]
     fn openclose_change_decision_covers_bidirectional_ctrl_space_rules() {
-        // 0 -> 1 while idle: clear ascii_dims, show 「中」, sync icon (no re-entrant SetValue).
-        assert_eq!(decide_openclose_change(true, false, false), OpenCloseAction::SyncChineseIdle);
-        // 1 -> 0 while idle: add ascii_dims, show 「英」, sync icon (no re-entrant SetValue).
-        assert_eq!(decide_openclose_change(false, false, false), OpenCloseAction::SyncEnglishIdle);
-        // While composing or PendingKey: never SYNC_WRITE or touch ascii_dims in OnChange; sync icon only.
-        assert_eq!(decide_openclose_change(false, true, false), OpenCloseAction::SyncIconOnly);
-        assert_eq!(decide_openclose_change(false, false, true), OpenCloseAction::SyncIconOnly);
-        assert_eq!(decide_openclose_change(true, true, false), OpenCloseAction::SyncIconOnly);
-        assert_eq!(decide_openclose_change(true, false, true), OpenCloseAction::SyncIconOnly);
+        // 0 -> 1 while idle and focused: clear ascii_dims, show 「中」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(true, false, false, false), OpenCloseAction::SyncChineseIdle);
+        // 1 -> 0 while idle and focused: add ascii_dims (if seen), show 「英」, sync icon (no re-entrant SetValue).
+        assert_eq!(decide_openclose_change(false, false, false, false), OpenCloseAction::SyncEnglishIdle);
+        // While composing, PendingKey, or thread unfocused: never SYNC_WRITE or touch ascii_dims in OnChange; sync icon only.
+        assert_eq!(decide_openclose_change(false, true, false, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(false, false, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, true, false, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, false, true, false), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(false, false, false, true), OpenCloseAction::SyncIconOnly);
+        assert_eq!(decide_openclose_change(true, false, false, true), OpenCloseAction::SyncIconOnly);
+
+        // External English recording requires BOTH dim already seen AND thread focused.
+        assert!(should_record_external_english(true, false));
+        assert!(!should_record_external_english(false, false), "unseen pre-focus dim must not poison ascii_dims");
+        assert!(!should_record_external_english(true, true), "unfocused thread must not poison ascii_dims");
+        assert!(!should_record_external_english(false, true));
+
+        // Focus restoration triggers on either doc switch OR returning after OnKillThreadFocus (incl. OnSetThreadFocus cur_dim==None).
+        assert!(!should_restore_doc_openclose(false, false));
+        assert!(should_restore_doc_openclose(true, false));
+        assert!(should_restore_doc_openclose(false, true));
+        assert!(should_restore_doc_openclose(true, true));
+    }
+
+    #[test]
+    fn null_focus_bounce_and_grace_window_decisions() {
+        // Defer when either live comp or pending_ctx is present.
+        assert!(!should_defer_null_focus(false, false));
+        assert!(should_defer_null_focus(true, false));
+        assert!(should_defer_null_focus(false, true));
+        assert!(should_defer_null_focus(true, true));
+
+        // Sequence 1: OnSetFocus(NULL) -> OnSetFocus(same_dim, same_ctx) within NULL_FOCUS_GRACE_MS -> PreserveComp.
+        assert!(was_null_focus_deferred(Some(1000), 1002));
+        assert_eq!(decide_null_focus_return(true, false, true), NullFocusReturnAction::PreserveComp);
+
+        // Sequence 2: Exact grace boundary (inclusive) -> still PreserveComp (even if fast same-ctx key disarmed timer).
+        assert!(was_null_focus_deferred(Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS)));
+        assert_eq!(
+            decide_null_focus_return(was_null_focus_deferred(Some(1000), 1002), false, true),
+            NullFocusReturnAction::PreserveComp
+        );
+
+        // Sequence 3: After NULL_FOCUS_GRACE_MS expires (including low-priority WM_TIMER lag at +100 ms) -> EndComp.
+        assert!(!was_null_focus_deferred(Some(1000), 1000 + u64::from(NULL_FOCUS_GRACE_MS) + 1));
+        assert!(!was_null_focus_deferred(Some(1000), 1100));
+        assert_eq!(
+            decide_null_focus_return(
+                was_null_focus_deferred(Some(1000), 1100),
+                false,
+                true,
+            ),
+            NullFocusReturnAction::EndComp
+        );
+
+        // Sequence 4: Different doc, different top ctx, or no prior NULL deferral (e.g. key on different ctx cleared since_ms) -> EndComp.
+        assert!(!was_null_focus_deferred(None, 1002));
+        assert_eq!(decide_null_focus_return(true, true, true), NullFocusReturnAction::EndComp);
+        assert_eq!(decide_null_focus_return(true, false, false), NullFocusReturnAction::EndComp);
+        assert_eq!(decide_null_focus_return(false, false, true), NullFocusReturnAction::EndComp);
+    }
+
+    /// Runs in a freshly spawned child process (triggered only when `SHANJIE_TEST_TLS_CHILD=1`)
+    /// so sibling parallel tests (e.g. Windows `win_tests::layout_retry_*`) can never race on
+    /// the process-wide monotonic `TIMER_TLS_TOUCHED` latch.
+    #[test]
+    fn timer_tls_touched_child() {
+        if std::env::var_os("SHANJIE_TEST_TLS_CHILD").is_none() {
+            return;
+        }
+        assert!(!attempted(), "TIMER_TLS_TOUCHED must start false in a fresh process");
+
+        #[cfg(windows)]
+        {
+            let svc = ComObject::new(TextService::new());
+            svc.poll_sync();
+            svc.kill_present_timer();
+            svc.kill_inertia_timer();
+            svc.kill_layout_unadvise_timer();
+            assert!(!svc.cancel_null_focus_timer());
+            svc.deactivate().unwrap();
+            assert!(
+                !attempted(),
+                "unarmed timer disarms and Deactivate() must leave tip::attempted() == false"
+            );
+        }
+
+        mark_timer_tls_touched();
+        assert!(attempted());
+    }
+
+    #[test]
+    fn timer_tls_touched_latch_starts_false_and_flips_on_mark() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let st = std::process::Command::new(exe)
+            .args(["--exact", "tip::tests::timer_tls_touched_child", "--nocapture"])
+            .env("SHANJIE_TEST_TLS_CHILD", "1")
+            .status()
+            .expect("spawn timer_tls_touched_child");
+        assert!(st.success(), "timer_tls_touched_child failed with {st}");
+    }
+
+    #[test]
+    fn bug4_post_enter_null_bounce_decisions() {
+        // Excel commits cell on Enter -> `OnSetFocus(NULL, had_comp=0)` (does not defer)
+        // -> `OnSetFocus(same_dim, switched_doc=0)` (does not restore OPENCLOSE) -> reaches
+        // unconditional `sync_langbar_icon(true)` on `OnSetFocus(Some(d))`.
+        // The COM-level `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS)` delivery on
+        // unchanged `ascii` is verified behaviorally on Windows by
+        // `langbar::win_tests::sync_state_force_notify_emits_icon_tooltip_and_status_on_unchanged_ascii`.
+        assert!(!should_defer_null_focus(false, false));
+        assert!(!should_restore_doc_openclose(false, false));
+        assert_eq!(decide_null_focus_return(false, false, true), NullFocusReturnAction::EndComp);
     }
 
     #[test]
@@ -6083,11 +6463,11 @@ mod tests {
         }
 
         /// WIN-W12 §1.1: verifies that taskbar `OnClick` toggles per-document ASCII mode and fires
-        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP)`, and that `ascii_dims` survives across focus checks.
+        /// `OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS)`, and that `ascii_dims` survives across focus checks.
         #[test]
         fn langbar_onclick_toggles_ascii_mode_and_notifies_sink() {
             use windows::Win32::Foundation::POINT;
-            use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_TOOLTIP};
+            use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_TOOLTIP};
 
             let svc = ComObject::new(TextService::new());
             svc.active.set(true);
@@ -6108,7 +6488,7 @@ mod tests {
             // SAFETY: live COM object, left click.
             unsafe { btn_if.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null()) }.expect("OnClick 1");
             assert!(svc.is_ascii_dim(&dim), "left click must switch document to English mode");
-            assert_eq!(sink_obj.flags.borrow().last().copied(), Some(TF_LBI_ICON | TF_LBI_TOOLTIP));
+            assert_eq!(sink_obj.flags.borrow().last().copied(), Some(TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS));
 
             // Second left click returns to Chinese mode.
             // SAFETY: live COM object, left click.

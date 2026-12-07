@@ -526,6 +526,16 @@ const MS_CTRL_PUNCT: [(char, char); 6] = [
     (']', '】'),
 ];
 
+/// Key scheme 1 rule 1m (docs/spec/keys-and-composition.md §4.1.1, Win11 25H2 Microsoft Bopomofo empirical measurement 2026-12-07):
+/// the 5 full-width `Ctrl+Shift+<symbol>` punctuation keys.
+const MS_CTRL_SHIFT_PUNCT: [(char, char); 5] = [
+    ('1', '！'),
+    ('/', '？'),
+    (';', '：'),
+    ('[', '｛'),
+    (']', '｝'),
+];
+
 /// All 27 non-Zhuyin symbol keys controlled by `Engine::set_half_punct` (bits 0..=26).
 pub const HALF_PUNCT_ALL_MASK: u32 = (1u32 << 27) - 1;
 /// Default 14 half-width punctuation keys when partial half-width punctuation is enabled:
@@ -608,6 +618,24 @@ const DEFAULT_PUNCT: [(char, &[&str]); 10] = [
     ('‘', &["’"]),
     ('“', &["”"]),
 ];
+
+/// Built-in punctuation alternatives for marks introduced by key scheme 1 (MS Bopomofo)
+/// that are not keys of `DEFAULT_PUNCT`. Consulted ONLY when `key_scheme == 1` and
+/// `set_punctuation` has not installed a custom table, keeping `key_scheme == 0` untouched.
+const MS_DEFAULT_PUNCT: [(char, &[&str]); 5] = [
+    ('【', &["「", "『", "（", "《", "〔", "｛", "〈", "〖"]),
+    ('】', &["」", "』", "）", "》", "〕", "｝", "〉", "〗"]),
+    ('；', &["："]),
+    ('｛', &["（", "「", "『", "【", "《", "〔", "〈"]),
+    ('｝', &["）", "」", "』", "】", "》", "〕", "〉"]),
+];
+
+fn ms_default_punct_for(c: char) -> Option<Vec<String>> {
+    MS_DEFAULT_PUNCT
+        .iter()
+        .find(|&&(k, _)| k == c)
+        .map(|&(_, alts)| alts.iter().map(|s| (*s).to_string()).collect())
+}
 /// docs/spec/keys-and-composition.md §8.3 limits on a table passed to `set_punctuation`.
 const PUNCT_TABLE_MAX_BYTES: usize = 64 * 1024;
 const PUNCT_TABLE_MAX_LINES: usize = 1000;
@@ -1100,6 +1128,8 @@ pub struct Engine {
     unigram_spans: Vec<(usize, usize)>,
     /// s3e: punctuation mark -> its alternatives (built-in default until `set_punctuation`).
     punct: HashMap<char, Vec<String>>,
+    /// True once `set_punctuation` replaced `DEFAULT_PUNCT` with a caller-supplied table.
+    punct_custom: bool,
     layout: Layout,
     syls: Vec<String>,
     cursor: usize,
@@ -1974,6 +2004,7 @@ impl Engine {
             path: Vec::new(),
             unigram_spans: Vec::new(),
             punct: default_punct(),
+            punct_custom: false,
             layout,
             syls: Vec::new(),
             cursor: 0,
@@ -2931,6 +2962,7 @@ impl Engine {
             map.insert(mark, alts);
         }
         self.punct = map;
+        self.punct_custom = true;
         true
     }
 
@@ -5574,11 +5606,19 @@ impl Engine {
         }
         let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
         // Key scheme 1, rule 1m (docs/spec/keys-and-composition.md §4.1.1, step 3): the 6 measured Microsoft Bopomofo
-        // Ctrl+<symbol> keys put a full-width mark into the composition, an exception to rule 1 (any unfinished syllable
-        // goes, including `drun_is_s1()`, and an open window closes); Ctrl+\ and all other Ctrl+<key> pass through.
+        // `Ctrl+<symbol>` keys and 5 measured `Ctrl+Shift+<symbol>` keys put a full-width mark into the composition,
+        // an exception to rule 1 (any unfinished syllable goes, including `drun_is_s1()`, and an open window closes);
+        // `Ctrl+\` and all other `Ctrl+<key>` / `Ctrl+Shift+<key>` pass through.
         // Not with an English run or digit-showing `drun` open, nor in the ASCII state: those pass on as rule 1 says.
-        if ms && is_char && m == MOD_CONTROL && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
-            if let Some(&(_, p)) = MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch) {
+        if ms && is_char && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
+            let ms_mark = if m == MOD_CONTROL {
+                MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
+            } else if m == (MOD_CONTROL | MOD_SHIFT) {
+                MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
+            } else {
+                None
+            };
+            if let Some(p) = ms_mark {
                 self.drun = None;
                 self.clear_pred();
                 return self.insert_punct(p);
@@ -6594,23 +6634,25 @@ impl Engine {
                 return;
             }
             let typed = self.syls[touching][PUNCT_PREFIX.len()..].to_string();
-            if self.key_scheme == 1 {
-                // Key scheme 1 (Win11 Microsoft Bopomofo): no punctuation candidate table (`……`, `⋯⋯`, `——`, etc.)
-                // and no half-to-full expansion; list only the typed mark.
-                list.push((typed, 1));
-                let mut c = Cands::new(list, self.cand_vertical, true, self.vertical_expand);
-                c.anchor_start = anchor_start;
-                self.cands = Some(c);
-                return;
-            }
-            let from_half_punct = self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
+            let from_half_punct = self.key_scheme == 0
+                && self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
             let half_full = if from_half_punct {
                 typed.chars().next().and_then(|c| self.half_punct_full(c))
             } else {
                 None
             };
             let alts_key = half_full.map(|(f, _)| f).or_else(|| typed.chars().next());
-            let alts = alts_key.and_then(|c| self.punct.get(&c)).cloned().unwrap_or_default();
+            let alts = alts_key
+                .and_then(|c| {
+                    if self.key_scheme == 1 && c.is_ascii() {
+                        return None;
+                    }
+                    self.punct
+                        .get(&c)
+                        .cloned()
+                        .or_else(|| (self.key_scheme == 1 && !self.punct_custom).then(|| ms_default_punct_for(c)).flatten())
+                })
+                .unwrap_or_default();
             let full_items: Vec<String> = half_full
                 .into_iter()
                 .flat_map(|(f, sec)| std::iter::once(f.to_string()).chain(sec.map(|s| s.to_string())))
