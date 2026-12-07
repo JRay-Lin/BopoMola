@@ -34,7 +34,7 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 26（Tahoe）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64、ARM64），所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 MacBook Air M1 實測 v1.0.0，每鍵 p95 處理時間為 `3.83 ms`，引擎記憶體 RSS 為聊天 `380 MB`／書面 `376 MB`，開發集 `dev302` 整句正確率為聊天 `95.0%`／書面 `95.7%`；詳細方法與完整數據見 https://bopomola.dev/how 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 26（Tahoe）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64、ARM64），所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.1.0，每鍵 p95 處理時間為聊天 `3.28 ms`／書面 `3.33 ms`，引擎記憶體 RSS 為聊天 `382 MB`／書面 `378 MB`，開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how 與 https://bopomola.dev/benchmark 。
 
 ---
 
