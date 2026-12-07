@@ -3815,6 +3815,10 @@ impl Engine {
         let mut words: HashMap<String, Option<u64>> = english_table().keys().map(|w| (w.clone(), None)).collect();
         if let Some(t) = &self.auto_table {
             words.extend(t.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w.to_string(), Some(n))));
+            // A word marked `nopredict` is no completion, from any of the three sources (it is still typed and decided as before).
+            for w in t.no_predict_words() {
+                words.remove(w);
+            }
         }
         let mut v: Vec<(String, Option<u64>)> = words.into_iter().collect();
         v.sort();
