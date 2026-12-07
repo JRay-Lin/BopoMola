@@ -1,6 +1,7 @@
 """Unit tests for tools/lib/english_tokens.py, tools/build_english.py, tools/build_english_probe.py and tools/select_english_cell.py on synthetic
 input (docs/spec/english-mixed.md §16.4, §16.5, §16.8). No real data, no network, no model.
 Run: python3 -W ignore -m unittest tools/test_build_english.py"""
+import bz2
 import collections
 import gzip
 import json
@@ -140,6 +141,10 @@ class Table(unittest.TestCase):
                 f.write("".join(f"{doc}\t{s}\n" for doc, s in push))
             self.assertEqual(list(be.text_items("forum-push", p)), push)
             self.assertEqual(list(be.text_items("forum-push", p, 2)), push[:2])
+            pz = os.path.join(d, "push.tsv.bz2")                            # a compressed input reads the same
+            with bz2.open(pz, "wt", encoding="utf-8") as f:
+                f.write("".join(f"{doc}\t{s}\n" for doc, s in push))
+            self.assertEqual(list(be.text_items("forum-push", pz)), push)
 
             class A:
                 wiki, pool, g0v, forum_body, forum_push, limit = None, [], None, None, p, None
@@ -269,6 +274,25 @@ class Lex200k(unittest.TestCase):
         self.assertEqual(be.render(be.Base(text), "# h"), text)
         extra = {"kfc": "nsi", "zebra": "esdb"}
         self.assertEqual(be.render(be.Base(text), "# h", 1, extra), be.render(self.counts(), "# h", 1, extra))
+
+    def test_a_base_table_refuses_to_exclude_its_own_e_rows(self):
+        text = be.render(self.counts(), "# h")
+        with self.assertRaises(ValueError):
+            be.render(be.Base(text), "# h", 1, {}, {"ok"})                    # ok is an E row: its D counts cannot be taken out
+        self.assertEqual(be.render(be.Base(text), "# h", 1, {}, {"nosuchword"}), text)    # an exclusion that names no E row is fine
+
+    def test_added_words_are_never_dropped_by_a_higher_k(self):
+        old, tried = be.MAX_BYTES, []
+        header = lambda k: tried.append(k) or "# h"
+        try:
+            be.MAX_BYTES = 10                                                # nothing fits at any k
+            self.assertEqual(be.build_text(self.counts(), header, {"kfc": "nsi"}), (None, None))
+            self.assertEqual(tried, [k for k in be.K_STEPS if k <= be.NEW_COUNT])    # with added words only k <= NEW_COUNT is tried
+            tried.clear()
+            be.build_text(self.counts(), header)
+            self.assertEqual(tried, list(be.K_STEPS))                        # without added words every k is tried
+        finally:
+            be.MAX_BYTES = old
 
     def test_nopredict_marks_e_rows_and_survives_a_base_round_trip(self):
         plain = be.render(self.counts(), "# h")

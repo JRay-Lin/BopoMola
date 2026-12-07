@@ -58,6 +58,7 @@ Order of precedence when a word has several sources: corpus, brands list (nsi, w
 the 200 most frequent E rows and 200 more drawn with random.Random(20261117), one token a line.
 """
 import argparse
+import bz2
 import collections
 import hashlib
 import itertools
@@ -213,6 +214,8 @@ def render(c, header, k=1, extra=(), exclude=frozenset(), nopredict=frozenset())
     if isinstance(c, Base):
         if k != 1:
             raise ValueError("a base table is read at k = 1 only")
+        if set(exclude) & set(c.e):
+            raise ValueError("--exclude names E rows of the --base table: a base table has no per-word context counts to take them out of the D rows")
         n, english, words = collections.Counter(c.e), set(c.e), c.words
     else:
         n, english = totals(c)
@@ -252,8 +255,11 @@ def render(c, header, k=1, extra=(), exclude=frozenset(), nopredict=frozenset())
 
 
 def build_text(c, header_fn, extra=(), exclude=frozenset(), nopredict=frozenset()):
-    """-> (text, k): the first k in K_STEPS whose table fits MAX_BYTES; (None, None) when even the last does not."""
+    """-> (text, k): the first k in K_STEPS whose table fits MAX_BYTES; (None, None) when even the last does not. With added words (extra) only
+    k <= NEW_COUNT is tried: a higher k would drop every added word (their count is NEW_COUNT) while the build reported them, so the build stops."""
     for k in K_STEPS:
+        if extra and k > NEW_COUNT:
+            break
         text = render(c, header_fn(k), k, extra, exclude, nopredict)
         if len(text.encode("utf-8")) <= MAX_BYTES:
             return text, k
@@ -324,7 +330,7 @@ def _init(guard, words):
 def text_items(kind, path, limit=None):
     """(document id, sentence) of a text input: the pool's id is the sentence, the others' the first column. Read raw: build_counts_text.lines
     keeps only the last column when the path contains ".tsv", which leaves every sentence of a g0v or forum file named that way empty."""
-    with open(path, encoding="utf-8") as f:
+    with (bz2.open(path, "rt", encoding="utf-8") if path.endswith(".bz2") else open(path, encoding="utf-8")) as f:
         for line in itertools.islice(f, limit):
             line = line.rstrip("\n")
             if kind == "pool":
