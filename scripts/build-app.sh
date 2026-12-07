@@ -153,7 +153,8 @@ case "${SHANJIE_TIMING:-}" in
 esac
 
 cargo build --release --locked -p core
-# The evaluation CLI builds lexicon-core.sjlx and predidx-core.sjpi below (docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5); scripts/check-app.sh rebuilds them with the same binary.
+# The evaluation CLI builds lexicon-core.sjlx, predidx-core.sjpi and bigram.sjli below (docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5,
+# docs/spec/models.md §2.4); scripts/check-app.sh rebuilds them with the same binary.
 cargo build --release --locked -p cli --bin shanjie-eval
 # --force-resolved-versions: Sparkle exactly as macos/Package.resolved pins it, never re-resolved.
 swift build -c release --package-path macos --force-resolved-versions ${TIMING_FLAGS[@]+"${TIMING_FLAGS[@]}"}
@@ -209,16 +210,19 @@ strip_xpc "$HSPARKLE"
 RES="$APP/Contents/Resources"
 # names-add.tsv: the always-on common proper nouns (docs/spec/lexicon-and-packs.md §1.1, §3); the core fails to start without it.
 cp data/lexicon/mcbpmf-data.txt data/lexicon/overlay-add.tsv data/lexicon/sandhi-add.tsv data/lexicon/names-add.tsv data/lexicon/demote.tsv data/lexicon/variant-order.tsv data/lexicon/std-exempt.tsv data/lexicon/rerank-protect.tsv "$RES/"
-# lexicon-core.sjlx: the always-on lexicon precompiled from the four texts and variant-order.tsv just copied (docs/spec/lexicon-binary.md §7). Optional for
-# the core (without it the engine builds the lexicon from the texts, and nothing says so), so check-app.sh requires it and rebuilds it to compare.
+# digits.tsv: the count table of digits in the composition (docs/spec/english-mixed.md §7.2, §7.8). Optional for the core, but a bundle without it
+# silently loses the feature, so check-app.sh requires it and compares it with this file. Copied before lexicon-core.sjlx is built, never after: the
+# lexicon file carries the table (docs/spec/lexicon-binary.md §5), and one built while digits.tsv is not there yet records "no digits.tsv", holds no
+# table, and is stale beside the digits.tsv copied later (the engine then fails to load).
+cp data/lexicon/digits.tsv "$RES/"
+# lexicon-core.sjlx: the always-on lexicon precompiled from the four texts and variant-order.tsv just copied, and the digit table of the digits.tsv
+# just copied (docs/spec/lexicon-binary.md §7). Optional for the core (without it the engine builds the lexicon and the digit table from the texts, and
+# nothing says so), so check-app.sh requires it and rebuilds it to compare.
 target/release/shanjie-eval lexbin build --lexicon "$RES" --out "$RES/lexicon-core.sjlx"
 # predidx-core.sjpi: the prediction index of that lexicon (docs/spec/prediction-index-binary.md §5), bound to the .sjlx just built and to data/lm/bigram.sjlm, the
 # file this script has just hashed against data/bigram.sjlm.sha256 and copies below. Optional for the core (without it the engine builds the index at run
 # time, and nothing says so), so check-app.sh requires it and rebuilds it to compare.
 target/release/shanjie-eval predidx build --lexicon "$RES" --lm data/lm/bigram.sjlm --out "$RES/predidx-core.sjpi"
-# digits.tsv: the count table of digits in the composition (docs/spec/english-mixed.md §7.2, §7.8). Optional for the core, but a bundle without it
-# silently loses the feature, so check-app.sh requires it and compares it with this file.
-cp data/lexicon/digits.tsv "$RES/"
 # mixed-words.tsv: the English+Chinese words of the candidate list (docs/spec/english-mixed.md §5.7). Optional for the core like digits.tsv,
 # so check-app.sh requires it and compares it with this file.
 cp data/lexicon/mixed-words.tsv "$RES/"
@@ -244,6 +248,10 @@ cp data/packs/meme-add.tsv data/packs/meme-sources.tsv data/packs/meme.json "$RE
 # requires them in the bundle and checks them against medical.json, so a lost file fails the build instead of shipping a switch that loads nothing.
 cp data/packs/medical-add.tsv data/packs/medical-boost.tsv data/packs/medical-sources.tsv data/packs/medical.json "$RES/packs/"
 while IFS=$'\t' read -r mf _; do cp -L "data/lm/$mf" "$RES/"; done < data/models.tsv   # -L: the worktree's model may be a symlink; models.tsv is the one list
+# bigram.sjli: the word offsets and back-off weights of the bigram.sjlm just copied (the file this script hashed against data/bigram.sjlm.sha256), precompiled
+# beside it (docs/spec/models.md §2.4). Not a model (no row in models.tsv): derived from one. Optional for the core (without it the engine builds the two
+# tables on the heap at load time, and nothing says so), so check-app.sh requires it and rebuilds it to compare.
+target/release/shanjie-eval lmidx build --lm "$RES/bigram.sjlm" --out "$RES/bigram.sjli"
 cp data/models.tsv "$RES/"
 swift scripts/make-icon.swift "$RES/shanjie.tiff"
 scripts/compile-app-icon.sh "$RES"   # the app icon (docs/spec/macos-shell.md §1.4): Assets.car and AppIcon.icns
@@ -284,7 +292,7 @@ cp LICENSES/Sparkle-MIT.txt "$RES/LICENSES/"
 # The per-unit attribution of the colloquial table's public sentences (docs/spec/semantic-rerank.md §4.7); no corpus text in it.
 cp -L data/lm/colloquial-attribution.tsv "$RES/LICENSES/"
 cat > "$RES/LICENSES/CC-BY-SA-4.0-attribution.txt" <<'EOF'
-overlay-add.tsv, names-add.tsv, lexicon-core.sjlx, predidx-core.sjpi, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, bigram.sjlm,
+overlay-add.tsv, names-add.tsv, lexicon-core.sjlx, predidx-core.sjpi, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, bigram.sjlm, bigram.sjli,
 classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm are licensed under the Creative Commons Attribution-ShareAlike 4.0 International license
 (CC BY-SA 4.0):
 https://creativecommons.org/licenses/by-sa/4.0/
@@ -404,6 +412,8 @@ bigram.sjlm: word counts from Wikipedia articles, Mozilla Common Voice
   the anime and game pack words (Chinese Wikipedia, and Wikidata, CC0) and
   the words of names-add.tsv (sources above) are also counted as words.
   Attribution: Wikipedia contributors, Tatoeba contributors.
+bigram.sjli: the offsets of the words and the back-off weights of bigram.sjlm,
+  computed from that file; same sources and attribution.
 classes.sjc: word classes and class transition probabilities computed from
   the same counts as bigram.sjlm; same sources and attribution.
 kn.sjkn: Kneser-Ney continuation counts computed from the same counts as

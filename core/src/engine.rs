@@ -1610,6 +1610,18 @@ pub fn load_capped_core(core: &Lexicon, data_dir: &Path, lm: &Lm, demote: Option
     crate::predidx::open(&path, Arc::new(core.core_view()), lm, demote).map_err(Some)
 }
 
+/// The digit table of the lexicon `lex` in `data_dir`, as `Engine::new` gets it (docs/spec/english-mixed.md §7.8). With the always-on lexicon
+/// mapped from a `lexicon-core.sjlx` the table is the file's, read in place (docs/spec/lexicon-binary.md §5): `digits.tsv` is not read, and a
+/// file built without a table (no `digits.tsv`, or one that does not parse) gives none. Otherwise `digits.tsv` of `data_dir`: a missing or
+/// malformed table is no table and says nothing. Public for the engine tests, which give the engine's table to engines made without `Engine::new`.
+#[doc(hidden)]
+pub fn load_digit_table(lex: &Lexicon, data_dir: &Path) -> Option<Arc<DigitTable>> {
+    match lex.core_digit_table() {
+        Some(mapped) => mapped.map(Arc::new),
+        None => std::fs::read_to_string(data_dir.join(crate::lexbin::DIGITS_FILE)).ok().and_then(|t| DigitTable::parse(&t)).map(Arc::new),
+    }
+}
+
 /// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
 /// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`); otherwise built from the text.
 fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
@@ -1911,14 +1923,10 @@ impl Engine {
         (e.word_boost_file, e.word_boost) = load_word_boosts(data_dir, packs, true, shared.and_then(|s| s.word_boost.as_ref())).map_err(|_| EngineError::LoadFailed)?;
         crate::lap!("word_boost");
         // Optional (docs/spec/english-mixed.md §7.2, §7.8): a missing or malformed table leaves the digit feature off and says nothing.
-        // With the always-on lexicon mapped from a `lexicon-core.sjlx` the table is the file's, read in place (docs/spec/lexicon-binary.md §5):
-        // `digits.tsv` is not read, and a file built without a table (no `digits.tsv`, or one that does not parse) leaves the feature off the same way.
+        // With the always-on lexicon mapped the table is the lexicon file's (`load_digit_table`).
         e.digit_table = match shared {
             Some(s) => s.digit_table.clone(),
-            None => match e.lex.core_digit_table() {
-                Some(mapped) => mapped.map(Arc::new),
-                None => std::fs::read_to_string(data_dir.join(crate::lexbin::DIGITS_FILE)).ok().and_then(|t| DigitTable::parse(&t)).map(Arc::new),
-            },
+            None => load_digit_table(&e.lex, data_dir),
         };
         // Optional (docs/spec/english-mixed.md §16.5): a missing or malformed table leaves the comparison off and says nothing.
         e.auto_table = match shared {

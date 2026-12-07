@@ -4,8 +4,8 @@ import XCTest
 @testable import ShanjieKit
 
 /// The repository's data, laid out like the app's Resources (docs/spec/macos-shell.md §11):
-/// a temporary directory of symlinks to data/lexicon/*, lexicon-core.sjlx and predidx-core.sjpi (built from data/lexicon and data/lm/bigram.sjlm by
-/// target/release/shanjie-eval, `lexiconBin`, `predidxBin`),
+/// a temporary directory of symlinks to data/lexicon/*, lexicon-core.sjlx, predidx-core.sjpi and bigram.sjli (built from data/lexicon and data/lm/bigram.sjlm by
+/// target/release/shanjie-eval, `lexiconBin`, `predidxBin`, `lmidxBin`),
 /// data/lm/bigram.sjlm, classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm. Missing files fail
 /// the test with instructions; nothing is skipped for a missing file (the one opt-in benchmark, CandidateCellTests.testBenchmark, is skipped without SHANJIE_BENCH=1).
 enum TestData {
@@ -31,6 +31,8 @@ enum TestData {
         ("english.tsv", "data/lexicon/english.tsv"),  // docs/spec/english-mixed.md §16.5: optional for the core like digits.tsv; the app bundles it
         ("mixed-words.tsv", "data/lexicon/mixed-words.tsv"),  // docs/spec/english-mixed.md §5.7: optional for the core like digits.tsv; the app bundles it
         ("bigram.sjlm", "data/lm/bigram.sjlm"),
+        // docs/spec/models.md §2.4: the model's word offsets and back-off weights, optional for the core like lexicon-core.sjlx (without it they are built on the heap); built per test run (`lmidxBin`), so the engines map it as the app's do
+        (lmidxBinName, ""),
         ("classes.sjc", "data/lm/classes.sjc"),
         ("kn.sjkn", "data/lm/kn.sjkn"),  // model-v6: the Kneser-Ney side file the shipped tinylm.sjtl (SJTL0004) records
         ("trigram.sjt3", "data/lm/trigram.sjt3"),  // trigram-core: the formal profile's table, loaded from beside the model
@@ -41,20 +43,23 @@ enum TestData {
 
     static let lexiconBinName = "lexicon-core.sjlx"
     static let predidxBinName = "predidx-core.sjpi"
+    static let lmidxBinName = "bigram.sjli"
 
-    /// The two files built once per test process from the repository's texts by the evaluation CLI, as scripts/build-app.sh builds the app's
-    /// (`shanjie-eval lexbin build`, then `predidx build` on that lexicon and data/lm/bigram.sjlm). They sit in one folder of the build tree whose
-    /// other entries link to data/lexicon/*, the folder `predidx build` reads. nil when the CLI is not built or a step fails (the tests that need
-    /// them then fail with `lexiconBinProblem` / `predidxBinProblem`). Fixed paths, so runs leave no copies behind: the CLI writes a new file and
-    /// renames it over the old one, so parallel test processes (the same bytes) never see a half-written file, and an engine that mapped the old one
-    /// keeps reading it.
-    private static let built: (lexicon: URL, predidx: URL)? = {
+    /// The three files built once per test process from the repository's texts and model by the evaluation CLI, as scripts/build-app.sh builds the
+    /// app's (`shanjie-eval lexbin build`, then `predidx build` on that lexicon and data/lm/bigram.sjlm, then `lmidx build` on that model). The first
+    /// two sit in one folder of the build tree whose other entries link to data/lexicon/*, the folder `predidx build` reads; the third in a folder
+    /// beside it (never in data/lm). nil when the CLI is not built or a step fails (the tests that need them then fail with `lexiconBinProblem`).
+    /// Fixed paths, so runs leave no copies behind: the CLI writes a new file and renames it over the old one, so parallel test processes (the same
+    /// bytes) never see a half-written file, and an engine that mapped the old one keeps reading it.
+    private static let built: (lexicon: URL, predidx: URL, lmidx: URL)? = {
         let fm = FileManager.default
         let cli = repo.appendingPathComponent("target/release/shanjie-eval")
         let dir = repo.appendingPathComponent("target/swift-tests/lexicon", isDirectory: true)
+        let lmDir = repo.appendingPathComponent("target/swift-tests/lm", isDirectory: true)
         let src = repo.appendingPathComponent("data/lexicon", isDirectory: true)
         guard fm.isExecutableFile(atPath: cli.path),
               (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+              (try? fm.createDirectory(at: lmDir, withIntermediateDirectories: true)) != nil,
               let names = try? fm.contentsOfDirectory(atPath: src.path) else { return nil }
         for n in names where n != lexiconBinName && n != predidxBinName {
             try? fm.createSymbolicLink(at: dir.appendingPathComponent(n), withDestinationURL: src.appendingPathComponent(n))  // exists already: same link
@@ -70,14 +75,18 @@ enum TestData {
         }
         let lex = dir.appendingPathComponent(lexiconBinName)
         let pred = dir.appendingPathComponent(predidxBinName)
+        let idx = lmDir.appendingPathComponent(lmidxBinName)
+        let model = repo.appendingPathComponent("data/lm/bigram.sjlm").path
         guard run(["lexbin", "build", "--lexicon", src.path, "--out", lex.path]),
-              run(["predidx", "build", "--lexicon", dir.path, "--lm", repo.appendingPathComponent("data/lm/bigram.sjlm").path, "--out", pred.path])
+              run(["predidx", "build", "--lexicon", dir.path, "--lm", model, "--out", pred.path]),
+              run(["lmidx", "build", "--lm", model, "--out", idx.path])
         else { return nil }
-        return (lex, pred)
+        return (lex, pred, idx)
     }()
     static var lexiconBin: URL? { built?.lexicon }
     static var predidxBin: URL? { built?.predidx }
-    static let lexiconBinProblem = "target/release/shanjie-eval is missing or could not build lexicon-core.sjlx or predidx-core.sjpi (the latter needs data/lm/bigram.sjlm): run `cargo build --release --locked -p cli --bin shanjie-eval`"
+    static var lmidxBin: URL? { built?.lmidx }
+    static let lexiconBinProblem = "target/release/shanjie-eval is missing or could not build lexicon-core.sjlx, predidx-core.sjpi or bigram.sjli (the last two need data/lm/bigram.sjlm): run `cargo build --release --locked -p cli --bin shanjie-eval`"
 
     static let itPackRow = "ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ\t螢幕保護器\t-3.17843815\tit\n"
     /// The beauty pack's one row, a made-up word the base lexicon cannot spell (core/tests/engine_pack.rs `BEAUTY_PACK`: first candidate only with the pack, both profiles).
@@ -126,8 +135,8 @@ enum TestData {
             .appendingPathComponent("shanjie-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for f in files where names?.contains(f.name) ?? true {
-            if f.name == lexiconBinName || f.name == predidxBinName {
-                guard let bin = f.name == lexiconBinName ? lexiconBin : predidxBin else {
+            if f.name == lexiconBinName || f.name == predidxBinName || f.name == lmidxBinName {
+                guard let bin = f.name == lexiconBinName ? lexiconBin : f.name == predidxBinName ? predidxBin : lmidxBin else {
                     XCTFail(lexiconBinProblem, file: file, line: line)
                     return nil
                 }
