@@ -120,11 +120,11 @@
 <p>需要 Windows 10 22H2 或 Windows 11 的 64 位元版本（x64 或 ARM64）。安裝要系統管理員授權，裝好後這台電腦的所有使用者都能用；UAC（使用者帳戶控制）不能關掉。</p>
 <ol>
 <li>到 GitHub Releases 下載 <code>bopomola-&lt;版本&gt;-x64-setup.exe</code>（ARM64 版 Windows 下載 <code>bopomola-&lt;版本&gt;-arm64-setup.exe</code>）。可以用旁邊的 <code>.sha256</code> 核對：在 PowerShell 執行 <code>Get-FileHash .\bopomola-&lt;版本&gt;-x64-setup.exe -Algorithm SHA256</code>（檔名換成你下載的那一個），結果要和 <code>.sha256</code> 裡的那一串相同（大小寫不計），對不上就不要裝。</li>
-<li>按兩下執行。這一版的安裝檔沒有數位簽章，會看到 SmartScreen 攔下：按「其他資訊」，再按「仍要執行」。<strong>v1.1.0 為最後一版提供官方預編譯 Windows 安裝檔的版本</strong>；後續版本的 Windows 原始碼與建置腳本仍保留於公開儲存庫並持續維護，需要新版的使用者可自行從原始碼編譯。</li>
+<li>按兩下執行。這一版的安裝檔沒有數位簽章，會看到 SmartScreen 攔下：按「其他資訊」，再按「仍要執行」。</li>
 <li>歡迎頁顯示「善解輸入法 &lt;版本&gt;」，按「安裝」。UAC 視窗寫著「發行者: 未知」，確認是你剛開的安裝檔後按「是」。</li>
 <li>完成頁顯示「已經裝好了」。按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 選「善解輸入法」；v1.1.0 起首次安裝會嘗試自動將善解加入安裝者帳號的「已安裝的鍵盤」清單。若是從舊版升級、其他本機帳號或清單裡沒看到，到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」（Windows 10 是「設定 → 時間與語言 → 語言 → 繁體中文 (台灣) → 選項 → 新增鍵盤」）；清單裡還沒有善解時請勿先移除微軟注音。</li>
 </ol>
-<div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/tag/v1.1.0">到 GitHub Releases 下載 v1.1.0 Windows 安裝檔</a></div>
+<div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/latest">到 GitHub Releases 下載最新版</a></div>
 <ul>
 <li>工作列的「解／英」圖示：按左鍵切換中英，按右鍵開常用開關與設定；開始功能表的「善解輸入法設定」也能打開設定。</li>
 <li>和 Mac 版的差別：
@@ -132,11 +132,11 @@
     <li>按鍵預設照微軟注音習慣（設定的「按鍵習慣」可切回 Mac；小麥注音標點排列與自訂半形符號只在 Mac 習慣下生效）。</li>
     <li>中英切換可用 <kbd>Ctrl</kbd>＋空白鍵或點工作列「解／英」圖示，亦可到「善解輸入法設定 → 選字」打開「單按 Shift 切換中英」（v1.1.0 起，預設關，支援兩側／左／右 <kbd>Shift</kbd>，並與 <kbd>Ctrl</kbd>＋空白鍵及工作列圖示雙向同步；開 Caps Lock 可打大寫英文）；切換輸入法仍用 <kbd>Win</kbd>＋空白鍵（Caps Lock 不切換輸入法）。</li>
     <li>組字中途按 <kbd>Shift</kbd>＋字母只插入一個半形大寫字母（照微軟注音），不開英文段；要打整段英文，請在組字區空著時以 <kbd>Shift</kbd>＋字母起頭、切到英文（<kbd>Ctrl</kbd>＋空白鍵或工作列「解／英」圖示），或將按鍵習慣改回 Mac。</li>
-    <li>沒有毛玻璃透明度設定；有新版時由系統通知、設定 → 關於或工作列「解／英」圖示右鍵選單提示；v1.1.0 為最後一版提供官方預編譯 Windows 安裝檔，後續版本請從公開儲存庫原始碼自行編譯。</li>
+    <li>沒有毛玻璃透明度設定；有新版時由系統通知、設定 → 關於或工作列「解／英」圖示右鍵選單提示，需自行從 GitHub Releases 下載安裝檔更新。</li>
     <li>Windows 系統設定的「鍵盤選項」開不了善解設定，請從工作列「解／英」圖示按右鍵或開始功能表的「善解輸入法設定」開啟。</li>
   </ul>
 </li>
-<li>更新：升級至 v1.1.0（含）以前的版本可下載對應的 <code>setup.exe</code> 執行並按「更新」，設定與選字記憶會保留；v1.1.0 之後不再提供官方預編譯 Windows 安裝檔，改由公開儲存庫自行編譯（建置腳本見 <a href="https://github.com/Nanako0129/BopoMola/blob/main/scripts/windows/build-msi.ps1"><code>scripts/windows/build-msi.ps1</code></a>，流程與需求見 <a href="https://github.com/Nanako0129/BopoMola/blob/main/docs/spec/windows-tip.md"><code>docs/spec/windows-tip.md</code></a>）。</li>
+<li>更新：要新版時下載新的 <code>setup.exe</code> 執行，按「更新」，設定與選字記憶會保留。</li>
 <li>大量部署：以系統管理員開命令列，執行 <code>msiexec /i bopomola-&lt;版本&gt;-x64.msi /qn</code>。</li>
 <li>ARM64 版 Windows：用 <code>bopomola-&lt;版本&gt;-arm64-setup.exe</code>，步驟相同；大量部署用 <code>msiexec /i bopomola-&lt;版本&gt;-arm64.msi /qn</code>。x64 的安裝程式在 ARM64 上會提示改用 <code>arm64</code> 的檔並結束，什麼都不會裝。</li>
 <li>解除安裝：設定 → 應用程式 → 已安裝的應用程式（Windows 10 是「應用程式與功能」）→ 善解輸入法 → 解除安裝，可以選要不要保留設定與選字記憶（預設都保留）。</li>
