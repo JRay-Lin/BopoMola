@@ -2,7 +2,7 @@
 //! attribute, the selection. The functions take the edit cookie `ec` of a session that is already running.
 use crate::cjk_spacing::{self, LastCharKind};
 use crate::guard;
-use crate::layout_retry::DocEditPlan;
+use crate::layout_retry::{effective_preedit_plan, DocEditPlan};
 use crate::leftctx;
 use crate::privacy_gate;
 use shanjie_win_proto::Out;
@@ -371,56 +371,85 @@ pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut 
 pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, plan: DocEditPlan, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<bool> {
     if !out.commit.is_empty() {
         let open = slot.borrow_mut().take();
+        let same_ctx_open = open.as_ref().is_some_and(|c| crate::tip::same_com_identity(&c.ctx, ctx));
+        let open_range = if same_ctx_open {
+            // SAFETY: live composition on `ctx` inside edit session `ec`.
+            open.as_ref().and_then(|c| unsafe { c.composition.GetRange() }.ok())
+        } else {
+            None
+        };
         let text: Cow<'_, [u16]> = if spacing_on {
-            let blocked = match open.as_ref() {
-                // SAFETY: live composition interface inside edit session `ec`.
-                Some(c) => match unsafe { c.composition.GetRange() } {
-                    // SAFETY: live interfaces inside edit session `ec`.
-                    Ok(r) => unsafe { context_blocks_cjk_spacing(ec, &c.ctx, Some(&r)) },
-                    Err(_) => true, // Fail-closed when open composition range cannot be read.
-                },
-                // SAFETY: live interfaces inside edit session `ec`.
-                None => unsafe { context_blocks_cjk_spacing(ec, ctx, None) },
+            let blocked = match (&open, same_ctx_open, &open_range) {
+                (Some(c), true, Some(r)) => {
+                    // SAFETY: `c.ctx` verified identical to `ctx` inside edit session `ec`.
+                    unsafe { context_blocks_cjk_spacing(ec, &c.ctx, Some(r)) }
+                }
+                (Some(_), true, None) => true, // Fail-closed when open composition range on `ctx` cannot be read.
+                // Foreign context or no open composition: never pass `ec` to `&c.ctx`; sample `ctx` directly.
+                // SAFETY: live `ctx` inside edit session `ec`.
+                _ => unsafe { context_blocks_cjk_spacing(ec, ctx, None) },
             };
             spaced_commit_or_reset(&out.commit, true, blocked, last_kind)
         } else {
             spaced_commit_or_reset(&out.commit, false, false, last_kind)
         };
-        match open {
-            // SAFETY: live interfaces.
-            Some(c) => ending(ec, &c, || unsafe {
-                let range = c.composition.GetRange()?;
+        match (open, same_ctx_open, open_range) {
+            // SAFETY: `c.ctx` verified identical to `ctx`; live range inside edit session `ec`.
+            (Some(c), true, Some(range)) => ending(ec, &c, || unsafe {
                 clear_attr(ec, &c.ctx, &range);
                 range.SetText(ec, 0, &text)?;
                 caret_after(ec, ctx, &range)?;
                 c.composition.EndComposition(ec)
             })?,
-            // SAFETY: live interfaces.
-            None => unsafe {
-                let ins: ITfInsertAtSelection = ctx.cast()?;
-                let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &text)?;
-                caret_after(ec, ctx, &range)?;
-            },
+            (stale, same_ctx, _) => {
+                // Best-effort end of a stale composition on `ctx` (never pass `ec` to a foreign context),
+                // then fall back to inserting committed text at the selection so commit text is never lost.
+                if let (Some(c), true) = (stale, same_ctx) {
+                    let _ = end_composition(ec, &c);
+                }
+                // SAFETY: live `ctx` inside edit session `ec`.
+                unsafe {
+                    let ins: ITfInsertAtSelection = ctx.cast()?;
+                    let range = ins.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &text)?;
+                    caret_after(ec, ctx, &range)?;
+                }
+            }
         }
     }
     let mut hl_applied = true;
     if !out.preedit.is_empty() {
         let existing = slot.borrow().clone();
-        // Defensive invariant: a newly started composition (`existing.is_none()`, including partial commit)
-        // must always write text, attributes, and caret regardless of caller plan.
-        let plan = if existing.is_none() { DocEditPlan::ALL } else { plan };
-        let c = match existing {
-            Some(c) => c,
-            None => {
-                let c = start_composition(ec, ctx, sink)?;
-                *slot.borrow_mut() = Some(c.clone());
-                c
+        let live_range = existing.as_ref().and_then(|c| {
+            if !crate::tip::same_com_identity(&c.ctx, ctx) {
+                return None;
+            }
+            // SAFETY: `c.ctx` verified identical to `ctx` inside edit session `ec`.
+            unsafe { c.composition.GetRange() }.ok()
+        });
+        let (c, range, fresh_comp) = match (existing, live_range) {
+            (Some(c), Some(range)) => (c, range, false),
+            (stale, _) => {
+                // Stale composition (context mismatch or invalidated range, e.g. Excel Ready->Edit bounce):
+                // clear slot, best-effort end only if same `ctx`, and start a fresh composition on `ctx`.
+                let _ = slot.borrow_mut().take();
+                if let Some(old) = stale {
+                    if crate::tip::same_com_identity(&old.ctx, ctx) {
+                        let _ = end_composition(ec, &old);
+                    }
+                }
+                let fresh = start_composition(ec, ctx, sink)?;
+                *slot.borrow_mut() = Some(fresh.clone());
+                // SAFETY: freshly started composition on `ctx` inside edit session `ec`.
+                let range = unsafe { fresh.composition.GetRange()? };
+                (fresh, range, true)
             }
         };
+        // Defensive invariant: a newly started or recreated composition must ALWAYS write text,
+        // attributes, and caret regardless of any partial caller `DocEditPlan`.
+        let plan = effective_preedit_plan(plan, fresh_comp);
         if plan.set_text || plan.set_attrs || plan.set_caret {
             // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
             unsafe {
-                let range = c.composition.GetRange()?;
                 if plan.set_text {
                     range.SetText(ec, 0, &out.preedit)?;
                 }
@@ -432,16 +461,23 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
                 }
             }
         }
+        let _ = c;
     } else {
         let open = slot.borrow_mut().take();
         if let Some(c) = open {
-            // SAFETY: live interfaces.
-            ending(ec, &c, || unsafe {
-                let range = c.composition.GetRange()?;
-                clear_attr(ec, &c.ctx, &range);
-                range.SetText(ec, 0, &[])?;
-                c.composition.EndComposition(ec)
-            })?;
+            if crate::tip::same_com_identity(&c.ctx, ctx) {
+                // SAFETY: `c.ctx` verified identical to `ctx` inside edit session `ec`.
+                if let Ok(range) = unsafe { c.composition.GetRange() } {
+                    ending(ec, &c, || unsafe {
+                        clear_attr(ec, &c.ctx, &range);
+                        range.SetText(ec, 0, &[])?;
+                        c.composition.EndComposition(ec)
+                    })?;
+                } else {
+                    // Range already invalidated on `ctx`: best-effort end without failing `doc::apply`.
+                    let _ = end_composition(ec, &c);
+                }
+            }
         }
     }
     Ok(hl_applied)

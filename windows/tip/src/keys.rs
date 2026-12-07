@@ -94,8 +94,10 @@ pub fn page_keys_open(out: &shanjie_win_proto::Out) -> bool {
 /// The keycaps whose Shift form is a punctuation key of docs/spec/keys-and-composition.md §8.1 (Shift+, gives ，, Shift+1 gives ！, …).
 const SHIFT_PUNCT: [char; 13] = [',', '.', '/', '1', ';', '\\', '=', '[', ']', '9', '0', '`', '\''];
 
-/// Key scheme 1 (Win11 Microsoft Bopomofo): the 6 active `Ctrl+<symbol>` keys and 6 plain symbol keys (`'`, `=` are Zhuyin on ETen).
+/// Key scheme 1 (Win11 Microsoft Bopomofo): the 6 active `Ctrl+<symbol>` keys, 5 active `Ctrl+Shift+<symbol>` keys,
+/// and 6 plain symbol keys (`'`, `=` are Zhuyin on ETen).
 const MS_CTRL_PUNCT: [char; 6] = [',', '.', ';', '\'', '[', ']'];
+const MS_CTRL_SHIFT_PUNCT: [char; 5] = ['1', '/', ';', '[', ']'];
 const MS_PLAIN_PUNCT: [char; 6] = ['[', ']', '\\', '\'', '=', '`'];
 
 /// Bit positions in `ClientConfig.half_punct_mask` for `MOD_SHIFT` character keys (bits 0..=20 in `shanjie.h` / `core/src/engine.rs`).
@@ -140,6 +142,7 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 ///   - `key_scheme == 1`: all shifted symbols pass through to the app as half-width ASCII (regardless of `half_punct_mask` / `punct_layout`);
 ///   - `key_scheme == 0`: any keycap whose bit is set in `cfg.half_punct_mask`, else `SHIFT_PUNCT`, plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo);
 /// - `MOD_CONTROL`: `\` in scheme 0; `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
+/// - `MOD_CONTROL | MOD_SHIFT`: `1` `/` `;` `[` `]` in scheme 1 (passes through in scheme 0).
 /// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!english_shadow`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
@@ -189,6 +192,7 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
                 ch == '\\'
             }
         }
+        m if m == (MOD_CONTROL | MOD_SHIFT) => ms && MS_CTRL_SHIFT_PUNCT.contains(&ch),
         _ => false,
     }
 }
@@ -502,7 +506,8 @@ mod tests {
         for vk in [0xBC, 0xBE, 0xBA, 0xDE, 0xDB, 0xDD] {
             assert!(!may_eat(&c0, false, false, key(vk, ctrl)), "scheme 0 Ctrl+vk {vk:#x} passed");
             assert!(may_eat(&c1, false, false, key(vk, ctrl)), "scheme 1 Ctrl+vk {vk:#x} eaten");
-            assert!(!may_eat(&c1, false, false, key(vk, Mods { ctrl: true, shift: true, ..plain() })), "Ctrl+Shift+vk {vk:#x}");
+            let want_cs = matches!(vk, 0xBA | 0xDB | 0xDD);
+            assert_eq!(may_eat(&c1, false, false, key(vk, Mods { ctrl: true, shift: true, ..plain() })), want_cs, "Ctrl+Shift+vk {vk:#x}");
             assert!(!may_eat(&c1, false, false, key(vk, Mods { ctrl: true, caps: true, ..plain() })), "Ctrl+Caps+vk {vk:#x}");
         }
         assert!(may_eat(&c0, false, false, key(0xDC, ctrl)) && !may_eat(&c1, false, false, key(0xDC, ctrl)), "Ctrl+\\ eaten only in scheme 0");
@@ -814,5 +819,37 @@ mod tests {
         assert!(!is_typing_key(0x08, plain));
         assert!(!is_typing_key(0x25, plain));
         assert!(!is_typing_key(0x70, plain));
+    }
+
+    #[test]
+    fn may_eat_ctrl_shift_punct_matches_both_schemes_and_layouts() {
+        let cs = Mods { ctrl: true, shift: true, ..plain() };
+        let active_vks = [
+            0x31u32, // '1' -> ！
+            0xBF,    // '/' -> ？
+            0xBA,    // ';' -> ：
+            0xDB,    // '[' -> ｛
+            0xDD,    // ']' -> ｝
+        ];
+        let inactive_vks = [
+            0x30u32, 0x32, 0x39, 0x41, // '0', '2', '9', 'a'
+            0xBC, 0xBE, 0xDE, 0xDC, 0xBD, 0xBB, 0xC0, // ',', '.', '\'', '\\', '-', '=', '`'
+        ];
+        for layout in [0u8, 1] {
+            let ms_cfg = ClientConfig { key_scheme: 1, layout, ..ClientConfig::default() };
+            let mac_cfg = ClientConfig { key_scheme: 0, layout, ..ClientConfig::default() };
+            for vk in active_vks {
+                let k = map_key(vk, cs, false).expect("active Ctrl+Shift key maps");
+                assert!(may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
+                assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} vk {vk:#x}");
+                assert!(may_eat_either(k), "may_eat_either vk {vk:#x}");
+            }
+            for vk in inactive_vks {
+                let k = map_key(vk, cs, false).expect("inactive Ctrl+Shift key maps");
+                assert!(!may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat_either(k), "may_eat_either inactive vk {vk:#x}");
+            }
+        }
     }
 }

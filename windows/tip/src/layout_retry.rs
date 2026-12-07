@@ -43,6 +43,16 @@ pub fn plan_preedit_edit(
     DocEditPlan { set_text, set_attrs, set_caret }
 }
 
+/// Upgrades any partial `DocEditPlan` to `DocEditPlan::ALL` whenever `doc::apply` started or recreated
+/// a composition (e.g. stale range fallback after Excel's Ready->Edit bounce).
+pub const fn effective_preedit_plan(plan: DocEditPlan, fresh_or_recreated_comp: bool) -> DocEditPlan {
+    if fresh_or_recreated_comp {
+        DocEditPlan::ALL
+    } else {
+        plan
+    }
+}
+
 /// Cached last-known usable screen anchor rectangle for a single open composition.
 /// Stores only canonical `IUnknown` integer keys, integer coordinates, and raw `HWND` value:
 /// zero COM references and zero document/candidate text (R2).
@@ -219,6 +229,11 @@ mod tests {
             plan_preedit_edit(true, true, false, (&p_abc, 3, Some((0, 1))), (&p_abc, 3, Some((0, 1)))),
             DocEditPlan { set_text: false, set_attrs: false, set_caret: false }
         );
+
+        // 7. Stale-composition recreation forces DocEditPlan::ALL even when caller passed a partial plan.
+        let caret_only = DocEditPlan { set_text: false, set_attrs: false, set_caret: true };
+        assert_eq!(effective_preedit_plan(caret_only, false), caret_only);
+        assert_eq!(effective_preedit_plan(caret_only, true), DocEditPlan::ALL);
     }
 
     #[test]
