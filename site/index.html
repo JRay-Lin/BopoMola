@@ -424,7 +424,7 @@
             <div class="macos-stage">
               <div class="macos-chrome">
                 <span class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span class="chrome-title" data-stage-chrome-title>步驟 1・每一鍵 3.8 ms 整句解碼</span>
+                <span class="chrome-title" data-stage-chrome-title>步驟 1・每一鍵 3.3 ms 整句解碼</span>
                 <span class="chrome-pill">BopoMola 1.1.0</span>
               </div>
 
@@ -457,7 +457,7 @@
                 </div>
                 <div class="stage-telemetry">
                   <span>模型：<code>SJ-LM-7-9.7M</code>（9,709,510 組搭配）</span>
-                  <span class="tel-badge">p95 3.8 ms／鍵（M1）・前 64 名候選</span>
+                  <span class="tel-badge">p95 3.3 ms／鍵（M1）・前 64 名候選</span>
                 </div>
               </div>
 
@@ -519,7 +519,7 @@
         <!-- Right Editorial Story Chapters -->
         <div class="story-steps">
           <article class="story-step is-active" data-step="1" id="step-1">
-            <h3><span class="step-index">01</span>每一鍵：3.8 ms 整句解碼</h3>
+            <h3><span class="step-index">01</span>每一鍵：3.3 ms 整句解碼</h3>
             <p class="step-lead">詞庫列出每一段可能的詞，語言模型「通語」<code>SJ-LM-7-9.7M</code> 依 9,709,510 組搭配算出整句分數，先挑出前 64 名候選。</p>
             <ul class="step-specs">
               <li>同一行游標前最多讀 64 個已送出的字；前面出現過的詞，後文再打同音詞時會優先沿用同一個寫法。</li>
@@ -527,7 +527,7 @@
             </ul>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>輸入</span><code>我在路上，下次 ㄗㄞˋ ㄌㄞˊ ㄔ</code></div>
-              <div class="mini-line is-ok"><span>第 1 名</span><strong>我在路上，下次再來吃</strong>（3.8 ms）</div>
+              <div class="mini-line is-ok"><span>第 1 名</span><strong>我在路上，下次再來吃</strong>（3.3 ms）</div>
             </div>
           </article>
 
@@ -728,14 +728,14 @@
             <summary>和 macOS 內建注音、傳統詞頻注音輸入法差在哪裡？</summary>
             <div class="faq-body">
               <p>傳統詞頻輸入法多半只看組字區裡眼前這一段，同音字常要打完再回頭改。善解每一鍵都會接著游標前已送出的文字解碼（終端機含 Orca 只讀緊接 2 個漢字；密碼欄不讀前文），停頓時再讓本機小模型重排前 8 名，而且改選記憶只對相同前文生效，不會改一次就整機跑偏。</p>
-              <p>同一組字區也直接支援中英混打（200 多個品牌正式大小寫、82 個中英混合詞）與五類內建詞包，不用反覆切輸入法；完整選字流程與 7 個本機模型的說明見<a href="/how">怎麼選字</a>。</p>
+              <p>同一組字區也直接支援中英混打（200 多個品牌正式大小寫、84 個中英混合詞）與六類內建詞包（Windows 版五類），不用反覆切輸入法；完整選字流程與 7 個本機模型的說明見<a href="/how">怎麼選字</a>。</p>
             </div>
           </details>
 
           <details class="faq-item">
             <summary>選單裡找不到善解，或更新後某個 App 打不出字怎麼辦？</summary>
             <div class="faq-body">
-              <p>macOS：到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」加入；第一次安裝給「這台 Mac」時要先登出再登入一次。若更新後單一 App 無法打字，把該 App 完全結束（<kbd>⌘</kbd><kbd>Q</kbd>）再重開即可。Windows：按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 切換；v1.1.0 起首次安裝會自動加入安裝者帳號的「已安裝的鍵盤」清單。若是從舊版升級、其他本機帳號或清單裡沒看到，到語言選項「新增鍵盤」加入（見<a href="/install#windows">安裝頁 Windows 版</a>）；清單裡還沒有善解時請勿先移除微軟注音。</p>
+              <p>macOS：到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」加入；第一次安裝給「這台 Mac」時要先登出再登入一次。若更新後單一 App 無法打字，把該 App 完全結束（<kbd>⌘</kbd><kbd>Q</kbd>）再重開即可。Windows：按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 切換；v1.1.0 起首次安裝會嘗試自動加入安裝者帳號的「已安裝的鍵盤」清單。若是從舊版升級、其他本機帳號或清單裡沒看到，到語言選項「新增鍵盤」加入（見<a href="/install#windows">安裝頁 Windows 版</a>）；清單裡還沒有善解時請勿先移除微軟注音。</p>
             </div>
           </details>
 
