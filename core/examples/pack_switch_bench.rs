@@ -77,10 +77,11 @@ fn predidx_seen(e: &Engine) {
     CAPPED_SEEN.fetch_or(if e.capped_source() == "mmap" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `lexicon: source=mmap|text` on stderr, once per process (docs/spec/lexicon-binary.md §5): a measurement of the mapped arm without `mmap` here is void.
+/// `lexicon: source=mmap|text` and `digits: source=mmap|text|none` on stderr, once per process (docs/spec/lexicon-binary.md §5): a measurement
+/// of the mapped arm without `mmap` here is void.
 fn source_line(e: &Engine) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("lexicon: source={}", e.lexicon_source()));
+    ONCE.call_once(|| eprintln!("lexicon: source={}\ndigits: source={}", e.lexicon_source(), e.digits_source()));
 }
 
 fn build_shared(shared: &Shared, d: &Dirs, mask: u32) -> Engine {

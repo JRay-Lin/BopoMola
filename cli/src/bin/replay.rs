@@ -12,7 +12,8 @@
 //! `--predidx-bin FILE` (measurement only, docs/spec/prediction-index-binary.md §6; needs `--lexicon-bin`) maps the core part of the prediction index
 //! and the capped scores of the always-on lexicon from that `.sjpi` instead of building them when the model loads; a file that fails a check
 //! ends the run with the check's name. Every run prints `predidx: source=mmap` or `predidx: source=text`, then `capped: source=mmap` or
-//! `capped: source=text`, on stderr.
+//! `capped: source=text`, then `digits: source=mmap`, `text` or `none` (the digit table: read in place from the mapped `.sjlx`, built from
+//! `digits.tsv`, or not there), on stderr.
 //!
 //! A row's reading may hold the marks `，。？！：、` as tokens of their own (sent as the App sends them, so the mark stays in the composition).
 //! `--rerank-level` (default standard, the App's) is evaluation only (`EPS_SINIT_FINE` 4, `EPS_SINIT_MID` 4 and `EPS_SINIT_COARSE` 2 are constants: docs/spec/learning.md §7.4);
@@ -286,6 +287,7 @@ fn run() -> Result<(), String> {
     eprintln!("lexicon: source={}", e.lexicon_source());
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
+    eprintln!("digits: source={}", e.digits_source());
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);
     e.set_recur(recur);

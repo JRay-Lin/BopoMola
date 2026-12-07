@@ -427,7 +427,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // tools/build_names.py, which passes its own candidate list as --extra-overlay) leaves it out.
     let mut names = true;
     // `--lexicon-bin FILE` (evaluation only, docs/spec/lexicon-binary.md §5): the always-on lexicon mapped from this `.sjlx` instead of built from
-    // the text, its five source files' SHA-256 held against data/lexicon; the output is unchanged, stderr says `lexicon: source=mmap`.
+    // the text, its source files' SHA-256 held against data/lexicon; the output is unchanged, stderr says `lexicon: source=mmap`.
     let mut lexicon_bin = None::<String>;
     // `--no-recur` (evaluation only): leave the context recurrence term out (docs/spec/decoder.md §4.6); the pool weight goes with it.
     let mut recur = true;
@@ -1992,7 +1992,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 ///
 /// `--lexicon-bin FILE` maps the always-on lexicon from that `.sjlx` (docs/spec/lexicon-binary.md §5) and, with it, `--predidx-bin FILE` maps
 /// the core part of the prediction index from that `.sjpi` (docs/spec/prediction-index-binary.md §6) instead of building them: the output is
-/// unchanged; stderr says `lexicon: source=…`, `predidx: source=mmap|text` and `capped: source=mmap|text`. A file that fails a check ends the run with the check's name.
+/// unchanged; stderr says `lexicon: source=…`, `predidx: source=mmap|text`, `capped: source=mmap|text` and `digits: source=mmap|text|none`. A file that fails a check ends the run with the check's name.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
     let (mut lexicon_bin, mut predidx_bin) = (None::<PathBuf>, None::<PathBuf>);
@@ -2044,6 +2044,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     eprintln!("lexicon: source={}", e.lexicon_source());
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
+    eprintln!("digits: source={}", e.digits_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
