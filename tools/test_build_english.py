@@ -417,6 +417,14 @@ class Seeds(unittest.TestCase):
         self.assertTrue({"imo", "lol", "btw", "tbh"} <= be.english_seeds.NO_WRITING)
         self.assertFalse(be.english_seeds.NO_WRITING & set(be.english_seeds.ABBREV_WRITINGS))
 
+    def test_the_shipped_writings_table_has_no_word_of_no_writing(self):
+        with open(os.path.join(be.ROOT, "data/english-extra.txt"), encoding="utf-8") as f:
+            self.assertFalse(be.table_lowers(f.read()) & be.english_seeds.NO_WRITING)
+
+    def test_an_abbreviation_in_skip_gets_no_writing(self):
+        got = be.brand_writings([], {"cpu": "abbrev", "nba": "abbrev"}, skip={"cpu"}, abbrev={"cpu": "CPU", "nba": "NBA"})
+        self.assertEqual(got, {"nba": "NBA"})
+
 
 LISTS = {"data/english-brands.txt": (1337, ("kfc", "lv", "ysl", "ikea", "iphone")),
          "data/english-programming.txt": (3000, ("git", "npm", "kubectl", "async", "json", "postgresql", "localhost"))}
