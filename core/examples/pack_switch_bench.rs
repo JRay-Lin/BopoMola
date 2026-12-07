@@ -57,7 +57,8 @@ fn build_files(d: &Dirs, mask: u32) -> Engine {
 /// `load_lm`; a failure (a `predidx-core.sjpi` that fails a check is named) ends the process with status 1.
 fn load_lm(e: &mut Engine, d: &Dirs) {
     if e.load_lm(&d.lm.join("bigram.sjlm")).is_err() {
-        eprintln!("pack_switch_bench: load_lm failed{}", e.predidx_error().map_or(String::new(), |why| format!(": {why}")));
+        let why = e.predidx_error().map(|w| w.to_string()).or_else(|| e.lmidx_error().map(|w| w.to_string()));
+        eprintln!("pack_switch_bench: load_lm failed{}", why.map_or(String::new(), |why| format!(": {why}")));
         std::process::exit(1);
     }
     predidx_seen(e);
@@ -69,10 +70,11 @@ static PREDIDX_SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 static CAPPED_SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Records the engine's `predidx_source` and `capped_source` for the rows; the first engine's also go to stderr (`predidx: source=mmap|text`,
-/// `capped: source=mmap|text`), like `source_line`.
+/// `capped: source=mmap|text`), like `source_line`, and with them `lmidx: source=mmap|text` (the model's word offsets and back-off weights,
+/// docs/spec/models.md §2.4: `mmap` with a `bigram.sjli` beside the model).
 fn predidx_seen(e: &Engine) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| eprintln!("predidx: source={}\ncapped: source={}", e.predidx_source(), e.capped_source()));
+    ONCE.call_once(|| eprintln!("predidx: source={}\ncapped: source={}\nlmidx: source={}", e.predidx_source(), e.capped_source(), e.lmidx_source()));
     PREDIDX_SEEN.fetch_or(if e.predidx_source() == "mmap" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     CAPPED_SEEN.fetch_or(if e.capped_source() == "mmap" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }

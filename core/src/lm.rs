@@ -3,6 +3,7 @@
 //! R2: errors carry no content; nothing here formats input text.
 
 use crate::learn::{context_key, fine_key, mid_key, is_single, newword_score, record_key, Learner, Level, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX};
+use crate::lmidx::{self, LmIdxError};
 use crate::trigram::{MapError, Mapped, MappedBytes, Tri, TriCtx, TriMemo};
 use crate::{Error, Lexicon, PER_KEY};
 use std::collections::{HashMap, HashSet};
@@ -107,6 +108,8 @@ pub enum LmError {
     KnSide,
     /// The trigram table (`trigram.sjt3`) exists but cannot be read, or does not match the model (docs/spec/decoder.md §3.4).
     TriTable,
+    /// The model's index file (`<model>.sjli`, docs/spec/models.md §2.4) is there (or was named) and fails this check of it.
+    Index(LmIdxError),
 }
 
 impl fmt::Display for LmError {
@@ -116,7 +119,58 @@ impl fmt::Display for LmError {
             LmError::Format => "bad language model file",
             LmError::KnSide => "unreadable or mismatching Kneser-Ney side file (kn.sjkn)",
             LmError::TriTable => "unreadable or mismatching trigram table (trigram.sjt3)",
+            LmError::Index(e) => return e.fmt(f),
         })
+    }
+}
+
+/// Where `Lm::load_indexed` takes the model's index from (docs/spec/models.md §2.4).
+pub enum LmIdxFrom<'a> {
+    /// The file beside the model with its name and the extension `sjli`, when there is one (no directory entry of that name: the two
+    /// tables are built on the heap, as without this option; a dangling link is a file that fails to open).
+    Beside,
+    /// This file, which must be there (the evaluation tools' `--lmidx-bin`).
+    File(&'a Path),
+    /// These bytes (the builder's own check of an image, the tests).
+    Image(Vec<u8>),
+}
+
+/// One of the two tables a parse of the model builds: on the heap, or read in place from the model's index file (`lmidx`), each element
+/// decoded little-endian where it is read (no `unsafe`, no reinterpreted slice; the file's bytes need no alignment). A lookup reads an
+/// element with `get`: a range past the file's end reads as zeros, which the parse rules out by comparing every element with the model.
+enum IdxTab<T> {
+    Heap(Vec<T>),
+    Mapped { img: Arc<MappedBytes>, off: usize },
+}
+
+impl IdxTab<u32> {
+    #[inline]
+    fn get(&self, i: usize) -> u32 {
+        match self {
+            IdxTab::Heap(v) => v[i],
+            IdxTab::Mapped { img, off } => crate::le32(img, off + 4 * i),
+        }
+    }
+}
+
+impl IdxTab<f64> {
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        match self {
+            IdxTab::Heap(v) => v[i],
+            IdxTab::Mapped { img, off } => f64::from_bits(crate::le64(img, off + 8 * i)),
+        }
+    }
+}
+
+impl<T> IdxTab<T> {
+    /// The table's heap bytes (`core_size` prints them): 0 when it is read from the index file.
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            IdxTab::Heap(v) => v.capacity() * std::mem::size_of::<T>(),
+            IdxTab::Mapped { .. } => 0,
+        }
     }
 }
 impl std::error::Error for LmError {}
@@ -180,14 +234,16 @@ pub struct Lm {
     v: usize,
     c: usize,
     e: usize,
-    voff: Vec<u32>,
+    /// Where each word's record starts in `raw` (V of them), then where the unigram counts start.
+    voff: IdxTab<u32>,
     uni_off: usize,
     ctx_id_off: usize,
     ctx_tot_off: usize,
     off_off: usize,
     nxt_off: usize,
     cnt_off: usize,
-    ctx_back: Vec<f64>,
+    /// The back-off weight of each context row.
+    ctx_back: IdxTab<f64>,
     /// S2k word-class term (classes.sjc); `None` only for the explicit class-less constructors.
     classes: Option<Classes>,
     /// SHA-256 (hex) of the model bytes, taken once in `parse`: classes.sjc and kn.sjkn are bound to it.
@@ -388,7 +444,7 @@ impl Lm {
 
     /// Cheap fingerprint of the loaded model (sizes of its tables), to tell two models apart.
     pub fn identity(&self) -> (u64, usize, usize) {
-        (self.n, self.voff.len(), self.e)
+        (self.n, self.v + 1, self.e)
     }
 
     #[cfg(test)]
@@ -400,7 +456,47 @@ impl Lm {
     /// back-off weights; and how many of those weights are NaN or infinite.
     #[cfg(test)]
     pub(crate) fn index_bytes(&self) -> ([(&'static str, usize); 2], usize) {
-        ([("voff", self.voff.capacity() * 4), ("ctx_back", self.ctx_back.capacity() * 8)], self.ctx_back.iter().filter(|b| !b.is_finite()).count())
+        ([("voff", self.voff.heap_bytes()), ("ctx_back", self.ctx_back.heap_bytes())], (0..self.c).filter(|&i| !self.ctx_back.get(i).is_finite()).count())
+    }
+
+    /// Where this model's word offsets and back-off weights are (docs/spec/models.md §2.4): `mmap` (read in place from a mapped
+    /// `<model>.sjli`) or `text` (built on the heap when the model was parsed).
+    pub fn index_source(&self) -> &'static str {
+        match &self.voff {
+            IdxTab::Mapped { img, .. } if matches!(**img, MappedBytes::Map(_)) => "mmap",
+            _ => "text",
+        }
+    }
+
+    /// Whether the two tables are read from index bytes (a mapped file or an image in memory) rather than built.
+    #[cfg(test)]
+    pub(crate) fn index_is_view(&self) -> bool {
+        matches!((&self.voff, &self.ctx_back), (IdxTab::Mapped { .. }, IdxTab::Mapped { .. }))
+    }
+
+    /// Whether `o`'s word offsets and back-off weights are this model's, element by element (the weights by their bits): the first difference.
+    #[cfg(test)]
+    pub(crate) fn index_same_as(&self, o: &Lm) -> Result<(), String> {
+        if (self.v, self.c) != (o.v, o.c) {
+            return Err("V or C".into());
+        }
+        if let Some(i) = (0..=self.v).find(|&i| self.voff.get(i) != o.voff.get(i)) {
+            return Err(format!("voff[{i}]"));
+        }
+        if let Some(i) = (0..self.c).find(|&i| self.ctx_back.get(i).to_bits() != o.ctx_back.get(i).to_bits()) {
+            return Err(format!("ctx_back[{i}]"));
+        }
+        Ok(())
+    }
+
+    /// The image of this model's index file (`lmidx::encode` of its two tables and the hash of its file).
+    pub(crate) fn index_image(&self) -> Vec<u8> {
+        let mut sha = [0u8; 32];
+        // `sha` is 64 hex digits, taken when the model was parsed.
+        for (i, pair) in self.sha.as_bytes().chunks_exact(2).take(32).enumerate() {
+            sha[i] = std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
+        }
+        lmidx::encode(&sha, (0..self.v + 1).map(|i| self.voff.get(i)), (0..self.c).map(|i| self.ctx_back.get(i)))
     }
 
     #[cfg(test)]
@@ -436,13 +532,44 @@ impl Lm {
     /// profile for the CLI, `&[Profile::Chat, Profile::Formal]` for the engine). For such a profile, a table file (`trigram.sjt3`
     /// formal, `trigram-chat.sjt3` chat) that exists (a dangling symlink included) but cannot be read or does not match the model is
     /// `TriTable`; no such path is off.
+    ///
+    /// The model's index file is never read here (`load_indexed` is the one entry that reads it): a `.sjli` beside the model plays no part.
     pub fn load_opts(path: &Path, classes: bool, kn: bool, tri: &[Profile]) -> Result<Lm, LmError> {
+        Lm::load_full(path, classes, kn, tri, None)
+    }
+
+    /// `load` for the engine's main model, with the word offsets and the back-off weights read in place from the model's index file
+    /// (`idx`; docs/spec/models.md §2.4) instead of built on the heap. The parse checks every element of the file against the model; a
+    /// file that fails anything is `LmError::Index(kind)`, never the heap tables instead.
+    pub fn load_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
+        Lm::load_full(path, true, true, &[Profile::Chat, Profile::Formal], Some(idx))
+    }
+
+    /// `load_indexed` of the model alone (no class file, no Kneser-Ney side file, no trigram table): what checks an index file.
+    pub(crate) fn load_plain_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
+        Lm::load_full(path, false, false, &[], Some(idx))
+    }
+
+    fn load_full(path: &Path, classes: bool, kn: bool, tri: &[Profile], idx: Option<LmIdxFrom<'_>>) -> Result<Lm, LmError> {
         let model = map_or_empty(path)?;
+        let idx = match idx {
+            None => None,
+            Some(LmIdxFrom::Image(b)) => Some(MappedBytes::Mem(b)),
+            Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64).map_err(LmError::Index)?),
+            Some(LmIdxFrom::Beside) => {
+                let side = path.with_extension(lmidx::EXT);
+                // `symlink_metadata`: only no entry at all means the heap tables (as for the lexicon file).
+                match std::fs::symlink_metadata(&side) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => Some(lmidx::open(&side, model.len() as u64).map_err(LmError::Index)?),
+                }
+            }
+        };
         let mut lm = if classes {
             let c = map_or_empty(&path.with_file_name("classes.sjc"))?;
-            Lm::parse_bytes_with_classes(model, c)?
+            Lm::parse_bytes_with_classes(model, c, idx)?
         } else {
-            Lm::parse_bytes(model)?
+            Lm::parse_bytes_idx(model, idx)?
         };
         if kn {
             if let Some(side) = beside(path, "kn.sjkn").map_err(|_| LmError::KnSide)? {
@@ -575,11 +702,11 @@ impl Lm {
 
     /// Model bytes plus classes.sjc bytes: magic, the model's SHA-256, the vocabulary size and the exact length must match.
     pub fn parse_with_classes(model: &[u8], classes: &[u8]) -> Result<Lm, LmError> {
-        Lm::parse_bytes_with_classes(MappedBytes::Mem(model.to_vec()), MappedBytes::Mem(classes.to_vec()))
+        Lm::parse_bytes_with_classes(MappedBytes::Mem(model.to_vec()), MappedBytes::Mem(classes.to_vec()), None)
     }
 
-    fn parse_bytes_with_classes(model: MappedBytes, classes: MappedBytes) -> Result<Lm, LmError> {
-        let mut lm = Lm::parse_bytes(model)?;
+    fn parse_bytes_with_classes(model: MappedBytes, classes: MappedBytes, idx: Option<MappedBytes>) -> Result<Lm, LmError> {
+        let mut lm = Lm::parse_bytes_idx(model, idx)?;
         let total_len = classes.len();
         let mut r = Rd(&classes);
         if r.take(8)? != CLASS_MAGIC {
@@ -626,8 +753,28 @@ impl Lm {
     }
 
     fn parse_bytes(raw: MappedBytes) -> Result<Lm, LmError> {
+        Lm::parse_bytes_idx(raw, None)
+    }
+
+    /// The model `model` with the index image `idx` (tests: the checks of `parse_bytes_idx` without files).
+    #[cfg(test)]
+    pub(crate) fn parse_indexed(model: &[u8], idx: &[u8]) -> Result<Lm, LmError> {
+        Lm::parse_bytes_idx(MappedBytes::Mem(model.to_vec()), Some(MappedBytes::Mem(idx.to_vec())))
+    }
+
+    /// `parse_bytes`, with the word offsets and the back-off weights read from the index bytes `idx` (docs/spec/models.md §2.4) when given,
+    /// instead of built. The walk is the same either way: every word's record and every context's entries are read and checked, and the
+    /// offset or weight computed for each is pushed (no `idx`) or compared with the file's (`idx`). The order of the file's checks, each
+    /// its own `LmIdxError`: (1) with the model's header read and its SHA-256 taken, the file's magic, version, model hash, V and the
+    /// word-offset section's place and length (`lmidx::check_head`); (2) each of the V + 1 offsets, all of them before a word is read
+    /// through the table; (3) with the model's context count read, C and the back-off section's place, length and padding, and the file's
+    /// end (`lmidx::check_back`); (4) each weight, by its bits. So the file only gives the two tables a place to live.
+    fn parse_bytes_idx(raw: MappedBytes, idx: Option<MappedBytes>) -> Result<Lm, LmError> {
         let total_len = raw.len();
-        let (v, n, eos_total, d, voff, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e) = {
+        let idx = idx.map(Arc::new);
+        // The model's SHA-256: taken before the file's first check when there is an index (so a file of another model is named as that), at the end otherwise.
+        let mut sha = None;
+        let (v, n, eos_total, d, voff, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, back_at) = {
             let mut r = Rd(&raw);
             if r.take(8)? != b"SJLM0001" {
                 return Err(LmError::Format);
@@ -641,22 +788,49 @@ impl Lm {
             if v.checked_mul(10).is_none_or(|min| min > r.0.len()) {
                 return Err(LmError::Format);
             }
-            let mut voff = Vec::with_capacity(v1);
-            for _ in 0..v {
-                let pos = total_len - r.0.len();
-                voff.push(u32::try_from(pos).map_err(|_| LmError::Format)?);
+            let voff_at = match &idx {
+                Some(x) => {
+                    let h = crate::eval::sha256(&raw);
+                    let at = lmidx::check_head(x, &h, v).map_err(LmError::Index)?;
+                    sha = Some(h);
+                    Some(at)
+                }
+                None => None,
+            };
+            let mut built = Vec::with_capacity(if idx.is_some() { 0 } else { v1 });
+            // Offset `i` is `pos`: pushed, or compared with the file's.
+            let mut offset = |i: usize, pos: usize| -> Result<(), LmError> {
+                let pos = u32::try_from(pos).map_err(|_| LmError::Format)?;
+                match (&idx, voff_at) {
+                    (Some(x), Some(at)) if crate::le32(x, at + 4 * i) != pos => return Err(LmError::Index(LmIdxError::Voff)),
+                    (Some(_), Some(_)) => {}
+                    _ => built.push(pos),
+                }
+                Ok(())
+            };
+            for i in 0..v {
+                offset(i, total_len - r.0.len())?;
                 let len = r.u16()? as usize;
                 let w = r.take(len)?;
                 std::str::from_utf8(w).map_err(|_| LmError::Format)?;
             }
             let uni_off = total_len - r.0.len();
-            voff.push(u32::try_from(uni_off).map_err(|_| LmError::Format)?);
-            let word = |i: usize| &raw[voff[i] as usize + 2..voff[i + 1] as usize];
+            offset(v, uni_off)?;
+            // All V + 1 offsets are the model's own from here on, whichever table holds them: `word` reads through it.
+            let voff = match (&idx, voff_at) {
+                (Some(x), Some(at)) => IdxTab::Mapped { img: x.clone(), off: at },
+                _ => IdxTab::Heap(built),
+            };
+            let word = |i: usize| &raw[voff.get(i) as usize + 2..voff.get(i + 1) as usize];
             if word(0) != b"<s>" || word(1) != b"</s>" || (3..v).any(|i| word(i - 1) >= word(i)) {
                 return Err(LmError::Format);
             }
             r.take(v.checked_mul(8).ok_or(LmError::Format)?)?;
             let c = r.u32()? as usize;
+            let back_at = match &idx {
+                Some(x) => Some(lmidx::check_back(x, v, c).map_err(LmError::Index)?),
+                None => None,
+            };
             let ctx_id_off = total_len - r.0.len();
             r.take(c.checked_mul(4).ok_or(LmError::Format)?)?;
             let ctx_tot_off = total_len - r.0.len();
@@ -672,7 +846,7 @@ impl Lm {
             if !r.0.is_empty() {
                 return Err(LmError::Format);
             }
-            (v, n, eos_total, d, voff, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e)
+            (v, n, eos_total, d, voff, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, back_at)
         };
         let mut lm = Lm {
             raw,
@@ -689,7 +863,7 @@ impl Lm {
             off_off,
             nxt_off,
             cnt_off,
-            ctx_back: Vec::new(),
+            ctx_back: IdxTab::Heap(Vec::new()),
             classes: None,
             sha: String::new(),
             kn: None,
@@ -700,7 +874,7 @@ impl Lm {
         if lm.off(0) != 0 || lm.off(c) as usize != e {
             return Err(LmError::Format);
         }
-        let mut ctx_back = Vec::with_capacity(c);
+        let mut ctx_back = Vec::with_capacity(if back_at.is_some() { 0 } else { c });
         for i in 0..c {
             let cid = lm.ctx_id(i);
             let tot = lm.ctx_tot(i);
@@ -718,10 +892,22 @@ impl Lm {
                 }
                 kept_sum += lm.cnt(j) as f64 - d;
             }
-            ctx_back.push(1.0 - kept_sum / (tot as f64));
+            let back = 1.0 - kept_sum / (tot as f64);
+            match (&idx, back_at) {
+                // By the bits: the weight a lookup reads is the one this parse computes, on every platform that builds and reads the file.
+                (Some(x), Some(at)) if crate::le64(x, at + 8 * i) != back.to_bits() => return Err(LmError::Index(LmIdxError::CtxBack)),
+                (Some(_), Some(_)) => {}
+                _ => ctx_back.push(back),
+            }
         }
-        lm.ctx_back = ctx_back;
-        lm.sha = crate::eval::sha256_hex(&lm.raw);
+        lm.ctx_back = match (idx, back_at) {
+            (Some(img), Some(off)) => IdxTab::Mapped { img, off },
+            _ => IdxTab::Heap(ctx_back),
+        };
+        lm.sha = match sha {
+            Some(h) => h.iter().map(|b| format!("{b:02x}")).collect(),
+            None => crate::eval::sha256_hex(&lm.raw),
+        };
         Ok(lm)
     }
 
@@ -762,7 +948,7 @@ impl Lm {
         let (mut lo, mut hi) = (2usize, self.v);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let word = &raw[self.voff[mid] as usize + 2..self.voff[mid + 1] as usize];
+            let word = &raw[self.voff.get(mid) as usize + 2..self.voff.get(mid + 1) as usize];
             match word.cmp(wb) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -778,7 +964,7 @@ impl Lm {
     /// marker, is looked up by `word_id` itself.
     pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
         let raw: &[u8] = &self.raw;
-        let word = |j: usize| &raw[self.voff[j] as usize + 2..self.voff[j + 1] as usize];
+        let word = |j: usize| &raw[self.voff.get(j) as usize + 2..self.voff.get(j + 1) as usize];
         let (mut j, mut top) = (2usize, &b""[..]);
         words
             .map(|w| {
@@ -848,9 +1034,9 @@ impl Lm {
                 let hi = le_u32(raw, self.off_off + 4 * (i + 1)) as usize;
                 let found = w.and_then(|w| LeU32Slice(&raw[self.nxt_off + 4 * lo..self.nxt_off + 4 * hi]).binary_search(&w).ok());
                 if let Some(k) = found.map(|j| le_u32(raw, self.cnt_off + 4 * (lo + j))).filter(|&k| k != 0) {
-                    return (k as f64 - self.d) / (le_u64(raw, self.ctx_tot_off + 8 * i) as f64) + self.ctx_back[i] * pb;
+                    return (k as f64 - self.d) / (le_u64(raw, self.ctx_tot_off + 8 * i) as f64) + self.ctx_back.get(i) * pb;
                 }
-                self.ctx_back[i]
+                self.ctx_back.get(i)
             }
         };
         if let (Some(c), Some(v), Some(w)) = (&self.classes, ctx.id, w) {
@@ -907,7 +1093,7 @@ impl Lm {
     pub(crate) fn plain_ctx(&self, ctx: Ctx) -> PlainCtx<'_> {
         let (back, tot) = match ctx.idx {
             None => (1.0, 0.0),
-            Some(i) => (self.ctx_back[i], le_u64(&self.raw, self.ctx_tot_off + 8 * i) as f64),
+            Some(i) => (self.ctx_back.get(i), le_u64(&self.raw, self.ctx_tot_off + 8 * i) as f64),
         };
         let cv = match (&self.classes, ctx.id) {
             (Some(c), Some(v)) => Some(c.cls(v as usize)).filter(|&cv| cv != NO_CLASS).map(|cv| cv as usize),
@@ -1029,7 +1215,7 @@ impl Lm {
             let k = usize::from(pc.tot != 0.0) * 2 + usize::from(pc.cv.is_some());
             if out[k].len() < per {
                 let raw: &[u8] = &self.raw;
-                out[k].push(String::from_utf8_lossy(&raw[self.voff[id] as usize + 2..self.voff[id + 1] as usize]).into_owned());
+                out[k].push(String::from_utf8_lossy(&raw[self.voff.get(id) as usize + 2..self.voff.get(id + 1) as usize]).into_owned());
             }
             if out.iter().all(|v| v.len() == per) {
                 break;

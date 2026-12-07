@@ -1116,6 +1116,8 @@ pub struct Engine {
     data_dir: Option<PathBuf>,
     /// Why the last `load_lm` refused the data folder's `predidx-core.sjpi` (`None`: it did not).
     predidx_error: Option<crate::predidx::PredidxError>,
+    /// Why the last `load_lm` refused the model's index file (`None`: it did not).
+    lmidx_error: Option<crate::lmidx::LmIdxError>,
     lm: Option<LmState>,
     profile: Profile,
     /// Whether the table applies (default on; `set_demote`).
@@ -1581,6 +1583,15 @@ pub fn set_predidx_bin(path: Option<PathBuf>) {
     *PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
+/// Evaluation only (`shanjie-eval --pred-row-dump --lmidx-bin`, `shanjie-replay --lmidx-bin`): the model index file (`.sjli`,
+/// docs/spec/models.md §2.4) every `load_lm` of this process maps instead of looking beside the model. `None`: the model's folder decides again.
+static LMIDX_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `LMIDX_BIN` (call it before `load_lm`), like `set_predidx_bin`.
+pub fn set_lmidx_bin(path: Option<PathBuf>) {
+    *LMIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
 /// The capped core of the always-on lexicon `core` (a lexicon without a layer) for the model `lm`, as `load_lm` gets it, the demote table
 /// `demote` resolved against it. With a `predidx-core.sjpi` in the data directory (or the `set_predidx_bin` file) the file is mapped and
 /// checked in full (`predidx::open`) and the capped core is the file's: its capped entries read in place, its part of the prediction index
@@ -1966,6 +1977,19 @@ impl Engine {
         self.predidx_error
     }
 
+    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read in place from
+    /// the model's mapped `.sjli`) or `text` (built on the heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
+    /// reports its source's. The evaluation CLI's `--pred-row-dump`, the replay and `pack_switch_bench` print it as `lmidx: source=…`; the
+    /// C ABI does not carry it.
+    pub fn lmidx_source(&self) -> &'static str {
+        self.lm.as_ref().map_or("text", |st| st.lm.index_source())
+    }
+
+    /// Why the last `load_lm` refused the model's index file (`.sjli`); `None` when it did not fail for that. For the tools' messages, like `predidx_error`.
+    pub fn lmidx_error(&self) -> Option<crate::lmidx::LmIdxError> {
+        self.lmidx_error
+    }
+
     /// The parts of this engine a new engine can reuse (docs/spec/c-abi.md §5.4): only `Arc`s are copied, nothing is read. `None` without a data
     /// folder or an n-gram model (nothing to share). Owns no user input (no left context, composition, learner or candidates).
     pub fn share(&self) -> Option<Shared> {
@@ -2021,6 +2045,7 @@ impl Engine {
             lex,
             data_dir: None,
             predidx_error: None,
+            lmidx_error: None,
             lm: None,
             profile: Profile::Chat,
             demote: true,
@@ -2892,7 +2917,17 @@ impl Engine {
         // The model is read first, then `install_lm` reads the small files; every failure is the same `LoadFailed` and the state is set at the end only.
         #[cfg(feature = "phase-timing")]
         crate::phase::lap_reset();
-        let lm = Lm::load(path).map_err(|_| EngineError::LoadFailed)?;
+        // The engine's main model is the one load that reads the model's index file (docs/spec/models.md §2.4): `<model>.sjli` beside it when
+        // there is one (or the `set_lmidx_bin` file), every element checked against the model; the word offsets and the back-off weights
+        // are then read in place. A file that fails a check fails the load (`lmidx_error` names it), never the heap tables instead.
+        self.lmidx_error = None;
+        let forced = LMIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let lm = Lm::load_indexed(path, forced.as_deref().map_or(crate::lm::LmIdxFrom::Beside, crate::lm::LmIdxFrom::File)).map_err(|e| {
+            if let crate::lm::LmError::Index(kind) = e {
+                self.lmidx_error = Some(kind);
+            }
+            EngineError::LoadFailed
+        })?;
         crate::lap!("lm_load");
         let r = self.install_lm(Arc::new(lm), None);
         crate::lap!("install_rest");
@@ -8004,7 +8039,7 @@ mod core_size {
                 println!("map3-size: {file} {name} {b} B {:.2} MiB heap", mib(b));
             }
             let sum = rows.iter().map(|r| r.1).sum::<usize>();
-            println!("map3-size: {file} voff+ctx_back {sum} B {:.2} MiB; ctx_back not finite {bad}", mib(sum));
+            println!("map3-size: {file} voff+ctx_back {sum} B {:.2} MiB on the heap (index source {}); ctx_back not finite {bad}", mib(sum), m.index_source());
             not_finite += bad;
             if file == "bigram.sjlm" {
                 both += sum;

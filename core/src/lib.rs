@@ -13,6 +13,7 @@ pub mod learn;
 pub mod learn_store;
 pub mod lexbin;
 pub mod lm;
+pub mod lmidx;
 pub mod mixed;
 mod mmap;
 #[cfg(feature = "phase-timing")]
