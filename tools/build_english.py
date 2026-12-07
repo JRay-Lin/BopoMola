@@ -800,9 +800,13 @@ def main(argv=None):
     nopred = read_nopredict(a.nopredict) if a.nopredict else set()
     if nopred:
         ext += f" | nopredict sha256={sha256_file(a.nopredict)} n={len(nopred)}"
-    text, k = build_text(c, lambda k: header(a, shas, k, ext), new, exclude, nopred)
+    try:
+        text, k = build_text(c, lambda k: header(a, shas, k, ext), new, exclude, nopred)
+    except ValueError as e:
+        sys.exit(f"STOP: {e}")
     if text is None:
-        sys.exit(f"STOP: still over {MAX_BYTES} bytes at k = {K_STEPS[-1]}")
+        last = max(k for k in K_STEPS if k <= NEW_COUNT) if new else K_STEPS[-1]
+        sys.exit(f"STOP: still over {MAX_BYTES} bytes at k = {last}" + (" (with added words only k <= NEW_COUNT is tried)" if new else ""))
     missing = sorted(w for w in nopred if f"\nE\t{w}\t" not in text)   # the header comes first, so every row follows a newline
     if missing:
         sys.exit(f"STOP: {len(missing)} nopredict words are no E row of the table: {missing[:10]}")
