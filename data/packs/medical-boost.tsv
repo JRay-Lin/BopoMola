@@ -9,7 +9,6 @@
 不寐	ㄅㄨˋ ㄇㄟˋ	base	domain 2 vs 1; X=布妹
 皮角	ㄆㄧˊ ㄐㄧㄠˇ	base	domain 3 vs 0; X=皮腳
 蒲公英根	ㄆㄨˊ ㄍㄨㄥ ㄧㄥ ㄍㄣ	base	domain 1 vs 0; X=蒲公英跟
-美利	ㄇㄟˇ ㄌㄧˋ	base	pin; X=美麗
 沒藥	ㄇㄟˊ ㄧㄠˋ	base	domain 271 vs 150; X=沒要
 木香	ㄇㄨˋ ㄒㄧㄤ	base	domain 9 vs 1; X=木箱
 肺循環	ㄈㄟˋ ㄒㄩㄣˊ ㄏㄨㄢˊ	base	domain 6 vs 0; X=費循環
@@ -19,7 +18,6 @@
 副睪	ㄈㄨˋ ㄍㄠ	base	domain 11 vs 4; X=附睪
 腹超	ㄈㄨˋ ㄔㄠ	base	domain 61 vs 10; X=復超
 代孕	ㄉㄞˋ ㄩㄣˋ	base	domain 17 vs 5; X=代運
-道喜	ㄉㄠˋ ㄒㄧˇ	base	pin; X=到洗
 痘疤	ㄉㄡˋ ㄅㄚ	base	domain 203 vs 1; X=豆吧
 竇炎	ㄉㄡˋ ㄧㄢˊ	base	domain 563 vs 0; X=鬥言
 登革	ㄉㄥ ㄍㄜˊ	base	domain 47 vs 0; X=登格
@@ -29,10 +27,8 @@
 體癬	ㄊㄧˇ ㄒㄧㄢˇ	base	domain 8 vs 3; X=體險
 天閹	ㄊㄧㄢ ㄧㄢ	base	wiki 16 vs 7; X=天煙
 瘧蚊	ㄋㄩㄝˋ ㄨㄣˊ	base	domain 2 vs 0; X=虐文
-樂得	ㄌㄜˋ ㄉㄜˊ	base	pin; X=勒德
 淚管	ㄌㄟˋ ㄍㄨㄢˇ	base	domain 26 vs 7; X=類管
 類癌	ㄌㄟˋ ㄧㄢˊ	base	domain 31 vs 1; X=類言
-立定	ㄌㄧˋ ㄉㄧㄥˋ	base	pin; X=利定
 革蘭氏陰性	ㄍㄜˊ ㄌㄢˊ ㄕˋ ㄧㄣ ㄒㄧㄥˋ	base	domain 6 vs 3; X=格蘭氏陰性
 膈神經	ㄍㄜˊ ㄕㄣˊ ㄐㄧㄥ	base	domain 1 vs 0; X=格神經
 骨裂	ㄍㄨˇ ㄌㄧㄝˋ	base	domain 55 vs 0; X=古列
@@ -56,7 +52,7 @@
 幻肢	ㄏㄨㄢˋ ㄓ	base	domain 1 vs 0; X=換隻
 混合痔	ㄏㄨㄣˋ ㄏㄜˊ ㄓˋ	base	domain 7 vs 0; X=混合制
 磺胺	ㄏㄨㄤˊ ㄢ	base	domain 39 vs 11; X=黃安
-肌鬆	ㄐㄧ ㄙㄨㄥ	base	pin; X=機松
+肌鬆	ㄐㄧ ㄙㄨㄥ	base	domain 31 vs 0; X=機松
 灸法	ㄐㄧㄡˇ ㄈㄚˇ	base	domain 5 vs 0; X=九法
 瞼板	ㄐㄧㄢˇ ㄅㄢˇ	base	domain 18 vs 0; X=剪版
 檢傷	ㄐㄧㄢˇ ㄕㄤ	base	domain 118 vs 2; X=減傷
@@ -77,7 +73,6 @@
 休克	ㄒㄧㄡ ㄎㄜˋ	base	domain 343 vs 164; X=修課
 腺癌	ㄒㄧㄢˋ ㄧㄢˊ	base	domain 1156 vs 0; X=現言
 心房	ㄒㄧㄣ ㄈㄤˊ	base	domain 102 vs 24; X=新房
-心律	ㄒㄧㄣ ㄌㄩˋ	base	pin; X=心率
 心肌	ㄒㄧㄣ ㄐㄧ	base	domain 587 vs 94; X=新機
 心超	ㄒㄧㄣ ㄔㄠ	base	pin; X=新鈔
 行血	ㄒㄧㄥˊ ㄒㄧㄝˇ	base	domain 45 vs 20; X=型血
@@ -105,14 +100,12 @@
 綬草	ㄕㄡˋ ㄘㄠˇ	base	wiki 76 vs 19; X=受草
 神經突	ㄕㄣˊ ㄐㄧㄥ ㄊㄨˊ	base	domain 7 vs 1; X=神經圖
 舒眠	ㄕㄨ ㄇㄧㄢˊ	base	domain 192 vs 1; X=梳棉
-舒憂	ㄕㄨ ㄧㄡ	base	pin; X=書優
 水飛	ㄕㄨㄟˇ ㄈㄟ	base	domain 103 vs 0; X=水妃
 軟便	ㄖㄨㄢˇ ㄅㄧㄢˋ	base	domain 179 vs 1; X=軟變
 紫癜	ㄗˇ ㄉㄧㄢˋ	base	domain 4 vs 0; X=紫電
-賜信	ㄘˋ ㄒㄧㄣˋ	base	pin; X=次信
 草果	ㄘㄠˇ ㄍㄨㄛˇ	base	domain 5 vs 0; X=草粿
 四價	ㄙˋ ㄐㄧㄚˋ	base	domain 16 vs 2; X=四架
-阿斯匹林	ㄚ ㄙ ㄆㄧ ㄌㄧㄣˊ	base	pin; X=阿司匹林
+阿斯匹林	ㄚ ㄙ ㄆㄧ ㄌㄧㄣˊ	base	domain 23 vs 18; X=阿司匹林
 噯氣	ㄞˋ ㄑㄧˋ	base	domain 18 vs 3; X=愛氣
 安得卡	ㄢ ㄉㄜˊ ㄎㄚˇ	base	pin; X=安德卡
 耳屏	ㄦˇ ㄆㄧㄥˊ	base	domain 2 vs 0; X=爾平
@@ -129,7 +122,6 @@
 藥單	ㄧㄠˋ ㄉㄢ	base	domain 560 vs 97; X=要單
 藥膏	ㄧㄠˋ ㄍㄠ	base	domain 1473 vs 299; X=要高
 藥學	ㄧㄠˋ ㄒㄩㄝˊ	base	domain 1877 vs 664; X=要學
-優閒	ㄧㄡ ㄒㄧㄢˊ	base	pin; X=悠閒
 眼癢	ㄧㄢˇ ㄧㄤˇ	base	domain 2 vs 0; X=演養
 陰莖根	ㄧㄣ ㄐㄧㄥ ㄍㄣ	base	domain 6 vs 0; X=陰莖跟
 氧療	ㄧㄤˇ ㄌㄧㄠˊ	base	domain 4 vs 1; X=養聊
@@ -140,5 +132,4 @@
 微整	ㄨㄟˊ ㄓㄥˇ	base	domain 284 vs 105; X=為整
 鬱病	ㄩˋ ㄅㄧㄥˋ	base	domain 8 vs 1; X=玉並
 鬱積	ㄩˋ ㄐㄧ	base	domain 10 vs 0; X=玉肌
-鬱金	ㄩˋ ㄐㄧㄣ	base	pin; X=浴巾
 閾限	ㄩˋ ㄒㄧㄢˋ	base	wiki 99 vs 26; X=預縣

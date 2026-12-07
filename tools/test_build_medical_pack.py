@@ -121,11 +121,12 @@ class Domain(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def run_domain(self, cands, call=None, cdom=None, wiki=None, x=None, c2dom=None, base_over=None, hard=frozenset(), packwords=frozenset(), classes=None, tag="medical",
-                   pins=frozenset(), collisions=(), exclude=frozenset(), dec=None, skip=frozenset(), readings_tsv=None, info=None):
+                   pins=frozenset(), collisions=(), exclude=frozenset(), dec=None, skip=frozenset(), readings_tsv=None, info=None, cand_words=frozenset()):
         """T.build_domain on small fixtures. cands: {word: source or set of sources}; call/cdom: {word: (articles, boards)}; x: {word or (word, reading): (chat X, formal first)}, default
         ('？' + word, '？' + word); c2dom: the second domain-tree counts (default 1 article for every X)."""
         cands = {w: ({v} if isinstance(v, str) else set(v)) for w, v in cands.items()}
         call, cdom, wiki, base_over, x = call or {}, cdom or {}, wiki or {}, base_over or {}, x or {}
+        pins = pins | cand_words                    # read_manual puts the candidate words among the pins
         new, _, lexrd, *_ = T.prepare_domain(tag, cands, call, cdom, wiki, base_over, hard, packwords, pins, M.fake_readings, readings_tsv, skip)
         table = [(w, r, *x.get((w, r), x.get(w, ("？" + w, "？" + w)))) for w, r in ((w, " ".join(s)) for w, s in T.domain_pairs(new, lexrd))]
         c2dom = dict({xc: (1, 1) for _, _, xc, _ in table}, **(c2dom or {}))
@@ -133,7 +134,7 @@ class Domain(unittest.TestCase):
             coll = os.path.join(d, f"{tag}-collisions.tsv")
             put(coll, "".join("\t".join(r) + "\n" for r in collisions))
             return T.build_domain(tag, cands, call, cdom, wiki, table, c2dom, dec or Dec(), base_over, hard, packwords, classes or {}, readings=M.fake_readings, collisions_tsv=coll,
-                                  readings_tsv=readings_tsv, sc=M.SC, info=info, exclude=exclude, pins=pins, boost_skip=skip)
+                                  readings_tsv=readings_tsv, sc=M.SC, info=info, exclude=exclude, pins=pins, boost_skip=skip, cand_words=cand_words)
 
     @staticmethod
     def adds(files, tag="medical"):
@@ -294,6 +295,59 @@ class Boost(Domain):
             T.build_domain("medical", {"心超": {"forum"}}, {}, {"心超": (8, 3)}, {}, [("心超", "別的 讀音", "新鈔", "新鈔")], {"新鈔": (1, 1)}, Dec(), self.BASE, frozenset(), frozenset(), {},
                            readings=M.fake_readings, collisions_tsv="/nonexistent", sc=M.SC)
         self.assertIn("run --emit-x again", str(e.exception))
+
+
+class Cands(Domain):
+    """docs/spec/lexicon-and-packs.md §10.2 第 6 點, MED-HOSP revision 5: a candidate word (`cand`) is admitted like a pin but only as a candidate."""
+    X = {"心測": ("新側", "新側")}
+    BASE = {"新側": frozenset({"z"}), "另一詞": frozenset({"q"})}
+
+    def rows(self, files, w):
+        return [l.split("\t") for l in files["medical-add.tsv"].splitlines() if l.split("\t")[1] == w]
+
+    def test_a_cand_needs_no_count_and_its_rows_are_demoted_by_bonus_and_new_behind_shipped(self):
+        info = {}
+        # 50 articles on the X would beat any count; the decoder here never puts the word over an existing one (a demoted row does not)
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "manual"}, x=self.X, c2dom={"新側": (50, 5)}, base_over=self.BASE, cand_words=frozenset({"心測"}), info=info)
+        self.assertEqual((self.adds(files), dropped, m["stages"]["candidate_words"], m["stages"]["pinned"]), ({"心測"}, [], 1, 0))
+        pin_files, *_ = self.run_domain({"心測": "manual"}, x=self.X, c2dom={"新側": (50, 5)}, base_over=self.BASE, pins=frozenset({"心測"}))
+        got, pinned = float(self.rows(files, "心測")[0][2]), float(self.rows(pin_files, "心測")[0][2])
+        self.assertAlmostEqual(pinned - got, T.BONUS + T.B.NEW_BEHIND_SHIPPED, places=6)
+        self.assertEqual(T.x_report_text(info["rec"]).split("\t")[3], "cand")
+        self.assertNotIn("心測", files["medical-protect.tsv"])                  # no protect row
+        self.assertEqual(m["protect_rows"], 0)
+
+    def test_a_cand_that_pushes_its_own_x_off_first_is_dropped_by_c(self):
+        files, m, col, dropped, unread, ldrop = self.run_domain({"心測": "manual"}, x=self.X, base_over=self.BASE, cand_words=frozenset({"心測"}),
+                                                                dec=Dec(off={("chat", "心測"): "新側"}))
+        self.assertEqual((self.adds(files), [(l[1], l[2], l[3]) for l in ldrop]), (set(), [("心測", "新側", "chat")]))
+
+    def test_a_cand_already_in_the_lexicon_gets_no_boost_row(self):
+        base = {"心超": frozenset({R1}), "新鈔": frozenset({R1})}
+        files, m, *_ = self.run_domain({"心超": "manual"}, x={"心超": ("新鈔", "新鈔")}, c2dom={"新鈔": (99, 9)}, base_over=base, cand_words=frozenset({"心超"}))
+        self.assertEqual((self.boosts(files), self.adds(files), m["boost_rows"]), (set(), set(), 0))
+
+    def test_a_cand_never_wins_a_same_reading_tie_over_an_existing_word_even_a_zero_count_pin(self):
+        one = M.fake_readings(["甲藥"])["甲藥"]
+        same = lambda ws: {w: one for w in ws}                                  # both words read the same
+        with mock.patch.object(M, "fake_readings", lambda ws: same(ws)):
+            files, m, col, dropped, *_ = self.run_domain({"甲藥": "manual", "乙藥": "manual"}, cdom={"甲藥": (99, 9)}, pins=frozenset({"乙藥"}), cand_words=frozenset({"甲藥"}))
+        self.assertEqual(self.adds(files), {"乙藥"})                               # the 0-count pin keeps the reading
+        self.assertEqual([(d[0], d[1], d[2]) for d in dropped], [("甲藥", "same_reading_base", "乙藥")])
+
+    def test_read_manual_takes_cand_and_manual_cands_lists_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.tsv")
+            put(p, "心測\t口語\tnote\tpin\n甲藥\t藥名\thosp\tcand\n體檢\t口語\n")
+            manual, pins, sha = T.read_manual(p, T.MEDICAL_CLASSES)
+            self.assertEqual((set(manual), pins, T.manual_cands(p)), ({"心測", "甲藥", "體檢"}, frozenset({"心測", "甲藥"}), frozenset({"甲藥"})))
+            put(p, "甲藥\t藥名\thosp\tcandidate\n")
+            with self.assertRaises(SystemExit):
+                T.read_manual(p, T.MEDICAL_CLASSES)
+
+    def test_pack_rows_without_demote_is_unchanged(self):
+        reading = {"甲藥": ["a", "b"]}
+        self.assertEqual(T.B.pack_rows(["甲藥"], reading, M.SC, tag="medical"), T.B.pack_rows(["甲藥"], reading, M.SC, tag="medical", demote={}))
 
 
 class Pins(Domain):
