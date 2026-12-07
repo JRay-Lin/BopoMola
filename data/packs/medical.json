@@ -25,7 +25,7 @@
   "口語": 52,
   "專有名詞": 799,
   "熱門": 6,
-  "藥名": 2399
+  "藥名": 2486
  },
  "classes_file": {
   "sha256": "18857f854c717770c3ef856bb545fcc401d22da7650049ad6012dad89e50f376",
@@ -101,9 +101,9 @@
  },
  "files": {
   "medical-add.tsv": {
-   "bytes": 214833,
-   "lines": 3129,
-   "sha256": "90986b726df0d4d5b82bd716e4259e5cfb87b6ccc8aa32060688db96b9d4e3a6"
+   "bytes": 219334,
+   "lines": 3216,
+   "sha256": "c358ef4ab825ebb84d4519bb0e8af1adbd45068710532cf580384928d5f71e12"
   },
   "medical-boost.tsv": {
    "bytes": 8085,
@@ -116,9 +116,9 @@
    "sha256": "45011db536110f290afedffd8cad18bbe8a354f51733d74444bf9c45ba643cd1"
   },
   "medical-sources.tsv": {
-   "bytes": 159591,
-   "lines": 3125,
-   "sha256": "928fbfd041ed0bffe8f8800abbe4607f68309536ddacacf0e79c365eed0d373f"
+   "bytes": 164098,
+   "lines": 3212,
+   "sha256": "f2db2ab2caf0125f5ef7cdaab9ed8a37f3eb20892b5d66218aa09e51c3708cca"
   }
  },
  "legal_names": {
@@ -133,6 +133,7 @@
   "sha256": "d7c7f4ff131874de0065eaf01a12f4499fb295b6a66a4dda3acd8c4d6e6459f5",
   "strings": 2207
  },
+ "manual_over_exclude": 93,
  "medical_x": {
   "medical-x-decode.tsv": "58383c5fa90f482b9af303e3e16789b2b28a46b252ac800e3e68bbacc19cff6c",
   "medical-x-strings.txt": "15ff5d0a4e1a8c87d290ac3bff1928a713e4d89c195911ede10eb56d21975912"
@@ -155,17 +156,17 @@
  "protect_rows": 12,
  "reading_paths": {
   "dictionary": 2,
-  "heteronym": 1674,
-  "single": 1448
+  "heteronym": 1713,
+  "single": 1496
  },
  "readings_overridden": 308,
- "rows": 3129,
+ "rows": 3216,
  "sources": {
-  "A": 984,
-  "manual": 2017,
-  "model": 343,
+  "A": 998,
+  "manual": 2104,
+  "model": 348,
   "naer": 82,
-  "tfda": 1948,
+  "tfda": 2035,
   "wiki": 133
  },
  "stages": {
@@ -183,12 +184,12 @@
   "dropped_boost_x_not_fewer_wiki": 14,
   "dropped_boost_x_other_pack": 9,
   "dropped_by_c_rule": 245,
-  "dropped_same_reading": 19,
-  "dropped_same_reading_base": 5,
+  "dropped_same_reading": 20,
+  "dropped_same_reading_base": 8,
   "dropped_x_not_fewer": 3233,
   "dropped_x_not_fewer_wiki": 127,
   "dropped_x_other_pack": 1,
-  "excluded_by_exclude": 24075,
+  "excluded_by_exclude": 23982,
   "excluded_by_medical_collisions_tsv": 12,
   "passed_all_tree": 80851,
   "passed_domain_tree": 92929,
@@ -209,7 +210,7 @@
   "wiki": 50
  },
  "unresolved_collision_readings": 0,
- "version": "90986b72",
+ "version": "c358ef4a",
  "wiki_counts": [
   {
    "candidates_sha256": "8ebe359c12217ac8f9fb922fc7240a404331f2a8a915ef9dea67cb864e67342f",
@@ -224,5 +225,5 @@
    "tool_commit": ""
   }
  ],
- "words": 3124
+ "words": 3211
 }

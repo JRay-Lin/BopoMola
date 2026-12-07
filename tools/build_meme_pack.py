@@ -1092,11 +1092,14 @@ def domain_main(a):
         sys.exit("--wiki-counts must be exactly two files: one for the candidates file, one for the X strings file (their candidates_sha256)")
     ex, ex_sha = read_exclude(a.exclude or os.path.join(PACKS, f"{tag}-exclude.tsv"), must_exist=bool(a.exclude))
     exp, exp_sha = read_exclude(a.exclude_private)
+    # The manual list is checked by hand (hospital drug names from licences): the public exclude list, made by the class review, does not take
+    # its words out; the private exclude list still does.
+    over = ex & set(manual)
     cls_file, cls_sha = read_classes(a.classes, classes) if a.classes else sys.exit(f"--pack {tag} needs --classes (字串<TAB>類別) in the final stage")
     cls_all = {**cls_file, **manual}
     info = {}
     files, manifest, col, dropped, unread, ldrop = build_domain(tag, cands, call, cdom, wiki, x_table, c2dom, dec, base_over, hard, packwords, cls_all, readings=B.make_readings,
-                                                                collisions_tsv=a.collisions, readings_tsv=a.readings, info=info, exclude=ex | exp, pins=pins, boost_skip=skip, cand_words=mcands)
+                                                                collisions_tsv=a.collisions, readings_tsv=a.readings, info=info, exclude=(ex - over) | exp, pins=pins, boost_skip=skip, cand_words=mcands)
     manifest.update(version=IT.sha256_text(files[f"{tag}-add.tsv"])[:8], candidate_files=cfiles, candidate_stats=cst,
                     counts_all={"candidates": dict(ha1, sha256=B.sha256_file(a.counts_all[0])), "x": dict(ha2, sha256=B.sha256_file(a.counts_all[1]))},
                     counts_domain={"candidates": dict(hd1, sha256=B.sha256_file(a.counts_domain[0])), "x": dict(hd2, sha256=B.sha256_file(a.counts_domain[1]))},
@@ -1107,6 +1110,8 @@ def domain_main(a):
                         ("legal_names", legal_sha, len(legal_names))):
         if sha:
             manifest[key] = {"sha256": sha, "strings": n}
+    if over:
+        manifest["manual_over_exclude"] = len(over)
     if pins - mcands:
         manifest["pinned"] = sorted(pins - mcands)
     if mcands:

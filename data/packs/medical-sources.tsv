@@ -61,11 +61,13 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 癌二期	專有名詞	A	182	29	116	9	heteronym	
 塗藥	口語	model	504	79	114	12	heteronym	
 制酸	專有名詞	A,tfda	237	49	112	10	single	
+思維佳	藥名	manual,tfda	119	5	111	1	heteronym	cand
 慢性病患	專有名詞	model	368	61	108	15	single	
 肩頸痠痛	專有名詞	model	661	86	106	15	single	
 癌指數	口語	A	143	24	105	6	heteronym	
 洢蓮絲	藥名	A	110	8	104	2	single	
 藥事服務費	專有名詞	A	117	16	103	6	heteronym	
+心全	藥名	manual,tfda	12346	132	101	16	single	cand
 微針電波	專有名詞	A	107	10	99	3	heteronym	
 凹疤	專有名詞	A	178	22	98	5	single	
 精靈針	專有名詞	A	102	7	97	3	single	
@@ -86,6 +88,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 飛蚊	專有名詞	model	651	81	86	9	single	
 癌思停	藥名	A,manual,model,tfda	93	10	85	5	heteronym	
 褐抑定	藥名	A	88	7	85	4	single	
+妙利	藥名	manual,tfda	409	70	83	8	single	cand
 童顏針	專有名詞	A,model	106	16	83	3	single	
 腸漏症	專有名詞	A	120	16	82	8	single	
 益力壯	藥名	A	122	17	81	6	single	
@@ -133,6 +136,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 健保核刪	口語	A	81	20	54	8	single	
 首利安	藥名	A,manual,tfda	55	5	54	4	single	
 胃乳	藥名	A,model,tfda	169	55	53	9	single	
+脈優	藥名	A,manual,model,tfda	142	44	52	9	heteronym	cand
 吉舒	藥名	manual,tfda	75	17	52	3	single	cand
 合利他命	藥名	model,tfda	439	50	51	10	single	
 便盆椅	專有名詞	A,model	118	19	50	4	heteronym	
@@ -246,6 +250,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 健保碼	專有名詞	A	32	9	30	7	single	
 蕾莎瓦	藥名	A,manual,model,tfda	32	6	30	4	heteronym	cand
 截瘤達	藥名	A,manual,tfda	30	2	30	2	single	
+速安	藥名	manual,tfda	1559	107	29	13	single	cand
 拇指外翻	專有名詞	model	443	47	29	7	single	
 立妥	藥名	A	56	23	29	6	single	
 甲狀腺乳突癌	專有名詞	A	38	6	29	2	heteronym	
@@ -260,6 +265,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 國考申覆	專有名詞	A	29	5	28	4	single	
 安寶	藥名	manual,tfda	3740	65	27	4	heteronym	cand
 背架	專有名詞	model	274	62	27	8	heteronym	
+日舒	藥名	manual,model,tfda	194	56	27	7	single	cand
 顧胃	口語	tfda	130	36	27	8	single	
 患側	專有名詞	A	62	23	27	9	heteronym	
 肺部結節	專有名詞	A	58	12	27	4	heteronym	
@@ -291,6 +297,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 止血棉條	專有名詞	A	28	4	26	2	heteronym	
 清腸準備	專有名詞	A	28	5	26	4	single	
 鼻咽內視鏡	專有名詞	A	28	10	26	8	heteronym	
+好復	藥名	manual,tfda	3756	119	25	10	heteronym	cand
 若元錠	藥名	model	253	40	25	7	heteronym	
 腎水腫	專有名詞	A,model	81	18	25	7	heteronym	
 節律器	專有名詞	A	80	35	25	9	single	
@@ -374,6 +381,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 尿糖	專有名詞	A,model	48	24	20	6	single	
 禁食禁水	口語	A	46	21	20	4	heteronym	
 藥杯	專有名詞	A	41	19	20	5	heteronym	
+舒腦	藥名	A,manual,tfda	39	11	20	3	single	cand
 冷凍溶脂	專有名詞	A,model	35	10	20	4	single	
 醫立妥	藥名	A,manual,tfda	26	6	20	3	single	
 肝膽內科	專有名詞	A	24	11	20	7	single	
@@ -392,13 +400,16 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 明倍適	藥名	A	26	8	19	3	single	
 蒸鼻器	專有名詞	A	26	9	19	2	single	
 鼻息肉手術	專有名詞	A	26	9	19	3	single	
+停敏	藥名	A,manual,tfda	25	9	19	5	single	cand
 微粒膠囊	藥名	A	24	8	19	4	single	
 大腸癌症	專有名詞	A	23	8	19	4	heteronym	
 原發癌	專有名詞	A	22	5	19	2	heteronym	
 巴瑞特食道	專有名詞	A	22	5	19	3	heteronym	
 單極電波	專有名詞	A	20	3	19	2	heteronym	
+止敏吐	藥名	A,manual,tfda	19	2	19	2	heteronym	cand
 爾必得舒	藥名	A,manual,model,tfda	19	3	19	3	heteronym	
 阿德比	藥名	manual,tfda	163	28	18	4	heteronym	cand
+解鬱	藥名	manual,tfda	123	47	18	6	heteronym	cand
 除痣	專有名詞	model	121	38	18	7	single	
 洗澡椅	專有名詞	model	83	21	18	4	heteronym	
 自體幹細胞	專有名詞	A	42	16	18	5	single	
@@ -415,7 +426,9 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 雷射光療	專有名詞	A	20	7	18	5	heteronym	
 麥得飲食	專有名詞	A	18	3	18	3	heteronym	
 舒解	藥名	manual,tfda	469	92	17	8	heteronym	cand
+可迅	藥名	manual,tfda	375	88	17	11	heteronym	cand
 瘦瘦筆	熱門	manual,model	245	25	17	8	single	pin
+痘膚潤	藥名	manual,tfda	109	18	17	4	single	cand
 自體移植	專有名詞	A	51	21	17	3	single	
 傷脾	專有名詞	A	50	21	17	4	single	
 肺部發炎	專有名詞	A	48	20	17	7	single	
@@ -435,6 +448,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 癌前期病變	專有名詞	A	18	3	17	2	heteronym	
 護研所	專有名詞	A	18	3	17	2	heteronym	
 鼻道成形術	專有名詞	A	18	3	17	2	single	
+得康	藥名	manual,tfda	1086	90	16	8	heteronym	cand
 愛克痰	藥名	manual,tfda	57	22	16	6	single	
 風池穴	專有名詞	A	50	24	16	7	heteronym	
 餵藥器	專有名詞	A	49	16	16	3	heteronym	
@@ -446,6 +460,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 便不成形	口語	A	24	11	16	7	heteronym	
 頭頸部癌	專有名詞	A	24	11	16	5	heteronym	
 肺熱	專有名詞	A	21	9	16	4	single	
+舒胃	藥名	A,manual,tfda	21	10	16	5	single	cand
 自動包藥機	專有名詞	A	20	7	16	5	heteronym	
 吸必擴	藥名	A,model	19	9	16	7	single	
 肝血管瘤	專有名詞	A,model	19	7	16	4	heteronym	
@@ -458,6 +473,8 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 鼻閥	專有名詞	A	16	3	16	3	single	
 如視	藥名	manual,tfda	308	73	15	8	single	cand
 吉胃福適	藥名	tfda	220	58	15	6	single	
+威智	藥名	manual,model,tfda	146	34	15	5	single	cand
+瑞丹	藥名	manual,tfda	74	24	15	3	single	cand
 灸療	專有名詞	A	50	29	15	7	single	
 抽羊水	專有名詞	A	46	12	15	3	heteronym	
 利撒爾	藥名	tfda	42	16	15	4	heteronym	
@@ -485,6 +502,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 舒敏逸	藥名	A	15	2	15	2	single	
 補骨針	藥名	A	15	2	15	2	heteronym	
 循利寧	藥名	tfda	604	80	14	5	single	
+非炎	藥名	manual,tfda	68	28	14	6	single	cand
 二氮平	藥名	tfda	62	18	14	5	single	
 重粒子	專有名詞	A,model	43	14	14	3	heteronym	
 毛囊發炎	專有名詞	A	41	22	14	6	single	
@@ -535,6 +553,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 龍膽瀉肝湯	藥名	A,model	19	10	13	7	heteronym	
 威克倦	藥名	A,manual,model,tfda	18	9	13	4	single	
 安莫西林	藥名	A,manual,model,tfda	18	9	13	6	heteronym	
+息痛佳音	藥名	A,manual,tfda	17	6	13	4	single	cand
 庫魯化	藥名	A,manual,model,tfda	16	6	13	3	heteronym	cand
 抗荷爾蒙藥	藥名	A,model	16	5	13	2	heteronym	
 濕敷療法	專有名詞	A	16	6	13	4	heteronym	
@@ -588,10 +607,13 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 雙極電波	專有名詞	A	12	2	12	2	heteronym	
 友復	藥名	manual,tfda	1234	74	11	3	single	cand
 去敏	藥名	manual,tfda	235	54	11	5	single	cand
+利甲	藥名	manual,tfda	152	36	11	5	single	cand
+淚然	藥名	manual,tfda	123	43	11	6	single	cand
 低醣飲食	專有名詞	model	112	25	11	5	heteronym	
 痠痛藥膏	藥名	model	108	44	11	5	heteronym	
 痠痛藥布	藥名	model	58	34	11	6	heteronym	
 舌板	專有名詞	naer	53	26	11	6	single	
+緩憂	藥名	A,manual,tfda	36	17	11	5	single	cand
 大蒜精	藥名	A	35	17	11	5	heteronym	
 低鉀	專有名詞	A	30	20	11	6	single	
 奶薊	藥名	A	30	15	11	3	heteronym	
@@ -610,6 +632,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 腺癌三期	專有名詞	A	20	10	11	4	heteronym	
 膚寧	藥名	A	20	7	11	2	single	
 黏多醣	專有名詞	A	20	11	11	4	heteronym	
+可立舒	藥名	manual,tfda	19	9	11	3	heteronym	cand
 復邁	藥名	A,manual,tfda	19	10	11	5	single	
 疲憊症	專有名詞	A	18	6	11	3	single	
 保麗娜液	藥名	A	17	9	11	3	heteronym	
@@ -623,9 +646,12 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 倍克脂	藥名	A,manual,tfda	14	3	11	2	single	
 逆流性食道炎	專有名詞	A	14	6	11	4	heteronym	
 梵帝雅	藥名	A	13	7	11	5	single	
+樂途達	藥名	manual,tfda	13	3	11	1	heteronym	cand
 艾斯美特	藥名	manual,tfda	13	7	11	5	heteronym	cand
 鋅酵母	藥名	A	13	4	11	2	single	
+心律整	藥名	A,manual,tfda	11	4	11	4	single	cand
 鱗屑	專有名詞	A	11	6	11	6	heteronym	
+鐵補	藥名	manual,tfda	392	61	10	3	single	cand
 發病危	口語	model	105	36	10	5	single	
 蓄膿	專有名詞	model	84	25	10	2	single	
 六味地黃丸	藥名	model,naer,wiki	56	22	10	5	heteronym	
@@ -638,6 +664,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 插氣管	專有名詞	A	27	18	10	8	single	
 遲發性異動症	專有名詞	A	26	4	10	2	single	
 辛溫	專有名詞	A	25	12	10	7	single	
+憂停	藥名	manual,tfda	24	13	10	3	single	cand
 紅外線熱敷	專有名詞	A	24	15	10	4	heteronym	
 脹氣感	專有名詞	A	24	14	10	5	single	
 頸椎過直	專有名詞	A	24	9	10	2	heteronym	
@@ -660,6 +687,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 腓神經	專有名詞	A	15	6	10	3	single	
 醫令系統	專有名詞	A	15	6	10	2	single	
 攢竹	專有名詞	A	14	8	10	4	heteronym	
+牟靜	藥名	A,manual,tfda	14	6	10	3	single	cand
 葡萄糖錠	藥名	A	14	6	10	2	single	
 上腹不適	專有名詞	A	13	9	10	7	heteronym	
 彌可保	藥名	A,tfda	13	6	10	3	heteronym	
@@ -686,6 +714,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 抗組織胺劑	藥名	A	10	5	10	5	single	
 瘜肉症	專有名詞	A	10	4	10	4	single	
 癌骨瓦	藥名	manual,tfda	10	1	10	1	heteronym	cand
+臟得樂	藥名	A,manual,tfda	10	5	10	5	heteronym	cand
 心測	口語	manual,model	1232	102	9	4	single	pin
 柔拍	藥名	manual,tfda	85	28	9	4	single	cand
 胰妥讚	藥名	manual,model,tfda	46	15	9	3	single	
@@ -711,11 +740,13 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 腺癌初期	專有名詞	A	18	8	9	3	heteronym	
 舌下含片	藥名	A,model	18	8	9	5	heteronym	
 止喘	口語	A,tfda	17	9	9	4	single	
+鼻福	藥名	A,manual,tfda	17	11	9	4	single	cand
 中風徵兆	專有名詞	A	16	10	9	3	heteronym	
 正子斷層掃描	專有名詞	A,model	16	7	9	3	heteronym	
 輸液套	專有名詞	A,model	16	9	9	5	heteronym	
 青黛膏	藥名	A	16	5	9	2	single	
 非何杰金氏淋巴瘤	專有名詞	model	15	6	9	2	heteronym	
+力清之	藥名	manual,tfda	14	5	9	4	single	cand
 血管型失智症	專有名詞	A	14	10	9	6	heteronym	
 利甲康	藥名	A	13	6	9	4	single	
 美得眠	藥名	A,manual,tfda	13	6	9	3	heteronym	
@@ -751,8 +782,10 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 信樂	藥名	manual,tfda	1325	79	8	4	heteronym	cand
 骨板	專有名詞	model	955	49	8	4	heteronym	
 腿後肌	專有名詞	model	430	23	8	4	single	
+康膚	藥名	manual,tfda	374	65	8	6	single	cand
 伏冒熱飲	藥名	model	110	38	8	5	heteronym	
 採血針	專有名詞	model	32	21	8	6	heteronym	
+速入眠	藥名	manual,tfda	32	18	8	4	single	cand
 瑞倍適	藥名	manual,tfda	31	15	8	4	single	
 腰背肌	專有名詞	A,naer	25	12	8	5	heteronym	
 產程遲滯	專有名詞	A	23	7	8	3	single	
@@ -792,6 +825,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 乳癌零期	專有名詞	A	10	4	8	2	heteronym	
 取栓術	專有名詞	A	10	4	8	3	single	
 噴立停	藥名	A,tfda	10	6	8	4	single	
+大塚安立復	藥名	manual,tfda	10	3	8	1	heteronym	cand
 巴瑞特氏食道	專有名詞	A,model	10	6	8	4	heteronym	
 微細血管	專有名詞	A	10	7	8	6	heteronym	
 耳鼻喉頭頸部	專有名詞	A	10	4	8	2	heteronym	
@@ -811,6 +845,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 超音波溶脂	專有名詞	A	9	4	8	3	heteronym	
 酷塑	專有名詞	A,model	9	3	8	2	single	
 降脂藥	藥名	A	9	4	8	3	heteronym	
+可易適泡沫	藥名	manual,tfda	8	4	8	4	heteronym	cand
 吸收止血棉	專有名詞	A	8	2	8	2	heteronym	
 善思達	藥名	A	8	2	8	2	heteronym	
 摩舒胃清	藥名	A,manual,tfda	8	2	8	2	single	
@@ -824,7 +859,11 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 針劑化療	專有名詞	A	8	2	8	2	heteronym	
 骨鬆藥物	藥名	A	8	5	8	5	heteronym	
 黃烷醇	藥名	A	8	4	8	4	single	
+麗露	藥名	manual,tfda	1741	79	7	4	heteronym	cand
 檢疫期	專有名詞	naer	357	36	7	3	heteronym	
+泰嘉	藥名	manual,tfda	57	16	7	2	single	cand
+益康	藥名	manual,tfda	56	25	7	4	single	cand
+骨穩	藥名	manual,model,tfda	56	22	7	4	heteronym	cand
 胰島素針	專有名詞	model	41	18	7	3	single	
 腔室症候群	專有名詞	wiki	38	16	7	4	single	
 適尿通	藥名	manual,tfda	34	14	7	2	single	
@@ -846,6 +885,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 重症醫學部	專有名詞	A	18	10	7	4	heteronym	
 高頻熱凝	專有名詞	A	18	9	7	2	single	
 抽血健檢	專有名詞	A	17	11	7	5	heteronym	
+理脂	藥名	A,manual,tfda	17	10	7	5	single	cand
 人工腎	專有名詞	wiki	16	8	7	4	single	
 撒樂	藥名	A,tfda	16	9	7	3	heteronym	
 白痰	專有名詞	A	16	12	7	5	heteronym	
@@ -896,6 +936,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 乾癬症	專有名詞	A	9	6	7	4	heteronym	
 偽膜	專有名詞	A	9	6	7	4	heteronym	
 半乳寡糖	藥名	A	9	4	7	3	single	
+吐寧	藥名	A,manual,tfda	9	8	7	6	heteronym	cand
 妥富腦	藥名	manual,tfda	9	4	7	2	single	
 威立鋒	藥名	A	9	3	7	2	single	
 擅立	藥名	A	9	4	7	3	single	
@@ -939,8 +980,10 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 惠立妥	藥名	A,manual,model,tfda	7	4	7	4	single	
 易舒錠	藥名	A	7	3	7	3	single	
 法瑪鎮	藥名	manual,tfda	7	2	7	2	heteronym	
+當眠多	藥名	manual,tfda	7	2	7	2	heteronym	cand
 筆型胰島素	專有名詞	A	7	6	7	6	single	
 糖漿劑	藥名	A	7	2	7	2	heteronym	
+脈泰克	藥名	manual,tfda	7	5	7	5	heteronym	cand
 腸化生	專有名詞	A	7	5	7	5	heteronym	
 薑烯酚	藥名	A	7	2	7	2	single	
 賀疾妥	藥名	manual,tfda	7	1	7	1	single	cand
@@ -948,6 +991,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 輸注速率	專有名詞	A,wiki	7	3	7	3	heteronym	
 達來	藥名	manual,tfda	2791	106	6	3	heteronym	cand
 利壓	藥名	manual,tfda	697	94	6	5	single	cand
+通舒	藥名	manual,tfda	99	38	6	5	single	cand
 香港腳藥膏	藥名	tfda	32	14	6	1	heteronym	
 阿茲海默氏症	專有名詞	model	28	20	6	5	heteronym	
 多囊腎	專有名詞	model	23	13	6	4	heteronym	
@@ -971,6 +1015,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 螯合鎂	藥名	A	13	6	6	3	single	
 百抑潰	藥名	A,model	12	7	6	3	heteronym	
 結核感染	專有名詞	A	12	9	6	5	heteronym	
+益腹寧	藥名	manual,tfda	11	5	6	1	single	cand
 福避痛	藥名	A,manual,tfda	11	6	6	4	single	
 胃腸內科	專有名詞	A	11	10	6	5	single	
 骨肉癌	專有名詞	A	11	7	6	3	heteronym	
@@ -1016,6 +1061,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 紅癬	專有名詞	A	7	5	6	4	heteronym	
 腓腸神經	專有名詞	A	7	3	6	2	single	
 腸溶衣	藥名	A	7	3	6	2	heteronym	
+舒眠諾思	藥名	manual,tfda	7	3	6	2	heteronym	cand
 良性腺瘤	專有名詞	A	7	4	6	3	single	
 虛痰	專有名詞	A	7	3	6	2	single	
 表飛鳴樂散	藥名	A	7	3	6	2	heteronym	
@@ -1046,10 +1092,13 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 尼古清	藥名	tfda	34	17	5	3	single	
 路易氏體失智症	專有名詞	model,wiki	31	15	5	4	heteronym	
 雙相情緒障礙	專有名詞	model	26	11	5	1	heteronym	
+膚麗	藥名	manual,tfda	23	7	5	1	heteronym	cand
 五合一疫苗	藥名	manual	22	11	5	2	single	cand
 心血管內科	專有名詞	wiki	22	13	5	3	heteronym	
 克補鋅	藥名	model	21	10	5	2	single	
 心室中膈缺損	專有名詞	model	20	14	5	3	heteronym	
+柔潔	藥名	manual,tfda	20	9	5	2	single	cand
+灼膚星	藥名	manual,tfda	19	9	5	3	single	cand
 腎移植手術	專有名詞	A	16	5	5	2	single	
 中醫骨傷科	專有名詞	A	15	8	5	3	heteronym	
 垂體瘤	專有名詞	wiki	15	10	5	3	single	
@@ -1095,15 +1144,18 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 兒童內科	專有名詞	A	8	7	5	4	heteronym	
 單純疱疹	專有名詞	A,model,wiki	8	5	5	3	heteronym	
 子宮內膜異位瘤	專有名詞	wiki	8	7	5	4	heteronym	
+摩舒益多	藥名	manual,tfda	8	4	5	2	heteronym	cand
 氣管狹窄	專有名詞	A	8	5	5	3	heteronym	
 腎切除	專有名詞	A	8	5	5	2	heteronym	
 膽管結石	專有名詞	A	8	5	5	2	heteronym	
+鈣穩	藥名	A,manual,model,tfda	8	4	5	2	single	cand
 保骼麗	藥名	A,manual,model,tfda	7	5	5	3	heteronym	
 可樂必妥	藥名	manual,model,tfda	7	6	5	4	heteronym	cand
 富帝芬	藥名	A,manual,tfda	7	5	5	3	single	
 急性咽喉炎	專有名詞	A	7	4	5	2	heteronym	
 杞菊地黃丸	藥名	model,naer	7	6	5	4	heteronym	
 核醫部	專有名詞	A	7	5	5	3	single	
+樂癒痔	藥名	manual,tfda	7	4	5	3	heteronym	cand
 生殖器疱疹	專有名詞	model,wiki	7	4	5	2	single	
 癌胚抗原	專有名詞	model,wiki	7	4	5	2	heteronym	
 福祿安	藥名	A,manual,tfda	7	4	5	2	single	cand
@@ -1121,9 +1173,11 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 咳寧	藥名	A,model,tfda	6	3	5	2	heteronym	
 妥寧	藥名	manual,tfda	6	4	5	3	single	cand
 微晶纖維素	藥名	A	6	3	5	2	single	
+心利正	藥名	manual,tfda	6	4	5	3	heteronym	cand
 急尿感	專有名詞	A	6	4	5	3	single	
 急性濕疹	專有名詞	A	6	3	5	2	single	
 恢甲清	藥名	A	6	3	5	2	single	
+息咳	藥名	manual,tfda	6	3	5	2	heteronym	cand
 新陳代謝內科	專有名詞	A	6	3	5	2	heteronym	
 柔速瑞	藥名	manual,model,tfda	6	4	5	3	single	
 橙皮素	藥名	A	6	3	5	2	single	
@@ -1152,6 +1206,8 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 優足達	藥名	manual,tfda	5	3	5	3	heteronym	cand
 克廷膚	藥名	tfda	5	2	5	2	single	
 動脈栓塞術	專有名詞	A	5	4	5	4	heteronym	
+可化凝	藥名	manual,tfda	5	5	5	5	heteronym	cand
+喜洛緩釋微粒	藥名	manual,tfda	5	2	5	2	single	cand
 多寧錠	藥名	A	5	2	5	2	heteronym	
 奇應丸	藥名	A	5	3	5	3	heteronym	
 尼古丁戒菸藥	藥名	A	5	3	5	3	heteronym	
@@ -1166,6 +1222,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 瑪爾胰	藥名	A,manual,tfda	5	3	5	3	single	
 甲鈷胺	藥名	A,tfda,wiki	5	3	5	3	heteronym	
 癒吐寧	藥名	A,manual,tfda	5	5	5	5	heteronym	
+益可寧	藥名	manual,tfda	5	4	5	4	heteronym	cand
 眼用製劑	藥名	A	5	2	5	2	single	
 繼發感染	專有名詞	A	5	3	5	3	single	
 肝切片檢查	專有名詞	A	5	3	5	3	heteronym	
@@ -1177,8 +1234,12 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 蘆薈素	藥名	A	5	3	5	3	single	
 賜腦清	藥名	manual,tfda	5	1	5	1	heteronym	cand
 鋅軟膏	藥名	A	5	4	5	4	single	
+頓安膚	藥名	manual,tfda	5	2	5	2	single	cand
 驅之敏	藥名	A,tfda	5	2	5	2	single	
 鼻咽腫瘤	專有名詞	A	5	3	5	3	heteronym	
+東健	藥名	manual,tfda	2128	61	4	3	single	cand
+信華	藥名	manual,tfda	1216	77	4	3	heteronym	cand
+和寧	藥名	manual,tfda	874	68	4	4	heteronym	cand
 治則	專有名詞	naer	315	58	4	4	single	
 驗便	口語	model	190	62	4	4	heteronym	
 若寧	藥名	manual,tfda	111	34	4	2	heteronym	cand
@@ -1187,12 +1248,14 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 新冠藥	口語	model	74	13	4	2	heteronym	
 毒血症	專有名詞	model	66	19	4	4	heteronym	
 安可坦	藥名	manual,tfda	56	3	4	1	heteronym	cand
+樂眠	藥名	manual,tfda	50	18	4	3	heteronym	cand
 戒必適	藥名	manual,tfda	48	15	4	2	single	
 斯斯感冒	藥名	tfda	45	26	4	3	single	
 安心平	藥名	manual,tfda	41	27	4	2	single	cand
 雷射除痣	專有名詞	model	29	14	4	3	heteronym	
 胎盤早期剝離	專有名詞	model,wiki	26	10	4	2	heteronym	
 雙相情緒障礙症	專有名詞	model	21	8	4	1	heteronym	
+骨力強	藥名	manual,tfda	21	3	4	2	heteronym	cand
 普拿疼伏冒	藥名	tfda	20	11	4	2	single	
 近視控制	專有名詞	model	19	13	4	4	single	
 插鼻管	口語	model	18	12	4	2	single	
@@ -1201,8 +1264,10 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 金匱腎氣丸	藥名	model	17	6	4	3	single	
 痰止	藥名	manual,tfda	16	10	4	3	single	cand
 色素痣	專有名詞	model	13	7	4	3	single	
+喜癒痔	藥名	manual,tfda	12	8	4	3	single	cand
 陪病證	專有名詞	model	12	9	4	4	single	
 克氏症	專有名詞	model	11	6	4	2	heteronym	
+利癌	藥名	manual,tfda	11	6	4	1	heteronym	cand
 得百利寧	藥名	manual,tfda	11	8	4	3	heteronym	cand
 腦下垂體瘤	專有名詞	model	11	8	4	3	heteronym	
 腺病毒感染	專有名詞	model,wiki	11	9	4	4	single	
@@ -1243,7 +1308,10 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 脫蒙治	藥名	manual	4	3	4	3	single	cand
 艾斯美特延釋	藥名	manual	4	1	4	1	heteronym	cand
 降保適	藥名	manual,tfda	4	1	4	1	heteronym	cand
+活甲	藥名	manual,tfda	2381	36	3	2	single	cand
 思敏	藥名	manual,tfda	640	71	3	3	heteronym	cand
+律平	藥名	manual,tfda	637	84	3	3	single	cand
+安壓	藥名	manual,tfda	358	58	3	3	single	cand
 筋傷	專有名詞	naer	223	33	3	2	single	
 速備	藥名	manual,tfda	159	46	3	3	single	cand
 辣椒膏	藥名	tfda	138	38	3	3	single	
@@ -1268,6 +1336,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 庫欣氏症候群	專有名詞	model	11	7	3	3	heteronym	
 止膿敏	藥名	manual,tfda	11	6	3	2	single	
 傳染性軟疣	專有名詞	model	10	4	3	3	heteronym	
+膚肯	藥名	manual,tfda	10	9	3	2	single	cand
 安普諾維	藥名	manual,tfda	9	4	3	3	single	cand
 懷特血寶	藥名	manual,tfda	8	5	3	2	heteronym	cand
 瑰樂平	藥名	manual,tfda	8	3	3	1	heteronym	cand
@@ -1326,8 +1395,11 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 解麻	藥名	manual,tfda	314	69	2	2	heteronym	cand
 達珂	藥名	manual,tfda	245	9	2	1	single	cand
 順通	藥名	manual,tfda	224	69	2	2	single	cand
+雅若	藥名	manual,tfda	118	20	2	1	heteronym	cand
 維健	藥名	manual,tfda	111	25	2	2	single	cand
+思麗安	藥名	manual,tfda	78	12	2	1	heteronym	cand
 速淨	藥名	manual,tfda	77	28	2	2	single	cand
+諾壓	藥名	manual,tfda	58	26	2	1	single	cand
 蜘蛛網膜下腔出血	專有名詞	model	30	11	2	2	heteronym	
 火邪	專有名詞	naer	28	12	2	2	single	
 扁平疣	專有名詞	model	27	12	2	2	heteronym	
@@ -1337,6 +1409,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 治善	藥名	manual,tfda	23	12	2	1	single	cand
 斯斯感冒膠囊	藥名	model	22	16	2	2	single	
 甘草止咳水	藥名	manual,tfda	22	13	2	1	heteronym	cand
+林格氏	藥名	manual,tfda	18	12	2	2	heteronym	cand
 林格氏液	藥名	wiki	16	12	2	2	heteronym	
 叢發性頭痛	專有名詞	model	15	7	2	2	heteronym	
 德利能	藥名	manual,tfda	15	6	2	1	single	
@@ -1345,7 +1418,10 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 皮下氣腫	專有名詞	wiki	13	11	2	1	heteronym	
 衰弱症	專有名詞	model	12	11	2	2	heteronym	
 乳酸林格氏液	藥名	wiki	11	9	2	2	heteronym	
+樂孕	藥名	manual,tfda	11	8	2	1	heteronym	cand
+舒穩	藥名	manual,tfda	11	6	2	1	single	cand
 骨軟骨炎	專有名詞	wiki	11	7	2	1	heteronym	
+必瑞	藥名	manual,tfda	10	7	2	1	single	cand
 複方甘草	藥名	tfda	10	9	2	2	single	
 杏化潤愛麗霜	藥名	manual,tfda	9	3	2	2	heteronym	cand
 冠欣	藥名	manual,tfda	8	7	2	1	heteronym	cand
@@ -1367,7 +1443,6 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 佩你安	藥名	manual,tfda	3	2	2	1	single	cand
 克多炎	藥名	manual,tfda	3	3	2	2	heteronym	cand
 加斯克兒	藥名	manual,tfda	3	3	2	2	heteronym	cand
-可利舒	藥名	manual,tfda	3	3	2	2	heteronym	cand
 安心平腸溶微粒	藥名	manual,tfda	3	2	2	1	single	cand
 怡妥	藥名	manual,tfda	3	2	2	1	single	cand
 恩排糖	藥名	manual,model,tfda	3	2	2	1	single	cand
@@ -1443,6 +1518,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 易靜	藥名	manual,tfda	157	50	1	1	single	cand
 亡陰	專有名詞	naer	139	26	1	1	heteronym	
 和解法	專有名詞	naer	138	50	1	1	heteronym	
+喜普	藥名	manual,tfda	132	29	1	1	single	cand
 類克	藥名	manual,tfda	99	28	1	1	single	cand
 速必一	藥名	manual,tfda	94	9	1	1	single	cand
 火病	專有名詞	wiki	74	25	1	1	single	
@@ -1450,6 +1526,8 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 聲帶結節	專有名詞	model	43	11	1	1	heteronym	
 扭挫傷	專有名詞	model	32	7	1	1	single	
 施舒	藥名	manual,tfda	30	14	1	1	single	cand
+欣坦	藥名	manual,tfda	28	11	1	1	single	cand
+得保命	藥名	manual,tfda	25	12	1	1	heteronym	cand
 甘露飲	藥名	model	25	12	1	1	heteronym	
 拾憶	藥名	manual,tfda	22	9	1	1	heteronym	cand
 飲證	專有名詞	naer	21	16	1	1	heteronym	
@@ -1459,7 +1537,9 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 落建生髮	藥名	manual,tfda	19	10	1	1	heteronym	
 頸肩背	專有名詞	tfda	18	14	1	1	heteronym	
 尿道下裂	專有名詞	wiki	16	7	1	1	heteronym	
+心安寧	藥名	manual,tfda	16	10	1	1	single	cand
 撕脫性骨折	專有名詞	wiki	16	7	1	1	heteronym	
+可樂平	藥名	manual,tfda	15	11	1	1	heteronym	cand
 胃腸錠	藥名	model	15	7	1	1	single	
 胃達樂	藥名	tfda	15	7	1	1	heteronym	
 烏雞白鳳丸	藥名	naer	14	8	1	1	heteronym	
@@ -1701,19 +1781,23 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 黴克頓	藥名	manual,tfda	1	1	1	1	single	cand
 黴可舒	藥名	manual,tfda	1	1	1	1	heteronym	cand
 黴星平	藥名	manual,tfda	1	1	1	1	single	cand
+期樂	藥名	manual,tfda	1141	88	0	0	heteronym	cand
 優心	藥名	manual,tfda	967	31	0	0	single	cand
 柏那	藥名	manual,tfda	373	52	0	0	heteronym	cand
 世優	藥名	manual,tfda	292	49	0	0	single	cand
 譜排	藥名	manual,tfda	237	55	0	0	single	cand
 愛治	藥名	manual,tfda	212	45	0	0	single	cand
 喜華	藥名	manual,tfda	195	37	0	0	heteronym	cand
+艾拉特	藥名	manual,tfda	150	9	0	0	heteronym	cand
 優福	藥名	manual,tfda	143	23	0	0	single	cand
 無秘	藥名	manual,tfda	125	43	0	0	single	cand
+速立康	藥名	manual,tfda	99	18	0	0	single	cand
 康停	藥名	manual,tfda	86	18	0	0	single	cand
 移安	藥名	manual,tfda	85	27	0	0	single	cand
 柏萊	藥名	manual,tfda	83	25	0	0	single	cand
 剛挺	藥名	manual,tfda	82	35	0	0	single	cand
 淨核	藥名	manual,tfda	74	11	0	0	single	cand
+腦寶	藥名	manual,tfda	63	22	0	0	heteronym	cand
 平痛	藥名	manual,tfda	51	23	0	0	single	cand
 欣泰	藥名	manual,tfda	50	15	0	0	single	cand
 談舒	藥名	manual,tfda	48	22	0	0	single	cand
@@ -1732,9 +1816,11 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 世伏	藥名	manual,tfda	29	9	0	0	single	cand
 欣保	藥名	manual,tfda	26	11	0	0	single	cand
 寧痛	藥名	manual,tfda	25	17	0	0	single	cand
+邁坦	藥名	manual,tfda	25	12	0	0	single	cand
 開口器	專有名詞	wiki	23	12	0	0	single	
 鈣先	藥名	manual,tfda	22	8	0	0	single	cand
 美必定	藥名	manual,tfda	21	11	0	0	single	cand
+艾波利	藥名	manual,tfda	21	7	0	0	heteronym	cand
 富適	藥名	manual,tfda	20	12	0	0	single	cand
 特蒂樂	藥名	manual,tfda	20	4	0	0	heteronym	cand
 癲狂病	專有名詞	naer	20	3	0	0	single	
@@ -1750,6 +1836,7 @@ word	class	sources	all_articles	all_boards	domain_articles	domain_boards	reading
 秘福	藥名	manual,tfda	12	11	0	0	single	cand
 蒂膚麗	藥名	manual,tfda	12	5	0	0	heteronym	cand
 電凝	專有名詞	wiki	12	6	0	0	single	
+特莫斯	藥名	manual,tfda	11	7	0	0	single	cand
 美芬太	藥名	manual,tfda	11	4	0	0	heteronym	cand
 百合病	專有名詞	naer	10	6	0	0	single	
 著色性乾皮症	專有名詞	wiki	10	4	0	0	heteronym	

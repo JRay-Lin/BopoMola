@@ -803,7 +803,7 @@ class DomainPipeline(unittest.TestCase):
         t = self.tmp.name
         put(self.cand, self.CAND + "多餘詞\tforum\n私人詞\tforum\n大陸詞\tforum\n法規詞\tforum\n")
         put(self.classes, self.CLASSES + "多餘詞\t熱門\n私人詞\t熱門\n")
-        put(os.path.join(t, "ex.tsv"), "多餘詞\t樣板\n")
+        put(os.path.join(t, "ex.tsv"), "多餘詞\t樣板\n心測\t片段\n")                     # 心測 is a manual word: the public list does not take it out
         priv = os.path.join(t, "private-dir-x.tsv")
         put(priv, "私人詞\t某網站\n")
         put(os.path.join(t, "mainland.tsv"), "大陸詞\n")
@@ -821,7 +821,8 @@ class DomainPipeline(unittest.TestCase):
         text = get(os.path.join(self.out, "medical.json"))
         m = json.loads(text)
         self.assertEqual((m["exclude"], m["exclude_private"]["strings"], m["candidate_stats"]["dropped_mainland"], m["candidate_stats"]["dropped_legal_names"]),
-                         ({"sha256": B.sha256_file(os.path.join(t, "ex.tsv")), "strings": 1}, 1, 1, 1))
+                         ({"sha256": B.sha256_file(os.path.join(t, "ex.tsv")), "strings": 2}, 1, 1, 1))
+        self.assertEqual(m["manual_over_exclude"], 1)
         for needle in ("private-dir-x", "某網站", "私人詞", self.tmp.name):
             self.assertNotIn(needle, text)
 
