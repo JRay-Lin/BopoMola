@@ -114,7 +114,7 @@ def main():
         press(ic, "2")
         press(ic, "Return")
         got = "".join(commits)
-        check("pick 2 then Enter commits the second candidate", shown[1] in got, repr((shown[1], got)))
+        check("pick 2 then Enter commits the second candidate", got == shown[1], repr((shown[1], got)))
     press(ic, "Escape")
     commits.clear()
 

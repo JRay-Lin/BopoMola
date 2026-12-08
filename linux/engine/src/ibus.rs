@@ -8,8 +8,7 @@
 use crate::engine::{self, Answer, LearnAuth};
 use crate::profile::{AppIdentity, ClientPolicy};
 use crate::rerank::Owner;
-use bopomola_engine::{ibus_types as t, keys};
-use shanjie_win_proto::settings::Settings;
+use bopomola_engine::{config, ibus_types as t, keys};
 use shanjie_win_proto::Out;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,12 +22,6 @@ const ENGINE_NAME: &str = "bopomola";
 /// All IBus input contexts share one connection id; each engine object is one context (`Owner.ctx`).
 const CONN: u64 = 1;
 static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
-
-/// Linux settings for this slice: Mac rules (key_scheme 0) with the McBopomofo punctuation layout (LINUX-C1 §2.2 item 6);
-/// `engine::load_with_settings` adds the Linux punctuation table (the Windows one). The settings file arrives in a later slice.
-fn settings() -> Settings {
-    Settings { key_scheme: 0, punct_layout: 1, ..Settings::default() }
-}
 
 /// The folder holding `data/` (lexicon, packs, lm): `BOPOMOLA_DATA` for development, else the installed `/usr/share/bopomola`.
 fn data_root() -> PathBuf {
@@ -58,7 +51,9 @@ pub fn run() {
     };
     // Models load off the bus thread: until `engine::ready()`, keys pass through to the app (the host's NotReady).
     std::thread::spawn(|| {
-        let s = settings();
+        // Read once (LINUX-C1 §2.2 item 5): Mac rules with the McBopomofo punctuation layout unless the file says otherwise;
+        // `engine::load_with_settings` adds the Linux punctuation table (the Windows one).
+        let s = config::load();
         let dir = data_root();
         let Some(e) = engine::load_with_settings(&dir, &s) else {
             eprintln!("bopomola-engine: model load failed");
