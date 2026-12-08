@@ -55,7 +55,7 @@
   - `SHANJIE_UPDATE_TEST_FEED` 與 `SHANJIE_UPDATE_TEST_KEY`：成對才有效，本機專用（`CI` 有設就拒絕）。feed 只收 `https://` 或 `http://127.0.0.1[:埠]/`（Sparkle 拒絕 `file://`；App Transport Security 不擋連 127.0.0.1 的 http，不需要任何例外）；測試公鑰不得等於正式公鑰。
 - 資料夾名稱、`CFBundleDisplayName`、`zh-Hant`／`en` 的 `InfoPlist.strings` 與模式名稱依 §1.2 的表；`CFBundleDisplayName` 必須等於資料夾名稱（不含 `.app`）。
 - 只有正式 ID 的組建放 `Contents/Resources/container-migration.plist`，內容恰好是 `Move = [${ApplicationSupport}/shanjie]`。其他 ID 不放：沒有清單時系統不搬資料（CI 逐次斷言這個推論，§10.2），所以開發版與拋棄式組建不會帶走真正的學習資料。偏好設定不寫進清單，系統自己搬（同一個 CI 測試斷言）。新詞學習存在同一個 `learning.tsv`，跟著資料夾搬。
-- 輸入法本體是 agent app（`LSUIElement`），`LSMinimumSystemVersion` 26.0，單一輸入模式。
+- 輸入法本體是 agent app（`LSUIElement`），`LSMinimumSystemVersion` 14.0，單一輸入模式。
 
 ### 2.2 Info.plist 的 Sparkle 與組建類型鍵
 
@@ -210,7 +210,7 @@ Sparkle 對不是主 bundle 的 host，用 host 的 bundle ID 開一個 user def
 | 位置 | `<輸入法>.app/Contents/Helpers/善解更新.app`，跟輸入法一起簽章、公證、安裝、更新 |
 | bundle ID | `<輸入法 ID>.updater` |
 | 名稱、圖示 | `善解更新`；`AppIcon.icns`（更新期間 Dock 的圖示） |
-| 一般 App | 不設 `LSUIElement`（更新期間 Dock 會短暫出現圖示）；啟用策略 `.regular`；`LSMinimumSystemVersion` 26.0 |
+| 一般 App | 不設 `LSUIElement`（更新期間 Dock 會短暫出現圖示）；啟用策略 `.regular`；`LSMinimumSystemVersion` 14.0 |
 | 沙盒與 entitlements | 都沒有；release 版是 hardened runtime |
 | Info.plist 的 Sparkle 鍵 | 沒有（見 §2.4）；Sparkle 的公鑰與簽章要求取自 host 的 Info.plist |
 | 參數與輸入 | 不讀命令列參數、環境變數、URL、剪貼簿或任何 IPC；實作一個什麼都不做的 `application(_:open:)`，避免 AppKit 對送來的檔名跳「無法打開」的警告 |
@@ -274,7 +274,7 @@ host 是善解更新往上三層的 bundle（`<host>/Contents/Helpers/善解更�
 
 ### 5.1 產物
 
-- `安裝善解輸入法.app`：bundle ID `com.nyanako.shanjie.installer`（刻意不用輸入法 ID 當開頭，免得 LaunchServices 與模式 ID 的查詢混在一起）；一般 GUI App（沒有 `LSUIElement`）；`LSMinimumSystemVersion` 26.0；arm64；hardened runtime；**沒有 entitlements**；`CFBundleShortVersionString` 與 `CFBundleVersion` 都是建置時的 `SHANJIE_VERSION`。
+- `安裝善解輸入法.app`：bundle ID `com.nyanako.shanjie.installer`（刻意不用輸入法 ID 當開頭，免得 LaunchServices 與模式 ID 的查詢混在一起）；一般 GUI App（沒有 `LSUIElement`）；`LSMinimumSystemVersion` 14.0；arm64；hardened runtime；**沒有 entitlements**；`CFBundleShortVersionString` 與 `CFBundleVersion` 都是建置時的 `SHANJIE_VERSION`。
 - 內容：`Contents/MacOS/shanjie-installer`；`Contents/Resources/bopomola-<版本>-macos.zip`（Release 的同名附件原檔，已簽章、公證、staple，逐位元組相同）；`install-ime.sh`（repo 的 `scripts/install-ime.sh` 原樣複製）；`LICENSES/`（`LICENSE`、`McBopomofo-MIT.txt`、`data.md`）；`Assets.car` 與 `AppIcon.icns`（和輸入法同一個圖示，Info.plist 的 `CFBundleIconName`、`CFBundleIconFile` 是 `AppIcon`）；`zh-Hant.lproj`、`en.lproj` 的顯示名稱。
 - `Resources/` 裡**不放展開的 .app**：展開的輸入法放在那裡，可能被 LaunchServices 登記成同一個 bundle ID 的第二份，codesign 也只把它當資源。
 - 介面字串寫在程式裡（`L(zh, en)`），第一個偏好語言以 `zh-Hant`、`zh-TW`、`zh-HK`、`zh-MO` 開頭用繁體中文，否則英文。
@@ -284,7 +284,7 @@ host 是善解更新往上三層的 bundle（`<host>/Contents/Helpers/善解更�
 
 - `scripts/build-installer.sh <輸出資料夾> [bopomola-<版本>-macos.zip]`：輸出資料夾必須是 repo 內的相對路徑；`SHANJIE_VERSION`（`MAJOR.MINOR.PATCH`）必填（版本規則只在 `build-app.sh`，由呼叫端傳入）；給了 zip 就複製進 `Resources/` 並 ad-hoc 簽章（hardened runtime、沒有 entitlements、不加 `--deep`），zip 檔名必須是 `bopomola-<版本>-macos.zip`（安裝程式用自己的版本找 zip）；沒給 zip 就輸出未簽章骨架（release 的 build 工作用，zip 由 sign 工作放入）。
 - **root 階段接受的版本編進執行檔**：用 `-Xlinker -sectcreate __TEXT __shanjie_ver <檔>` 連結進 `__TEXT,__shanjie_ver`（檔名帶版本，建置前先刪舊執行檔，免得重用別的版本的連結結果）。`scripts/installer-version.sh <執行檔>` 用 `segedit -extract` 讀出（只讀檔，不執行；沒有該 section 時什麼都不印）。建置腳本與 `check-installer.sh` 都斷言它等於安裝程式的版本。
-- `scripts/check-installer.sh [安裝程式] [輸入法 zip]`（只讀，不啟動安裝程式）斷言：執行檔在；bundle ID；`LSMinimumSystemVersion` 26.0；沒有 `LSUIElement`；執行檔內的版本等於 `CFBundleShortVersionString`；`Resources/bopomola-<版本>-macos.zip` 在且與輸入法 zip `cmp` 相同；`Resources/` 只允許這一個 `.zip` 檔；`Resources/` 沒有任何 `.app`；`install-ime.sh` 與 repo 的逐位元組相同；授權檔、App 圖示與兩個 Info.plist 鍵；沒有 entitlements；flags 含 `runtime`；`codesign --verify --strict --deep` 通過。
+- `scripts/check-installer.sh [安裝程式] [輸入法 zip]`（只讀，不啟動安裝程式）斷言：執行檔在；bundle ID；`LSMinimumSystemVersion` 14.0；沒有 `LSUIElement`；執行檔內的版本等於 `CFBundleShortVersionString`；`Resources/bopomola-<版本>-macos.zip` 在且與輸入法 zip `cmp` 相同；`Resources/` 只允許這一個 `.zip` 檔；`Resources/` 沒有任何 `.app`；`install-ime.sh` 與 repo 的逐位元組相同；授權檔、App 圖示與兩個 Info.plist 鍵；沒有 entitlements；flags 含 `runtime`；`codesign --verify --strict --deep` 通過。
 
 ### 5.3 兩個選項與決策表
 

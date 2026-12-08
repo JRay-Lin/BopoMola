@@ -8,7 +8,7 @@
 
 ### 1.1 SwiftPM 目標
 
-Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 26.0）。
+Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 14.0）。
 
 | 目標 | 種類 | 內容 |
 |---|---|---|
@@ -42,7 +42,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 2
 | `CFBundleName`／`CFBundleDisplayName` | 英文名／中文名（§1.3） |
 | `CFBundleDevelopmentRegion` | `en` |
 | `CFBundleIconFile`、`CFBundleIconName` | 都是 `AppIcon` |
-| `LSMinimumSystemVersion` | 26.0 |
+| `LSMinimumSystemVersion` | 14.0 |
 | `LSUIElement`、`LSHasLocalizedDisplayName` | true |
 | `InputMethodConnectionName` | `${BUNDLE_ID}_Connection`（等於 mach-register 例外） |
 | `InputMethodServerControllerClass`、`InputMethodServerDelegateClass` | `ShanjieInputController` |
@@ -79,7 +79,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 2
 - 朱紅 `#B83A2E`（`srgb:0.72157,0.22745,0.18039`）的 `automatic-gradient` 底，淺色與深色外觀相同；圓角框與「解」是兩層白色的玻璃圖層，系統畫出來是透著朱紅的乳白。
 - 原始檔 `packaging/AppIcon.icon/`（`icon.json`、`Assets/frame.svg`、`Assets/glyph.svg`）。參數：字那一組 `glass`、`lighting individual`、陰影 `layer-color` 0.6、`specular`、透光 0.5；框那一組 `glass`、陰影 `neutral` 0.4、`specular`、透光 0.5。這些是挑樣稿選的值，不是 Icon Composer 的預設。
 - 「解」是 Noto Serif CJK TC Black 的字形外框轉成的 SVG 路徑，App 與 CI 都不需要字型檔。`scripts/make-app-icon.swift <字型檔> <輸出資料夾>` 重新產生兩個 SVG，只接受 SHA-256 與字型名稱都符合的那個檔（上游改版不會讓字形悄悄改變）。幾何是具名常數：畫布 1024、框 696 pt 方形、圓角 120、線寬 22、字 560 pt，整體再放大 1.10。字型授權為 OFL，圖示用字形外框不受 OFL 約束，仍在 `LICENSES/data.md` 註明出處。
-- 建置：`build-app.sh` 與 `build-installer.sh` 都呼叫 `scripts/compile-app-icon.sh <絕對路徑的 Resources>`：`xcrun actool … --app-icon AppIcon --platform macosx --minimum-deployment-target 26.0` 把 `.icon` 編成 `Assets.car` 與 `AppIcon.icns`。`--app-icon` 和 `.icon` 資料夾名不符時 actool 結束碼 0 卻什麼都不寫，所以編完會確認兩個檔存在且不是空的。每次編出的 `Assets.car` 位元組不同（`AppIcon.icns` 相同）。
+- 建置：`build-app.sh` 與 `build-installer.sh` 都呼叫 `scripts/compile-app-icon.sh <絕對路徑的 Resources>`：`xcrun actool … --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0` 把 `.icon` 編成 `Assets.car` 與 `AppIcon.icns`。`--app-icon` 和 `.icon` 資料夾名不符時 actool 結束碼 0 卻什麼都不寫，所以編完會確認兩個檔存在且不是空的。每次編出的 `Assets.car` 位元組不同（`AppIcon.icns` 相同）。
 - 檢查：`check-app.sh`、`check-installer.sh` 確認兩個檔存在，且 `CFBundleIconName`、`CFBundleIconFile` 都是 `AppIcon`。
 
 ## 2. 行程、引擎與組字擁有者
@@ -226,7 +226,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ## 7. 輸入選單
 
-`IMKInputController.menu()` 每次呼叫都重建 `NSMenu`；項目由 `Session.menu`（`ShanjieKit`，`MenuEntry` 陣列）產生，App 只把它轉成 `NSMenuItem`：一般項目是 `NSMenuItem(title:action:keyEquivalent:)`，小標題是 `NSMenuItem.sectionHeader(title:)`，分隔線是 `NSMenuItem.separator()`（都是系統原生元件；`sectionHeader` 從 macOS 14 起有，App 最低 macOS 26）。每個動作有**獨立的 selector**（IMK 呼叫時 `sender` 不一定是 `NSMenuItem`，也不看 `sender`）；沒有動作或 `enabled == false` 的項目不設 action，所以選單把它畫成反灰，勾選狀態照顯示。
+`IMKInputController.menu()` 每次呼叫都重建 `NSMenu`；項目由 `Session.menu`（`ShanjieKit`，`MenuEntry` 陣列）產生，App 只把它轉成 `NSMenuItem`：一般項目是 `NSMenuItem(title:action:keyEquivalent:)`，小標題是 `NSMenuItem.sectionHeader(title:)`，分隔線是 `NSMenuItem.separator()`（都是系統原生元件；`sectionHeader` 從 macOS 14 起有，App 最低 macOS 14）。每個動作有**獨立的 selector**（IMK 呼叫時 `sender` 不一定是 `NSMenuItem`，也不看 `sender`）；沒有動作或 `enabled == false` 的項目不設 action，所以選單把它畫成反灰，勾選狀態照顯示。
 
 項目依序（括號是出現條件）：
 
