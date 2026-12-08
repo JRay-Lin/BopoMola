@@ -9,7 +9,7 @@ permissions:
 
 env:
   SHANJIE_BUILD_ID: ${{ github.sha }}
-  SHANJIE_VERSION: '0.0.2'
+  SHANJIE_VERSION: '0.0.3'
 
 jobs:
   core:
@@ -48,8 +48,21 @@ jobs:
         env:
           BUNDLE_ID: com.nyanako.inputmethod.shanjie.dev
         run: |
-          scripts/build-app.sh
-          EXPECTED_BUNDLE_ID="$BUNDLE_ID" scripts/check-app.sh "build/善解（開發版）.app"
+          run_checked() {
+            local log
+            log=$(mktemp)
+            if "$@" > "$log" 2>&1; then
+              cat "$log"
+            else
+              cat "$log"
+              tail -n 20 "$log" | while IFS= read -r line; do
+                printf '::error::%s\n' "${line//%/%25}"
+              done
+              return 1
+            fi
+          }
+          run_checked scripts/build-app.sh
+          EXPECTED_BUNDLE_ID="$BUNDLE_ID" run_checked scripts/check-app.sh "build/善解（開發版）.app"
       - name: Archive app and checksum
         run: |
           mkdir release
@@ -91,6 +104,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          Start-Transcript -Path "$env:RUNNER_TEMP/fork-build.log" | Out-Null
           $arch = $env:BUILD_ARCH
           $stage = 'build/win/stage'
           $msi = Join-Path $stage "bopomola-fork-$arch.msi"
@@ -106,6 +120,16 @@ jobs:
             $name = Split-Path -Leaf $file
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+          }
+      - name: Summarize Windows build errors
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP/fork-build.log"
+          if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 30 | ForEach-Object {
+              Write-Output ('::error::' + $_.Replace('%', '%25'))
+            }
           }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
