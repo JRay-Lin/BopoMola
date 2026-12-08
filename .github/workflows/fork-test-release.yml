@@ -1,0 +1,139 @@
+name: Fork test release
+
+on:
+  push:
+    tags: ['fork-test-*']
+
+permissions:
+  contents: read
+
+env:
+  SHANJIE_BUILD_ID: ${{ github.sha }}
+  SHANJIE_VERSION: '0.0.1'
+
+jobs:
+  core:
+    if: github.repository == 'JRay-Lin/BopoMola'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.97.1
+      - name: Fetch verified language models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REPOSITORY=Nanako0129/BopoMola bash scripts/fetch-models.sh
+      - run: cargo test --release --locked -p core --test engine_predict inline_prediction
+      - run: cargo test --release --locked -p core --lib following_tests
+
+  macos:
+    needs: core
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.97.1
+      - name: Fetch verified language models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REPOSITORY=Nanako0129/BopoMola bash scripts/fetch-models.sh
+      - name: Build and verify development app
+        env:
+          BUNDLE_ID: com.jraylin.bopomola.dev
+        run: |
+          scripts/build-app.sh
+          EXPECTED_BUNDLE_ID="$BUNDLE_ID" scripts/check-app.sh "build/善解（開發版）.app"
+      - name: Archive app and checksum
+        run: |
+          mkdir release
+          ditto -c -k --keepParent "build/善解（開發版）.app" release/bopomola-fork-macos.zip
+          cd release
+          shasum -a 256 bopomola-fork-macos.zip > bopomola-fork-macos.zip.sha256
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fork-macos
+          path: release/
+          if-no-files-found: error
+
+  windows:
+    needs: core
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.97.1
+      - if: matrix.arch == 'arm64'
+        run: rustup target add aarch64-pc-windows-msvc
+      - name: Fetch verified language models
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REPOSITORY=Nanako0129/BopoMola bash scripts/fetch-models.sh
+      - name: Build and verify Windows installers
+        shell: pwsh
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arch = $env:BUILD_ARCH
+          $stage = 'build/win/stage'
+          $msi = Join-Path $stage "bopomola-fork-$arch.msi"
+          $setup = Join-Path $stage "bopomola-fork-$arch-setup.exe"
+          ./scripts/windows/build-msi.ps1 binaries -Arch $arch -Out $stage
+          ./scripts/windows/build-msi.ps1 msi -Arch $arch -Bin "$stage/bin" -WinuiPayload "$stage/winui" -Out $msi
+          ./scripts/windows/check-msi.ps1 -Arch $arch -Msi $msi
+          ./scripts/windows/build-msi.ps1 setup -Arch $arch -Msi $msi -Out $setup
+          ./scripts/windows/check-setup.ps1 -Arch $arch -Setup $setup -Msi $msi -ExpectedVersion $env:SHANJIE_VERSION
+          New-Item -ItemType Directory release | Out-Null
+          foreach ($file in @($msi, $setup)) {
+            Copy-Item -LiteralPath $file -Destination release
+            $name = Split-Path -Leaf $file
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name" | Set-Content -Encoding ascii "release/$name.sha256"
+          }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fork-windows-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: fork-*
+          merge-multiple: true
+          path: release
+      - name: Verify assets and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          for asset in bopomola-fork-macos.zip bopomola-fork-{x64,arm64}{.msi,-setup.exe}; do
+            test -s "$asset"
+            sha256sum --check "$asset.sha256"
+          done
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --prerelease --latest=false --title "BopoMola inline prediction test" \
+            --notes "Fork test build for contextual inline prediction. The macOS app uses a development bundle ID and ad-hoc signing (no notarization). The unsigned Windows installers use the upstream installer identity. Test them in a Windows VM without the official app installed." \
+            ./*
