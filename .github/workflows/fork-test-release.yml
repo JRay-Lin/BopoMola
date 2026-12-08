@@ -9,7 +9,7 @@ permissions:
 
 env:
   SHANJIE_BUILD_ID: ${{ github.sha }}
-  SHANJIE_VERSION: '0.0.1'
+  SHANJIE_VERSION: '0.0.2'
 
 jobs:
   core:
@@ -31,7 +31,7 @@ jobs:
 
   macos:
     needs: core
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -46,7 +46,7 @@ jobs:
         run: GITHUB_REPOSITORY=Nanako0129/BopoMola bash scripts/fetch-models.sh
       - name: Build and verify development app
         env:
-          BUNDLE_ID: com.jraylin.bopomola.dev
+          BUNDLE_ID: com.nyanako.inputmethod.shanjie.dev
         run: |
           scripts/build-app.sh
           EXPECTED_BUNDLE_ID="$BUNDLE_ID" scripts/check-app.sh "build/善解（開發版）.app"
