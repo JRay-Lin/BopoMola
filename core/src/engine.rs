@@ -7493,9 +7493,6 @@ mod sinit_tests {
     }
 }
 
-/// docs/spec/english-mixed.md §4.4: the table of official writings, lower case -> the line. Two files, both compiled in: products,
-/// brands and abbreviations (`data/english-extra.txt`) and the English writings of the names layer
-/// (`data/lexicon/names-english.txt`, docs/spec/lexicon-and-packs.md §3). A lower case in both is an error like one twice in a file.
 /// docs/spec/prediction.md §3.5: the English words the completions of an open run come from, sorted by the word, in one arena. A `String`
 /// per word cost about 56 bytes a word, and building it through a map of cloned words left more behind: with the 200,000-word table the
 /// footprint after typing English grew 21.9 MiB (ENGLISH-LEX-200K §3.6, AWS EC2 mac2); here an entry is 16 bytes and the words are not cloned.
@@ -7578,6 +7575,9 @@ mod en_index_tests {
     }
 }
 
+/// docs/spec/english-mixed.md §4.4: the table of official writings, lower case -> the line. Two files, both compiled in: products,
+/// brands and abbreviations (`data/english-extra.txt`) and the English writings of the names layer
+/// (`data/lexicon/names-english.txt`, docs/spec/lexicon-and-packs.md §3). A lower case in both is an error like one twice in a file.
 fn english_table() -> &'static HashMap<String, &'static str> {
     static TABLE: std::sync::OnceLock<HashMap<String, &'static str>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| english_table_of(&ENGLISH_FILES).expect("data/english-extra.txt and data/lexicon/names-english.txt"))
