@@ -266,10 +266,11 @@ def build_text(c, header_fn, extra=(), exclude=frozenset(), nopredict=frozenset(
     return None, None
 
 
-def review_list(c, k):
-    """The tokens to read before shipping: the 200 most frequent (count, then the token) and 200 of the rest with random.Random(REVIEW_SEED)."""
-    n, english = totals(c)
-    kept = sorted((e for e in english if n[e] >= k), key=lambda e: (-n[e], e))
+def review_list(text):
+    """The tokens to read before shipping, from the E rows of the table as written (so after --exclude and with the added words): the 200
+    most frequent (count, then the token) and 200 of the rest with random.Random(REVIEW_SEED)."""
+    n = {f[1]: int(f[2]) for f in (line.split("\t") for line in text.split("\n")) if f[0] == "E"}
+    kept = sorted(n, key=lambda e: (-n[e], e))
     rest = kept[200:]
     return kept[:200] + sorted(random.Random(REVIEW_SEED).sample(rest, min(200, len(rest))))
 
@@ -816,7 +817,7 @@ def main(argv=None):
         if a.base:
             sys.exit("--review needs the corpus counts")
         with open(a.review, "w", encoding="utf-8", newline="\n") as f:
-            f.write("".join(e + "\n" for e in review_list(c, k)))
+            f.write("".join(e + "\n" for e in review_list(text)))
     n, english = totals(c) if not a.base else (collections.Counter(c.e), set(c.e))
     kept = [e for e in english if e not in exclude and n[e] >= k]
     if not a.base:

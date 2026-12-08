@@ -252,9 +252,15 @@ class Table(unittest.TestCase):
     def test_review_list(self):
         d = docs_in(be.TABLE_BUCKETS, 3, "g0v")
         c = self.count("g0v", [(x, f"我用 w{chr(97 + i // 26)}{chr(97 + i % 26)} 了") for i in range(450) for x in d] + [(d[0], "用 ok 了")] * 9 + [(d[1], "用 ok"), (d[2], "用 ok")])
-        got = be.review_list(c, 1)
+        text = be.render(c, "# h")
+        got = be.review_list(text)
         self.assertEqual((len(got), len(set(got)), got[0]), (400, 400, "ok"))
-        self.assertEqual(got, be.review_list(c, 1))
+        self.assertEqual(got, be.review_list(text))
+        # the sample is of the table as written: an excluded token is not in it, an added word can be
+        cut = be.render(c, "# h", 1, {"kfc": "nsi"}, {"ok"})
+        self.assertNotIn("ok", be.review_list(cut))
+        rows = {l.split("\t")[1] for l in cut.split("\n") if l.startswith("E\t")}
+        self.assertTrue("kfc" in rows and set(be.review_list(cut)) <= rows)
 
 
 class Lex200k(unittest.TestCase):
