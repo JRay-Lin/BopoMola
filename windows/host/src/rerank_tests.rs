@@ -979,6 +979,9 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     }
     let (_, snap1) = wait_pred_snapshot(a, 0);
     check(snap1.candidate_selected == -1 && !snap1.candidates.is_empty(), "PRED snapshot delivers passive row");
+    check(snap1.inline_prediction() == Some(snap1.candidates[0].as_slice()), "PRED snapshot marks the inline preview");
+    let accepted = key(a, kind(proto::KIND_TAB));
+    check(accepted.commit.is_empty() && accepted.preedit == snap1.candidates[0], "Tab accepts the preview into preedit");
     engine::release(a);
     pred_idle();
 

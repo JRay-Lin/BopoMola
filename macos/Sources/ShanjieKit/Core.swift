@@ -185,6 +185,19 @@ final class CoreEngine {
     /// the call). Sent to every engine `Shell.setUp` makes, with the value of the preference read when the engine was built. The C code.
     func setPredAsync(_ on: Bool) -> Int32 { shanjie_engine_set_pred_async(handle, on ? 1 : 0) }
 
+    func setInlinePrediction(_ on: Bool) -> Int32 {
+        shanjie_engine_set_inline_prediction(handle, on ? 1 : 0)
+    }
+
+    func inlinePrediction(in output: CoreOutput) -> String {
+        guard output.selected == -1, let first = output.candidates.first else { return "" }
+        var offset: UInt32 = 0
+        guard shanjie_engine_inline_prediction_offset(handle, &offset) == 0 else { return "" }
+        let text = first as NSString
+        guard Int(offset) < text.length else { return "" }
+        return text.substring(from: Int(offset))
+    }
+
     /// docs/spec/prediction.md §12.3: whether the prediction row is owed (planned, not applied, caught up or cleared). `nil` on a non-zero code (logged; then
     /// nothing is owed as far as the shell knows).
     func predPending() -> Bool? {

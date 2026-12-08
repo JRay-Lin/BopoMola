@@ -902,6 +902,7 @@ public final class Shell {
     // MARK: the prediction row in the background (docs/spec/macos-shell.md §14)
 
     private let predictionAsyncStore: PredictionAsyncStore
+    private let inlinePrediction: Bool
     private let predRunner: PredRunner
     /// Whether the current engine was told `set_pred_async(true)`: the preference as read when it was built (absent means on).
     private(set) var predictionAsyncOn = false
@@ -1173,9 +1174,11 @@ public final class Shell {
                 flagsCounter: @escaping () -> UInt32 = { 0 },
                 halfPunctStore: HalfPunctStore = MemoryHalfPunctStore(),
                 predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
-                predRunner: PredRunner = QueuePredRunner()) {
+                predRunner: PredRunner = QueuePredRunner(),
+                inlinePrediction: Bool = false) {
         self.resources = resources
         self.predictionAsyncStore = predictionAsyncStore
+        self.inlinePrediction = inlinePrediction
         self.predRunner = predRunner
         diag = DiagLog(store: diagLogStore)
         self.flagsCounter = flagsCounter
@@ -1875,6 +1878,10 @@ public final class Shell {
         }
         if case .failed(let c) = e.setPrediction(predictionOn) {
             Log.shell.error("shanjie_engine_set_prediction failed, code \(c)")
+        }
+        let inlineCode = e.setInlinePrediction(inlinePrediction)
+        if inlineCode != 0 {
+            Log.shell.error("shanjie_engine_set_inline_prediction failed, code \(inlineCode)")
         }
         // docs/spec/macos-shell.md §14.1: the row in the background, from the diagnostic preference as it reads now (absent means on), every engine: the core starts
         // synchronous. The timing log's switch is read here too, and its first line says which of the three ways this engine computes the row.
@@ -2716,11 +2723,12 @@ public final class Session {
             client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         }
         if !o.preedit.isEmpty {
-            // docs/spec/macos-shell.md §4: an unchanged composition (Tab into the prediction row) is not sent again. Chromium hands the key
+            // docs/spec/macos-shell.md §4: unchanged marked text is not sent again. Chromium hands the key
             // to the page before the composition, so a page that moves focus on the key would get the text a second time.
-            let marked = Marked(text: o.preedit, cursor: o.cursorUTF16, runStart: o.englishRunStart, runLength: o.englishRunLength)
+            let ghost = shell.engine?.inlinePrediction(in: o) ?? ""
+            let marked = Marked(text: o.preedit, cursor: o.cursorUTF16, runStart: o.englishRunStart, runLength: o.englishRunLength, ghost: ghost)
             if marked != sentMarked || !o.commit.isEmpty {
-                client.setMarkedText(Self.marked(o), selectionRange: NSRange(location: o.cursorUTF16, length: 0))
+                client.setMarkedText(Self.marked(o, ghost: ghost), selectionRange: NSRange(location: o.cursorUTF16, length: 0))
 #if SHANJIE_TIMING
                 Timing.marked()
 #endif
@@ -2790,13 +2798,16 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §4 and docs/spec/english-mixed.md §4.6: the preedit with a single underline, and a thick one over the open English run
     /// (clamped to the text, so a wrong range from the core can never throw).
-    static func marked(_ o: CoreOutput) -> NSAttributedString {
+    static func marked(_ o: CoreOutput, ghost: String = "") -> NSAttributedString {
         let text = NSMutableAttributedString(
             string: o.preedit, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
         let run = NSRange(location: o.englishRunStart, length: o.englishRunLength)
         let range = NSIntersectionRange(run, NSRange(location: 0, length: text.length))
         if range.length > 0 {
             text.addAttribute(.underlineStyle, value: NSUnderlineStyle.thick.rawValue, range: range)
+        }
+        if !ghost.isEmpty {
+            text.append(NSAttributedString(string: ghost, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         }
         return text
     }
@@ -2827,6 +2838,6 @@ public final class Session {
     }
 
     /// docs/spec/macos-shell.md §4: the marked text this session last sent to its client (nil after clearing it).
-    private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int }
+    private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int; let ghost: String }
     private var sentMarked: Marked?
 }

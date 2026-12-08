@@ -16,6 +16,8 @@ pub struct Ids {
     pub display_attr: u128,
     /// The display attribute of the active word/span or open English run (solid underline + highlight).
     pub display_attr_active: u128,
+    /// The display attribute of unaccepted inline predictions.
+    pub display_attr_prediction: u128,
     /// The `ITfCandidateListUIElement` GUID for UILess mode.
     pub ui_element_cand: u128,
     /// The profile's name in the language bar and in the COM class key.
@@ -34,6 +36,7 @@ pub const DEV: Ids = Ids {
     profile: 0xd6404d13_e3f9_4bb5_8aea_557044f21b68,
     display_attr: 0xe9fa2737_f8d5_4568_892c_d0331c7309a7,
     display_attr_active: 0x7a4c91e2_3b6f_4d8a_9c12_5e8f1a2b4c6d,
+    display_attr_prediction: 0x24d5b5e3_d46f_4add_a739_2e039a012424,
     ui_element_cand: 0x2f8e4a19_6c3b_4e75_a81d_9b0c3d5e7f12,
     profile_name: "善解輸入法（開發版）",
     pipe_prefix: "shanjie-dev-",
@@ -47,6 +50,7 @@ pub const RELEASE: Ids = Ids {
     profile: 0x0d7b85a2_a8b7_44db_9a6d_92a5534f0fd9,
     display_attr: 0xe3fcadab_c242_4981_afd3_a75259ad9881,
     display_attr_active: 0x5b1d8e43_9a2c_4f61_b34e_7c2a9d4e6f80,
+    display_attr_prediction: 0x4c480a77_a4e3_4654_84d1_97e96bfed8cd,
     ui_element_cand: 0x9e3a7c51_1d84_4b92_8f56_3a1c6e8b2d49,
     profile_name: "善解輸入法",
     pipe_prefix: "shanjie-",
@@ -68,20 +72,22 @@ mod tests {
     #[test]
     fn the_two_identities_share_nothing() {
         let (d, r) = (&DEV, &RELEASE);
-        // All 10 GUIDs across DEV and RELEASE (clsid, profile, display_attr, display_attr_active, ui_element_cand) must be pairwise disjoint (W8-06).
+        // The GUIDs across DEV and RELEASE must be pairwise disjoint (W8-06).
         let guids = [
             d.clsid,
             d.profile,
             d.display_attr,
             d.display_attr_active,
+            d.display_attr_prediction,
             d.ui_element_cand,
             r.clsid,
             r.profile,
             r.display_attr,
             r.display_attr_active,
+            r.display_attr_prediction,
             r.ui_element_cand,
         ];
-        assert_eq!(guids.len(), 10);
+        assert_eq!(guids.len(), 12);
         for i in 0..guids.len() {
             assert_ne!(guids[i], 0, "GUID {i} must be non-zero");
             for j in (i + 1)..guids.len() {

@@ -435,6 +435,85 @@ fn enter_commits_with_a_passive_row_and_selects_with_an_entered_one() {
 }
 
 #[test]
+fn inline_prediction_accepts_and_chains_without_committing_the_preview() {
+    let (mut e, typed) = build(A.0, A.1, A.2);
+    e.set_inline_prediction(true);
+    assert_eq!(typed.preedit, "ㄋ");
+    assert_eq!(e.inline_prediction_offset(), Some(0));
+    let first = typed.candidates[0].clone();
+
+    let accepted = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(accepted.preedit, first);
+    assert!(accepted.commit.is_empty());
+    assert_eq!(e.inline_prediction_offset(), Some(0));
+    let next = &accepted.candidates[0];
+    let accepted = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(accepted.preedit, format!("{first}{next}"));
+    assert!(accepted.commit.is_empty());
+    assert_eq!(e.key(kind(KeyKind::Enter)).unwrap().commit, accepted.preedit);
+    assert_eq!(e.inline_prediction_offset(), None);
+}
+
+#[test]
+fn inline_prediction_keeps_numbered_alternatives() {
+    let (mut e, typed) = build(A.0, A.1, A.2);
+    e.set_inline_prediction(true);
+    let entered = e.key(shift_tab()).unwrap();
+    assert_eq!(entered.selected, Some(0));
+    assert_eq!(entered.candidates, typed.candidates);
+    assert_eq!(entered.preedit, typed.preedit);
+    assert_eq!(e.inline_prediction_offset(), None);
+    let second = e.key(Key::ch('2', 0)).unwrap();
+    assert_eq!(second.preedit, entered.candidates[1]);
+    assert!(second.commit.is_empty());
+}
+
+#[test]
+fn inline_prediction_tab_can_enter_an_unseen_row() {
+    let (mut e, typed) = build(A.0, A.1, A.2);
+    e.set_inline_prediction(true);
+    let entered = e.key(Key { modifiers: MOD_TAB_WITHOUT_INLINE, ..kind(KeyKind::Tab) }).unwrap();
+    assert_eq!(entered.selected, Some(0));
+    assert_eq!(entered.preedit, typed.preedit);
+    assert!(entered.commit.is_empty());
+}
+
+#[test]
+fn inline_prediction_continues_a_manually_typed_phrase() {
+    let mut e = engine();
+    e.set_inline_prediction(true);
+    let typed = typ(&mut e, &["ㄋㄧˇ", "ㄏㄠˇ"], "");
+    assert_eq!(typed.preedit, "你好");
+    assert_eq!(e.inline_prediction_offset(), Some(0));
+    let next = typed.candidates.first().unwrap();
+    let accepted = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(accepted.preedit, format!("你好{next}"));
+    assert!(accepted.commit.is_empty());
+}
+
+#[test]
+fn inline_prediction_neural_job_cannot_replace_a_newer_composition() {
+    let mut e = engine();
+    e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
+    e.set_rerank(true).unwrap();
+    e.set_pred_async(true);
+    e.set_inline_prediction(true);
+    let typed = typ(&mut e, &["ㄋㄧˇ", "ㄏㄠˇ"], "");
+    assert!(typed.candidates.is_empty());
+    let job = e.take_pred_job().unwrap();
+    let applied = e.apply_pred_job(job.run()).unwrap().unwrap();
+    assert_eq!(applied.preedit, "你好");
+    assert_eq!(e.inline_prediction_offset(), Some(0));
+
+    let next = &applied.candidates[0];
+    let accepted = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(accepted.preedit, format!("你好{next}"));
+    let stale = e.take_pred_job().unwrap();
+    assert_eq!(e.key(kind(KeyKind::Enter)).unwrap().commit, accepted.preedit);
+    assert!(e.apply_pred_job(stale.run()).unwrap().is_none());
+}
+
+#[test]
 fn after_a_cup_the_row_has_milk_tea() {
     let (_, o) = build("我想喝一杯", &[], "ㄋ");
     assert!(row(&o).contains(&"奶茶".to_string()), "{:?}", row(&o));

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::rc::Rc;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange, GUID_PROP_ATTRIBUTE,
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
@@ -23,6 +24,22 @@ use windows_core::{implement, Interface, Result};
 pub struct Comp {
     pub composition: ITfComposition,
     pub ctx: ITfContext,
+    // Clones refer to the same TSF range and share the suffix recorded for cleanup.
+    inline: Rc<RefCell<Vec<u16>>>,
+}
+
+impl Comp {
+    pub fn new(composition: ITfComposition, ctx: ITfContext) -> Self {
+        Self { composition, ctx, inline: Rc::default() }
+    }
+
+    pub fn has_inline(&self) -> bool {
+        !self.inline.borrow().is_empty()
+    }
+
+    pub fn inline_matches(&self, text: &[u16]) -> bool {
+        self.inline.borrow().as_slice() == text
+    }
 }
 
 pub type CompSlot = RefCell<Option<Comp>>;
@@ -73,14 +90,42 @@ fn clear_attr(ec: u32, ctx: &ITfContext, range: &ITfRange) {
     }
 }
 
-/// Clears the underline, then ends the composition; the text stays in the document.
+/// Removes a preview when the composition ends outside the normal commit/clear path.
+pub fn clear_inline(ec: u32, c: &Comp) -> Result<()> {
+    let preview = c.inline.borrow().clone();
+    if preview.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: live composition and edit cookie. Only remove the exact UTF-16 suffix
+    // that this service wrote, in case the application changed the composition range.
+    unsafe {
+        let suffix = c.composition.GetRange()?;
+        suffix.Collapse(ec, TF_ANCHOR_END)?;
+        let mut moved = 0;
+        let shift = -(preview.len() as i32);
+        suffix.ShiftStart(ec, shift, &mut moved, ptr::null())?;
+        if moved == shift {
+            let mut text = vec![0; preview.len()];
+            let mut fetched = 0;
+            suffix.GetText(ec, 0, &mut text, &mut fetched)?;
+            if fetched as usize == preview.len() && text == preview {
+                suffix.SetText(ec, 0, &[])?;
+            }
+        }
+    }
+    c.inline.borrow_mut().clear();
+    Ok(())
+}
+
+/// Clears the preview and underline, then ends the composition.
 pub fn end_composition(ec: u32, c: &Comp) -> Result<()> {
+    let preview = clear_inline(ec, c);
     // SAFETY: live interfaces.
     unsafe {
         if let Ok(range) = c.composition.GetRange() {
             clear_attr(ec, &c.ctx, &range);
         }
-        c.composition.EndComposition(ec)
+        c.composition.EndComposition(ec).and(preview)
     }
 }
 
@@ -88,6 +133,14 @@ pub fn end_composition(ec: u32, c: &Comp) -> Result<()> {
 pub fn end_composition_later(tid: u32, c: Comp) {
     let ctx = c.ctx.clone();
     let _ = request(&ctx, tid, ASYNC_WRITE, move |ec| end_composition(ec, &c));
+}
+
+fn end_stale(ec: u32, tid: u32, c: Comp, same_ctx: bool) {
+    if same_ctx {
+        let _ = end_composition(ec, &c);
+    } else if c.has_inline() {
+        end_composition_later(tid, c);
+    }
 }
 
 fn set_selection(ec: u32, ctx: &ITfContext, r: &ITfRange) -> Result<()> {
@@ -129,7 +182,7 @@ fn start_composition(ec: u32, ctx: &ITfContext, sink: &ITfCompositionSink) -> Re
         let at = ins.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
         let cc: ITfContextComposition = ctx.cast()?;
         let composition = cc.StartComposition(ec, &at, sink)?;
-        Ok(Comp { composition, ctx: ctx.clone() })
+        Ok(Comp::new(composition, ctx.clone()))
     }
 }
 
@@ -143,13 +196,14 @@ fn ending(ec: u32, c: &Comp, f: impl FnOnce() -> Result<()>) -> Result<()> {
     r
 }
 
-/// The two `TfGuidAtom`s registered for our composition display attributes (WIN-W8 §1.5).
+/// The `TfGuidAtom`s registered for our composition display attributes (WIN-W8 §1.5).
 #[derive(Clone, Copy, Default)]
 pub struct Atoms {
     /// Dashed underline (`DISPLAY_ATTR_COMPOSING`) applied to the entire composition.
     pub composing: u32,
     /// Solid underline + system highlight (`DISPLAY_ATTR_ACTIVE`) applied to the active word/span or open English run.
     pub active: u32,
+    pub prediction: u32,
 }
 
 /// Computes the valid UTF-16 `(start, len)` subrange to highlight with `DISPLAY_ATTR_ACTIVE`, if any.
@@ -196,11 +250,16 @@ pub(crate) unsafe fn sub_range(ec: u32, range: &ITfRange, start: u32, len: u32) 
 ///
 /// # Safety
 /// `ec` is the running edit cookie; `ctx` and `range` are live TSF interfaces.
-unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms, out: &Out) -> Result<bool> {
+unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms, out: &Out, inline: &[u16]) -> Result<bool> {
     // SAFETY: caller contract; `TfGuidAtom` is passed as `VT_I4`.
     unsafe {
         let prop = ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?;
         prop.SetValue(ec, range, &VARIANT::from(atoms.composing as i32))?;
+        if !inline.is_empty() {
+            let ghost = sub_range(ec, range, out.preedit.len() as u32, inline.len() as u32)
+                .ok_or_else(|| windows_core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+            prop.SetValue(ec, &ghost, &VARIANT::from(atoms.prediction as i32))?;
+        }
         if let Some((start, len)) = highlight_span(out) {
             if atoms.active != 0 {
                 return match sub_range(ec, range, start, len) {
@@ -211,6 +270,51 @@ unsafe fn apply_attrs(ec: u32, ctx: &ITfContext, range: &ITfRange, atoms: Atoms,
         }
         Ok(true)
     }
+}
+
+/// Read the preview only for a field which permits typing hints.
+pub fn visible_inline<'a>(ec: u32, ctx: &ITfContext, c: Option<&Comp>, atoms: Atoms, out: &'a Out) -> &'a [u16] {
+    let Some(inline) = out.inline_prediction().filter(|_| atoms.prediction != 0) else { return &[] };
+    // SAFETY: the edit cookie belongs to ctx. A foreign composition cannot provide a range.
+    unsafe {
+        let range = c.filter(|c| crate::tip::same_com_identity(&c.ctx, ctx)).and_then(|c| c.composition.GetRange().ok());
+        if privacy_gate::sample_context(ec, ctx, range.as_ref()).blocks_hint() { &[] } else { inline }
+    }
+}
+
+fn write_preedit(ec: u32, c: &Comp, range: &ITfRange, out: &Out, inline: &[u16]) -> Result<()> {
+    let text: Cow<'_, [u16]> = if inline.is_empty() {
+        Cow::Borrowed(&out.preedit)
+    } else {
+        Cow::Owned([out.preedit.as_slice(), inline].concat())
+    };
+    // SAFETY: the range is the live composition in the current edit session.
+    unsafe { range.SetText(ec, 0, &text)? };
+    *c.inline.borrow_mut() = inline.to_vec();
+    Ok(())
+}
+
+fn update_preedit(ec: u32, c: &Comp, range: &ITfRange, atoms: Atoms, out: &Out, inline: &[u16], plan: DocEditPlan) -> Result<bool> {
+    if plan.set_text {
+        write_preedit(ec, c, range, out, inline)?;
+    }
+    // SAFETY: live composition range on c.ctx in edit session ec.
+    let attrs = if plan.set_attrs {
+        match unsafe { apply_attrs(ec, &c.ctx, range, atoms, out, inline) } {
+            Err(_) if !inline.is_empty() => {
+                // A host that cannot style the hint still gets the typed composition.
+                write_preedit(ec, c, range, out, &[])?;
+                unsafe { apply_attrs(ec, &c.ctx, range, atoms, out, &[]) }?
+            }
+            result => result?,
+        }
+    } else {
+        true
+    };
+    if plan.set_caret {
+        caret_at(ec, &c.ctx, range, out.cursor_utf16)?;
+    }
+    Ok(attrs)
 }
 
 /// Ensures the `ManuallyDrop<Option<ITfRange>>` inside a `TF_SELECTION` filled by `GetSelection` is always released.
@@ -282,15 +386,14 @@ pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> Vec<u1
 /// The composition after a rerank (docs/spec/windows-tip.md §5.4), in an edit session on `c`'s own context: the text of the open composition `c`, its underline and the
 /// caret, nothing else. It never starts a composition, never inserts at the selection and never ends anything: the caller has checked that `out` commits
 /// nothing and has a composition (`proto::snapshot_ok`) and that `c` is the composition it asked about.
-pub fn apply_snapshot(ec: u32, c: &Comp, atoms: Atoms, out: &Out) -> Result<bool> {
-    // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
-    unsafe {
-        let range = c.composition.GetRange()?;
-        range.SetText(ec, 0, &out.preedit)?;
-        let hl_applied = apply_attrs(ec, &c.ctx, &range, atoms, out)?;
-        caret_at(ec, &c.ctx, &range, out.cursor_utf16)?;
-        Ok(hl_applied)
+pub fn apply_snapshot(ec: u32, c: &Comp, atoms: Atoms, out: &Out, inline: &[u16]) -> Result<bool> {
+    // SAFETY: this composition is live on the editing context.
+    let range = unsafe { c.composition.GetRange()? };
+    let result = update_preedit(ec, c, &range, atoms, out, inline, DocEditPlan::ALL);
+    if result.is_err() {
+        let _ = clear_inline(ec, c);
     }
+    result
 }
 
 /// Checks whether the current selection or composition range blocks `CjkSpacing`
@@ -368,7 +471,7 @@ pub fn insert_spaced_ascii(ec: u32, ctx: &ITfContext, ch: char, last_kind: &mut 
 /// with the underline + active-span highlight and the caret; nothing at all with a composition open empties the range first and then ends it.
 /// A composition that stays in `slot` when this fails is ended by the caller.
 #[allow(clippy::too_many_arguments)]
-pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, plan: DocEditPlan, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<bool> {
+pub fn apply(ec: u32, tid: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSink, atoms: Atoms, out: &Out, inline: &[u16], plan: DocEditPlan, spacing_on: bool, last_kind: &mut LastCharKind) -> Result<bool> {
     if !out.commit.is_empty() {
         let open = slot.borrow_mut().take();
         let same_ctx_open = open.as_ref().is_some_and(|c| crate::tip::same_com_identity(&c.ctx, ctx));
@@ -398,14 +501,15 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
             (Some(c), true, Some(range)) => ending(ec, &c, || unsafe {
                 clear_attr(ec, &c.ctx, &range);
                 range.SetText(ec, 0, &text)?;
+                c.inline.borrow_mut().clear();
                 caret_after(ec, ctx, &range)?;
                 c.composition.EndComposition(ec)
             })?,
             (stale, same_ctx, _) => {
                 // Best-effort end of a stale composition on `ctx` (never pass `ec` to a foreign context),
                 // then fall back to inserting committed text at the selection so commit text is never lost.
-                if let (Some(c), true) = (stale, same_ctx) {
-                    let _ = end_composition(ec, &c);
+                if let Some(c) = stale {
+                    end_stale(ec, tid, c, same_ctx);
                 }
                 // SAFETY: live `ctx` inside edit session `ec`.
                 unsafe {
@@ -433,9 +537,8 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
                 // clear slot, best-effort end only if same `ctx`, and start a fresh composition on `ctx`.
                 let _ = slot.borrow_mut().take();
                 if let Some(old) = stale {
-                    if crate::tip::same_com_identity(&old.ctx, ctx) {
-                        let _ = end_composition(ec, &old);
-                    }
+                    let same_ctx = crate::tip::same_com_identity(&old.ctx, ctx);
+                    end_stale(ec, tid, old, same_ctx);
                 }
                 let fresh = start_composition(ec, ctx, sink)?;
                 *slot.borrow_mut() = Some(fresh.clone());
@@ -446,22 +549,8 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
         };
         // Defensive invariant: a newly started or recreated composition must ALWAYS write text,
         // attributes, and caret regardless of any partial caller `DocEditPlan`.
-        let plan = effective_preedit_plan(plan, fresh_comp);
-        if plan.set_text || plan.set_attrs || plan.set_caret {
-            // SAFETY: live interfaces; the attribute values are TfGuidAtoms as VT_I4.
-            unsafe {
-                if plan.set_text {
-                    range.SetText(ec, 0, &out.preedit)?;
-                }
-                if plan.set_attrs {
-                    hl_applied = apply_attrs(ec, ctx, &range, atoms, out)?;
-                }
-                if plan.set_caret {
-                    caret_at(ec, ctx, &range, out.cursor_utf16)?;
-                }
-            }
-        }
-        let _ = c;
+        let plan = effective_preedit_plan(plan, fresh_comp || !c.inline_matches(inline));
+        hl_applied = update_preedit(ec, &c, &range, atoms, out, inline, plan)?;
     } else {
         let open = slot.borrow_mut().take();
         if let Some(c) = open {
@@ -471,12 +560,15 @@ pub fn apply(ec: u32, ctx: &ITfContext, slot: &CompSlot, sink: &ITfCompositionSi
                     ending(ec, &c, || unsafe {
                         clear_attr(ec, &c.ctx, &range);
                         range.SetText(ec, 0, &[])?;
+                        c.inline.borrow_mut().clear();
                         c.composition.EndComposition(ec)
                     })?;
                 } else {
                     // Range already invalidated on `ctx`: best-effort end without failing `doc::apply`.
                     let _ = end_composition(ec, &c);
                 }
+            } else if c.has_inline() {
+                end_composition_later(tid, c);
             }
         }
     }
@@ -508,6 +600,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: vec![],
         }
     }

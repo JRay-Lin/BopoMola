@@ -394,7 +394,7 @@ func runServer() -> Never {
         // docs/spec/macos-shell.md §13.1: the only place the real counter is passed; no permission needed.
         flagsCounter: { CGEventSource.counterForEventType(.combinedSessionState, eventType: .flagsChanged) },
         halfPunctStore: DefaultsHalfPunctStore(),
-        predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner())
+        predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(), inlinePrediction: true)
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

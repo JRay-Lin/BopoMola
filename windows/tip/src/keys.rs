@@ -629,6 +629,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: vec![vec![0x597D], vec![0x5011]],
         };
         // Passive vertical/horizontal prediction rows: page_keys_open is false.

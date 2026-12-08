@@ -108,6 +108,7 @@ typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
 //   engine (no vertical window open, or a modifier) they are not handled (handled 0), change nothing and commit nothing.
 // ch: Unicode scalar of the keycap without Shift when kind is CHAR; ignored for other kinds
 // modifiers: bit0 SHIFT, bit1 CONTROL, bit2 OPTION, bit3 COMMAND, bit4 CAPSLOCK
+// On Tab, bit5 asks to enter the candidate row when the client has no visible inline preview.
 typedef struct {
   int32_t handled;            // 1 = engine handled it, do not forward; 0 = pass through (insert commit first, then let the key go)
   const char *commit;         // UTF-8 text to insert now; may be "", never NULL
@@ -672,6 +673,11 @@ typedef struct ShanjiePredJob ShanjiePredJob;
 //   it inside the call. 2 for any other value (state unchanged), 1 when engine is NULL. Changes nothing the row has now (no output): a row that is
 //   owed stays owed and a job already taken stays valid, whichever way the setting is turned.
 int32_t shanjie_engine_set_pred_async(ShanjieEngine *engine, uint32_t on);
+
+/* Opt in to inline preview and Tab acceptance. The offset call returns the UTF-16
+ * offset in candidate 0, or SHANJIE_NO_CHANGE when no inline preview is available. */
+int32_t shanjie_engine_set_inline_prediction(ShanjieEngine *engine, uint32_t on);
+int32_t shanjie_engine_inline_prediction_offset(const ShanjieEngine *engine, uint32_t *offset);
 // pred_take: hands out the job of the last plan, once; 0 with *job NULL when there is none (nothing was planned, the row needed no query, the job
 //   was taken, or the row was cleared, computed or planned again since). 1 when engine or job is NULL (*job is set to NULL first whenever job is
 //   non-NULL); 4 internal (the engine is reset in discard mode, *job NULL). Every job handed out must be freed exactly once with shanjie_pred_free.

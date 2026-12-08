@@ -3,18 +3,18 @@
 //! 2. `DISPLAY_ATTR_ACTIVE` (`IDS.display_attr_active`): solid underline + system selection highlight (`TF_LS_SOLID`,
 //!    `TF_ATTR_TARGET_CONVERTED`, `COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT`) on the active word/span or open English run.
 use crate::guard;
-use crate::guids::{DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING};
+use crate::guids::{DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, DISPLAY_ATTR_PREDICTION};
 use std::cell::Cell;
 use windows::core::BSTR;
 use windows::Win32::Foundation::{SysAllocStringLen, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_FALSE};
-use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, SYS_COLOR_INDEX};
+use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, SYS_COLOR_INDEX};
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl, TF_ATTR_INPUT, TF_ATTR_TARGET_CONVERTED, TF_CT_NONE, TF_CT_SYSCOLOR,
-    TF_DA_COLOR, TF_DA_COLOR_0, TF_DISPLAYATTRIBUTE, TF_LS_DASH, TF_LS_SOLID,
+    TF_DA_COLOR, TF_DA_COLOR_0, TF_DISPLAYATTRIBUTE, TF_LS_DASH, TF_LS_NONE, TF_LS_SOLID,
 };
 use windows_core::{implement, Error, Result, GUID};
 
-const ATTR_COUNT: u32 = 2;
+const ATTR_COUNT: u32 = 3;
 
 fn none_color() -> TF_DA_COLOR {
     TF_DA_COLOR { r#type: TF_CT_NONE, ..Default::default() }
@@ -55,27 +55,50 @@ fn active_attribute() -> TF_DISPLAYATTRIBUTE {
     }
 }
 
+fn prediction_attribute() -> TF_DISPLAYATTRIBUTE {
+    TF_DISPLAYATTRIBUTE { crText: sys_color(COLOR_GRAYTEXT), crBk: none_color(), lsStyle: TF_LS_NONE, fBoldLine: false.into(), crLine: none_color(), bAttr: TF_ATTR_INPUT }
+}
+
+#[derive(Clone, Copy)]
+enum Span {
+    Composing,
+    Active,
+    Prediction,
+}
+
 #[implement(ITfDisplayAttributeInfo)]
 pub struct DisplayInfo {
-    active: bool,
+    span: Span,
 }
 
 impl DisplayInfo {
     pub fn composing() -> Self {
-        Self { active: false }
+        Self { span: Span::Composing }
     }
 
     pub fn active() -> Self {
-        Self { active: true }
+        Self { span: Span::Active }
+    }
+
+    pub fn prediction() -> Self {
+        Self { span: Span::Prediction }
     }
 }
 
 impl ITfDisplayAttributeInfo_Impl for DisplayInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        guard::com(|| Ok(if self.active { DISPLAY_ATTR_ACTIVE } else { DISPLAY_ATTR_COMPOSING }))
+        guard::com(|| Ok(match self.span {
+            Span::Composing => DISPLAY_ATTR_COMPOSING,
+            Span::Active => DISPLAY_ATTR_ACTIVE,
+            Span::Prediction => DISPLAY_ATTR_PREDICTION,
+        }))
     }
     fn GetDescription(&self) -> Result<BSTR> {
-        guard::com(|| alloc_bstr_str(if self.active { "shanjie active span" } else { "shanjie composition" }))
+        guard::com(|| alloc_bstr_str(match self.span {
+            Span::Composing => "shanjie composition",
+            Span::Active => "shanjie active span",
+            Span::Prediction => "shanjie inline prediction",
+        }))
     }
     fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
         guard::com(|| {
@@ -83,7 +106,11 @@ impl ITfDisplayAttributeInfo_Impl for DisplayInfo_Impl {
                 return Err(Error::from_hresult(E_INVALIDARG));
             }
             // SAFETY: checked non-null; the caller passes room for one structure.
-            unsafe { *pda = if self.active { active_attribute() } else { composing_attribute() } };
+            unsafe { *pda = match self.span {
+                Span::Composing => composing_attribute(),
+                Span::Active => active_attribute(),
+                Span::Prediction => prediction_attribute(),
+            } };
             Ok(())
         })
     }
@@ -95,7 +122,7 @@ impl ITfDisplayAttributeInfo_Impl for DisplayInfo_Impl {
     }
 }
 
-/// Enumerates the two attributes (`DISPLAY_ATTR_COMPOSING`, `DISPLAY_ATTR_ACTIVE`).
+/// Enumerates the composition, active span and inline prediction attributes.
 #[implement(IEnumTfDisplayAttributeInfo)]
 pub struct DisplayEnum {
     pos: Cell<u32>,
@@ -133,8 +160,12 @@ impl IEnumTfDisplayAttributeInfo_Impl for DisplayEnum_Impl {
             let mut pos = self.pos.get();
             let mut fetched = 0u32;
             while fetched < ulcount && pos < ATTR_COUNT {
-                let item: ITfDisplayAttributeInfo = if pos == 0 { DisplayInfo::composing().into() } else { DisplayInfo::active().into() };
-                // SAFETY: caller passed room for at least `ulcount` slots (`fetched < ulcount` and `< ATTR_COUNT == 2`);
+                let item: ITfDisplayAttributeInfo = match pos {
+                    0 => DisplayInfo::composing(),
+                    1 => DisplayInfo::active(),
+                    _ => DisplayInfo::prediction(),
+                }.into();
+                // SAFETY: caller passed room for at least `ulcount` slots (`fetched < ulcount` and `< ATTR_COUNT`);
                 // we write element-by-element without ever constructing a slice of length `ulcount`.
                 unsafe { rginfo.add(fetched as usize).write(Some(item)) };
                 pos += 1;
@@ -178,8 +209,8 @@ mod tests {
     use windows::Win32::Foundation::S_OK;
     use windows_core::Interface;
 
-    /// W8-03 / §3.1: `DisplayEnum::Next` validates null pointers, writes at most 2 items even for `ulcount = u32::MAX`,
-    /// and returns both `DISPLAY_ATTR_COMPOSING` and `DISPLAY_ATTR_ACTIVE` with their documented styles.
+    /// W8-03 / §3.1: `DisplayEnum::Next` validates null pointers, writes at most 3 items even for `ulcount = u32::MAX`,
+    /// and returns all three attributes with their documented styles.
     #[test]
     fn display_enum_next_null_and_bounds_safe() {
         let e: IEnumTfDisplayAttributeInfo = DisplayEnum::new().into();
@@ -197,16 +228,22 @@ mod tests {
             assert_eq!((vtbl.Next)(raw, 0, std::ptr::null_mut(), &mut fetched), S_OK);
             assert_eq!(fetched, 0);
 
-            // Request u32::MAX into a 2-slot buffer: MUST write at most 2 items and return S_FALSE.
-            let mut buf: [Option<ITfDisplayAttributeInfo>; 2] = [None, None];
+            // Request u32::MAX into a 3-slot buffer: MUST write at most 3 items and return S_FALSE.
+            let mut buf: [Option<ITfDisplayAttributeInfo>; 3] = [None, None, None];
             let hr = (vtbl.Next)(raw, u32::MAX, buf.as_mut_ptr().cast(), &mut fetched);
             assert_eq!(hr, S_FALSE);
-            assert_eq!(fetched, 2);
+            assert_eq!(fetched, 3);
 
             let info0 = buf[0].as_ref().expect("composing attribute");
             let info1 = buf[1].as_ref().expect("active attribute");
             assert_eq!(info0.GetGUID().unwrap(), DISPLAY_ATTR_COMPOSING);
             assert_eq!(info1.GetGUID().unwrap(), DISPLAY_ATTR_ACTIVE);
+            let ghost = buf[2].as_ref().expect("prediction attribute");
+            assert_eq!(ghost.GetGUID().unwrap(), DISPLAY_ATTR_PREDICTION);
+            let mut da2 = TF_DISPLAYATTRIBUTE::default();
+            ghost.GetAttributeInfo(&mut da2).unwrap();
+            assert_eq!(da2.lsStyle, TF_LS_NONE);
+            assert_eq!(da2.crText.r#type, TF_CT_SYSCOLOR);
 
             let mut da0 = TF_DISPLAYATTRIBUTE::default();
             let mut da1 = TF_DISPLAYATTRIBUTE::default();

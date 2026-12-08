@@ -45,7 +45,11 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// while preserving `T_PAGE (0x0B / 11)`. A PROTO 5 host answers a PROTO 6 `Hello` with `Refuse { 1 }`, and vice versa.
 /// 7 (WIN-SHIFT-TOGGLE): extends `ClientConfig` to 22 fixed-width fields (`shift_toggle`, `shift_side` after `english`).
 /// A PROTO 6 host answers a PROTO 7 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 7;
+/// 8: carries the inline prediction offset in Out and Poll snapshots.
+pub const PROTO: u16 = 8;
+pub const KIND_TAB: u32 = 13;
+/// On Tab, asks the host to use the candidate row because the TIP has no visible inline preview.
+pub const TAB_WITHOUT_INLINE: u32 = 1 << 5;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -277,7 +281,17 @@ pub struct Out {
     pub english_run_utf16_len: u32,
     pub active_span_utf16_start: u32,
     pub active_span_utf16_len: u32,
+    /// Zero when absent, otherwise one plus the UTF-16 offset in candidate 0.
+    pub inline_prediction_utf16: u32,
     pub candidates: Vec<Vec<u16>>,
+}
+
+impl Out {
+    pub fn inline_prediction(&self) -> Option<&[u16]> {
+        let offset = self.inline_prediction_utf16.checked_sub(1)? as usize;
+        let suffix = self.candidates.first()?.get(offset..)?;
+        (!suffix.is_empty() && !(0xdc00..=0xdfff).contains(&suffix[0])).then_some(suffix)
+    }
 }
 
 #[derive(PartialEq)]
@@ -459,6 +473,7 @@ fn enc_out(e: &mut Enc, o: &Out) {
     e.u32(o.english_run_utf16_len);
     e.u32(o.active_span_utf16_start);
     e.u32(o.active_span_utf16_len);
+    e.u32(o.inline_prediction_utf16);
     e.text(&o.commit);
     e.text(&o.preedit);
     e.u32(o.candidates.len() as u32);
@@ -635,6 +650,7 @@ impl<'a> Dec<'a> {
             english_run_utf16_len: self.u32()?,
             active_span_utf16_start: self.u32()?,
             active_span_utf16_len: self.u32()?,
+            inline_prediction_utf16: self.u32()?,
             commit: self.text()?,
             preedit: self.text()?,
             candidates: self.texts(CAND_MAX)?,
@@ -827,6 +843,12 @@ pub fn out_ok(o: &Out) -> bool {
     if u64::from(o.active_span_utf16_start) + u64::from(o.active_span_utf16_len) > pre_len {
         return false;
     }
+    if o.inline_prediction_utf16 != 0
+        && (o.candidate_selected != -1 || o.cursor_utf16 as usize != o.preedit.len()
+            || o.inline_prediction().is_none())
+    {
+        return false;
+    }
     let n = o.candidates.len();
     if n > CAND_MAX {
         return false;
@@ -933,6 +955,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: vec![],
         }
     }
@@ -1078,16 +1101,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_7_version_and_refuse_and_pushed() {
-        assert!(PROTO == 7);
+    fn proto_8_version_and_refuse_and_pushed() {
+        assert!(PROTO == 8);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 7, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 8, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 7 client reads older Refuse { 1 }.
-        for old_proto in [4u16, 5u16, 6u16] {
+        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 8 client reads older Refuse { 1 }.
+        for old_proto in [4u16, 5u16, 6u16, 7u16] {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1269,6 +1292,26 @@ mod tests {
         snap_pred.candidate_total = 1;
         snap_pred.candidate_vertical = 2;
         assert!(snapshot_ok(&snap_pred));
+    }
+
+    #[test]
+    fn inline_prediction_round_trips_and_requires_a_valid_passive_candidate_suffix() {
+        let mut o = snapshot();
+        o.candidates = vec![w("𠮷野")];
+        o.candidate_total = 1;
+        o.inline_prediction_utf16 = 3;
+        assert_eq!(o.inline_prediction(), Some(w("野").as_slice()));
+        assert!(snapshot_ok(&o));
+        let msg = ServerMsg::Out(o.clone());
+        assert!(decode_server(&encode_server(10, &msg).unwrap()) == Some((10, msg)));
+
+        for bad_offset in [2, 4, u32::MAX] {
+            o.inline_prediction_utf16 = bad_offset;
+            assert!(!out_ok(&o));
+        }
+        o.inline_prediction_utf16 = 3;
+        o.candidate_selected = 0;
+        assert!(!out_ok(&o));
     }
 
     #[test]

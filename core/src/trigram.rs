@@ -180,6 +180,10 @@ impl Tri {
         None
     }
 
+    pub(crate) fn successor_ids(&self, ctx: TriCtx) -> impl Iterator<Item = u32> + '_ {
+        (self.off(ctx.idx) as usize..self.off(ctx.idx + 1) as usize).map(|i| self.next(i))
+    }
+
     /// P3(w | u, v) given P2 = `p2` (reference/proto/trigram.py `prob`): an entry adds `(c - D) / total`, and every word gets `back * P2`; the result
     /// is never below `TRI_FLOOR * p2`.
     pub(crate) fn prob(&self, ctx: TriCtx, w: Option<u32>, p2: f64) -> f64 {

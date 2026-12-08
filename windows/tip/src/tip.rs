@@ -20,7 +20,7 @@ use crate::doc::{self, Comp, CompSlot};
 #[cfg(windows)]
 use crate::guard;
 #[cfg(windows)]
-use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
+use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, DISPLAY_ATTR_PREDICTION, LANGID_ZH_TW, PROFILE_SHANJIE};
 use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
@@ -200,6 +200,7 @@ pub(crate) fn empty_out() -> Out {
         english_run_utf16_len: 0,
         active_span_utf16_start: 0,
         active_span_utf16_len: 0,
+        inline_prediction_utf16: 0,
         candidates: Vec::new(),
     }
 }
@@ -790,6 +791,7 @@ pub struct TextService {
     atom: Cell<u32>,
     /// `TfGuidAtom` of the active word/span or English-run highlight attribute (`DISPLAY_ATTR_ACTIVE`).
     atom_active: Cell<u32>,
+    atom_prediction: Cell<u32>,
     /// The composition this instance opened (each instance ends its own, docs/spec/windows-tip.md §3.8).
     comp: CompSlot,
     /// Last applied `(preedit, cursor_utf16, highlight_span)` for distinguishing rerank/resegmentation changes from passive prediction updates.
@@ -1044,14 +1046,16 @@ impl poll::Port for PollSession<'_> {
             return WriteOutcome::Failed;
         };
         let hl = doc::highlight_span(out);
+        let atoms = self.svc.atoms();
+        let inline = doc::visible_inline(self.ec, &c.ctx, Some(&c), atoms, out);
         let changed = {
             let prev = self.svc.last_preedit.borrow();
-            prev.0 != out.preedit || prev.1 != out.cursor_utf16 || prev.2 != hl
+            prev.0 != out.preedit || prev.1 != out.cursor_utf16 || prev.2 != hl || !c.inline_matches(inline)
         };
         if !changed {
             return WriteOutcome::Unchanged;
         }
-        match doc::apply_snapshot(self.ec, &c, self.svc.atoms(), out) {
+        match doc::apply_snapshot(self.ec, &c, atoms, out, inline) {
             Ok(hl_applied) => {
                 *self.svc.last_preedit.borrow_mut() = (out.preedit.clone(), out.cursor_utf16, if hl_applied { hl } else { None });
                 self.svc.clear_layout_retry();
@@ -1120,6 +1124,7 @@ impl TextService {
             last_openclose: Cell::new(true),
             atom: Cell::new(0),
             atom_active: Cell::new(0),
+            atom_prediction: Cell::new(0),
             comp: RefCell::new(None),
             last_preedit: RefCell::new((Vec::new(), 0, None)),
             page_keys_open: Cell::new(false),
@@ -1189,6 +1194,18 @@ impl TextService {
         }
     }
 
+    fn key_for_inline(&self, mut k: Key, ctx: &ITfContext, blocks_hint: impl FnOnce() -> bool) -> Key {
+        if k.kind == shanjie_win_proto::KIND_TAB && k.modifiers == 0 {
+            let preview_visible = self.comp.borrow().as_ref().is_some_and(|c| {
+                same_com_identity(&c.ctx, ctx) && c.has_inline()
+            });
+            if !preview_visible || blocks_hint() {
+                k.modifiers |= shanjie_win_proto::TAB_WITHOUT_INLINE;
+            }
+        }
+        k
+    }
+
     fn compute_doc_edit_plan(&self, ctx: &ITfContext, out: &Out) -> crate::layout_retry::DocEditPlan {
         let comp = self.comp.borrow();
         let had_existing_comp = comp.is_some();
@@ -1221,7 +1238,9 @@ impl TextService {
             self.clear_anchor_cache();
         }
         let plan = self.compute_doc_edit_plan(ctx, out);
-        doc::apply(ec, ctx, &self.comp, sink, atoms, out, plan, spacing_on, last_kind)
+        let comp = self.comp.borrow().clone();
+        let inline = doc::visible_inline(ec, ctx, comp.as_ref(), atoms, out);
+        doc::apply(ec, self.tid.get(), ctx, &self.comp, sink, atoms, out, inline, plan, spacing_on, last_kind)
     }
 }
 
@@ -1530,6 +1549,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         }
     }
     fn send_key(&mut self, k: Key, composing: bool, allow_learning: bool, left_context: Vec<u16>) -> Reply {
+        let k = self.svc.key_for_inline(k, self.ctx, || self.sample_privacy_once().blocks_hint());
         client::key(self.me, k, composing, allow_learning, left_context)
     }
 }
@@ -1783,12 +1803,19 @@ impl SetAsciiOuterPort for TextService_Impl {
 
 #[cfg(windows)]
 impl TextService_Impl {
+    fn end_inline_after_panic(&self) {
+        let comp = self.comp.try_borrow_mut().ok().and_then(|mut slot| slot.take());
+        if let Some(c) = comp.filter(|c| c.has_inline()) {
+            doc::end_composition_later(self.tid.get(), c);
+        }
+    }
+
     /// A COM method body: panics become a bare failure code, the host is told to reset and the composition object dropped (docs/spec/windows-tip.md §3.9).
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         guard::com_with(f, || {
             self.clear_null_focus_defer();
             self.clear_pending_key_meta();
-            drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+            self.end_inline_after_panic();
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
             self.clear_anchor_cache();
             self.clear_layout_retry();
@@ -1810,7 +1837,7 @@ impl TextService_Impl {
             self.clear_null_focus_defer();
             self.clear_pending_key_meta();
             client::reset_after_panic();
-            drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+            self.end_inline_after_panic();
             let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
             self.clear_anchor_cache();
             self.clear_layout_retry();
@@ -2330,7 +2357,7 @@ impl TextService_Impl {
     }
 
     fn atoms(&self) -> doc::Atoms {
-        doc::Atoms { composing: self.atom.get(), active: self.atom_active.get() }
+        doc::Atoms { composing: self.atom.get(), active: self.atom_active.get(), prediction: self.atom_prediction.get() }
     }
 
     fn ui_elem_mgr(&self) -> Option<ITfUIElementMgr> {
@@ -2957,6 +2984,7 @@ impl TextService_Impl {
             let cats: ITfCategoryMgr = CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
             self.atom.set(cats.RegisterGUID(&DISPLAY_ATTR_COMPOSING)?);
             self.atom_active.set(cats.RegisterGUID(&DISPLAY_ATTR_ACTIVE)?);
+            self.atom_prediction.set(cats.RegisterGUID(&DISPLAY_ATTR_PREDICTION)?);
             // The keyboard is "open"; while this compartment reads closed, the key sinks pass keys through.
             Self::set_open(mgr, tid);
             self.last_openclose.set(true);
@@ -3648,6 +3676,7 @@ impl TextService_Impl {
             } else {
                 Vec::new()
             };
+            let k = svc.key_for_inline(k, &ctx2, || privacy.blocks_hint());
             let reply = client::key(me, k, composing, allow_learning, left_context);
             // Event 66 starts when the answer is in hand.
             let t_out = timing::now_us();
@@ -4148,7 +4177,7 @@ impl TextService_Impl {
                 self.clear_null_focus_defer();
                 self.clear_pending_key_meta();
                 client::reset_after_panic();
-                drop(self.comp.try_borrow_mut().map(|mut c| c.take()));
+                self.end_inline_after_panic();
                 let _ = self.last_preedit.try_borrow_mut().map(|mut p| *p = (Vec::new(), 0, None));
                 self.clear_anchor_cache();
                 self.clear_layout_retry();
@@ -4196,7 +4225,8 @@ impl TextService_Impl {
                 cand::hide_later();
                 self.poll_ended();
                 self.schedule_layout_unadvise();
-                // The app ended it; the text is already in the document as displayed. Only the underline and the host's state are left.
+                // Keep the actual preedit when the app ends the composition itself.
+                let _ = doc::clear_inline(ecwrite, &c);
                 // SAFETY: live interfaces; best effort.
                 unsafe {
                     if let (Ok(range), Ok(p)) = (done.GetRange(), c.ctx.GetProperty(&GUID_PROP_ATTRIBUTE)) {
@@ -4540,6 +4570,8 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
                 Ok(DisplayInfo::composing().into())
             } else if g == DISPLAY_ATTR_ACTIVE {
                 Ok(DisplayInfo::active().into())
+            } else if g == DISPLAY_ATTR_PREDICTION {
+                Ok(DisplayInfo::prediction().into())
             } else {
                 Err(Error::from_hresult(E_INVALIDARG))
             }
@@ -4837,6 +4869,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: Vec::new(),
         }
     }
@@ -5104,6 +5137,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates,
         }
     }
@@ -6013,6 +6047,7 @@ mod tests {
                 english_run_utf16_len: 3,
                 active_span_utf16_start: 0,
                 active_span_utf16_len: 0,
+                inline_prediction_utf16: 0,
                 candidates: Vec::new(),
             }
         }
@@ -6954,7 +6989,7 @@ mod tests {
             view_obj.wnd.set(normal_edit.0);
             let svc = ComObject::new(TextService::new());
             svc.active.set(true);
-            *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
+            *svc.comp.borrow_mut() = Some(Comp::new(comp.clone(), ctx.clone()));
             svc.last_anchor.borrow_mut().record(comp_key, ctx_key, cached_rect, normal_edit.0 .0 as usize);
             let show = cand::capture(1, &ctx, &comp, &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut())
                 .expect("fallback from CompAnchorCache succeeds on non-password context");
@@ -7008,7 +7043,7 @@ mod tests {
             };
 
             let arm_retry = |svc: &ComObject<TextService>, ctx: &ITfContext, comp: &ITfComposition| {
-                *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
+                *svc.comp.borrow_mut() = Some(Comp::new(comp.clone(), ctx.clone()));
                 let show = cand::capture(1, ctx, comp, &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("Fallback C");
                 assert!(show.needs_layout_retry && show.rect.is_none());
                 svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show))));
@@ -7194,7 +7229,7 @@ mod tests {
             let comp: ITfComposition = ComObject::new(MockComposition { range }).to_interface();
             let svc = ComObject::new(TextService::new());
             svc.active.set(true);
-            *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
+            *svc.comp.borrow_mut() = Some(Comp::new(comp.clone(), ctx.clone()));
 
             let mut out_a = cand_out();
             out_a.candidates = vec!["舊".encode_utf16().collect()];

@@ -855,6 +855,7 @@ fn out_of(s: &Snap) -> Out {
         english_run_utf16_len: s.english_run_utf16_len,
         active_span_utf16_start: s.active_span_start,
         active_span_utf16_len: s.active_span_len,
+        inline_prediction_utf16: 0,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
     }
 }
@@ -1889,16 +1890,16 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     let o0 = a.key(ctx, 's');
     let passive = pipe_wait_pred_snapshot(&mut a, ctx, 0, o0);
     check(
-        passive.candidate_selected == -1 && passive.candidate_vertical == 2 && !passive.candidates.is_empty() && proto::out_ok(&passive),
+        passive.candidate_selected == -1 && passive.candidate_vertical == 2 && passive.inline_prediction().is_some() && proto::out_ok(&passive),
         "pipe delivers passive vertical prediction row",
     );
 
-    // 2. `Tab` enters prediction row (`candidate_selected == 0`), `Esc` exits back to passive (`-1`).
-    let tab_key = parse_keys("tab")[0];
-    let entered = a.keyk(ctx, tab_key);
+    // 2. `Shift+Tab` enters prediction row (`candidate_selected == 0`), `Esc` exits back to passive (`-1`).
+    let tab_key = Key { modifiers: proto::TAB_WITHOUT_INLINE, ..parse_keys("tab")[0] };
+    let entered = a.keyk(ctx, parse_keys("S+tab")[0]);
     check(
         entered.handled && entered.candidate_selected == 0 && entered.candidate_vertical == 2 && !entered.candidates.is_empty(),
-        "Tab enters prediction row",
+        "Shift+Tab enters prediction row",
     );
     let exited = a.keyk(ctx, kind(ESC));
     check(exited.handled && exited.candidate_selected == -1 && exited.candidate_vertical == 2, "Esc exits prediction row back to passive");
@@ -1909,6 +1910,15 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     let want_first = re_entered.candidates[0].clone();
     let d1 = a.key(ctx, '1');
     check(d1.handled && d1.preedit == want_first, "digit 1 selects item 0 from entered prediction row");
+
+    a.send(&ClientMsg::Release { ctx });
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Plain Tab accepts the visible preview and leaves the accepted word in the composition.
+    let o0 = a.key(ctx, 's');
+    let passive = pipe_wait_pred_snapshot(&mut a, ctx, 0, o0);
+    let accepted = a.keyk(ctx, parse_keys("tab")[0]);
+    check(accepted.handled && accepted.commit.is_empty() && accepted.preedit == passive.candidates[0], "Tab accepts the inline prediction");
 
     a.send(&ClientMsg::Release { ctx });
     std::thread::sleep(Duration::from_millis(50));
@@ -1946,7 +1956,7 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     // 5. `T_PICK` while `RR` is in flight (`GATE` held): returns immediately without `catch_up` (`ENTER_WAITS` unchanged).
     {
         let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, candidates: Vec::new() };
+        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, inline_prediction_utf16: 0, candidates: Vec::new() };
         for k in parse_keys("j i 3 2 / 3 u space v u 8 4 y 9 4 e j i 4 f m 4") {
             last = a.keyk(ctx, k);
         }

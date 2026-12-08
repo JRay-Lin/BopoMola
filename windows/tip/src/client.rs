@@ -112,6 +112,7 @@ pub(crate) const fn token_may_menu_action(app_container: bool, restricted: bool,
 /// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`).
 pub(crate) fn sanitize_mismatched_out(out: &mut Out) {
     out.pred_pending = false;
+    out.inline_prediction_utf16 = 0;
     out.english_run_utf16_start = 0;
     out.english_run_utf16_len = 0;
     out.active_span_utf16_start = 0;
@@ -1925,6 +1926,7 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: vec![],
         }
     }
@@ -2524,6 +2526,7 @@ mod guard_tests {
             english_run_utf16_len: 2,
             active_span_utf16_start: 1,
             active_span_utf16_len: 1,
+            inline_prediction_utf16: 0,
             candidates: (0..27).map(|i| vec![0x4E00 + i as u16]).collect(),
         }
     }
@@ -2771,6 +2774,7 @@ mod pending_key_tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            inline_prediction_utf16: 0,
             candidates: vec![],
         }
     }

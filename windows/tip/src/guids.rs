@@ -11,6 +11,7 @@ pub const PROFILE_SHANJIE: GUID = GUID::from_u128(IDS.profile);
 pub const DISPLAY_ATTR_COMPOSING: GUID = GUID::from_u128(IDS.display_attr);
 /// The display attribute of the active word/span or open English run (solid underline + highlight).
 pub const DISPLAY_ATTR_ACTIVE: GUID = GUID::from_u128(IDS.display_attr_active);
+pub const DISPLAY_ATTR_PREDICTION: GUID = GUID::from_u128(IDS.display_attr_prediction);
 /// The `ITfCandidateListUIElement` GUID for UILess mode.
 pub const UI_ELEMENT_CAND: GUID = GUID::from_u128(IDS.ui_element_cand);
 

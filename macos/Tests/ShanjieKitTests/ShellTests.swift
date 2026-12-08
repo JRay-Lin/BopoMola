@@ -14,8 +14,8 @@ final class ShellTests: XCTestCase {
         resources = try XCTUnwrap(TestData.resources())
     }
 
-    private func makeShell(secure: Bool = false, store: LayoutStore = MemoryLayoutStore(), english: EnglishStore = MemoryEnglishStore(overwrite: true)) -> Shell {
-        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: store, learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+    private func makeShell(secure: Bool = false, store: LayoutStore = MemoryLayoutStore(), english: EnglishStore = MemoryEnglishStore(overwrite: true), inlinePrediction: Bool = false) -> Shell {
+        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: store, learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), inlinePrediction: inlinePrediction)
         XCTAssertNotNil(shell.engine)
         return shell
     }
@@ -98,6 +98,38 @@ final class ShellTests: XCTestCase {
         c.session.activate()
         c.type("su3 ")
         XCTAssertEqual(c.panel.lineRect, c.client.line)
+    }
+
+    func testInlinePredictionDoesNotCommitUntilAccepted() throws {
+        let c = Controller(makeShell(inlinePrediction: true))
+        c.session.activate()
+        c.type("s")
+        let first = try XCTUnwrap(c.panel.items.first)
+        XCTAssertEqual(c.client.marked, "ㄋ" + first)
+        XCTAssertEqual(c.client.calls.last, .mark("ㄋ" + first, cursor: 1, underlined: true))
+        XCTAssertEqual(c.client.underlineRuns.last?.style, 0)
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "ㄋ")
+
+        c.type("s")
+        let accepted = try XCTUnwrap(c.panel.items.first)
+        XCTAssertTrue(c.press(48))
+        XCTAssertTrue(c.client.marked.hasPrefix(accepted))
+        XCTAssertEqual(c.client.text, "ㄋ")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "ㄋ" + accepted)
+    }
+
+    func testShiftTabShowsAlternativesAndRemovesInlinePrediction() throws {
+        let c = Controller(makeShell(inlinePrediction: true))
+        c.session.activate()
+        c.type("s")
+        let second = try XCTUnwrap(c.panel.items.dropFirst().first)
+        XCTAssertTrue(c.press(48, flags: .shift))
+        XCTAssertEqual(c.panel.selected, 0)
+        XCTAssertEqual(c.client.marked, "ㄋ")
+        XCTAssertTrue(c.type("2")[0])
+        XCTAssertEqual(c.client.marked, second)
     }
 
     /// docs/spec/macos-shell.md §2.3, §8.1: the panel takes the client's light or dark appearance.

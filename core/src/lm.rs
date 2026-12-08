@@ -1000,6 +1000,27 @@ impl Lm {
         LeU32Slice(&self.raw[range])
     }
 
+    /// The candidates available in the contextual row, remembering the trigram lookup for scoring them.
+    pub(crate) fn contextual_successors(&self, cfg: Scoring, u: Option<u32>, v: u32, memo: &mut TriMemo) -> Vec<u32> {
+        let Some(previous) = self.successor_word(v) else { return Vec::new() };
+        let mut ids: Vec<_> = self.successor_ids(previous).iter().collect();
+        if let (Some(table), Some(ctx)) = (self.tri_table(cfg), self.tri_of(cfg, u, Some(v), memo)) {
+            ids.extend(table.successor_ids(ctx));
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        ids
+    }
+
+    /// Vocabulary text for a successor other than a sentence marker.
+    pub(crate) fn successor_word(&self, id: u32) -> Option<&str> {
+        let id = id as usize;
+        if !(2..self.v).contains(&id) {
+            return None;
+        }
+        std::str::from_utf8(&self.raw[self.voff[id] as usize + 2..self.voff[id + 1] as usize]).ok()
+    }
+
     /// `word` for a caller that looked the ids up once: `ctx` from `context_of(v)`, `w` from `word_id`. `cfg` as in `unigram_back`: the
     /// prediction row of a formal engine scores with `FORMAL_KN_BETA` like its decoding (research CLI `--kn-beta 0.75` and lm.profile_lm
     /// did the same); only `cfg.lam` and its beta count, never its trigram table.

@@ -1546,6 +1546,38 @@ pub unsafe extern "C" fn shanjie_rerank_free(job: *mut ShanjieRerankJob) {
 
 // docs/spec/prediction.md §12.6: the prediction row off the key path, in the shape of the rerank group above (take, run on any thread, apply, free).
 
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_inline_prediction(engine: *mut ShanjieEngine, on: u32) -> i32 {
+    guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use.
+        unsafe { &mut (*engine).0 }.set_inline_prediction(on == 1);
+        SHANJIE_OK
+    })
+}
+
+/// # Safety
+/// `engine` is NULL or a live handle; `offset` is NULL or valid for one write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_inline_prediction_offset(engine: *const ShanjieEngine, offset: *mut u32) -> i32 {
+    guard(|| {
+        if engine.is_null() || offset.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle and writable offset, single-threaded use.
+        let Some(value) = unsafe { &(*engine).0 }.inline_prediction_offset() else { return SHANJIE_NO_CHANGE };
+        unsafe { *offset = value };
+        SHANJIE_OK
+    })
+}
+
 /// docs/spec/prediction.md §12.2: with `on` 1 `shanjie_engine_key`, `shanjie_engine_pick` and `shanjie_engine_rerank_apply` leave the row to a job (the output
 /// carries an empty row until it is applied); 0 (the default) computes it inside the call. 2 for any other value, state unchanged. Changes nothing the row
 /// has now, so there is no output.
