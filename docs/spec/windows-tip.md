@@ -845,7 +845,7 @@ Windows 版標點候選註記（`docs/spec/keys-and-composition.md` §8.3）：W
   | `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`english.tsv`、`mixed-words.tsv` |
   | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json` |
   | `data\lm\` | `data/models.tsv` 列的全部 7 個：`bigram.sjlm`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` |
-  | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`、`name-suggestion-index-BSD-3-Clause.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` |
+  | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`、`name-suggestion-index-BSD-3-Clause.txt`、`ESDB-Copyright.txt`、`Linguist-MIT.txt`、`Homebrew-BSD-2-Clause.txt`、`GoogleBooksNgram-CC-BY-3.0.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` |
 
   - 和 Mac 版 `scripts/build-app.sh` 的差別：五個詞包、`data\models.tsv` 與 `english.tsv`（「英文或注音」比較用的計數表，連同 `digits.tsv` 與 `mixed-words.tsv` 由核心自動載入）完整與 Mac 版一致；沒有 Sparkle 的授權檔；`LICENSE` 在根而不在 `LICENSES\`。模型和 Mac 版一樣是全部 7 個：常駐程序載入 `bigram.sjlm` 時連旁邊的辨類、承接與兩個 trigram 表一起載，少了 `classes.sjc` 會載入失敗，少了其他的那一項會默默關掉，解碼結果就和量過的不同（§3.4）。
   - 模型與 `colloquial-attribution.tsv` 的 SHA-256 要符合 `data/*.sha256`（`check-msi.ps1` 核對）。

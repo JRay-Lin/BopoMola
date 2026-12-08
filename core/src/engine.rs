@@ -1434,7 +1434,7 @@ pub struct Engine {
     /// docs/spec/prediction.md §3.5: the English words the completions of an open run are taken from, in lower case with the count of the `E` row
     /// (`None`: only in the lists of official writings), sorted by the word; built at the first use from the English table (`auto_table`, when one is
     /// loaded) and those lists, dropped when the table changes.
-    en_index: Option<Arc<Vec<(String, Option<u64>)>>>,
+    en_index: Option<Arc<EnIndex>>,
     /// Test hook (`set_english_complete`, default on): whether the row of an open run carries English completions.
     en_complete: bool,
     digit_cache: Option<Arc<DigitCache>>,
@@ -3943,17 +3943,11 @@ impl Engine {
     }
 
     /// docs/spec/prediction.md §3.5: the English words completions come from (see the field).
-    fn english_index(&mut self) -> Arc<Vec<(String, Option<u64>)>> {
+    fn english_index(&mut self) -> Arc<EnIndex> {
         if let Some(i) = &self.en_index {
             return i.clone();
         }
-        let mut words: HashMap<String, Option<u64>> = english_table().keys().map(|w| (w.clone(), None)).collect();
-        if let Some(t) = &self.auto_table {
-            words.extend(t.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w.to_string(), Some(n))));
-        }
-        let mut v: Vec<(String, Option<u64>)> = words.into_iter().collect();
-        v.sort();
-        let i = Arc::new(v);
+        let i = Arc::new(EnIndex::build(english_table().keys().map(String::as_str), self.auto_table.as_deref()));
         self.en_index = Some(i.clone());
         i
     }
@@ -3991,10 +3985,9 @@ impl Engine {
         if self.en_complete {
             let index = self.english_index();
             let lower = u.to_ascii_lowercase();
-            let from = index.partition_point(|(w, _)| *w < lower);
-            let mut hits: Vec<&(String, Option<u64>)> = index[from..].iter().take_while(|(w, _)| w.starts_with(&lower)).filter(|(w, _)| w.len() > lower.len()).collect();
+            let mut hits: Vec<(&str, Option<u64>)> = index.completions(&lower).collect();
             // A count of `None` sorts last: `Some(n)` compares above it.
-            let order = |a: &&(String, Option<u64>), b: &&(String, Option<u64>)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+            let order = |a: &(&str, Option<u64>), b: &(&str, Option<u64>)| b.1.cmp(&a.1).then(a.0.cmp(b.0));
             if hits.len() > PREDICT_MAX {
                 hits.select_nth_unstable_by(PREDICT_MAX - 1, order);
                 hits.truncate(PREDICT_MAX);
@@ -7606,6 +7599,88 @@ mod sinit_tests {
         assert_eq!(sinit_swap(&mut best, &fuzzy_only, &mut pool, &LEARNED), Swap::Missing, "a learned path with a fuzzy word is not a candidate");
         assert_eq!(pool, (0..8).collect::<Vec<_>>());
         assert_eq!(best.len(), 10);
+    }
+}
+
+/// docs/spec/prediction.md §3.5: the English words the completions of an open run come from, sorted by the word, in one arena. A `String`
+/// per word cost about 56 bytes a word, and building it through a map of cloned words left more behind: with the 200,000-word table the
+/// footprint after typing English grew 21.9 MiB (ENGLISH-LEX-200K §3.6, AWS EC2 mac2); here an entry is 16 bytes and the words are not cloned.
+pub(crate) struct EnIndex {
+    arena: String,
+    /// (offset in `arena`, length, whether the word has an `E` row, its count): no `E` row = only in the lists of official writings.
+    items: Vec<(u32, u16, bool, u64)>,
+}
+
+impl EnIndex {
+    /// The words of the lists of official writings (no count) and the `E` rows of `table` that start with a letter (their count; a word in
+    /// both takes the count), less every word the table marks `nopredict`.
+    pub(crate) fn build<'a>(writings: impl Iterator<Item = &'a str>, table: Option<&'a AutoTable>) -> EnIndex {
+        let mut v: Vec<(&str, Option<u64>)> = writings.map(|w| (w, None)).collect();
+        let mut marked: Vec<&str> = Vec::new();
+        if let Some(t) = table {
+            v.extend(t.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w, Some(n))));
+            // A word marked `nopredict` is no completion, from any of the three sources (it is still typed and decided as before).
+            marked.extend(t.no_predict_words());
+        }
+        marked.sort_unstable();
+        // By the word, and within one word the count first, so that `dedup` keeps it.
+        v.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+        v.dedup_by(|b, a| a.0 == b.0);
+        v.retain(|(w, _)| marked.binary_search(w).is_err());
+        let mut arena = String::with_capacity(v.iter().map(|(w, _)| w.len()).sum());
+        let mut items = Vec::with_capacity(v.len());
+        for (w, n) in v {
+            let off = u32::try_from(arena.len()).expect("the English completion words fit in 4 GiB");
+            let len = u16::try_from(w.len()).expect("an English word is shorter than 64 KiB");
+            arena.push_str(w);
+            items.push((off, len, n.is_some(), n.unwrap_or(0)));
+        }
+        EnIndex { arena, items }
+    }
+
+    fn get(&self, i: usize) -> (&str, Option<u64>) {
+        let (off, len, has, n) = self.items[i];
+        (&self.arena[off as usize..off as usize + len as usize], has.then_some(n))
+    }
+
+    /// The words that start with `lower` and are longer than it, in the order of the words, with their counts.
+    pub(crate) fn completions<'s>(&'s self, lower: &'s str) -> impl Iterator<Item = (&'s str, Option<u64>)> + 's {
+        let from = self.items.partition_point(|&(off, len, ..)| &self.arena[off as usize..off as usize + len as usize] < lower);
+        (from..self.items.len()).map(|i| self.get(i)).take_while(move |(w, _)| w.starts_with(lower)).filter(move |(w, _)| w.len() > lower.len())
+    }
+}
+
+#[cfg(test)]
+mod en_index_tests {
+    use super::*;
+
+    /// The index as it was built before EnIndex (a map of cloned words, sorted into a Vec of Strings): the oracle.
+    fn by_map(table: &AutoTable) -> Vec<(String, Option<u64>)> {
+        let mut words: HashMap<String, Option<u64>> = english_table().keys().map(|w| (w.clone(), None)).collect();
+        words.extend(table.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w.to_string(), Some(n))));
+        for w in table.no_predict_words() {
+            words.remove(w);
+        }
+        let mut v: Vec<(String, Option<u64>)> = words.into_iter().collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_arena_index_lists_what_the_map_of_strings_listed() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lexicon/english.tsv")).unwrap();
+        let table = AutoTable::parse(&text).expect("the shipped english.tsv parses");
+        let old = by_map(&table);
+        let new = EnIndex::build(english_table().keys().map(String::as_str), Some(&table));
+        let all: Vec<(String, Option<u64>)> = (0..new.items.len()).map(|i| new.get(i)).map(|(w, n)| (w.to_string(), n)).collect();
+        assert!(all.len() > 100_000, "the shipped table is large: {}", all.len());
+        assert!(all == old, "the same words and counts in the same order");
+        let mut prefixes: Vec<String> = (b'a'..=b'z').map(|c| (c as char).to_string()).collect();
+        prefixes.extend(b"amsz".iter().flat_map(|&c| (b'a'..=b'z').map(move |d| format!("{}{}", c as char, d as char))));
+        for p in prefixes {
+            let want: Vec<(&str, Option<u64>)> = old.iter().filter(|(w, _)| w.starts_with(&p) && w.len() > p.len()).map(|(w, n)| (w.as_str(), *n)).collect();
+            assert_eq!(new.completions(&p).collect::<Vec<_>>(), want, "prefix {p}");
+        }
     }
 }
 
