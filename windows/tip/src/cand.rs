@@ -2234,7 +2234,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn update_of_shown_window_above_text_does_not_park_it_below() {
-        use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, SWP_NOMOVE, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDPROC};
+        use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetWindowRect, SetWindowLongPtrW, GWLP_WNDPROC, SWP_NOMOVE, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDPROC};
         thread_local! {
             static MOVES: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
             static ORIGINAL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -2253,10 +2253,31 @@ mod tests {
                 CallWindowProcW(original, hwnd, msg, w, l)
             }
         }
+        struct DestroyGuard;
+        impl Drop for DestroyGuard {
+            fn drop(&mut self) {
+                destroy();
+            }
+        }
+        struct SubclassGuard {
+            hwnd: HWND,
+            orig: isize,
+        }
+        impl Drop for SubclassGuard {
+            fn drop(&mut self) {
+                // SAFETY: restoring the thread's candidate window procedure saved when this guard was created.
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self.orig);
+                }
+                ORIGINAL.with(|o| o.set(0));
+            }
+        }
 
         let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         destroy();
-        // SAFETY: plain monitor queries.
+        let _destroy = DestroyGuard;
+        let _dpi = DpiScope::enter();
+        // SAFETY: plain monitor queries in the same Per-Monitor v2 DPI scope as `show_inner`.
         let work = unsafe {
             let mon = MonitorFromRect(&RECT { left: 100, top: 100, right: 101, bottom: 101 }, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -2272,15 +2293,29 @@ mod tests {
         assert!(show_with_action(&show(), None));
         let (hwnd, shown) = window_for_test().expect("candidate window created");
         assert!(shown);
+        let mut initial_rect = RECT::default();
+        // SAFETY: querying the candidate window's rect in PMv2 coordinates.
+        assert!(unsafe { GetWindowRect(hwnd, &mut initial_rect) }.is_ok());
+        assert!(initial_rect.bottom <= text.top, "initial window should open above text: win={initial_rect:?} text={text:?}");
 
-        // SAFETY: subclassing this thread's window for the update only; the original procedure is put back below.
-        unsafe { ORIGINAL.with(|o| o.set(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, { let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = spy; f as usize as isize }))) };
-        let updated = show_with_action(&show(), None);
-        // SAFETY: as above.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ORIGINAL.with(|o| o.get())) };
+        MOVES.with(|m| m.borrow_mut().clear());
+        // SAFETY: subclassing this thread's window for the update only; `SubclassGuard` restores it on exit or unwind.
+        let orig = unsafe {
+            let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = spy;
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, f as usize as isize)
+        };
+        assert_ne!(orig, 0, "subclassing candidate window failed");
+        ORIGINAL.with(|o| o.set(orig));
+        let updated = {
+            let _sub = SubclassGuard { hwnd, orig };
+            show_with_action(&show(), None)
+        };
+        let mut after_rect = RECT::default();
+        // SAFETY: querying the candidate window's rect after the update.
+        assert!(unsafe { GetWindowRect(hwnd, &mut after_rect) }.is_ok());
         let still_shown = window_for_test().is_some_and(|(h, s)| h == hwnd && s);
-        destroy();
         assert!(updated && still_shown, "the update redrew the same, still shown window");
+        assert!(after_rect.bottom <= text.top, "updated window should remain above text: win={after_rect:?} text={text:?}");
         let moves = MOVES.with(|m| m.take());
         assert!(moves.iter().all(|&y| y < text.top), "window parked below the text during the update: {moves:?}");
     }
