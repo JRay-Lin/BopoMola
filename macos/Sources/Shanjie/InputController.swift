@@ -370,6 +370,8 @@ final class FallbackGlass: NSVisualEffectView, GlassSurface {
         blendingMode = .behindWindow
         state = .active
         tint.wantsLayer = true
+        tint.layer?.cornerCurve = .circular
+        tint.layer?.masksToBounds = true
         tint.frame = bounds
         tint.autoresizingMask = [.width, .height]
         addSubview(tint)
@@ -386,7 +388,12 @@ final class FallbackGlass: NSVisualEffectView, GlassSurface {
     }
 
     var cornerRadius: CGFloat = 0 {
-        didSet { if cornerRadius != oldValue { maskImage = cornerRadius > 0 ? Self.mask(radius: cornerRadius) : nil } }
+        didSet {
+            if cornerRadius != oldValue {
+                maskImage = cornerRadius > 0 ? Self.mask(radius: cornerRadius) : nil
+                tint.layer?.cornerRadius = cornerRadius
+            }
+        }
     }
 
     var tintColor: NSColor? {
