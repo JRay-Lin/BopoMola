@@ -1094,7 +1094,7 @@ fn punct_layout_1_leaves_the_other_keys() {
     assert!(k(&mut e, plain('\\')).preedit == "＼");
     // An unknown value: refused, the layout stays 1.
     let mut e = layout1(Layout::Standard);
-    assert!(e.set_punct_layout(3).unwrap().is_none());
+    assert!(e.set_punct_layout(4).unwrap().is_none());
     assert!(k(&mut e, plain('\'')).preedit == "、");
     // The snapshot of the call equals the output before it.
     let mut e = std();
@@ -1133,4 +1133,35 @@ fn single_char_base_refill_zi_appears_in_uncapped_candidate_window() {
         assert_eq!(all.first().map(String::as_str), Some("資"), "{profile:?}: first candidate is 資");
         assert!(all.iter().any(|c| c == "觜"), "{profile:?}: 觜 appears in the uncapped ㄗ candidate window");
     }
+}
+
+#[test]
+fn punct_layout_3_falls_back_to_layout_0_on_zhuyin_under_scheme_0() {
+    for (layout, label) in [(Layout::Standard, "std"), (Layout::Eten, "eten")] {
+        for &(ch, shift) in &[
+            (',', true), ('.', true), ('/', true), ('1', true), (';', true),
+            ('[', true), (']', true), ('9', true), ('0', true), ('`', true),
+            ('\\', true), ('\'', true), ('2', true), ('6', true), ('-', true),
+            ('[', false), (']', false), ('\\', false), ('\'', false), ('=', false), ('`', false),
+        ] {
+            for pre in ["", NIHAO] {
+                let mut l0 = eng(layout);
+                let mut l3 = eng(layout);
+                l0.set_punct_layout(0).unwrap();
+                l3.set_punct_layout(3).unwrap();
+                if !pre.is_empty() {
+                    let keys = if layout == Layout::Standard { NIHAO } else { "ne3hz3" };
+                    typ(&mut l0, keys);
+                    typ(&mut l3, keys);
+                }
+                let key = punct_key(ch, shift);
+                assert!(k(&mut l3, key) == k(&mut l0, key), "{label} ch={ch} shift={shift} pre={pre}");
+                assert!(kk(&mut l3, KeyKind::Enter) == kk(&mut l0, KeyKind::Enter));
+            }
+        }
+    }
+    // ETen ' stays Zhuyin ㄘ even with punct_layout = 3.
+    let mut eten = eng(Layout::Eten);
+    eten.set_punct_layout(3).unwrap();
+    assert_eq!(k(&mut eten, plain('\'')).preedit, "ㄘ");
 }
