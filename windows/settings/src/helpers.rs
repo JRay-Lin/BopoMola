@@ -501,8 +501,13 @@ pub(crate) fn validate_settings_dword(val_name: &str, value: u32) -> Option<u32>
         | VAL_TONE3_SANDHI
         | VAL_CANDIDATE_VERTICAL
         | VAL_DIAG_LOG => Some(u32::from(value != 0)),
-        // 2-choice enums (`0..=1`)
-        VAL_KEY_SCHEME | VAL_PUNCT_LAYOUT => Some(value.min(1)),
+        // 2-choice enum (`0..=1`: Mac / Microsoft Zhuyin)
+        VAL_KEY_SCHEME => Some(value.min(1)),
+        // Windows punctuation layout (`0` Apple / `1` McBopomofo / `3` Pinyin-Shuangpin; `2` is Linux-only Chewing)
+        VAL_PUNCT_LAYOUT => Some(match value {
+            0 | 1 | 3 => value,
+            _ => 0,
+        }),
         // 3-choice enums (`0..=2`)
         // `ShuangpinScheme` 0 Microsoft / 1 GB / 2 custom (SHUANGPIN-SCHEME-2); `ShuangpinCustomGen` and `ShuangpinCustomName` are written only
         // by `sj_settings_import_shuangpin_file` / `sj_settings_reset_shuangpin_scheme`.
