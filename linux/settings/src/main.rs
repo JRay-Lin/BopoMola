@@ -42,6 +42,8 @@ const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒�
 const MSG_CLEAR_OK: &str = "已清除選字記憶。";
 const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
 const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
+/// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
+const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
 /// The rows of settings the Linux engine does not use yet show this and are greyed (the value is kept).
 const NEXT_VERSION: &str = "下一版提供";
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
@@ -567,7 +569,8 @@ fn build(app: &adw::Application) {
         });
     }
 
-    cx.combo(&g, "標點排列", &["macOS 注音", "小麥注音", "新酷音"], ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
+    let r = cx.combo(&g, "標點排列", PUNCT_LAYOUT_LABELS, ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
+    info(&r, "拼音／雙拼僅於雙拼與漢語拼音生效（微軟注音習慣除外）；注音排列下依按鍵習慣自動套用 macOS 注音或新酷音標點。");
     let r = cx.switch(&g, "部分符號使用半形", ws::VAL_HALF_PUNCT, |s| s.half_punct);
     info(&r, "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可按 ↓ 選取。");
     let exp = adw::ExpanderRow::new();
@@ -758,7 +761,7 @@ mod tests {
             (ws::VAL_KEY_SCHEME, 3),
             (ws::VAL_LAYOUT, LAYOUT_LABELS.len() as u32),
             (ws::VAL_SHUANGPIN_SCHEME, SHUANGPIN_ALL_LABELS.len() as u32),
-            (ws::VAL_PUNCT_LAYOUT, 3),
+            (ws::VAL_PUNCT_LAYOUT, PUNCT_LAYOUT_LABELS.len() as u32),
             (ws::VAL_PROFILE_MODE, 3),
             (ws::VAL_SHIFT_SIDE, 3),
             (ws::VAL_RERANK_LEVEL, 3),
@@ -773,6 +776,7 @@ mod tests {
         assert_eq!(LAYOUT_LABELS[2], "雙拼");
         assert_eq!(SHUANGPIN_BUILTIN_LABELS, &["微軟雙拼", "國標雙拼"]);
         assert_eq!(SHUANGPIN_ALL_LABELS, &["微軟雙拼", "國標雙拼", "自訂"]);
+        assert_eq!(PUNCT_LAYOUT_LABELS[3], "拼音／雙拼");
         for (bit, _) in ws::HALF_PUNCT_ITEMS {
             assert!(sf::valid(ws::VAL_HALF_PUNCT_MASK, 1 << bit));
         }
