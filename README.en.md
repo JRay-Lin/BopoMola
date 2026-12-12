@@ -103,11 +103,11 @@ On v1.2.0 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 m
 
 ### Memory Breakdown (v1.2.0)
 
-Process RSS counts every clean read-only `mmap` page the OS has cached from the model and lexicon files; macOS Activity Monitor's Memory column (`phys_footprint`) only charges private memory. The table below is a `vmmap` breakdown of one process on a local Mac (Apple M6, macOS 27.2.1) with the default 4 packs and TinyLM loaded, after replaying `dev302` in the Chat profile with a rerank after each row (`262.0 MiB` engine resident sum, excluding macOS shared system libraries). v1.2.0 maps only the trigram table of the current profile: `trigram-chat.sjt3` for Chat, `trigram.sjt3` for Formal (`45.1 MiB` resident). Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
+Process RSS counts every clean read-only `mmap` page the OS has cached from the model and lexicon files; macOS Activity Monitor's Memory column (`phys_footprint`) only charges private memory. The table below is a `vmmap` breakdown of one process on a local Mac (Apple M6, macOS 27.2.1) with the default 4 packs and TinyLM loaded, after replaying `dev302` in the Chat profile with a rerank after each row (`262.0 MiB` engine resident sum, excluding macOS shared system libraries). v1.2.0 maps a trigram table on first use: a process that only uses Chat maps only `trigram-chat.sjt3`; Formal uses `trigram.sjt3` (`45.1 MiB` resident). Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
 
 | Component | Contents / Files | Resident (MiB) | Share | Nature |
 |---|---|---:|---:|---|
-| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (three runs `87.0`–`87.6`; without packs `79.3`–`81.0`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
+| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`27.2` live allocations, the rest mostly freed blocks and fragmentation the allocator keeps; three runs `87.0`–`87.6`; sampled every 10 rows over the whole 613-row dev set `70.6`–`99.3`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
 | Trigram LM (`SJ-CX`) | `trigram-chat.sjt3` (Chat) | `8.7` | `3.3%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
 | Bigram & statistical tables | `bigram.sjlm` (`71.4`) + `bigram.sjli` (`3.3`) + `classes.sjc` (`5.8`) + `colloquial.sjlm` (`4.5`) + `kn.sjkn` (`1.5`) | `86.5` | `33.0%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
 | Precompiled lexicon & prediction index | `lexicon-core.sjlx` (`27.0`) + `predidx-core.sjpi` (`23.4`) | `50.4` | `19.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |

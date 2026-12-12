@@ -171,8 +171,8 @@
 <table>
 <thead><tr><th>部分</th><th>包含項目／檔案</th><th class="num">常駐（MiB）</th><th class="num">佔比</th><th>記憶體性質</th></tr></thead>
 <tbody>
-<tr><td>程序私有常駐<br><code>phys_footprint</code></td><td>引擎執行期狀態、預設 4 詞包、英文／數字表與配置器頁（三輪 87.0–87.6 MiB；不載詞包 79.3–81.0 MiB）</td><td class="num">87.0</td><td class="num">33.2%</td><td>私有（dirty），活動監視器計入</td></tr>
-<tr><td>三元語言模型（連文）</td><td><code>trigram-chat.sjt3</code>（聊天；書面改映射 <code>trigram.sjt3</code>，常駐 45.1）</td><td class="num">8.7</td><td class="num">3.3%</td><td>唯讀 <code>mmap</code>（0 KB dirty，OS 可直接回收）</td></tr>
+<tr><td>程序私有常駐<br><code>phys_footprint</code></td><td>引擎執行期狀態、預設 4 詞包、英文／數字表與配置器頁（仍在使用的配置 27.2 MiB，其餘主要是配置器保留的已釋放區塊與碎片；不載詞包 79.3–81.0 MiB）</td><td class="num">87.0</td><td class="num">33.2%</td><td>私有（dirty），活動監視器計入</td></tr>
+<tr><td>三元語言模型（連文）</td><td><code>trigram-chat.sjt3</code>（聊天；三元表用到才映射，書面設定用 <code>trigram.sjt3</code>，常駐 45.1）</td><td class="num">8.7</td><td class="num">3.3%</td><td>唯讀 <code>mmap</code>（0 KB dirty，OS 可直接回收）</td></tr>
 <tr><td>二元語言模型與統計表</td><td><code>bigram.sjlm</code>（71.4）＋<code>bigram.sjli</code>（3.3）＋<code>classes.sjc</code>（5.8）＋<code>colloquial.sjlm</code>（4.5）＋<code>kn.sjkn</code>（1.5）</td><td class="num">86.5</td><td class="num">33.0%</td><td>唯讀 <code>mmap</code>（0 KB dirty，OS 可直接回收）</td></tr>
 <tr><td>預編譯主詞庫與預測索引</td><td><code>lexicon-core.sjlx</code>（27.0）＋<code>predidx-core.sjpi</code>（23.4）</td><td class="num">50.4</td><td class="num">19.2%</td><td>唯讀 <code>mmap</code>（0 KB dirty，OS 可直接回收）</td></tr>
 <tr><td>會意語意重排權重</td><td><code>tinylm.sjtl</code>（int8 量化權重）</td><td class="num">29.4</td><td class="num">11.2%</td><td>唯讀 <code>mmap</code>（0 KB dirty，OS 可直接回收）</td></tr>
@@ -180,7 +180,7 @@
 </tbody>
 </table>
 </div>
-<p class="note">量測方法：取 v1.2.0 正式版 App 內附的資料檔，以同版核心在本機 Apple M6（macOS 27.2.1）載入預設 4 詞包與會意小模型、以聊天設定重播 <code>dev302</code>（302 句、8,336 鍵）並在每列打完後執行會意重排，再以 <code>vmmap -wide</code> 與 <code>proc_pid_rusage</code> 讀取同一行程的逐檔常駐頁與 <code>phys_footprint</code>；表中的私有常駐是這一行程的快照，同條件量三輪為 87.0–87.6 MiB。書面設定改映射 <code>trigram.sjt3</code>，私有常駐三輪 87.8–90.2 MiB。同一支量測程式、同一台機器量 v1.1.0（兩張三元表都映射）：映射檔常駐 312.3 MiB，私有常駐 64.6–65.5 MiB。</p>
+<p class="note">量測方法：取 v1.2.0 正式版 App 內附的資料檔，以同版核心在本機 Apple M6（macOS 27.2.1）載入預設 4 詞包與會意小模型、以聊天設定重播 <code>dev302</code>（302 句、8,336 鍵）並在每列打完後執行會意重排，再以 <code>vmmap -wide</code> 與 <code>proc_pid_rusage</code> 讀取同一行程的逐檔常駐頁與 <code>phys_footprint</code>；表中的私有常駐是這一行程的快照，同條件量三輪為 87.0–87.6 MiB。書面設定改映射 <code>trigram.sjt3</code>，私有常駐三輪 87.8–90.2 MiB。私有常駐會隨打過的句子起伏：重播整個開發集 613 句、每 10 句取樣為 70.6–99.3 MiB，重播完仍在使用的配置 27.3 MiB。同一支量測程式、同一台機器量 v1.1.0（兩張三元表都映射）：映射檔常駐 312.3 MiB，整個開發集取樣 78.8–90.2 MiB，重播完仍在使用的配置 36.8 MiB。</p>
 <p>每一版、每個公開集合的數字在<a href="/benchmark">基準測試</a>；每一版的使用者指標在<a href="/kpi">每版 KPI</a>。每條公式、評測方法與沒過標準的做法，完整寫在<a href="/paper">論文</a>。</p>
 
 <h2 id="honest">怎麼避免背題目</h2>
