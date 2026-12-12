@@ -101,20 +101,18 @@ Background pass, no unseen words"]
 
 On v1.2.0 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 ms** (Chat) / **0.67 ms** (Formal) per-key p50 and **3.18 ms** (Chat) / **3.21 ms** (Formal) per-key p95 latency, **234.5 MiB** (Chat) / **268.5 MiB** (Formal) replay-process peak RSS (`bench.py`, without TinyLM; v1.1.0: `383.2 MiB` / `378.7 MiB`), and **95.7%** (Chat) / **96.4%** (Formal) whole-sentence accuracy. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
 
-### Memory Breakdown (v1.1.0)
+### Memory Breakdown (v1.2.0)
 
-This is the v1.1.0 measurement. v1.2.0 stores the trigram models (`SJ-CX-3-7.7M`, `SJ-CX-3-950K`) in a lossless compact format with unchanged picks: the files shrink from `141.5 MiB` to `58.0 MiB`, and the v1.2.0 replay-process peak RSS is given above.
+Process RSS counts every clean read-only `mmap` page the OS has cached from the model and lexicon files; macOS Activity Monitor's Memory column (`phys_footprint`) only charges private memory. The table below is a `vmmap` breakdown of one process on a local Mac (Apple M6, macOS 27.2.1) with the default 4 packs and TinyLM loaded, after replaying `dev302` in the Chat profile with a rerank after each row (`262.0 MiB` engine resident sum, excluding macOS shared system libraries). v1.2.0 maps a trigram table on first use: a process that only uses Chat maps only `trigram-chat.sjt3`; Formal uses `trigram.sjt3` (`45.1 MiB` resident). Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
 
-Why is total RSS ~380–390 MiB when the int8 semantic reranker (`tinylm.sjtl`) is only ~29.5 MiB (`30.9 MB` on disk)? Because RSS counts every clean read-only `mmap` page cached from disk. The table below is a full-engine `vmmap` breakdown (default 4 packs + TinyLM loaded and 299 reranks completed, `390.0 MiB` engine resident sum excluding macOS shared system libraries); macOS Activity Monitor's Memory column (`phys_footprint`) only charges private dirty memory (**under 80 MiB**):
-
-| Component | Contents / Files | Size (MiB) | Share | Nature |
+| Component | Contents / Files | Resident (MiB) | Share | Nature |
 |---|---|---:|---:|---|
-| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`36.2 MiB` live allocations in local `vmmap`; AWS EC2 mac2 with TinyLM: `67.8 MiB` without packs / `77.7 MiB` with default 4 packs) | `77.7` | `19.9%` | Private (dirty), charged to Activity Monitor |
-| Trigram LMs (`SJ-CX`) | `trigram.sjt3` (Formal `127.1`) + `trigram-chat.sjt3` (Chat `14.4`) | `141.5` | `36.3%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Bigram & statistical tables | `bigram.sjlm` (`84.4`) + `classes.sjc` (`5.8`) + `colloquial.sjlm` (`4.5`) + `kn.sjkn` (`1.5`) | `96.2` | `24.7%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Precompiled lexicon & prediction index | `lexicon-core.sjlx` (`25.5`) + `predidx-core.sjpi` (`19.5`) | `45.1` | `11.6%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Semantic reranker weights (`SJ-SR`) | `tinylm.sjtl` (int8 weights, `30.9 MB` on disk) | `29.5` | `7.6%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Reranker working slabs | Apple Mach `VM_PURGABLE_VOLATILE` (33 slabs, `101.1 MiB` virtual; `0 KB` resident in this `vmmap` run) | `0.0` (this run) | — | Purgeable volatile (`0 KB dirty`, excluded from `phys_footprint`, OS-reclaimable under pressure) |
+| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`27.2` live allocations, the rest mostly freed blocks and fragmentation the allocator keeps; three runs `87.0`–`87.6`; sampled every 10 rows over the first 613 dev-set rows, two runs `68.1`–`99.5`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
+| Trigram LM (`SJ-CX`) | `trigram-chat.sjt3` (Chat) | `8.7` | `3.3%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
+| Bigram & statistical tables | `bigram.sjlm` (`71.4`) + `bigram.sjli` (`3.3`) + `classes.sjc` (`5.8`) + `colloquial.sjlm` (`4.5`) + `kn.sjkn` (`1.5`) | `86.5` | `33.0%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
+| Precompiled lexicon & prediction index | `lexicon-core.sjlx` (`27.0`) + `predidx-core.sjpi` (`23.4`) | `50.4` | `19.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
+| Semantic reranker weights (`SJ-SR`) | `tinylm.sjtl` (int8 weights) | `29.4` | `11.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
+| Reranker working slabs | Apple Mach purgeable memory (`101.1 MiB` virtual; `0 KB` resident in this `vmmap` run) | `0.0` (this run) | — | Purgeable (excluded from `phys_footprint`, OS-reclaimable under pressure) |
 
 ---
 
