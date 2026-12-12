@@ -293,6 +293,17 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   o = 0;
   CHECK(884, shanjie_engine_set_ctrl_punct(e, 0, &o) == 0 && o != 0 && o->handled == 1);
   shanjie_output_free(o);
+  /* set_space_behavior (docs/spec/keys-and-composition.md §4.1.3): 0, 1 or 2; what Space does is core/tests/engine_space_behavior.rs's. */
+  o = 0;
+  CHECK(885, shanjie_engine_set_space_behavior(0, 1, &o) == 1 && o == 0);
+  CHECK(886, shanjie_engine_set_space_behavior(e, 1, 0) == 1);
+  o = &dummy;
+  CHECK(887, shanjie_engine_set_space_behavior(e, 3, &o) == 2 && o == 0);
+  CHECK(888, shanjie_engine_set_space_behavior(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->commit[0] == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(889, shanjie_engine_set_space_behavior(e, 0, &o) == 0 && o != 0 && o->handled == 1);
+  shanjie_output_free(o);
   /* set_punct_layout (docs/spec/keys-and-composition.md §8.1): codes like set_key_scheme; with 1 the ' key is U+3001. */
   o = 0;
   CHECK(860, shanjie_engine_set_punct_layout(0, 1, &o) == 1 && o == 0);

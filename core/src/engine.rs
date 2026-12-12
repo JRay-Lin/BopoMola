@@ -20,6 +20,7 @@ pub use auto_english::AutoEvent;
 use crate::english_auto::{AutoTable, Params as AutoParams};
 mod digit_layer;
 mod pinyin_mode;
+mod space_behavior;
 pub use pinyin_mode::{PINYIN_K, PINYIN_MAX_LETTERS, PINYIN_SENTENCES, PINYIN_WORDS};
 #[cfg(feature = "pred-probe")]
 pub mod pred_probe;
@@ -1422,6 +1423,9 @@ pub struct Engine {
     /// docs/spec/keys-and-composition.md §4.1.1: under key scheme 0, rule 1m's 11 `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` keys put their full-width
     /// mark in as they do under key scheme 1 (default off; `set_ctrl_punct`). Key scheme 1 always takes them.
     ctrl_punct: bool,
+    /// docs/spec/keys-and-composition.md §4.1.3: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
+    /// every key scheme, the Zhuyin layouts (`set_space_behavior`).
+    space_behavior: u8,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
@@ -2606,6 +2610,7 @@ impl Engine {
             cand_vertical: false,
             candidate_forward: false,
             ctrl_punct: false,
+            space_behavior: 0,
             key_scheme: 0,
             vertical_expand: false,
             punct_layout: 0,
@@ -4881,6 +4886,12 @@ impl Engine {
                 Ok(self.view(true, commit))
             }
             KeyKind::Space => {
+                // docs/spec/keys-and-composition.md §4.1.3: with the Space preference set, one press ends the run and types the space (or commits).
+                if m == 0 {
+                    if let Some(r) = self.pref_space_after_run() {
+                        return r;
+                    }
+                }
                 let commit = self.end_run()?;
                 Ok(self.view(true, commit))
             }
@@ -8094,6 +8105,12 @@ impl Engine {
         }
         // Key scheme 2, full-width state, ASCII state: Space with no run open types a full-width space unit (a run open: Space ends it, as below).
         if self.ascii && self.fw() && k.kind == KeyKind::Space && m == 0 && self.ascii_on() && self.run.is_empty() && self.cands.is_none() && self.pred_sel.is_none() && self.drun.is_none() {
+            // docs/spec/keys-and-composition.md §4.1.3: commit mode at the end of a composition commits it and the full-width space.
+            if !self.syls.is_empty() && self.space_commits() {
+                if let Some(r) = self.pref_space_key() {
+                    return r;
+                }
+            }
             self.clear_pred();
             self.pred_dirty = true;
             return self.insert_token(format!("{PUNCT_PREFIX}\u{3000}"), Some("\u{3000}".to_string()), None);
@@ -8109,6 +8126,10 @@ impl Engine {
             && self.pred_sel.is_none() && self.drun.is_none()
             && (!self.run.is_empty() || (self.cursor > 0 && self.is_ascii_token(self.cursor - 1)))
         {
+            // docs/spec/keys-and-composition.md §4.1.3: commit mode at the end commits; compose mode types the same space unit as below.
+            if let Some(r) = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() } {
+                return r;
+            }
             let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
             self.clear_pred();
             self.pred_dirty = true;
@@ -8413,6 +8434,11 @@ impl Engine {
         }
         let n = self.syls.len();
         match k.kind {
+            // docs/spec/keys-and-composition.md §4.1.3: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
+            // (a space unit under key scheme 1 is rule 15m's own; a modified Space keeps the rules).
+            KeyKind::Space if m == 0 && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
+                return self.pref_space_key().unwrap_or_else(|| self.handled());
+            }
             // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space.
             KeyKind::Space if self.cursor > 0 && self.breaks_with_space(self.cursor - 1) => {
                 self.pred_dirty = true; // docs/spec/english-mixed.md §8: the row behind English reaches the space unit (empty without the table, as before)

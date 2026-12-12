@@ -182,6 +182,28 @@ fn apply_shows_the_models_choice() {
     assert!(e.key(k(KeyKind::Enter)).unwrap().commit == x.surfaces[x.pick], "Enter sends what is shown");
 }
 
+/// docs/spec/keys-and-composition.md §4.1.3: commit mode's Space at the end sends what is shown, as Enter does: the applied rerank, with no decode again
+/// and no rerank job left, then one space.
+#[test]
+fn space_in_commit_mode_sends_the_applied_rerank_as_enter_does() {
+    let model = rerank_model();
+    let syls = row(12);
+    let x = expect(&model, &syls, "<s>", End::Eos, "");
+    assert!(x.pick != 0, "premise: the model changes row 12");
+    let mut e = engine_with(Some(&model));
+    e.set_space_behavior(1).unwrap();
+    type_syls(&mut e, &syls);
+    let job = e.take_rerank_job().unwrap();
+    let shown = e.apply_rerank(job.run()).unwrap().expect("a change").preedit;
+    assert!(shown == x.surfaces[x.pick]);
+    let decodes = e.decodes();
+    let o = e.key(k(KeyKind::Space)).unwrap();
+    assert!(o.commit == format!("{shown} ") && o.preedit.is_empty() && o.candidates.is_empty(), "Space sends the shown rerank and a space");
+    assert!(e.decodes() == decodes, "no decode again");
+    assert!(e.take_rerank_job().is_none());
+    assert!(e.reset(ResetMode::Commit).commit.is_empty(), "sent once");
+}
+
 /// docs/spec/semantic-rerank.md §6.2: a re-decode after the take makes the result stale — a deleted syllable, and settings that re-decode
 /// to the very same words (only the generation tells those apart) — and so does Enter (it sends the shown n-gram text).
 #[test]

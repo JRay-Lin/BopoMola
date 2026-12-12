@@ -230,6 +230,13 @@ int32_t shanjie_engine_set_candidate_forward(ShanjieEngine *engine, uint32_t ena
 //   the same conditions (none with an English run, a digit-showing run or the ASCII state); Ctrl+\ stays key_scheme 0's rule 2.
 //   key_scheme 1 ignores it. Nothing shown changes, so apart from handled 1 and commit "" the snapshot equals the output before the call. Call it after every engine creation.
 int32_t shanjie_engine_set_ctrl_punct(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// space-behavior (docs/spec/keys-and-composition.md §4.1.3): set_space_behavior 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
+//   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. What a plain Space does on a
+//   composition with no unfinished syllable, window, entered row or digit run, in every key scheme, Zhuyin layouts only: 0 the rules as they are
+//   (15, 15m, 16a); 1 with the cursor at the end, commit what is shown (as Enter: no decode again) and a space, elsewhere a space unit; 2 a space
+//   unit at the cursor (key_scheme 1's rule 15m). An open English run ends and the space follows in the same press. The space is U+3000 in
+//   key_scheme 2's full-width state, else a half-width one. Nothing shown changes. Call it after every engine creation.
+int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavior, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // key-scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows): set_key_scheme 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. 0 is the key rules
 //   as they are (the macOS shell never calls this). 1 adds the Microsoft Zhuyin habits the Windows text service uses: Enter and Shift+Enter

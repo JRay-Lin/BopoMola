@@ -56,15 +56,23 @@ enum LeftContext {
     static func raw(_ text: String, truncated: Bool) -> String? {
         let line = truncated ? Substring(text.dropFirst()) : Substring(text)
         let start = line.lastIndex { $0.isNewline || $0 == "\0" }.map(line.index(after:)) ?? line.startIndex
-        let kept = line[start...].suffix(maxGraphemes)
+        let kept = trimTrailingSpaces(line[start...]).suffix(maxGraphemes)
         return kept.isEmpty ? nil : String(kept)
+    }
+
+    /// docs/spec/learning.md §2.2: spaces at the end of the text before the cursor are not context (a space 空白鍵's commit mode added, or one
+    /// typed by hand): `你好 ` gives `你好`. Only horizontal whitespace (half-width, U+3000, tab); a line break still starts a new line above.
+    static func trimTrailingSpaces(_ s: Substring) -> Substring {
+        var s = s
+        while let c = s.last, c.isWhitespace, !c.isNewline { s = s.dropLast() }
+        return s
     }
 
     /// The trailing ≤ 2 consecutive Han characters of `text`, `nil` when there are none; the same
     /// rule and the same ranges as `learn::context_key` in core/src/learn.rs. `truncated` drops the
     /// first grapheme, which may be half of a surrogate pair or of a cluster.
     static func han(_ text: String, truncated: Bool) -> String? {
-        let scalars = (truncated ? Substring(text.dropFirst()) : Substring(text)).unicodeScalars
+        let scalars = trimTrailingSpaces(truncated ? Substring(text.dropFirst()) : Substring(text)).unicodeScalars
         let tail = scalars.reversed().prefix { isHan($0) }.prefix(2)
         return tail.isEmpty ? nil : String(String.UnicodeScalarView(tail.reversed()))
     }

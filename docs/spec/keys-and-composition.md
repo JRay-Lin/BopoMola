@@ -275,6 +275,26 @@
 5. **組字區上限**：和習慣 0 相同，128 個單位（§5.2）。
 6. **驗證**：`core/tests/engine_scheme2.rs`（符號選單兩層、Esc、滑鼠選、被吃掉的狀態、檔案缺席；全形狀態在中文與 ASCII 兩種模式；標點排列 2 的 26 個鍵與 ↓ 清單、19 個標點的鍵與 ↓ 位置；從習慣 1 開著 `` ` `` 前導切到習慣 2 再送鍵不當機；習慣 0、1 不開選單）、`core/src/engine.rs` 的 `chewing_rows_tests`（55 列）、`core/src/symbols.rs`（載入邊界與出貨的檔）、`core/src/ffi.rs` 的 `scheme_2_through_the_c_abi`、`core/tests/c/abi_smoke.c`、`linux/engine/e2e/e2e.sh`（IBus 的 19 個標點、選單、全形空白）。
 
+### 4.1.3 空白鍵（`set_space_behavior`，三種按鍵習慣共用）
+
+`set_space_behavior`／C ABI `shanjie_engine_set_space_behavior`，預設 0。核心設定，語意不分平台，不綁按鍵習慣：習慣 0、1、2 都照下表。只對注音排列（標準、倚天）生效；雙拼與漢語拼音的空白是它們自己的選字鍵（§2.3、§2.4），不走這一節，設定值保留。設定在空白鍵到達時讀取；切換設定不送字、不關已開的窗，快照的 `handled` 1、`commit` 空字串，其餘欄位與呼叫前相同；`reset` 與引擎重建保留（殼每次建引擎都重送）。
+
+| 值 | 名稱 | 組字區有字、沒有未完成音節、沒有窗時按空白 |
+|---|---|---|
+| 0 | 原有規則（預設） | 照規則表：習慣 0、2 是規則 15（開窗）與 16a，習慣 1 是規則 15m |
+| 1 | 句尾送出並加空格 | 游標在組字區尾端：照規則 12a 送出畫面上的字（不重新解碼，已套用的語意校正保留；學習照一般送出），`commit` 後面再接一個空格；游標在中間或開頭：和 2 相同 |
+| 2 | 插入空格 | 在游標處插入一個空白單位（讀音 `_punct_ `），之後仍可移動游標、↓ 選字、Backspace 刪掉 |
+
+- **和既有規則的先後**：1、2 排在規則 15、16a 之前（取代它們）。習慣 1 下，2 與規則 15m 完全相同（直接走 15m，逐輸出相同）；1 只在尾端取代 15m，在中間照 15m 插入。
+- **空格的字元**：習慣 2 開著全形狀態（§4.1.2 第 2 點）時是全形空白 U+3000，否則是半形空白；插入的單位與送出後接的空格都一樣。
+- **英文段**：中文模式下英文段開著時，原有規則的第一下空白只結束英文段（`docs/spec/english-mixed.md` §5.4，第二下才是空白單位）；1、2 在同一下結束英文段並接空白單位（1 在尾端則是送出畫面上的字，英文段照打的原文，再接空格）。ASCII 狀態（§9.3）本來第一下就接空白單位，2 不變，1 在尾端改成送出。
+- **不變的情況**（與原有規則逐輸出相同）：組字區是空的（照規則 22 交給 App；習慣 2 全形狀態照舊送 U+3000）；有未完成音節（空白是一聲，規則 10）；候選窗開著（翻頁、選取）；預測列已進入；習慣 2 的符號選單開著；數字串開著（照數字層，`docs/spec/english-mixed.md` §7.4）；帶任何修飾鍵的空白（`Shift+Space` 在習慣 2 照舊切全形狀態，其餘照原規則）。
+- **↓ 與預測列**：1、2 下空白不開窗，↓ 照原規則開窗，習慣 0、2 的窗照 `docs/spec/prediction.md` §5 帶預測列的項目。
+- **上限**：空白單位算進組字區上限（習慣 0、2 為 128 個單位，習慣 1 為 31 個，§5.2），到上限時照原規則送出，不重複送字。
+- **殼**：macOS 的設定見 `docs/spec/macos-shell.md` §9.3；1 的送出比照 Enter 等目前的語意校正（§7.3）；送出後接的空格不算前文（`docs/spec/learning.md` §2.2）。Windows 與 Linux 目前沒有接。
+- 行為參考唯音的 `kSpaceKeyBehaviorAgainstICB`（0 送出並加空格、-1 組字內空格）；唯音在中英混打時把 -1 當 0，這裡的 2 在混打時仍是插入空格。只參考行為，沒有用到唯音的程式碼。
+- 驗證：`core/tests/engine_space_behavior.rs`（預設與無效值、三種按鍵習慣的尾端送出、插入與句中句首、未完成音節與開著的窗、空組字區、修飾鍵、習慣 1 的 2 與 15m 逐輸出相同、英文段一下完成、16a、ASCII 狀態、習慣 2 全形空白、符號選單、雙拼與漢語拼音不受影響、切換不送字、128 單位上限），`core/tests/engine_rerank.rs` 的 `space_in_commit_mode_sends_the_applied_rerank_as_enter_does`，`core/src/ffi.rs` 與 C smoke test 885–889（設定回傳碼），`macos/Tests/ShanjieKitTests/SpaceBehaviorShellTests.swift`。
+
 ### 4.2 規則表之外的狀態
 
 - **英文段與數字串**（Shift＋字母、回退、單按 Shift 的英數狀態、數字列的鍵）：開著時先看按鍵，規則 2 以下的順序不適用；規則見 `docs/spec/english-mixed.md`。其中兩條和中英混合詞表有關：Shift 開的英文段是「大寫字母＋注音鍵」時，空白或聲調鍵在表裡有那個字母接那個音節的列時切成英文 token 加音節（Shift+K `g j ␣` 是「K書」，`docs/spec/english-mixed.md` §4.3）；Shift 開的英文段全是字母時有預測列：只有大寫字母時先列表裡那些字母的詞，再列以目前字母開頭的英文字，Tab 進入後 Enter 或數字鍵選（`docs/spec/prediction.md` §3.5）。被切開的英文字留在 ↓ 清單（`docs/spec/english-mixed.md` §4.3）。
@@ -442,7 +462,8 @@
 - 上限 `ENTER_RERANK_WAIT_MS` = 100 ms，**整次 Enter 一個期限**：Enter 到時用單調時鐘算期限，有一個在跑、一個在排隊時每次等候只給剩下的時間；過了期限就送出畫面上的字（沒有等候時的行為），還在跑的工作完成後被丟掉。等候期間主執行緒不處理別的事件，所以按鍵順序不變。
 - 實作約束：阻塞式等候，用每個工作各自的信號量（初始 0，`run()` 回傳之後才發訊號，不共用一個）；不用巢狀 run loop，不用無上限的 `wait()`；碼在發訊號之前寫進盒子（`OSAllocatedUnfairLock`，macOS 13 起；Synchronization 的 `Mutex` 要 macOS 15）。等到之後由殼直接呼叫完成處理（`rerankFinished`，與非同步完成同一條路徑），原本排進主佇列的那次回呼只在「handle 還是殼目前的執行中 handle 而且還沒完成」時才處理，比對用強參照 `===`，所以同一個工作只完成一次、`rerankRunning` 不會卡住。
 - 已知限制：推論佇列的 QoS 是 `.userInitiated`，等候本身不再另外提升它的優先權；負載高時仍可能逾時，退回舊行為。同步套用回 4（引擎重設）時照舊由 `fail()` 處理。
-- 設計取捨：上限取高於量到的最大值（虛擬機上最後一個重排工作 33 到 84 ms，Mac 上 dev302 每列 p95 約 12.6 ms）。這是「按鍵不等語意校正」的唯一例外，只有 Enter 等，而且只在有工作時；其他送出路徑（換 App、點滑鼠、`commitComposition`、自動送出）不等。
+- 空白鍵設成「句尾送出並加空格」（§4.1.3）時，會送出的那一下空白（不帶修飾鍵、游標在尾端、沒有未完成音節）也照這一節等，送出的字和 Enter 相同；有未完成音節時那一下是一聲，不等。
+- 設計取捨：上限取高於量到的最大值（虛擬機上最後一個重排工作 33 到 84 ms，Mac 上 dev302 每列 p95 約 12.6 ms）。這是「按鍵不等語意校正」的唯一例外，只有 Enter（與上一條的空白）等，而且只在有工作時；其他送出路徑（換 App、點滑鼠、`commitComposition`、自動送出）不等。
 - 驗證：`macos/Tests/ShanjieKitTests/RerankTests.swift` 的 `testEnterWaitsForTheRunningJobAndSendsTheRerankedText`、`testEnterWaitsForTheRunningAndTheWaitingJob`、`testEnterAfterTheLimitSendsTheShownTextAndTheQueueGoesOn`、`testEnterDoesNotWaitWithoutAJobOrWithTheSwitchOffOrAnEmptyOrSelectedComposition`、`testOneDeadlineForTheWholeEnter`、`testEnterWaitsForTheRealQueue`（真實佇列；出貨常數 100 ms 另斷言）。指令：`make test-swift`；資料競爭另用 `swift test --sanitize=thread --filter RerankTests` 檢查。
 
 ## 8. 標點
