@@ -107,7 +107,7 @@ Process RSS counts every clean read-only `mmap` page the OS has cached from the 
 
 | Component | Contents / Files | Resident (MiB) | Share | Nature |
 |---|---|---:|---:|---|
-| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`27.2` live allocations, the rest mostly freed blocks and fragmentation the allocator keeps; three runs `87.0`–`87.6`; sampled every 10 rows over the whole 613-row dev set `70.6`–`99.3`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
+| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`27.2` live allocations, the rest mostly freed blocks and fragmentation the allocator keeps; three runs `87.0`–`87.6`; sampled every 10 rows over the first 613 dev-set rows, two runs `68.1`–`99.5`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
 | Trigram LM (`SJ-CX`) | `trigram-chat.sjt3` (Chat) | `8.7` | `3.3%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
 | Bigram & statistical tables | `bigram.sjlm` (`71.4`) + `bigram.sjli` (`3.3`) + `classes.sjc` (`5.8`) + `colloquial.sjlm` (`4.5`) + `kn.sjkn` (`1.5`) | `86.5` | `33.0%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
 | Precompiled lexicon & prediction index | `lexicon-core.sjlx` (`27.0`) + `predidx-core.sjpi` (`23.4`) | `50.4` | `19.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
