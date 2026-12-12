@@ -1041,7 +1041,11 @@ fn overwrite_reverts_to_the_keys() {
     let o = run(&mut e, "o k");
     assert!(o.preedit == "ok" && fields(&o) == (0, 2) && o.cursor_utf16 == 2 && o.commit.is_empty(), "{}", o.preedit);
     assert!(e.english_columns() == [None; 3] && e.english_reverted() == Some(Revert::Overwrite) && e.english_shadow().is_empty());
-    assert!(o.candidates.is_empty(), "no prediction row while the run is open");
+    assert!(
+        o.selected.is_none() && o.candidates.iter().all(|w| w.is_ascii() && w.to_ascii_lowercase().starts_with("ok") && w.len() > 2),
+        "passive English completion row (or empty) while the letters-only reverted run is open: {:?}",
+        o.candidates
+    );
     let o = run(&mut e, "_");
     assert!(o.preedit == "ok" && fields(&o) == (0, 0) && o.candidates.is_empty() && o.commit.is_empty());
     assert!(e.syllables() == ["_punct_ok"]);

@@ -3604,10 +3604,15 @@ mod tests {
         for v in [2, u32::MAX] {
             assert!(set_overwrite(e, v) == 2, "overwrite out of range");
         }
-        // Through the C ABI, on by default: `o k` reverts to the raw keys, Space makes the one English token; nothing is committed
-        // and no candidate window opens (docs/spec/english-mixed.md §13.1).
+        // Through the C ABI, on by default: `o k` reverts to the raw keys (and may list passive English completions while
+        // the letters-only run is open), Space makes the one English token; nothing is committed (docs/spec/english-mixed.md §13.1).
         let (cands, commit, preedit) = type_out(e, "ok");
-        assert!(cands.is_empty() && commit.is_empty() && preedit == "ok", "the raw keys are the preedit");
+        assert!(
+            cands.iter().all(|w| w.is_ascii() && w.to_ascii_lowercase().starts_with("ok") && w.len() > 2)
+                && commit.is_empty()
+                && preedit == "ok",
+            "the raw keys are the preedit with passive English completions: {cands:?}"
+        );
         let (cands, commit, preedit) = type_out(e, "_");
         assert!(cands.is_empty() && commit.is_empty() && preedit == "ok", "the token stays in the composition");
         let (_, preedit, commit) = send(e, key(ENTER, '\0'));
