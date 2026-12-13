@@ -857,7 +857,7 @@ impl Lm {
     }
 
     /// The summary-line suffix `+kn:<side file sha8>:θ<θ>:β<β>` (same text as reference/proto/lm_eval.py) with the β `profile` scores
-    /// with (`kn_beta`); `None` when the Kneser-Ney term is off. The side file's hash is computed eagerly in `add_kn_staged` before `seal()`.
+    /// with (`kn_beta`); `None` when the Kneser-Ney term is off. The side file's hash is computed eagerly in `add_kn_staged` before `into_cached()`.
     pub fn kn_tag(&self, profile: Profile) -> Option<String> {
         let k = self.kn.as_ref()?;
         Some(format!("+kn:{}:θ{}:β{}", k.hashed().1, k.theta, fmt_g(kn_beta(k, Some(profile)))))
@@ -1084,8 +1084,8 @@ impl Lm {
     /// its own `LmIdxError`: (1) with the model's header read and its SHA-256 taken, the file's magic, version, model hash, V and the
     /// word-offset section's place and length (`lmidx::check_head`); (2) each of the V + 1 offsets, all of them before a word is read
     /// through the table; (3) with the model's context count read, C and the back-off section's place, length and padding, and the file's
-    /// end (`lmidx::check_back`); (4) each weight, by its bits. All validation and hashing run before `raw.seal()` and `idx.seal()`, so
-    /// post-verification PTEs drop immediately.
+    /// end (`lmidx::check_back`); (4) each weight, by its bits. All validation and hashing run over `TempMapped` before `raw.into_cached()` and
+    /// `idx.into_cached()` unmap the temporary mappings and hand the open handles to `BlockFile`.
     fn parse_staged_idx(raw: StagedBytes, idx: Option<StagedBytes>) -> Result<Lm, LmError> {
         let total_len = raw.len();
         let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha) = {
@@ -2407,7 +2407,8 @@ impl CappedCore {
         self.index.set(Arc::new(index)).is_ok()
     }
 
-    /// Where the core part of the prediction index came from: `mmap` (a mapped `predidx-core.sjpi`, `engine::load_capped_core`) or `text`
+    /// Where the core part of the prediction index came from: `mmap` (read on demand from a file-backed `predidx-core.sjpi`
+    /// via `BlockFile` + `BlockCache`, `engine::load_capped_core`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text`
     /// (built, or not built yet).
     pub fn index_source(&self) -> &'static str {
         self.index().map_or("text", |i| i.source())
@@ -3615,6 +3616,7 @@ struct ZhuyinCacheTag {
     tone3_delta_bits: Option<u64>,
     neutral_delta_bits: u64,
     learn_present: bool,
+    learn_ptr: usize,
     before_tail: String,
     learn_today: i64,
     learn_eps_bits: u64,
@@ -3622,8 +3624,15 @@ struct ZhuyinCacheTag {
     sinit: Sinit,
 }
 
-/// `(lex_pos, lp, delta, syllables, sound, sinit_mark)`
-type CachedZhuyinWord = (usize, f64, f64, usize, bool, Option<(f64, f64)>);
+/// Source reference for a cached Zhuyin DP word: either a lexicon entry position or a learned new word
+/// resolved back to `&'a str` from `learn.learner.new_words(&syls[start..start + l], learn.today)`.
+enum CachedWordRef {
+    Lex(usize),
+    Fresh { start: usize, word: String },
+}
+
+/// `(word_ref, lp, delta, syllables, sound, sinit_mark)`
+type CachedZhuyinWord = (CachedWordRef, f64, f64, usize, bool, Option<(f64, f64)>);
 
 struct CachedZhuyinHyp {
     score: f64,
@@ -4259,6 +4268,7 @@ fn decode_segment_impl<'a>(
                 tone3_delta_bits: tone3.map(|(_, d)| d.to_bits()),
                 neutral_delta_bits: crate::tone3::neutral_delta().to_bits(),
                 learn_present: learn.is_some(),
+                learn_ptr: learn.map_or(0, |l| l.learner as *const Learner as usize),
                 before_tail: before_tail.clone(),
                 learn_today: learn.map_or(0, |l| l.today),
                 learn_eps_bits: learn.map_or(0, |l| l.eps_global.to_bits()),
@@ -4300,15 +4310,37 @@ fn decode_segment_impl<'a>(
                 if reuse_k > 0 {
                     let start_col = if reuse_k == n { n } else { (reuse_k + 1).saturating_sub(max_l) }.max(1);
                     if start_col <= reuse_k {
-                        for (dst_slot, src_col) in hyps[start_col..=reuse_k].iter_mut().zip(&cache.cols[start_col - 1..reuse_k]) {
+                        let mut all_resolved = true;
+                        'restore: for col_idx in start_col..=reuse_k {
+                            let src_col = &cache.cols[col_idx - 1];
                             let mut dst = Vec::with_capacity(src_col.len());
                             for ch in src_col {
                                 let mut words = Vec::with_capacity(ch.words.len());
                                 let mut word_pos = Vec::with_capacity(ch.words.len());
-                                for &(pos, lp, delta, l, sound, sinit_mark) in &ch.words {
-                                    let w = lex.word_of(&lex.cent(pos));
-                                    words.push((w, lp, delta, l, sound, sinit_mark, false));
-                                    word_pos.push(Some(pos));
+                                for (wref, lp, delta, l, sound, sinit_mark) in &ch.words {
+                                    match wref {
+                                        CachedWordRef::Lex(pos) => {
+                                            let w = lex.word_of(&lex.cent(*pos));
+                                            words.push((w, *lp, *delta, *l, *sound, *sinit_mark, false));
+                                            word_pos.push(Some(*pos));
+                                        }
+                                        CachedWordRef::Fresh { start, word } => {
+                                            let Some(ln) = learn else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            let Some(span) = syls.get(*start..*start + *l) else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            let Some((w, _)) = ln.learner.new_words(span, ln.today).into_iter().find(|(w, _)| *w == word.as_str()) else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            words.push((w, *lp, *delta, *l, *sound, *sinit_mark, false));
+                                            word_pos.push(None);
+                                        }
+                                    }
                                 }
                                 dst.push(Hyp {
                                     score: ch.score,
@@ -4323,7 +4355,13 @@ fn decode_segment_impl<'a>(
                                     boosted: ch.boosted,
                                 });
                             }
-                            *dst_slot = dst;
+                            hyps[col_idx] = dst;
+                        }
+                        if !all_resolved {
+                            for slot in &mut hyps[1..=reuse_k] {
+                                slot.clear();
+                            }
+                            reuse_k = 0;
                         }
                     }
                 }
@@ -4650,24 +4688,35 @@ fn decode_segment_impl<'a>(
         }
         if zcache_open {
             if let Some((cache, _)) = zhuyin_cache.as_mut() {
-                let all_lex = cand.iter().all(|h| h.word_pos.len() == h.words.len() && h.word_pos.iter().all(Option::is_some));
-                if all_lex {
+                let all_trackable = cand.iter().all(|h| h.word_pos.len() == h.words.len());
+                if all_trackable {
                     let cached_col: Vec<CachedZhuyinHyp> = cand
                         .iter()
-                        .map(|h| CachedZhuyinHyp {
-                            score: h.score,
-                            surface: h.surface.clone(),
-                            words: h
+                        .map(|h| {
+                            let mut start = 0usize;
+                            let words = h
                                 .words
                                 .iter()
                                 .zip(h.word_pos.iter())
-                                .map(|(&(_, lp, delta, l, sound, sinit_mark, _), pos)| (pos.unwrap(), lp, delta, l, sound, sinit_mark))
-                                .collect(),
-                            prev: h.prev,
-                            last: h.last,
-                            ctx: h.ctx,
-                            tri: h.tri,
-                            boosted: h.boosted,
+                                .map(|(&(w, lp, delta, l, sound, sinit_mark, _), pos)| {
+                                    let wref = match *pos {
+                                        Some(p) => CachedWordRef::Lex(p),
+                                        None => CachedWordRef::Fresh { start, word: w.to_string() },
+                                    };
+                                    start += l;
+                                    (wref, lp, delta, l, sound, sinit_mark)
+                                })
+                                .collect();
+                            CachedZhuyinHyp {
+                                score: h.score,
+                                surface: h.surface.clone(),
+                                words,
+                                prev: h.prev,
+                                last: h.last,
+                                ctx: h.ctx,
+                                tri: h.tri,
+                                boosted: h.boosted,
+                            }
                         })
                         .collect();
                     cache.cols.push(cached_col);
@@ -8422,13 +8471,14 @@ pub(crate) mod tests {
             check(&mut cache, &non_han_seq[..k], "好", End::Eos, Some(&ln), true, 0, None, false, &format!("non-han-{k}"));
         }
 
-        // Fresh non-lexicon new word + forget invalidating via learn_gen.
+        // Fresh non-lexicon new word + forget invalidating via learn_gen; columns holding a fresh word must stay cached.
         learner.learn_new(&["ㄋㄧˇ".into(), "ㄇㄚ˙".into()], "你嗎", today);
         let nw_seq = ["ㄨㄛˇ", "ㄋㄧˇ", "ㄇㄚ˙", "ㄏㄠˇ"];
         for k in 1..=nw_seq.len() {
             let ln = Learn { learner: &learner, before: "", after: None, today, eps_global: 1.0, sinit: Sinit::Off };
             check(&mut cache, &nw_seq[..k], "<s>", End::Eos, Some(&ln), true, 0, None, false, &format!("newword-{k}"));
         }
+        assert_eq!(cache.cols.len(), nw_seq.len(), "ZhuyinDecodeCache must keep caching columns that contain fresh new words");
         learner.forget(&["ㄋㄧˇ".into(), "ㄇㄚ˙".into()], "你嗎");
         let ln_after_forget = Learn { learner: &learner, before: "", after: None, today, eps_global: 1.0, sinit: Sinit::Off };
         check(&mut cache, &nw_seq, "<s>", End::Eos, Some(&ln_after_forget), true, 0, None, false, "after-forget");

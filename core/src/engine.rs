@@ -2682,16 +2682,17 @@ impl Engine {
         self.lex.core_source()
     }
 
-    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
-    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or
+    /// `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
     /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
     pub fn predidx_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
     }
 
-    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read in place
-    /// from a mapped `predidx-core.sjpi`; overlay-add.tsv and names-add.tsv were not read to cap it) or `text` (capped by `load_lm` from those
-    /// two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
+    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; overlay-add.tsv and names-add.tsv were not read to cap it) or
+    /// `text` (capped by `load_lm` from those two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
     /// `--pred-row-dump` and `pack_switch_bench` print it as `capped: source=…`; the C ABI does not carry it.
     pub fn capped_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().source())
@@ -2710,8 +2711,9 @@ impl Engine {
         self.predidx_error
     }
 
-    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read in place from
-    /// the model's mapped `.sjli`) or `text` (built on the heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
+    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read on demand from
+    /// file-backed `.sjli` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (built on the
+    /// heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
     /// reports its source's. The evaluation CLI's `--pred-row-dump`, the replay and `pack_switch_bench` print it as `lmidx: source=…`; the
     /// C ABI does not carry it.
     pub fn lmidx_source(&self) -> &'static str {

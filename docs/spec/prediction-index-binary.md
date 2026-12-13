@@ -162,9 +162,9 @@ target/release/shanjie-eval predidx build --lexicon "$D" --lm data/lm/bigram.sjl
 
 | 欄位 | 大小 | 去處 |
 |---|---|---|
-| `ents` | 12.98 MiB（567,269 筆） | 映射 |
-| `rd_to_lex` | 2.00 MiB（建的路的 `Vec` 容量；458,329 項，檔裡 1.75 MiB） | 映射 |
-| `by_prefix` | 4.81 MiB（430 個鍵、桶內位置 1,258,212 個；改成扁平表之前含雜湊表估計是 4.83 MiB） | 映射 |
+| `ents` | 12.98 MiB（567,269 筆） | 檔內（`BlockFile`＋共用 4 KiB `BlockCache` 隨需讀） |
+| `rd_to_lex` | 2.00 MiB（建的路的 `Vec` 容量；458,329 項，檔裡 1.75 MiB） | 檔內（`BlockFile`＋共用 4 KiB `BlockCache` 隨需讀） |
+| `by_prefix` | 4.81 MiB（430 個鍵、桶內位置 1,258,212 個；改成扁平表之前含雜湊表估計是 4.83 MiB） | 檔內（`BlockFile`＋共用 4 KiB `BlockCache` 隨需讀） |
 | `key_pool` | 5.08 MiB（1,331,053 項） | 看 `.sjlx` 的映射 |
 | `syls` | 0.06 MiB | 載入時建 |
 | `toneless` | 0.02 MiB | 載入時建 |

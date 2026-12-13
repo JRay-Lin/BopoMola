@@ -845,6 +845,7 @@ mod tests {
         }
         assert_eq!(collected, payload);
 
+        drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1001,6 +1002,7 @@ mod tests {
         // stream_sha256_hex also fails closed on inflated length.
         assert_eq!(bf.stream_sha256_hex(), Err(BlockError::Io));
 
+        drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1111,6 +1113,7 @@ mod tests {
             h.join().unwrap();
         }
 
+        drop(files);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1168,6 +1171,7 @@ mod tests {
             "second read after poison recovery must record a cache hit (before={hits_before}, after={hits_after})"
         );
 
+        drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1287,6 +1291,7 @@ mod tests {
         #[cfg(target_os = "ios")]
         assert_eq!(cap, 2 << 20);
 
+        drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

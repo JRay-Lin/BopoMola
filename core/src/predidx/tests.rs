@@ -243,6 +243,7 @@ fn the_small_index_round_trips_and_a_mapped_file_reads_like_the_built_one() {
 
     // No file: capped from the two overlay files, the index built on first use; without one of them that is a failure of its own (no kind).
     // A dangling link of the file's name is a file that cannot be opened.
+    drop((mapped, capped));
     std::fs::remove_file(&path).unwrap();
     let capped = load(&t.base).unwrap();
     assert!(capped.source() == "text" && capped.index().is_none());

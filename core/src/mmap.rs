@@ -264,9 +264,7 @@ pub(crate) struct StagedMapped {
 }
 
 impl StagedMapped {
-    /// `open_bounded` without a cap, for the n-gram files (`lm.rs`): with no cap `TooLarge` can only mean past `isize::MAX`. Each caller
-    /// names the error for its file: `staged_or_empty` turns `Empty` into an empty buffer (the parser reports `Format`, as a `std::fs::read`
-    /// of it did) and `Io` or `TooLarge` into `LmError::Io`; `kn.sjkn` is `KnSide` and the trigram tables `TriTable` for any refusal.
+    /// `open_bounded` without a cap (test-only uncapped helper): with no cap `TooLarge` can only mean past `isize::MAX`.
     ///
     /// # Safety
     /// As `open_bounded`.
@@ -1224,7 +1222,7 @@ mod tests {
     /// Per-loader residency & lazy-hash regression test across all 9 mapped assets on multi-MiB synthetic fixtures (runs on macOS, Linux, Windows CI).
     #[test]
     fn all_nine_loaders_drop_resident_pages_synthetic() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
@@ -1235,7 +1233,7 @@ mod tests {
                     .expect("spawn isolated RSS test child");
                 assert!(
                     out.status.success(),
-                    "isolated macOS 9-loader synthetic RSS child failed:\nstdout:\n{}\nstderr:\n{}",
+                    "isolated 9-loader synthetic RSS child failed:\nstdout:\n{}\nstderr:\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
@@ -1359,7 +1357,7 @@ mod tests {
         }
         let model_path = lm_dir.join("bigram.sjlm");
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
@@ -1370,7 +1368,7 @@ mod tests {
                     .expect("spawn isolated real-model RSS child");
                 assert!(
                     out.status.success(),
-                    "isolated macOS real-model RSS child failed:\nstdout:\n{}\nstderr:\n{}",
+                    "isolated real-model RSS child failed:\nstdout:\n{}\nstderr:\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
