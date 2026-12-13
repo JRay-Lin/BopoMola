@@ -90,7 +90,7 @@ impl TempEnv {
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&learn, std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = learn.join("learning.tsv");
-        std::fs::write(&file, "v1\n").unwrap();
+        std::fs::write(&file, "#shanjie-learning v1\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         file
     }
