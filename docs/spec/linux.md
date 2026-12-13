@@ -104,7 +104,11 @@
 - 格式：一行一個 `名稱=數字`，名稱與值域和 Windows 的設定值相同（`KeyScheme`、`PunctLayout`、`Rerank`、`RerankLevel`、`CandidateVertical`、詞包 `PackAcg` 等，`windows/proto/src/settings.rs`）；`#` 開頭的行是註解；不認得的名稱、沒有 `=` 的行、不是數字的值都略過；超出範圍的值改用預設。另外：一行超過 256 位元組略過；同名重複時取最後一次；值後面接 `# 註解` 的那一行整行略過（值不是數字）；`+1` 照 Rust 的 `u32` 解析接受；CRLF 行尾照常處理。
 - 啟動時沒有檔、讀不到或被拒用預設：與 Windows 不同，`KeyScheme` 預設 2、`PunctLayout` 預設 2（新酷音）、`ShiftToggle` 預設 0；`KeyScheme` 與 `PunctLayout` 在檔裡可寫 0 到 2（超出範圍回到預設 2），`ShiftToggle` 僅 1 開啟（缺漏或超出範圍回到預設 0）。這三個值由 Linux 共用的設定解析（`linux/settings-file/src/lib.rs`，引擎的 `linux/engine/src/config.rs` 與設定程式都透過它呼叫）在共用的 `Settings::from_lookup` 之後自己處理，因為 Windows 登錄值對 `KeyScheme`／`PunctLayout` 的上限仍是 1 且 `ShiftToggle` 預設開（Windows 行為不變）。
 - **熱重載**：一條背景執行緒每 1 秒以 `fstatat(AT_SYMLINK_NOFOLLOW)` 看設定檔的（裝置、inode、大小、mtime 奈秒、ctime 奈秒）；某次輪詢發現變了、下一次輪詢仍是同一組值才讀（最壞約 2 秒加讀取與套用），讀到的描述元那組值和兩次輪詢不同就下一輪再讀；檔案消失也要連續兩次才回預設；只有 `NotFound` 算消失，其他 stat 錯誤（例如上層資料夾失去搜尋權限的 `EACCES`）保留目前設定，並把消失的計數歸零（之後的消失要再連續兩次）。重載時被拒（上面的讀取規則）保留目前設定、不套用，到檔案再變才重讀。套用的判斷與 Windows 常駐程序相同（`windows/host/src/settings_reg.rs` 的 `ReloadDriver::apply`）：沒有任何影響就不動；詞包、排列變了，或「習慣 2 配標點排列 2」這個條件變了（Windows 的標點表只在建引擎時裝，這個組合不裝，切換要和用同一份設定啟動時相同），就從共用的 `ShanjieShared` 重建（重建之間至少隔 500 ms；重建失敗保留現有引擎與詞包、排列，這次重建若是因為「習慣 2 配標點排列 2」改變而起，`KeyScheme`、`PunctLayout` 也留在原值，其餘照套）；其他就地套用。
-- `Prediction` 預設開，照設定檔（`Prediction=0` 關；IBus 與 `--socket` 都畫得出被動預測列）；單按 Shift 的 `ShiftToggle`、`ShiftSide` 也在這個檔，預設關、兩側皆可；兩者都隨熱重載套用。
+- `Prediction` 預設開，照設定檔（`Prediction=0` 關；IBus 與 `--socket` 都畫得出被動預測列）；單按 Shift 的 `ShiftToggle`、`ShiftSide` 也在這個檔，預設關、兩側皆可；`PackMedical`、`PackLegal`（全部 7 個詞包）與 `EnglishRawPreedit`（未完成音節顯示原始按鍵）皆由設定檔啟動載入並隨熱重載套用。
+- **通用雙拼方案**（`ShuangpinScheme`：`0` 微軟雙拼預設、`1` 國標雙拼、`2` 自訂；`ShuangpinCustomGen`：單調遞增世代號）：引擎啟動（`ibus.rs`）與熱重載（`reloader.rs`，委派 `reload_plan.rs`）一律在 `SHARED` 鎖外讀取一次 `ShuangpinPayload` 並貫穿 `load_with_settings_with_payload`、`warmed_with_settings_with_payload`、`rebuild_from_shared_with_payload`、`install_rebuilt_with_payload` 與兩條 `apply_settings_in_place_with_payload` 路徑（因此在 `ShuangpinScheme=2` 下切換詞包或排列觸發重建時仍保留自訂鍵位）。僅當 `ShuangpinScheme == 2` 時以 `bopomola-settings-file::shuangpin::read_custom_scheme` 唯讀開啟 `$XDG_CONFIG_HOME/bopomola/shuangpin-custom.dat`（不呼叫 `mkdirat`，核對 `S_IFREG`、擁有者為有效 uid、連結數 1、`mode & 0o022 == 0`、`1..=65536` 位元組、讀前／讀後 `Stamp` 一致，root／set-uid 拒讀）；缺檔、不符安全檢核或核心驗證失敗一律 fail-closed 退回內建微軟雙拼（`0`），絕不崩潰、絕不記錄路徑或內容。引擎絕不讀取 `shuangpin-custom.name`。
+- **已知邊緣行為**：
+  - 手動外部替換 `shuangpin-custom.dat` 而未改動 `settings.conf` 時，待下次 `settings.conf` 變動或引擎重啟生效。
+  - 若 `settings.conf` 損壞被改名為 `.invalid` 後由空檔起算 `ShuangpinCustomGen=1` 且與引擎記憶體先前世代號碰撞（或 `u32::MAX` 回繞），需再匯入一次或重啟引擎生效。
 
 ## 5. 隱私（R2）與學習
 
@@ -261,34 +265,41 @@
 
 | 頁 | 群組與選項（設定值） |
 |---|---|
-| 一般 | 鍵盤：按鍵習慣（`KeyScheme`：Mac／微軟注音／新酷音）、鍵盤排列（`Layout`：標準／倚天／雙拼／漢語拼音）、標點排列（`PunctLayout`：macOS 注音／小麥注音／新酷音）、部分符號使用半形（`HalfPunct`）與「自訂半形符號」的 27 個勾選（`HalfPunctMask`）及「回復預設勾選」；聊天／書面：切換方式（`ProfileMode`；ⓘ：Linux 認不出 App，「依 App 自動」一律用書面設定） |
-| 選字 | 選字：即時預測（`Prediction`）、可省略韻母（`Abbreviation`）、中英混打與三個子選項（`English`、`EnglishReversalGuard`、`EnglishKeyOrder`、`EnglishOverwrite`）、單按 Shift 切換中英（`ShiftToggle`；ⓘ：fcitx5 只認右 Shift、GNOME 上中英提示在頂列）、用哪一側的 Shift（`ShiftSide`；ⓘ：fcitx5 只認右 Shift，選「只有左邊」不觸發）、中英文之間自動加空格（`CjkSpacing`）、避免把敏感字詞排在前面（`DemoteSensitive`）、語意校正與強度（`Rerank`、`RerankLevel`）；詞包：五個（`PackAcg`、`PackQuotes`、`PackIt`、`PackBeauty`、`PackMeme`）；模糊輸入：六個勾選（`FuzzyFlags` 的 6 個位元）與變調與口語讀音（`Tone3Sandhi`） |
+| 一般 | 鍵盤：按鍵習慣（`KeyScheme`：Mac／微軟注音／新酷音）、鍵盤排列（`Layout`：標準／倚天／雙拼／漢語拼音）、雙拼方案（`ShuangpinScheme`：微軟雙拼／國標雙拼／有合法自訂檔時加「自訂」；僅 `Layout == 2` 顯示，切換排列時立即刷新可見性）、自訂雙拼顯示名稱（`shuangpin-custom.name`，無名稱時隱藏）、自訂雙拼操作列（「匯入自訂方案…」與「恢復預設」＋ ⓘ 純格式中立說明）、標點排列（`PunctLayout`：macOS 注音／小麥注音／新酷音）、部分符號使用半形（`HalfPunct`）與「自訂半形符號」的 27 個勾選（`HalfPunctMask`）及「回復預設勾選」；聊天／書面：切換方式（`ProfileMode`；ⓘ：Linux 認不出 App，「依 App 自動」一律用書面設定） |
+| 選字 | 選字：即時預測（`Prediction`）、可省略韻母（`Abbreviation`）、中英混打與四個子選項（`English`、`EnglishRawPreedit` 未完成音節顯示原始按鍵、`EnglishReversalGuard`、`EnglishKeyOrder`、`EnglishOverwrite`）、單按 Shift 切換中英（`ShiftToggle`；ⓘ：fcitx5 只認右 Shift、GNOME 上中英提示在頂列）、用哪一側的 Shift（`ShiftSide`；ⓘ：fcitx5 只認右 Shift，選「只有左邊」不觸發）、中英文之間自動加空格（`CjkSpacing`）、避免把敏感字詞排在前面（`DemoteSensitive`）、語意校正與強度（`Rerank`、`RerankLevel`）；詞包：七個（`PackAcg`、`PackQuotes`、`PackIt`、`PackBeauty`、`PackMeme`、`PackMedical` 醫學與藥品詞、`PackLegal` 法律與法規詞）；模糊輸入：六個勾選（`FuzzyFlags` 的 6 個位元）與變調與口語讀音（`Tone3Sandhi`） |
 | 外觀 | 候選窗方向（`CandidateVertical`：橫排／直排） |
 | 選字記憶 | 「清除選字記憶…」：這一版顯示為停用，旁邊寫「下一版提供」 |
 | 診斷 | 記錄偶發問題的診斷資料（`DiagLog`）；沒有 Linux 的診斷畫面 |
 | 關於 | 版本（建置時的 `BOPOMOLA_VERSION`，沒設時寫「開發版」）、模型列表與代號（建置時讀 `data/models.tsv`）；沒有更新檢查（Linux 由套件管理器更新） |
 
 - **停用、寫「下一版提供」的列**（值照樣顯示、照樣保留在檔裡）：中英文之間自動加空格（Linux 入口尚未實作）與清除選字記憶。
-- **macOS 有、這裡沒有的**：醫學與藥品詞、未完成音節顯示原始按鍵（Windows 的設定值沒有這兩個名稱）、個別設定的 App（IBus 入口認不出 App；fcitx5 入口的 App 身分僅用於內建聊天名單，§7.6）、在瀏覽器裡第一個字不顯示預測、候選窗玻璃深淺、不要備份選字記憶、複製診斷紀錄、更新。
-- **跟著檔案**：`GFileMonitor` 盯著設定檔，檔案一變（另一個視窗或編輯器寫入）就重讀並更新畫面，兩個視窗同時開時不顯示過期的狀態；從檔案更新畫面時不寫回。寫入失敗時在視窗底部顯示原因（§10.3 的固定句，不含路徑），畫面回到檔案的內容。
+- **macOS 有、這裡沒有的**：個別設定的 App（IBus 入口認不出 App；fcitx5 入口的 App 身分僅用於內建聊天名單，§7.6）、在瀏覽器裡第一個字不顯示預測、候選窗玻璃深淺、不要備份選字記憶、複製診斷紀錄、更新。
+- **跟著檔案**：`GFileMonitor` 盯著設定檔，檔案一變（另一個視窗或編輯器寫入）就重讀並更新畫面（匯入／恢復預設進行中暫停重載避免半途閃爍，完成後立即重載），兩個視窗同時開時不顯示過期的狀態；從檔案更新畫面時不寫回。寫入失敗時在視窗底部顯示原因（§10.3 的固定句，不含路徑），畫面回到檔案的內容。
 - **位元遮罩**（`HalfPunctMask`、`FuzzyFlags`）：點一個勾選時先重讀檔案裡現在的遮罩，只改那一個位元。
 
-### 10.3 寫入設定檔
+### 10.3 寫入設定檔與自訂雙拼檔
 
-一份實作（`bopomola-settings-file` 的 `write`），規則：
+一份實作（`bopomola-settings-file` 的 `write` 與 `shuangpin`），規則：
 
-- **只寫認得的值**：名稱必須是 `windows/proto/src/settings.rs` 的設定值名稱，值在它的範圍內（布林 0–1；`KeyScheme`、`PunctLayout`、`ProfileMode`、`ShiftSide`、`RerankLevel` 0–2；`Layout` 0–3；`HalfPunctMask` ≤ `0x07FFFFFF`；`FuzzyFlags` ≤ 63），否則不寫。
-- **資料夾**：有設 `XDG_CONFIG_HOME`（絕對路徑）時只建最後一層 `bopomola`（0700），`XDG_CONFIG_HOME` 不存在就不寫；沒設時從擁有者是有效 uid 的 `$HOME` 目錄描述元往下以 `mkdirat(0700)` 補建 `.config`（使用者自己的 `.config` 是符號連結時照樣跟過去，引擎的讀取也一樣）與 `bopomola`。`bopomola` 以 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 開，對描述元 `fstat`：資料夾、擁有者是有效 uid、沒有群組與其他人的寫入位元，不符就不寫（不修權限）。之後的讀取、暫存檔、`renameat`、`fsync` 都對這個描述元做。
+- **只寫認得的值**：名稱必須是 `windows/proto/src/settings.rs` 的設定值名稱，值在它的範圍內（布林 0–1，含 `PackMedical`、`PackLegal`、`EnglishRawPreedit`；`KeyScheme`、`PunctLayout`、`ProfileMode`、`ShiftSide`、`RerankLevel`、`ShuangpinScheme` 0–2；`Layout` 0–3；`ShuangpinCustomGen` `0..=u32::MAX`；`HalfPunctMask` ≤ `0x07FFFFFF`；`FuzzyFlags` ≤ 63），否則不寫。設定檔維持純 `Name=u32`，不存字串。
+- **資料夾**：有設 `XDG_CONFIG_HOME`（絕對路徑）時只建最後一層 `bopomola`（0700），`XDG_CONFIG_HOME` 不存在就不寫；沒設時從擁有者是有效 uid 的 `$HOME` 目錄描述元往下以 `mkdirat(0700)` 補建 `.config`（使用者自己的 `.config` 是符號連結時照樣跟過去，引擎的讀取也一樣）與 `bopomola`。`bopomola` 以 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 開，對描述元 `fstat`：資料夾、擁有者是有效 uid、沒有群組與其他人的寫入位元，不符就不寫（不修權限）。唯讀路徑（`open_config_dir_ro`，供引擎讀自訂雙拼與設定程式恢復預設）全程不呼叫 `mkdirat`，三層任一遇 `ENOENT` 回 `Ok(None)`。之後的讀取、暫存檔、`renameat`、`unlinkat`、`fsync` 都對同一個已驗描述元做。
 - **現有的檔**：以 `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` 開，經過和引擎讀取相同的檢查。符號連結、不是一般檔（FIFO、socket、資料夾）、別人擁有或連結數不是 1：不寫並提示，不換成一般檔。內容被讀取規則拒用（超過 64 KiB、不是 UTF-8、含 NUL）：以 `renameat` 改名成 `settings.conf.invalid`（只留一份，舊的被蓋掉）再寫一份新的。開頭的 BOM 去掉。
 - **保留手寫的行**：用引擎同一個函式（`entry`）判斷每一行對引擎是否有效；改到的名稱，所有有效的同名行都改成新值（保留原本的行尾，CRLF 也是），其他行逐位元組保留；名稱還沒出現就加在最後（原檔最後沒有換行時先補一個）。寫出的結果超過 64 KiB 或有任何一行超過 256 位元組就不寫並提示。結果和原檔相同時不重寫。
 - **多個寫入端**：不加鎖、後寫的贏；每次寫入前重讀，只把這次改的名稱套到剛讀到的內容上。
 - **寫法**：暫存檔 `.settings.conf.<pid>.<隨機 64 位元>.tmp`（`getentropy`），`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`、0600；寫完 `fsync`、`renameat` 蓋過 `settings.conf`、`fsync` 資料夾；`rename` 之後不 `fchmod`；`rename` 之前任何一步失敗就 `unlinkat` 自己建的那個暫存檔名。別人留下的暫存檔不動，也不擋寫入。
-- **提示**（固定的中文句，不含路徑）：以 root 執行、值無效、找不到設定資料夾、資料夾不安全、`settings.conf` 不是自己的一般檔、超過大小、寫入失敗。
+- **自訂雙拼檔匯入、顯示與恢復預設**（`bopomola-settings-file::shuangpin`）：
+  - 選檔對話框採 `gtk::FileChooserNative`（GTK 4.6 相容、modal、由 `Ctx` 持有強參照至回應結束），僅接受 `gio::File::path()` 回傳本機路徑，嚴禁呼叫 `gio::File::read()`；匯入讀檔、核心驗證（`shanjie_core::ffi::shanjie_shuangpin_validate`）與寫入在 `gio::spawn_blocking` 背景執行緒完成並經 `glib::MainContext::default()` 回主執行緒更新 UI，執行期間以 `import_busy` 鎖住雙拼方案選單／匯入／恢復預設防止競態。
+  - 匯入來源讀取（`read_import_source`）：允許跟隨 symlink（比照 macOS），以 `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` 開啟，核對 `S_IFREG` 與 `1 <= st_size <= 65536` 後限讀 65537 位元組再核對實讀長度；顯示名稱僅以 `to_str()` 搭配 `sanitize_shuangpin_custom_name` 清洗（不用 `to_string_lossy()`）。
+  - 儲存（`store_custom_scheme`）：全程在單一已驗 `dir_fd` 內執行。寫前先全預檢既有 `shuangpin-custom.dat`、`shuangpin-custom.name`（`fstatat(AT_SYMLINK_NOFOLLOW)` 核對 `S_IFREG`、`st_uid == euid`、`st_nlink == 1`、`mode & 0o022 == 0`）與 `settings.conf`（預算遞增 `ShuangpinCustomGen` 與 `apply` 結果大小／行長），任一不通過即刻回錯且不改動任何磁碟檔；全部通過才依序原子寫入 `.dat`（0600）→ `.name`（0600，無名稱時刪檔）→ `settings.conf`（`ShuangpinScheme=2`、`ShuangpinCustomGen=next_gen`）。
+  - UI 顯示「自訂」選項與名稱前必須同時通過 `read_custom_scheme()` 與 `shanjie_shuangpin_validate`（否則選單只列微軟／國標並將 `2` 折回 `0`）；顯示名稱以 `read_custom_name()` 拒 `\0`、再清洗並經 `esc()` 跳脫 Pango markup。
+  - 恢復預設（`reset_custom_scheme`）：單次呼叫 `open_config_dir_ro()` 取得單一 `dir_fd`（不存在直接回 `Clean` 不建資料夾）；在同 `dir_fd` 內先將既有 `settings.conf` 寫回 `ShuangpinScheme=0`（原不存在則不新建，保留 `ShuangpinCustomGen` 不歸零；失敗不動自訂檔），再對 `.dat` 與 `.name` 各自 `fstatat(AT_SYMLINK_NOFOLLOW)` 核對安全條件後 `unlinkat` 與 `fsync(dir_fd)`；若有檔不符檢核未能刪除回 `SettingsResetFilesKept` 並顯示固定提示句。
+- **提示**（固定的中文句，不含路徑、檔名、位元組數或 errno）：以 root 執行、值無效、找不到設定資料夾、資料夾不安全、`settings.conf` 不是自己的一般檔、超過大小、寫入失敗，以及自訂雙拼的讀取失敗／大小不符／格式無效／存取失敗／部分刪除提示。
 
 ### 10.4 驗證
 
-- `bopomola-settings-file` 的測試（Linux CI 與 macOS）：資料夾是符號連結、別人擁有、權限 0770 或 0702、`bopomola` 是一般檔時拒寫；`XDG_CONFIG_HOME` 不存在時不建任何東西、相對路徑時改用 `HOME/.config`、`HOME` 別人擁有時拒寫；`settings.conf` 是符號連結（目標不變、連結還是連結）、FIFO、硬連結、資料夾、別人擁有時拒寫；同名重複時全部改掉、CRLF 保留、原檔最後沒有換行、BOM 去掉；結果超過 64 KiB 或有一行超過 256 位元組時拒寫且原檔不變；不合法的檔（NUL、非 UTF-8、過大）被改名成 `.invalid`、只留最後一份；留一個殘檔後仍寫得進去、殘檔不動、沒有留下自己的暫存檔；名稱或值無效時拒寫、什麼都不建；root 與 set-uid 的判斷。「別人擁有」用傳入不同的 uid 模擬（真的別人的資料夾要 root 才建得出來）。
-- `linux/settings` 的測試（Linux CI）：每個下拉選單的最後一項正好是寫入端接受的最大值、每個半形勾選的位元都可寫；三個入口（component 的 `<setup>`、兩個 desktop 檔的 `Exec`）是同一個不含空白的絕對路徑、沒有 `%` 欄位碼與 `DBusActivatable`、`ibus-setup-bopomola.desktop` 有 `NoDisplay=true`；模型列表讀得出代號。
+- `bopomola-settings-file` 的測試（Linux CI 與 macOS）：資料夾是符號連結、別人擁有、權限 0770 或 0702、`bopomola` 是一般檔時拒寫；`XDG_CONFIG_HOME` 不存在時不建任何東西、相對路徑時改用 `HOME/.config`、`HOME` 別人擁有時拒寫；`open_config_dir_ro` 三層缺漏不建資料夾與安全檢核；`settings.conf` 是符號連結（目標不變、連結還是連結）、FIFO、硬連結、資料夾、別人擁有時拒寫；同名重複時全部改掉、CRLF 保留、原檔最後沒有換行、BOM 去掉；結果超過 64 KiB 或有一行超過 256 位元組時拒寫且原檔不變；不合法的檔（NUL、非 UTF-8、過大）被改名成 `.invalid`、只留最後一份；留一個殘檔後仍寫得進去、殘檔不動、沒有留下自己的暫存檔；名稱或值無效時拒寫、什麼都不建；root 與 set-uid 的判斷；`shuangpin` 模組的 `0660`/`0666`／symlink／硬連結／他帳號／`0` B／`65537` B／NUL／BiDi 清洗、匯入來源 FIFO／目錄／`/dev/null`／`/proc/self/stat`／有效 symlink、預檢失敗不動原 `.dat`、恢復預設不建空目錄與不建 `settings.conf` 及 symlink 部分失敗回報。「別人擁有」用傳入不同的 uid 模擬（真的別人的資料夾要 root 才建得出來）。
+- `linux/engine` 與 `socket_e2e.py` 的測試（Linux CI 與 macOS）：`reload_plan.rs` 四條分支（無變更不讀檔、重建成功、重建失敗回退、就地套用）與 `config::load_shuangpin_custom` 單元測試；`socket_e2e.py` 真實引擎驗證 `Layout=2` 雙拼方案 `0`/`1`/`2` 與熱重載（含 `PackMedical=1` 重建保留自訂鍵位）、缺檔／損壞／symlink `.dat` fail-closed 退回微軟雙拼、`PackMedical=1`／`PackLegal=1`／`EnglishRawPreedit=1` 實機解碼與熱重載。
+- `linux/settings` 的測試（Linux CI）：每個下拉選單（含 `ShuangpinScheme`）與新增開關的最後一項正好是寫入端接受的最大值、雙拼索引映射（`2 -> 0` 與防越界／`INVALID_LIST_POSITION`）、`esc()` Pango 跳脫、`validate_shuangpin_bytes` 驗證、每個半形勾選的位元都可寫；三個入口（component 的 `<setup>`、兩個 desktop 檔的 `Exec`）是同一個不含空白的絕對路徑、沒有 `%` 欄位碼與 `DBusActivatable`、`ibus-setup-bopomola.desktop` 有 `NoDisplay=true`；模型列表讀得出代號。
 - CI：`linux-engine`（ubuntu-24.04）跑上面兩組測試；`linux-settings-old` 在 `ubuntu:22.04` 與 `debian:12` 容器只建置 `linux/settings`（`docs/spec/release-and-ci.md` §2）。
 - 實機（M1，GNOME 46）：從「設定 → 鍵盤 → 輸入來源 → 善解 → 設定」開出這支程式；切「按鍵習慣」與「候選窗方向」後 4 秒內在 GNOME 文字編輯器打字就照新設定；「選字記憶」頁的清除鈕是停用狀態。
 
@@ -297,4 +308,4 @@
 - Ubuntu 22.04、Debian 12 只以容器編譯驗證，還沒有實機驗證（開得起來、畫面完整）。
 - 清除學習（引擎在跑時經 socket、不在時離線清除）是下一版。
 - fcitx5 的 `Configuration` 頁與「開啟善解設定」入口是下一版。
-- 寫入在畫面的主執行緒上做（包含 `fsync`）。
+- 一般設定開關的單次寫入在畫面的主執行緒上做（包含 `fsync`）；自訂雙拼方案的匯入與恢復預設在背景執行緒（`gio::spawn_blocking`）執行。

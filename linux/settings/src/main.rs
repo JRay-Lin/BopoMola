@@ -17,11 +17,26 @@ use bopomola_settings_file as sf;
 use gtk::{gio, glib};
 use shanjie_win_proto::settings::{self as ws, Settings};
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 
 const APP_ID: &str = "dev.bopomola.Settings";
 /// Labels for `Layout` 0..=3 (index is the stored `Layout` ID; layout 2 is Shuangpin).
 const LAYOUT_LABELS: &[&str] = &["標準", "倚天", "雙拼", "漢語拼音"];
+/// Built-in Double Pinyin schemes (`0` Microsoft, `1` GB/T 34947-2017).
+const SHUANGPIN_BUILTIN_LABELS: &[&str] = &["微軟雙拼", "國標雙拼"];
+/// All Double Pinyin choices when a valid custom scheme is installed (`2` custom).
+const SHUANGPIN_ALL_LABELS: &[&str] = &["微軟雙拼", "國標雙拼", "自訂"];
+/// Format-neutral note for custom Double Pinyin import (LINUX-W2-PARITY §3.4).
+const SHUANGPIN_NOTE: &str = "可匯入雙拼 JSON、INI、YAML 或善解 JSON 方案檔（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。";
+/// Note for `EnglishRawPreedit`, matching macOS `SettingsModel.englishRawPreeditNote`.
+const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。";
+/// Fixed zh-TW status/error messages (R2: never include paths, file names, byte counts, or OS errno).
+const ERR_IMPORT_READ: &str = "無法讀取這個檔案。";
+const ERR_IMPORT_SIZE: &str = "檔案必須在 64 KB 以內，而且不能是空的。";
+const ERR_IMPORT_INVALID: &str = "這個檔案不是可用的雙拼方案。";
+const ERR_IMPORT_STORE: &str = "無法存取方案檔，請再試一次。";
+const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒有全部刪除。";
 /// The rows of settings the Linux engine does not use yet show this and are greyed (the value is kept).
 const NEXT_VERSION: &str = "下一版提供";
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
@@ -70,14 +85,108 @@ fn models(tsv: &str) -> Vec<(&str, &str)> {
     }).collect()
 }
 
+/// Validates raw Double Pinyin scheme bytes via the shared core validator (`1..=65536` bytes).
+fn validate_shuangpin_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > sf::shuangpin::MAX_SCHEME_BYTES {
+        return false;
+    }
+    // SAFETY: `bytes` is a live slice of `1..=MAX_SCHEME_BYTES` readable bytes for the duration of the call.
+    unsafe { shanjie_core::ffi::shanjie_shuangpin_validate(bytes.as_ptr(), bytes.len()) == 0 }
+}
+
+/// Checks whether a valid custom Double Pinyin scheme is currently installed, matching the engine's fail-closed check.
+/// Returns `(has_valid_custom, display_name)`.
+fn custom_scheme_installed() -> (bool, Option<String>) {
+    match sf::shuangpin::read_custom_scheme() {
+        Ok(Some(bytes)) if validate_shuangpin_bytes(&bytes) => (true, sf::shuangpin::read_custom_name()),
+        _ => (false, None),
+    }
+}
+
+/// Maps `Settings.shuangpin_scheme` to the `ComboRow` item index; folds `2` back to `0` when no valid custom file exists.
+fn shuangpin_selected_index(scheme: u8, has_custom: bool) -> u32 {
+    match scheme {
+        1 => 1,
+        2 if has_custom => 2,
+        _ => 0,
+    }
+}
+
+/// Maps a `ComboRow` selection back to a valid `ShuangpinScheme` value, rejecting `INVALID_LIST_POSITION` and out-of-range indices.
+fn shuangpin_value_from_selection(selected: u32, has_custom: bool) -> Option<u32> {
+    if selected == gtk::INVALID_LIST_POSITION {
+        return None;
+    }
+    let max = if has_custom { 2 } else { 1 };
+    (selected <= max).then_some(selected)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ImportOutcome {
+    Ok,
+    Read,
+    Size,
+    Invalid,
+    Store,
+}
+
+/// Blocking import pipeline executed off the GTK main thread (read -> validate -> atomic store).
+fn run_import(path: &Path) -> ImportOutcome {
+    let (bytes, clean_name) = match sf::shuangpin::read_import_source(path) {
+        Ok(v) => v,
+        Err(sf::shuangpin::ImportReadError::Unreadable) => return ImportOutcome::Read,
+        Err(sf::shuangpin::ImportReadError::Size) => return ImportOutcome::Size,
+    };
+    if !validate_shuangpin_bytes(&bytes) {
+        return ImportOutcome::Invalid;
+    }
+    match sf::shuangpin::store_custom_scheme(&bytes, clean_name.as_deref()) {
+        Ok(()) => ImportOutcome::Ok,
+        Err(_) => ImportOutcome::Store,
+    }
+}
+
 type Refresh = Box<dyn Fn(&Settings)>;
 
 struct Ctx {
     win: adw::PreferencesWindow,
     /// True while widgets are set from the file, so their handlers do not write it back.
     syncing: Cell<bool>,
+    /// True while a Double Pinyin import dialog, background import, or reset is in progress.
+    import_busy: Cell<bool>,
+    /// Whether the Double Pinyin `ComboRow` currently offers the `"自訂"` item.
+    shuangpin_has_custom: Cell<bool>,
+    /// Whether a sanitized custom scheme display name is currently available to show.
+    shuangpin_has_name: Cell<bool>,
+    /// Strong reference to the active `FileChooserNative` until its response handler completes.
+    #[allow(deprecated)]
+    chooser: RefCell<Option<gtk::FileChooserNative>>,
     refresh: RefCell<Vec<Refresh>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
+}
+
+#[derive(Clone)]
+struct ShuangpinUi {
+    scheme_row: adw::ComboRow,
+    name_row: adw::ActionRow,
+    action_row: adw::ActionRow,
+    import_btn: gtk::Button,
+    reset_btn: gtk::Button,
+}
+
+impl ShuangpinUi {
+    fn set_busy(&self, cx: &Ctx, busy: bool) {
+        cx.import_busy.set(busy);
+        self.scheme_row.set_sensitive(!busy);
+        self.import_btn.set_sensitive(!busy);
+        self.reset_btn.set_sensitive(!busy);
+    }
+
+    fn set_visible(&self, is_sp: bool, has_name: bool) {
+        self.scheme_row.set_visible(is_sp);
+        self.name_row.set_visible(is_sp && has_name);
+        self.action_row.set_visible(is_sp);
+    }
 }
 
 impl Ctx {
@@ -202,13 +311,210 @@ fn build(app: &adw::Application) {
     win.set_application(Some(app));
     win.set_title(Some("善解設定"));
     win.set_search_enabled(false);
-    let cx = Rc::new(Ctx { win: win.clone(), syncing: Cell::new(false), refresh: RefCell::new(Vec::new()), monitor: RefCell::new(None) });
+    let cx = Rc::new(Ctx {
+        win: win.clone(),
+        syncing: Cell::new(false),
+        import_busy: Cell::new(false),
+        shuangpin_has_custom: Cell::new(false),
+        shuangpin_has_name: Cell::new(false),
+        chooser: RefCell::new(None),
+        refresh: RefCell::new(Vec::new()),
+        monitor: RefCell::new(None),
+    });
 
     // 一般
     let p = page(&win, "一般", "preferences-system-symbolic");
     let g = group(&p, "鍵盤");
     cx.combo(&g, "按鍵習慣", &["Mac", "微軟注音", "新酷音"], ws::VAL_KEY_SCHEME, |s| s.key_scheme);
-    cx.combo(&g, "鍵盤排列", LAYOUT_LABELS, ws::VAL_LAYOUT, |s| s.layout);
+    let layout_row = cx.combo(&g, "鍵盤排列", LAYOUT_LABELS, ws::VAL_LAYOUT, |s| s.layout);
+
+    // 雙拼方案列（僅在 Layout == 2 時顯示；切換 Layout 時立即更新可見性）
+    let sp_scheme_row = adw::ComboRow::new();
+    sp_scheme_row.set_title(&esc("雙拼方案"));
+    sp_scheme_row.set_model(Some(&gtk::StringList::new(SHUANGPIN_BUILTIN_LABELS)));
+    g.add(&sp_scheme_row);
+
+    let sp_name_row = Ctx::row("");
+    sp_name_row.set_visible(false);
+    g.add(&sp_name_row);
+
+    let sp_action_row = Ctx::row("自訂雙拼方案");
+    let sp_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    sp_buttons.set_valign(gtk::Align::Center);
+    let sp_import_btn = gtk::Button::with_label("匯入自訂方案…");
+    let sp_reset_btn = gtk::Button::with_label("恢復預設");
+    sp_buttons.append(&sp_import_btn);
+    sp_buttons.append(&sp_reset_btn);
+    sp_action_row.add_suffix(&sp_buttons);
+    info(&sp_action_row, SHUANGPIN_NOTE);
+    g.add(&sp_action_row);
+
+    let sp_ui = ShuangpinUi {
+        scheme_row: sp_scheme_row,
+        name_row: sp_name_row,
+        action_row: sp_action_row,
+        import_btn: sp_import_btn,
+        reset_btn: sp_reset_btn,
+    };
+
+    {
+        let me = cx.clone();
+        let ui = sp_ui.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            ui.set_visible(r.selected() == 2, me.shuangpin_has_name.get());
+        });
+    }
+    {
+        let me = cx.clone();
+        sp_ui.scheme_row.connect_selected_notify(move |r| {
+            if me.syncing.get() || me.import_busy.get() {
+                return;
+            }
+            if let Some(val) = shuangpin_value_from_selection(r.selected(), me.shuangpin_has_custom.get()) {
+                me.save(ws::VAL_SHUANGPIN_SCHEME, val);
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let ui = sp_ui.clone();
+        let last_model_custom = Cell::new(Some(false));
+        cx.on_refresh(move |s| {
+            let (has_custom, custom_name) = custom_scheme_installed();
+            me.shuangpin_has_custom.set(has_custom);
+            me.shuangpin_has_name.set(custom_name.is_some());
+            if last_model_custom.get() != Some(has_custom) {
+                let labels = if has_custom { SHUANGPIN_ALL_LABELS } else { SHUANGPIN_BUILTIN_LABELS };
+                ui.scheme_row.set_model(Some(&gtk::StringList::new(labels)));
+                last_model_custom.set(Some(has_custom));
+            }
+            ui.scheme_row.set_selected(shuangpin_selected_index(s.shuangpin_scheme, has_custom));
+            if let Some(name) = custom_name.as_deref() {
+                ui.name_row.set_title(&esc(&format!("自訂方案：{name}")));
+            }
+            ui.set_visible(s.layout == 2, custom_name.is_some());
+        });
+    }
+    {
+        let me = cx.clone();
+        let ui = sp_ui.clone();
+        sp_ui.import_btn.connect_clicked(move |_| {
+            if me.import_busy.get() {
+                return;
+            }
+            ui.set_busy(&me, true);
+            #[allow(deprecated)]
+            let chooser = gtk::FileChooserNative::new(
+                Some("選擇雙拼方案檔"),
+                Some(&me.win),
+                gtk::FileChooserAction::Open,
+                Some("匯入"),
+                Some("取消"),
+            );
+            chooser.set_modal(true);
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("雙拼方案（*.json, *.ini, *.yaml, *.yml）"));
+            for pat in ["*.json", "*.ini", "*.yaml", "*.yml"] {
+                filter.add_pattern(pat);
+            }
+            #[allow(deprecated)]
+            chooser.add_filter(&filter);
+            let all_filter = gtk::FileFilter::new();
+            all_filter.set_name(Some("所有檔案"));
+            all_filter.add_pattern("*");
+            #[allow(deprecated)]
+            chooser.add_filter(&all_filter);
+            me.chooser.replace(Some(chooser.clone()));
+            let me_resp = me.clone();
+            let ui_resp = ui.clone();
+            chooser.connect_response(move |dlg, resp| {
+                #[allow(deprecated)]
+                let picked = if resp == gtk::ResponseType::Accept {
+                    dlg.file().and_then(|f| f.path())
+                } else {
+                    None
+                };
+                me_resp.chooser.replace(None);
+                #[allow(deprecated)]
+                dlg.destroy();
+                if resp != gtk::ResponseType::Accept {
+                    ui_resp.set_busy(&me_resp, false);
+                    me_resp.reload();
+                    return;
+                }
+                let Some(path) = picked else {
+                    ui_resp.set_busy(&me_resp, false);
+                    me_resp.reload();
+                    me_resp.win.add_toast(adw::Toast::new(ERR_IMPORT_READ));
+                    return;
+                };
+                let me_bg = me_resp.clone();
+                let ui_bg = ui_resp.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let outcome = gio::spawn_blocking(move || run_import(&path))
+                        .await
+                        .unwrap_or(ImportOutcome::Store);
+                    ui_bg.set_busy(&me_bg, false);
+                    me_bg.reload();
+                    match outcome {
+                        ImportOutcome::Ok => {}
+                        ImportOutcome::Read => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_READ)),
+                        ImportOutcome::Size => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_SIZE)),
+                        ImportOutcome::Invalid => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_INVALID)),
+                        ImportOutcome::Store => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_STORE)),
+                    }
+                });
+            });
+            chooser.show();
+        });
+    }
+    {
+        let me = cx.clone();
+        let ui = sp_ui.clone();
+        sp_ui.reset_btn.connect_clicked(move |_| {
+            if me.import_busy.get() {
+                return;
+            }
+            ui.set_busy(&me, true);
+            let me_bg = me.clone();
+            let ui_bg = ui.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(sf::shuangpin::reset_custom_scheme).await;
+                ui_bg.set_busy(&me_bg, false);
+                match res {
+                    Ok(Ok(sf::shuangpin::ResetOutcome::Clean)) => me_bg.reload(),
+                    Ok(Ok(sf::shuangpin::ResetOutcome::SettingsResetFilesKept)) => {
+                        me_bg.reload();
+                        me_bg.win.add_toast(adw::Toast::new(ERR_RESET_PARTIAL));
+                    }
+                    Ok(Err(sf::shuangpin::ResetError::Settings(e))) => {
+                        me_bg.win.add_toast(adw::Toast::new(e.message()));
+                        me_bg.reload();
+                    }
+                    Ok(Err(sf::shuangpin::ResetError::Root)) => {
+                        me_bg.win.add_toast(adw::Toast::new(sf::WriteError::Root.message()));
+                        me_bg.reload();
+                    }
+                    Ok(Err(sf::shuangpin::ResetError::NoFolder)) => {
+                        me_bg.win.add_toast(adw::Toast::new(sf::WriteError::NoFolder.message()));
+                        me_bg.reload();
+                    }
+                    Ok(Err(sf::shuangpin::ResetError::UnsafeFolder)) => {
+                        me_bg.win.add_toast(adw::Toast::new(sf::WriteError::UnsafeFolder.message()));
+                        me_bg.reload();
+                    }
+                    _ => {
+                        me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_STORE));
+                        me_bg.reload();
+                    }
+                }
+            });
+        });
+    }
+
     cx.combo(&g, "標點排列", &["macOS 注音", "小麥注音", "新酷音"], ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
     let r = cx.switch(&g, "部分符號使用半形", ws::VAL_HALF_PUNCT, |s| s.half_punct);
     info(&r, "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可按 ↓ 選取。");
@@ -240,6 +546,8 @@ fn build(app: &adw::Application) {
     cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
     let r = cx.switch(&g, "中英混打（實驗）", ws::VAL_ENGLISH, |s| s.english);
     info(&r, "打英文不用切換輸入法：打的字不可能是注音時直接變成英文，留在組字區；按空白才發現音節不存在（例如 so）也一樣，那一種要用 Backspace 修，不能按 Esc 變回注音；數字列的鍵也會打出數字（例如 2026年、3.14）。");
+    let r = cx.switch(&g, "未完成音節顯示原始按鍵", ws::VAL_ENGLISH_RAW_PREEDIT, |s| s.english_raw_preedit);
+    info(&r, ENGLISH_RAW_PREEDIT_NOTE);
     let r = cx.switch(&g, "快打時鍵序顛倒不當英文", ws::VAL_ENGLISH_REVERSAL_GUARD, |s| s.english_reversal_guard);
     info(&r, "快打時，同一個字的注音鍵先後顛倒（例如 ㄍㄜˋ 打成 ㄜㄍˋ）照注音處理，不會變成英文。關掉而且「依按鍵順序判斷英文」開著時，ls、mv 這類字不用按 Shift，但快打容易誤觸。");
     let r = cx.switch(&g, "依按鍵順序判斷英文", ws::VAL_ENGLISH_KEY_ORDER, |s| s.english_key_order);
@@ -260,6 +568,8 @@ fn build(app: &adw::Application) {
     cx.switch(&g, "資訊與 AI 詞", ws::VAL_PACK_IT, |s| s.pack_it);
     cx.switch(&g, "美妝與保養詞", ws::VAL_PACK_BEAUTY, |s| s.pack_beauty);
     cx.switch(&g, "迷因與實況用語", ws::VAL_PACK_MEME, |s| s.pack_meme);
+    cx.switch(&g, "醫學與藥品詞", ws::VAL_PACK_MEDICAL, |s| s.pack_medical);
+    cx.switch(&g, "法律與法規詞", ws::VAL_PACK_LEGAL, |s| s.pack_legal);
     let g = group(&p, "模糊輸入");
     for (bit, title) in ["ㄣ／ㄥ", "ㄓ／ㄗ", "ㄔ／ㄘ", "ㄕ／ㄙ"].into_iter().enumerate() {
         g.add(&cx.bit(title, ws::VAL_FUZZY_FLAGS, bit as u32, |s| s.fuzzy_flags));
@@ -310,7 +620,11 @@ fn build(app: &adw::Application) {
     if let Some(path) = sf::path() {
         if let Ok(m) = gio::File::for_path(&path).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
             let me = cx.clone();
-            m.connect_changed(move |_, _, _, _| me.reload());
+            m.connect_changed(move |_, _, _, _| {
+                if !me.import_busy.get() {
+                    me.reload();
+                }
+            });
             cx.monitor.replace(Some(m));
         }
     }
@@ -334,15 +648,68 @@ mod tests {
     #[test]
     fn every_choice_is_a_valid_value() {
         // The item index is the stored value: the last item is the largest value the writer takes.
-        for (name, n) in [(ws::VAL_KEY_SCHEME, 3), (ws::VAL_LAYOUT, LAYOUT_LABELS.len() as u32), (ws::VAL_PUNCT_LAYOUT, 3), (ws::VAL_PROFILE_MODE, 3), (ws::VAL_SHIFT_SIDE, 3), (ws::VAL_RERANK_LEVEL, 3), (ws::VAL_CANDIDATE_VERTICAL, 2)] {
+        for (name, n) in [
+            (ws::VAL_KEY_SCHEME, 3),
+            (ws::VAL_LAYOUT, LAYOUT_LABELS.len() as u32),
+            (ws::VAL_SHUANGPIN_SCHEME, SHUANGPIN_ALL_LABELS.len() as u32),
+            (ws::VAL_PUNCT_LAYOUT, 3),
+            (ws::VAL_PROFILE_MODE, 3),
+            (ws::VAL_SHIFT_SIDE, 3),
+            (ws::VAL_RERANK_LEVEL, 3),
+            (ws::VAL_CANDIDATE_VERTICAL, 2),
+            (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
+            (ws::VAL_PACK_MEDICAL, 2),
+            (ws::VAL_PACK_LEGAL, 2),
+        ] {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }
+        assert!(sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert_eq!(LAYOUT_LABELS[2], "雙拼");
+        assert_eq!(SHUANGPIN_BUILTIN_LABELS, &["微軟雙拼", "國標雙拼"]);
+        assert_eq!(SHUANGPIN_ALL_LABELS, &["微軟雙拼", "國標雙拼", "自訂"]);
         for (bit, _) in ws::HALF_PUNCT_ITEMS {
             assert!(sf::valid(ws::VAL_HALF_PUNCT_MASK, 1 << bit));
         }
         assert!(sf::valid(ws::VAL_FUZZY_FLAGS, 1 << 5));
         assert!(sf::valid(ws::VAL_HALF_PUNCT_MASK, ws::HALF_PUNCT_DEFAULT_MASK));
+    }
+
+    #[test]
+    fn shuangpin_selection_mapping_and_bounds() {
+        // Without a valid custom file, stored scheme 2 folds back to 0 (Microsoft).
+        assert_eq!(shuangpin_selected_index(0, false), 0);
+        assert_eq!(shuangpin_selected_index(1, false), 1);
+        assert_eq!(shuangpin_selected_index(2, false), 0);
+        assert_eq!(shuangpin_selected_index(99, false), 0);
+        // With a valid custom file, 2 stays selected.
+        assert_eq!(shuangpin_selected_index(0, true), 0);
+        assert_eq!(shuangpin_selected_index(1, true), 1);
+        assert_eq!(shuangpin_selected_index(2, true), 2);
+        assert_eq!(shuangpin_selected_index(99, true), 0);
+        // ComboRow selection -> stored value rejects INVALID_LIST_POSITION and out-of-range indices.
+        assert_eq!(shuangpin_value_from_selection(gtk::INVALID_LIST_POSITION, false), None);
+        assert_eq!(shuangpin_value_from_selection(gtk::INVALID_LIST_POSITION, true), None);
+        assert_eq!(shuangpin_value_from_selection(0, false), Some(0));
+        assert_eq!(shuangpin_value_from_selection(1, false), Some(1));
+        assert_eq!(shuangpin_value_from_selection(2, false), None);
+        assert_eq!(shuangpin_value_from_selection(2, true), Some(2));
+        assert_eq!(shuangpin_value_from_selection(3, true), None);
+    }
+
+    #[test]
+    fn esc_escapes_pango_markup() {
+        let escaped = esc("<script>&\"'a");
+        assert!(!escaped.contains('<') && !escaped.contains('>'));
+        assert!(escaped.contains("&lt;") && escaped.contains("&gt;") && escaped.contains("&amp;") && escaped.contains("&quot;"));
+    }
+
+    #[test]
+    fn validate_shuangpin_bytes_accepts_valid_and_rejects_bad() {
+        let valid = r#"{"format":"shanjie.shuangpin.v1","initials":{"n":"ㄋ","h":"ㄏ","q":"ㄅ"},"zero_starts":["o"],"pairs":{"ni":["ㄋㄧ"],"hk":["ㄏㄠ"],"q;":["ㄅㄧㄥ"]}}"#;
+        assert!(validate_shuangpin_bytes(valid.as_bytes()));
+        assert!(!validate_shuangpin_bytes(b""));
+        assert!(!validate_shuangpin_bytes(b"{}"));
+        assert!(!validate_shuangpin_bytes(&vec![b' '; sf::shuangpin::MAX_SCHEME_BYTES + 1]));
     }
 
     #[test]
