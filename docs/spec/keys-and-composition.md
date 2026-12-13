@@ -277,7 +277,7 @@
 
 ### 4.2 規則表之外的狀態
 
-- **英文段與數字串**（Shift＋字母、回退、單按 Shift 的英數狀態、數字列的鍵）：開著時先看按鍵，規則 2 以下的順序不適用；規則見 `docs/spec/english-mixed.md`。其中兩條和中英混合詞表有關：Shift 開的英文段是「大寫字母＋注音鍵」時，空白或聲調鍵在表裡有那個字母接那個音節的列時切成英文 token 加音節（Shift+K `g j ␣` 是「K書」，`docs/spec/english-mixed.md` §4.3）；Shift 開的英文段全是字母時有預測列：只有大寫字母時先列表裡那些字母的詞，再列以目前字母開頭的英文字，Tab 進入後 Enter 或數字鍵選（`docs/spec/prediction.md` §3.5）。被切開的英文字留在 ↓ 清單（`docs/spec/english-mixed.md` §4.3）。
+- **英文段與數字串**（Shift＋字母、回退、單按 Shift 的英數狀態、數字列的鍵）：開著時先看按鍵，規則 2 以下的順序不適用；規則見 `docs/spec/english-mixed.md`。其中兩條和中英混合詞表有關：Shift 開的英文段是「大寫字母＋注音鍵」時，空白或聲調鍵在表裡有那個字母接那個音節的列時切成英文 token 加音節（Shift+K `g j ␣` 是「K書」，`docs/spec/english-mixed.md` §4.3）；非英數狀態、全是字母的英文段（Shift 開的或直接中英混打回退開的）有預測列：非回退開的純大寫字母時先列表裡那些字母的詞，其餘與回退開的全字母段列以目前字母開頭的英文字，Tab 進入後 Enter 或數字鍵選（`docs/spec/prediction.md` §3.5）。被切開的英文字留在 ↓ 清單（`docs/spec/english-mixed.md` §4.3）。
 - **預測列**：有語言模型、游標在組字區尾端、候選窗關閉時，規則 9、10、11、14 處理完會重算；其他狀態變化都清掉；什麼都沒改的鍵保留它。規則見 `docs/spec/prediction.md`。
 - **語意校正套用**（`apply_rerank`，不是按鍵）：一段的 n-gram 第一名含有手動加的詞（疊加層標 `manual`）時，重排只換成在同樣音節上仍保有這些詞的候選。見 `docs/spec/semantic-rerank.md`。
 

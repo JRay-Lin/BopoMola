@@ -4641,19 +4641,19 @@ impl Engine {
         self.en_complete = on;
     }
 
-    /// docs/spec/prediction.md §3.5: the row of an open English run that Shift opened (it starts with an upper-case letter, is letters only, was not typed in
-    /// the ASCII state nor opened by a revert), with the cursor at the end. First the mixed words when the run is 1 to 16 upper-case letters U: the
-    /// writings of the table's rows for U, those with a learned `^en:` record first by weight, the rest by count, then by writing. Then the English
-    /// words that start with the run's letters and are longer, by count (those without one last), then by the word. `PREDICT_MAX` items in all, of
-    /// which the completions get at least three (or all of them, when fewer).
+    /// docs/spec/prediction.md §3.5: the row of an open letters-only English run (opened by Shift or by a revert, never in
+    /// the ASCII state), with the cursor at the end. First the mixed words when the run was not opened by a revert and is 1 to 16
+    /// upper-case letters U: the writings of the table's rows for U, those with a learned `^en:` record first by weight, the rest
+    /// by count, then by writing. Then the English words that start with the run's letters and are longer, by count (those without
+    /// one last), then by the word. `PREDICT_MAX` items in all, of which the completions get at least three (or all of them, when fewer).
     fn run_row(&mut self) -> Vec<Pred> {
         let u = self.run.clone();
-        let shift = (1..=ENGLISH_RUN_MAX).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphabetic()) && u.as_bytes()[0].is_ascii_uppercase();
-        if !(shift && self.predict_on && self.english && !self.run_ascii && !self.run_rev && self.cursor == self.syls.len()) {
+        let letters = (1..=ENGLISH_RUN_MAX).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphabetic());
+        if !(letters && self.predict_on && self.english && !self.run_ascii && self.cursor == self.syls.len()) {
             return Vec::new();
         }
         let mut rows: Vec<Pred> = Vec::new();
-        if let Some(table) = self.mixed.as_ref().filter(|_| u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
+        if let Some(table) = self.mixed.as_ref().filter(|_| !self.run_rev && u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
             let key = format!("{EN_PREFIX}{}", u.to_ascii_lowercase());
             let learner = self.read_learner();
             let today = if learner.is_none_or(Learner::is_empty) { 0 } else { self.today() };
@@ -5617,8 +5617,8 @@ impl Engine {
     /// docs/spec/prediction.md §3.1, §3.3: one `predict` per start (decoded word starts, positions inside words,
     /// the cursor), merged and reordered by what was learned. Plan, compute and apply in this call: the way every call site that
     /// stays synchronous gets its row (docs/spec/prediction.md §12.5).
-    /// Empty while off, without a model, when the cursor is not at the end, the candidate window is open or an English run is
-    /// open (docs/spec/english-mixed.md §4.1: Tab then ends the run first, there is no row to enter).
+    /// Empty while off, without a model (except open non-ASCII letters-only English runs, which compute `run_row()` without a
+    /// model, docs/spec/prediction.md §3.5), when the cursor is not at the end, or when the candidate window is open.
     fn recompute_pred(&mut self) {
         if let Some(job) = self.plan_pred() {
             let r = job.run();

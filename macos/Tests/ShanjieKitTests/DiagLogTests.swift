@@ -97,7 +97,8 @@ final class DiagLogTests: XCTestCase {
         let off: [String: [Int]] = [
             "activate": [1, 0, 0, 0], "key s": [1, 2, 0, 1], "key u": [1, 0, 0, 1], "key 3": [1, 0, 0, 1], "commitComposition": [1, 0, 0, 0],
             "tap 1": [0, 0, 0, 0], "key h (English)": [1, 3, 0, 1], "tap 2": [0, 0, 0, 0], "key s again": [1, 0, 0, 1],
-            "tap 3 (composing)": [0, 0, 0, 0], "tap 4 (composing)": [0, 0, 0, 0], "toggleAppChat": [1, 0, 0, 0], "key b claims": [3, 2, 0, 1],
+            // Reverted English run `"hs"` now shows passive completions on `key s again` (so `hintAnchor` stays nil); `toggleAppChat` clears `pred` and falls back to the hint, asking `lineRect` once.
+            "tap 3 (composing)": [0, 0, 0, 0], "tap 4 (composing)": [0, 0, 0, 0], "toggleAppChat": [1, 0, 0, 1], "key b claims": [3, 2, 0, 1],
             "deactivate a (not owner)": [0, 0, 0, 0], "deactivate b (owner)": [1, 0, 0, 0], "activate a": [1, 0, 0, 0],
         ]
         XCTAssertEqual(readSteps(shiftToggle: true), on, "toggle on")
