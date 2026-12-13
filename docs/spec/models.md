@@ -94,6 +94,7 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 解析通語時會算出兩張表：詞表位移 `voff`（每個詞的記錄在模型檔裡從哪裡開始，V 筆，最後再加一筆 unigram 區的起點；u32）與每個前文的退讓值 `ctx_back`（§3.1 的 `back(v)`；f64，C 筆）。出貨的通語上兩張表合計 3.25 MiB（`voff` 1,587,712 B、`ctx_back` 1,821,992 B；`core_size::the_digit_table_and_model_index_fields_of_the_shipped_data`），以前建在 heap。這個檔把它們預先算好放在模型旁邊，引擎以載入期暫時映射（`TempMapped`）逐筆比對驗證後解除映射，改由 `BlockFile`＋共用 4 KiB `BlockCache` 隨需讀取（不在 heap 建表）。它不是模型：不在 `data/models.tsv`、不是 Release 資產、不進版控，建 App 與 Windows 安裝程式時從要出貨的 `bigram.sjlm` 建（`scripts/build-app.sh`、`scripts/windows/build-msi.ps1`；`docs/spec/macos-shell.md`、`docs/spec/windows-tip.md`）。程式在 `core/src/lmidx.rs`（格式、檔頭檢查、建檔）與 `core/src/lm.rs`（`Lm::parse_staged_idx` 的逐筆比對、`IdxTab`）。
 
 - **檔名**：模型檔名換成副檔名 `sjli`（`bigram.sjlm` → `bigram.sjli`），放在同一個資料夾。
+- **適用格式**：`.sjli` 僅適用於 `SJLM0001`；`SJLM0002`（§3.1）已於模型檔內嵌稠密 `voff`、`ctx_off` 與高分支度 `hi_back`，不需要 `.sjli`（零 heap 索引表）。載入 `SJLM0002` 時，`LmIdxFrom::Beside`（引擎預設）在偵測到 `SJLM0002` 魔術字後直接忽略旁邊的 `.sjli`（不 `stat`、不開檔，即使旁邊放了過期、損毀或斷裂軟連結的 `.sjli` 亦同）；顯式傳入 `LmIdxFrom::File`、`LmIdxFrom::Image`、`Lm::parse_indexed` 或執行 `lmidx build`／`check_file` 則回傳無路徑錯誤 `LmIdxError::UnsupportedModel`（`Lm::index_image()` 回傳 `None`）。檔案載入的 `SJLM0002` 之 `Lm::index_source()` 回傳 `"mmap"`（記憶體緩衝區載入者回傳 `"text"`）。
 - **誰讀**：只有 `Lm::load_indexed` 與 `Lm::load_indexed_for_profile`（後者是引擎載入主模型的那一條路 `Engine::load_lm`：同一個解析，連文表照 §2.2 只載入當前設定那張）。模型旁邊有這個檔就以 `TempMapped` 驗證後轉為 `BlockFile`＋`BlockCache` 隨需讀取（`index_source()` 維持回 `"mmap"` 以保既有 CLI／評測相容）；完全沒有（`symlink_metadata` 回 `NotFound`）就照舊在 heap 建兩張表；壞掉的符號連結算「有、但打不開」。評測工具的 `--lmidx-bin <檔>`（`shanjie-replay`、`shanjie-eval --pred-row-dump`）強制載入指定的檔。其他載入方式一律不讀：`Lm::load`、`load_with`、`load_opts`（評測 CLI 的解碼路、`--predict`、測試），以及常談表（`ColloquialTable::load` 走 `load_opts`；它和主模型在同一個資料夾，檔名推出來是 `colloquial.sjli`，本來就不存在，兩層都擋）。`lmidx build` 自己也不讀（旁邊放著過期的 `.sjli` 照樣建得出來）。
 - **為什麼不放進別的檔**：放進 `predidx-core.sjpi` 的話，那個檔要等模型載入之後才讀得到（它綁模型的雜湊、組索引要用模型），兩張表就得先在 heap 建一次再丟掉，最高 footprint 照樣算到它們。改 `.sjlm` 格式本身等於換模型、重發資產（`data/*.sha256` 綁著），研究工具也讀這個格式。前例：`classes.sjc`、`kn.sjkn` 都是模型旁的附屬檔。
 - **版面**（小端序）：
@@ -131,9 +132,11 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 
 全部小端序。讀檔時除了魔術字串與長度，也檢查查表用到的不變量（排序、位移範圍、id 範圍、無多餘位元組），讓任何索引都不會 panic。
 
-### 3.1 通語與常談（`SJLM0001`）
+### 3.1 通語與常談（`SJLM0001` 與 `SJLM0002`）
 
-`tools/build_lm.py` 寫，`core/src/lm.rs` 的 `Lm::parse` 與 `reference/proto/lm.py` 讀：
+`tools/build_lm.py` 寫，`core/src/lm.rs` 的 `Lm::parse`／`Lm::load*` 與 `reference/proto/lm.py` 同時支援兩種格式，依前 8 bytes magic 分派，數學與浮點打分逐位元相同：
+
+- **`SJLM0001`（第 1 版，既有格式）**：
 
 | 欄位 | 型別 | 說明 |
 |---|---|---|
@@ -152,10 +155,38 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 | next_id | u32[E] | 每個前文內嚴格遞增，且小於 V |
 | count | u32[E] | 加權次數 |
 
-- 載入檢查：V ≥ 2、N ≠ 0、D 有限、`vocab[0]` 是 `<s>`、`vocab[1]` 是 `</s>`、其餘嚴格依位元組遞增、UTF-8 合法、沒有多餘位元組。
-- 載入時算出 `back(v) = 1 − Σ(count − D) / t`（依檔案順序加總後除一次）與 `p_eos = eos_total / N`；機率公式本身見 `docs/spec/decoder.md`。
-- 常談表（`colloquial.sjlm`）是同一種格式：一般的二元詞頻表，不用詞類、不用 KN，D 0.75，剪枝門檻 2，不綁通語。
-- 載入與寫檔：核心於載入期以暫時映射 `TempMapped` 完成驗證後解除映射並轉為 `BlockFile`＋共用 4 KiB `BlockCache`（`Lm::load_opts`／`ColloquialTable::load`），詞彙、unigram、前文與後繼陣列（`Successors`）皆經 `BlockFile` 邊界檢查並隨需解碼、不複製進 heap 陣列；`tools/build_lm.py` 先寫暫存檔再 `os.replace`。解析時算出的兩張表（詞表位移與 `back(v)`）在 heap，或在引擎的主模型有索引檔時從 `bigram.sjli` 經 `BlockFile` 讀取（§2.4）。
+  - 載入檢查：V ≥ 2、N ≠ 0、D 有限、`vocab[0]` 是 `<s>`、`vocab[1]` 是 `</s>`、其餘嚴格依位元組遞增、UTF-8 合法、沒有多餘位元組。
+  - 載入時算出 `back(v) = 1 − Σ(count − D) / t`（依檔案順序加總後除一次）與 `p_eos = eos_total / N`；機率公式本身見 `docs/spec/decoder.md`。解析時算出的兩張表（詞表位移與 `back(v)`）在 heap，或在引擎的主模型有索引檔時從 `bigram.sjli` 經 `BlockFile` 讀取（§2.4）。
+
+- **`SJLM0002`（第 2 版 v2.0，無損稠密緊湊格式，BIGRAM-SLIM-2）**：
+  - **96-byte 標頭**（小端序）：
+
+| 位移 | 長度 | 欄位 | 型別 | v2.0 不變量 |
+|---:|---:|---|---|---|
+| 0 | 8 | `magic` | `[u8; 8]` | `SJLM0002` |
+| 8 | 4 | `V` | `u32` | `2 <= V <= 2^24`（詞 id 皆可放入 24-bit，`V + 1` 合於 `u32`） |
+| 12 | 4 | `C` | `u32` | `C <= V`；等於 `ctx_off[v] < ctx_off[v+1]` 之 `v` 個數 |
+| 16 | 4 | `E` | `u32` | 總 bigram 邊數 |
+| 20 | 4 | `flags` | `u32` | v2.0 必須為 0 |
+| 24 | 8 | `N` | `u64` | `N != 0` |
+| 32 | 8 | `eos_total` | `u64` | 剪枝前所有 `(v, "</s>")` 次數總和 |
+| 40 | 8 | `D` | `f64` | `D.is_finite() && D > 0.0` |
+| 48 | 4 | `vocab_bytes` | `u32` | `vocab_data` 總位元組長度 |
+| 52 | 4 | `n_ov_uni` | `u32` | `n_ov_uni <= V` |
+| 56 | 4 | `n_ov_tot` | `u32` | `n_ov_tot <= C` |
+| 60 | 4 | `n_ov_cnt` | `u32` | `n_ov_cnt <= E` |
+| 64 | 4 | `n_hi_back` | `u32` | `n_hi_back <= C` |
+| 68 | 28 | `reserved` | `[u8; 28]` | v2.0 必須全為 0 |
+
+  - **主體 14 個區段**（連續緊密排列、無補齊、檔尾精確對齊 EOF；因不補齊對齊，4-byte／8-byte 陣列可能從非對齊位移起算並跨過 4 KiB `BlockCache` 區塊邊界，`BlockFile::binary_search_u32_low24_le` 與 `read_u32_le`/`read_u64_le` 均安全處理任意位元組位移與跨區塊讀取，不使用 `unsafe`）：
+    1. **詞表**：`voff: u32[V+1]`（`voff[0] == 0`、`voff[i] <= voff[i+1]`、`voff[V] == vocab_bytes`）＋`vocab_data: [u8; vocab_bytes]`（全詞合法 UTF-8、`vocab[0] == "<s>"`、`vocab[1] == "</s>"`、`vocab[2..]` 不得再出現 `"<s>"` 或 `"</s>"` 且依 UTF-8 位元組嚴格遞增）。
+    2. **Unigram**：`uni_low: u8[V]`（`uni_low[0] == 0 && uni_low[1] == 0`；`< 255` 為真實次數、`== 255` 查溢位表）＋`uni_ov_idx: u32[n_ov_uni]`（詞編號嚴格遞增且一對一對應 `uni_low[v] == 255`）＋`uni_ov_val: u64[n_ov_uni]`（全 `>= 255`）。
+    3. **稠密前文（O(1) 定址）**：`ctx_off: u32[V+1]`（`ctx_off[0] == 0`、`ctx_off[v] <= ctx_off[v+1]`、`ctx_off[V] == E`、`ctx_off[1] == ctx_off[2]` 禁止 `</s>` 出邊）＋`tot_low: u8[V]`（空前文必為 0，非空前文必不為 0，`< 255` 為真實總數、`== 255` 查溢位表）＋`tot_ov_idx: u32[n_ov_tot]`（詞編號嚴格遞增、一對一對應）＋`tot_ov_val: u64[n_ov_tot]`（全 `>= 255`）。
+    4. **交錯 4-byte 邊陣列**：`edges: u32[E]`（小端 `next_id | ((cnt_low as u32) << 24)`；每條邊 `next_id < V`、同前文內 `next_id` 嚴格遞增、`cnt_low != 0`，`< 255` 為真實次數、`== 255` 查溢位表）＋`cnt_ov_idx: u32[n_ov_cnt]`（邊索引嚴格遞增、一對一對應）＋`cnt_ov_val: u32[n_ov_cnt]`（全 `>= 255`；每前文出邊次數總和 `<= tot`，採 checked 64-bit 累加）。
+    5. **高分支度退讓權重（`deg >= 16`）**：`hi_idx: u32[n_hi_back]`（詞編號嚴格遞增、一對一對應 `ctx_off[v+1] - ctx_off[v] >= 16`）＋`hi_back: f64[n_hi_back]`（載入時逐位元比對 `to_bits()` 與依檔序由左至右非 FMA 加總公式 `1.0 - kept_sum / (tot as f64)` 完全一致；所有非空前文無論 `deg < 16` 或 `deg >= 16` 皆強制 `back.is_finite()`）。`deg < 16` 的前文於查詢 `ctx_of` 時單次讀取全部邊於堆疊緩衝區現場計算退讓權重。
+  - 載入與驗證：讀完 96-byte 標頭後立即以 checked 64-bit 算術計算精確總長並與檔長比對，零 heap 配置執行單遍 `O(V + E)` 游標驗證（先檢查 `voff`/`ctx_off` 邊界再切片或索引），全部通過後才計算檔案 SHA-256 並解除 `TempMapped` 轉為 `BlockFile`＋共用 4 KiB `BlockCache`；執行期不建立任何 heap 索引表（`voff` 0 B、`ctx_back` 0 B），亦不需 `.sjli`（§2.4）。執行期讀取若遭遇外部截斷或就地改寫造成越界／溢位查無／非有限值，一律以靜態無路徑字串 fail closed panic（由 FFI 靜音 `catch_unwind` 轉成 `SHANJIE_ERR_INTERNAL = 4`）。
+- 常談表（`colloquial.sjlm`）同樣支援 `SJLM0001` 與 `SJLM0002`：一般的二元詞頻表，不用詞類、不用 KN，D 0.75，剪枝門檻 2，不綁通語。
+- 載入與寫檔：核心於載入期以暫時映射 `TempMapped` 完成驗證後解除映射並轉為 `BlockFile`＋共用 4 KiB `BlockCache`（`Lm::load_opts`／`Lm::load_indexed*`／`ColloquialTable::load`），詞彙、unigram、前文與後繼陣列（`Successors`）皆經 `BlockFile` 邊界檢查並隨需解碼、不複製進 heap 陣列；`tools/build_lm.py` 先寫暫存檔再 `os.replace`。
 
 ### 3.2 辨類（`SJCL0001`）
 

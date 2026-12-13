@@ -3,7 +3,7 @@
 //! and who never does; the build; and the shipped model (built against mapped, element by element).
 
 use super::*;
-use crate::lm::tests::lm_bytes;
+use crate::lm::tests::{lm_bytes, lm_v2_bytes};
 use crate::lm::LmError;
 
 /// Vocab `<s> </s> a b`; contexts `<s>` (total 5: a 3, b 2) and `a` (total 4: `</s>` 2). V + 1 is odd, so the image has padding.
@@ -17,7 +17,7 @@ fn other_model() -> Vec<u8> {
 }
 
 fn image(m: &[u8]) -> Vec<u8> {
-    Lm::parse(m).unwrap().index_image()
+    Lm::parse(m).unwrap().index_image().unwrap()
 }
 
 /// Why `idx` is refused for the model `m` (`None`: it is accepted). Any error that is not about the index fails the test.
@@ -56,8 +56,8 @@ fn scratch(name: &str) -> std::path::PathBuf {
 fn an_image_round_trips_and_reads_like_the_built_tables() {
     let m = model();
     let built = Lm::parse(&m).unwrap();
-    let b = built.index_image();
-    assert_eq!(b, built.index_image(), "two encodings, the same bytes");
+    let b = built.index_image().unwrap();
+    assert_eq!(Some(b.clone()), built.index_image(), "two encodings, the same bytes");
     // The header, 5 offsets, 4 bytes of padding, 2 weights.
     assert_eq!((b.len(), le64(&b, V_AT), le64(&b, C_AT)), (HEADER_LEN + 20 + 4 + 16, 4, 2));
     assert_eq!((le64(&b, VOFF_AT), le64(&b, VOFF_AT + 8), le64(&b, BACK_AT), le64(&b, BACK_AT + 8)), (96, 20, 120, 16));
@@ -67,7 +67,7 @@ fn an_image_round_trips_and_reads_like_the_built_tables() {
     assert!(view.index_is_view() && !built.index_is_view());
     assert_eq!((built.index_source(), view.index_source()), ("text", "text"), "an image in memory is not a mapped file");
     built.index_same_as(&view).unwrap();
-    assert_eq!(view.index_image(), b, "serialize(load(f)) == f");
+    assert_eq!(view.index_image(), Some(b), "serialize(load(f)) == f");
     assert_eq!((view.sha256(), view.identity()), (built.sha256(), built.identity()));
     for w in ["<s>", "</s>", "a", "b", "", "aa", "c", "\u{1}"] {
         assert_eq!(view.word_id(w), built.word_id(w), "word_id {w:?}");
@@ -228,10 +228,70 @@ fn the_shipped_index_mapped_equals_the_tables_built() {
     let (built, mapped) = (Lm::load(&lm_path).unwrap(), Lm::load_indexed(&lm_path, crate::lm::LmIdxFrom::File(&side)).unwrap());
     assert_eq!((built.index_source(), mapped.index_source()), ("text", "mmap"));
     built.index_same_as(&mapped).unwrap();
-    assert_eq!(mapped.index_image(), image, "serialize(load(f)) == f");
+    assert_eq!(mapped.index_image(), Some(image), "serialize(load(f)) == f");
     assert_eq!((mapped.sha256(), mapped.identity()), (built.sha256(), built.identity()));
     let (_, not_finite) = mapped.index_bytes();
     assert_eq!((mapped.index_bytes().0.map(|r| r.1), not_finite), ([0, 0], 0), "nothing of the two tables on the heap, every weight finite");
     drop(mapped);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// SEC-SJLM2-05: `SJLM0002` embeds its index tables, so `Beside` ignores any `.sjli` beside it without
+/// stating/opening it (valid, corrupt, empty, oversized, or dangling symlink), while explicit `File`/`Image`/
+/// `parse_indexed` return `LmError::Index(LmIdxError::UnsupportedModel)` and `build_image`/`check_file` fail.
+#[test]
+fn sjlm0002_sjli_interaction() {
+    use crate::lm::LmIdxFrom::{Beside, File, Image};
+    let d = scratch("v2-sjli");
+    let v1_bytes = model();
+    let v2_bytes = lm_v2_bytes(&["<s>", "</s>", "a", "b"], &[0, 0, 6, 4], &[(0, 5, &[(2, 3), (3, 2)]), (2, 4, &[(1, 2)])]);
+    let v1_img = image(&v1_bytes);
+
+    let v2_path = d.join("bigram.sjlm");
+    let side = d.join("bigram.sjli");
+    std::fs::write(&v2_path, &v2_bytes).unwrap();
+
+    // Mem parse: index_image is None, index_source is "text", parse_indexed -> UnsupportedModel.
+    let mem_v2 = Lm::parse(&v2_bytes).unwrap();
+    assert!(mem_v2.index_image().is_none());
+    assert_eq!(mem_v2.index_source(), "text");
+    assert_eq!(mem_v2.index_bytes(), ([("voff", 0), ("ctx_back", 0)], 0));
+    assert_eq!(Lm::parse_indexed(&v2_bytes, &v1_img).err(), Some(LmError::Index(LmIdxError::UnsupportedModel)));
+    assert_eq!(Lm::parse_indexed(&v2_bytes, b"garbage").err(), Some(LmError::Index(LmIdxError::UnsupportedModel)));
+
+    // File-backed load without `.sjli` beside it: index_source is "mmap".
+    let lm_no_side = Lm::load_plain_indexed(&v2_path, Beside).unwrap();
+    assert_eq!(lm_no_side.index_source(), "mmap");
+    assert_eq!(Lm::load_opts(&v2_path, false, false, &[]).unwrap().index_source(), "mmap");
+
+    // Beside ignores valid V1 `.sjli`, corrupt `.sjli`, empty `.sjli`, oversized `.sjli`, and dangling symlink.
+    for payload in [&v1_img[..], b"not an index", b"", &vec![0u8; v2_bytes.len() + 512]] {
+        std::fs::write(&side, payload).unwrap();
+        let lm = Lm::load_plain_indexed(&v2_path, Beside).unwrap();
+        assert_eq!(lm.index_source(), "mmap");
+    }
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&side).unwrap();
+        std::os::unix::fs::symlink(d.join("dangling-target.sjli"), &side).unwrap();
+        let lm = Lm::load_plain_indexed(&v2_path, Beside).unwrap();
+        assert_eq!(lm.index_source(), "mmap");
+        std::fs::remove_file(&side).unwrap();
+    }
+
+    // Explicit File (existing or missing) and Image return UnsupportedModel.
+    std::fs::write(&side, &v1_img).unwrap();
+    assert_eq!(Lm::load_plain_indexed(&v2_path, File(&side)).err(), Some(LmError::Index(LmIdxError::UnsupportedModel)));
+    assert_eq!(Lm::load_plain_indexed(&v2_path, File(&d.join("missing.sjli"))).err(), Some(LmError::Index(LmIdxError::UnsupportedModel)));
+    assert_eq!(Lm::load_plain_indexed(&v2_path, Image(v1_img.clone())).err(), Some(LmError::Index(LmIdxError::UnsupportedModel)));
+
+    // build_image and check_file return pathless Err naming UnsupportedModel.
+    let build_err = build_image(&v2_path).unwrap_err();
+    assert!(build_err.contains("UnsupportedModel"), "unexpected build_image err: {build_err}");
+    assert!(!build_err.contains("v2-sjli") && !build_err.contains("bigram.sjlm"), "path leaked in build_image err: {build_err}");
+    let check_err = check_file(&v2_path, &side).unwrap_err();
+    assert!(check_err.contains("UnsupportedModel"), "unexpected check_file err: {check_err}");
+    assert!(!check_err.contains("v2-sjli") && !check_err.contains("bigram.sjlm"), "path leaked in check_file err: {check_err}");
+
     std::fs::remove_dir_all(&d).unwrap();
 }

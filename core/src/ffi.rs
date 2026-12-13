@@ -5018,4 +5018,100 @@ mod tests {
         assert!(!out.contains("bigram.sjlm") && !err.contains("bigram.sjlm"), "filename leaked");
         assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak() {
+        if !is_child("child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-v2-secret-path", b"18 \xE5\x85\xAB -2\n");
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+
+        // Build minimal valid SJLM0002 with vocab ["<s>", "</s>", "八", "怕"] and non-empty context <s> -> 八, 怕.
+        let v2_model = crate::lm::tests::lm_v2_bytes_full(
+            &["<s>", "</s>", "八", "怕"],
+            &[0, 0, 10, 10],
+            20,
+            1,
+            0.75,
+            &[(0, 10, &[(2, 4), (3, 3)])],
+        );
+        let classes = crate::lm::test_classes(
+            &v2_model,
+            1,
+            0.1,
+            &[0xFFFF, 0xFFFF, 0, 0],
+            &[1.0, 1.0, 0.5, 0.5],
+            &[0.25; 16],
+        );
+
+        let trigger_internal = |eng: *mut ShanjieEngine, label: &str| {
+            let mut hit_internal = false;
+            for k in [key(CHAR, '1'), key(CHAR, '8'), key(SPACE, ' ')] {
+                let mut o = 1usize as *mut ShanjieOutput;
+                let rc = unsafe { shanjie_engine_key(eng, k, &mut o) };
+                if rc == SHANJIE_ERR_INTERNAL {
+                    assert!(o.is_null(), "{label}: output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+                    hit_internal = true;
+                    break;
+                }
+                assert_eq!(rc, SHANJIE_OK, "{label}: unexpected rc {rc}");
+                unsafe { shanjie_output_free(o) };
+            }
+            assert!(hit_internal, "{label}: must return SHANJIE_ERR_INTERNAL (4)");
+        };
+
+        // Case 1: External truncation of SJLM0002.
+        let lm_path = dir.join("bigram.sjlm");
+        let cls_path = dir.join("classes.sjc");
+        std::fs::write(&lm_path, &v2_model).unwrap();
+        std::fs::write(&cls_path, &classes).unwrap();
+
+        let e = new_engine(&dir, 0);
+        let c_lm = CString::new(lm_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e, c_lm.as_ptr()) }, SHANJIE_OK, "load_lm v2");
+
+        std::fs::OpenOptions::new().write(true).open(&lm_path).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+        trigger_internal(e, "truncated V2");
+        unsafe { shanjie_engine_free(e) };
+
+        // Case 2: Mid-use in-place corruption of SJLM0002 (corrupt body bytes -> triggers SEC-SJLM2-02 io_panic()).
+        let lm_path2 = dir.join("bigram-corrupt.sjlm");
+        std::fs::write(&lm_path2, &v2_model).unwrap();
+        let e2 = new_engine(&dir, 0);
+        let c_lm2 = CString::new(lm_path2.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e2, c_lm2.as_ptr()) }, SHANJIE_OK, "load_lm v2 #2");
+
+        let mut bad = v2_model.clone();
+        for b in &mut bad[96..] {
+            *b = 0xFF;
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&lm_path2).unwrap();
+            f.write_all(&bad).unwrap();
+            f.sync_all().unwrap();
+        }
+        crate::block_cache::purge_all();
+        trigger_internal(e2, "corrupted V2");
+        unsafe { shanjie_engine_free(e2) };
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_and_corrupted_v2_block_file_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak", false);
+        assert!(ok, "V2 R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-v2-secret-path") && !err.contains("trunc-v2-secret-path"), "path leaked");
+        assert!(!out.contains("bigram.sjlm") && !err.contains("bigram.sjlm"), "filename leaked");
+        assert!(!out.contains("bigram-corrupt.sjlm") && !err.contains("bigram-corrupt.sjlm"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
+        assert!(!out.contains("怕") && !err.contains("怕"), "user content leaked");
+    }
 }

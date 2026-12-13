@@ -29,7 +29,7 @@ const HT_LEN: usize = SLOTS_PER_SHARD * 2;
 const HT_MASK: usize = HT_LEN - 1;
 const EMPTY: u8 = 0xFF;
 
-const IO_PANIC_MSG: &str = "read-only model file I/O failed";
+pub(crate) const IO_PANIC_MSG: &str = "read-only model file I/O failed";
 
 const _: () = {
     assert!(BLOCK_SIZE == 4096);
@@ -702,6 +702,47 @@ impl BlockFile {
         Err(lo)
     }
 
+    /// Binary search over `n` packed little-endian `u32` entries (`low24 | (high8 << 24)`) at `base_off`,
+    /// sorted by their low 24 bits. Safe for arbitrary byte offsets and 4 KiB cross-block straddles; returns
+    /// `Ok((index, high8))` on match.
+    pub(crate) fn binary_search_u32_low24_le(&self, base_off: usize, n: usize, target: u32) -> Result<(usize, u8), usize> {
+        const ELEM: usize = 4;
+        self.check_table_range(base_off, n, ELEM);
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let lo_byte = base_off + lo * ELEM;
+            let last_byte = base_off + hi * ELEM - 1;
+            if (lo_byte >> BLOCK_SHIFT) == (last_byte >> BLOCK_SHIFT) {
+                let block_idx = (lo_byte as u64) >> BLOCK_SHIFT;
+                let start_in_blk = lo_byte & (BLOCK_SIZE - 1);
+                let end_in_blk = (last_byte & (BLOCK_SIZE - 1)) + 1;
+                return self
+                    .with_block(block_idx, |blk| {
+                        if end_in_blk > blk.len() {
+                            return Err(BlockError::Io);
+                        }
+                        let chunks = blk[start_in_blk..end_in_blk].as_chunks::<4>().0;
+                        let r = chunks.binary_search_by_key(&target, |&c| u32::from_le_bytes([c[0], c[1], c[2], 0]));
+                        Ok(match r {
+                            Ok(i) => Ok((lo + i, chunks[i][3])),
+                            Err(i) => Err(lo + i),
+                        })
+                    })
+                    .and_then(|r| r)
+                    .unwrap_or_else(|_| panic!("{IO_PANIC_MSG}"));
+            }
+            let mid = lo + (hi - lo) / 2;
+            let packed = self.read_u32_le(base_off + mid * ELEM);
+            let key = packed & 0x00FF_FFFF;
+            match key.cmp(&target) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Ok((mid, (packed >> 24) as u8)),
+            }
+        }
+        Err(lo)
+    }
+
     /// Binary search over `n` sorted little-endian `u64` values at `base_off`.
     pub(crate) fn binary_search_u64_le(&self, base_off: usize, n: usize, target: u64) -> Result<usize, usize> {
         const ELEM: usize = 8;
@@ -957,6 +998,36 @@ mod tests {
                     assert_eq!(bf.binary_search_u64_le(base_off, n, v + 1), Err(i + 1));
                 }
                 assert_eq!(bf.binary_search_u64_le(base_off, n, 0), Err(0));
+            }
+        }
+
+        // u32_low24: aligned and unaligned (% 4 == 0, 1, 2, 3) base_off straddling 4096-byte boundaries.
+        for base_off in [4088usize, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 0, 1, 2, 3] {
+            for n in [0usize, 1, 2, 3, 17, 1050] {
+                let mut data = vec![0x99u8; base_off];
+                let pairs: Vec<(u32, u8)> = (0..n)
+                    .map(|i| {
+                        let key = (i as u32) * 5 + 10;
+                        let hi = ((i * 37 + 1) % 255 + 1) as u8; // 1..=255 including 255
+                        (key, hi)
+                    })
+                    .collect();
+                for &(k, hi) in &pairs {
+                    let packed = k | ((hi as u32) << 24);
+                    data.extend_from_slice(&packed.to_le_bytes());
+                }
+                data.extend_from_slice(&[0x77; 13]);
+                let p = dir.join(format!("u32_low24_{base_off}_{n}.bin"));
+                std::fs::write(&p, &data).unwrap();
+                let bf = open_block_file(&p);
+                for (i, &(k, hi)) in pairs.iter().enumerate() {
+                    assert_eq!(bf.binary_search_u32_low24_le(base_off, n, k), Ok((i, hi)));
+                    assert_eq!(bf.binary_search_u32_low24_le(base_off, n, k - 1), Err(i));
+                    assert_eq!(bf.binary_search_u32_low24_le(base_off, n, k + 1), Err(i + 1));
+                }
+                assert_eq!(bf.binary_search_u32_low24_le(base_off, n, 0), Err(0));
+                assert_eq!(bf.binary_search_u32_low24_le(base_off, n, 0x00FF_FFFF), Err(n));
+                assert_eq!(bf.binary_search_u32_low24_le(base_off, n, 0x0100_0000), Err(n));
             }
         }
 
