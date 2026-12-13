@@ -656,3 +656,25 @@
 華還	-	wrong_reading（還讀ㄏㄨㄢˊ，兩個獨立盲核一致或第三個裁定，改由 overlay-manual.tsv 補）
 金還	-	wrong_reading（還讀ㄏㄨㄢˊ，兩個獨立盲核一致或第三個裁定，改由 overlay-manual.tsv 補）
 陳還	-	wrong_reading（還讀ㄏㄨㄢˊ，兩個獨立盲核一致或第三個裁定，改由 overlay-manual.tsv 補）
+# PACK-ASTRO ASTRO-S1（2026-12-13）：主疊加層既有星象詞破音錯讀（wikt 誤以預設音標 ㄙㄨˋ／ㄉㄡ／ㄅㄛˊ），改由 overlay-manual.tsv 補正確讀音
+亢宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+氐宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，氐讀ㄉㄧ，《重編國語辭典修訂本》「氐」「二十八宿」，改由 overlay-manual.tsv 補）
+尾宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+斗宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+牛宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+虛宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+危宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+室宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+奎宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+婁宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+胃宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+昴宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「昴」「二十八宿」，改由 overlay-manual.tsv 補）
+觜宿	-	wrong_reading（二十八宿之觜讀ㄗ、宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「觜」「二十八宿」，改由 overlay-manual.tsv 補）
+鬼宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+張宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+翼宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+軫宿	-	wrong_reading（二十八宿之宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「二十八宿」「宿」，改由 overlay-manual.tsv 補）
+辰宿	-	wrong_reading（辰宿指日月星辰與二十八宿，宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「宿」，改由 overlay-manual.tsv 補）
+魁宿	-	wrong_reading（魁宿指北斗魁星／星宿，宿讀ㄒㄧㄡˋ，《重編國語辭典修訂本》「宿」，改由 overlay-manual.tsv 補）
+計都	-	wrong_reading（梵文 Ketu 音譯，都讀ㄉㄨ非ㄉㄡ，改由 overlay-manual.tsv 補）
+月孛	-	wrong_reading（七政四餘四餘之一，補星名讀音 ㄩㄝˋ ㄅㄟˋ 並保留重編本 ㄩㄝˋ ㄅㄛˊ，改由 overlay-manual.tsv 並存兩讀）
