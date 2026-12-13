@@ -236,8 +236,8 @@ fn build(app: &adw::Application) {
     // 選字
     let p = page(&win, "選字", "input-keyboard-symbolic");
     let g = group(&p, "選字");
-    not_yet(&cx.switch(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction));
-    not_yet(&cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation));
+    cx.switch(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
+    cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
     let r = cx.switch(&g, "中英混打（實驗）", ws::VAL_ENGLISH, |s| s.english);
     info(&r, "打英文不用切換輸入法：打的字不可能是注音時直接變成英文，留在組字區；按空白才發現音節不存在（例如 so）也一樣，那一種要用 Backspace 修，不能按 Esc 變回注音；數字列的鍵也會打出數字（例如 2026年、3.14）。");
     let r = cx.switch(&g, "快打時鍵序顛倒不當英文", ws::VAL_ENGLISH_REVERSAL_GUARD, |s| s.english_reversal_guard);
@@ -248,8 +248,8 @@ fn build(app: &adw::Application) {
     info(&r, "ok、rust、gta6 這類字要靠它。開了之後，用重打同一個位置來改錯的注音也會變成英文（馬上按 Esc 變回注音）。");
     let r = cx.switch(&g, "單按 Shift 切換中英", ws::VAL_SHIFT_TOGGLE, |s| s.shift_toggle);
     info(&r, "fcitx5 只認右邊的 Shift；GNOME 上中英提示顯示在頂列。");
-    not_yet(&r);
-    not_yet(&cx.combo(&g, "用哪一側的 Shift", &["左右都可", "只有右邊", "只有左邊"], ws::VAL_SHIFT_SIDE, |s| s.shift_side));
+    let r = cx.combo(&g, "用哪一側的 Shift", &["左右都可", "只有右邊", "只有左邊"], ws::VAL_SHIFT_SIDE, |s| s.shift_side);
+    info(&r, "fcitx5 只認右邊的 Shift，選「只有左邊」在 fcitx5 下不會觸發切換。");
     not_yet(&cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing));
     cx.switch(&g, "避免把敏感字詞排在前面", ws::VAL_DEMOTE_SENSITIVE, |s| s.demote_sensitive);
     cx.switch(&g, "語意校正", ws::VAL_RERANK, |s| s.rerank);
