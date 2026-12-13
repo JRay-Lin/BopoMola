@@ -11,12 +11,12 @@
 <h1 align="center">善解輸入法（BopoMola）</h1>
 
 <p align="center">
-  <strong>以「選字正確」為第一優先的開源注音輸入法：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
+  <strong>以「選字正確」為第一優先的開源繁體中文輸入法（注音、雙拼、漢語拼音）：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/Nanako0129/BopoMola/releases/latest"><img src="https://img.shields.io/github/v/release/Nanako0129/BopoMola?style=flat-square&color=B83B28" alt="GitHub Release"></a>
-  <img src="https://img.shields.io/badge/macOS-26%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 26+ Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/線上試打-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="線上試打 bopomola.dev/try"></a>
@@ -34,7 +34,7 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 26（Tahoe）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64、ARM64），所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.1.0，每鍵 p95 處理時間為聊天 `3.28 ms`／書面 `3.33 ms`，引擎私有常駐記憶體（`phys_footprint`，含會意小模型）為無詞包 `67.8 MiB`／預設 4 詞包 `77.7 MiB`（`bench.py` 重播子行程未載會意之峰值 RSS 為聊天 `382 MiB`／書面 `378 MiB`；另行載入會意並完成重排之完整引擎 `vmmap` 引擎常駐合計為 `390.0 MiB`，其中 `312.3 MiB` 為 OS 可隨時零成本回收的唯讀 `mmap` 模型與詞庫頁快取、`0 KB dirty`，詳見下方 [記憶體組成](#記憶體組成v110)），開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法、比例圖與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.2.0，重播開發集 `dev302` 的每鍵處理時間，p50 為聊天 `0.67 ms`／書面 `0.67 ms`，p95 為聊天 `3.18 ms`／書面 `3.21 ms`；`bench.py` 重播子行程（未載會意）峰值 RSS 為聊天 `234.5 MiB`／書面 `268.5 MiB`（v1.1.0 為 `383.2 MiB`／`378.7 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
 
 ---
 
@@ -78,18 +78,18 @@ flowchart LR
 
 每一次按鍵都會依詞庫、詞頻搭配與讀音機率在本機重算整句候選；打完略作停頓或送出前，約 3,057 萬參數的小型字元模型「會意」（`SJ-SR-10-31M`）在背景讀取游標前最多 62 個字元，從既有的前 8 名候選中重排更通順的一句。你在候選窗改選的字只依前文記在本機沙盒資料夾，密碼欄與安全輸入時自動停讀前文與停學。
 
-### 記憶體組成（v1.1.0）
+### 記憶體組成（v1.2.0）
 
-行程 RSS（`bench.py` 重播子行程峰值為 `382 MiB`；另行載入會意並完成 299 次重排的完整引擎 `vmmap` 引擎常駐合計為 `390.0 MiB`，不含 macOS 系統共用程式庫）會把作業系統以唯讀 `mmap` 映射進頁快取的模型與詞庫檔全部算進去；在 macOS 活動監視器看到的「記憶體」（`phys_footprint`）只計入真正私有的執行期與配置記憶體，**不到 80 MiB**（圖表與完整量測條件見 https://bopomola.dev/how#memory ）：
+行程 RSS 會把作業系統以唯讀 `mmap` 映射進頁快取的模型與詞庫檔全部算進去；在 macOS 活動監視器看到的「記憶體」（`phys_footprint`）只計入真正私有的執行期與配置記憶體。下表是本機（Apple M6，macOS 27.2.1）載入預設 4 詞包與會意、以聊天設定重播 `dev302` 並在每列打完後執行會意重排之後，同一行程的 `vmmap` 逐檔常駐（引擎常駐合計 `262.0 MiB`，不含 macOS 系統共用程式庫）。v1.2.0 的三元表用到才映射：只用聊天設定時只映射 `trigram-chat.sjt3`，書面設定用 `trigram.sjt3`（常駐 `45.1 MiB`）。圖表與完整量測條件見 https://bopomola.dev/how#memory 。
 
-| 部分 | 包含項目／檔案 | 大小（MiB） | 佔比 | 性質 |
+| 部分 | 包含項目／檔案 | 常駐（MiB） | 佔比 | 性質 |
 |---|---|---:|---:|---|
-| 程序私有常駐（`phys_footprint`） | 引擎執行期、預設 4 詞包、英文／數字表與配置器頁（本機 `vmmap` 有效配置 `36.2 MiB`；AWS EC2 mac2 同架構含會意實測：無詞包 `67.8 MiB`／預設 4 詞包 `77.7 MiB`） | `77.7` | `19.9%` | 私有（dirty），活動監視器計入 |
-| 三元語言模型（連文） | `trigram.sjt3`（書面 `127.1`）＋`trigram-chat.sjt3`（聊天 `14.4`） | `141.5` | `36.3%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
-| 二元語言模型與統計表 | `bigram.sjlm`（`84.4`）＋`classes.sjc`（`5.8`）＋`colloquial.sjlm`（`4.5`）＋`kn.sjkn`（`1.5`） | `96.2` | `24.7%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
-| 預編譯主詞庫與預測索引 | `lexicon-core.sjlx`（`25.5`）＋`predidx-core.sjpi`（`19.5`） | `45.1` | `11.6%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
-| 會意語意重排權重 | `tinylm.sjtl`（int8 量化權重，約 `30.9 MB` 磁碟大小） | `29.5` | `7.6%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
-| 會意運算還原暫存 | Apple Mach `VM_PURGABLE_VOLATILE` 33 塊 slab（`101.1 MiB` 虛擬位址；本次 `vmmap` 量測常駐 `0 KB`） | `0.0`（本次量測） | — | 可清除記憶體（`0 KB dirty`，不計入 `phys_footprint`，吃緊時 OS 直接回收） |
+| 程序私有常駐（`phys_footprint`） | 引擎執行期、預設 4 詞包、英文／數字表與配置器頁（仍在使用的配置 `27.2`，其餘主要是配置器保留的已釋放區塊與碎片；同條件三輪 `87.0`–`87.6`；重播開發集前 613 句、每 10 句取樣，兩輪 `68.1`–`99.5`） | `87.0` | `33.2%` | 私有（dirty），活動監視器計入 |
+| 三元語言模型（連文） | `trigram-chat.sjt3`（聊天） | `8.7` | `3.3%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
+| 二元語言模型與統計表 | `bigram.sjlm`（`71.4`）＋`bigram.sjli`（`3.3`）＋`classes.sjc`（`5.8`）＋`colloquial.sjlm`（`4.5`）＋`kn.sjkn`（`1.5`） | `86.5` | `33.0%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
+| 預編譯主詞庫與預測索引 | `lexicon-core.sjlx`（`27.0`）＋`predidx-core.sjpi`（`23.4`） | `50.4` | `19.2%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
+| 會意語意重排權重 | `tinylm.sjtl`（int8 量化權重） | `29.4` | `11.2%` | 唯讀 `mmap`（`0 KB dirty`，OS 可直接回收） |
+| 會意運算還原暫存 | Apple Mach 可清除記憶體（`101.1 MiB` 虛擬位址；本次 `vmmap` 量測常駐 `0 KB`） | `0.0`（本次量測） | — | 可清除記憶體（不計入 `phys_footprint`，吃緊時 OS 直接回收） |
 
 ---
 
@@ -98,10 +98,10 @@ flowchart LR
 | 項目 | 說明 |
 |---|---|
 | 整句解碼與語意重排 | 內附 7 個本機模型：每鍵依詞庫與 6 張統計模型表即時解碼，停頓時由「會意」看前文重排前 8 名；提供聊天／書面設定並可依 App 自動切換；macOS 與 Windows（Mac 按鍵習慣）皆可開「從游標右側選字」（預設關，空白鍵與 ↓ 從游標右邊的字開始列候選，同 Windows 版微軟注音按鍵習慣的 ↓，詳見 [按鍵規格](docs/spec/keys-and-composition.md#61-候選範圍與排序)） |
-| 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；macOS 另有「未完成音節顯示原始按鍵」（預設關，標準排列混打且未開可省略韻母時生效，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
+| 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；兩個平台都可開「未完成音節顯示原始按鍵」（預設關，標準排列混打且未開可省略韻母時生效，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
 | 台灣詞庫與七大主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規詞包（醫學與藥品、法律與法規預設關，macOS 與 Windows 皆內附） |
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
-| 標點排列與半形符號 | 支援標準、倚天鍵盤與雙拼，提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；macOS 的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#413-空白鍵set_space_behavior三種按鍵習慣共用)） |
+| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；macOS 的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#413-空白鍵set_space_behavior三種按鍵習慣共用)） |
 | 本機隱私與雙平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 與 Windows 共用同一核心引擎 |
 
 ---
@@ -110,7 +110,7 @@ flowchart LR
 
 ### macOS
 
-Mac 版需要 macOS 26（Tahoe）以上、Apple 晶片，下面三種方式擇一，不要混用；完整步驟、更新、換安裝方式與解除安裝見 https://bopomola.dev/install 。
+Mac 版需要 macOS 14（Sonoma）以上、Apple 晶片，下面三種方式擇一，不要混用；完整步驟、更新、換安裝方式與解除安裝見 https://bopomola.dev/install 。
 
 **安裝程式**（推薦）：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-macos-installer.zip`（v1.0.0 為 `bopomola-installer-<版本>.zip`，v0.9.1 及以前為 `shanjie-installer-<版本>.zip`），解壓後點兩下「安裝善解輸入法」。歡迎頁可選「這台 Mac」（每個帳號都能用，有程式開著安全輸入時照常能用，安裝與更新各要一次管理員密碼）或「只有我的帳號」（不需要密碼）。
 
@@ -129,7 +129,7 @@ brew install --cask nanako0129/tap/bopomola
 
 ### Windows
 
-支援 Windows 10 22H2 與 Windows 11（64 位元，x64 與 ARM64）。
+支援 Windows 10 22H2 與 Windows 11（64 位元，x64 與 ARM64；x64 與 ARM64 安裝檔都一併支援 64 位元 Windows 上執行的 32 位元應用程式，不支援 32 位元 Windows 作業系統）。
 
 > **注意：** 本版安裝檔未簽章，執行時 SmartScreen 攔下請按「其他資訊」→「仍要執行」，UAC 視窗發行者會顯示「未知」，確認是你剛開的安裝檔後按「是」；關掉 UAC 的電腦不能用。
 
