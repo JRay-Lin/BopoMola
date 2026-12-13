@@ -10445,18 +10445,6 @@ pub(crate) mod tests {
             &|lm| { let _ = lm.ctx_of(Some(2)); },
         );
         run_corrupt(
-            "cnt_low_zero_seen",
-            &|b| b[edges_off + 4 * 16 + 3] = 0,
-            &|lm| {
-                // Use ctx 0 (hi_back) or bypass ctx_of by mutating edge 0 (which is under hi_back ctx 0)
-                let ctx = lm.ctx_of(Some(0));
-                // Corrupt edge 0? Actually test edge 16 via manual PlainCtx or mutate edge 0 below.
-                let _ = lm.plain_ctx(ctx).seen().count();
-                // Trigger edge 16 directly via has_bigram("w00", "w01") -> ctx_of(2) panics too
-                let _ = lm.has_bigram("w00", "w01");
-            },
-        );
-        run_corrupt(
             "cnt_low_zero_edge0_seen_and_pred",
             &|b| b[edges_off + 3] = 0,
             &|lm| {

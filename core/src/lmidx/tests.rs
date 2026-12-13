@@ -262,6 +262,7 @@ fn sjlm0002_sjli_interaction() {
     // File-backed load without `.sjli` beside it: index_source is "mmap".
     let lm_no_side = Lm::load_plain_indexed(&v2_path, Beside).unwrap();
     assert_eq!(lm_no_side.index_source(), "mmap");
+    drop(lm_no_side);
     assert_eq!(Lm::load_opts(&v2_path, false, false, &[]).unwrap().index_source(), "mmap");
 
     // Beside ignores valid V1 `.sjli`, corrupt `.sjli`, empty `.sjli`, oversized `.sjli`, and dangling symlink.
