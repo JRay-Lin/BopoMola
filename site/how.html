@@ -46,7 +46,7 @@
 <main>
 
 <h1>善解輸入法怎麼選字</h1>
-<p class="sub">注音最常見的困擾，是打出了「同音的另一個字」。善解每按一個鍵，就在本機把整句重新解一次；停下來時，再用一個小模型看前文，從前幾名裡挑最通順的一句。這頁寫最新發佈的 v1.2.0 怎麼做、量到多少。</p>
+<p class="sub">注音最常見的困擾，是打出了「同音的另一個字」。善解每按一個鍵，就在本機把整句重新解一次；停下來時，再用一個小模型看前文，從前幾名裡挑最通順的一句。這頁寫最新發佈的 v1.2.1 怎麼做、量到多少（核心解碼與模型和 v1.2.0 相同，沿用 v1.2.0 實測數字）。</p>
 
 <ul class="toc" aria-label="本頁目錄">
   <li><a href="#flow">選字的流程</a></li><li><a href="#models">內附的模型</a></li><li><a href="#measure">實測</a></li><li><a href="#memory">記憶體組成</a></li>
@@ -62,7 +62,7 @@
 <p class="note">前文：輸入法讀取同一行、游標前最多 64 個字。整句解碼的前文重現用到這 64 個字（在終端機裡只用游標前緊接的兩個漢字）；語意校正的小模型讀游標前最後 62 個字元，語意校正開著、前文 32 個字以上時，候選池也會加重和前文同一個寫法的候選。按鍵與設定見<a href="/guide">使用說明</a>。</p>
 
 <h2 id="models">內附的模型</h2>
-<p class="sub">v1.2.0 隨 App 內附七個檔（檔案數和 v0.9.0～v1.1.0 相同；v0.9.0 把會意換成 SJ-SR-10-31M，v1.2.0 把連文換成無損精簡格式的 SJ-CX-3，內容與選字不變），設定的「關於」頁也列出它們。全部在本機執行。</p>
+<p class="sub">v1.2.1 隨 App 內附七個檔（與 v1.2.0 相同，檔案數和 v0.9.0～v1.1.0 相同；v0.9.0 把會意換成 SJ-SR-10-31M，v1.2.0 把連文換成無損精簡格式的 SJ-CX-3，內容與選字不變），設定的「關於」頁也列出它們。全部在本機執行。</p>
 <div class="table">
 <table>
 <thead><tr><th>名稱</th><th>代號</th><th>用途</th></tr></thead>
@@ -101,13 +101,13 @@
 <tbody>
 <tr><td>口語（舊的一份）</td><td class="num">150</td><td>聊天</td><td class="num">76.7%（115）</td><td class="num">82.7%（124）</td><td class="num">82.7%（124）</td><td class="num">84.7%（127）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
 <tr><td>口語（新的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">88.0%（132）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">—</td></tr>
-<tr><td>口語（本版起的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
+<tr><td>口語（v1.2.0 起的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
 <tr><td>新聞（舊的一份）</td><td class="num">150</td><td>書面</td><td class="num">83.3%（125）</td><td class="num">85.3%（128）</td><td class="num">85.3%（128）</td><td class="num">84.0%（126）</td><td class="num">84.7%（127）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
 <tr><td>新聞（新的一份）</td><td class="num">150</td><td>書面</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v1.1.0 → v1.2.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）；口語半邊的前一份在 v1.1.0 用滿 8 次，本版起換用新的一份，v1.1.0 在這一份是 131 句，和前一份的 135 句不能互相比。v1.0.0 → v1.1.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
+<p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v1.1.0 → v1.2.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）；口語半邊的前一份在 v1.1.0 用滿 8 次，v1.2.0 起換用新的一份，v1.1.0 在這一份是 131 句，和前一份的 135 句不能互相比。v1.0.0 → v1.1.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
 
 <h3>速度與記憶體（v1.2.0，2026-12-12，AWS EC2 mac2 Apple M1）</h3>
 <div class="table">
