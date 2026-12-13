@@ -1252,9 +1252,11 @@ struct Replay {
 type Shadow = (char, u8);
 
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
-/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `classes.sjc`, `kn.sjkn` and the two trigram tables `trigram*.sjt3`
-/// inside it are read-only memory maps), the small model, the colloquial table (its `.sjlm` is a read-only memory map),
-/// the reading table, the digit table and the English follower table, all `Arc`s, plus the data folder. It owns no raw user text,
+/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
+/// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
+/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`mmap::Mapped`) and
+/// prediction index (`BlockFile` + `BlockCache`), the reading table, the digit table and the English follower table, all `Arc`s, plus the
+/// data folder. It owns no raw user text,
 /// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
 /// tables never change after creation; `TinyLm` holds only internal inference scratch buffers (`Mutex<Option<Scratch>>`,
 /// docs/spec/privacy.md §5.2) and Apple purgeable-slab state.

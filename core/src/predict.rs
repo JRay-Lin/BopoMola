@@ -248,8 +248,127 @@ pub(crate) fn ent_order(a: &Ent, b: &Ent) -> Ordering {
     b.lp.partial_cmp(&a.lp).unwrap_or(Ordering::Equal).then(a.wlen.cmp(&b.wlen)).then(a.rd.cmp(&b.rd)).then(a.wix.cmp(&b.wix))
 }
 
-/// The entries of the core's part: built on the heap, or the `ents` section of a mapped `predidx-core.sjpi`, each entry decoded little-endian
-/// where it is read (no `unsafe`, no reinterpreted slice). The mapped arm holds the image and takes its slice at every access.
+/// Lock-releasing direct-read chunked iterator over `Ent` entries in a `BlockFile`
+/// (bypasses `BlockCache` so full-table sequential sweeps never pollute or fragment the cache).
+struct EntsCachedIter<'a> {
+    file: &'a crate::block_cache::BlockFile,
+    off: usize,
+    rem: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> EntsCachedIter<'a> {
+    const CHUNK_ENTS: usize = 2730; // 65,520 bytes (~64 KiB)
+
+    fn new(file: &'a crate::block_cache::BlockFile, off: usize, n: usize) -> Self {
+        Self { file, off, rem: n, buf: Vec::new(), pos: 0, len: 0 }
+    }
+}
+
+impl Iterator for EntsCachedIter<'_> {
+    type Item = Ent;
+    fn next(&mut self) -> Option<Ent> {
+        if self.pos == self.len {
+            if self.rem == 0 {
+                return None;
+            }
+            let take = self.rem.min(Self::CHUNK_ENTS);
+            let bytes = take * ENT_BYTES;
+            if self.buf.len() < bytes {
+                self.buf.resize(bytes, 0);
+            }
+            self.file.read_direct_exact_at(self.off, &mut self.buf[..bytes]);
+            self.off += bytes;
+            self.rem -= take;
+            self.pos = 0;
+            self.len = take;
+        }
+        let p = self.pos * ENT_BYTES;
+        self.pos += 1;
+        let chunk: &[u8; ENT_BYTES] = self.buf[p..p + ENT_BYTES].try_into().unwrap();
+        Some(Ent::from_le(chunk))
+    }
+}
+
+/// Iterator over `EntsView`.
+enum EntsViewIter<'a> {
+    Native(std::slice::Iter<'a, Ent>),
+    Le(std::slice::Iter<'a, [u8; ENT_BYTES]>),
+    Cached(EntsCachedIter<'a>),
+}
+
+impl Iterator for EntsViewIter<'_> {
+    type Item = Ent;
+    #[inline]
+    fn next(&mut self) -> Option<Ent> {
+        match self {
+            EntsViewIter::Native(it) => it.next().copied(),
+            EntsViewIter::Le(it) => it.next().map(Ent::from_le),
+            EntsViewIter::Cached(it) => it.next(),
+        }
+    }
+}
+
+/// Lock-releasing copy-out chunked iterator over little-endian `u32` values in a `BlockFile`.
+struct U32CachedIter<'a> {
+    file: &'a crate::block_cache::BlockFile,
+    off: usize,
+    rem: usize,
+    buf: [u8; 256],
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> U32CachedIter<'a> {
+    fn new(file: &'a crate::block_cache::BlockFile, off: usize, n: usize) -> Self {
+        Self { file, off, rem: n, buf: [0u8; 256], pos: 0, len: 0 }
+    }
+}
+
+impl Iterator for U32CachedIter<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.pos == self.len {
+            if self.rem == 0 {
+                return None;
+            }
+            let take = self.rem.min(64);
+            let bytes = take * 4;
+            self.file.read_exact_at(self.off, &mut self.buf[..bytes]);
+            self.off += bytes;
+            self.rem -= take;
+            self.pos = 0;
+            self.len = take;
+        }
+        let p = self.pos * 4;
+        self.pos += 1;
+        Some(u32::from_le_bytes([self.buf[p], self.buf[p + 1], self.buf[p + 2], self.buf[p + 3]]))
+    }
+}
+
+/// Iterator over `U32View`.
+enum U32ViewIter<'a> {
+    Native(std::slice::Iter<'a, u32>),
+    Le(std::slice::Iter<'a, [u8; 4]>),
+    Cached(U32CachedIter<'a>),
+}
+
+impl Iterator for U32ViewIter<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            U32ViewIter::Native(it) => it.next().copied(),
+            U32ViewIter::Le(it) => it.next().copied().map(u32::from_le_bytes),
+            U32ViewIter::Cached(it) => it.next(),
+        }
+    }
+}
+
+/// The entries of the core's part: built on the heap, or the `ents` section of a loaded `predidx-core.sjpi` (`BlockFile` or `Vec<u8>`),
+/// each entry decoded little-endian where it is read (no `unsafe`, no reinterpreted slice).
 pub(crate) enum Ents {
     Built(Vec<Ent>),
     Mapped { image: Arc<Image>, off: usize, n: usize },
@@ -273,24 +392,27 @@ impl Ents {
     pub(crate) fn view(&self) -> EntsView<'_> {
         match self {
             Ents::Built(v) => EntsView::Native(v),
-            Ents::Mapped { image, off, n } => EntsView::Le(image[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0),
+            Ents::Mapped { image, off, n } => match &**image {
+                Image::Owned(b) => EntsView::Le(b[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0),
+                Image::Cached(file) => EntsView::Cached { file, off: *off, n: *n },
+            },
         }
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = Ent> + '_ {
-        let (built, mapped) = match self {
-            Ents::Built(v) => (Some(v.iter().copied()), None),
-            Ents::Mapped { image, off, n } => (None, Some(image[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0.iter().map(Ent::from_le))),
-        };
-        built.into_iter().flatten().chain(mapped.into_iter().flatten())
+        self.view().iter()
+    }
+    #[inline]
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self, Ents::Mapped { .. })
     }
 }
 
-/// The entries of an `Ents`: native values, or the little-endian bytes of each. What a scan holds (`Merge`), so that an entry costs one bounds
-/// check and its decoding, not the walk from the index to the image again.
+/// The entries of an `Ents`: native values, little-endian bytes, or a `BlockFile` range.
 #[derive(Clone, Copy)]
 pub(crate) enum EntsView<'a> {
     Native(&'a [Ent]),
     Le(&'a [[u8; ENT_BYTES]]),
+    Cached { file: &'a crate::block_cache::BlockFile, off: usize, n: usize },
 }
 
 impl<'a> EntsView<'a> {
@@ -299,6 +421,7 @@ impl<'a> EntsView<'a> {
         match self {
             EntsView::Native(v) => v.len(),
             EntsView::Le(v) => v.len(),
+            EntsView::Cached { n, .. } => n,
         }
     }
     /// Entry `i`; panics past the end, like a slice.
@@ -307,14 +430,23 @@ impl<'a> EntsView<'a> {
         match self {
             EntsView::Native(v) => v[i],
             EntsView::Le(v) => Ent::from_le(&v[i]),
+            EntsView::Cached { file, off, n } => {
+                assert!(i < n, "entry index out of bounds");
+                let b = file.read_array::<ENT_BYTES>(off + i * ENT_BYTES);
+                Ent::from_le(&b)
+            }
         }
     }
     pub(crate) fn iter(self) -> impl Iterator<Item = Ent> + 'a {
-        (0..self.len()).map(move |i| self.get(i))
+        match self {
+            EntsView::Native(v) => EntsViewIter::Native(v.iter()),
+            EntsView::Le(v) => EntsViewIter::Le(v.iter()),
+            EntsView::Cached { file, off, n } => EntsViewIter::Cached(EntsCachedIter::new(file, off, n)),
+        }
     }
 }
 
-/// A table of `u32`: built on the heap, or a section of a mapped `predidx-core.sjpi` read little-endian in place (see `Ents`).
+/// A table of `u32`: built on the heap, or a section of a loaded `predidx-core.sjpi` read little-endian on demand (see `Ents`).
 pub(crate) enum U32s {
     Built(Vec<u32>),
     Mapped { image: Arc<Image>, off: usize, n: usize },
@@ -338,8 +470,15 @@ impl U32s {
         match self {
             U32s::Built(v) => U32View::Native(&v[at..at + len]),
             U32s::Mapped { image, off, n } => {
-                assert!(at + len <= *n, "a range past the end");
-                U32View::Le(image[off + at * 4..off + (at + len) * 4].as_chunks::<4>().0)
+                assert!(at.checked_add(len).is_some_and(|e| e <= *n), "a range past the end");
+                let byte_off = at.checked_mul(4).and_then(|d| off.checked_add(d)).expect("u32 offset overflow");
+                match &**image {
+                    Image::Owned(b) => {
+                        let byte_end = len.checked_mul(4).and_then(|d| byte_off.checked_add(d)).expect("u32 end overflow");
+                        U32View::Le(b[byte_off..byte_end].as_chunks::<4>().0)
+                    }
+                    Image::Cached(file) => U32View::Cached { file, off: byte_off, n: len },
+                }
             }
         }
     }
@@ -348,11 +487,12 @@ impl U32s {
     }
 }
 
-/// A run of a `U32s`: native values or little-endian bytes. Values compare as numbers (never as bytes).
+/// A run of a `U32s`: native values, little-endian bytes, or a `BlockFile` range. Values compare as numbers (never as bytes).
 #[derive(Clone, Copy)]
 pub(crate) enum U32View<'a> {
     Native(&'a [u32]),
     Le(&'a [[u8; 4]]),
+    Cached { file: &'a crate::block_cache::BlockFile, off: usize, n: usize },
 }
 
 impl<'a> U32View<'a> {
@@ -361,6 +501,7 @@ impl<'a> U32View<'a> {
         match self {
             U32View::Native(v) => v.len(),
             U32View::Le(v) => v.len(),
+            U32View::Cached { n, .. } => n,
         }
     }
     #[inline]
@@ -368,6 +509,10 @@ impl<'a> U32View<'a> {
         match self {
             U32View::Native(v) => v[i],
             U32View::Le(v) => u32::from_le_bytes(v[i]),
+            U32View::Cached { file, off, n } => {
+                assert!(i < n, "u32 index out of bounds");
+                file.read_u32_le(off + i * 4)
+            }
         }
     }
     #[inline]
@@ -375,14 +520,23 @@ impl<'a> U32View<'a> {
         match self {
             U32View::Native(v) => U32View::Native(&v[at..at + len]),
             U32View::Le(v) => U32View::Le(&v[at..at + len]),
+            U32View::Cached { file, off, n } => {
+                assert!(at.checked_add(len).is_some_and(|e| e <= n), "u32 slice out of bounds");
+                let byte_off = at.checked_mul(4).and_then(|d| off.checked_add(d)).expect("u32 slice offset overflow");
+                U32View::Cached { file, off: byte_off, n: len }
+            }
         }
     }
     pub(crate) fn iter(self) -> impl Iterator<Item = u32> + 'a {
-        (0..self.len()).map(move |i| self.at(i))
+        match self {
+            U32View::Native(v) => U32ViewIter::Native(v.iter()),
+            U32View::Le(v) => U32ViewIter::Le(v.iter()),
+            U32View::Cached { file, off, n } => U32ViewIter::Cached(U32CachedIter::new(file, off, n)),
+        }
     }
 }
 
-/// Borrowed view over a `Prefixes` table (or raw little-endian sections before `StagedMapped::seal()`).
+/// Borrowed view over a `Prefixes` table (or raw little-endian sections over `TempMapped` before unmapping into `BlockFile`).
 #[derive(Clone, Copy)]
 pub(crate) struct PrefixesView<'a> {
     pub(crate) chars: U32View<'a>,
@@ -574,22 +728,20 @@ impl IndexCore {
     }
 
     /// Assembles an `IndexCore` from already-computed `lpz` tables without reading any bytes from `ents`, `rd_to_lex`, or `by_prefix`
-    /// (used by `predidx::open` after `staged.seal()` so sealed pages are not re-faulted).
+    /// (used by `predidx::open` after `TempMapped` is unmapped into `BlockFile` so `BlockCache` is not populated during load).
     pub(crate) fn assemble_with_lpz(base: Arc<Lexicon>, ents: Ents, syls: Vec<Option<Syl>>, rd_to_lex: U32s, by_prefix: Prefixes, lpz: LpzCore) -> IndexCore {
         let toneless: HashSet<Vec<char>> = syls.iter().flatten().map(|s| s.chars.clone()).collect();
         IndexCore { base, ents, syls, rd_to_lex, by_prefix, toneless, words: Default::default(), lpz }
     }
 
-    /// Raw bytes of the mapped `predidx-core.sjpi` backing this index (`None` when built from text), for OS residency tests.
+    /// Whether this index is backed by a `BlockFile` + `BlockCache` `predidx-core.sjpi`.
     #[cfg(test)]
-    pub(crate) fn mapped_image_bytes(&self) -> Option<&[u8]> {
-        match &self.ents {
-            Ents::Built(_) => None,
-            Ents::Mapped { image, .. } => Some(image),
-        }
+    pub(crate) fn is_block_cached(&self) -> bool {
+        matches!(&self.ents, Ents::Mapped { image, .. } if image.is_block_cached())
     }
 
-    /// Where the three large tables came from: `mmap` (a mapped `predidx-core.sjpi`) or `text` (built at load time).
+    /// Where the three large tables came from: `mmap` (a file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`;
+    /// `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (built at load time).
     pub fn source(&self) -> &'static str {
         if matches!(self.ents, Ents::Mapped { .. }) { "mmap" } else { "text" }
     }
@@ -709,6 +861,7 @@ impl IndexLayer {
         let n_core = core.rd_to_lex.len();
         let core_key = |i: usize| core.base.reading_syl_ids(core.rd_to_lex.get(i) as usize);
         let (mut rd_to_lex, mut ents, mut ins, mut dead) = (Vec::new(), Vec::new(), Vec::new(), vec![0u64; n_core.div_ceil(64)]);
+        let sv = lm.startup_view();
         let mut lo = 0;
         for (rank, &r) in kept.iter().enumerate() {
             // Its place among the core's readings; a core reading with the same text is the one the layer replaces.
@@ -722,9 +875,10 @@ impl IndexLayer {
             rd_to_lex.push(r as u32);
             for e in capped.main_list(r, lm) {
                 let word = lex.str_at(e.off, e.len);
-                ents.push(Ent { lp: e.score, wid: lm.word_id(word).unwrap_or(u32::MAX), wix: lex.find_wix(word).expect("an entry's word"), rd: rank as u32, wlen: word.chars().count() as u32 });
+                ents.push(Ent { lp: e.score, wid: sv.word_id(word).unwrap_or(u32::MAX), wix: lex.find_wix(word).expect("an entry's word"), rd: rank as u32, wlen: word.chars().count() as u32 });
             }
         }
+        drop(sv);
         // Equal in score, word length and reading: the word's bytes decide (the `wix` of the layer's words is not in byte order against the core's).
         ents.sort_by(|a, b| b.lp.partial_cmp(&a.lp).unwrap_or(Ordering::Equal).then(a.wlen.cmp(&b.wlen)).then(a.rd.cmp(&b.rd)).then_with(|| lex.word_by_wix(a.wix).cmp(lex.word_by_wix(b.wix))));
         ents.shrink_to_fit();
@@ -801,6 +955,93 @@ impl Positions<'_> {
     }
 }
 
+/// Streaming direct-read sliding window over `EntsView::Cached` for monotonically ascending
+/// bucket scans (`Merge`), stack-allocated (zero heap churn per query) and density-adaptive
+/// (32 KiB for dense buckets, 4 KiB for sparse buckets) so sequential scans avoid per-entry
+/// `BlockCache` locks and never evict hot model blocks.
+struct EntWindow {
+    start_idx: usize,
+    count: usize,
+    chunk_ents: usize,
+    buf: [u8; Self::MAX_ENTS * ENT_BYTES],
+}
+
+impl EntWindow {
+    const MAX_ENTS: usize = 1365; // 32,760 bytes (~32 KiB)
+    const SPARSE_ENTS: usize = 170; // 4,080 bytes (~4 KiB)
+
+    fn new(bucket_len: usize, total_ents: usize) -> Self {
+        let chunk_ents = if bucket_len.saturating_mul(64) >= total_ents {
+            Self::MAX_ENTS
+        } else {
+            Self::SPARSE_ENTS
+        };
+        Self { start_idx: 0, count: 0, chunk_ents, buf: [0u8; Self::MAX_ENTS * ENT_BYTES] }
+    }
+
+    #[inline]
+    fn get_cached(&self, i: usize) -> Option<Ent> {
+        if i >= self.start_idx && i - self.start_idx < self.count {
+            let p = (i - self.start_idx) * ENT_BYTES;
+            let chunk: &[u8; ENT_BYTES] = self.buf[p..p + ENT_BYTES].try_into().unwrap();
+            Some(Ent::from_le(chunk))
+        } else {
+            None
+        }
+    }
+
+    fn get_or_refill(&mut self, file: &crate::block_cache::BlockFile, base_off: usize, total: usize, i: usize) -> Ent {
+        if let Some(e) = self.get_cached(i) {
+            return e;
+        }
+        assert!(i < total, "entry index out of bounds");
+        let take = (total - i).min(self.chunk_ents);
+        let bytes = take * ENT_BYTES;
+        file.read_direct_exact_at(base_off + i * ENT_BYTES, &mut self.buf[..bytes]);
+        self.start_idx = i;
+        self.count = take;
+        let chunk: &[u8; ENT_BYTES] = self.buf[..ENT_BYTES].try_into().unwrap();
+        Ent::from_le(chunk)
+    }
+}
+
+/// Chunked cursor for sequential `Positions::List(U32View::Cached)` reads inside `Merge`.
+struct PosBuf {
+    start: usize,
+    len: usize,
+    buf: [u32; 1024],
+}
+
+impl PosBuf {
+    fn new() -> Self {
+        Self { start: 0, len: 0, buf: [0; 1024] }
+    }
+
+    #[inline]
+    fn at(&mut self, a: &Positions<'_>, k: usize, direct: bool) -> usize {
+        if let Positions::List(U32View::Cached { file, off, n }) = *a {
+            if k >= self.start && k - self.start < self.len {
+                return self.buf[k - self.start] as usize;
+            }
+            assert!(k < n, "u32 view index out of bounds");
+            let take = (n - k).min(1024);
+            let mut raw = [0u8; 1024 * 4];
+            if direct {
+                file.read_direct_exact_at(off + k * 4, &mut raw[..take * 4]);
+            } else {
+                file.read_exact_at(off + k * 4, &mut raw[..take * 4]);
+            }
+            for (dst, c) in self.buf[..take].iter_mut().zip(raw[..take * 4].chunks_exact(4)) {
+                *dst = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            self.start = k;
+            self.len = take;
+            return self.buf[0] as usize;
+        }
+        a.at(k)
+    }
+}
+
 /// The entries of the two parts' position lists in index order: a merge of two sorted runs, the core's entries of a replaced reading left out.
 /// The layer's entries are few and the core's many, so the core's run before the layer's next entry is found by a galloping search and
 /// then handed out without a comparison.
@@ -816,27 +1057,67 @@ struct Merge<'i> {
     bi: usize,
     /// How many of the core's next entries come before the layer's next entry.
     run: usize,
+    use_stream: bool,
+    pos_buf: PosBuf,
+    ent_win: EntWindow,
 }
 
 impl<'i> Iterator for Merge<'i> {
     type Item = Hit;
     #[inline]
     fn next(&mut self) -> Option<Hit> {
-        self.next_pos().map(|p| self.hit(p))
+        self.next_pos().map(|p| self.hit_scan(p))
     }
 }
 
 impl<'i> Merge<'i> {
     fn new(idx: &'i Index, a: Positions<'i>, b: Positions<'i>) -> Merge<'i> {
-        Merge { idx, ents: idx.core.ents.view(), rds: idx.core.rd_to_lex.all(), keys: idx.lex.keys(), a, b, ai: 0, bi: 0, run: 0 }
+        let ents = idx.core.ents.view();
+        let use_stream = matches!(ents, EntsView::Cached { .. }) && a.len() > 32;
+        let ent_win = EntWindow::new(a.len(), ents.len());
+        Merge {
+            idx,
+            ents,
+            rds: idx.core.rd_to_lex.all(),
+            keys: idx.lex.keys(),
+            a,
+            b,
+            ai: 0,
+            bi: 0,
+            run: 0,
+            use_stream,
+            pos_buf: PosBuf::new(),
+            ent_win,
+        }
     }
 
-    /// The entry at `p`.
+    /// The entry at `p` during the sequential scan (refills the 32 KiB / 4 KiB direct-read window on `Cached`).
+    #[inline]
+    fn hit_scan(&mut self, p: Pos) -> Hit {
+        match (&self.idx.layer, p.1) {
+            (Some(l), true) => Hit(l.ents[p.0 as usize], true),
+            _ => {
+                if self.use_stream {
+                    if let EntsView::Cached { file, off, n } = self.ents {
+                        return Hit(self.ent_win.get_or_refill(file, off, n, p.0 as usize), false);
+                    }
+                }
+                Hit(self.ents.get(p.0 as usize), false)
+            }
+        }
+    }
+
+    /// The entry at `p` (checks the sliding window first, falling back to `EntsView::get` for post-scan sorts).
     #[inline]
     fn hit(&self, p: Pos) -> Hit {
         match (&self.idx.layer, p.1) {
             (Some(l), true) => Hit(l.ents[p.0 as usize], true),
-            _ => Hit(self.ents.get(p.0 as usize), false),
+            _ => {
+                if let Some(e) = self.ent_win.get_cached(p.0 as usize) {
+                    return Hit(e, false);
+                }
+                Hit(self.ents.get(p.0 as usize), false)
+            }
         }
     }
 
@@ -850,14 +1131,55 @@ impl<'i> Merge<'i> {
         self.keys.key_of(r as usize)
     }
 
-    /// The place of the next entry, in index order (`hit` reads the entry).
+    /// The place of the next entry, in index order (`hit_scan` / `hit` reads the entry).
     fn next_pos(&mut self) -> Option<Pos> {
         let (idx, ents) = (self.idx, self.ents);
         let Some(l) = &idx.layer else {
             let k = self.ai;
             self.ai += 1;
-            return (k < self.a.len()).then(|| Pos(self.a.at(k) as u32, false));
+            return (k < self.a.len()).then(|| Pos(self.pos_buf.at(&self.a, k, self.use_stream) as u32, false));
         };
+        if self.use_stream {
+            // Streaming two-pointer merge: every element of `a` is visited sequentially through `pos_buf` +
+            // `ent_win`, avoiding galloping's random `BlockCache` probes across 13 MiB `ents` / 4.8 MiB `buckets`.
+            let n = self.a.len();
+            let m = self.b.len();
+            loop {
+                while self.ai < n {
+                    let i = self.pos_buf.at(&self.a, self.ai, true);
+                    if l.dead_ents[i / 64] >> (i % 64) & 1 == 0 {
+                        break;
+                    }
+                    self.ai += 1;
+                }
+                if self.ai >= n {
+                    if self.bi < m {
+                        let yi = self.b.at(self.bi);
+                        self.bi += 1;
+                        return Some(Pos(yi as u32, true));
+                    }
+                    return None;
+                }
+                let i = self.pos_buf.at(&self.a, self.ai, true);
+                if self.bi >= m {
+                    self.ai += 1;
+                    return Some(Pos(i as u32, false));
+                }
+                let yi = self.b.at(self.bi);
+                let y = l.ents[yi];
+                let x = self.hit_scan(Pos(i as u32, false)).0;
+                let core_before = y.lp.partial_cmp(&x.lp).unwrap_or(Ordering::Equal)
+                    .then(x.wlen.cmp(&y.wlen))
+                    .then(if x.rd < l.ins[y.rd as usize] { Ordering::Less } else { Ordering::Greater })
+                    == Ordering::Less;
+                if core_before {
+                    self.ai += 1;
+                    return Some(Pos(i as u32, false));
+                }
+                self.bi += 1;
+                return Some(Pos(yi as u32, true));
+            }
+        }
         loop {
             if self.run == 0 {
                 let n = self.a.len();
@@ -896,7 +1218,7 @@ impl<'i> Merge<'i> {
                     return None;
                 }
             }
-            let i = self.a.at(self.ai);
+            let i = self.pos_buf.at(&self.a, self.ai, self.use_stream);
             self.ai += 1;
             self.run -= 1;
             if l.dead_ents[i / 64] >> (i % 64) & 1 == 0 {
@@ -1183,6 +1505,19 @@ impl LpzCore {
         by_prefix: PrefixesView<'_>,
         lm: &Lm,
     ) -> LpzCore {
+        let sv = lm.startup_view();
+        Self::build_from_with_view(base, ents, syls, rd_to_lex, by_prefix, lm, &sv)
+    }
+
+    pub(crate) fn build_from_with_view(
+        base: &Lexicon,
+        ents: EntsView<'_>,
+        syls: &[Option<Syl>],
+        rd_to_lex: U32View<'_>,
+        by_prefix: PrefixesView<'_>,
+        lm: &Lm,
+        sv: &crate::lm::LmStartupView<'_>,
+    ) -> LpzCore {
         // Sorted, as the table keeps them.
         let keys = by_prefix.keys();
         if keys.len() >= 0x7FFF || ents.len() >= NO_ENT as usize || keys.iter().any(|k| k.len() > 255) {
@@ -1256,7 +1591,7 @@ impl LpzCore {
                 if earlier.iter().any(|&l| me.is_prefix(pid, l)) {
                     continue;
                 }
-                let (pb, class) = *word.get_or_insert_with(|| (lm.unigram_back_both(wid, e.lp), lm.class_emit(wid)));
+                let (pb, class) = *word.get_or_insert_with(|| (sv.unigram_back_both(wid, e.lp), sv.class_emit(wid)));
                 let d = &mut dense[pid as usize];
                 tabs[pid as usize].put(true, pb, class, &mut |cw, v| d[cw] += v);
             }
@@ -1337,6 +1672,7 @@ impl LayerLpz {
                 }
             }
         };
+        let sv = lm.startup_view();
         let slots = lm.class_slots();
         let mut acc: HashMap<u32, (PrefixTab, Vec<f64>)> = HashMap::new();
         let (mut old, mut new): (Vec<(u32, f64)>, Vec<(u32, f64)>) = (Vec::new(), Vec::new());
@@ -1388,9 +1724,9 @@ impl LayerLpz {
                     continue;
                 }
                 let (tab, dense) = acc.entry(pid).or_insert_with(|| (PrefixTab::default(), vec![0.0; slots]));
-                let class = lm.class_emit(wid);
+                let class = sv.class_emit(wid);
                 for (lp, plus) in [o.map(|l| (l, false)), n.map(|l| (l, true))].into_iter().flatten() {
-                    tab.put(plus, lm.unigram_back_both(wid, lp), class, &mut |cw, v| dense[cw] += v);
+                    tab.put(plus, sv.unigram_back_both(wid, lp), class, &mut |cw, v| dense[cw] += v);
                 }
             }
         }
@@ -1708,13 +2044,30 @@ pub(crate) fn predict_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, bool, Vec<String>)> {
+    if limit == 0 || units.is_empty() {
+        return Vec::new();
+    }
     let cfg = cfg.into();
-    let (succ, ctx) = (lm.successor_ids(v), lm.context_of(v));
-    let classify = |Hit(e, _): Hit| {
-        let wid = (e.wid != u32::MAX).then_some(e.wid);
-        (!wid.is_some_and(|w| succ.binary_search(&w).is_ok()) as usize, lm.word_by_id(cfg, ctx, wid, e.lp))
+    let pctx = lm.pred_ctx(v);
+    let pre_filter = |Hit(e, _): Hit, max_tier: usize| -> bool {
+        if max_tier > 0 {
+            return true;
+        }
+        e.wid != u32::MAX && pctx.find_succ(lm, e.wid).is_some()
     };
-    tiered(idx, units, mode, limit, max_chars, classify).into_iter().map(|(h, s, t)| (idx.hword(h).to_string(), s, t == 0, idx.reading_names(h))).collect()
+    let classify = |Hit(e, _): Hit, max_tier: usize| {
+        let wid = (e.wid != u32::MAX).then_some(e.wid);
+        let found = wid.and_then(|w| pctx.find_succ(lm, w));
+        let tier = usize::from(found.is_none());
+        if tier > max_tier {
+            return None;
+        }
+        Some((tier, pctx.word_by_id_found(lm, cfg, wid, found, e.lp)))
+    };
+    tiered(idx, units, mode, limit, max_chars, pre_filter, classify)
+        .into_iter()
+        .map(|(h, s, t)| (idx.hword(h).to_string(), s, t == 0, idx.reading_names(h)))
+        .collect()
 }
 
 /// The words compatible with `units` (prefix reading, also the abbreviation reading in `Mode::PA`, or in `Mode::PT` only the toned reading with
@@ -1729,28 +2082,59 @@ fn tiered<'i>(
     mode: Mode,
     limit: usize,
     max_chars: Option<usize>,
-    mut classify: impl FnMut(Hit) -> (usize, f64),
+    pre_filter: impl Fn(Hit, usize) -> bool,
+    mut classify: impl FnMut(Hit, usize) -> Option<(usize, f64)>,
 ) -> Vec<(Hit, f64, usize)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
     let mut seen = HashSet::new();
     // A tier keeps each word's score and the place of its entry, not the entry: a bucket lists tens of thousands of words.
     let mut tiers: [Vec<(f64, Pos)>; 3] = Default::default();
+    let mut max_tier = 2usize;
+    let core_mapped = idx.core.ents.is_mapped();
+    // Every entry in `idx.bucket(&units[0].chars)` has first syllable starting with `units[0].chars`,
+    // so a single unfinished unit in `Mode::P`/`Mode::PA` is unconditionally compatible without reading `rd_to_lex`.
+    let bucket_always_compat = mode != Mode::PT && units.len() == 1 && !units[0].done;
     let syl = |s: u32| idx.syl(s);
     while let Some(p) = bucket.next_pos() {
-        let h = bucket.hit(p);
+        let h = bucket.hit_scan(p);
         let e = &h.0;
         if max_chars.is_some_and(|mc| e.wlen as usize > mc) {
             continue;
         }
-        let syls = bucket.syl_ids(&h);
-        let ok = if mode == Mode::PT {
-            compat_toned(units, syls, syl)
+        if !h.1 && core_mapped {
+            if mode == Mode::PT {
+                if e.wlen as usize != units.len() {
+                    continue;
+                }
+            } else if (e.wlen as usize) < units.len() {
+                continue;
+            }
+        }
+        if !pre_filter(h, max_tier) {
+            continue;
+        }
+        let ok = if bucket_always_compat {
+            true
         } else {
-            compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))
+            let syls = bucket.syl_ids(&h);
+            if mode == Mode::PT {
+                compat_toned(units, syls, syl)
+            } else {
+                compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))
+            }
         };
         if ok && seen.insert(e.wix) {
-            let (t, s) = classify(h);
-            tiers[t].push((s, p));
+            if let Some((t, s)) = classify(h, max_tier) {
+                tiers[t].push((s, p));
+                if t == 0 && tiers[0].len() >= limit {
+                    max_tier = 0;
+                } else if t <= 1 && max_tier > 1 && tiers[0].len() + tiers[1].len() >= limit {
+                    max_tier = 1;
+                }
+            }
         }
     }
     let mut out: Vec<(Hit, f64, usize)> = Vec::new();
@@ -1876,10 +2260,23 @@ impl Index {
         });
         let key = (len, mix.0, mix.1);
         let cpart = &self.core;
+        let lock_words = || match self.core.words.lock() {
+            Ok(g) => g,
+            Err(p) => {
+                let g = p.into_inner();
+                self.core.words.clear_poison();
+                g
+            }
+        };
         let core = {
-            let mut cache = self.core.words.lock().unwrap();
-            match cache.iter().find(|(k, _)| *k == key) {
-                Some((_, m)) => m.clone(),
+            // SEC-BC-03: drop `self.core.words` lock before scanning `cpart.ents` so a runtime
+            // `BlockFile` I/O panic cannot poison the cache mutex or nest locks across `BlockCache`.
+            let hit = {
+                let cache = lock_words();
+                cache.iter().find(|(k, _)| *k == key).map(|(_, m)| m.clone())
+            };
+            match hit {
+                Some(m) => m,
                 None => {
                     let mut m: HashMap<String, DigitWord> = HashMap::new();
                     for e in cpart.ents.iter() {
@@ -1891,8 +2288,14 @@ impl Index {
                         }
                     }
                     let m = Arc::new(m);
-                    cache.push((key, m.clone()));
-                    m
+                    let mut cache = lock_words();
+                    match cache.iter().find(|(k, _)| *k == key) {
+                        Some((_, existing)) => existing.clone(),
+                        None => {
+                            cache.push((key, m.clone()));
+                            m
+                        }
+                    }
                 }
             }
         };
@@ -1975,12 +2378,16 @@ pub(crate) fn predict_digits_capped(
         });
         return known_row(rows, limit);
     }
-    let classify = |h: Hit| {
+    let classify = |h: Hit, max_tier: usize| {
         let (e, word) = (h.0, idx.hword(h));
+        let tier = !table.is_successor(v, word) as usize;
+        if tier > max_tier {
+            return None;
+        }
         let p = table.p_w_given_vd(word, v, lm.unigram_back(cfg, (e.wid != u32::MAX).then_some(e.wid), e.lp));
-        (!table.is_successor(v, word) as usize, if p > 0.0 { cfg.lam * p.log10() + (1.0 - cfg.lam) * e.lp } else { f64::NEG_INFINITY })
+        Some((tier, if p > 0.0 { cfg.lam * p.log10() + (1.0 - cfg.lam) * e.lp } else { f64::NEG_INFINITY }))
     };
-    tiered(idx, units, Mode::P, limit, max_chars, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
+    tiered(idx, units, Mode::P, limit, max_chars, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
 }
 
 /// The words of a set that the lexicon has, ordered by (-score, word length, reading, word), at most `limit`: (word, score, reading).
@@ -2020,17 +2427,25 @@ pub(crate) fn predict_english_capped(
         });
         return known_row(rows, limit);
     }
-    let (succ, ctx) = (lm.successor_ids(v), lm.context_of(v));
-    let classify = |h: Hit| {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let pctx = lm.pred_ctx(v);
+    let classify = |h: Hit, max_tier: usize| {
         let (e, word) = (h.0, idx.hword(h));
         let wid = (e.wid != u32::MAX).then_some(e.wid);
         if f.contains(word) {
-            (0, cfg.lam * f.p_w_given_e(word, lm.unigram_back(cfg, wid, e.lp)).log10() + (1.0 - cfg.lam) * e.lp)
+            Some((0, cfg.lam * f.p_w_given_e(word, lm.unigram_back(cfg, wid, e.lp)).log10() + (1.0 - cfg.lam) * e.lp))
         } else {
-            (1 + !wid.is_some_and(|w| succ.binary_search(&w).is_ok()) as usize, lm.word_by_id(cfg, ctx, wid, e.lp))
+            let found = wid.and_then(|w| pctx.find_succ(lm, w));
+            let tier = 1 + usize::from(found.is_none());
+            if tier > max_tier {
+                return None;
+            }
+            Some((tier, pctx.word_by_id_found(lm, cfg, wid, found, e.lp)))
         }
     };
-    tiered(idx, units, mode, limit, max_chars, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
+    tiered(idx, units, mode, limit, max_chars, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
 }
 
 #[cfg(test)]
@@ -2225,5 +2640,37 @@ mod tests {
         let wh = idx.digit_words_shared(&set);
         assert_eq!(idx.core.words.lock().unwrap().len(), 1, "sharded and HashSet share the exact same cache key");
         assert_eq!(ws.rows(), wh.rows());
+    }
+
+    #[test]
+    fn index_core_words_scans_unlocked_and_recovers_from_poison() {
+        let lm = lm();
+        let base = "ㄅㄚ 八 -3\nㄅㄚˊ 拔 -3\nㄇㄚ 媽 -3\n";
+        let core = Arc::new(Lexicon::parse(base).unwrap());
+        let cap = CappedLexicon::with_packs(core, "", "", &lm, None).unwrap();
+        let idx = cap.predict_index(&lm);
+
+        // Verify `self.core.words` is NOT held while scanning `cpart.ents` (SEC-BC-03).
+        let words = ["八", "拔"];
+        let saw_unlocked = std::cell::Cell::new(false);
+        let dw = idx.digit_words_shared_with(words.len(), words.iter().copied(), |w| {
+            let unlocked = idx.core.words.try_lock().is_ok();
+            assert!(unlocked, "IndexCore::words lock must be dropped before scanning cpart.ents");
+            saw_unlocked.set(true);
+            words.contains(&w)
+        });
+        assert!(saw_unlocked.get());
+        assert_eq!(dw.rows().len(), 2);
+
+        // Poison `self.core.words` and verify subsequent calls recover and clear poison.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = idx.core.words.lock().unwrap();
+            panic!("synthetic words cache poison");
+        }));
+        assert!(idx.core.words.is_poisoned());
+        let set: HashSet<&str> = ["媽"].into_iter().collect();
+        let dw2 = idx.digit_words_shared(&set);
+        assert!(!idx.core.words.is_poisoned(), "digit_words_shared_with must call clear_poison()");
+        assert_eq!(dw2.rows().len(), 1);
     }
 }

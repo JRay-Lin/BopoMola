@@ -88,10 +88,10 @@ pub struct ShanjiePredJob {
 /// calls may read it. No `Debug`: it holds the data folder's path, which no log may carry.
 pub struct ShanjieShared(Shared);
 
-// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: the only one beneath them is
-// `mmap::Mapped`'s (read-only maps of the n-gram model and its side files, the colloquial table and the .sjtl,
-// docs/spec/c-abi.md §5.4); the small model's purgeable slabs (Apple)
-// are Send and Sync from their `Mutex` of plain integers.
+// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: `mmap::Mapped`
+// (persistent read-only maps of `lexicon-core.sjlx` and `tinylm.sjtl`, docs/spec/c-abi.md §5.4) is the only `unsafe impl Send/Sync`
+// beneath them; the 7 block-cached model/index assets (`BlockFile` + `BlockCache`) are safe `Send + Sync` via `Arc<File>`, and the
+// small model's purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
@@ -4876,5 +4876,82 @@ mod tests {
         assert!(out.contains("1 passed"), "child test actually ran");
         assert!(!out.contains("R2MARKER") && !err.contains("R2MARKER"), "R2MARKER leaked to stdout/stderr");
         assert!(!out.contains("shanjie-ffi-") && !err.contains("shanjie-ffi-"), "a path leaked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_block_file_returns_internal_without_leak() {
+        if !is_child("child_truncated_block_file_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-bc-secret-path", b"18 \xE5\x85\xAB -2\n");
+        // Write valid lexicon row using real Zhuyin (`ㄅㄚ` = keys `1`, `8`, `space`) and synthetic SJLM0001 + SJCL0001.
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+        let lm_path = dir.join("bigram.sjlm");
+        let cls_path = dir.join("classes.sjc");
+
+        // Build minimal valid SJLM0001 with vocab ["<s>", "</s>", "八", "怕"] (UTF-8 ascending: E5 85 AB < E6 80 95).
+        let mut model = Vec::new();
+        model.extend_from_slice(b"SJLM0001");
+        model.extend_from_slice(&4u32.to_le_bytes()); // V = 4
+        model.extend_from_slice(&20u64.to_le_bytes()); // N = 20
+        model.extend_from_slice(&1u64.to_le_bytes()); // eos_total = 1
+        model.extend_from_slice(&0.75f64.to_le_bytes()); // D = 0.75
+        for w in ["<s>", "</s>", "八", "怕"] {
+            model.extend_from_slice(&(w.len() as u16).to_le_bytes());
+            model.extend_from_slice(w.as_bytes());
+        }
+        for u in [0u64, 0, 10, 10] {
+            model.extend_from_slice(&u.to_le_bytes());
+        }
+        model.extend_from_slice(&0u32.to_le_bytes()); // C = 0
+        model.extend_from_slice(&0u32.to_le_bytes()); // off = [0]
+        model.extend_from_slice(&0u32.to_le_bytes()); // E = 0
+        std::fs::write(&lm_path, &model).unwrap();
+
+        let classes = crate::lm::test_classes(
+            &model,
+            1,
+            0.1,
+            &[0xFFFF, 0xFFFF, 0, 0],
+            &[1.0, 1.0, 0.5, 0.5],
+            &[0.25; 16],
+        );
+        std::fs::write(&cls_path, &classes).unwrap();
+
+        let e = new_engine(&dir, 0);
+        let c_lm = CString::new(lm_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e, c_lm.as_ptr()) }, SHANJIE_OK, "load_lm");
+
+        // Externally truncate bigram.sjlm and drop BlockCache so the next decode fails closed with a static panic.
+        std::fs::OpenOptions::new().write(true).open(&lm_path).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(CHAR, '1'), &mut o) }, SHANJIE_OK);
+        unsafe { shanjie_output_free(o) };
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(CHAR, '8'), &mut o) }, SHANJIE_OK);
+        unsafe { shanjie_output_free(o) };
+
+        let mut o = 1usize as *mut ShanjieOutput;
+        let rc = unsafe { shanjie_engine_key(e, key(SPACE, ' '), &mut o) };
+        assert_eq!(rc, SHANJIE_ERR_INTERNAL, "truncated BlockFile panic must map to SHANJIE_ERR_INTERNAL (4)");
+        assert!(o.is_null(), "output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_block_file_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_block_file_returns_internal_without_leak", false);
+        assert!(ok, "truncated BlockFile R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-bc-secret-path") && !err.contains("trunc-bc-secret-path"), "path leaked");
+        assert!(!out.contains("bigram.sjlm") && !err.contains("bigram.sjlm"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
     }
 }

@@ -1,11 +1,11 @@
 # 預測索引主詞庫部分與主詞庫封頂後分數的預編譯檔（`predidx-core.sjpi`，魔術字 `SJPI0001`，格式第 2 版）
 
-預測索引的主詞庫部分（`IndexCore`，`docs/spec/prediction.md` §3）有三張大表：`ents`、`rd_to_lex`、`by_prefix`。這個檔把它們預先建好，執行時唯讀映射、就地讀，不在 heap 建。第 2 版另外放進主詞庫封頂後的分數表（`lm::CappedCore` 的 `ents`，每個主詞庫條目一筆）與它的疊加層詞位元：映射模式下 `load_lm` 不再為了封頂去讀 `overlay-add.tsv` 與 `names-add.tsv`，也不在 heap 建這張表。程式在 `core/src/predidx.rs`；讀音鍵 `key_pool` 的映射視圖寫在 §8，封頂後分數的大小與去處寫在 §9。
+預測索引的主詞庫部分（`IndexCore`，`docs/spec/prediction.md` §3）有三張大表：`ents`、`rd_to_lex`、`by_prefix`。這個檔把它們預先建好，載入時以暫時唯讀映射（`TempMapped`）驗證後立即解除映射，執行期改由 `BlockFile`＋共用 4 KiB 固定容量 `BlockCache` 隨需讀取，不在 heap 建表。第 2 版另外放進主詞庫封頂後的分數表（`lm::CappedCore` 的 `ents`，每個主詞庫條目一筆）與它的疊加層詞位元：預編譯檔模式下 `load_lm` 不再為了封頂去讀 `overlay-add.tsv` 與 `names-add.tsv`，也不在 heap 建這張表。程式在 `core/src/predidx.rs`；讀音鍵 `key_pool` 的映射視圖寫在 §8，封頂後分數的大小與去處寫在 §9。
 
 ## 1. 誰建、誰讀
 
 - **建**：評測 CLI 的 `shanjie-eval predidx build`（§5），用和引擎沒有這個檔時載入的同一段 Rust（`engine::capped_core_streamed` 封頂，再 `IndexCore::new`）。二進位檔不進版控。
-- **讀**：引擎的 `load_lm`。主詞庫是映射來的（`lexicon_source()` 是 `mmap`），而且詞庫資料夾裡有 `predidx-core.sjpi`，才走映射。
+- **讀**：引擎的 `load_lm`。主詞庫是映射來的（`lexicon_source()` 是 `mmap`），而且詞庫資料夾裡有 `predidx-core.sjpi`，才從這個檔載入（驗證完即解除 `TempMapped` 並轉為 `BlockFile`＋`BlockCache`；`predidx_source()` 與 `capped_source()` 維持回 `"mmap"` 以保既有 CLI／評測相容）。
   - 沒有這個檔：照舊在執行時讀 `overlay-add.tsv`、`names-add.tsv` 封頂、建表。「沒有」只指資料夾裡沒有這個名字（`symlink_metadata` 回 `NotFound`）；懸空的符號連結與其他開檔錯誤都是載入失敗（`Io`）。
   - 有這個檔、但主詞庫是文字建的：載入失敗（`LexiconNotMapped`），不靜默略過。
   - 有這個檔、任何一條檢查不成立：載入失敗（`load_lm` 回 `LoadFailed`），**不退回**執行時封頂與建表。App 的處理同 `docs/spec/lexicon-and-packs.md` §4.3。
@@ -115,9 +115,9 @@
 
 - **在哪裡驗、載入的順序**：`load_lm` 要這次的封頂主詞庫時（`engine::load_capped_core`）。有這個檔就：(1) 開檔、驗證整份檔（§4 的全部，含封頂兩段）；(2) 從 `capped_ents`、`capped_overlay_bits` 組出 `CappedCore`（`CappedCore::resolve_demote_le` 與 `CappedCore::from_mapped_resolved`）：模型身分是這次的模型，沒有 unseen ceiling，`packs`、`pack_bits`、`ceil_bits` 是空的，`deltas`、`found` 照這次的 demote 表從映射的條目解析，和執行時封頂出來的逐欄位相同；(3) 用同一份映射組出 `IndexCore`、放進這個 `CappedCore`。載入函式一次交出放好索引的 `CappedCore`，不收外面傳進來的封頂結果，所以檔裡的索引不可能接到另一份封頂上。延後初始化的地方不做會失敗的事。從共用部分建的引擎（`Engine::new_shared`，換詞包）沿用已經組好的封頂結果與索引，不重驗。
 - **映射模式下封頂不讀哪些檔**：`load_lm` 封頂時不讀 `overlay-add.tsv`、`names-add.tsv`（不呼叫 `stream_capping_word_bits`，所有封頂條目與 `overlay_bits` 直接來自檔內）。為供語意校正的精選詞防拆軟門檻（`docs/spec/semantic-rerank.md` §3.4.1）查詢，`load_capped_core` 在映射打開之後另外呼叫 `stream_curated_word_bits` 掃描 `overlay-add.tsv`（僅 `slang` 列）與 `names-add.tsv` 填進記憶體的 `CappedCore::curated_bits`，不影響封頂分數與索引。這兩個檔在執行時的其他讀取點不變（`docs/spec/lexicon-and-packs.md` §1.1），所以它們照舊要在資料夾裡、大小要和 `.sjlx` 記的相同。
-- **映射**：`StagedMapped::open_bounded(path, Some(MAX_FILE))`，新增的 `unsafe` 只有這個呼叫點（`docs/spec/privacy.md`）。標頭、內容雜湊、綁定、全部結構檢查、`overlay_bits` 擷取、`demote` 解析與 `LpzCore` 建表全在借用的 `&[u8]`（`&StagedMapped`）上完成，之後才呼叫 `staged.seal()` 並以 `Arc::new(Image::Mapped(...))` 包裝再掛上只含位移的表視圖（不對 `Mapped` 或 `Image` 加內部可變性，也不會重讀已封存頁面）。各表每次讀一個元素就地以 `from_le_bytes` 解碼（`predict::Ents`、`U32s`、`Prefixes`，封頂條目是 `lm::CappedEnts`），不轉型成結構指標、不重解讀切片；查詢路徑上沒有 `unsafe`。封頂條目的存取一律回值（`CappedLexicon::cent` 回一筆 `Ent`，不回參考）。視圖持有映射的 `Arc` 加位移，最後一個擁有者釋放時 `munmap`。映射期間檔案被原地改寫或截斷的後果同 `docs/spec/lexicon-binary.md` §6。
+- **暫時驗證映射與區塊快取**：`open_regular_file(path, Some(MAX_FILE))` 搭配 `TempMapped::from_open_file(&file, len)`，新增的 `unsafe` 只有這個呼叫點（`docs/spec/privacy.md` §4）。標頭、內容雜湊、綁定、全部結構檢查、`overlay_bits` 擷取、`demote` 解析與 `LpzCore` 建表全在借用的 `&[u8]`（`&TempMapped`）上完成，之後立即 `drop(temp)` 徹底解除映射，並將同一已開 `File` handle 以 `Arc::new(Image::Cached(BlockFile::from_open_file(Arc::new(file), len)))` 包裝再掛上只含位移的表視圖（`predict::Ents`、`U32s`、`Prefixes` 與封頂條目 `lm::CappedEnts`）。各表每次讀取經 `BlockFile`＋共用 4 KiB `BlockCache` 邊界檢查並以 `from_le_bytes` 解碼（順序掃描採釋放鎖的區塊拷貝迭代器），不轉型成結構指標、不重解讀切片；查詢路徑零 `unsafe`。`Index::digit_words_shared_with` 在掃描 `cpart.ents` 前先放開 `IndexCore::words` 鎖，掃描完畢再取鎖（含 `clear_poison()`）寫回，避免執行期 I/O panic 造成鎖中毒或跨 `BlockCache` 鎖巢狀。封頂條目的存取一律回值（`CappedLexicon::cent` 回一筆 `Ent`，不回參考）。使用期間檔案不可原地改寫或截斷（規則同 `docs/spec/lexicon-binary.md` §6；執行期若遇外部截斷，一律 fail closed）。
 - **每次載入的成本**：出貨資料上開檔加全部檢查的時間見 §9。
-- **來源記錄**：`Engine::predidx_source()` 與 `Engine::capped_source()` 各回 `mmap` 或 `text`（索引的三張表、封頂後的條目各自從哪裡來；有這個檔時兩個都是 `mmap`）；`Engine::predidx_error()` 回最後一次 `load_lm` 拒絕這個檔的錯誤種類（C ABI 不帶這三項）。評測 CLI 的 `--pred-row-dump`、`shanjie-replay` 與 `pack_switch_bench` 在 stderr 印 `predidx: source=mmap|text` 與 `capped: source=mmap|text`；`pack_switch_bench` 每一列輸出的最後兩欄是 `capped=mmap|text|mixed|none` 與 `predidx=mmap|text|mixed|none`，載入失敗時印出原因、以 1 結束。同一批工具在 stderr 另有兩行來源：`digits: source=mmap|text|none`（數字表，`docs/spec/lexicon-binary.md` §5）與 `lmidx: source=mmap|text`（通語的詞表位移與退讓值，`docs/spec/models.md` §2.4）；量映射那一臂時五行都要是 `mmap`。
+- **來源記錄**：`Engine::predidx_source()` 與 `Engine::capped_source()` 對檔案載入的 `Image::Cached(BlockFile)` 維持回傳 `mmap`（相容既有 CLI／評測／測試契約），否則回 `text`；`Engine::predidx_error()` 回最後一次 `load_lm` 拒絕這個檔的錯誤種類（C ABI 不帶這三項）。評測 CLI 的 `--pred-row-dump`、`shanjie-replay` 與 `pack_switch_bench` 在 stderr 印 `predidx: source=mmap|text` 與 `capped: source=mmap|text`；`pack_switch_bench` 每一列輸出的最後兩欄是 `capped=mmap|text|mixed|none` 與 `predidx=mmap|text|mixed|none`，載入失敗時印出原因、以 1 結束。同一批工具在 stderr 另有兩行來源：`digits: source=mmap|text|none`（數字表，`docs/spec/lexicon-binary.md` §5）與 `lmidx: source=mmap|text`（通語的詞表位移與退讓值，`docs/spec/models.md` §2.4）；量檔案載入那一臂時五行都要是 `mmap`。
 - **建檔**：`shanjie-eval predidx build --lexicon <資料夾> --lm <bigram.sjlm> --out <檔>`。資料夾裡要有 `lexicon-core.sjlx`（照引擎的方式映射它；沒有就報 `no lexicon-core.sjlx in <資料夾>`），而且建檔工具開它時核對各份來源的 SHA-256（和評測 CLI 的 `--lexicon-bin` 相同；引擎平常只比大小）：資料夾裡的 `overlay-add.tsv` 或 `names-add.tsv` 不是建 `.sjlx` 的那一份（即使大小相同）就停下，訊息是 `lexicon-core.sjlx was not built from this <檔> (SHA-256 differs)`。封頂用 `capped_core_streamed`（這裡才讀那兩個檔），所以封頂後的分數和沒有這個檔的引擎載入時算的相同、和開了哪些詞包無關。寫出前先跑 §4 的全部檢查；寫法同 `lexbin build`（同資料夾的暫存檔、`sync`、改名）。同樣的輸入建兩次逐位元組相同。
   - 核對雜湊和串流讀封頂詞是兩次讀；兩次之間檔案被換掉只會發生在建檔的機器上，那是可信的環境。
   - 來源檔不存在時，`lexbin::open` 回的是 `Stale`，訊息寫「the size of <檔> differs」，實際是檔案不在。
@@ -146,7 +146,7 @@ target/release/shanjie-eval predidx build --lexicon "$D" --lm data/lm/bigram.sjl
 ## 7. 測試
 
 - `core/src/predidx/tests.rs`：
-  - 小詞庫（測試裡自己做的模型）：建、寫、讀回逐欄位相同（索引 `IndexCore::same_as`；封頂結果 `CappedCore::same_as`：每一筆條目的三個欄位、`overlay_bits` 與它的雜湊、`deltas`、`found`、模型身分、`packs`、`pack_bits`、`ceil_bits`、unseen ceiling），`serialize(load(f)) == f`，從檔映射時索引的 `ents` 與封頂條目都是映射視圖、長度等於段記的筆數。小詞庫刻意有：音節編號順序和名稱順序相反的兩個讀音、同一個讀音底下的基底重複列、多讀音詞、沒有注音字元的音節、模型見過與沒見過的封頂詞、一列異體排序。
+  - 小詞庫（測試裡自己做的模型）：建、寫、讀回逐欄位相同（索引 `IndexCore::same_as`；封頂結果 `CappedCore::same_as`：每一筆條目的三個欄位、`overlay_bits` 與它的雜湊、`deltas`、`found`、模型身分、`packs`、`pack_bits`、`ceil_bits`、unseen ceiling），`serialize(load(f)) == f`，從檔載入時索引的 `ents` 與封頂條目皆為 `Image::Cached(BlockFile)` 區塊快取視圖、長度等於段記的筆數。小詞庫刻意有：音節編號順序和名稱順序相反的兩個讀音、同一個讀音底下的基底重複列、多讀音詞、沒有注音字元的音節、模型見過與沒見過的封頂詞、一列異體排序。
   - §4 每一條各至少一個壞檔，除了「內容雜湊不符」那一例都重算雜湊，斷言回的是指定的錯誤種類（`container_hash_and_binding_cases`、`rd_to_lex_cases`、`entry_cases`、`prefix_and_bucket_cases`、`capped_section_cases`）。封頂兩段的壞檔：少一筆與多一筆（差 16 位元組）、位元段多一個字、多餘位元不是零、分數是 NaN、+∞、−∞、某個讀音分數遞增、一筆換成別的讀音的詞、一筆長度加一（切在字元中間或越界）、位移超出字串池、兩個讀音互換一筆、同一個詞放兩次；要通過的：同分、讀音內換順序而分數仍不遞增、最後一個條目自己的位元。另有條目數剛好 64 的固定小輸入（`a_core_of_64_entries_has_no_spare_overlay_bit`：沒有多餘位元、第 63 個位元是條目的）。第 1 版的檔（含只有第 1 版檔頭那麼長的）回 `Version`。
   - 綁定：別的詞庫檔、別的模型、文字建的主詞庫各一例。檔頭的封頂位元雜湊等於建檔那份封頂的雜湊；改掉它（重算內容雜湊）照樣載入、組出同一份封頂（不再有 `CapBits` 這個錯誤種類）。從檔組出來的封頂和「串流封頂」「從兩個檔的文字封頂」逐欄位相同；多一列疊加層或有 unseen ceiling 的封頂和它不同。帶 demote 表載入時，`deltas`、`found` 和執行時封頂的相同。
   - 隨機改 1～3 個位元 2,000 次（固定種子、每次重算雜湊）：不是被拒絕，就是交出通過全部檢查的封頂結果與索引，並跑完一組固定查詢（幾個讀音的封頂條目、每個讀音的清單、數字層的合法表、解碼、預測；含疊一層詞包）；整個過程在另一條執行緒，主執行緒每一次最多等 5 秒。被接受的檔裡可以有極端的有限分數，這和 `.sjlx` 本來就允許的自由度相同；斷言的是不 panic、在時限內結束。
@@ -179,9 +179,9 @@ target/release/shanjie-eval predidx build --lexicon "$D" --lm data/lm/bigram.sjl
 
 | 欄位 | 大小 | 去處 |
 |---|---|---|
-| `CappedCore.ents` | 8.66 MiB（567,296 筆 × 16 B） | 映射（`capped_ents` 段） |
+| `CappedCore.ents` | 8.66 MiB（567,296 筆 × 16 B） | 檔內 `capped_ents` 段（`Image::Cached(BlockFile)`，經共用 4 KiB `BlockCache` 隨需讀） |
 | `overlay_bits` | 0.07 MiB（8,864 個 u64） | 檔裡有（`capped_overlay_bits` 段），載入時讀成 heap 上的 `Vec<u64>` |
-| `deltas`、`found` | 16 B、1 B（出貨的 `demote.tsv` 一列） | 載入時從映射的條目解析（依執行時的表） |
+| `deltas`、`found` | 16 B、1 B（出貨的 `demote.tsv` 一列） | 載入時於暫時映射上解析（依執行時的表） |
 | `pack_bits`、`ceil_bits`、`packs` | 0 | 引擎的路是空的，不在檔裡 |
 | `CapMask.bits`、`CapMask.extra` | 0.07 MiB、0（只在封頂當下） | 映射模式不建 |
 | 數字層合法表的主詞庫部分（`digits::Legal` 的 `prefixes`、`han`，估計值） | 0.02 MiB、0.06 MiB | 留在 heap、第一次用到時建 |
