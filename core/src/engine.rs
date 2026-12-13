@@ -9681,7 +9681,7 @@ impl Engine {
                         return self.handled();
                     }
                 }
-                self.late_keep(col);
+                self.late_keep(col, k.ch);
                 self.pend_tone = None;
                 if self.shadow_on() {
                     // docs/spec/english-mixed.md §16.1: what the closing key's comparison counts.
