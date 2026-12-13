@@ -464,6 +464,15 @@ struct SettingsPageForm: View {
                     Toggle(SettingsModel.ctrlPunctTitle, isOn: Binding(get: { model.ctrlPunct }, set: { model.setCtrlPunct($0) }))
                     Text(SettingsModel.ctrlPunctNote)
                         .font(.caption).foregroundStyle(.secondary)
+                    // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
+                    Group {
+                        Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {
+                            ForEach(SpaceBehavior.allCases, id: \.self) { Text(SettingsModel.spaceBehaviorLabel($0)).tag($0) }
+                        }
+                        Text(SettingsModel.spaceBehaviorNote)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .disabled(!model.spaceBehaviorEnabled)
                 }
                 Section("聊天／書面") {
                     Picker("切換方式", selection: Binding(get: { model.profileMode }, set: { model.setProfileMode($0) })) {

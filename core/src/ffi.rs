@@ -923,6 +923,39 @@ pub unsafe extern "C" fn shanjie_engine_set_ctrl_punct(
     rc
 }
 
+/// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition, in every key scheme (default 0): 0 the rules as they are, 1 at the end
+/// commit the composition and a space, 2 a space unit at the cursor. Nothing shown changes; the snapshot equals the output before the call. Any value
+/// above 2 changes nothing and returns 2.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_space_behavior(
+    engine: *mut ShanjieEngine,
+    behavior: u32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.set_space_behavior(behavior) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(Some(o)) => unsafe { emit(o, out) },
+            Ok(None) => SHANJIE_ERR_INVALID,
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
 /// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1. `scheme` 0 (default), 1 or 2: the key rules the engine follows; 1 adds the `m` rows (Microsoft Zhuyin habits, for the
 /// Windows text service), 2 the symbol menu, the `Shift+Space` full-width state and, with layout 2, libchewing's punctuation keys (§4.1.2). Returns the snapshot like
 /// `set_candidate_vertical`: an open candidate window keeps the scheme it opened with; any other value changes nothing and returns 2.
@@ -3000,6 +3033,18 @@ mod tests {
         }
         for v in [1, 0] {
             assert!(unsafe { shanjie_engine_set_ctrl_punct(e, v, &mut o) } == 0 && !o.is_null(), "ctrl punct: set");
+            assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
+            unsafe { shanjie_output_free(o) };
+        }
+        // set_space_behavior: 0, 1 or 2, the same codes; its effect is core/tests/engine_space_behavior.rs's. Back to 0 before the checks below.
+        assert!(unsafe { shanjie_engine_set_space_behavior(e, 1, ptr::null_mut()) } == 1, "space: out NULL");
+        assert!(unsafe { shanjie_engine_set_space_behavior(ptr::null_mut(), 1, &mut o) } == 1 && o.is_null(), "space: engine NULL");
+        for v in [3, 256, u32::MAX] {
+            o = sentinel();
+            assert!(unsafe { shanjie_engine_set_space_behavior(e, v, &mut o) } == 2 && o.is_null(), "space: out of range");
+        }
+        for v in [1, 2, 0] {
+            assert!(unsafe { shanjie_engine_set_space_behavior(e, v, &mut o) } == 0 && !o.is_null(), "space: set");
             assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
             unsafe { shanjie_output_free(o) };
         }
