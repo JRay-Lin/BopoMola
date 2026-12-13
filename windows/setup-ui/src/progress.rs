@@ -257,6 +257,46 @@ pub fn filter_files_in_use(
     out
 }
 
+/// Per-operation latch for `INSTALLMESSAGE_FILESINUSE` (Issue #414 / `WIN-MSI-FILESINUSE`).
+///
+/// During a `MajorUpgrade` (`Schedule="afterInstallInitialize"`), Windows Installer emits
+/// `INSTALLMESSAGE_FILESINUSE` twice: once from the outer new MSI's `InstallValidate` and once
+/// from the nested old MSI's `InstallValidate` inside `RemoveExistingProducts`. Once the user
+/// explicitly chooses "繼續" (`id_ignore`) on a real non-empty prompt during this operation,
+/// subsequent callbacks in the same operation auto-return `id_ignore` without re-prompting.
+/// Self-only callbacks (`others.is_empty()`), `quiet` calls, `IDRETRY`, and `IDCANCEL` never
+/// set the latch so a later non-self prompt or retry still reaches the user.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FilesInUseLatch {
+    ignored: bool,
+}
+
+impl FilesInUseLatch {
+    pub const fn new() -> Self {
+        Self { ignored: false }
+    }
+
+    pub fn handle(
+        &mut self,
+        quiet: bool,
+        others: &[String],
+        id_ignore: i32,
+        prompt: impl FnOnce(&[String]) -> i32,
+    ) -> i32 {
+        if quiet || others.is_empty() {
+            return id_ignore;
+        }
+        if self.ignored {
+            return id_ignore;
+        }
+        let resp = prompt(others);
+        if resp == id_ignore {
+            self.ignored = true;
+        }
+        resp
+    }
+}
+
 fn basename(s: &str) -> &str {
     s.rsplit(['\\', '/']).next().unwrap_or(s)
 }
@@ -574,6 +614,39 @@ mod tests {
         ];
         let got = filter_files_in_use(&mixed, 4321, "shanjie-maintain.exe", "管理善解輸入法");
         assert_eq!(got, vec!["未命名 - 記事本".to_owned(), "editor.exe".to_owned()]);
+    }
+
+    #[test]
+    fn files_in_use_latch_suppresses_second_prompt_only_after_explicit_ignore() {
+        const IDIGNORE: i32 = 5;
+        const IDRETRY: i32 = 4;
+        const IDCANCEL: i32 = 2;
+        let apps = vec!["未命名 - 記事本".to_owned()];
+
+        // Self-only (empty) returns IDIGNORE without latching; next non-empty still prompts once.
+        let mut latch = FilesInUseLatch::new();
+        let mut calls = 0u32;
+        assert_eq!(latch.handle(false, &[], IDIGNORE, |_| { calls += 1; IDIGNORE }), IDIGNORE);
+        assert_eq!(calls, 0);
+        // Retry does not latch.
+        assert_eq!(latch.handle(false, &apps, IDIGNORE, |_| { calls += 1; IDRETRY }), IDRETRY);
+        assert_eq!(calls, 1);
+        // Cancel does not latch.
+        assert_eq!(latch.handle(false, &apps, IDIGNORE, |_| { calls += 1; IDCANCEL }), IDCANCEL);
+        assert_eq!(calls, 2);
+        // Explicit Ignore latches: subsequent callback auto-returns IDIGNORE with 0 extra prompts.
+        assert_eq!(latch.handle(false, &apps, IDIGNORE, |_| { calls += 1; IDIGNORE }), IDIGNORE);
+        assert_eq!(calls, 3);
+        assert_eq!(latch.handle(false, &apps, IDIGNORE, |_| { calls += 1; IDCANCEL }), IDIGNORE);
+        assert_eq!(calls, 3);
+
+        // Quiet mode never calls prompt and never latches.
+        let mut quiet_latch = FilesInUseLatch::new();
+        let mut qcalls = 0u32;
+        assert_eq!(quiet_latch.handle(true, &apps, IDIGNORE, |_| { qcalls += 1; IDCANCEL }), IDIGNORE);
+        assert_eq!(qcalls, 0);
+        assert_eq!(quiet_latch.handle(false, &apps, IDIGNORE, |_| { qcalls += 1; IDRETRY }), IDRETRY);
+        assert_eq!(qcalls, 1);
     }
 
     #[test]

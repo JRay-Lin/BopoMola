@@ -133,7 +133,7 @@ brew install --cask nanako0129/tap/bopomola
 
 > **注意：** 本版安裝檔未簽章，執行時 SmartScreen 攔下請按「其他資訊」→「仍要執行」，UAC 視窗發行者會顯示「未知」，確認是你剛開的安裝檔後按「是」；關掉 UAC 的電腦不能用。
 
-**x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`）。
+**x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（單機安裝與升級建議用 `setup.exe`；大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`；若直接雙擊 `.msi` 覆蓋升級遇「檔案使用中」視窗，兩次都按「忽略」即可完成）。
 
 **ARM64**：從同一頁下載 `bopomola-<版本>-arm64-setup.exe`（大量部署用同頁的 `bopomola-<版本>-arm64.msi`，以系統管理員執行 `msiexec /i … /qn`）。ARM64 的電腦請用 `arm64` 的檔；x64 的安裝程式在 ARM64 上會提示改用 `arm64` 的並結束。
 
