@@ -523,20 +523,17 @@ fn clear_offline(xdg_data_home: Option<&OsStr>, home: Option<&OsStr>, uid: u32) 
         }
     }
 
-    let mut unlinked_any = false;
     for cname in &to_unlink {
         // SAFETY: `learning_fd` is an open directory descriptor; `cname` is NUL-terminated.
-        if unsafe { libc::unlinkat(learning_fd.as_raw_fd(), cname.as_ptr(), 0) } == 0 {
-            unlinked_any = true;
-        } else if last_errno() != libc::ENOENT {
+        if unsafe { libc::unlinkat(learning_fd.as_raw_fd(), cname.as_ptr(), 0) } != 0 && last_errno() != libc::ENOENT {
             return Err(ClearError::Io);
         }
     }
-    if unlinked_any {
-        // SAFETY: `learning_fd` is an open directory descriptor.
-        if unsafe { libc::fsync(learning_fd.as_raw_fd()) } != 0 {
-            return Err(ClearError::Io);
-        }
+    // Always sync the opened `learning/` directory after preflight + unlink under `engine.lock`,
+    // so retrying after a prior `fsync` failure still guarantees durability before returning `Ok(())`.
+    // SAFETY: `learning_fd` is an open directory descriptor.
+    if unsafe { libc::fsync(learning_fd.as_raw_fd()) } != 0 {
+        return Err(ClearError::Io);
     }
     // `lock_fd` drops here, releasing `flock` while keeping `engine.lock` intact.
     drop(lock_fd);

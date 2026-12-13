@@ -288,6 +288,16 @@ def config_checks():
         check(f"SetConfig->GetConfig ({uri}) 1->2 restores KeyScheme=2",
               val2.get("KeyScheme") == "Chewing" and ok_2, repr((val2, conf_2)))
 
+        # External edit to KeyScheme=1 while cached last_sent_ is 2: partial SetConfig {KeyScheme: Chewing} must still write 2.
+        with open(SETTINGS_CONF, "r", encoding="utf-8") as f:
+            cur_text = f.read()
+        with open(SETTINGS_CONF, "w", encoding="utf-8") as f:
+            f.write(cur_text.replace("KeyScheme=2", "KeyScheme=1"))
+        set_fcitx_config(uri, {"KeyScheme": "Chewing"})
+        ok_ext, conf_ext = wait_conf(lambda d: d.get("KeyScheme") == "2")
+        check(f"partial SetConfig ({uri}) after external edit still writes KeyScheme=2",
+              ok_ext, repr(conf_ext))
+
         # Restore Rerank=True for next URI / typing tests.
         set_fcitx_config(uri, {"Rerank": "True"})
         wait_conf(lambda d: d.get("Rerank") == "1")

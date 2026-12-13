@@ -373,6 +373,9 @@ impl QuickSettings {
 struct WriterState {
     pending: [Option<u32>; 4],
     in_flight: [Option<u32>; 4],
+    /// Tracks per-slot keys whose background `sf::write` failed so a subsequent apply retries them even if
+    /// another slot succeeds in the meantime or `prev == next`.
+    failed_slots: [bool; 4],
     shutdown: bool,
 }
 
@@ -492,18 +495,25 @@ fn writer_loop(
                 changes.push((QUICK_KEYS[i], v));
             }
         }
+        let mut write_failed = false;
         if !changes.is_empty() {
             #[cfg(test)]
             WriterTestHooks::run(&hooks.on_before_write);
 
             #[cfg(not(test))]
-            let _ = sf::write(&changes);
+            let res = sf::write(&changes);
 
             #[cfg(test)]
-            if let Some(ref xdg) = test_xdg {
-                let _ = sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &changes);
+            let res = if let Some(ref xdg) = test_xdg {
+                sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &changes)
             } else {
-                let _ = sf::write(&changes);
+                sf::write(&changes)
+            };
+
+            if let Err(_e) = res {
+                write_failed = true;
+                #[cfg(not(test))]
+                eprintln!("bopomola: failed to save settings");
             }
 
             #[cfg(test)]
@@ -513,6 +523,11 @@ fn writer_loop(
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             g.in_flight = [None; 4];
+            for (i, val) in batch.iter().enumerate() {
+                if val.is_some() {
+                    g.failed_slots[i] = write_failed;
+                }
+            }
             #[cfg(test)]
             WriterTestHooks::run(&hooks.on_in_flight_cleared);
         }
@@ -597,7 +612,11 @@ impl Client {
                 any = true;
             }
         }
-        if !any {
+        let needs_retry = {
+            let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.failed_slots.iter().any(|&f| f)
+        };
+        if !any && !needs_retry {
             return true;
         }
         if !self.writer.ensure_started() {
@@ -609,6 +628,12 @@ impl Client {
             for i in 0..4 {
                 if let Some(v) = diffs[i] {
                     g.pending[i] = Some(v);
+                    g.failed_slots[i] = false;
+                } else if g.failed_slots[i] {
+                    if g.pending[i].is_none() {
+                        g.pending[i] = Some(n[i]);
+                    }
+                    g.failed_slots[i] = false;
                 }
             }
         }
@@ -1298,5 +1323,35 @@ mod tests {
             .collect();
         assert!(tmps.is_empty(), "leftover tmp files: {tmps:?}");
         std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn settings_write_failure_is_recorded_and_retried_on_same_next() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_xdg("retry");
+        let missing = root.join("not-yet-created");
+        let mut c = client_with_xdg(&missing);
+        let (tx_cleared, rx_cleared) = std::sync::mpsc::channel();
+        *c.writer.hooks.on_in_flight_cleared.lock().unwrap() = Some(Box::new(move || {
+            let _ = tx_cleared.send(());
+        }));
+
+        let prev = c.settings_read();
+        let next = QuickSettings { key_scheme: 0, prediction: 0, rerank: 1, candidate_vertical: 0 };
+        // First write fails because `missing` does not exist (`WriteError::NoFolder`).
+        assert!(c.settings_apply_async(prev, next));
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!missing.join("bopomola/settings.conf").exists());
+
+        // Create the config root, then retry with prev == next (as C++ does when `last_sent_` already advanced).
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::set_permissions(&missing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(c.settings_apply_async(next, next));
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(c);
+
+        let text = std::fs::read_to_string(missing.join("bopomola/settings.conf")).unwrap();
+        assert_eq!(QuickSettings::from_settings(&sf::parse(&text)), next);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

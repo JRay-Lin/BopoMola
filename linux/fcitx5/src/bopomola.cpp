@@ -379,7 +379,14 @@ private:
     }
 
     void applyConfig(const fcitx::RawConfig &raw) {
-        if (!has_last_sent_) {
+        // Count how many of the 4 quick-settings keys are explicitly present in `raw`.
+        // Full form submissions from fcitx5-configtool send all 4 keys, so we diff against the
+        // cached `last_sent_` from `getConfig()` to avoid clobbering concurrent external edits.
+        // Partial direct D-Bus `SetConfig` calls omit untouched keys (< 4 present), so refresh
+        // `last_sent_` from the current effective value so explicitly supplied keys always take effect.
+        int present = (raw.get("KeyScheme") != nullptr) + (raw.get("Prediction") != nullptr) +
+                      (raw.get("Rerank") != nullptr) + (raw.get("CandidateVertical") != nullptr);
+        if (!has_last_sent_ || present < 4) {
             if (!bopomola_settings_read(client_.get(), &last_sent_)) {
                 return;
             }

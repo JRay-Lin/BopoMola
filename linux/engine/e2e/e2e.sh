@@ -11,7 +11,8 @@ ROOT=${2:-$(cd "$(dirname "$0")/../../.." && pwd)}
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -x "$ENGINE" ] || { echo "no engine binary at $ENGINE"; exit 2; }
 [ -d "$ROOT/data/lm" ] || { echo "no models under $ROOT/data"; exit 2; }
-T=$(mktemp -d)
+# Keep the temp root under /tmp so `sun_path` (`$T/run-*/bopomola/ibus.sock`) stays well under 107 bytes regardless of TMPDIR.
+T=$(mktemp -d /tmp/bopomola-e2e.XXXXXX)
 mkdir -p "$T/component" "$T/data" "$T/config" "$T/cache" "$T/run-a" "$T/run-b"
 chmod 700 "$T/run-a" "$T/run-b"
 python3 -c 'import sys, xml.etree.ElementTree as ET; t = ET.parse(sys.argv[1]); t.find(".//exec").text = f"{sys.argv[3]} --ibus"; t.write(sys.argv[2], encoding="utf-8", xml_declaration=True)' "$ROOT/linux/engine/data/bopomola.xml.in" "$T/component/bopomola.xml" "$ENGINE"
