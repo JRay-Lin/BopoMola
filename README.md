@@ -34,7 +34,7 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.2.0，重播開發集 `dev302` 的每鍵處理時間，p50 為聊天 `0.67 ms`／書面 `0.67 ms`，p95 為聊天 `3.18 ms`／書面 `3.21 ms`；`bench.py` 重播子行程（未載會意）峰值 RSS 為聊天 `234.5 MiB`／書面 `268.5 MiB`（v1.1.0 為 `383.2 MiB`／`378.7 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.2.2，重播開發集 `dev302` 的每鍵處理時間，p50 為聊天 `0.67 ms`／書面 `0.67 ms`，p95 為聊天 `3.17 ms`／書面 `3.16 ms`，語意校正每列 p50 `16.41 ms`／p95 `22.84 ms`；`bench.py` 重播子行程（未載會意）峰值 RSS 為聊天 `229.5 MiB`／書面 `263.5 MiB`（同場 v1.2.0 為 `233.8 MiB`／`268.1 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
 
 ---
 

@@ -80,7 +80,7 @@
       },
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "macOS 14 以上（Apple 晶片）、Windows 10 22H2、Windows 11（x64、ARM64）",
-      "softwareVersion": "1.2.1",
+      "softwareVersion": "1.2.2",
       "datePublished": "2026-12-13",
       "downloadUrl": "https://github.com/Nanako0129/BopoMola/releases/latest",
       "license": "https://www.apache.org/licenses/LICENSE-2.0",
@@ -124,7 +124,7 @@
         <button type="button" class="theme-opt" data-theme-choice="light" aria-pressed="false">淺色</button>
         <button type="button" class="theme-opt" data-theme-choice="dark" aria-pressed="false">深色</button>
       </div>
-      <a class="btn btn-primary nav-dl" href="/install#download">下載 v1.2.1</a>
+      <a class="btn btn-primary nav-dl" href="/install#download">下載 v1.2.2</a>
     </div>
   </div>
 </header>
@@ -149,7 +149,7 @@
                 <path d="M7 10l5 5 5-5"></path>
                 <path d="M4 19h16"></path>
               </svg>
-              <span>下載 v1.2.1</span>
+              <span>下載 v1.2.2</span>
             </a>
 
             <a class="btn btn-secondary btn-lg" href="/try">
@@ -171,7 +171,7 @@
 
           <p class="hero-req">macOS 14 以上・Apple 晶片・Windows 10 22H2／11（x64、ARM64）・注音／雙拼／漢語拼音・開源 Apache-2.0・<a class="hero-sponsor-link" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">Patreon 贊助開發</a></p>
 
-          <dl class="hero-metrics" aria-label="v1.2.0 實測關鍵指標">
+          <dl class="hero-metrics" aria-label="v1.2.2 實測關鍵指標">
             <div class="metric">
               <dt>開發集整句（聊天）</dt>
               <dd>95.7%</dd>
@@ -425,7 +425,7 @@
               <div class="macos-chrome">
                 <span class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></span>
                 <span class="chrome-title" data-stage-chrome-title>步驟 1・每一鍵 3.2 ms 整句解碼</span>
-                <span class="chrome-pill">BopoMola 1.2.1</span>
+                <span class="chrome-pill">BopoMola 1.2.2</span>
               </div>
 
               <!-- Stage Panel 1 -->
@@ -563,10 +563,10 @@
     <div class="container">
       <div class="section-head">
         <h2 id="benchmarks-heading">公開實測數據與 7 個本機模型</h2>
-        <p class="section-sub">錯一個字整句就算錯，以下全為 v1.2.0 出貨設定實測（「她／他」「臺／台」寫法視為相同）。</p>
+        <p class="section-sub">錯一個字整句就算錯，以下全為 v1.2.2 出貨設定實測（「她／他」「臺／台」寫法視為相同）。</p>
       </div>
 
-      <div class="monuments" aria-label="v1.2.0 實測基準數字">
+      <div class="monuments" aria-label="v1.2.2 實測基準數字">
         <div class="monument">
           <div class="monument-num">95.7%</div>
           <div class="monument-label">開發集 dev302 整句正確</div>
@@ -580,7 +580,7 @@
         <div class="monument">
           <div class="monument-num">3.2 ms</div>
           <div class="monument-label">每個按鍵處理時間（p95，AWS EC2 mac2 Apple M1）</div>
-          <p class="monument-detail">在 AWS EC2 mac2（Apple M1）重播 8,336 鍵實測，聊天每鍵 p95 3.18 ms、書面 3.21 ms；中位數（p50）聊天與書面皆為 0.67 ms（同場 v1.1.0：1.18／1.25 ms）。未載會意的重播子行程峰值 RSS 聊天 234.5 MiB、書面 268.5 MiB（同場 v1.1.0：383.2／378.7 MiB）。記憶體組成拆解見<a href="/how#memory">記憶體組成</a>。</p>
+          <p class="monument-detail">在 AWS EC2 mac2（Apple M1）重播 8,336 鍵實測，聊天每鍵 p95 3.17 ms、書面 3.16 ms；中位數（p50）聊天與書面皆為 0.67 ms。未載會意的重播子行程峰值 RSS 聊天 229.5 MiB、書面 263.5 MiB（同場 v1.2.0：233.8／268.1 MiB）；語意校正每列 p50 16.41 ms、p95 22.84 ms（同場 v1.2.0：19.38／24.86 ms）。記憶體組成拆解見<a href="/how#memory">記憶體組成</a>。</p>
         </div>
       </div>
 
@@ -712,6 +712,7 @@
           <a class="text-link" href="/updates">完整更新紀錄 →</a>
         </div>
         <ul class="recent-list">
+          <li><a href="/updates#v1.2.2">v1.2.2</a>・<time datetime="2026-12-13">2026-12-13</time>：新增右方數字鍵盤完整支援（空組字直通、組字中輸入數字與運算子、候選窗選字）、雙拼組字內中英混打（@madmaxieee）、修正快打重複數字鍵誤判與 Windows 升級「檔案正在使用中」反覆彈出；重用會意工作區記憶體並消除啟動期大型暫存配置，AWS EC2 mac2（Apple M1）實測語意校正每列 p50 降 15.3%（19.38 → 16.41 ms）、p95 降 8.1%（24.86 → 22.84 ms）。</li>
           <li><a href="/updates#v1.2.1">v1.2.1</a>・<time datetime="2026-12-13">2026-12-13</time>：修正中英混打下直接打出的英文串（自動從注音退回英文、未先切英文模式或打大寫，例如「所以nvi」）沒有顯示英文補全預測列、只顯示「空白：英文斷開」的問題；macOS 與 Windows 同步修正。</li>
           <li><a href="/updates#v1.2.0">v1.2.0</a>・<time datetime="2026-12-13">2026-12-13</time>：新增雙拼（微軟雙拼、國標雙拼，可匯入自訂方案）與不打聲調的漢語拼音兩種鍵盤排列；Windows 版補齊醫學與藥品、法律與法規詞包，32 位元程式與 ARM64 上的 x64 程式也能用善解打字，單按 Shift 切換中英改為預設開啟並新增候選窗字級設定；macOS 版新增法律與法規詞包、用 Ctrl 打全形標點與從游標右側選字，並支援 macOS 14；連文模型改用無損精簡格式，安裝後少佔約 83 MiB，AWS EC2 mac2（Apple M1）實測重播子行程峰值記憶體（RSS）聊天由 383.2 MiB 降為 234.5 MiB、每鍵 p50 由 1.18 ms 降為 0.67 ms。</li>
           <li><a href="/updates#v1.1.0">v1.1.0</a>・<time datetime="2026-12-07">2026-12-07</time>：Windows 版新增單按 Shift 切換中英與朱紅印章「中／英」提示、首次安裝嘗試自動加入「已安裝的鍵盤」清單、修正 Excel 首鍵掉字與常見程式切回卡英文／工作列圖示消失、補齊預設微軟注音 19 個全形標點輸入與候選、修正 Discord 等非同步排版程式候選窗消失與螢幕底部夾限、ARM64 原生 <code>setup.exe</code> 與品牌 MSI 視覺；macOS 新增「醫學與藥品」詞包（預設關）並於下載檔名加上 <code>-macos</code>；預測索引改記憶體映射並優化數字鍵路徑，AWS EC2 mac2（Apple M1）實測每鍵 p95 降約 13%（3.28 ms）。</li>
@@ -791,7 +792,7 @@
           <p>除了檢查更新，善解不連網。你打的字不寫進任何日誌；選字記憶只存在你的電腦本機，可以忘記單詞（macOS）或全部清除。</p>
         </div>
         <div class="privacy-seal-actions">
-          <a class="btn btn-primary" href="/install">下載 v1.2.1</a>
+          <a class="btn btn-primary" href="/install">下載 v1.2.2</a>
           <a class="btn btn-sponsor" href="https://www.patreon.com/cw/Nanako0129/membership" target="_blank" rel="noopener noreferrer">贊助開發</a>
           <a class="btn btn-secondary" href="/privacy">隱私與資料</a>
         </div>
@@ -849,7 +850,7 @@
         <span>善解輸入法（BopoMola）・台灣東岸曼波魚 <em>Mola mola</em></span>
       </span>
       <span aria-hidden="true">・</span>
-      <span>v1.2.1・Apache-2.0・最後更新：<time datetime="2026-12-13">2026-12-13</time></span>
+      <span>v1.2.2・Apache-2.0・最後更新：<time datetime="2026-12-13">2026-12-13</time></span>
     </p>
   </div>
 </footer>
