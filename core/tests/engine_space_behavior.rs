@@ -346,3 +346,42 @@ fn space_that_turns_keys_into_english_also_types_the_space() {
         assert!(o.commit.is_empty() && o.preedit == "hello 你");
     }
 }
+
+/// Key scheme 0 or 2 on the Eten layout: the preference is the layout's too (`ne3` is ㄋㄧˇ, `hz3` ㄏㄠˇ there).
+#[test]
+fn the_eten_layout_takes_the_preference() {
+    for scheme in [None, Some(2)] {
+        let mut c = eng_in(Layout::Eten, scheme, Some(1));
+        let o = typ(&mut c, "ne3hz3 ");
+        assert!(o.commit == "你好 " && o.preedit.is_empty(), "{scheme:?}");
+        let mut p = eng_in(Layout::Eten, scheme, Some(2));
+        let o = typ(&mut p, "ne3hz3 ");
+        assert!(o.preedit == "你好 " && o.commit.is_empty(), "{scheme:?}");
+        // The unfinished syllable's Space is still tone 1 there (`ma` is ㄇㄛ).
+        let mut t = eng_in(Layout::Eten, scheme, Some(2));
+        assert!(typ(&mut t, "mo ").preedit == "摸", "{scheme:?}");
+    }
+}
+
+/// The unit cap (key scheme 0: 128, key scheme 1: 31) reached by the English token the Space made: the space follows the cap's commit, as it does
+/// after a run (`pref_space_after_run`); commit mode sends all of it with the space.
+#[test]
+fn space_after_keys_turned_english_at_the_unit_cap() {
+    for (scheme, before) in [(None, 127), (Some(2), 127), (Some(1), 31)] {
+        let keys = format!("{}hello ", "su3".repeat(before));
+        let mut c = eng(scheme, Some(1));
+        c.set_english_raw_preedit(true).unwrap();
+        let o = typ(&mut c, &keys);
+        assert!(o.commit == format!("{}hello ", "你".repeat(before)) && o.preedit.is_empty(), "{scheme:?} commit: {:?} / {:?}", o.commit, o.preedit);
+        let mut p = eng(scheme, Some(2));
+        let mut sent = String::new();
+        let mut last = None;
+        for ch in keys.chars() {
+            let o = k(&mut p, if ch == ' ' { SPACE } else { Key::ch(ch, 0) });
+            sent.push_str(&o.commit);
+            last = Some(o);
+        }
+        let shown = last.unwrap().preedit;
+        assert!(format!("{sent}{shown}") == format!("{}hello ", "你".repeat(before)) && shown.ends_with(' '), "{scheme:?} compose: {sent:?} / {shown:?}");
+    }
+}

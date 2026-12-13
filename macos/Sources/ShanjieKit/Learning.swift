@@ -52,16 +52,18 @@ enum LeftContext {
 
     /// Steps 2-5: drop the first grapheme of a truncated read, start after the last line break (`Character.isNewline`) or NUL (a
     /// NUL is a break, not deleted: deleting it would join 中\0文 into 中文), keep the last `maxGraphemes` graphemes as they are
-    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left.
-    static func raw(_ text: String, truncated: Bool) -> String? {
+    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left. `trimSpaces` (空白鍵's commit mode only) drops the
+    /// trailing spaces first (docs/spec/learning.md §2.2).
+    static func raw(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
         let line = truncated ? Substring(text.dropFirst()) : Substring(text)
         let start = line.lastIndex { $0.isNewline || $0 == "\0" }.map(line.index(after:)) ?? line.startIndex
-        let kept = trimTrailingSpaces(line[start...]).suffix(maxGraphemes)
+        let kept = (trimSpaces ? trimTrailingSpaces(line[start...]) : line[start...]).suffix(maxGraphemes)
         return kept.isEmpty ? nil : String(kept)
     }
 
-    /// docs/spec/learning.md §2.2: spaces at the end of the text before the cursor are not context (a space 空白鍵's commit mode added, or one
-    /// typed by hand): `你好 ` gives `你好`. Only horizontal whitespace (half-width, U+3000, tab); a line break still starts a new line above.
+    /// docs/spec/learning.md §2.2: with 空白鍵 set to commit mode, spaces at the end of the text before the cursor are not context (the space
+    /// each commit adds, or one typed by hand): `你好 ` gives `你好`. Only horizontal whitespace (half-width, U+3000, tab); a line break still
+    /// starts a new line above. The other modes read the text as it is.
     static func trimTrailingSpaces(_ s: Substring) -> Substring {
         var s = s
         while let c = s.last, c.isWhitespace, !c.isNewline { s = s.dropLast() }
@@ -70,9 +72,10 @@ enum LeftContext {
 
     /// The trailing ≤ 2 consecutive Han characters of `text`, `nil` when there are none; the same
     /// rule and the same ranges as `learn::context_key` in core/src/learn.rs. `truncated` drops the
-    /// first grapheme, which may be half of a surrogate pair or of a cluster.
-    static func han(_ text: String, truncated: Bool) -> String? {
-        let scalars = trimTrailingSpaces(truncated ? Substring(text.dropFirst()) : Substring(text)).unicodeScalars
+    /// first grapheme, which may be half of a surrogate pair or of a cluster. `trimSpaces` as in `raw`.
+    static func han(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
+        let text = truncated ? Substring(text.dropFirst()) : Substring(text)
+        let scalars = (trimSpaces ? trimTrailingSpaces(text) : text).unicodeScalars
         let tail = scalars.reversed().prefix { isHan($0) }.prefix(2)
         return tail.isEmpty ? nil : String(String.UnicodeScalarView(tail.reversed()))
     }
@@ -333,7 +336,8 @@ extension Session {
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
-        return (terminal ? LeftContext.han(text, truncated: truncated) : LeftContext.raw(text, truncated: truncated), text.last)
+        let trim = shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2
+        return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
     }
 
     /// The menu (docs/spec/macos-shell.md §7 and docs/spec/learning.md §3, §10), in order.

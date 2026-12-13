@@ -8,6 +8,11 @@ pub(super) const SPACE_ORIGINAL: u8 = 0;
 pub(super) const SPACE_COMMIT: u8 = 1;
 pub(super) const SPACE_COMPOSE: u8 = 2;
 
+/// A space unit this preference types: half-width, or U+3000 in key scheme 2's full-width state.
+pub(super) fn is_pref_space_unit(reading: &str) -> bool {
+    matches!(reading.strip_prefix(PUNCT_PREFIX), Some(" " | "\u{3000}"))
+}
+
 impl Engine {
     /// Any value above 2 changes nothing (`None`, the C ABI's 2). The setting is read when Space arrives; changing it commits nothing and
     /// leaves an open window as it is, so the snapshot equals the output before the call.
@@ -40,7 +45,7 @@ impl Engine {
     /// goes on to rule 15, 15m or 16a). Commit mode at the end sends what is shown, as Enter does (rule 12a: no decode again, so an applied
     /// rerank stays), then the space; anywhere else both modes type a space unit at the cursor.
     pub(super) fn pref_space_key(&mut self) -> Option<Result<Output, EngineError>> {
-        if self.space_behavior == SPACE_ORIGINAL {
+        if self.space_behavior == SPACE_ORIGINAL || self.space_hold {
             return None;
         }
         if self.space_commits() {
@@ -57,26 +62,29 @@ impl Engine {
     /// space. Keys the close turns into English instead (a revert, docs/spec/english-mixed.md §3.4, or the automatic English of §16) are a word
     /// the user ended with Space, so the space unit follows (or, commit mode at the end, the commit and the space) in the same press, as on a run.
     pub(super) fn finish_syllable_then_pref_space(&mut self, old: Vec<Pred>) -> Result<Output, EngineError> {
-        let n = self.syls.len();
+        self.space_english = false;
         let o = self.finish_syllable(0, old, true)?;
-        let closed = o.commit.is_empty() && self.pend.iter().all(Option::is_none) && self.cands.is_none();
-        let english = if !self.run.is_empty() {
-            true
-        } else {
-            self.syls.len() > n && self.cursor > 0 && english_of(&self.syls[self.cursor - 1]).is_some()
-        };
-        if !(closed && english) {
+        let english = std::mem::take(&mut self.space_english) || !self.run.is_empty();
+        if !english || self.pend.iter().any(Option::is_some) || self.cands.is_some() {
             return Ok(o);
         }
+        // The token may have reached the unit cap and committed (`o.commit`): the space follows that commit as it follows a run's (`pref_space_after_run`).
         let r = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() };
-        r.unwrap_or(Ok(o))
+        match r {
+            Some(Ok(mut p)) => {
+                p.commit.insert_str(0, &o.commit);
+                Ok(p)
+            }
+            Some(Err(e)) => Err(e),
+            None => Ok(o),
+        }
     }
 
     /// Space on an open English run (Chinese mode, docs/spec/english-mixed.md §4.1, or the ASCII state, §9.3): `None` under the original rules.
     /// Commit mode at the end sends what is shown with the run as typed (no token, no decode again), then the space; otherwise the run ends as a
     /// token and a space unit follows, in one press (the original rules in Chinese mode take two).
     pub(super) fn pref_space_after_run(&mut self) -> Option<Result<Output, EngineError>> {
-        if self.space_behavior == SPACE_ORIGINAL {
+        if self.space_behavior == SPACE_ORIGINAL || self.space_hold {
             return None;
         }
         if self.space_commits() {

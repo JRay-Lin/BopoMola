@@ -21,6 +21,7 @@ use crate::english_auto::{AutoTable, Params as AutoParams};
 mod digit_layer;
 mod pinyin_mode;
 mod space_behavior;
+use space_behavior::is_pref_space_unit;
 pub use pinyin_mode::{PINYIN_K, PINYIN_MAX_LETTERS, PINYIN_SENTENCES, PINYIN_WORDS};
 #[cfg(feature = "pred-probe")]
 pub mod pred_probe;
@@ -1426,6 +1427,10 @@ pub struct Engine {
     /// docs/spec/keys-and-composition.md §4.1.3: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
     /// every key scheme, the Zhuyin layouts (`set_space_behavior`).
     space_behavior: u8,
+    /// docs/spec/keys-and-composition.md §4.1.3: set while the digit layer sends its Space on (the original rules handle that Space).
+    space_hold: bool,
+    /// Set when `put_english` puts an English token in: tells `finish_syllable_then_pref_space` the close made English, even when the cap committed it.
+    space_english: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
@@ -2611,6 +2616,8 @@ impl Engine {
             candidate_forward: false,
             ctrl_punct: false,
             space_behavior: 0,
+            space_hold: false,
+            space_english: false,
             key_scheme: 0,
             vertical_expand: false,
             punct_layout: 0,
@@ -4371,6 +4378,7 @@ impl Engine {
     /// The one place an English token goes in at the cursor: the unfinished syllable and the shadow go. `zh`: the Chinese syllable a
     /// revert remembers (docs/spec/english-mixed.md §3.2), the last item of the token's writings.
     fn put_english(&mut self, reading: String, word: String, zh: Option<String>) -> Result<String, EngineError> {
+        self.space_english = true;
         self.clear_pend();
         self.pred_dirty = true;
         Ok(self.insert_token(reading, Some(word), zh)?.commit)
@@ -8162,6 +8170,8 @@ impl Engine {
             }
             return Ok(self.view(true, commit));
         }
+        // docs/spec/keys-and-composition.md §4.1.3: a Space that leaves the entered row goes on under the original rules.
+        let row_space = self.pred_sel.is_some() && k.kind == KeyKind::Space;
         // docs/spec/prediction.md §4.2: the entered prediction row, between rules 1 and 2. Any other key leaves it and goes on.
         if let Some(sel) = self.pred_sel {
             let len = self.pred.len();
@@ -8371,7 +8381,7 @@ impl Engine {
                 self.pred_dirty = true;
             } else if let Some(t) = tone {
                 if self.pend_prev.is_empty() {
-                    if t == 0 && plain && self.space_behavior != 0 {
+                    if t == 0 && plain && self.space_behavior != 0 && !row_space && !self.space_hold {
                         return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.3
                     }
                     return self.finish_syllable(t, old, true);
@@ -8439,7 +8449,7 @@ impl Engine {
         match k.kind {
             // docs/spec/keys-and-composition.md §4.1.3: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
             // (a space unit under key scheme 1 is rule 15m's own; a modified Space keeps the rules).
-            KeyKind::Space if m == 0 && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
+            KeyKind::Space if m == 0 && !row_space && !self.space_hold && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
                 return self.pref_space_key().unwrap_or_else(|| self.handled());
             }
             // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space.
@@ -8499,8 +8509,16 @@ impl Engine {
             KeyKind::Enter => return self.commit_enter(m), // 19, 19a
             KeyKind::Esc => {
                 // docs/spec/english-mixed.md §16.6: right after the token the comparison made at Space, Esc is the syllable those keys are today.
-                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.cursor == i + 1 && english_of(&self.syls[*i]) == Some(e.as_str())) {
-                    return self.auto_undo(i, e, syl);
+                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| english_of(&self.syls[*i]) == Some(e.as_str())) {
+                    if self.cursor == i + 1 {
+                        return self.auto_undo(i, e, syl);
+                    }
+                    // docs/spec/keys-and-composition.md §4.1.3: compose mode put a space unit after the token in the same press; Esc takes both back.
+                    if self.cursor == i + 2 && self.space_behavior == 2 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
+                        self.cursor = i + 1;
+                        self.remove_syllable(i + 1)?;
+                        return self.auto_undo(i, e, syl);
+                    }
                 }
                 self.clear_all()
             }

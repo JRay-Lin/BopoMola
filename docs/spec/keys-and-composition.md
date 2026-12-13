@@ -287,13 +287,13 @@
 
 - **和既有規則的先後**：1、2 排在規則 15、16a 之前（取代它們）。習慣 1 下，2 與規則 15m 完全相同（直接走 15m，逐輸出相同）；1 只在尾端取代 15m，在中間照 15m 插入。
 - **空格的字元**：習慣 2 開著全形狀態（§4.1.2 第 2 點）時是全形空白 U+3000，否則是半形空白；插入的單位與送出後接的空格都一樣。
-- **英文段**：中文模式下英文段開著時，原有規則的第一下空白只結束英文段（`docs/spec/english-mixed.md` §5.4，第二下才是空白單位）；1、2 在同一下結束英文段並接空白單位（1 在尾端則是送出畫面上的字，英文段照打的原文，再接空格）。ASCII 狀態（§9.3）本來第一下就接空白單位，2 不變，1 在尾端改成送出。未完成音節被這一下空白轉成英文（回退 (c)、`docs/spec/english-mixed.md` §3.4，或自動英文、同檔 §16；「未完成音節顯示原始按鍵」開著時打的英文字多半走這條）也一樣：原有規則是這一下成為英文 token、第二下才是空白，1、2 在同一下接空白單位（1 在尾端則是連英文 token 一起送出再接空格）；成為中文音節時照舊是一聲，不接空白。
-- **不變的情況**（與原有規則逐輸出相同）：組字區是空的（照規則 22 交給 App；習慣 2 全形狀態照舊送 U+3000）；有未完成音節而這一下成為中文音節（空白是一聲，規則 10）；候選窗開著（翻頁、選取）；預測列已進入；習慣 2 的符號選單開著；數字串開著（照數字層，`docs/spec/english-mixed.md` §7.4）；帶任何修飾鍵的空白（`Shift+Space` 在習慣 2 照舊切全形狀態，其餘照原規則）。
+- **英文段**：中文模式下英文段開著時，原有規則的第一下空白只結束英文段（`docs/spec/english-mixed.md` §5.4，第二下才是空白單位）；1、2 在同一下結束英文段並接空白單位（1 在尾端則是送出畫面上的字，英文段照打的原文，再接空格）。ASCII 狀態（§9.3）本來第一下就接空白單位，2 不變，1 在尾端改成送出。未完成音節被這一下空白轉成英文（回退 (c)、`docs/spec/english-mixed.md` §3.4，或自動英文、同檔 §16；「未完成音節顯示原始按鍵」開著時打的英文字多半走這條）也一樣：原有規則是這一下成為英文 token、第二下才是空白，1、2 在同一下接空白單位（1 在尾端則是連英文 token 一起送出再接空格）；成為中文音節時照舊是一聲，不接空白。這個 token 剛好讓組字區到上限而先送出時，空格照樣接在後面（2 是送出後新的組字區裡的空白單位，1 是連剩下的一起送出再接空格），和英文段結束時相同。自動英文的 token 後面接了空白單位時，緊接的 Esc 把兩者一起換回音節（`docs/spec/english-mixed.md` §16.6）。
+- **不變的情況**（與原有規則逐輸出相同）：組字區是空的（照規則 22 交給 App；習慣 2 全形狀態照舊送 U+3000）；有未完成音節而這一下成為中文音節（空白是一聲，規則 10）；候選窗開著（翻頁、選取）；預測列已進入（那一下空白離開預測列後照原規則，`docs/spec/prediction.md` §4.2）；習慣 2 的符號選單開著；數字串開著（照數字層，`docs/spec/english-mixed.md` §7.4；數字層把空白交回組字區時也照原規則）；帶任何修飾鍵的空白（`Shift+Space` 在習慣 2 照舊切全形狀態，其餘照原規則）。
 - **↓ 與預測列**：1、2 下空白不開窗，↓ 照原規則開窗，習慣 0、2 的窗照 `docs/spec/prediction.md` §5 帶預測列的項目。
 - **上限**：空白單位算進組字區上限（習慣 0、2 為 128 個單位，習慣 1 為 31 個，§5.2），到上限時照原規則送出，不重複送字。
-- **殼**：macOS 的設定見 `docs/spec/macos-shell.md` §9.3；1 的送出比照 Enter 等目前的語意校正（§7.3）；送出後接的空格不算前文（`docs/spec/learning.md` §2.2）。Windows 與 Linux 目前沒有接。
+- **殼**：macOS 的設定見 `docs/spec/macos-shell.md` §9.3；1 的送出比照 Enter 等目前的語意校正（§7.3）；1 下讀前文時去掉結尾空白，其他兩個設定照原文讀（`docs/spec/learning.md` §2.2）。Windows 與 Linux 目前沒有接。
 - 行為參考唯音的 `kSpaceKeyBehaviorAgainstICB`（0 送出並加空格、-1 組字內空格）；唯音在中英混打時把 -1 當 0，這裡的 2 在混打時仍是插入空格。只參考行為，沒有用到唯音的程式碼。
-- 驗證：`core/tests/engine_space_behavior.rs`（預設與無效值、三種按鍵習慣的尾端送出、插入與句中句首、未完成音節與開著的窗、空組字區、修飾鍵、習慣 1 的 2 與 15m 逐輸出相同、英文段一下完成、未完成音節轉成英文時一下完成、16a、ASCII 狀態、習慣 2 全形空白、符號選單、雙拼與漢語拼音不受影響、切換不送字、128 單位上限），`core/tests/engine_rerank.rs` 的 `space_in_commit_mode_sends_the_applied_rerank_as_enter_does`，`core/src/ffi.rs` 與 C smoke test 885–889（設定回傳碼），`macos/Tests/ShanjieKitTests/SpaceBehaviorShellTests.swift`。
+- 驗證：`core/tests/engine_space_behavior.rs`（預設與無效值、三種按鍵習慣的尾端送出、插入與句中句首、未完成音節與開著的窗、空組字區、修飾鍵、習慣 1 的 2 與 15m 逐輸出相同、英文段一下完成、未完成音節轉成英文時一下完成（含到上限）、16a、倚天排列、ASCII 狀態、習慣 2 全形空白、符號選單、雙拼與漢語拼音不受影響、切換不送字、128 單位上限），`core/tests/engine_rerank.rs` 的 `space_in_commit_mode_sends_the_applied_rerank_as_enter_does`，`core/tests/engine_space_behavior_real.rs`（真實詞庫與模型：預測列已進入、數字串開著與習慣 2 全形狀態都和原有規則逐輸出相同、自動英文一下接空白與 Esc 一起還原），`core/src/ffi.rs` 與 C smoke test 885–889（設定回傳碼），`macos/Tests/ShanjieKitTests/SpaceBehaviorShellTests.swift`（含前文只在 1 下去掉結尾空白），`macos/Tests/ShanjieKitTests/RerankTests.swift` 的 `testSpaceInCommitModeWaitsAsEnterDoes`。
 
 ### 4.2 規則表之外的狀態
 

@@ -103,17 +103,29 @@ final class SpaceBehaviorShellTests: XCTestCase {
         XCTAssertFalse(c.session.spaceCommits(space), "compose mode never commits")
     }
 
-    // MARK: docs/spec/learning.md §2.2: trailing spaces are not left context
+    // MARK: docs/spec/learning.md §2.2: in commit mode trailing spaces are not left context; the other modes read the text as it is
 
-    func testTrailingSpacesAreNotLeftContext() {
+    func testTrailingSpacesAreNotLeftContextInCommitMode() {
         let cases: [(String, String?, String?)] = [
             ("你好 ", "你好", "你好"), ("你好\u{3000}", "你好", "你好"), ("你好 \t ", "你好", "你好"),
             ("Hello ", "Hello", nil), ("第一行\n  ", nil, nil), ("  ", nil, nil), ("你 好", "你 好", "好"),
         ]
         for (before, raw, han) in cases {
-            XCTAssertEqual(LeftContext.raw(before, truncated: false), raw, "raw \(before.debugDescription)")
-            XCTAssertEqual(LeftContext.han(before, truncated: false), han, "han \(before.debugDescription)")
+            XCTAssertEqual(LeftContext.raw(before, truncated: false, trimSpaces: true), raw, "raw \(before.debugDescription)")
+            XCTAssertEqual(LeftContext.han(before, truncated: false, trimSpaces: true), han, "han \(before.debugDescription)")
         }
+    }
+
+    func testOtherModesReadTrailingSpacesAsBefore() {
+        for stored in [nil, "original", "compose"] as [String?] {
+            let c = Controller(makeShell(MemoryHalfPunctStore(spaceBehavior: stored)))
+            c.session.activate()
+            c.client.before = "T "
+            XCTAssertEqual(c.readLeft().text, "T ", "\(stored ?? "default"): the space stays context")
+            c.client.before = "今天 "
+            XCTAssertEqual(c.readLeft().text, "今天 ", "\(stored ?? "default")")
+        }
+        XCTAssertEqual(LeftContext.han("你好 ", truncated: false), nil, "the default han reading: a trailing space ends the Han tail")
     }
 
     func testAfterACommitWithASpaceTheNextCompositionStillSeesTheText() {
