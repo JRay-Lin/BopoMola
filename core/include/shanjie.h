@@ -49,9 +49,13 @@
  *    for both profiles; a missing one only turns that profile's trigram level off). Each profile scores with its own table
  *    and with kn.sjkn: the chat profile with the side file's beta, the formal profile with beta 0.75 (FORMAL_KN_BETA in
  *    core/src/lm.rs) whatever beta the file records. The prediction row and the digit scores use the profile's beta too and never a trigram table.
- *    The model file (.sjlm), classes.sjc, kn.sjkn (when present) and the trigram tables (trigram.sjt3, trigram-chat.sjt3) are all
- *    loaded as read-only memory maps (docs/spec/decoder.md §3.5): while an engine has them loaded they must not be truncated or
- *    rewritten in place (a truncated page is a SIGBUS); replace them by rename, as the install paths do.
+ *    The model file (.sjlm), its optional index (.sjli), classes.sjc, kn.sjkn (when present), and the trigram tables
+ *    (trigram.sjt3, trigram-chat.sjt3) are validated through a temporary read-only mapping (`TempMapped`), then unmapped and
+ *    read on demand via `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5): these model and index
+ *    files must not be overwritten or truncated in place while any `ShanjieShared` handle or engine using them is alive
+ *    (runtime unexpected EOF fails closed). On Unix, replace them atomically by rename (as the install paths do); on Windows,
+ *    `BlockFile` holds `FILE_SHARE_READ` handles without `FILE_SHARE_DELETE`, so release all engines and `ShanjieShared`
+ *    handles (e.g. stop the host, as the Windows installer does) before replacing the files.
  *  - data_dir must hold names-add.tsv (the always-on common proper nouns, docs/spec/lexicon-and-packs.md §1.1, §3) next to overlay-add.tsv and
  *    sandhi-add.tsv: shanjie_engine_new / _new_packs read it into the lexicon and shanjie_engine_load_lm reads it again to cap
  *    its words like overlay-add.tsv's; missing or unreadable, either call fails with 3.
@@ -64,9 +68,10 @@
  *    term), it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
  *  - data_dir may hold predidx-core.sjpi (the prediction index's always-on lexicon part precompiled,
  *    docs/spec/prediction-index-binary.md): when it is not there, shanjie_engine_load_lm builds that part as before; when it is
- *    there, shanjie_engine_load_lm maps it read-only, and any failed check, a binding that differs (lexicon-core.sjlx, the model
+ *    there, shanjie_engine_load_lm validates it via a temporary mapping (`TempMapped`), then unmaps it and reads it on demand
+ *    through `BlockFile` + the shared 4 KiB `BlockCache`. Any failed check, a binding that differs (lexicon-core.sjlx, the model
  *    or the cap), or an always-on lexicon that was not mapped from lexicon-core.sjlx fails with 3 (never a build instead).
- *    The mapping rules are the ones of lexicon-core.sjlx above. No function or parameter changes.
+ *    The no-truncate/no-rewrite-in-place caller contract is the same as lexicon-core.sjlx above. No function or parameter changes.
  *  - data_dir must hold variant-order.tsv (docs/spec/decoder.md §2.3): `reading TAB less-typed spelling TAB more-typed spelling TAB source` rows that keep the
  *    less-typed spelling's lexicon score below the more-typed one's (the candidate window and the decoder both follow; in the window a less-typed spelling
  *    the user taught keeps its learned place). shanjie_engine_new / _new_packs read it into the lexicon: missing, unreadable, malformed, or a row naming a
@@ -190,8 +195,9 @@ int32_t shanjie_engine_pick(ShanjieEngine *engine, uint32_t index, ShanjieOutput
 int32_t shanjie_engine_reset(ShanjieEngine *engine, uint32_t mode, ShanjieOutput **out); // mode 0 commit what is shown (unfinished zhuyin included, like ENTER; an open English run goes out in its writing, docs/spec/english-mixed.md §4.4, like ENTER too) then clear, 1 discard, 2 drop the unfinished syllable (every unfinished unit of the abbreviation composer, what ESC clears under rule 12) and then as mode 0 ("" when there was nothing else); any other value returns 2
 void    shanjie_output_free(ShanjieOutput *output);
 // S2c / TRIGRAM-SLIM-2A (docs/spec/c-abi.md, docs/spec/models.md §2.2, §3.4):
-//   load_lm maps and verifies the active profile's optional trigram table beside bigram.sjlm (chat: trigram-chat.sjt3,
-//   formal: trigram.sjt3) and defers the inactive profile's table until shanjie_engine_set_profile switches to it.
+//   load_lm validates the active profile's optional trigram table beside bigram.sjlm (chat: trigram-chat.sjt3,
+//   formal: trigram.sjt3) via TempMapped then reads it through BlockFile + BlockCache, and defers the inactive profile's table
+//   until shanjie_engine_set_profile switches to it.
 //   set_profile returns 0 with a snapshot (handled 1, commit ""), 1 NULL, 2 profile > 1 (state unchanged), 3 if lazy-loading
 //   the target profile's trigram table fails (*out is NULL; previous profile and composition stay intact without resetting the
 //   engine), or 4 internal (engine reset).
@@ -699,7 +705,8 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   freeing them; docs/spec/models.md §2.2). Nothing is written to disk; on Apple platforms the restored weights live in purgeable
 //   memory of the process (docs/spec/semantic-rerank.md §2.4).
 int32_t shanjie_engine_load_tinylm(ShanjieEngine *engine, const char *path);
-// load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), loaded as a read-only memory map
+// load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), validated through a temporary
+//   read-only mapping (`TempMapped`) then unmapped and read via `BlockFile` + the shared 4 KiB `BlockCache`
 //   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename).
 //   The engine takes the word sets of its k term
 //   from the lexicon it was created with (built from mcbpmf-data.txt, overlay-add.tsv and the pack rows it was created with; those files are not read
@@ -807,9 +814,10 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 
 // Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the
 //   always-on lexicon again.
-//   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, classes.sjc, kn.sjkn and the two trigram tables inside
-//   it are read-only memory maps), the small model (its .sjtl is a read-only memory map too: the same no-rewrite-in-place rule as
-//   load_tinylm), the colloquial table (its .sjlm file is a read-only memory map), the digit table,
+//   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
+//   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
+//   a persistent read-only memory map: the same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
+//   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,

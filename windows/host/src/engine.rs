@@ -191,6 +191,13 @@ impl EngineBox {
     pub fn loaded_packs_mask(&self) -> u8 {
         self.loaded_packs_mask
     }
+
+    #[cfg(test)]
+    pub(crate) fn into_raw(mut self) -> *mut ShanjieEngine {
+        let p = self.ptr;
+        self.ptr = ptr::null_mut();
+        p
+    }
 }
 
 impl Drop for EngineBox {
