@@ -67,7 +67,7 @@
   <h3>v1.2.2 <time datetime="2026-12-13">2026-12-13</time></h3>
   <p>新增完整右方數字鍵盤支援（macOS 與 Windows）；雙拼排列補齊組字內中英混打；修正注音快打同音節重複數字鍵誤判與 Windows 升級「檔案正在使用中」反覆彈出；重用會意工作區記憶體並消除啟動期大型暫存配置，AWS EC2 mac2（Apple M1）實測語意校正每列 p50 縮短 15.3%、p95 縮短 8.1%；同步修正部分天文詞條讀音。</p>
   <ul>
-    <li>完整右方數字鍵盤支援（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/423">#423</a>）：空組字直通給 App；組字中按數字鍵盤 <code>0</code>–<code>9</code> 與運算鍵 <code>* + - . /</code> 直接輸入半形數字與運算符號（例如「測試1.5+2」）；開候選窗或已進入預測列時按數字鍵盤 <code>1</code>–<code>9</code> 選字；Windows 組字中按 <code>Ctrl+數字鍵盤</code>（如縮放快捷鍵）直接交給 App 不吞鍵。</li>
+    <li>完整右方數字鍵盤支援（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/423">#423</a>）：空組字直通給 App；注音排列組字中按數字鍵盤 <code>0</code>–<code>9</code> 與運算鍵 <code>* + - . /</code> 直接輸入半形數字與運算符號（例如「測試1.5+2」），不中斷組字；開候選窗、進入預測列或雙拼中文組字時按數字鍵盤 <code>1</code>–<code>9</code> 選字（雙拼中文組字按 <code>0</code> 或運算鍵會一併送出目前文字與該字元並清空組字區）；Windows 組字中按 <code>Ctrl+數字鍵盤</code>（如縮放快捷鍵）直接交給 App 不吞鍵。</li>
     <li>雙拼組字內中英混打（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/342">#342</a>）：支援 <code>Shift</code> 啟動行內英文段、組字中切換英數（<code>set_ascii</code>）、中英混合詞與原始英文補全候選。</li>
     <li>修正注音快打同音節重複數字鍵誤判（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/421">#421</a>）：標準注音快打多按到同音節數字鍵時不再誤跳出多餘數字。</li>
     <li>Windows 覆蓋升級「檔案正在使用中」修正（Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/419">#419</a>）：<code>setup.exe</code> 升級鎖存只跳出一次提示；直接雙擊 <code>.msi</code> 改用自訂對話框且預設鈕改為「忽略(&amp;I)」。</li>
