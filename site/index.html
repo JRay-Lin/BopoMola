@@ -523,7 +523,7 @@
             <p class="step-lead">詞庫列出每一段可能的詞，語言模型「通語」<code>SJ-LM-7-9.7M</code> 依 9,709,510 組搭配算出整句分數，先挑出前 64 名候選。</p>
             <ul class="step-specs">
               <li>同一行游標前最多讀 64 個已送出的字；前面出現過的詞，後文再打同音詞時會優先沿用同一個寫法。</li>
-              <li>每個字同時算讀成這個音的機率，語意校正關著也有效。在 AWS EC2 mac2（Apple M1）重播開發集 8,336 鍵，聊天每鍵 p95 為 3.18 ms、書面 3.21 ms。</li>
+              <li>每個字同時算讀成這個音的機率，語意校正關著也有效。在 AWS EC2 mac2（Apple M1）重播開發集 8,336 鍵，聊天每鍵 p95 為 3.17 ms、書面 3.16 ms。</li>
             </ul>
             <div class="step-mini-diagram" aria-hidden="true">
               <div class="mini-line"><span>輸入</span><code>我在路上，下次 ㄗㄞˋ ㄌㄞˊ ㄔ</code></div>

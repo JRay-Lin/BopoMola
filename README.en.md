@@ -82,7 +82,7 @@ Each clip below was recorded unedited (BopoMola v0.9.1) inside a macOS virtual m
 flowchart LR
   K["Keystrokes and cursor context
 (up to 64 chars on same line)"] --> D["Whole-sentence decoder
-(every keystroke, 3.18 ms p95 on M1)
+(every keystroke, 3.17 ms p95 on M1)
 Bigram, trigram, word-class, KN models"]
   D -->|"Top 64 paths"| M["Local selection memory
 (per-context corrections

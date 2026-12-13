@@ -72,7 +72,7 @@
     <li>修正注音快打同音節重複數字鍵誤判（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/421">#421</a>）：標準注音快打多按到同音節數字鍵時不再誤跳出多餘數字。</li>
     <li>Windows 覆蓋升級「檔案正在使用中」修正（Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/419">#419</a>）：<code>setup.exe</code> 升級鎖存只跳出一次提示；直接雙擊 <code>.msi</code> 改用自訂對話框且預設鈕改為「忽略(&amp;I)」。</li>
     <li>效能與記憶體（<a href="https://github.com/Nanako0129/BopoMola/pull/408">#408</a>、<a href="https://github.com/Nanako0129/BopoMola/pull/416">#416</a>）：在 AWS EC2 mac2（Apple M1）與 v1.2.0 同場交錯 3 輪實測，語意校正每列 p50 19.38 → 16.41 ms（−15.3%）、p95 24.86 → 22.84 ms（−8.1%）；重播子行程峰值記憶體（RSS）聊天 233.8 → 229.5 MiB、書面 268.1 → 263.5 MiB；每鍵 p95 聊天 3.18 → 3.17 ms、書面 3.20 → 3.16 ms（p50 0.67 ms）。</li>
-    <li>詞庫讀音與正確率（<a href="https://github.com/Nanako0129/BopoMola/pull/412">#412</a>）：修正部分天文詞條讀音；套件 v2 全部 20 格（34,344 列）與保留集口語（shard-3，131／150）、新聞（131／150）皆與 v1.2.0 逐句相同（+0／−0，p 1.0），逐格數字見<a href="/benchmark">基準測試</a>。</li>
+    <li>詞庫讀音與正確率（<a href="https://github.com/Nanako0129/BopoMola/pull/412">#412</a>）：修正部分天文詞條讀音；套件 v2 全部 20 格（34,538 列）與保留集口語（shard-3，131／150）、新聞（131／150）皆與 v1.2.0 逐句相同（+0／−0，p 1.0），逐格數字見<a href="/benchmark">基準測試</a>。</li>
     <li>更新後如果某個 App 打不出字：請把那個 App 完全結束（macOS 按 ⌘Q，Windows 關閉整個程式）再打開。</li>
   </ul>
   <p>感謝本次參與貢獻的社群開發者：</p>
