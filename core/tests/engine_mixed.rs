@@ -1356,18 +1356,47 @@ fn the_run_row_completes_english_words() {
     e.reset(ResetMode::Discard);
     let o = run(&mut e, "S-z q x j z");
     assert!(o.candidates.is_empty() && o.english_run_utf16_len == 5);
-    // Not in the ASCII state, not with the row off, not for a run a revert opened, not with a digit on the run.
+    // Not in the ASCII state, not with the row off, not with a digit on the run.
     e.reset(ResetMode::Discard);
     assert!(run(&mut e, "S-k 8").candidates.is_empty());
+    // A letters-only run opened by a direct mixed-English revert (without Shift) gets English completions too (e.g. `所以nvi` -> `NVIDIA`),
+    // while keeping non-official completions in the typed prefix case, Esc Zhuyin replay, and Space settlement intact.
     e.reset(ResetMode::Discard);
-    assert!(run(&mut e, "s p e e").candidates.is_empty(), "premise: a revert's run `spee`: no row");
+    type_syls(&mut e, "ㄙㄨㄛˇ ㄧˇ");
+    let o = run(&mut e, "n v i");
+    assert_eq!(o.preedit, "所以nvi");
+    assert_eq!(o.english_run_utf16_len, 3);
+    assert!(o.selected.is_none() && o.candidates.contains(&"NVIDIA".to_string()), "direct revert `所以nvi` lists NVIDIA: {:?}", o.candidates);
+    assert!(o.candidates.iter().all(|w| w.is_ascii() && w.to_ascii_lowercase().starts_with("nvi") && w.len() > 3), "{:?}", o.candidates);
+    // Picking NVIDIA from the reverted run replaces the run with the official English token without sending.
+    let o = run(&mut e, "Tab");
+    let nv_idx = o.candidates.iter().position(|w| w == "NVIDIA").expect("NVIDIA in row");
+    let o = e.pick(nv_idx).unwrap().unwrap();
+    assert!(o.preedit == "所以NVIDIA" && o.commit.is_empty() && o.english_run_utf16_len == 0 && o.candidates.is_empty(), "{}", o.preedit);
+    // Passive reverted run still supports Esc Zhuyin replay and digits clear the row.
+    e.reset(ResetMode::Discard);
+    let o = run(&mut e, "s p e e");
+    assert!(o.selected.is_none() && o.candidates.contains(&"speed".to_string()), "direct revert `spee` lists speed: {:?}", o.candidates);
+    assert!(run(&mut e, "8").candidates.is_empty(), "a digit on a reverted run clears the row");
+    e.reset(ResetMode::Discard);
+    let o = run(&mut e, "n v i");
+    assert!(o.candidates.contains(&"NVIDIA".to_string()));
+    let esc = run(&mut e, "Esc");
+    assert!(esc.english_run_utf16_len == 0 && esc.candidates.is_empty(), "Esc still replays reverted run to Zhuyin: {:?}", esc.preedit);
+    // Reverted run with prediction off or cursor not at end has no row.
+    e.reset(ResetMode::Discard);
+    type_syls(&mut e, "ㄋㄧˇ ㄏㄠˇ");
+    assert!(run(&mut e, "Left n v i").candidates.is_empty(), "cursor not at end: no row on reverted run");
     e.reset(ResetMode::Discard);
     let mut p = plain();
     for x in [&mut e, &mut p] {
         x.set_prediction(false).unwrap();
     }
     assert!(same(&outputs(&mut e, "S-k e v i n _"), &outputs(&mut p, "S-k e v i n _")), "the row off: today's outputs");
+    e.reset(ResetMode::Discard);
+    assert!(run(&mut e, "n v i").candidates.is_empty(), "prediction off: no row on reverted run");
     for x in [&mut e, &mut p] {
+        x.reset(ResetMode::Discard);
         x.set_prediction(true).unwrap();
         x.set_ascii(true).unwrap();
     }

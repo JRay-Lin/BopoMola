@@ -28,6 +28,9 @@ pub const THETA: f64 = 3.0;
 pub const RHO: f64 = 7.0;
 /// `RHO` for a run that starts with `.` `/` `-` (a decimal point, a slash or a hyphen is a weaker start of a number: with `RHO` alone the hurried `. u 3` at a sentence start stayed `.以`).
 pub const RHO_SYM: f64 = 4.0;
+/// Penalty (log10) for absorbing a single stray duplicate digit key between two identical syllables (docs/spec/english-mixed.md §7.4, issue #382).
+/// Calibrated on the shipping bigram model + digits.tsv: catches rapid same-syllable rollovers (`哈+[8]c8_` 12.17, `哈哈+[8]c8_` 10.91, `來+[9]x96` 11.01, `看+[0]d04` 10.60, `買+[9]a93` 11.50, `嗨+[9]c9_` 15.70) while keeping rare same-syllable measure-word digits (`發+8發` 10.01, `家+8家` 9.83, `台+9台` 5.81, `年+0年` 5.59).
+pub const RHO_DUP: f64 = 10.5;
 /// Penalty (log10) for A5 compound-word continuation at `d == 0` on a closing column-reordered syllable (docs/spec/english-mixed.md §7.3).
 /// ponytail: unreachable today. The engine builds `CompCtx` only when B1 (`digit_reorder_zhuyin_first`) is on, where the penalty is zero, and no other caller passes one; kept for the A5 redesign (GitHub issue #387). The value came from a calibration when A5 was on by default.
 pub const RHO_COMP: f64 = 4.5;
@@ -570,6 +573,56 @@ impl DigitTable {
     /// Every word any successor layer can hold (all `W` words and all `P` words): what the word-reading cache is built for.
     pub fn all_words(&self) -> HashSet<&str> {
         self.rows(SEC_W).chain(self.rows(SEC_P_INNER)).map(|r| r.0).collect()
+    }
+
+    /// `all_words` partitioned across 8 shards so the transient set stays well below macOS's 2 MiB `Malloc Large` threshold.
+    pub(crate) fn all_words_sharded(&self) -> ShardedWords<'_> {
+        let mut out = ShardedWords::new();
+        for (w, _) in self.rows(SEC_W).chain(self.rows(SEC_P_INNER)) {
+            out.insert(w);
+        }
+        out
+    }
+}
+
+/// A set of borrowed `&str` partitioned across 8 `HashSet` shards to avoid >2 MiB single-table allocations.
+pub(crate) struct ShardedWords<'a> {
+    shards: [HashSet<&'a str>; 8],
+    len: usize,
+}
+
+impl<'a> ShardedWords<'a> {
+    pub(crate) fn new() -> ShardedWords<'a> {
+        ShardedWords { shards: std::array::from_fn(|_| HashSet::new()), len: 0 }
+    }
+
+    #[inline]
+    fn shard_of(w: &str) -> usize {
+        let h = w.bytes().fold(0x811c_9dc5u32, |a, b| (a ^ b as u32).wrapping_mul(0x0100_0193));
+        (h as usize) & 7
+    }
+
+    pub(crate) fn insert(&mut self, w: &'a str) -> bool {
+        if self.shards[Self::shard_of(w)].insert(w) {
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, w: &str) -> bool {
+        self.shards[Self::shard_of(w)].contains(w)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.shards.iter().flat_map(|s| s.iter().copied())
     }
 }
 
@@ -1407,6 +1460,24 @@ impl Scorer<'_> {
             }
             None => (Some(take), true, Some(s_z), None),
         }
+    }
+
+    /// Rejoin test for a single stray duplicate digit key between two identical syllables (docs/spec/english-mixed.md §7.4, issue #382):
+    /// `key` was emitted as a standalone digit token (`before` empty) right before a syllable that later typed `key` again in the same column,
+    /// and the completed syllable matches the syllable immediately before the digit token. Compares absorbing `key` (`lpZ(ctx, u) + THETA - rho_dup`)
+    /// against keeping `key` as a digit (`lpD(ctx, [key], true) + lpZ(digit_ctx, u)`).
+    pub fn late_dup_decision(&self, ctx: &str, key: char, pend_keys: &[char], closing: char, rho_dup: f64) -> (bool, Option<f64>, Option<f64>) {
+        let mut cols0: [Option<char>; 3] = [None; 3];
+        for &k in pend_keys {
+            if let Some((c, _)) = Layout::Standard.symbol_of(k) {
+                cols0[c] = Some(k);
+            }
+        }
+        let z_keys: Vec<char> = cols0.iter().flatten().copied().chain([closing]).collect();
+        let Some(u) = self.legal.tail_units(&z_keys) else { return (false, None, None) };
+        let s_z = self.lp_z(ctx, false, &u) + THETA - rho_dup;
+        let s_d = self.lp_d(ctx, &[key], true) + self.lp_z(ctx, true, &u);
+        (s_z > s_d, Some(s_z), Some(s_d))
     }
 
     /// The pick among scored splits (docs/spec/english-mixed.md §7.3). `final`: the key decides on the spot (a closing key, or a Zhuyin key

@@ -359,12 +359,13 @@ fn check_rd_to_lex(rd: U32View<'_>, base: &Lexicon, t: &SylTables) -> R<()> {
 /// syllables' character counts over the entries is returned for the buckets' check. O(N + W + V) but for the readings with several entries,
 /// whose words are sorted; the allocations are sized by the sections' lengths and the lexicon's word count.
 fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, lm: &Lm, t: &SylTables) -> R<u64> {
+    use crate::predict::PagedU32;
     use PredidxError as E;
     let (n_rd, n_words) = (rd.len(), base.core_word_count());
-    // The model's id of every word of the lexicon, by word number: one walk of the two sorted vocabularies (`Lm::word_ids`) instead of a
-    // search of the model's per entry. The same function of the word as `Lm::word_id`.
-    let wids = lm.word_ids((0..n_words as u32).map(|w| base.word_by_wix(w)));
-    let mut ends = vec![0u32; n_rd];
+    // The model's id of every word of the lexicon, by word number: one walk of the two sorted vocabularies (`Lm::word_ids_iter`) instead of a
+    // search of the model's per entry. Stored in 1 MiB pages (`PagedU32`) so transient startup allocations stay below macOS `Malloc Large`.
+    let wids = PagedU32::from_iter_len(n_words, lm.word_ids_iter((0..n_words as u32).map(|w| base.word_by_wix(w))));
+    let mut ends = PagedU32::new(n_rd, 0);
     let (mut first_total, mut prev) = (0u64, None::<Ent>);
     for e in ents.iter() {
         if e.rd as usize >= n_rd {
@@ -383,43 +384,49 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, lm: &Lm, t: &
         if prev.is_some_and(|p| ent_order(&p, &e) == Ordering::Greater) {
             return Err(E::EntOrder);
         }
-        if e.wid != wids[e.wix as usize] {
+        if e.wid != wids.get(e.wix as usize) {
             return Err(E::EntModelId);
         }
-        ends[e.rd as usize] += 1;
+        ends.add_assign(e.rd as usize, 1);
         first_total += t.first_chars(base, r).ok_or(E::RdSyllable)?.len() as u64;
         prev = Some(e);
     }
     drop(wids);
     // A counting sort of the words by reading: `ends[rd]` becomes where the group of `rd` starts, then (as it is filled) where it ends.
     let mut at = 0u32;
-    for c in ends.iter_mut() {
-        (*c, at) = (at, at + *c);
+    for i in 0..n_rd {
+        let c = ends.get(i);
+        ends.set(i, at);
+        at += c;
     }
-    let mut wixs = vec![0u32; ents.len()];
+    let mut wixs = PagedU32::new(ents.len(), 0);
     for e in ents.iter() {
-        wixs[ends[e.rd as usize] as usize] = e.wix;
-        ends[e.rd as usize] += 1;
+        let pos = ends.get(e.rd as usize);
+        wixs.set(pos as usize, e.wix);
+        ends.set(e.rd as usize, pos + 1);
     }
     // Per reading, the entries' words against the lexicon's rows of it, as multisets of the words themselves: a word number is its word
     // (`word_by_wix`, read in place) and `find_wix` is the inverse of that, so this is the multiset of `find_wix` of the rows without a search
     // per row. A row whose word has no number equals no entry's word.
     let (mut start, mut got, mut want) = (0usize, Vec::<&str>::new(), Vec::<&str>::new());
-    for (k, &end) in ends.iter().enumerate() {
-        let (group, rows) = (&wixs[start..end as usize], base.range(rd.at(k) as usize));
-        start = end as usize;
-        if group.len() != rows.len() {
+    for k in 0..n_rd {
+        let end = ends.get(k) as usize;
+        let rows = base.range(rd.at(k) as usize);
+        let glen = end - start;
+        if glen != rows.len() {
             return Err(E::EntWords);
         }
-        if let [one] = group {
-            if base.word_by_wix(*one) != base.entry(rows.start).0 {
+        if glen == 1 {
+            if base.word_by_wix(wixs.get(start)) != base.entry(rows.start).0 {
                 return Err(E::EntWords);
             }
+            start = end;
             continue;
         }
         (got.clear(), want.clear());
-        got.extend(group.iter().map(|&w| base.word_by_wix(w)));
+        got.extend((start..end).map(|i| base.word_by_wix(wixs.get(i))));
         want.extend(rows.map(|p| base.entry(p).0));
+        start = end;
         (got.sort_unstable(), want.sort_unstable());
         if got != want {
             return Err(E::EntWords);

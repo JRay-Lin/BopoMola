@@ -1,4 +1,4 @@
 format=shanjie-windows-update-v1
-version=1.2.0
-sha256_x64=3f210b8eae7292cb4f5766708429f11c65c1b335e01747b03f3a0df111155bd2
-ed25519=D7o/K6oYh+UrmjZpIG30Y1dTb/Gn9Nx5EstIQXb9PC4vsMCHxnqVipasLL8trqYLyCj++VoOXWaduKBpLEBcDw==
+version=1.2.1
+sha256_x64=8416d4a6eea009494297bde3a9b91d0cac1227211b9c5dcaecb882d5cb5a81e3
+ed25519=t4Z4ICYOipiEuuM84Q0s91dxmbfcgAXargu654HDQcGM3ZUfbKN5aYTvqbeciWIXMmFfs9HX6kqPm30gZvBzCA==

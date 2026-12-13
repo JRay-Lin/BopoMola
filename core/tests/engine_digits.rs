@@ -1866,3 +1866,56 @@ fn b1_d_ge_1_guard_and_mutation_killers() {
     let (_, commit) = screens(&mut e, "", "2 0 2 6 Enter");
     assert_eq!(commit, "2026");
 }
+
+/// Issue #382 (docs/spec/english-mixed.md §7.4): rapid same-syllable typing where a single stray duplicate digit-row
+/// final key lands before the next identical syllable (e.g. `哈` + `[8] c 8 _`, `來` + `[9] x 9 6`, `看` + `[0] d 0 4`)
+/// absorbs the stray digit when the reversal guard is on and `late_dup_decision` beats `RHO_DUP`.
+#[test]
+fn same_syllable_duplicate_late_digit_absorbed_issue_382() {
+    let mut e = app();
+    for (script, want) in [
+        ("c 8 _ 8 c 8 _", "哈哈"),
+        ("c 8 _ c 8 _ c 8 _ 8 c 8 _", "哈哈哈哈"),
+        ("c 8 _ 8 c 8 _ c 8 _ 8 c 8 _ c 8 _ 8 c 8 _ c 8 _", "哈哈哈哈哈哈哈"),
+        ("x 9 6 9 x 9 6", "來來"),
+        ("d 0 4 0 d 0 4", "看看"),
+        ("a 9 3 9 a 9 3", "買買"),
+        ("c 9 _ 9 c 9 _", "嗨嗨"),
+    ] {
+        let (pre, _) = screens(&mut e, "", script);
+        assert_eq!(pre.last().unwrap(), want, "same-syllable dup failed on {script}");
+    }
+}
+
+/// Issue #382 non-regression guards: different preceding syllable, multi-digit prefix, measure-word same-syllable
+/// digits below `RHO_DUP`, overwritten final column, and reversal guard OFF must all keep their digit tokens.
+#[test]
+fn same_syllable_duplicate_late_digit_guards() {
+    let mut e = app();
+    for (script, want) in [
+        // Different preceding syllable (including same final `ㄚ` / `ㄞ` / `ㄢ`)
+        ("w 8 _ 8 r u 8 _", "他8家"),
+        ("2 8 3 8 v u 8 4", "打8下"),
+        ("2 u 4 8 c 8 _", "第8哈"),
+        ("8 r u 8 _", "8家"),
+        ("8 v u 8 4", "8下"),
+        ("8 s u 0 6", "8年"),
+        // Multi-digit prefix (`before` non-empty)
+        ("c 8 _ 2 8 c 8 _", "哈28哈"),
+        // Same-syllable measure words whose margin stays below RHO_DUP (10.5)
+        ("z 8 _ 8 z 8 _", "發8發"),
+        ("r u 8 _ 8 r u 8 _", "家8家"),
+        ("w 9 6 9 w 9 6", "台9台"),
+        ("s u 0 6 0 s u 0 6", "年0年"),
+        // Column overwritten by a different key after the duplicate key (`8` -> `0`) clears `dup`
+        ("c 8 _ 8 c 8 0 3", "哈8喊"),
+    ] {
+        let (pre, _) = screens(&mut e, "", script);
+        assert_eq!(pre.last().unwrap(), want, "dup guard failed on {script}");
+    }
+
+    // Reversal guard OFF must preserve the digit even on `哈` + `[8] c 8 _`
+    e.set_english_reversal_guard(false).unwrap();
+    let (pre, _) = screens(&mut e, "", "c 8 _ 8 c 8 _");
+    assert_eq!(pre.last().unwrap(), "哈8哈");
+}

@@ -106,8 +106,15 @@ pub(crate) fn for_each_line(mut r: impl BufRead, mut on_line: impl FnMut(&str)) 
 /// The multi-character rows of `base` (the text of `mcbpmf-data.txt`, read line by line) with at least one character `keep` accepts, one per
 /// (reading, word) at its largest score, in first-occurrence order (the rows `Lexicon::parse_with` reads). The callers sum only over the
 /// characters they keep, so a row without one adds nothing; leaving it out keeps the load's transient memory to the few rows that count.
-fn multi_rows_reader(base: impl BufRead, keep: impl Fn(char) -> bool) -> std::io::Result<Vec<(String, String, f64)>> {
-    let (mut at, mut rows): (HashMap<(String, String), usize>, Vec<(String, String, f64)>) = (HashMap::new(), Vec::new());
+/// Sharding the lookup map (16 shards) and chunking the output rows (2048/chunk) keeps every transient allocation well below macOS's 2 MiB
+/// `Malloc Large` threshold while preserving exact first-occurrence order and `f64::max` semantics.
+fn multi_rows_reader(base: impl BufRead, keep: impl Fn(char) -> bool) -> std::io::Result<impl Iterator<Item = (Box<str>, Box<str>, f64)>> {
+    const SHARDS: usize = 16;
+    const CHUNK: usize = 2048;
+    let mut at: [HashMap<Box<str>, usize>; SHARDS] = std::array::from_fn(|_| HashMap::new());
+    let mut chunks: Vec<Vec<(Box<str>, Box<str>, f64)>> = Vec::new();
+    let mut count = 0usize;
+    let mut key_buf = String::new();
     for_each_line(base, |l| {
         if l.starts_with(['#', '_']) {
             return;
@@ -119,16 +126,29 @@ fn multi_rows_reader(base: impl BufRead, keep: impl Fn(char) -> bool) -> std::io
             return;
         }
         let Ok(score) = score.parse::<f64>() else { return };
-        let key = (reading.to_string(), word.to_string());
-        match at.get(&key) {
-            Some(&i) => rows[i].2 = rows[i].2.max(score),
+        // `reading` and `word` come from `split_whitespace`, so neither can contain `'\t'`.
+        key_buf.clear();
+        key_buf.push_str(reading);
+        key_buf.push('\t');
+        key_buf.push_str(word);
+        let h = key_buf.bytes().fold(0x811c_9dc5u32, |a, b| (a ^ b as u32).wrapping_mul(0x0100_0193));
+        let shard = &mut at[(h as usize) & (SHARDS - 1)];
+        match shard.get(key_buf.as_str()) {
+            Some(&idx) => {
+                let row = &mut chunks[idx / CHUNK][idx % CHUNK];
+                row.2 = row.2.max(score);
+            }
             None => {
-                rows.push((key.0.clone(), key.1.clone(), score));
-                at.insert(key, rows.len() - 1);
+                if chunks.last().is_none_or(|c| c.len() == CHUNK) {
+                    chunks.push(Vec::with_capacity(CHUNK));
+                }
+                chunks.last_mut().unwrap().push((Box::from(reading), Box::from(word), score));
+                shard.insert(Box::from(key_buf.as_str()), count);
+                count += 1;
             }
         }
     })?;
-    Ok(rows)
+    Ok(chunks.into_iter().flatten())
 }
 
 /// The pairs of an exemption list (`ReadingDecode::with_exempt`); `Err` names the first bad line. `Engine::new_shared` calls it alone when it
@@ -695,5 +715,44 @@ mod tests {
         assert!(rd.logp(&lex, "c", "甲").unwrap() < -7.9);
         close(rd.logp(&lex, "b", "甲").unwrap(), 0.0);
         close(rd.logp(&lex, "a", "甲").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn multi_rows_reader_sharded_chunked_preserves_order_and_max() {
+        let mut text = String::new();
+        let mut expected: Vec<(String, String, f64)> = Vec::new();
+        let mut at: HashMap<(String, String), usize> = HashMap::new();
+        // > 2 * CHUNK (4096) rows crossing both chunk and shard boundaries, with duplicate updates.
+        for i in 0..5000usize {
+            let r = format!("s{i}-b");
+            let w = format!("甲{}", char::from_u32(0x4E00 + (i % 1000) as u32).unwrap());
+            let s = -((i % 97) as f64) * 0.1 - 1.0;
+            text.push_str(&format!("{r} {w} {s}\n"));
+            match at.get(&(r.clone(), w.clone())) {
+                Some(&idx) => expected[idx].2 = expected[idx].2.max(s),
+                None => {
+                    at.insert((r.clone(), w.clone()), expected.len());
+                    expected.push((r, w, s));
+                }
+            }
+            if i % 17 == 0 {
+                let r_dup = format!("s{}-b", i / 2);
+                let w_dup = format!("甲{}", char::from_u32(0x4E00 + ((i / 2) % 1000) as u32).unwrap());
+                let s_dup = if i % 34 == 0 { -0.25 } else { -99.0 };
+                text.push_str(&format!("{r_dup} {w_dup} {s_dup}\n"));
+                let idx = at[&(r_dup, w_dup)];
+                expected[idx].2 = expected[idx].2.max(s_dup);
+            }
+        }
+        let got: Vec<(String, String, f64)> = multi_rows_reader(text.as_bytes(), |c| c == '甲')
+            .unwrap()
+            .map(|(r, w, s)| (r.into_string(), w.into_string(), s))
+            .collect();
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(&expected) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1, b.1);
+            assert_eq!(a.2.to_bits(), b.2.to_bits());
+        }
     }
 }

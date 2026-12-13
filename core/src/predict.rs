@@ -13,6 +13,67 @@ use std::cmp::Ordering;
 
 const TONES: [char; 4] = ['ˊ', 'ˇ', 'ˋ', '˙'];
 
+/// Fixed-page `u32` array (262,144 elements = 1.00 MiB per page, exact-sized tail page) so transient
+/// startup scratch buffers never cross macOS's 2 MiB `Malloc Large` threshold.
+pub(crate) struct PagedU32 {
+    pages: Vec<Box<[u32]>>,
+    #[cfg(test)]
+    len: usize,
+}
+
+impl PagedU32 {
+    pub(crate) const PAGE_SHIFT: usize = 18;
+    pub(crate) const PAGE_LEN: usize = 1 << Self::PAGE_SHIFT;
+    const PAGE_MASK: usize = Self::PAGE_LEN - 1;
+
+    pub(crate) fn new(len: usize, fill: u32) -> PagedU32 {
+        let mut pages = Vec::with_capacity(len.div_ceil(Self::PAGE_LEN));
+        let mut rem = len;
+        while rem > 0 {
+            let n = rem.min(Self::PAGE_LEN);
+            pages.push(vec![fill; n].into_boxed_slice());
+            rem -= n;
+        }
+        PagedU32 { pages, #[cfg(test)] len }
+    }
+
+    pub(crate) fn from_iter_len(len: usize, mut iter: impl Iterator<Item = u32>) -> PagedU32 {
+        let mut pages = Vec::with_capacity(len.div_ceil(Self::PAGE_LEN));
+        let mut rem = len;
+        while rem > 0 {
+            let n = rem.min(Self::PAGE_LEN);
+            let mut page = Vec::with_capacity(n);
+            for _ in 0..n {
+                page.push(iter.next().expect("PagedU32 iterator shorter than len"));
+            }
+            pages.push(page.into_boxed_slice());
+            rem -= n;
+        }
+        debug_assert!(iter.next().is_none(), "PagedU32 iterator longer than len");
+        PagedU32 { pages, #[cfg(test)] len }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> u32 {
+        self.pages[i >> Self::PAGE_SHIFT][i & Self::PAGE_MASK]
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, i: usize, v: u32) {
+        self.pages[i >> Self::PAGE_SHIFT][i & Self::PAGE_MASK] = v;
+    }
+
+    #[inline]
+    pub(crate) fn add_assign(&mut self, i: usize, d: u32) {
+        self.pages[i >> Self::PAGE_SHIFT][i & Self::PAGE_MASK] += d;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// One typed syllable slot: zhuyin characters, whether a tone key closed it, and that tone (None: first tone).
 #[derive(Clone, PartialEq)]
 pub struct Unit {
@@ -1132,26 +1193,28 @@ impl LpzCore {
         let parent: Vec<u32> = keys.iter().map(|k| if k.len() > 1 { ids.get(&k[..k.len() - 1]).copied().unwrap_or(NO_ENT) } else { NO_ENT }).collect();
         let depth: Vec<u16> = keys.iter().map(|k| k.len() as u16).collect();
         // The number of an entry's full first syllable (without tone): every prefix of it is a key of `by_prefix`.
-        let syl_leaf: Vec<u32> = syls.iter().map(|y| y.as_ref().and_then(|y| ids.get(&y.chars)).copied().unwrap_or(NO_ENT)).collect();
-        let leaf_of: Vec<u32> = ents
+        // `keys.len() < 0x7FFF` above guarantees every valid leaf id fits in `u16` (halving `leaf_of` to ~1.08 MiB < 2 MiB).
+        const NO_LEAF: u16 = u16::MAX;
+        let syl_leaf: Vec<u16> = syls.iter().map(|y| y.as_ref().and_then(|y| ids.get(&y.chars)).map_or(NO_LEAF, |&i| i as u16)).collect();
+        let leaf_of: Vec<u16> = ents
             .iter()
-            .map(|e| base.reading_syl_ids(rd_to_lex.at(e.rd as usize) as usize).first().map_or(NO_ENT, |s| syl_leaf[s as usize]))
+            .map(|e| base.reading_syl_ids(rd_to_lex.at(e.rd as usize) as usize).first().map_or(NO_LEAF, |s| syl_leaf[s as usize]))
             .collect();
-        if leaf_of.contains(&NO_ENT) {
+        if leaf_of.contains(&NO_LEAF) {
             return LpzCore::default();
         }
-        // By word.
+        // By word (`last` is transient and paged at 1 MiB/page so dropping it leaves no `Malloc Large (empty)`).
         let nw = ents.iter().map(|e| e.wix as usize + 1).max().unwrap_or(0);
-        let (mut first_by_wix, mut last) = (vec![NO_ENT; nw], vec![NO_ENT; nw]);
+        let (mut first_by_wix, mut last) = (vec![NO_ENT; nw], PagedU32::new(nw, NO_ENT));
         let mut chain: Vec<(u32, u32)> = Vec::new();
         for (pos, e) in ents.iter().enumerate() {
             let w = e.wix as usize;
             if first_by_wix[w] == NO_ENT {
                 first_by_wix[w] = pos as u32;
             } else {
-                chain.push((last[w], pos as u32));
+                chain.push((last.get(w), pos as u32));
             }
-            last[w] = pos as u32;
+            last.set(w, pos as u32);
         }
         drop(last);
         chain.sort_unstable_by_key(|c| c.0);
@@ -1161,7 +1224,7 @@ impl LpzCore {
         for (pos, e) in ents.iter().enumerate().filter(|(_, e)| e.wid != u32::MAX) {
             let w = e.wid as usize;
             if leaf_by_wid[w] == LEAF_NONE {
-                (leaf_by_wid[w], pos_by_wid[w]) = (leaf_of[pos] as u16, pos as u32);
+                (leaf_by_wid[w], pos_by_wid[w]) = (leaf_of[pos], pos as u32);
             } else {
                 leaf_by_wid[w] |= LEAF_MULTI;
             }
@@ -1174,11 +1237,11 @@ impl LpzCore {
         let mut dense: Vec<Vec<f64>> = (0..np).map(|_| vec![0.0; slots]).collect();
         let (mut anc, mut earlier) = (Vec::new(), Vec::new());
         for (pos, e) in ents.iter().enumerate() {
-            let leaf = leaf_of[pos];
+            let leaf = u32::from(leaf_of[pos]);
             earlier.clear();
             let mut q = me.first_by_wix[e.wix as usize];
             while q != pos as u32 {
-                earlier.push(leaf_of[q as usize]);
+                earlier.push(u32::from(leaf_of[q as usize]));
                 q = me.next(q).expect("an entry after the first of its word is on the chain");
             }
             anc.clear();
@@ -1795,13 +1858,23 @@ impl Index {
     /// `digit_words`, with the core part's answer kept on the shared core part per word set (its size and an order-free hash of its words), so
     /// an index that differs only in its layer scans the layer's entries alone.
     pub fn digit_words_shared(&self, words: &HashSet<&str>) -> DigitWords {
+        self.digit_words_shared_with(words.len(), words.iter().copied(), |w| words.contains(w))
+    }
+
+    /// `digit_words_shared` for a sharded word set: computes the exact same order-free cache key as `digit_words_shared`.
+    pub(crate) fn digit_words_shared_sharded(&self, words: &crate::digits::ShardedWords<'_>) -> DigitWords {
+        self.digit_words_shared_with(words.len(), words.iter(), |w| words.contains(w))
+    }
+
+    fn digit_words_shared_with<'a>(&self, len: usize, iter: impl Iterator<Item = &'a str>, contains: impl Fn(&str) -> bool) -> DigitWords {
         use std::hash::{Hash, Hasher};
-        let mix = words.iter().fold((0u64, 0u64), |(x, sum), w| {
+        let mix = iter.fold((0u64, 0u64), |(x, sum), w| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             w.hash(&mut h);
-            (x ^ h.finish(), sum.wrapping_add(h.finish()))
+            let v = h.finish();
+            (x ^ v, sum.wrapping_add(v))
         });
-        let key = (words.len(), mix.0, mix.1);
+        let key = (len, mix.0, mix.1);
         let cpart = &self.core;
         let core = {
             let mut cache = self.core.words.lock().unwrap();
@@ -1811,7 +1884,7 @@ impl Index {
                     let mut m: HashMap<String, DigitWord> = HashMap::new();
                     for e in cpart.ents.iter() {
                         let (e, w) = (&e, cpart.word(&e));
-                        if words.contains(w) && !m.contains_key(w) {
+                        if contains(w) && !m.contains_key(w) {
                             // The core part's own key and reading (no layer in sight).
                             let reading = cpart.syl_ids(e).iter().map(|s| cpart.base.syllables()[s as usize].clone()).collect();
                             m.insert(w.to_string(), DigitWord { lp: e.lp, rk: (e.rd as u64) << 32 | u32::MAX as u64, wlen: e.wlen, wid: (e.wid != u32::MAX).then_some(e.wid), reading, wix: e.wix });
@@ -1831,7 +1904,7 @@ impl Index {
             let mut again: HashMap<&str, DigitWord> = HashMap::new();
             for &e in &l.ents {
                 let (h, w) = (Hit(e, true), self.hword(Hit(e, true)));
-                if !words.contains(w) || layer.contains_key(w) || again.contains_key(w) {
+                if !contains(w) || layer.contains_key(w) || again.contains_key(w) {
                     continue;
                 }
                 let mine = self.digit_word(h);
@@ -2101,5 +2174,56 @@ mod tests {
         assert_eq!(ia.probe_first_bucket_len(&u), n, "one text");
         assert_eq!(ib.probe_first_bucket_len(&u), n, "layered: the core's replaced entries out, the layer's in");
         assert!(compat_words(ib, &u).len() <= ib.probe_first_bucket_len(&u));
+    }
+
+    #[test]
+    fn paged_u32_cross_page_boundaries() {
+        let p = PagedU32::PAGE_LEN;
+        for len in [0, 1, p - 1, p, p + 1, 2 * p + 7] {
+            let mut a = PagedU32::new(len, 42);
+            assert_eq!(a.len(), len);
+            let mut idxs: Vec<usize> = [0, 1, p.saturating_sub(1), p, p + 1, len.saturating_sub(1)]
+                .into_iter()
+                .filter(|&i| i < len)
+                .collect();
+            idxs.sort_unstable();
+            idxs.dedup();
+            for &i in &idxs {
+                assert_eq!(a.get(i), 42);
+                a.set(i, i as u32);
+                a.add_assign(i, 7);
+                assert_eq!(a.get(i), i as u32 + 7);
+            }
+            let b = PagedU32::from_iter_len(len, (0..len as u32).map(|x| x.wrapping_mul(3).wrapping_add(1)));
+            assert_eq!(b.len(), len);
+            for &i in &idxs {
+                assert_eq!(b.get(i), (i as u32).wrapping_mul(3).wrapping_add(1));
+            }
+        }
+    }
+
+    #[test]
+    fn digit_words_shared_sharded_matches_hashset_and_shares_cache() {
+        let lm = lm();
+        let (base, pack) = ("ㄅㄚ 八 -3\nㄅㄚˊ 八 -3.5\nㄅㄚˊ 拔 -3\nㄇㄚ 媽 -3\n", "ㄅㄚ\t㐀\t-4\tacg\n");
+        let core = Arc::new(Lexicon::parse(base).unwrap());
+        let layered = Arc::new(core.with_layer(pack).unwrap());
+        let cap = CappedLexicon::with_packs(layered, pack, "", &lm, None).unwrap();
+        let idx = cap.predict_index(&lm);
+        let list = ["八", "拔", "媽", "㐀", "無", "八"];
+        let set: HashSet<&str> = list.iter().copied().collect();
+        let mut sharded = crate::digits::ShardedWords::new();
+        for w in list {
+            sharded.insert(w);
+        }
+        assert_eq!(sharded.len(), set.len());
+        for w in ["八", "拔", "媽", "㐀", "無", "他"] {
+            assert_eq!(sharded.contains(w), set.contains(w));
+        }
+        let ws = idx.digit_words_shared_sharded(&sharded);
+        assert_eq!(idx.core.words.lock().unwrap().len(), 1);
+        let wh = idx.digit_words_shared(&set);
+        assert_eq!(idx.core.words.lock().unwrap().len(), 1, "sharded and HashSet share the exact same cache key");
+        assert_eq!(ws.rows(), wh.rows());
     }
 }

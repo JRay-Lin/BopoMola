@@ -57,6 +57,18 @@ class ManualRefill(unittest.TestCase):
         with self.assertRaises(SystemExit):     # in a pack, a name layer or the overlay: taken but not refill
             manual("甲乙\tㄐㄧㄚˇ ㄧˋ\tx\n", taken={"甲乙"}, fixed=self.BASE)
 
+    def test_single_char_base_refill_keeps_base_score_without_manual_bonus(self):
+        # docs/spec/lexicon-and-packs.md §2.9: a 1-char reading refill is allowed only for a base char (in refill) and takes refill[w] with no MANUAL_BONUS
+        fixed = {("ㄐㄧㄚˇ", "甲"): -7.90389321}
+        self.assertEqual(manual("甲\tㄧˇ\tx\n", taken={"甲"}, refill={"甲": -7.90389321}, fixed=fixed),
+                         ["ㄧˇ\t甲\t-7.90389321\tmanual\n"])
+        with self.assertRaises(SystemExit):     # a 1-char word absent from refill (not a base char) is refused
+            manual("乙\tㄧˇ\tx\n", taken={"甲"}, refill={"甲": -7.90389321}, fixed=fixed)
+        with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: '甲' already has the reading ㄐㄧㄚˇ"):
+            manual("甲\tㄐㄧㄚˇ\tx\n", taken={"甲"}, refill={"甲": -7.90389321}, fixed=fixed)
+        with self.assertRaises(SystemExit):     # slang never takes a 1-char refill
+            manual("甲\tㄧˇ\tx\n", taken={"甲"}, tag="slang", refill={"甲": -7.90389321}, fixed=fixed)
+
     def test_slang_never_takes_a_base_word(self):
         with tempfile.TemporaryDirectory() as d:
             m, sl = os.path.join(d, "m.tsv"), os.path.join(d, "s.tsv")

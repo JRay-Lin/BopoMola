@@ -6,6 +6,7 @@ pub mod chat_apps;
 pub mod config;
 pub mod keys;
 pub mod privacy;
+pub mod reload_plan;
 pub mod restart;
 pub mod restartlog;
 pub mod startup;
