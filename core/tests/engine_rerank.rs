@@ -182,7 +182,7 @@ fn apply_shows_the_models_choice() {
     assert!(e.key(k(KeyKind::Enter)).unwrap().commit == x.surfaces[x.pick], "Enter sends what is shown");
 }
 
-/// docs/spec/keys-and-composition.md §4.1.3: commit mode's Space at the end sends what is shown, as Enter does: the applied rerank, with no decode again
+/// docs/spec/keys-and-composition.md §4.1.4: commit mode's Space at the end sends what is shown, as Enter does: the applied rerank, with no decode again
 /// and no rerank job left, then one space.
 #[test]
 fn space_in_commit_mode_sends_the_applied_rerank_as_enter_does() {

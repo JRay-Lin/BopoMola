@@ -71,10 +71,32 @@ final class KeyMapTests: XCTestCase {
     }
 
     func testKeysOutsideTheTablesAreNotTranslated() {
-        for code in [kVK_ANSI_Keypad0, kVK_ANSI_Keypad5, kVK_ANSI_KeypadPlus, kVK_ANSI_KeypadDecimal,
-                     kVK_F1, kVK_F12, kVK_PageUp, kVK_PageDown, kVK_Help, kVK_ISO_Section, kVK_JIS_Yen] {
+        for code in [kVK_F1, kVK_F12, kVK_PageUp, kVK_PageDown, kVK_Help, kVK_ISO_Section, kVK_JIS_Yen] {
             XCTAssertNil(KeyMap.translate(keyCode: UInt16(code), flags: []))
         }
+    }
+
+    func testKeypadCharactersTranslateToKindKeypad() {
+        let expected: [(Int, Character)] = [
+            (kVK_ANSI_Keypad0, "0"), (kVK_ANSI_Keypad1, "1"), (kVK_ANSI_Keypad2, "2"),
+            (kVK_ANSI_Keypad3, "3"), (kVK_ANSI_Keypad4, "4"), (kVK_ANSI_Keypad5, "5"),
+            (kVK_ANSI_Keypad6, "6"), (kVK_ANSI_Keypad7, "7"), (kVK_ANSI_Keypad8, "8"),
+            (kVK_ANSI_Keypad9, "9"), (kVK_ANSI_KeypadDecimal, "."), (kVK_ANSI_KeypadMultiply, "*"),
+            (kVK_ANSI_KeypadPlus, "+"), (kVK_ANSI_KeypadDivide, "/"), (kVK_ANSI_KeypadMinus, "-"),
+            (kVK_ANSI_KeypadEquals, "="),
+        ]
+        XCTAssertEqual(KeyMap.keypadChars.count, expected.count)
+        for (code, ch) in expected {
+            let k = KeyMap.translate(keyCode: UInt16(code), flags: [])
+            XCTAssertEqual(k?.kind, KeyMap.keypad, "keyCode \(code)")
+            XCTAssertEqual(k?.ch, ch.unicodeScalars.first?.value, "keyCode \(code)")
+            XCTAssertEqual(k?.modifiers, 0, "keyCode \(code)")
+            let shifted = KeyMap.translate(keyCode: UInt16(code), flags: .shift)
+            XCTAssertEqual(shifted?.kind, KeyMap.keypad)
+            XCTAssertEqual(shifted?.modifiers, 1)
+        }
+        // Keypad Enter remains KeyMap.enter, not keypad.
+        XCTAssertEqual(KeyMap.translate(keyCode: UInt16(kVK_ANSI_KeypadEnter), flags: [])?.kind, KeyMap.enter)
     }
 
     /// Both layouts: every one of the 37 symbol keys and 5 tone keys, typed through the shell into

@@ -1,4 +1,4 @@
-//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.3): what a plain Space does on a composition, in every key scheme, Zhuyin layouts
+//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition, in every key scheme, Zhuyin layouts
 //! only. 0 the rules as they are, 1 commit and a space at the end (a space unit elsewhere), 2 a space unit at the cursor. Output has no Debug:
 //! compare with `assert!(a == b)`.
 use core::engine::*;
@@ -308,7 +308,7 @@ fn spaces_across_the_cap_are_neither_lost_nor_doubled() {
     }
 }
 
-/// §4.1.3: Space that turns an unfinished syllable's keys into English (the revert (c) of english-mixed.md §3.4; with raw preedit on this is
+/// §4.1.4: Space that turns an unfinished syllable's keys into English (the revert (c) of english-mixed.md §3.4; with raw preedit on this is
 /// how a typed English word usually ends) types the space in the same press under 1 and 2; one the keys close into Chinese is still tone 1.
 #[test]
 fn space_that_turns_keys_into_english_also_types_the_space() {

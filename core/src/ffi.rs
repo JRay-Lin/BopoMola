@@ -141,7 +141,17 @@ unsafe fn clear_out<T>(out: *mut *mut T) -> bool {
 
 fn to_key(k: ShanjieKey) -> Option<Key> {
     let kind = KeyKind::from_code(k.kind)?;
-    let ch = if kind == KeyKind::Char { char::from_u32(k.ch)? } else { '\0' };
+    let ch = match kind {
+        KeyKind::Char => char::from_u32(k.ch)?,
+        KeyKind::Keypad => {
+            let c = char::from_u32(k.ch)?;
+            if !matches!(c, '0'..='9' | '.' | '+' | '-' | '*' | '/' | '=') {
+                return None;
+            }
+            c
+        }
+        _ => '\0',
+    };
     Some(Key { kind, ch, modifiers: k.modifiers })
 }
 
@@ -913,7 +923,7 @@ pub unsafe extern "C" fn shanjie_engine_set_ctrl_punct(
     rc
 }
 
-/// docs/spec/keys-and-composition.md §4.1.3: what a plain Space does on a composition, in every key scheme (default 0): 0 the rules as they are, 1 at the end
+/// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition, in every key scheme (default 0): 0 the rules as they are, 1 at the end
 /// commit the composition and a space, 2 a space unit at the cursor. Nothing shown changes; the snapshot equals the output before the call. Any value
 /// above 2 changes nothing and returns 2.
 ///
@@ -2781,10 +2791,17 @@ mod tests {
         o = sentinel();
         assert!(unsafe { shanjie_engine_key(e, key(ESC, '\0'), ptr::null_mut()) } == 1, "key out NULL");
         assert!(unsafe { shanjie_engine_key(ptr::null_mut(), key(ESC, '\0'), &mut o) } == 1 && o.is_null(), "key engine NULL");
-        for (kind, ch) in [(0, 0x61), (16, 0x61), (CHAR, 0xD800), (CHAR, 0x110000)] {
+        for (kind, ch) in [(0, 0x61), (17, 0x61), (16, 0), (16, 0x61), (16, 0xD800), (16, 0x110000), (CHAR, 0xD800), (CHAR, 0x110000)] {
             o = sentinel();
             let k = ShanjieKey { kind, ch, modifiers: 0 };
             assert!(unsafe { shanjie_engine_key(e, k, &mut o) } == 2 && o.is_null(), "key invalid");
+        }
+        // Valid KEYPAD (kind 16) on empty composition passes through (rc 0, handled 0).
+        for c in ['0', '1', '9', '.', '+', '-', '*', '/', '='] {
+            o = sentinel();
+            let k = ShanjieKey { kind: 16, ch: c as u32, modifiers: 0 };
+            assert!(unsafe { shanjie_engine_key(e, k, &mut o) } == 0 && !o.is_null() && unsafe { (*o).handled == 0 }, "keypad empty passthrough");
+            unsafe { shanjie_output_free(o) };
         }
         // `ch` is ignored for non-CHAR kinds.
         assert!(send(e, ShanjieKey { kind: ESC, ch: 0xD800, modifiers: 0 }).0 == 0, "non-CHAR ch ignored");
@@ -3045,13 +3062,15 @@ mod tests {
         assert!(unsafe { (*o).handled == 1 && (*o).candidate_vertical == 0 } && snap.0.is_empty() && snap.1 == -1);
         unsafe { shanjie_output_free(o) };
 
-        // Kinds 14 / 15 are accepted (not code 2); 16 is not. With no vertical window they are not handled.
+        // Kinds 14 / 15 / 16 are accepted (not code 2); 17 is not. With no vertical window 14/15 are not handled.
         for kind in [PAGE_UP, PAGE_DOWN] {
             let r = vkey(e, key(kind, '\0'));
             assert!(r.0 == 0 && r.1 == 0, "no window: accepted, not handled");
         }
         o = sentinel();
-        assert!(unsafe { shanjie_engine_key(e, key(16, '\0'), &mut o) } == 2 && o.is_null(), "kind 16");
+        assert!(unsafe { shanjie_engine_key(e, key(17, '\0'), &mut o) } == 2 && o.is_null(), "kind 17");
+        o = sentinel();
+        assert!(unsafe { shanjie_engine_key(e, key(16, '\0'), &mut o) } == 2 && o.is_null(), "kind 16 invalid ch");
 
         // Vertical window: nine rows, columns 0, candidate_vertical 1; Down moves, Page Down turns by nine.
         let v = vkey(e, key(SPACE, '\0'));

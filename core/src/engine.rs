@@ -922,19 +922,21 @@ pub enum KeyKind {
     /// only then. Anywhere else they pass through and change nothing.
     PageUp,
     PageDown,
+    /// Right-hand numeric keypad character key (`0`-`9`, `.`, `+`, `-`, `*`, `/`, `=`; `NUMPAD-1`).
+    Keypad,
 }
 
 impl KeyKind {
-    /// ABI code (1..=15) to kind.
+    /// ABI code (1..=16) to kind.
     pub fn from_code(code: u32) -> Option<KeyKind> {
         use KeyKind::*;
-        [Char, Space, Enter, Backspace, Delete, Esc, Left, Right, Up, Down, Home, End, Tab, PageUp, PageDown]
+        [Char, Space, Enter, Backspace, Delete, Esc, Left, Right, Up, Down, Home, End, Tab, PageUp, PageDown, Keypad]
             .get((code as usize).checked_sub(1)?)
             .copied()
     }
 }
 
-/// Key event. `ch` is the keycap character without Shift; ignored unless `kind` is `Char`.
+/// Key event. `ch` is the keycap character without Shift for `Char`, or the keypad character for `Keypad`; ignored for other kinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub kind: KeyKind,
@@ -948,6 +950,9 @@ impl Key {
     }
     pub fn ch(ch: char, modifiers: u32) -> Key {
         Key { kind: KeyKind::Char, ch, modifiers }
+    }
+    pub fn keypad(ch: char, modifiers: u32) -> Key {
+        Key { kind: KeyKind::Keypad, ch, modifiers }
     }
 }
 
@@ -1507,10 +1512,10 @@ pub struct Engine {
     /// docs/spec/keys-and-composition.md §4.1.1: under key scheme 0, rule 1m's 11 `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` keys put their full-width
     /// mark in as they do under key scheme 1 (default off; `set_ctrl_punct`). Key scheme 1 always takes them.
     ctrl_punct: bool,
-    /// docs/spec/keys-and-composition.md §4.1.3: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
+    /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
     /// every key scheme, the Zhuyin layouts (`set_space_behavior`).
     space_behavior: u8,
-    /// docs/spec/keys-and-composition.md §4.1.3: set while the digit layer sends its Space on (the original rules handle that Space).
+    /// docs/spec/keys-and-composition.md §4.1.4: set while the digit layer sends its Space on (the original rules handle that Space).
     space_hold: bool,
     /// Set when `put_english` puts an English token in: tells `finish_syllable_then_pref_space` the close made English, even when the cap committed it.
     space_english: bool,
@@ -5351,7 +5356,7 @@ impl Engine {
                 Ok(self.view(true, commit))
             }
             KeyKind::Space => {
-                // docs/spec/keys-and-composition.md §4.1.3: with the Space preference set, one press ends the run and types the space (or commits).
+                // docs/spec/keys-and-composition.md §4.1.4: with the Space preference set, one press ends the run and types the space (or commits).
                 if m == 0 {
                     if let Some(r) = self.pref_space_after_run() {
                         return r;
@@ -7615,13 +7620,14 @@ impl Engine {
     fn dispatch_flypy_run(&mut self, k: Key, ms: bool, ctrl_bs: bool, old_pred: Vec<Pred>) -> Result<Output, EngineError> {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         if is_char && (m == 0 || m == MOD_SHIFT) && k.ch.is_ascii_alphabetic() {
             let c = if m == MOD_SHIFT { k.ch.to_ascii_uppercase() } else { k.ch.to_ascii_lowercase() };
             self.flypy_run_push(c);
             self.pred_dirty = true;
             return self.handled();
         }
-        if is_char && m == 0 && (k.ch.is_ascii_digit() || k.ch == '-') {
+        if (is_char || is_keypad) && m == 0 && (k.ch.is_ascii_digit() || k.ch == '-') {
             self.flypy_run_push(k.ch);
             self.pred_dirty = true;
             return self.handled();
@@ -7682,9 +7688,21 @@ impl Engine {
                 Ok(self.view(m & MOD_SHIFT == 0, commit))
             }
             _ => {
-                let punct = self
-                    .flypy_punct(k.ch, m, ms, ctrl_bs)
-                    .or_else(|| if ms { self.ms_punct_of(k.ch, m, is_char) } else { None });
+                if is_keypad && m == 0 {
+                    let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+                    self.flypy_end_run();
+                    let mut commit = self.flypy.confirmed_text();
+                    commit.push(p);
+                    self.learn_flypy_commit();
+                    self.clear_all();
+                    return Ok(self.view(true, commit));
+                }
+                let punct = if is_char {
+                    self.flypy_punct(k.ch, m, ms, ctrl_bs)
+                        .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+                } else {
+                    None
+                };
                 if let Some(p) = punct {
                     self.flypy_end_run();
                     let mut commit = self.flypy.confirmed_text();
@@ -7731,6 +7749,7 @@ impl Engine {
     fn dispatch_flypy(&mut self, k: Key) -> Result<Output, EngineError> {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         let ms = self.cands.as_ref().map_or(self.key_scheme == 1, |c| c.ms);
 
         // PageUp / PageDown work when a vertical candidate window is open without modifiers.
@@ -7842,15 +7861,44 @@ impl Engine {
                 self.flypy_run_push(k.ch);
                 return self.handled();
             }
+            if is_keypad {
+                if m == 0 && !self.flypy.is_empty() {
+                    self.cands = None;
+                    self.clear_pred();
+                    if self.flypy.en_run.is_empty() && !self.flypy.raw_buf.is_empty() {
+                        let trailing = self.flypy_confirm_decoded_and_take_trailing();
+                        if self.english {
+                            for ch in trailing.chars() {
+                                self.flypy_run_push(ch);
+                            }
+                        }
+                    }
+                    if !matches!(k.ch, '0'..='9' | '.' | '/' | '-') {
+                        if !self.flypy.en_run.is_empty() {
+                            self.flypy_end_run();
+                        }
+                        self.flypy.confirmed.push(FlypyConfirmed::ascii_symbol(k.ch.to_string()));
+                        return self.handled();
+                    }
+                    self.flypy_run_push(k.ch);
+                    return self.handled();
+                }
+                if m == MOD_SHIFT {
+                    if self.cands.is_some() || !self.flypy.is_empty() {
+                        return self.handled();
+                    }
+                    return self.passthrough(String::new());
+                }
+            }
         }
 
         // Entered prediction row on an open Shift English run.
         let was_pred_entered = self.pred_sel.is_some();
         if let Some(sel) = self.pred_sel {
             let len = self.pred.len();
-            let digit = (is_char && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+            let digit = ((is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     if d < len {
                         return self.choose_pred(d);
                     }
@@ -7899,9 +7947,11 @@ impl Engine {
                 self.pred_dirty = true;
                 return self.handled();
             }
-            if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
-                self.clear_left();
-                return Ok(self.view(true, p.to_string()));
+            if is_char {
+                if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
+                    self.clear_left();
+                    return Ok(self.view(true, p.to_string()));
+                }
             }
             return self.passthrough(String::new());
         }
@@ -7941,8 +7991,8 @@ impl Engine {
             }
         }
 
-        // 2. Digit 1..=9 picks corresponding item on current candidate page (or eats out-of-range).
-        if is_char && m == 0 && ('1'..='9').contains(&k.ch) {
+        // 2. Digit 1..=9 (main-row or keypad) picks corresponding item on current candidate page (or eats out-of-range).
+        if (is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch) {
             let d = k.ch as usize - '1' as usize;
             if let Some(c) = &self.cands {
                 let (first, n) = c.window();
@@ -7959,6 +8009,15 @@ impl Engine {
                 }
             }
             return self.handled();
+        }
+        // 2b. Remaining unmodified keypad keys (`0`, `.`, `+`, `-`, `*`, `/`, `=`) commit best Chinese + literal char atomically.
+        if is_keypad && m == 0 {
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let mut commit = self.shown().0;
+            commit.push(p);
+            self.learn_flypy_commit();
+            self.clear_all();
+            return Ok(self.view(true, commit));
         }
 
         // 3. Plain '-' / '=' and PageUp / PageDown page candidates while composing.
@@ -8058,9 +8117,12 @@ impl Engine {
         }
 
         // 9. Punctuation while composing commits best shown text + punctuation mark.
-        let punct = self
-            .flypy_punct(k.ch, m, ms, ctrl_bs)
-            .or_else(|| if ms { self.ms_punct_of(k.ch, m, is_char) } else { None });
+        let punct = if is_char {
+            self.flypy_punct(k.ch, m, ms, ctrl_bs)
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+        } else {
+            None
+        };
         if let Some(p) = punct {
             let mut commit = self.shown().0;
             commit.push(p);
@@ -9342,6 +9404,7 @@ impl Engine {
     fn dispatch_key(&mut self, k: Key) -> Result<Output, EngineError> {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         // The key scheme in force for this key (docs/spec/keys-and-composition.md §4.1.1): the scheme the open window opened with, else the current setting. Read once, here:
         // a window that closes under rule 8 and lets the key go on does not change it, and a setting changed with a window open does not reach the rows until it closes.
         let ms = self.cands.as_ref().map_or(self.key_scheme == 1, |c| c.ms);
@@ -9357,7 +9420,7 @@ impl Engine {
                 && (matches!(
                     k.kind,
                     KeyKind::Space | KeyKind::Enter | KeyKind::Esc | KeyKind::Backspace | KeyKind::Up | KeyKind::Down | KeyKind::Left | KeyKind::Right | KeyKind::PageUp | KeyKind::PageDown
-                ) || (is_char && ('1'..='9').contains(&k.ch))))
+                ) || ((is_char || is_keypad) && ('1'..='9').contains(&k.ch))))
         {
             self.mark_noop();
             return self.handled();
@@ -9457,7 +9520,7 @@ impl Engine {
         }
         // Key scheme 2, full-width state, ASCII state: Space with no run open types a full-width space unit (a run open: Space ends it, as below).
         if self.ascii && self.fw() && k.kind == KeyKind::Space && m == 0 && self.ascii_on() && self.run.is_empty() && self.cands.is_none() && self.pred_sel.is_none() && self.drun.is_none() {
-            // docs/spec/keys-and-composition.md §4.1.3: commit mode at the end of a composition commits it and the full-width space.
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end of a composition commits it and the full-width space.
             if !self.syls.is_empty() && self.space_commits() {
                 if let Some(r) = self.pref_space_key() {
                     return r;
@@ -9478,7 +9541,7 @@ impl Engine {
             && self.pred_sel.is_none() && self.drun.is_none()
             && (!self.run.is_empty() || (self.cursor > 0 && self.is_ascii_token(self.cursor - 1)))
         {
-            // docs/spec/keys-and-composition.md §4.1.3: commit mode at the end commits; compose mode types the same space unit as below.
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end commits; compose mode types the same space unit as below.
             if let Some(r) = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() } {
                 return r;
             }
@@ -9514,14 +9577,49 @@ impl Engine {
             }
             return Ok(self.view(true, commit));
         }
-        // docs/spec/keys-and-composition.md §4.1.3: a Space that leaves the entered row goes on under the original rules.
+        // NUMPAD-1: keypad keys in ASCII state with an active composition mirror the ASCII branch above;
+        // Shift+Keypad is a no-op while composing/window open and passes through when empty.
+        if self.ascii && is_keypad && self.ascii_on() {
+            if m == 0 && !self.composition_empty() {
+                self.cands = None;
+                self.clear_pred();
+                let opened = self.run.is_empty();
+                if opened {
+                    self.run = std::mem::take(&mut self.typed);
+                    self.run_ascii = !self.run.is_empty();
+                    self.clear_pend();
+                }
+                let fw = self.fw();
+                if fw || !matches!(k.ch, '0'..='9' | '.' | '/' | '-') {
+                    let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
+                    let p = if fw { full_ascii(k.ch) } else { k.ch };
+                    let mut o = self.insert_token(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None)?;
+                    o.commit.insert_str(0, &sent);
+                    return Ok(o);
+                }
+                let full = self.run.len() == ENGLISH_RUN_MAX;
+                let commit = self.run_push(k.ch)?;
+                if (opened || full) && self.cursor < self.syls.len() {
+                    self.refresh()?;
+                }
+                return Ok(self.view(true, commit));
+            }
+            if m == MOD_SHIFT {
+                if self.cands.is_some() || !self.composition_empty() {
+                    self.mark_noop();
+                    return self.handled();
+                }
+                return self.passthrough(String::new());
+            }
+        }
+        // docs/spec/keys-and-composition.md §4.1.4: a Space that leaves the entered row goes on under the original rules.
         let row_space = self.pred_sel.is_some() && k.kind == KeyKind::Space;
         // docs/spec/prediction.md §4.2: the entered prediction row, between rules 1 and 2. Any other key leaves it and goes on.
         if let Some(sel) = self.pred_sel {
             let len = self.pred.len();
-            let digit = (is_char && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+            let digit = ((is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     if d < len {
                         return self.choose_pred(d);
                     }
@@ -9542,6 +9640,12 @@ impl Engine {
             {
                 return self.handled();
             }
+            // NUMPAD-1: non-digit keypad key exiting a post-commit (empty composition) entered prediction row must
+            // return `handled = true` and clear the stale row so Windows IMM32 never drops a claimed key.
+            if is_keypad && self.composition_empty() {
+                self.clear_pred();
+                return self.handled();
+            }
         }
         // docs/spec/prediction.md §12.4 (catch-up point 1): every path from here on reads the row (`old`) or gives it back, so an owed row is computed first,
         // with the state the previous key left. The paths above return before this line and leave the owed row as it is (docs/spec/prediction.md §12.3).
@@ -9552,6 +9656,43 @@ impl Engine {
             self.pred = old;
             self.pred_sel = Some(0);
             return self.handled();
+        }
+        // NUMPAD-1: Shift+Keypad preserves passive prediction row and open runs while composing, and passes through when empty.
+        if is_keypad && m != 0 {
+            if self.cands.is_some() || !self.composition_empty() {
+                self.nothing(old);
+                return self.handled();
+            }
+            return self.passthrough(String::new());
+        }
+        // NUMPAD-1: unmodified keypad key while a digit run or English run is open settles/extends the run cleanly.
+        if is_keypad && self.drun.is_some() {
+            let (sent, _) = self.digit_end(true)?;
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            if !self.syls.is_empty() || !sent.is_empty() {
+                let mut o = self.insert_punct(p)?;
+                o.commit.insert_str(0, &sent);
+                return Ok(o);
+            }
+            self.clear_pend();
+            self.clear_left();
+            return Ok(self.view(true, p.to_string()));
+        }
+        if is_keypad && !self.run.is_empty() {
+            if matches!(k.ch, '0'..='9' | '.' | '/' | '-') && !self.fw() {
+                let full = self.run.len() == ENGLISH_RUN_MAX;
+                let commit = self.run_push(k.ch)?;
+                self.pred_dirty = true;
+                if full && self.cursor < self.syls.len() {
+                    self.refresh()?;
+                }
+                return Ok(self.view(true, commit));
+            }
+            let sent = self.end_run()?;
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let mut o = self.insert_punct(p)?;
+            o.commit.insert_str(0, &sent);
+            return Ok(o);
         }
         // docs/spec/english-mixed.md §7.4: an open run of digit-alphabet keys sees the key before anything else (the entered row and the Tab
         // that enters it came first; a window cannot be open while a run is).
@@ -9672,9 +9813,29 @@ impl Engine {
             return self.start_run(k.ch.to_ascii_uppercase());
         }
         let zy = if is_char && plain { self.layout.symbol_of(k.ch) } else { None };
+        // NUMPAD-1: under key scheme 1 (`c.ms`), non-digit keypad keys (`0`, `.`, `+`, `-`, `*`, `/`, `=`) are eaten
+        // while a candidate window is open (matching `ms_punct_of`), regardless of `c.vertical`.
+        if is_keypad && !('1'..='9').contains(&k.ch) && self.cands.as_ref().is_some_and(|c| c.ms) {
+            self.mark_noop();
+            return self.handled();
+        }
         // 3-8: candidates open.
         if self.cands.is_some() && self.candidate_key(k)? {
             return self.chosen();
+        }
+        // NUMPAD-1: remaining unmodified keypad keys (no open window, or window just closed under schemes 0/2).
+        if is_keypad {
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            if !self.syls.is_empty() {
+                return self.insert_punct(p);
+            }
+            if self.pend.iter().any(Option::is_some) || !self.pend_prev.is_empty() {
+                self.clear_pend();
+                self.clear_left();
+                return Ok(self.view(true, p.to_string()));
+            }
+            self.clear_left();
+            return self.passthrough(String::new());
         }
         // docs/spec/english-mixed.md §7.4: a digit-alphabet key with nothing unfinished opens a run.
         if let Some(o) = self.digit_start(k)? {
@@ -9726,7 +9887,7 @@ impl Engine {
             } else if let Some(t) = tone {
                 if self.pend_prev.is_empty() {
                     if t == 0 && plain && self.space_behavior != 0 && !row_space && !self.space_hold {
-                        return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.3
+                        return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.4
                     }
                     return self.finish_syllable(t, old, true);
                 }
@@ -9791,7 +9952,7 @@ impl Engine {
         }
         let n = self.syls.len();
         match k.kind {
-            // docs/spec/keys-and-composition.md §4.1.3: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
+            // docs/spec/keys-and-composition.md §4.1.4: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
             // (a space unit under key scheme 1 is rule 15m's own; a modified Space keeps the rules).
             KeyKind::Space if m == 0 && !row_space && !self.space_hold && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
                 return self.pref_space_key().unwrap_or_else(|| self.handled());
@@ -9857,7 +10018,7 @@ impl Engine {
                     if self.cursor == i + 1 {
                         return self.auto_undo(i, e, syl);
                     }
-                    // docs/spec/keys-and-composition.md §4.1.3: compose mode put a space unit after the token in the same press; Esc takes both back.
+                    // docs/spec/keys-and-composition.md §4.1.4: compose mode put a space unit after the token in the same press; Esc takes both back.
                     if self.cursor == i + 2 && self.space_behavior == 2 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
                         self.cursor = i + 1;
                         self.remove_syllable(i + 1)?;
@@ -9882,14 +10043,14 @@ impl Engine {
         }
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, cols) = (c.list.len(), c.sel, PAGE_SIZE);
-        let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
+        let digit = (matches!(k.kind, KeyKind::Char | KeyKind::Keypad) && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
             .then(|| k.ch as usize - '1' as usize);
         if c.vertical {
             // docs/spec/macos-shell.md §8.6.2: `first` is the first visible row, nine rows (fewer at the end).
             let first = c.first;
             let last_first = len.saturating_sub(PAGE_SIZE); // the first row that still shows the last candidate in the ninth
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     if first + d < len {
                         self.choose(first + d)?;
                     }
@@ -9929,7 +10090,7 @@ impl Engine {
             // Next row, same column; a short last row ends at its last candidate.
             let below = ((row + 1) * cols + col).min(len - 1);
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     let idx = row * cols + d;
                     if idx < len {
                         self.choose(idx)?;
@@ -9963,7 +10124,7 @@ impl Engine {
         let page_start = sel / PAGE_SIZE * PAGE_SIZE;
         let next_page = (page_start + PAGE_SIZE < len).then_some(page_start + PAGE_SIZE);
         match (k.kind, digit) {
-            (KeyKind::Char, Some(d)) => {
+            (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                 let idx = page_start + d;
                 if idx < len {
                     self.choose(idx)?;
@@ -9995,14 +10156,15 @@ impl Engine {
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
-        let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+        let digit = (matches!(k.kind, KeyKind::Char | KeyKind::Keypad) && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
+            .then(|| k.ch as usize - '1' as usize);
         if c.expanded {
             let total = len;
             let n = (total - first).min(WIN_EXPAND_PAGE);
             let rel = sel - first;
             let last_first = total.saturating_sub(1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     let col = rel / PAGE_SIZE;
                     let idx = first + col * PAGE_SIZE + d;
                     if idx < first + n {
@@ -10068,7 +10230,7 @@ impl Engine {
                     c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
                 }
             }
-            (KeyKind::Char, Some(d)) => {
+            (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                 if first + d < len {
                     self.choose(first + d)?;
                 }

@@ -300,7 +300,7 @@ public final class MemoryFuzzyStore: FuzzyStore {
 
 /// Where the "部分符號使用半形" switch and its 27-bit symbol mask are kept (docs/spec/keys-and-composition.md §8.1):
 /// `halfPunct` `nil` means never chosen (off); `halfPunctMask` `nil` means never chosen (`CoreEngine.halfPunctDefaultMask`). It also keeps
-/// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): `ctrlPunct` `nil` means never chosen (off). And 空白鍵 (§4.1.3):
+/// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): `ctrlPunct` `nil` means never chosen (off). And 空白鍵 (§4.1.4):
 /// `spaceBehavior` is a `SpaceBehavior` raw value, `nil` or unknown means the rules as they are.
 @MainActor
 public protocol HalfPunctStore: AnyObject {
@@ -325,7 +325,7 @@ public final class MemoryHalfPunctStore: HalfPunctStore {
     }
 }
 
-/// 空白鍵 (docs/spec/keys-and-composition.md §4.1.3): what a plain Space does on a composition. Stored by raw value; `code` is the C ABI's value.
+/// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition. Stored by raw value; `code` is the C ABI's value.
 public enum SpaceBehavior: String, CaseIterable, Sendable {
     /// The rules as they are (rule 15: Space opens the window).
     case original
@@ -859,7 +859,7 @@ public final class Shell {
     public private(set) var halfPunctOn = false
     /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, default off): sent to every engine `build()` makes and on every change.
     public private(set) var ctrlPunctOn = false
-    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.3, default the rules as they are): sent to every engine `build()` makes and on every change.
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
     public private(set) var spaceBehavior = SpaceBehavior.original
     /// docs/spec/keys-and-composition.md §8.1: the 27-bit symbol mask kept even while `halfPunctOn` is off; unknown bits are masked off on load and write.
     public private(set) var halfPunctMask: UInt32 = CoreEngine.halfPunctDefaultMask
@@ -949,7 +949,7 @@ public final class Shell {
     private(set) var lastBuiltAscii: Bool?
     /// The composition cursor (UTF-16) of the last snapshot applied: where the Shift hint anchors while composing.
     var composingCursor = 0
-    /// The composition's length (UTF-16) in the last snapshot applied: with `composingCursor`, whether the cursor is at the end (空白鍵's commit, §4.1.3).
+    /// The composition's length (UTF-16) in the last snapshot applied: with `composingCursor`, whether the cursor is at the end (空白鍵's commit, §4.1.4).
     var composingLength = 0
     /// docs/spec/keys-and-composition.md §9.2: the apps (bundle ID, `""` for a client with none) whose state is English. In memory only: a restart
     /// of the input method puts every app back to Chinese.
@@ -1102,7 +1102,7 @@ public final class Shell {
     /// 從游標右側選字 changes Zhuyin composition only (`standard` / `eten`); Flypy and Pinyin keep their own candidate rows,
     /// so the toggle is greyed there (the value is kept; docs/spec/keys-and-composition.md §6.1).
     var candidateForwardEnabled: Bool { mode != .flypy && mode != .pinyin }
-    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.3): Double Pinyin and Hanyu Pinyin keep Space as their choosing key, so the picker is greyed there (the value is kept).
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): Double Pinyin and Hanyu Pinyin keep Space as their choosing key, so the picker is greyed there (the value is kept).
     var spaceBehaviorEnabled: Bool { mode != .flypy && mode != .pinyin }
     /// The adjacent-key checkbox of 模糊輸入: the core's neighbour table is the standard layout's keyboard, so bit 4 does nothing
     /// in Eten, Flypy, or Pinyin and the checkbox is greyed there (the value is kept; docs/spec/decoder.md §6.1).
@@ -1714,7 +1714,7 @@ public final class Shell {
         return engine?.setCtrlPunct(on)
     }
 
-    /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.3): stored, and sent to the engine, whose next Space reads it.
+    /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): stored, and sent to the engine, whose next Space reads it.
     /// Nothing shown changes, so the snapshot is not applied.
     func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult? {
         spaceBehavior = b
@@ -2132,7 +2132,7 @@ public final class Shell {
         if case .failed(let c) = e.setCtrlPunct(ctrlPunctOn) {
             Log.shell.error("shanjie_engine_set_ctrl_punct failed, code \(c)")
         }
-        // And the Space preference (§4.1.3), every time: the core's default is the rules as they are.
+        // And the Space preference (§4.1.4), every time: the core's default is the rules as they are.
         if case .failed(let c) = e.setSpaceBehavior(spaceBehavior) {
             Log.shell.error("shanjie_engine_set_space_behavior failed, code \(c)")
         }
@@ -2540,14 +2540,16 @@ public final class Session {
             return send(ShanjieKey(kind: kind, ch: 0, modifiers: 0))
         }
         guard let event,
-              let key = (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags)
+              let key = (KeyMap.keypadChars[event.keyCode] != nil
+                  ? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags)
+                  : (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
         else {
             // nil, or a key outside the tables: never sent to the core.
             if shell.composing { finish(mode: 0) }
             return false
         }
         // docs/spec/keys-and-composition.md §7.3: after claim/applyProfile/syncAscii (a profile change would stale the job), right before
-        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.3)
+        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.4)
         // reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
         if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter || spaceCommits(key)) {
             shell.waitForRerank(session: self)
@@ -3013,7 +3015,7 @@ public final class Session {
         }
     }
 
-    /// docs/spec/keys-and-composition.md §4.1.3: whether this key is the Space that commits under 空白鍵's commit mode: unmodified, the cursor at the
+    /// docs/spec/keys-and-composition.md §4.1.4: whether this key is the Space that commits under 空白鍵's commit mode: unmodified, the cursor at the
     /// end of a composition with no unfinished syllable (Space there is the first tone, which must not wait). An open window is `waitForRerank`'s own check.
     func spaceCommits(_ key: ShanjieKey) -> Bool {
         guard key.kind == KeyMap.space, key.modifiers == 0, shell.spaceBehavior == .commit, shell.composing,

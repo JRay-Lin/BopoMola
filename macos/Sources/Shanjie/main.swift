@@ -157,7 +157,7 @@ final class DefaultsHalfPunctStore: HalfPunctStore {
         get { UserDefaults.standard.object(forKey: "ctrlPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "ctrlPunct") }
     }
-    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.3), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
     var spaceBehavior: String? {
         get { UserDefaults.standard.string(forKey: "spaceBehavior") }
         set { UserDefaults.standard.set(newValue, forKey: "spaceBehavior") }

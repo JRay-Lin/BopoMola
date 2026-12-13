@@ -1,4 +1,4 @@
-//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.3) on the engine as the App builds it (`Engine::new` + `load_lm`, the real lexicon and
+//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.4) on the engine as the App builds it (`Engine::new` + `load_lm`, the real lexicon and
 //! model): the entered prediction row and an open digit run keep their own Space, and the automatic English of docs/spec/english-mixed.md §16 (with
 //! the synthetic table core/tests/fixtures/english-tiny.tsv) types the space in the press that made the token, Esc taking both back.
 use core::engine::*;

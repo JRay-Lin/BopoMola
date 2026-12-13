@@ -361,7 +361,7 @@ impl Engine {
 
     /// `digit_flush`, or (`by_screen`, docs/spec/english-mixed.md §7.5) the run ends as the screen shows it: the first `m` keys become tokens and the tail
     /// stays the unfinished syllable (`pend`); with no tail that is the same as flushing everything.
-    fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
+    pub(super) fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
         self.last_digits = None; // docs/spec/english-mixed.md §7.7: the other reading of a syllable that closed goes with a setting that ends the feature
         let Some(run) = self.drun.take() else { return Ok((String::new(), false)) };
         let m = if by_screen { run.m.min(run.buf.len()) } else { run.buf.len() };
@@ -546,7 +546,7 @@ impl Engine {
         let commit = self.emit_tokens(&run.buf)?;
         self.d_shown = run.emitted.len() + run.buf.len();
         self.clear_pend();
-        // docs/spec/keys-and-composition.md §4.1.3: the run's own Space, so the Space preference does not take it.
+        // docs/spec/keys-and-composition.md §4.1.4: the run's own Space, so the Space preference does not take it.
         self.space_hold = true;
         let o = self.dispatch(k);
         self.space_hold = false;

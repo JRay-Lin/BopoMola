@@ -172,7 +172,7 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var ctrlPunct = false
     public static let ctrlPunctTitle = "用 Ctrl 打全形標點"
     public static let ctrlPunctNote = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同 Windows 版微軟注音按鍵習慣）。開啟後，中文狀態下這些組合鍵不再交給 App，例如終端機的 Ctrl+[ 不再當 Esc。"
-    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.3); greyed in Double Pinyin and Hanyu Pinyin, the value kept.
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4); greyed in Double Pinyin and Hanyu Pinyin, the value kept.
     @Published public private(set) var spaceBehavior = SpaceBehavior.original
     @Published public private(set) var spaceBehaviorEnabled = true
     public static let spaceBehaviorTitle = "空白鍵"

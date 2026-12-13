@@ -22,6 +22,7 @@ static int has_cand(const ShanjieOutput *o, const char *w) {
 }
 
 static ShanjieKey ch_key(char c) { ShanjieKey k = {1u, (uint32_t)(unsigned char)c, 0u}; return k; }
+static ShanjieKey kp_key(char c) { ShanjieKey k = {16u, (uint32_t)(unsigned char)c, 0u}; return k; }
 static ShanjieKey kind_key(uint32_t kind) { ShanjieKey k = {kind, 0u, 0u}; return k; }
 
 /* ' ' in a key string is the space bar (tone 1); everything else is a CHAR key. */
@@ -293,7 +294,7 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   o = 0;
   CHECK(884, shanjie_engine_set_ctrl_punct(e, 0, &o) == 0 && o != 0 && o->handled == 1);
   shanjie_output_free(o);
-  /* set_space_behavior (docs/spec/keys-and-composition.md §4.1.3): 0, 1 or 2; what Space does is core/tests/engine_space_behavior.rs's. */
+  /* set_space_behavior (docs/spec/keys-and-composition.md §4.1.4): 0, 1 or 2; what Space does is core/tests/engine_space_behavior.rs's. */
   o = 0;
   CHECK(885, shanjie_engine_set_space_behavior(0, 1, &o) == 1 && o == 0);
   CHECK(886, shanjie_engine_set_space_behavior(e, 1, 0) == 1);
@@ -1048,6 +1049,53 @@ static int run_shuangpin_scheme(const char *dir) {
   return 0;
 }
 
+/* NUMPAD-1: KeyKind::Keypad = 16 ABI checks (empty passthrough, composing literal, invalid ch/kind). */
+static int run_keypad(const char *dir) {
+  ShanjieEngine *e = 0;
+  ShanjieOutput dummy;
+  ShanjieOutput *o = 0;
+  ShanjieKey bad;
+  CHECK(1501, shanjie_engine_new(dir, 0, &e) == 0 && e != 0);
+
+  /* Invalid kind 17 and invalid keypad chars return SHANJIE_ERR_INVALID (2) with *out == NULL. */
+  o = &dummy;
+  bad.kind = 17u; bad.ch = (uint32_t)'1'; bad.modifiers = 0u;
+  CHECK(1502, shanjie_engine_key(e, bad, &o) == 2 && o == 0);
+  o = &dummy;
+  bad.kind = 16u; bad.ch = 0u; bad.modifiers = 0u;
+  CHECK(1503, shanjie_engine_key(e, bad, &o) == 2 && o == 0);
+  o = &dummy;
+  bad.kind = 16u; bad.ch = (uint32_t)'a'; bad.modifiers = 0u;
+  CHECK(1504, shanjie_engine_key(e, bad, &o) == 2 && o == 0);
+  o = &dummy;
+  bad.kind = 16u; bad.ch = 0xD800u; bad.modifiers = 0u;
+  CHECK(1505, shanjie_engine_key(e, bad, &o) == 2 && o == 0);
+  o = &dummy;
+  bad.kind = 16u; bad.ch = 0x110000u; bad.modifiers = 0u;
+  CHECK(1506, shanjie_engine_key(e, bad, &o) == 2 && o == 0);
+
+  /* Empty composition: keypad '1' passes through (handled == 0). */
+  o = 0;
+  CHECK(1507, shanjie_engine_key(e, kp_key('1'), &o) == 0 && o != 0 && o->handled == 0 && str_eq(o->commit, "") && str_eq(o->preedit, ""));
+  shanjie_output_free(o);
+
+  /* Composing 你好 + keypad '1' + '.' + '5' stays inside underline and commits in order on Enter. */
+  CHECK(1508, type(e, "su3cl3"));
+  o = 0;
+  CHECK(1509, shanjie_engine_key(e, kp_key('1'), &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->commit, "") && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd" "1"));
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1510, shanjie_engine_key(e, kp_key('.'), &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd" "1."));
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(1511, shanjie_engine_key(e, kp_key('5'), &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd" "1.5"));
+  shanjie_output_free(o);
+  CHECK(1512, enter_commits(e, "\xe4\xbd\xa0\xe5\xa5\xbd" "1.5"));
+
+  shanjie_engine_free(e);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   int rc;
   if (argc != 3 && argc != 4) return 2;
@@ -1068,6 +1116,7 @@ int main(int argc, char **argv) {
   if (rc == 0) rc = run_half_punct(argv[1]);
   if (rc == 0) rc = run_w8_core(argv[1]);
   if (rc == 0) rc = run_shuangpin_scheme(argv[1]);
+  if (rc == 0) rc = run_keypad(argv[1]);
   shanjie_engine_free(0);
   shanjie_output_free(0);
   if (rc != 0) {

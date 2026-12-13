@@ -103,11 +103,16 @@ extern "C" {
 #endif
 
 typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
-// kind: 1 CHAR, 2 SPACE, 3 ENTER, 4 BACKSPACE, 5 DELETE, 6 ESC, 7 LEFT, 8 RIGHT, 9 UP, 10 DOWN, 11 HOME, 12 END, 13 TAB, 14 PAGE_UP, 15 PAGE_DOWN
+// kind: 1 CHAR, 2 SPACE, 3 ENTER, 4 BACKSPACE, 5 DELETE, 6 ESC, 7 LEFT, 8 RIGHT, 9 UP, 10 DOWN, 11 HOME, 12 END, 13 TAB, 14 PAGE_UP, 15 PAGE_DOWN, 16 KEYPAD
 // PAGE_UP / PAGE_DOWN (docs/spec/macos-shell.md §8.6.2): the shell sends them only while the last output had
 //   candidate_vertical 1 and no modifier is held. They move the vertical window by nine. With any other state of the
 //   engine (no vertical window open, or a modifier) they are not handled (handled 0), change nothing and commit nothing.
-// ch: Unicode scalar of the keycap without Shift when kind is CHAR; ignored for other kinds
+// KEYPAD (NUMPAD-1, docs/spec/keys-and-composition.md): right-hand numeric keypad character key (ch must be one of
+//   '0'-'9', '.', '+', '-', '*', '/', '='; any other ch returns SHANJIE_ERR_INVALID = 2 and sets *out = NULL).
+//   Empty composition passes through (handled 0); open candidate window / entered prediction row / symbol menu uses
+//   unmodified '1'-'9' to pick item 1-9; composing inserts literal ASCII inside the underline (Standard/ETen, or
+//   full-width under scheme 2 full_width) or commits best Chinese + char atomically (Flypy/Pinyin).
+// ch: Unicode scalar of the keycap without Shift when kind is CHAR, or one of '0'-'9' . + - * / = when kind is KEYPAD; ignored for other kinds
 // modifiers: bit0 SHIFT, bit1 CONTROL, bit2 OPTION, bit3 COMMAND, bit4 CAPSLOCK
 typedef struct {
   int32_t handled;            // 1 = engine handled it, do not forward; 0 = pass through (insert commit first, then let the key go)
@@ -230,7 +235,7 @@ int32_t shanjie_engine_set_candidate_forward(ShanjieEngine *engine, uint32_t ena
 //   the same conditions (none with an English run, a digit-showing run or the ASCII state); Ctrl+\ stays key_scheme 0's rule 2.
 //   key_scheme 1 ignores it. Nothing shown changes, so apart from handled 1 and commit "" the snapshot equals the output before the call. Call it after every engine creation.
 int32_t shanjie_engine_set_ctrl_punct(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
-// space-behavior (docs/spec/keys-and-composition.md §4.1.3): set_space_behavior 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
+// space-behavior (docs/spec/keys-and-composition.md §4.1.4): set_space_behavior 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. What a plain Space does on a
 //   composition with no unfinished syllable, window, entered row or digit run, in every key scheme, Zhuyin layouts only: 0 the rules as they are
 //   (15, 15m, 16a); 1 with the cursor at the end, commit what is shown (as Enter: no decode again) and a space, elsewhere a space unit; 2 a space

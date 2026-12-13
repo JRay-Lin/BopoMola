@@ -371,7 +371,7 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_ctrl_punct(handle, on ? 1 : 0, &out), out)
     }
 
-    /// docs/spec/keys-and-composition.md §4.1.3: what a plain Space does on a composition (the core's default is the rules as they are).
+    /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (the core's default is the rules as they are).
     /// Sent to every engine `Shell.build()` makes and on every change.
     func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?

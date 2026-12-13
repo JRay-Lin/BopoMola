@@ -1,4 +1,4 @@
-//! docs/spec/keys-and-composition.md §4.1.3: the Space preference (`set_space_behavior`). Every key scheme, the Zhuyin layouts only (Double Pinyin and
+//! docs/spec/keys-and-composition.md §4.1.4: the Space preference (`set_space_behavior`). Every key scheme, the Zhuyin layouts only (Double Pinyin and
 //! Hanyu Pinyin keep Space as their choosing key and never reach these paths). An unfinished syllable, an open window, the entered row, the symbol
 //! menu and an open digit run keep their own Space; so do a modified Space and an empty composition.
 use super::*;

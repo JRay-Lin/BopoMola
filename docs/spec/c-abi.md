@@ -46,8 +46,8 @@
 
 ### 3.1 `ShanjieKey`
 
-- `kind`：1 CHAR、2 SPACE、3 ENTER、4 BACKSPACE、5 DELETE、6 ESC、7 LEFT、8 RIGHT、9 UP、10 DOWN、11 HOME、12 END、13 TAB、14 PAGE_UP、15 PAGE_DOWN。不在 1–15 回 2。14、15 只有殼在直排候選窗開著且沒有修飾鍵時才送（規則見 `docs/spec/keys-and-composition.md`）。
-- `ch`：`kind` 是 CHAR 時為 Unicode scalar（不按 Shift 的鍵帽字元；單按 Shift 的英數狀態下是鍵盤配置產生的字元）；不是合法 scalar（代理碼位或超過 U+10FFFF）回 2；其他 `kind` 時忽略。
+- `kind`：1 CHAR、2 SPACE、3 ENTER、4 BACKSPACE、5 DELETE、6 ESC、7 LEFT、8 RIGHT、9 UP、10 DOWN、11 HOME、12 END、13 TAB、14 PAGE_UP、15 PAGE_DOWN、16 KEYPAD。不在 1–16（即 `0` 或 `≥ 17`）回 2 並設 `*out = NULL`。14、15 只有殼在直排候選窗開著且沒有修飾鍵時才送（規則見 `docs/spec/keys-and-composition.md`）；16 為右方數字鍵盤字元鍵（規則見 `docs/spec/keys-and-composition.md` §4.1.3）。
+- `ch`：`kind` 是 CHAR 時為 Unicode scalar（不按 Shift 的鍵帽字元；單按 Shift 的英數狀態下是鍵盤配置產生的字元），不是合法 scalar（代理碼位或超過 U+10FFFF）回 2 並設 `*out = NULL`；`kind` 是 KEYPAD（16）時必須是 `'0'`–`'9'`、`'.'`、`'+'`、`'-'`、`'*'`、`'/'`、`'='` 之一，其餘任何值（含 `0`、`'\0'`、英文字母、代理碼位或超過 `U+10FFFF`）回 2 並設 `*out = NULL`；其他 `kind`（`2`–`15`）時忽略。
 - `modifiers`：bit0 Shift、bit1 Control、bit2 Option、bit3 Command、bit4 Caps Lock。bit5 以上的未定義位元不擋，照原樣交給引擎。
 
 ### 3.2 `ShanjieOutput`
@@ -71,7 +71,7 @@
 |---|---|---|
 | 0 | `SHANJIE_OK` | 成功 |
 | 1 | `SHANJIE_ERR_NULL` | 必要的指標是 NULL（引擎、輸出指標、路徑、工作等） |
-| 2 | `SHANJIE_ERR_INVALID` | 輸入不合法：字串不是 UTF-8、`ch` 不是合法 scalar、`kind`／layout（`0..=3`）／mode／profile／語意校正強度超出範圍、遮罩或旗標有未定義的位元、設定值不是 0 或 1（`set_fuzzy` 例外：任一位元）、標點表格式不合法或超過上限、`pick` 的 `index` 超出這次輸出或沒有候選窗也沒有預測列 |
+| 2 | `SHANJIE_ERR_INVALID` | 輸入不合法：字串不是 UTF-8、`ch` 不是合法 scalar 或不在 `KEYPAD` 允許集合（`'0'`–`'9'`、`.`、`+`、`-`、`*`、`/`、`=`）、`kind`（`1..=16`）／layout（`0..=3`）／mode／profile／語意校正強度超出範圍、遮罩或旗標有未定義的位元、設定值不是 0 或 1（`set_fuzzy` 例外：任一位元）、標點表格式不合法或超過上限、`pick` 的 `index` 超出這次輸出或沒有候選窗也沒有預測列 |
 | 3 | `SHANJIE_ERR_LOAD` | 資料載入失敗：資料檔或模型讀不到、格式錯、與模型不配對；`set_profile` 惰性載入目標設定的連文表失敗（保留原設定與組字、不重設引擎）；`learning_open` 的 I/O 失敗或資料夾不歸目前帳號所有 |
 | 4 | `SHANJIE_ERR_INTERNAL` | 內部錯誤：攔下的 panic、解碼錯誤，或輸出字串含 NUL |
 | 5 | `SHANJIE_NO_CHANGE` | 只有 `shanjie_engine_rerank_apply` 與 `shanjie_engine_pred_apply` 會回：沒有改變 |
@@ -178,7 +178,7 @@
 | `set_candidate_vertical` | 0（橫排） |
 | `set_candidate_forward` | 0（空白鍵與 ↓ 列游標左邊的詞；1 是規則 `15d` 的範圍，`docs/spec/keys-and-composition.md` §6.1） |
 | `set_ctrl_punct` | 0（按鍵習慣 0 的 `Ctrl` 組合鍵照規則 1 直通，`Ctrl+\` 除外；1 是規則 `1m` 的 11 鍵打全形標點，`docs/spec/keys-and-composition.md` §4.1.1） |
-| `set_space_behavior` | 0（空白鍵照原有規則；1 句尾送出並加空格，2 插入空格，三種按鍵習慣都適用，`docs/spec/keys-and-composition.md` §4.1.3） |
+| `set_space_behavior` | 0（空白鍵照原有規則；1 句尾送出並加空格，2 插入空格，三種按鍵習慣都適用，`docs/spec/keys-and-composition.md` §4.1.4） |
 | `set_key_scheme` | 0（現行規則；1 是微軟注音的按鍵習慣，只有 Windows 版的文字服務呼叫） |
 | `set_vertical_expand` | 0（關閉；1 允許 `key_scheme` 1 的直排候選窗在 `candidate_total > 9` 時以 `Tab` / `Shift+Tab` / `→` 展開為三欄 3×9，最多 27 項） |
 | `set_punct_layout` | 0（蘋果注音的標點鍵；1 是小麥注音的排列，`docs/spec/keys-and-composition.md` §8.1，只有 macOS 的殼呼叫） |
@@ -228,12 +228,13 @@
   - 經 C ABI 的重播：子行程裡經 C ABI 跑完前 20 列（`c_abi_replay_20_rows_prints_only_harness_lines`），結果與按鍵重播測試相同；子行程的 stdout、stderr 除了 libtest 自己的 harness 行之外沒有其他內容，也不含任何一列的句子或讀音。
   - 兩個 free 函式傳 NULL 不崩潰；各種錯誤碼的情境回傳正確的碼且 `*out` 為 NULL。
   - 共用部分（§5.4）：`share_and_new_shared_through_the_c_abi`（子行程；`share` 的碼 1、3，`new_shared` 的碼 1、2、3（壞的詞包檔）且 `*out` 為 NULL；資料目錄的複本上移走 `std-exempt.tsv` 之後遮罩 0 與 29 都回 3、沒有引擎，放回去之後同一個 handle 回 0 而且打得出字；來源引擎釋放之後仍建得出；另一條執行緒 `new_shared` 的同時來源引擎在原本的執行緒打字）。輸出和從檔案建的引擎逐鍵相同、哪幾樣共用、讀音表何時重建，見 `core/tests/engine_share.rs`。
-  - 各族的碼：`child_lm`（`load_lm` 的碼 1、2、3，失敗時保留原本的模型，`reset` 保留模型與設定）、`rerank_codes_through_the_c_abi`（`load_tinylm`、`set_rerank`、take／run／apply 的所有 NULL 組合、沒有工作時 NULL、還沒 run 就 apply 回 5、同一個工作再 apply 回 5、apply 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`r2_rerank_run_panic_is_silent`（第二次 run 在注入點 panic 回 4，不留結果，apply 回 5）、`pred_codes_through_the_c_abi`（`set_pred_async` 的碼、`pred_take`／`pred_run`／`pred_apply`／`pred_free` 的 NULL 組合、預設關時沒有工作、打開後輸出沒有列而套用後的列等於同步模式、Tab 補算後工作過期回 5 且補算次數加一、重新規劃後舊工作過期、`pred_run` 與 `pred_apply` 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`rerank_level_through_the_c_abi`（強度的碼與遮罩）、`english_codes_through_the_c_abi`（含 `set_ascii`）、`fuzzy_codes_through_the_c_abi`、`candidate_vertical_through_the_c_abi`、`digits_through_the_c_abi`、`expand_and_pick_through_the_c_abi`、`half_punct_through_the_c_abi`、`flypy_through_the_c_abi`（`layout = 2` 經 C ABI 組字、空白送出、`Enter` 原字送出與切換內建方案 `1`）、`shuangpin_r2_zero_leak_through_c_abi`（`shanjie_shuangpin_validate`／`set_shuangpin_scheme`／`set_shuangpin_custom` 之 NULL／`SIZE_MAX` 邊界與四格式 `R2MARKER` 零洩漏）、`error_codes_and_null_frees`（含無效 `layout = 4` 回 2）。
+  - 各族的碼：`child_lm`（`load_lm` 的碼 1、2、3，失敗時保留原本的模型，`reset` 保留模型與設定）、`rerank_codes_through_the_c_abi`（`load_tinylm`、`set_rerank`、take／run／apply 的所有 NULL 組合、沒有工作時 NULL、還沒 run 就 apply 回 5、同一個工作再 apply 回 5、apply 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`r2_rerank_run_panic_is_silent`（第二次 run 在注入點 panic 回 4，不留結果，apply 回 5）、`pred_codes_through_the_c_abi`（`set_pred_async` 的碼、`pred_take`／`pred_run`／`pred_apply`／`pred_free` 的 NULL 組合、預設關時沒有工作、打開後輸出沒有列而套用後的列等於同步模式、Tab 補算後工作過期回 5 且補算次數加一、重新規劃後舊工作過期、`pred_run` 與 `pred_apply` 注入 panic 回 4、引擎釋放後工作仍可 run 與 free）、`rerank_level_through_the_c_abi`（強度的碼與遮罩）、`english_codes_through_the_c_abi`（含 `set_ascii`）、`fuzzy_codes_through_the_c_abi`、`candidate_vertical_through_the_c_abi`（含 `kind = 16` 非法 `ch = 0` 與 `kind = 17` 回 2 且 `*out == NULL`）、`digits_through_the_c_abi`、`expand_and_pick_through_the_c_abi`、`half_punct_through_the_c_abi`、`flypy_through_the_c_abi`（`layout = 2` 經 C ABI 組字、空白送出、`Enter` 原字送出與切換內建方案 `1`）、`shuangpin_r2_zero_leak_through_c_abi`（`shanjie_shuangpin_validate`／`set_shuangpin_scheme`／`set_shuangpin_custom` 之 NULL／`SIZE_MAX` 邊界與四格式 `R2MARKER` 零洩漏）、`error_codes_and_null_frees`（含無效 `layout = 4` 回 2，以及 `kind = 17` 與 `kind = 16` 搭配 `0`／`'a'`／`0xD800`／`0x110000` 回 2 且 `*out == NULL`、合法 `KEYPAD` 空組字直通）。
 - **C 標頭冒煙測試**（`core/tests/c/abi_smoke.c`）：`cargo test` 只從 Rust 呼叫匯出函式，看不到標頭與 Rust 結構是否一致，所以要用 C 編譯器實際編譯、連結一次。驅動程式只 include `shanjie.h`，參數是資料目錄（第二個參數是語言模型路徑，第三個是學習資料夾）：
   - 四種排列（0 標準、1 倚天、2 雙拼、3 漢語拼音，見編號 7041–7047 與 `new_shared` 編號 12101–12106，`layout = 4` 回 2）：標準與倚天依排列送出「你好」的按鍵（標準 `s u 3 c l 3`、倚天 `n e 3 h z 3`），每鍵都 `shanjie_output_free`；Enter 之後 `handled == 1`、`commit` 是「你好」、`preedit` 是空字串、`cursor_utf16 == 0`、`candidate_count == 0`、`candidates == NULL`、`candidate_selected == -1`；再送 `ㄋㄧˇ` 和空白鍵，候選已開（`candidate_count` 在 1–9、`candidates[0]` 不是 NULL、`candidate_selected == 0`）；`shanjie_engine_reset(e, 1, &o)` 之後 `commit`、`preedit` 都是空字串；`shanjie_engine_free(e)`，最後對 `shanjie_engine_free(NULL)`、`shanjie_output_free(NULL)` 各呼叫一次。雙拼檢查 `shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 0`、`shanjie_engine_new_shared(..., 2u, ...)`（編號 12101–12103）與 `run_shuangpin_scheme`（編號 1401–1422：`shanjie_shuangpin_validate`、`set_shuangpin_scheme`、`set_shuangpin_custom`、微軟 `nihk`／國標 `nihc`／自訂 `b;`）。
   - 有語言模型的檢查（編號 301–317：`load_lm`、`set_profile`、`reset` 保留模型；820–826、870–877：`set_abbreviation` 與 `set_candidate_length_cap` 的回傳碼及預測列重算；860–867：`set_punct_layout` 與 `reset` 模式 2、3；855–859、868、869、878：`set_full_width` 與 `full_width` 的 NULL、無效值與讀回；880–884：`set_ctrl_punct` 的 NULL、無效值與快照；885–889：`set_space_behavior` 的 NULL、無效值與快照）、選字記憶（501–526，含 `set_learning_read` 的 NULL／無效值／0／1，518–521 要第三個參數）、重排（901–918：沒有 n-gram 時 `load_tinylm` 回 3、NULL 回 1、不存在的檔案回 3；`rerank_free(NULL)`）、預測列工作（919–928：`pred_take`、`pred_run`、`pred_apply` 的 NULL 組合與沒有工作時 NULL、`set_pred_async` 的 0／1／2、`pred_pending` 與 `pred_catch_ups` 的值與 NULL、`pred_free(NULL)`）、強度（951–960）、常談表（961–963）、模糊輸入（1101–1107：位元超出回 2 且 `*out` 為 NULL）、共用部分（1201–1215：沒有模型時 `share` 回 3、NULL 回 1、`new_shared` 的碼 1 與 2 且 `*out` 為 NULL、來源引擎釋放後建出的引擎打得出「你好」、詞包檔不存在時照樣建成、`shared_free(NULL)`）、部分符號使用半形（1216–1226，`run_half_punct`：`SHANJIE_HALF_PUNCT_*` 常數、`shanjie_engine_set_half_punct` 的 NULL 與無效位元回傳碼、`` Shift+` `` 出 `~` 與恢復 `0` 後出 `～`）。
   - 全部通過時 exit 0；任何一項不符時只印項目編號（不印任何字串內容）並 exit 1。
   - 新增欄位與介面驗證（`run_w8_core`，編號 1301–1342）：`active_span_utf16_start`／`active_span_utf16_len`、`shanjie_engine_set_vertical_expand` 與 `shanjie_engine_page`。
+  - 數字鍵盤 ABI 檢查（`run_keypad`，編號 1501–1512）：`kind = 17` 與無效 `KEYPAD` `ch`（`0`、`'a'`、`0xD800`、`0x110000`）皆回 `2` 且 `*out == NULL`；空組字 `KEYPAD` `'1'` 直通（`handled == 0`）；組字「你好」後按 `KEYPAD` `'1'` `'.'` `'5'` 留在組字底線內並在 Enter 時依序送出「你好1.5」。
   - 指令（repo 根目錄，`$T` 是暫存目錄；CI 在 macOS runner 上做同樣的事，另加 `--locked`，並先檢查擷取的連結參數不是空的，因為 macOS 的 `cc` 不帶這些旗標也能連結）：
 
     ```sh

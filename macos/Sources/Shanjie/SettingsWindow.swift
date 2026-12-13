@@ -464,7 +464,7 @@ struct SettingsPageForm: View {
                     Toggle(SettingsModel.ctrlPunctTitle, isOn: Binding(get: { model.ctrlPunct }, set: { model.setCtrlPunct($0) }))
                     Text(SettingsModel.ctrlPunctNote)
                         .font(.caption).foregroundStyle(.secondary)
-                    // docs/spec/keys-and-composition.md §4.1.3: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
+                    // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
                     Group {
                         Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {
                             ForEach(SpaceBehavior.allCases, id: \.self) { Text(SettingsModel.spaceBehaviorLabel($0)).tag($0) }

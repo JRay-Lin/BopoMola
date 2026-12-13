@@ -671,7 +671,7 @@ final class RerankTests: XCTestCase {
         r.counterCheck()
     }
 
-    /// docs/spec/keys-and-composition.md §4.1.3: in 空白鍵's commit mode the Space that commits waits for the running job as Enter does and sends the reranked
+    /// docs/spec/keys-and-composition.md §4.1.4: in 空白鍵's commit mode the Space that commits waits for the running job as Enter does and sends the reranked
     /// text and the space; compose mode's Space types a space unit and never waits.
     func testSpaceInCommitModeWaitsAsEnterDoes() {
         let r = enterRig()

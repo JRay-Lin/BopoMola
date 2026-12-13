@@ -42,7 +42,7 @@
 - **什麼時候算沒有前文**：`selectedRange` 是 `NSNotFound`；或 client 還有 marked text（`markedRange` 長度大於 0，且位置不是 `NSNotFound`）；或讀取回傳 nil；或隱私閘門擋住（擋時不讀，傳 NULL）。`markedRange` 長度是 0 時不論位置都算沒有 marked text，照樣讀：實機上 VS Code、Chrome、Finder 搜尋框回 `{插入點, 0}`，有的 App 回 `{NSNotFound, NSNotFound}`。
 - **範圍**：最多請求插入點前 256 個 UTF-16 單位（`LeftContext.maxUTF16`）；App 回傳更長時先夾到最後 256 個單位。範圍被截過（起點大於 0 或回傳被夾）時丟掉第一個 grapheme，避免切到代理對或 grapheme 中間。
 - **送給核心的內容**：從最後一個換行（`Character.isNewline`）或 NUL 之後取起（NUL 是斷點，不是刪掉），空白鍵設成「句尾送出並加空格」時去掉結尾的空白（半形空白、U+3000、Tab；不含換行；見下），保留最後 64 個 grapheme 的原文（`LeftContext.maxGraphemes`）。終端機類 App（`LeftContext.terminals`）只傳尾端連續的漢字、最多 2 字（那個設定下同樣先去掉結尾空白），因為終端機的一行裡是指令與輸出。
-- **句尾送出模式下結尾空白不算前文**：空白鍵設成「句尾送出並加空格」（`docs/spec/keys-and-composition.md` §4.1.3）時，App 裡是「你好 」核心拿到「你好」：這個模式每次送出都會留一個結尾空格，不去掉的話下一段的前文鍵（§2.1 只取尾端連續的漢字）是空的；這個模式下手動打的結尾空格也一樣去掉。其他兩個設定照原文讀，和沒有這個設定時逐字相同（「T 」仍是「T 」）。「中英文之間自動加空格」用的前一個字元（`docs/spec/english-mixed.md` §9）仍是原文的最後一個字元，所以看得到那個空格。
+- **句尾送出模式下結尾空白不算前文**：空白鍵設成「句尾送出並加空格」（`docs/spec/keys-and-composition.md` §4.1.4）時，App 裡是「你好 」核心拿到「你好」：這個模式每次送出都會留一個結尾空格，不去掉的話下一段的前文鍵（§2.1 只取尾端連續的漢字）是空的；這個模式下手動打的結尾空格也一樣去掉。其他兩個設定照原文讀，和沒有這個設定時逐字相同（「T 」仍是「T 」）。「中英文之間自動加空格」用的前一個字元（`docs/spec/english-mixed.md` §9）仍是原文的最後一個字元，所以看得到那個空格。
 - 前文只存在記憶體：殼不另外存放，核心在每次 commit、reset、錯誤碼 4、規則 22 放行之後清掉；空組字區收到按鍵而沒有剛設過前文時也清（`docs/spec/semantic-rerank.md` §5.2）。
 
 ### 2.3 核心收前文
