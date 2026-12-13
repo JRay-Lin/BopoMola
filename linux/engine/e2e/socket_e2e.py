@@ -33,7 +33,7 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
 T_GET_DIAG, T_CLEAR_LEARNING, T_MENU_ACTION, T_SET_APP = 9, 10, 12, 13
-T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT = 0x81, 0x82, 0x83, 0x84, 0x85
+T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
@@ -148,10 +148,13 @@ class Engine:
         self.sock = os.path.join(sock_dir, "engine.sock") if sock_dir else os.path.join(self.run, "bopomola", "engine.sock")
         self.err = os.path.join(TMP, f"{name}.err")
         config = os.path.join(TMP, "config")
+        self.config = config
         if settings is not None:
             # A settings file of its own (docs/spec/linux.md §4.1: one Name=number per line, owned by this uid, one link).
             config = os.path.join(TMP, f"config-{name}")
+            self.config = config
             os.makedirs(os.path.join(config, "bopomola"))
+            os.chmod(os.path.join(config, "bopomola"), 0o700)
             fd = os.open(os.path.join(config, "bopomola", "settings.conf"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(settings)
@@ -257,6 +260,24 @@ class Typist:
         self.seq += 1
         ty, body = self.call(frame(T_SET_ASCII, self.seq, struct.pack("<QBB", self.ctx, 1 if on else 0, 1 if learn else 0)))
         return parse_out(body) if ty == T_OUT else None
+
+    def get_config(self):
+        """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG."""
+        self.seq += 1
+        ty, body = self.call(frame(T_GET_CONFIG, self.seq))
+        if ty != T_CONFIG or len(body) < 38:
+            return None
+        (gen,) = struct.unpack_from("<Q", body, 0)
+        return gen, body[9], body[29]
+
+    def type_letters_commit(self, letters, learn=False):
+        """Layout 2/3: types raw ASCII letters then Space to commit the top Chinese candidate; returns (candidates, commit)."""
+        o = self.type([(KIND_CHAR, ord(c)) for c in letters], learn)
+        cands = o[4] if o else []
+        o2 = self.key(KIND_SPACE, 0, learn)
+        if o2 and o2[2]:
+            self.key(KIND_ESC, 0, learn)
+        return cands, (o2[1] if o2 else None)
 
     def pick_second(self, readings, learn, pick_learn=None, ascii_learn=None):
         """Types the readings, opens the window, picks the second candidate with `pick_learn` (default `learn`); with
@@ -401,6 +422,7 @@ def main():
 
         revision3_flags(e, data)
         full_width_isolation(e)
+        parity_w2_checks()
 
         other_uid(data)
         sandbox(e)
@@ -419,7 +441,7 @@ def main():
         for e in engines:
             e.stop()
         err = b"".join(open(os.path.join(TMP, n), "rb").read() for n in os.listdir(TMP) if n.endswith(".err"))
-        typed = [w for w in ["測", "試", "你", "電", "誓", "散熱", "大雨", "kate", "telegram"] if w.encode() in err]
+        typed = [w for w in ["測", "試", "你", "電", "誓", "散熱", "大雨", "病歷", "罪刑", "kate", "telegram", "shuangpin-custom"] if w.encode() in err]
         check("engine stderr holds no typed text or app name", not typed, repr(typed))
         shutil.rmtree(TMP, ignore_errors=True)
     return 1 if failures else 0
@@ -513,6 +535,150 @@ def full_width_isolation(e):
     finally:
         s1.close()
         s2.close()
+
+
+def write_atomic(path, data, mode=0o600):
+    """Atomically writes `data` (bytes or str) to `path` with `mode` so the 2-poll Stamp watcher sees a new inode."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def wait_until(pred, limit=10.0, step=0.35):
+    deadline = time.time() + limit
+    last = None
+    while time.time() < deadline:
+        ok, last = pred()
+        if ok:
+            return True, last
+        time.sleep(step)
+    return False, last
+
+
+def parity_w2_checks():
+    """LINUX-W2-PARITY: real-engine E2E for Shuangpin schemes 0/1/2, rebuild retention, fail-closed .dat, PackMedical,
+    PackLegal, and EnglishRawPreedit."""
+    # Custom scheme mapping q; -> ㄅㄧㄥ (whereas Microsoft maps q; -> ㄑㄧㄥ).
+    custom_json = '{"format":"shanjie.shuangpin.v1","initials":{"n":"ㄋ","h":"ㄏ","q":"ㄅ"},"zero_starts":["o"],"pairs":{"ni":["ㄋㄧ"],"hk":["ㄏㄠ"],"q;":["ㄅㄧㄥ"]}}'
+    bing_chars = set("並兵冰病併秉餅柄丙屏")
+    qing_chars = set("請清輕青情晴頃慶親")
+
+    # 1. Shuangpin engine: starts on ShuangpinScheme=2 with MISSING .dat -> must fail closed to Microsoft (0).
+    d_sp = os.path.join(TMP, "data-w2-sp")
+    os.makedirs(d_sp)
+    sp = Engine("w2-sp", d_sp, settings="Layout=2\nShuangpinScheme=2\n")
+    try:
+        s = sp.wait_ready()
+        if not s:
+            check("w2-sp engine becomes ready within 90 s", False)
+            return
+        t = Typist(s)
+        conf_path = os.path.join(sp.config, "bopomola", "settings.conf")
+        dat_path = os.path.join(sp.config, "bopomola", "shuangpin-custom.dat")
+
+        _, got = t.type_letters_commit("nihk")
+        _, q_miss = t.type_letters_commit("q;")
+        check("Layout=2 ShuangpinScheme=2 missing .dat fails closed to Microsoft (nihk->你好, q;->ㄑㄧㄥ)",
+              got == "你好" and bool(q_miss) and q_miss[0] in qing_chars, repr((got, q_miss)))
+
+        # Explicit Scheme=0 (Microsoft).
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=0\n")
+        ok, got = wait_until(lambda: (lambda c: (c == "你好", c))(t.type_letters_commit("nihk")[1]))
+        check("Layout=2 ShuangpinScheme=0 (Microsoft) decodes nihk->你好", ok, repr(got))
+
+        # Hot-reload to Scheme=1 (GB/T 34947-2017: ao=c, so nihc->你好 and nihk!=你好).
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=1\n")
+        ok, got = wait_until(lambda: (lambda c: (c == "你好", c))(t.type_letters_commit("nihc")[1]))
+        _, nihk_gb = t.type_letters_commit("nihk")
+        check("Layout=2 ShuangpinScheme=1 (GB) hot-reloads and decodes nihc->你好 (nihk!=你好)",
+              ok and nihk_gb != "你好", repr((got, nihk_gb)))
+
+        # Hot-reload to Scheme=2 with valid custom .dat (q; -> ㄅㄧㄥ).
+        write_atomic(dat_path, custom_json, 0o600)
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=2\nShuangpinCustomGen=1\n")
+        ok, q_custom = wait_until(lambda: (lambda c: (bool(c) and c[0] in bing_chars, c))(t.type_letters_commit("q;")[1]))
+        check("Layout=2 ShuangpinScheme=2 valid custom .dat hot-reloads (q;->ㄅㄧㄥ)", ok, repr(q_custom))
+
+        # Rebuild under ShuangpinScheme=2 triggered by PackMedical=1 must retain the custom keymap.
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=2\nShuangpinCustomGen=1\nPackMedical=1\n")
+        ok_rb, cfg = wait_until(lambda: (lambda c: (c is not None and (c[2] & 32) != 0, c))(t.get_config()))
+        _, q_after_rb = t.type_letters_commit("q;")
+        check("Layout=2 ShuangpinScheme=2 rebuild (PackMedical=1) retains custom scheme (q;->ㄅㄧㄥ)",
+              ok_rb and bool(q_after_rb) and q_after_rb[0] in bing_chars, repr((cfg, q_after_rb)))
+
+        # Fail-closed on corrupt .dat (bumped gen -> falls back to Microsoft without crashing).
+        write_atomic(dat_path, "{not a valid shuangpin scheme", 0o600)
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=2\nShuangpinCustomGen=2\nPackMedical=1\n")
+        ok_corrupt, q_corrupt = wait_until(lambda: (lambda c: (bool(c) and c[0] in qing_chars, c))(t.type_letters_commit("q;")[1]))
+        _, nihk_corrupt = t.type_letters_commit("nihk")
+        check("Layout=2 ShuangpinScheme=2 corrupt .dat fails closed to Microsoft (q;->ㄑㄧㄥ, nihk->你好)",
+              ok_corrupt and nihk_corrupt == "你好", repr((q_corrupt, nihk_corrupt)))
+
+        # Fail-closed on symlink .dat pointing to a valid scheme (must refuse symlink and stay on Microsoft).
+        gen_before = t.get_config()[0]
+        outside = os.path.join(TMP, "outside-valid.dat")
+        write_atomic(outside, custom_json, 0o600)
+        os.unlink(dat_path)
+        os.symlink(outside, dat_path)
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=2\nShuangpinCustomGen=3\nPackMedical=1\n")
+        ok_sym_gen, cfg_sym = wait_until(lambda: (lambda c: (c is not None and c[0] > gen_before, c))(t.get_config()))
+        _, q_sym = t.type_letters_commit("q;")
+        check("Layout=2 ShuangpinScheme=2 symlink .dat fails closed to Microsoft (q;->ㄑㄧㄥ)",
+              ok_sym_gen and bool(q_sym) and q_sym[0] in qing_chars, repr((cfg_sym, q_sym)))
+
+        t.s.close()
+    finally:
+        sp.stop()
+
+    # 2. PackMedical=1, PackLegal=1, and EnglishRawPreedit=1 on standard layout engine.
+    d_pk = os.path.join(TMP, "data-w2-packs")
+    os.makedirs(d_pk)
+    pk = Engine("w2-packs", d_pk, settings="PackMedical=1\nPackLegal=1\nEnglishRawPreedit=1\n")
+    try:
+        s = pk.wait_ready()
+        if not s:
+            check("w2-packs engine becomes ready within 90 s", False)
+            return
+        t = Typist(s)
+        conf_path = os.path.join(pk.config, "bopomola", "settings.conf")
+        cfg = t.get_config()
+        check("PackMedical=1 and PackLegal=1 load bits 32 and 64 in ClientConfig.loaded_packs_mask",
+              cfg is not None and (cfg[2] & 32) != 0 and (cfg[2] & 64) != 0, repr(cfg))
+
+        # Verify actual medical and legal pack words decode on the engine.
+        med_out = t.sentence("ㄅㄧㄥˋ ㄌㄧˋ ㄓㄞ ㄧㄠˋ", learn=False)
+        leg_out = t.sentence("ㄗㄨㄟˋ ㄒㄧㄥˊ ㄈㄚˇ ㄉㄧㄥˋ", learn=False)
+        check("PackMedical=1 decodes medical pack term 病歷摘要", med_out == "病歷摘要", repr(med_out))
+        check("PackLegal=1 decodes legal pack term 罪刑法定", leg_out == "罪刑法定", repr(leg_out))
+
+        # EnglishRawPreedit=1 shows raw ASCII keycap 'h' instead of zhuyin 'ㄘ' for an incomplete syllable.
+        o_raw = t.key(KIND_CHAR, ord("h"), learn=False)
+        t.key(KIND_ESC, 0, learn=False)
+        check("EnglishRawPreedit=1 shows raw keycap 'h' in preedit for unfinished syllable",
+              o_raw is not None and o_raw[2] == "h", repr(o_raw))
+
+        # Hot-reload off: PackMedical=0, PackLegal=0, EnglishRawPreedit=0.
+        write_atomic(conf_path, "PackMedical=0\nPackLegal=0\nEnglishRawPreedit=0\n")
+        ok_off, cfg_off = wait_until(lambda: (lambda c: (c is not None and (c[2] & (32 | 64)) == 0, c))(t.get_config()))
+        o_bopo = t.key(KIND_CHAR, ord("h"), learn=False)
+        t.key(KIND_ESC, 0, learn=False)
+        check("Hot-reload PackMedical=0 PackLegal=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
+              ok_off and o_bopo is not None and o_bopo[2] == "ㄘ", repr((cfg_off, o_bopo)))
+        t.s.close()
+    finally:
+        pk.stop()
 
 
 def other_uid(data):
