@@ -125,6 +125,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
             }
             Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => (seq, ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))),
             Accept::Msg(seq, ClientMsg::GetConfig) => (seq, ServerMsg::Config(engine::client_config())),
+            Accept::Msg(seq, ClientMsg::ClearLearning) => (seq, ServerMsg::Cleared { ok: engine::clear_learning() }),
             Accept::Msg(_, ClientMsg::Release { ctx }) => {
                 engine::release(Owner { conn, ctx });
                 continue;
@@ -145,7 +146,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 }
                 continue;
             }
-            // ClearLearning, MenuAction, GetDiag, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
+            // MenuAction, GetDiag, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
             _ => return,
         };
         if !send(&mut s, seq, &m) {
@@ -199,7 +200,6 @@ pub fn run() -> i32 {
         eprintln!("bopomola-engine: the socket entry does not run as root or setuid, or could not set itself up");
         return code;
     }
-    config::prediction_has_ui();
     let bound = match socket::bind(std::env::var_os("XDG_RUNTIME_DIR").as_deref()) {
         Ok(b) => b,
         Err(f) => {

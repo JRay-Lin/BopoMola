@@ -114,7 +114,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(r.model.englishEnabled, "the window followed the menu's layout change")
     }
 
-    /// docs/spec/english-mixed.md §11 / 5.2 with docs/spec/english-mixed.md §10.1: the window's 重打同一個位置算英文 choice has no value false (the store stays nil until chosen), goes to the
+    /// docs/spec/english-mixed.md §11 / 5.2 with docs/spec/english-mixed.md §10.1: the window's 重複打同一個位置算英文 choice has no value false (the store stays nil until chosen), goes to the
     /// store, and is greyed with the 中英混打 switch off, and with the switch greyed (Eten); the setting is kept. The
     /// notes under the two choices are the spec's lines, and the "英文的顯示" choice is gone.
     func testEnglishOverwriteChoiceStoresAndFollowsTheSwitch() {
@@ -135,7 +135,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(r.model.englishOverwriteEnabled)
         r.controller.session.perform(.toggleEnglish)
         XCTAssertFalse(r.model.englishOverwriteEnabled, "the menu's switch off greys it too")
-        XCTAssertEqual(MenuEntry.Text.englishOverwrite, "重打同一個位置算英文")
+        XCTAssertEqual(MenuEntry.Text.englishOverwrite, "重複打同一個位置算英文")
         XCTAssertEqual(MenuEntry.Text.englishOverwriteNote, "ok、rust、gta6 這類字要靠它。開了之後，用重打同一個位置來改錯的注音也會變成英文（馬上按 Esc 變回注音）。")
         XCTAssertEqual(MenuEntry.Text.englishKeyOrderNote, "打了聲調鍵才發現音節不存在時，整段變成英文（馬上按 Esc 變回注音）；「快打時鍵序顛倒不當英文」關著時，注音鍵沒照順序也會變成英文。")
         XCTAssertEqual(MenuEntry.Text.englishReversalGuard, "快打時鍵序顛倒不當英文")
@@ -522,7 +522,7 @@ final class SettingsTests: XCTestCase {
 
     func testMenuHasTheSettingsItemBeforeClear() {
         let r = rig()
-        XCTAssertEqual(r.controller.session.menu.map(\.title), ["標準鍵盤", "倚天鍵盤", "小鶴雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(r.controller.session.menu.map(\.title), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         var opened = 0
         r.shell.onOpenSettings = { opened += 1 }
         r.controller.session.perform(.openSettings)

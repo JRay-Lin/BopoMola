@@ -15,7 +15,7 @@
 
 ### 1.2 `changes` job：要不要跑測試
 
-- 用 `git diff --no-renames --name-only` 列出變動的路徑，交給 `scripts/ci-changes.sh`，按固定順序輸出八個值：`run`（要不要跑測試）、`core`（PR 要不要跑三個 release `core` job、`debug` 的核心／`cli`／rowstats 步驟、`debug-tests`、`windows` 的核心／rowstats 步驟、`windows-tests`、`rowstats`（與 `win` 同開時）及 `swift` 內的 `macOS-only core checks (PR)`）、`mac_app`（PR 要不要跑 macOS 的 `swift` 與 `shell`）、`win`（PR 要不要跑 `windows` 與 `debug` 內的八個 Windows crate 測試）、`win_msi`（PR 要不要跑 `windows-msi` 兩個架構打包 job）、`linux`（PR 要不要跑 `linux-engine` 與 `linux-settings-old`）、`linux_fcitx5_old`（PR 要不要跑 `linux-fcitx5-old` 兩個舊發行版容器 C++ 編譯檢查）、`python`（PR 要不要跑 `python`）。其餘 job 都 `needs: changes`；PR 階段依各自對應旗標過濾，且 `core` 三片跑在 `ubuntu-24.04`、只有 `swift` 與 `shell` 用 `macos-26`；推到 `main` 時只要 `run=true`，全部 21 個 job（含 5 個 `macos-26` job 與 `windows-msi`）一律全跑，不看七個分面旗標（發版關卡只看 `main` 的 push run，§5.3）。
+- 用 `git diff --no-renames --name-only` 列出變動的路徑，交給 `scripts/ci-changes.sh`，按固定順序輸出八個值：`run`（要不要跑測試）、`core`（PR 要不要跑四個 release `core-pr` job、`debug` 的核心／`cli`／rowstats 步驟、`debug-tests`、`windows` 的核心／rowstats 步驟、`windows-tests`、`rowstats`（與 `win` 同開時）及 `swift` 內的 `macOS-only core checks (PR)`）、`mac_app`（PR 要不要跑 macOS 的 `swift` 與 `shell`）、`win`（PR 要不要跑 `windows` 與 `debug` 內的八個 Windows crate 測試）、`win_msi`（PR 要不要跑 `windows-msi` 兩個架構打包 job）、`linux`（PR 要不要跑 `linux-engine` 與 `linux-settings-old`）、`linux_fcitx5_old`（PR 要不要跑 `linux-fcitx5-old` 兩個舊發行版容器 C++ 編譯檢查）、`python`（PR 要不要跑 `python`）。其餘 job 都 `needs: changes`；PR 階段依各自對應旗標過濾，且 `core-pr` 四片跑在 `ubuntu-24.04`、只有 `swift` 與 `shell` 用 `macos-26`；推到 `main` 時只要 `run=true`，全部 21 個 job（含 `core` 三片與 `swift`/`shell` 共 5 個 `macos-26` job 及 `windows-msi`）一律全跑，不看七個分面旗標（發版關卡只看 `main` 的 push run，§5.3）。
 - `changes` 先跑 `scripts/test-ci-changes.sh`（`scripts/ci-changes.sh` 每條規則的案例，含路徑字首的陷阱與空輸入），任一案例不對就整個 job 失敗；接著才算八個值。腳本沒印出的值當成 `true`（多跑不少跑）。
 - 比較範圍：PR 用 merge base（三個點）；推到 main 用兩棵樹直接比（兩個點），所以 force push 掉的 commit 也算。`--no-renames` 是為了不去取檔案內容；改名時舊路徑與新路徑都列出，結果偏向保守（多跑）。
 - checkout 用 `fetch-depth: 0` 加 `filter: blob:none`：要完整歷史，不要檔案內容。
@@ -31,7 +31,8 @@
   - `cli/*`：`run=true`、`core=true`、`mac_app=true`（`swift`／`shell` 會建 `shanjie-eval`）、`win=true`（rowstats）、`python=true`（`--lenient-dump`）；PR 階段略過 Linux 與 `windows-msi`。
   - `eval/golden/*`：`run=true`、`core=true`、`mac_app=true`（`swift` 跑 macOS 專屬 libm／Accelerate golden）、`win=true`、`python=true`；PR 階段略過 Linux 與 `windows-msi`。
   - `eval/*`（如 `eval/dev/user-reported.txt`，且不在 `eval/golden/*`、`eval/bench/{results,kpi}/*`）：`run=true`、`core=true`、`win=true`（rowstats）、`python=true`；PR 階段不佔 macOS runner，亦略過 Linux 與 `windows-msi`。
-  - `tools/*`：`run=true`、`core=true`（`cli/tests` 會呼叫 `tools/build_probe.py`）、`python=true`；PR 階段略過 macOS、Windows 與 Linux。
+  - `tools/bench.py`、`tools/test_bench.py`、`tools/kpi.py`、`tools/test_kpi.py`：`run=true`、`python=true`（純 Python 評測與 KPI 腳本，Rust 測試不呼叫，不佔 `core-pr`／`debug`）。
+  - 其餘 `tools/*`：`run=true`、`core=true`（`cli/tests` 會呼叫 `tools/build_probe.py`）、`python=true`；PR 階段略過 macOS、Windows 與 Linux。
   - `data/*`：`run=true`、`core=true`、`mac_app=true`、`win=true`、`win_msi=true`、`linux=true`、`python=true`（僅略過純 C++ 的 `linux-fcitx5-old`）。
   - 其他路徑（含 `Cargo.toml`、`Cargo.lock`、`.github/workflows/ci.yml`、未列出的 `scripts/*` 與任何新目錄）一律八個全開（保守多跑）。
   - 只認整段資料夾名：`macosx/…`、`windowsfoo/…`、`linuxfoo/…`、`corefoo/…`、`scripts/windowsx.sh` 都算「其他路徑」；`linux/fcitx5x/…` 落在 `linux/*` 而非 `linux/fcitx5/*`。
@@ -53,7 +54,8 @@
 | job | runner | 內容 | 逾時 |
 |---|---|---|---|
 | `changes` | ubuntu-latest | §1.2 | 5 分 |
-| `core (cli)`、`core (share)`、`core (rest)` | PR：`ubuntu-24.04`；`main`：`macos-26` | 下載並核對模型；`core` 與 `cli` 套件的 release 測試分三片（§3.1）；PR 僅在 `core=true` 時跑（§1.2） | 各 45 分 |
+| `core (cli)`、`core (share)`、`core (rest)` | `main` push：`macos-26` | 下載並核對模型；`core` 與 `cli` 套件的 release 測試分三片（§3.1），僅在非 PR（`main` push）跑以維持 5 個 macOS runner 上限 | 各 45 分 |
+| `core-pr (cli)`、`core-pr (share)`、`core-pr (pack)`、`core-pr (rest)` | PR：`ubuntu-24.04` | 下載並核對模型；PR 階段的 `core` 與 `cli` release 測試分四片（§3.1），拆出 `pack` 片（`pack_layer`＋`engine_cap`）降低單片耗時；僅在 `core=true` 時跑（§1.2） | 各 45 分 |
 | `debug` | ubuntu-24.04 | 下載並核對模型；`core=true` 時跑 `core` examples/unit/doc、`cli` unit；`win=true` 時跑 `shanjie-win-proto` debug 與八個 Windows crate 的 release 測試；`core=true && win=true` 時建評測 CLI 並跑六份 rowstats（Windows 比對的 Linux 側）；PR 僅在 `core=true \|\| win=true` 時跑 | 30 分 |
 | `debug-tests (1)`、`debug-tests (2)` | ubuntu-24.04 | 下載並核對模型；`core/tests/*.rs`（debug）分兩片（§3.2）；PR 僅在 `core=true` 時跑 | 各 45 分 |
 | `linux-engine` | ubuntu-24.04 | 下載並核對模型；裝 ibus、gir1.2-ibus-1.0、python3-gi、dbus-bin、dbus-daemon、fcitx5、fcitx5-modules、fcitx5 開發套件、cmake、g++、bubblewrap、pkg-config、libgtk-4-dev、libadwaita-1-dev；`cargo test --locked -p bopomola-engine`、`-p bopomola-settings-file` 與 `-p bopomola-fcitx5-client`；設定程式的建置與測試（`cargo test --locked --manifest-path linux/settings/Cargo.toml`，`docs/spec/linux.md` §10）；`bopomola-engine` 的 release 建置（`dev`）；不碰桌面的 IBus 按鍵 E2E（`linux/engine/e2e/e2e.sh`，`docs/spec/linux.md` §6）；socket 入口的 E2E（`linux/engine/e2e/socket_e2e.py`）；客戶端對真引擎的測試（`--test engine`）；以 CMake 建 fcitx5 addon 並核對 `.so` 只匯出 `fcitx_addon_factory_instance`；不碰桌面的 fcitx5 E2E（`linux/fcitx5/e2e/e2e.sh`，`docs/spec/linux.md` §7.8）；PR 僅在 `linux=true` 時跑 | 45 分 |
@@ -67,7 +69,7 @@
 | `swift` | macos-26 | 下載並核對模型；核心靜態庫；PR 且 `core=true` 時加跑 macOS 專屬核心檢查（Accelerate `tinylm::`、`predidx` macOS 雜湊釘選與 macOS libm f64 golden）；核心對兩個 iOS 目標平台的 `cargo check`；C 標頭冒煙測試；Swift 測試；PR 僅在 `mac_app=true` 時跑（§1.2） | 90 分 |
 | `shell` | macos-26 | 沙盒組建、容器移轉、selftest、驗收檢查、安裝程式、Homebrew cask（不含 Swift 測試）；PR 僅在 `mac_app=true` 時跑（§1.2） | 30 分 |
 
-- `main` push 全跑佔 5 個 macOS runner（`core` 的三片、`swift`、`shell`）；PR 階段 `core` 三片改跑 `ubuntu-24.04`（無排隊），所以 PR 最多只佔 **2 個** macOS runner（`swift`、`shell`，並於 `swift` 補跑 macOS 專屬的 Accelerate `tinylm::`、`predidx` macOS 雜湊釘選與 7 個 libm f64 golden：`engine_digits` 4 項、`pack_oov`、`engine_auto_english`、`cli/tests/golden::predict_matches_python_golden`），未觸及 `mac_app` 的 PR（如只改 Windows、Linux、`tools/` 或非 golden 的 `eval/`）一個都不佔（§1.2）。GitHub 免費與 Pro 方案整個帳號同時最多 5 個 macOS job，名額由帳號下所有專案共用；把 PR 階段縮減為最多 2 個 macOS runner，避免單一 PR 就佔滿帳號上限並大幅緩解排隊。
+- `main` push 全跑佔 5 個 macOS runner（`core` 的三片、`swift`、`shell`）；PR 階段改跑 `core-pr` 四片於 `ubuntu-24.04`（無排隊），所以 PR 最多只佔 **2 個** macOS runner（`swift`、`shell`，並於 `swift` 補跑 macOS 專屬的 Accelerate `tinylm::`、`predidx` macOS 雜湊釘選與 7 個 libm f64 golden：`engine_digits` 4 項、`pack_oov`、`engine_auto_english`、`cli/tests/golden::predict_matches_python_golden`），未觸及 `mac_app` 的 PR（如只改 Windows、Linux、`tools/` 或非 golden 的 `eval/`）一個都不佔（§1.2）。GitHub 免費與 Pro 方案整個帳號同時最多 5 個 macOS job，名額由帳號下所有專案共用；把 PR 階段縮減為最多 2 個 macOS runner，避免單一 PR 就佔滿帳號上限並大幅緩解排隊。
 - 分片的 job 用 `strategy.matrix`（鍵 `shard`），`fail-fast: false`：一片失敗，其他片照樣跑完。片名與每一片跑哪些檔見 §3.1 的「分片」。
 - 所有 action 都用 commit SHA 釘住（註解寫版本）。
 - 所有 checkout 都 `persist-credentials: false`。
@@ -89,24 +91,25 @@
 
 ## 3. 各 job 的內容
 
-### 3.1 `core`（release，三片；PR 跑 `ubuntu-24.04`、`main` 跑 `macos-26`）
+### 3.1 `core`（`main` push，三片 `macos-26`）與 `core-pr`（PR，四片 `ubuntu-24.04`）
 
-- 三片合起來跑的就是 `cargo test --release --locked -p core -p cli` 跑的全部測試，每個測試恰好一次；都用 release、`--locked`。整個 workspace（`make test-rust` 的那一條）另外還有八個 Windows crate，它們的 release 測試在 Linux 的 `debug`（§3.2）與 Windows 的 `windows`、`windows-msi`（§3.3、§3.7）跑，不在 macOS：
-  - `core (cli)`：`cargo test -p cli --release --locked`（`cli` 套件的全部目標與 doc-test）。
-  - `core (share)`：
+- 兩組各自合起來跑的都是 `cargo test --release --locked -p core -p cli` 的全部測試，每個測試恰好一次；都用 release、`--locked`。整個 workspace（`make test-rust` 的那一條）另外還有八個 Windows crate，它們的 release 測試在 Linux 的 `debug`（§3.2）與 Windows 的 `windows`、`windows-msi`（§3.3、§3.7）跑，不在 macOS：
+  - `cli`（`core (cli)`／`core-pr (cli)`）：`cargo test -p cli --release --locked`（`cli` 套件的全部目標與 doc-test）。
+  - `share`（`core (share)`／`core-pr (share)`）：
     1. `cargo build -p core --release --locked --examples`，再 `test -f target/release/examples/pack_switch_bench`（那支 example 只編不跑；指定了測試目標的 `cargo test` 不會順便編它，而 `cargo test --examples` 會把它當成 0 個測試的執行檔來跑，所以另外編）；
-    2. `cargo test -p core --release --locked --lib --bins`，加上這一片的 `--test` 清單（現在是 `engine_share`、`engine_auto_english`、`engine_cap`）；
+    2. `cargo test -p core --release --locked --lib --bins`，加上這一片的 `--test` 清單（`macos` 與 `pr` 各自依 `scripts/ci-shards.tsv` 分配）；
     3. `cargo test -p core --release --locked --doc`。
-  - `core (rest)`：`cargo test -p core --release --locked`，帶其餘每個 `core/tests/*.rs` 的 `--test`。
-- **分片**（三個平台共用，`windows-tests` 與 `debug-tests` 見 §3.3、§3.2）：
-  - `scripts/ci-shards.tsv`：三欄「平台（`macos`、`windows`、`debug`）、片名、`core/<測試檔名>`」，只列離開最後一片的檔；同一平台裡沒列到的 `core/tests/*.rs` 都屬於該平台的最後一片（macOS `rest`，Windows 與 Linux `2`）。所以新增一個 `core/tests/*.rs` 不必改 CI 就會被跑到。只分 `core` 的整合測試；`cli/tests` 不進表，由 `core (cli)` 整包跑，新增 `cli/tests/*.rs` 同樣不必改 CI。
-  - `scripts/ci-shard.sh <平台> <片名>` 印出那一片的 `--test <名稱>` 參數（一行；macOS 的 `cli` 什麼都不印），`ci.yml` 的三個分片 job（`core`、`windows-tests`、`debug-tests`）照它組 `cargo test` 指令，自己不寫任何分片測試檔名。`--names` 印出該平台的片名，寫死在腳本裡：`macos` 是 `cli`、`share`、`rest`，`windows` 與 `debug` 是 `1`、`2`。
+  - `pack`（僅 `core-pr (pack)`）：`cargo test -p core --release --locked`，跑 `scripts/ci-shards.tsv` 分配給 `pr pack` 的較慢測試檔（`pack_layer`、`engine_cap`），讓 PR 階段 `ubuntu-24.04` 各片時間更均衡。
+  - `rest`（`core (rest)`／`core-pr (rest)`）：`cargo test -p core --release --locked`，帶其餘每個 `core/tests/*.rs` 的 `--test`。
+- **分片**（四個平台共用，`windows-tests` 與 `debug-tests` 見 §3.3、§3.2）：
+  - `scripts/ci-shards.tsv`：三欄「平台（`macos`、`pr`、`windows`、`debug`）、片名、`core/<測試檔名>`」，只列離開最後一片的檔；同一平台裡沒列到的 `core/tests/*.rs` 都屬於該平台的最後一片（`macos`／`pr` 為 `rest`，Windows 與 Linux 為 `2`）。所以新增一個 `core/tests/*.rs` 不必改 CI 就會被跑到。只分 `core` 的整合測試；`cli/tests` 不進表，由 `cli` 片整包跑，新增 `cli/tests/*.rs` 同樣不必改 CI。
+  - `scripts/ci-shard.sh <平台> <片名>` 印出那一片的 `--test <名稱>` 參數（一行；`macos` 與 `pr` 的 `cli` 什麼都不印），`ci.yml` 的四個分片 job（`core`、`core-pr`、`windows-tests`、`debug-tests`）照它組 `cargo test` 指令，自己不寫任何分片測試檔名。`--names` 印出該平台的片名，寫死在腳本裡：`macos` 是 `cli`、`share`、`rest`，`pr` 是 `cli`、`share`、`pack`、`rest`，`windows` 與 `debug` 是 `1`、`2`。
   - 腳本每次執行都先檢查整張表，不合就非零結束、訊息寫出哪一列或哪個檔：每一列的片名是該平台有的（`cli` 不收 `core/tests` 的檔）；每個檔都存在；同一平台內沒有檔出現兩次；沒有空的片（空的片不帶 `--test`，會把全部的檔再跑一次）；每個平台各片合起來恰好是 `core/tests/*.rs`。
-  - 每一片的第一步是 `scripts/ci-shard.sh <平台> --check-matrix`：讀 `ci.yml` 裡自己這個 job（`core`、`windows-tests`、`debug-tests`）的 `shard: […]` 那一行，和 `--names` 比，數量或名稱不同就失敗。
+  - 每一片的第一步是 `scripts/ci-shard.sh <平台> --check-matrix`：讀 `ci.yml` 裡自己這個 job（`core`、`core-pr`、`windows-tests`、`debug-tests`）的 `shard: […]` 那一行，和 `--names` 比，數量或名稱不同就失敗。
   - 核心套件沒有 `[[test]]` 改名與 benches，所以檔名就是測試目標名。
   - 分配只為了讓各片時間相近（表裡的註解寫了依據的秒數）；怎麼分都不影響跑到哪些測試。
   - 帶好幾條 cargo 指令的步驟用 `set -x`，讓 log 印出每一條實際執行的指令：`scripts/ci-testset.py` 靠那一行判定測試執行檔屬於哪個套件（§6）。
-  - 測試：`scripts/test-ci-shard.sh`（`shell` job 執行）用實際的 `ci.yml` 與表確認三個平台的 matrix 片名通過比對、每個平台各片合起來是 `core/tests/*.rs` 各一次；再用假的檔名樹確認正常輸出、新的 `core/tests` 檔落在最後一片、新的 `cli/tests` 檔什麼都不改，以及上面每一種拒絕。
+  - 測試：`scripts/test-ci-shard.sh`（`shell` job 執行）用實際的 `ci.yml` 與表確認四個平台的 matrix 片名通過比對、每個平台各片合起來是 `core/tests/*.rs` 各一次；再用假的檔名樹確認正常輸出、新的 `core/tests` 檔落在最後一片、新的 `cli/tests` 檔什麼都不改，以及上面每一種拒絕。
 - 必須在 release 跑、且 `main` 上必須在 macOS 跑的原因（PR 階段改由 `ubuntu-24.04` 跑三片 release，並將主要的 macOS 專屬檢查放進 `swift` 的 `macOS-only core checks (PR)` 步驟，見 §3.5；其餘三項較慢或屬 `cli` 的 macOS 條件檢查 `engine_mixed::timing_english_completions`、`cli/tests/colloquial::no_option_is_byte_identical_to_before`、`cli/tests/reading_decode::no_reading_decode_is_what_main_printed` 留於 `main` push 的 `macos-26` 全量跑）：
   - 重播測試的逐鍵 p95 < 16 ms 斷言只有 release 才有意義。這個門檻寫在 `core/tests/common/key_budget.rs`，只有 `ci.yml` 的 `core` job 設 `SHANJIE_KEY_BUDGET_MS=25`：共用的 GitHub 託管 macOS runner 上，重播在 #218 之後量到 16.047、16.219 ms（CI run 46977491404 的 `keys 8336 … p95` 行），速度改以量測機的發版量測為準（`docs/spec/evaluation.md` §7），所以那裡只擋大幅退步。本機、量測機與延遲關卡（`latency-gate.yml`）照舊是 16 ms；
   - 數個 macOS 專屬 libm f64 golden（`core/tests/engine_digits.rs` 4 項、`core/tests/pack_oov.rs`、`core/tests/engine_auto_english.rs`、`cli/tests/golden.rs` 的 `predict_matches_python_golden`）與 `predidx` macOS 雜湊釘選在 Linux 的 libm 末位不同，只有 macOS 實際比對；
@@ -176,7 +179,7 @@
 7. 安裝腳本在暫存家目錄與假 App 下的檔案處理（`scripts/test-install-ime.sh`；不可能註冊任何東西）。
 8. 內附 selftest（拋棄式 ID）：執行前該 ID 的 container 不存在、執行後存在（證明在沙盒裡執行）。
 9. 正式 ID 組建的驗收檢查（`scripts/check-app.sh`）。
-10. entitlements 與 Sparkle 的 24 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
+10. entitlements 與 Sparkle 的 25 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
 11. 安裝程式的檢查（`make installer`、`scripts/check-installer.sh`，只檢查不啟動）。
 12. Homebrew cask：`scripts/test-render-cask.sh`，再把 `scripts/render-cask.sh` 產生的 cask 放進 `Casks/` 目錄跑 `brew style`（brew 只在 `Casks/` 目錄下套 cask 規則）。
 
@@ -300,8 +303,8 @@
 | `make test-swift-timing` | 同一套 Swift 測試加上 `-Xswiftc -DSHANJIE_TIMING`（計時建置，`docs/spec/semantic-rerank.md` §8.6；`TimingTests` 只在這個旗標下編譯） |
 | `make selftest-bundled` | 用 release 設定、拋棄式 ID 組出 `build/selftest/善解（開發版）.app`（沙盒、沒有移轉清單），從 bundle 自己的 `Resources/` 跑 `--selftest`（含用 `Resources/packs` 打一個詞包詞） |
 | `scripts/test-install-ime.sh` | 在暫存 HOME 用只會 `exit 1` 的假 app 跑 `install-ime.sh` 的檔案處理（`SHANJIE_INSTALL_FILES_ONLY=1`，不結束行程、不註冊）；`lsregister`、`pkill`、`pgrep` 換成只記錄呼叫的替身，每個情況都斷言沒被呼叫 |
-| `make bundle` ＋ `scripts/check-app.sh` | 不帶參數時組出開發版 `build/善解（開發版）.app`；`make bundle BUNDLE_ID=com.nyanako.inputmethod.shanjie` 組出正式版 `build/善解輸入法.app`（多一份 `container-migration.plist`）。兩者都是 ad-hoc、App 沙盒的三個 entitlements。要檢查的 ID 由 `EXPECTED_BUNDLE_ID` 給（沒給時是正式 ID）；`SKIP_RUN=1` 只做 check 2、3、不執行 bundle；`CI` 以外遇到正式 ID 時 check 6 拒絕執行 |
-| `scripts/check-entitlements.sh <app>` | entitlements 經 `plutil` 正規化後必須整份等於三個鍵：`app-sandbox`、`network.client`、mach-register `[<ID>_Connection]`（也要等於 `InputMethodConnectionName`）。`check-app.sh` check 3 呼叫它；`release.yml` 的 `verify()` 有同一套比對的副本。只讀，不執行 bundle |
+| `make bundle` ＋ `scripts/check-app.sh` | 不帶參數時組出開發版 `build/善解（開發版）.app`；`make bundle BUNDLE_ID=com.nyanako.inputmethod.shanjie` 組出正式版 `build/善解輸入法.app`（多一份 `container-migration.plist`）。兩者都是 ad-hoc、App 沙盒的四個 entitlements。要檢查的 ID 由 `EXPECTED_BUNDLE_ID` 給（沒給時是正式 ID）；`SKIP_RUN=1` 只做 check 2、3、不執行 bundle；`CI` 以外遇到正式 ID 時 check 6 拒絕執行 |
+| `scripts/check-entitlements.sh <app>` | entitlements 經 `plutil` 正規化後必須整份等於四個鍵：`app-sandbox`、`network.client`、`files.user-selected.read-only`、mach-register `[<ID>_Connection]`（也要等於 `InputMethodConnectionName`）。`check-app.sh` check 3 呼叫它；`release.yml` 的 `verify()` 有同一套比對的副本。只讀，不執行 bundle |
 | `scripts/test-sandbox-mutations.sh [app]` | 正式 ID 組建的 24 份複本各改一處，各自要讓 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）照預期失敗或通過；複本放在暫存目錄，從不執行 |
 | `scripts/test-sandbox-migration.sh`（只在 CI） | 沒有清單的組建不搬資料、正式 ID 的組建把學習資料與偏好設定搬進 container、只搬一次。`CI` 不是 `true`、`HOME` 不是帳號的家目錄、或資料已經存在時拒絕，什麼都不寫、不啟動。**不要在自己的機器上跑**：成功時學習資料就在正式版的 container 裡了 |
 | `scripts/test-render-cask.sh` | `render-cask.sh`：正常參數只改 cask 範本的 `version`、`sha256` 兩行；參數格式不對、範本缺行或重複、範本不存在時一律 exit 1 且沒有輸出；用 Homebrew 的載入器確認 cask 的 `postflight_steps` 剛好有一個 `match: :full` 的 `terminate_process`，再用 `pgrep -f` 比對替身行程 |

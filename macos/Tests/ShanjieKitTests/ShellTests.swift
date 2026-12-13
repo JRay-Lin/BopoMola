@@ -300,12 +300,51 @@ final class ShellTests: XCTestCase {
         let c = Controller(makeShell())
         c.session.activate()
         c.type("su3")
-        XCTAssertFalse(c.press(Keys.keypad0))
+        let f1 = UInt16(kVK_F1)
+        XCTAssertFalse(c.press(f1))
         XCTAssertEqual(c.client.text, "你")
         XCTAssertEqual(c.client.marked, "")
         let calls = c.client.calls
-        XCTAssertFalse(c.press(Keys.keypad0), "empty composition: pass through")
+        XCTAssertFalse(c.press(f1), "empty composition: pass through")
         XCTAssertEqual(c.client.calls, calls)
+    }
+
+    func testNumpadEmptyComposingCandidateAndUnfinished() {
+        let c = Controller(makeShell())
+        c.session.activate()
+        let kp1 = UInt16(kVK_ANSI_Keypad1)
+        let kp2 = UInt16(kVK_ANSI_Keypad2)
+        let kp3 = UInt16(kVK_ANSI_Keypad3)
+        // Empty composition passes through.
+        XCTAssertFalse(c.press(kp1))
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertEqual(c.client.marked, "")
+        // Composing: keypad digits stay inside the underline in exact order.
+        c.type("hk4g4")
+        XCTAssertEqual(c.client.marked, "測試")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertTrue(c.press(kp3))
+        XCTAssertEqual(c.client.marked, "測試123")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "測試123")
+        XCTAssertEqual(c.client.marked, "")
+        // Candidate window open: keypad 2 picks candidate #2.
+        c.type("g4")
+        XCTAssertTrue(c.press(UInt16(kVK_DownArrow)))
+        XCTAssertTrue(c.panel.visible && c.panel.items.count >= 2)
+        let second = c.panel.items[1]
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertFalse(c.panel.visible)
+        XCTAssertEqual(c.client.marked, second)
+        XCTAssertTrue(c.press(Keys.esc))
+        // Unfinished Zhuyin alone: drops unfinished syllable and commits digit.
+        c.type("hk")
+        XCTAssertEqual(c.client.marked, "ㄘㄜ")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertEqual(c.client.text, "測試1231")
     }
 
     func testNilEventAndFlagsChanged() {
@@ -675,6 +714,33 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(store.simplifiedOutput, false)
         XCTAssertEqual(c.client.calls, calls)
         XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開", "簡體中文輸出：關"])
+
+        let capsLockKey = Keys.event(UInt16(kVK_ANSI_G), flags: modifiers.union(.capsLock), characters: "G")
+        XCTAssertTrue(c.session.handle(capsLockKey))
+        XCTAssertEqual(store.simplifiedOutput, true)
+        XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開", "簡體中文輸出：關", "簡體中文輸出：開"])
+    }
+
+    func testSimplifiedOutputFallsBackToOriginalWhenTablesMissing() throws {
+        let minimal = try XCTUnwrap(TestData.resources())
+        try FileManager.default.removeItem(at: minimal.appendingPathComponent("TSPhrases.txt"))
+        try FileManager.default.removeItem(at: minimal.appendingPathComponent("TSCharacters.txt"))
+        let shell = Shell(resources: minimal, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
+                          predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(),
+                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(),
+                          rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
+                          appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
+                          simplifiedOutputStore: MemorySimplifiedOutputStore(true))
+        XCTAssertNotNil(shell.engine)
+        let c = Controller(shell)
+        c.session.activate()
+        c.type("5k4")
+        XCTAssertEqual(c.client.marked, "這")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "這")
     }
 
     func testSimplifiedOutputConvertsCommitsAfterTraditionalCandidates() throws {
@@ -950,7 +1016,7 @@ final class ShellTests: XCTestCase {
     /// rebuild makes (the word pack switch and a layout switch rebuild it), and a new shell reads the stored on.
     func testEnglishMenuItemTogglesStoresRebuildsAndSurvivesRestart() {
         let store = MemoryEnglishStore(false)  // saved off; the default is on since docs/spec/english-mixed.md §1.1, §11
-        // `rust` as one token needs 重打同一個位置算英文, absent-means-off since docs/spec/english-mixed.md §10.1: stored on here.
+        // `rust` as one token needs 重複打同一個位置算英文, absent-means-off since docs/spec/english-mixed.md §10.1: stored on here.
         store.englishOverwrite = true
         let make = {
             Shell(resources: self.resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
@@ -1214,7 +1280,7 @@ final class ShellTests: XCTestCase {
         let line = "資料更新至 2026-10-06（維基百科）"
         // docs/spec/lexicon-and-packs.md §4.2: the date line moved to Settings (SettingsTests); the menu has one non-clickable pack line instead.
         // No pack file in this fixture, so no 已開啟的詞包 section either (testPackLineNamesTheLoadedPacks covers it).
-        XCTAssertEqual(titles(on), ["標準鍵盤", "倚天鍵盤", "小鶴雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(titles(on), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         XCTAssertFalse(titles(on).contains(line), "the date is not in the menu")
         XCTAssertEqual(on.session.shell.acgDataDate.map(MenuEntry.Text.acgDataDate), line, "the date Settings shows")
         try #"{"version": "x"}"#.write(to: manifest, atomically: true, encoding: .utf8)

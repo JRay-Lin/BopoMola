@@ -52,19 +52,30 @@ enum LeftContext {
 
     /// Steps 2-5: drop the first grapheme of a truncated read, start after the last line break (`Character.isNewline`) or NUL (a
     /// NUL is a break, not deleted: deleting it would join 中\0文 into 中文), keep the last `maxGraphemes` graphemes as they are
-    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left.
-    static func raw(_ text: String, truncated: Bool) -> String? {
+    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left. `trimSpaces` (空白鍵's commit mode only) drops the
+    /// trailing spaces first (docs/spec/learning.md §2.2).
+    static func raw(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
         let line = truncated ? Substring(text.dropFirst()) : Substring(text)
         let start = line.lastIndex { $0.isNewline || $0 == "\0" }.map(line.index(after:)) ?? line.startIndex
-        let kept = line[start...].suffix(maxGraphemes)
+        let kept = (trimSpaces ? trimTrailingSpaces(line[start...]) : line[start...]).suffix(maxGraphemes)
         return kept.isEmpty ? nil : String(kept)
+    }
+
+    /// docs/spec/learning.md §2.2: with 空白鍵 set to commit mode, spaces at the end of the text before the cursor are not context (the space
+    /// each commit adds, or one typed by hand): `你好 ` gives `你好`. Only horizontal whitespace (half-width, U+3000, tab); a line break still
+    /// starts a new line above. The other modes read the text as it is.
+    static func trimTrailingSpaces(_ s: Substring) -> Substring {
+        var s = s
+        while let c = s.last, c.isWhitespace, !c.isNewline { s = s.dropLast() }
+        return s
     }
 
     /// The trailing ≤ 2 consecutive Han characters of `text`, `nil` when there are none; the same
     /// rule and the same ranges as `learn::context_key` in core/src/learn.rs. `truncated` drops the
-    /// first grapheme, which may be half of a surrogate pair or of a cluster.
-    static func han(_ text: String, truncated: Bool) -> String? {
-        let scalars = (truncated ? Substring(text.dropFirst()) : Substring(text)).unicodeScalars
+    /// first grapheme, which may be half of a surrogate pair or of a cluster. `trimSpaces` as in `raw`.
+    static func han(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
+        let text = truncated ? Substring(text.dropFirst()) : Substring(text)
+        let scalars = (trimSpaces ? trimTrailingSpaces(text) : text).unicodeScalars
         let tail = scalars.reversed().prefix { isHan($0) }.prefix(2)
         return tail.isEmpty ? nil : String(String.UnicodeScalarView(tail.reversed()))
     }
@@ -134,7 +145,7 @@ public struct MenuEntry: Equatable, Sendable {
         public static let englishKeyOrder = "依按鍵順序判斷英文"
         public static let englishKeyOrderNote = "打了聲調鍵才發現音節不存在時，整段變成英文（馬上按 Esc 變回注音）；「快打時鍵序顛倒不當英文」關著時，注音鍵沒照順序也會變成英文。"
         /// The toggle after it and its line (docs/spec/english-mixed.md §11).
-        public static let englishOverwrite = "重打同一個位置算英文"
+        public static let englishOverwrite = "重複打同一個位置算英文"
         public static let englishOverwriteNote = "ok、rust、gta6 這類字要靠它。開了之後，用重打同一個位置來改錯的注音也會變成英文（馬上按 Esc 變回注音）。"
         /// The Shift-toggle switch in the settings window and the line under it (docs/spec/keys-and-composition.md §9.1).
         public static let shiftToggle = "單按 Shift 切換中英"
@@ -154,7 +165,29 @@ public struct MenuEntry: Equatable, Sendable {
         public static let halfPunctCustomize = "自訂半形符號"
         public static let halfPunctReset = "回復預設勾選"
         public static let halfPunctEtenNote = "倚天排列下 '、= 為注音鍵，維持注音。"
-        public static let halfPunctFlypyNote = "小鶴雙拼下 = 用於候選翻頁（組字區空時直接送出半形）。"
+        public static let halfPunctFlypyNote = "雙拼下 = 用於候選翻頁（組字區空時直接送出半形）。"
+        /// Layout 2's name in the menu and the settings window (the preference value stays `flypy`).
+        public static let layoutShuangpin = "雙拼"
+        /// The 雙拼方案 controls of the 鍵盤 section (docs/spec/macos-shell.md §9.3), shown only while the layout is 雙拼.
+        public static let shuangpinScheme = "雙拼方案"
+        public static let shuangpinMicrosoft = "微軟雙拼"
+        public static let shuangpinGB = "國標雙拼"
+        public static let shuangpinCustom = "自訂"
+        public static let shuangpinImport = "匯入自訂方案…"
+        public static let shuangpinReset = "恢復預設"
+        /// The open panel's confirm button.
+        public static let shuangpinImportPrompt = "匯入"
+        public static let shuangpinNote = "可匯入 vChewing、Fcitx5、Rime 的雙拼方案檔或善解自己的 JSON（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。"
+        public static func shuangpinCustomFile(_ name: String) -> String { "自訂方案：\(name)" }
+        /// One fixed message per failure (R2: no path, name, length or system error).
+        public static func shuangpinError(_ f: ShuangpinImportFailure) -> String {
+            switch f {
+            case .unreadable: "無法讀取這個檔案。"
+            case .size: "檔案必須在 64 KB 以內，而且不能是空的。"
+            case .invalid: "這個檔案不是可用的雙拼方案。"
+            case .save: "無法存取方案檔，請再試一次。"
+            }
+        }
         public static let halfPunctPinyinNote = "漢語拼音下 = 用於候選翻頁（組字區空時直接送出半形）。"
         /// The spacing toggle in the settings window and the line under it (docs/spec/english-mixed.md §9, §11).
         public static let spacing = "中英文之間自動加空格"
@@ -305,7 +338,8 @@ extension Session {
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
-        return (terminal ? LeftContext.han(text, truncated: truncated) : LeftContext.raw(text, truncated: truncated), text.last)
+        let trim = shell.spaceBehaviorEnabled && shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2: commit mode in the Zhuyin layouts only
+        return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
     }
 
     /// The menu (docs/spec/macos-shell.md §7 and docs/spec/learning.md §3, §10), in order.
@@ -320,7 +354,7 @@ extension Session {
         }
         items.append(MenuEntry(title: "標準鍵盤", action: .layout(.standard), checked: layout == .standard))
         items.append(MenuEntry(title: "倚天鍵盤", action: .layout(.eten), checked: layout == .eten))
-        items.append(MenuEntry(title: "小鶴雙拼", action: .layout(.flypy), checked: layout == .flypy))
+        items.append(MenuEntry(title: T.layoutShuangpin, action: .layout(.flypy), checked: layout == .flypy))
         items.append(MenuEntry(title: "漢語拼音", action: .layout(.pinyin), checked: layout == .pinyin))
         items.append(MenuEntry(title: T.simplifiedOutput, action: .toggleSimplifiedOutput, checked: shell.simplifiedOutputOn))
         items.append(MenuEntry(title: T.demote, action: .toggleDemote, checked: shell.demoteOn))

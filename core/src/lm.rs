@@ -4,7 +4,7 @@
 
 use crate::learn::{context_key, fine_key, mid_key, is_single, newword_score, record_key, Learner, Level, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX};
 use crate::lmidx::{self, LmIdxError};
-use crate::trigram::{MapError, MappedBytes, StagedBytes, StagedMapped, Tri, TriCtx, TriMemo};
+use crate::trigram::{MapError, MappedBytes, StagedBytes, Tri, TriCtx, TriMemo};
 use crate::{Error, Lexicon, PER_KEY};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,6 +19,72 @@ const UNSEEN_OVERLAY_PENALTY: f64 = 1.0;
 /// The formal profile's Kneser-Ney beta (docs/spec/models.md §6.2): not the side file's, which
 /// is the chat beta. Chat takes the beta the side file records.
 pub const FORMAL_KN_BETA: f64 = 0.75;
+
+/// Streaming iterator for `Lm::word_ids_iter` with distinct `'s` (`&Lm`) and `'a` (`&str`) lifetimes.
+/// Uses a lock-releasing copy-out buffer (`read_chunk`) so sequential vocabulary scans do not acquire
+/// a `BlockCache` shard lock per word.
+#[cfg(test)]
+pub(crate) struct WordIds<'s, 'a, I> {
+    lm: &'s Lm,
+    words: I,
+    j: usize,
+    top: &'a [u8],
+    buf: Vec<u8>,
+    buf_off: usize,
+    buf_len: usize,
+}
+
+#[cfg(test)]
+impl<'s, 'a, I> WordIds<'s, 'a, I> {
+    fn cmp_word(&mut self, start: usize, end: usize, wb: &[u8]) -> std::cmp::Ordering {
+        let len = end - start;
+        if start >= self.buf_off && end <= self.buf_off + self.buf_len {
+            return self.buf[start - self.buf_off..end - self.buf_off].cmp(wb);
+        }
+        if len <= 4096 {
+            if self.buf.is_empty() {
+                self.buf.resize(4096, 0);
+            }
+            let n = self.lm.raw.read_chunk(start, &mut self.buf);
+            self.buf_off = start;
+            self.buf_len = n;
+            if len <= n {
+                return self.buf[..len].cmp(wb);
+            }
+        }
+        self.lm.raw.cmp_bytes_at(start, len, wb)
+    }
+}
+
+#[cfg(test)]
+impl<'s, 'a, I: Iterator<Item = &'a str>> Iterator for WordIds<'s, 'a, I> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let w = self.words.next()?;
+        let wb = w.as_bytes();
+        if wb < self.top || w == "<s>" || w == "</s>" {
+            return Some(self.lm.word_id(w).unwrap_or(u32::MAX));
+        }
+        self.top = wb;
+        if self.j >= self.lm.v {
+            return Some(u32::MAX);
+        }
+        let mut v0 = self.lm.voff.get(self.j) as usize;
+        while self.j < self.lm.v {
+            let v1 = self.lm.voff.get(self.j + 1) as usize;
+            match self.cmp_word(v0 + 2, v1, wb) {
+                std::cmp::Ordering::Less => {
+                    self.j += 1;
+                    v0 = v1;
+                }
+                std::cmp::Ordering::Equal => return Some(self.j as u32),
+                std::cmp::Ordering::Greater => return Some(u32::MAX),
+            }
+        }
+        Some(u32::MAX)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -88,13 +154,14 @@ fn kn_beta(kn: &Kn, profile: Option<Profile>) -> f64 {
     }
 }
 
-/// Maps `path` read-only for staging, turning a 0-byte regular file into an empty `Mem` buffer so `parse_staged*` reports `Format`
-/// (matching `std::fs::read`), while missing, non-regular, unreadable, or past-`isize::MAX` paths remain `LmError::Io`.
+/// Opens `path` once and maps it temporarily for load-time validation, turning a 0-byte regular file into an empty `Mem`
+/// buffer so `parse_staged*` reports `Format` (matching `std::fs::read`), while missing, non-regular, unreadable, or
+/// past-`isize::MAX` paths remain `LmError::Io`.
 fn staged_or_empty(path: &Path) -> Result<StagedBytes, LmError> {
-    // SAFETY: callers follow the read-only mmap contract (no in-place rewrite or truncation while mapped;
+    // SAFETY: callers follow the read-only staging contract (no in-place rewrite or truncation while `TempMapped` is alive;
     // build_lm.py, build_classes.py, kn_cont.py, build_trigram.py and install paths replace files by rename).
-    match unsafe { StagedMapped::open(path) } {
-        Ok(m) => Ok(StagedBytes::Staged(m)),
+    match unsafe { StagedBytes::open_staged(path, None) } {
+        Ok(s) => Ok(s),
         Err(MapError::Empty) => Ok(StagedBytes::Mem(Vec::new())),
         Err(MapError::Io | MapError::TooLarge) => Err(LmError::Io),
     }
@@ -135,9 +202,9 @@ pub enum LmIdxFrom<'a> {
     Image(Vec<u8>),
 }
 
-/// One of the two tables a parse of the model builds: on the heap, or read in place from the model's index file (`lmidx`), each element
-/// decoded little-endian where it is read (no `unsafe`, no reinterpreted slice; the file's bytes need no alignment). A lookup reads an
-/// element with `get`: a range past the file's end reads as zeros, which the parse rules out by comparing every element with the model.
+/// One of the two tables a parse of the model builds: on the heap, or read on demand from the model's index file (`lmidx`)
+/// through `BlockFile` + `BlockCache`, each element decoded little-endian where it is read (no `unsafe`, no reinterpreted slice).
+/// Every element is verified against the model at load time; runtime OOB or I/O failures fail closed with a static pathless panic.
 enum IdxTab<T> {
     Heap(Vec<T>),
     Mapped { img: Arc<MappedBytes>, off: usize },
@@ -148,7 +215,18 @@ impl IdxTab<u32> {
     fn get(&self, i: usize) -> u32 {
         match self {
             IdxTab::Heap(v) => v[i],
-            IdxTab::Mapped { img, off } => crate::le32(img, off + 4 * i),
+            IdxTab::Mapped { img, off } => img.read_u32_le(off + 4 * i),
+        }
+    }
+
+    #[inline]
+    fn get_pair(&self, i: usize) -> (u32, u32) {
+        match self {
+            IdxTab::Heap(v) => (v[i], v[i + 1]),
+            IdxTab::Mapped { img, off } => {
+                let w = img.read_u64_le(off + 4 * i);
+                (w as u32, (w >> 32) as u32)
+            }
         }
     }
 }
@@ -158,7 +236,7 @@ impl IdxTab<f64> {
     fn get(&self, i: usize) -> f64 {
         match self {
             IdxTab::Heap(v) => v[i],
-            IdxTab::Mapped { img, off } => f64::from_bits(crate::le64(img, off + 8 * i)),
+            IdxTab::Mapped { img, off } => img.read_f64_le(off + 8 * i),
         }
     }
 }
@@ -192,35 +270,76 @@ fn le_f64(b: &[u8], at: usize) -> f64 {
     f64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// Read-only view over little-endian `u32` values in unaligned file bytes.
-#[derive(Clone, Copy)]
-pub struct LeU32Slice<'a>(&'a [u8]);
+/// Lock-releasing copy-out chunked iterator over little-endian `u32` values in `MappedBytes`.
+struct U32ChunkIter<'a> {
+    raw: &'a MappedBytes,
+    off: usize,
+    rem: usize,
+    buf: [u8; 256],
+    pos: usize,
+    len: usize,
+}
 
-impl<'a> LeU32Slice<'a> {
+impl<'a> U32ChunkIter<'a> {
+    fn new(raw: &'a MappedBytes, off: usize, count: usize) -> Self {
+        Self { raw, off, rem: count, buf: [0u8; 256], pos: 0, len: 0 }
+    }
+}
+
+impl Iterator for U32ChunkIter<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.pos == self.len {
+            if self.rem == 0 {
+                return None;
+            }
+            let take = self.rem.min(64);
+            let bytes = take * 4;
+            self.raw.read_exact_at(self.off, &mut self.buf[..bytes]);
+            self.off += bytes;
+            self.rem -= take;
+            self.pos = 0;
+            self.len = take;
+        }
+        let p = self.pos * 4;
+        self.pos += 1;
+        Some(u32::from_le_bytes([self.buf[p], self.buf[p + 1], self.buf[p + 2], self.buf[p + 3]]))
+    }
+}
+
+/// Read-only view over a context's sorted little-endian `u32` successor word ids (`Lm::successor_ids`).
+#[derive(Clone, Copy)]
+pub struct Successors<'a> {
+    raw: &'a MappedBytes,
+    off: usize,
+    len: usize,
+}
+
+impl<'a> Successors<'a> {
     #[inline]
     pub fn len(&self) -> usize {
-        self.0.len() / 4
+        self.len
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     #[inline]
     pub fn get(&self, i: usize) -> Option<u32> {
-        self.0.as_chunks::<4>().0.get(i).copied().map(u32::from_le_bytes)
+        (i < self.len).then(|| self.raw.read_u32_le(self.off + 4 * i))
     }
 
     #[inline]
     pub fn binary_search(&self, key: &u32) -> Result<usize, usize> {
-        // Delegate to std's branchless binary search over 4-byte chunks (unaligned LE load per probe).
-        self.0.as_chunks::<4>().0.binary_search_by_key(key, |&b| u32::from_le_bytes(b))
+        self.raw.binary_search_u32_le(self.off, self.len, *key)
     }
 
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.0.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes)
+        U32ChunkIter::new(self.raw, self.off, self.len)
     }
 }
 
@@ -274,9 +393,9 @@ struct Kn {
     beta: f64,
     theta: u32,
     total: u64,
-    /// The whole file (a sealed read-only memory map when loaded, or bytes in tests); N is read in place (little-endian u32 at `KN_N + 4 * id`), so nothing is copied.
+    /// The whole file (`BlockFile` + `BlockCache` when loaded from disk, or bytes in tests); N is read little-endian at `KN_N + 4 * id`.
     raw: MappedBytes,
-    /// SHA-256 of `raw` and `<its sha8>`, computed eagerly during `add_kn_staged` before `seal()` so `kn_sha256()` / `kn_tag()` never re-fault `kn.sjkn`.
+    /// SHA-256 of `raw` and `<its sha8>`, computed eagerly during `add_kn_staged` over `TempMapped` before unmapping into `BlockFile`.
     hashed: ([u8; 32], String),
 }
 
@@ -290,11 +409,11 @@ impl Kn {
     /// N' = N + 1 of word `id`.
     #[inline]
     fn np1(&self, id: usize) -> u64 {
-        le_u32(&self.raw, KN_N + 4 * id) as u64 + 1
+        self.raw.read_u32_le(KN_N + 4 * id) as u64 + 1
     }
 }
 
-/// classes.sjc (format in tools/build_classes.py), indexed by model word id and read in place from `raw`.
+/// classes.sjc (format in tools/build_classes.py), indexed by model word id and read on demand from `raw`.
 struct Classes {
     raw: MappedBytes,
     k3: usize,
@@ -307,15 +426,15 @@ struct Classes {
 impl Classes {
     #[inline]
     fn cls(&self, id: usize) -> u16 {
-        le_u16(&self.raw, self.cls_off + 2 * id)
+        self.raw.read_u16_le(self.cls_off + 2 * id)
     }
     #[inline]
     fn emit(&self, id: usize) -> f64 {
-        le_f64(&self.raw, self.emit_off + 8 * id)
+        self.raw.read_f64_le(self.emit_off + 8 * id)
     }
     #[inline]
     fn pc(&self, cv: usize, cw: usize) -> f64 {
-        le_f64(&self.raw, self.pc_off + 8 * (cv * self.k3 + cw))
+        self.raw.read_f64_le(self.pc_off + 8 * (cv * self.k3 + cw))
     }
 }
 
@@ -361,19 +480,25 @@ pub(crate) fn test_tri(model: &[u8], d: f64, ctxs: &[((u32, u32), u64, &[(u32, u
     b
 }
 
-/// A previous word as the probability function needs it: its vocabulary id (for the class term) and its
-/// bigram context row, if it has one.
+/// A previous word as the probability function needs it: its vocabulary id (for the class term),
+/// its bigram context row (pre-loaded range, total, back-off bits), and its word class.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Ctx {
     id: Option<u32>,
     idx: Option<usize>,
+    lo: usize,
+    hi: usize,
+    tot: u64,
+    back_bits: u64,
+    cv: u16,
 }
 
 /// `Lm::plain_ctx`: a context row of the model, split the way `prob_c_kn` reads it with no Kneser-Ney term (`prob_back`):
 /// P(w) = (k - d) / tot + back * pb for a successor with count k != 0, else back * B(w), B(w) = `base`.
 pub(crate) struct PlainCtx<'a> {
     lm: &'a Lm,
-    idx: Option<usize>,
+    lo: usize,
+    hi: usize,
     /// The context's back-off weight (1 for a context without a row).
     pub back: f64,
     /// The row's total count (0 for a context without a row).
@@ -382,12 +507,61 @@ pub(crate) struct PlainCtx<'a> {
     pub cv: Option<usize>,
 }
 
+/// Lock-releasing copy-out chunked iterator over `(nxt, cnt)` pairs of a context row (`PlainCtx::seen`).
+struct SeenIter<'a> {
+    raw: &'a MappedBytes,
+    nxt_off: usize,
+    cnt_off: usize,
+    rem: usize,
+    nxt_buf: [u8; 256],
+    cnt_buf: [u8; 256],
+    pos: usize,
+    len: usize,
+}
+
+impl Iterator for SeenIter<'_> {
+    type Item = (u32, u32);
+    fn next(&mut self) -> Option<(u32, u32)> {
+        loop {
+            if self.pos == self.len {
+                if self.rem == 0 {
+                    return None;
+                }
+                let take = self.rem.min(64);
+                let bytes = take * 4;
+                self.raw.read_exact_at(self.nxt_off, &mut self.nxt_buf[..bytes]);
+                self.raw.read_exact_at(self.cnt_off, &mut self.cnt_buf[..bytes]);
+                self.nxt_off += bytes;
+                self.cnt_off += bytes;
+                self.rem -= take;
+                self.pos = 0;
+                self.len = take;
+            }
+            let p = self.pos * 4;
+            self.pos += 1;
+            let k = u32::from_le_bytes([self.cnt_buf[p], self.cnt_buf[p + 1], self.cnt_buf[p + 2], self.cnt_buf[p + 3]]);
+            if k != 0 {
+                let w = u32::from_le_bytes([self.nxt_buf[p], self.nxt_buf[p + 1], self.nxt_buf[p + 2], self.nxt_buf[p + 3]]);
+                return Some((w, k));
+            }
+        }
+    }
+}
+
 impl PlainCtx<'_> {
     /// The successors with a non-zero count, `(model id, count)`, ascending by id.
     pub fn seen(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let lm = self.lm;
-        let (lo, hi) = self.idx.map_or((0, 0), |i| (le_u32(&lm.raw, lm.off_off + 4 * i) as usize, le_u32(&lm.raw, lm.off_off + 4 * (i + 1)) as usize));
-        (lo..hi).map(|j| (lm.nxt(j), lm.cnt(j))).filter(|&(_, k)| k != 0)
+        SeenIter {
+            raw: &lm.raw,
+            nxt_off: lm.nxt_off + 4 * self.lo,
+            cnt_off: lm.cnt_off + 4 * self.lo,
+            rem: self.hi - self.lo,
+            nxt_buf: [0u8; 256],
+            cnt_buf: [0u8; 256],
+            pos: 0,
+            len: 0,
+        }
     }
 
     /// The kept-bigram part (k - d) / tot of a successor with count `k`.
@@ -463,6 +637,11 @@ impl Lm {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_block_cached(&self) -> bool {
+        self.raw.is_block_cached()
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
         self.raw.is_mapped()
     }
@@ -474,13 +653,18 @@ impl Lm {
         ([("voff", self.voff.heap_bytes()), ("ctx_back", self.ctx_back.heap_bytes())], (0..self.c).filter(|&i| !self.ctx_back.get(i).is_finite()).count())
     }
 
-    /// Where this model's word offsets and back-off weights are (docs/spec/models.md §2.4): `mmap` (read in place from a mapped
-    /// `<model>.sjli`) or `text` (built on the heap when the model was parsed).
+    /// Where this model's word offsets and back-off weights are (docs/spec/models.md §2.4): `mmap` (read on demand from a file-backed
+    /// `<model>.sjli` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (built on the heap).
     pub fn index_source(&self) -> &'static str {
         match &self.voff {
-            IdxTab::Mapped { img, .. } if matches!(**img, MappedBytes::Map(_)) => "mmap",
+            IdxTab::Mapped { img, .. } if matches!(**img, MappedBytes::Cached(_)) => "mmap",
             _ => "text",
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lmidx_is_block_cached(&self) -> bool {
+        matches!(&self.voff, IdxTab::Mapped { img, .. } if img.is_block_cached())
     }
 
     /// Whether the two tables are read from index bytes (a mapped file or an image in memory) rather than built.
@@ -520,28 +704,23 @@ impl Lm {
     }
 
     #[cfg(test)]
+    pub(crate) fn classes_is_block_cached(&self) -> Option<bool> {
+        self.classes.as_ref().map(|c| c.raw.is_block_cached())
+    }
+
+    #[cfg(test)]
     pub(crate) fn kn_is_mapped(&self) -> Option<bool> {
         self.kn.as_ref().map(|k| k.raw.is_mapped())
     }
 
     #[cfg(test)]
-    pub(crate) fn raw_bytes(&self) -> &[u8] {
-        &self.raw
+    pub(crate) fn kn_is_block_cached(&self) -> Option<bool> {
+        self.kn.as_ref().map(|k| k.raw.is_block_cached())
     }
 
     #[cfg(test)]
-    pub(crate) fn classes_raw_bytes(&self) -> Option<&[u8]> {
-        self.classes.as_ref().map(|c| &*c.raw)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kn_raw_bytes(&self) -> Option<&[u8]> {
-        self.kn.as_ref().map(|k| &*k.raw)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tri_raw_bytes(&self, profile: Profile) -> Option<&[u8]> {
-        self.tri_of_profile(profile).map(Tri::raw_bytes)
+    pub(crate) fn tri_is_block_cached(&self, profile: Profile) -> Option<bool> {
+        self.tri_of_profile(profile).map(Tri::is_block_cached)
     }
 
     /// The model at `path` and the `classes.sjc` beside it (docs/spec/models.md §2.2). A missing or mismatching class
@@ -593,10 +772,14 @@ impl Lm {
             Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64).map_err(LmError::Index)?),
             Some(LmIdxFrom::Beside) => {
                 let side = path.with_extension(lmidx::EXT);
-                // `symlink_metadata`: only no entry at all means the heap tables (as for the lexicon file).
-                match std::fs::symlink_metadata(&side) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    _ => Some(lmidx::open(&side, model.len() as u64).map_err(LmError::Index)?),
+                if side == path {
+                    None
+                } else {
+                    // `symlink_metadata`: only no entry at all means the heap tables (as for the lexicon file).
+                    match std::fs::symlink_metadata(&side) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        _ => Some(lmidx::open(&side, model.len() as u64).map_err(LmError::Index)?),
+                    }
                 }
             }
         };
@@ -614,19 +797,19 @@ impl Lm {
         };
         if kn {
             if let Some(side) = beside(path, "kn.sjkn").map_err(|_| LmError::KnSide)? {
-                // SAFETY: same read-only mmap contract as the model and trigram tables; tools/kn_cont.py and install paths replace by rename.
-                let map = unsafe { StagedMapped::open(&side) }.map_err(|_| LmError::KnSide)?;
-                lm.add_kn_staged(StagedBytes::Staged(map))?;
+                // SAFETY: same read-only staging contract as the model and trigram tables; tools/kn_cont.py and install paths replace by rename.
+                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::KnSide)?;
+                lm.add_kn_staged(staged)?;
             }
         }
         for &profile in tri {
-            // Mapped, not read: the formal table is 133.3 MB (docs/spec/decoder.md §3.5). The same "exists" test as `beside`.
+            // Validated via TempMapped then switched to BlockFile + BlockCache (docs/spec/decoder.md §3.5). The same "exists" test as `beside`.
             if let Some(side) = beside(path, tri_file(profile)).map_err(|_| LmError::TriTable)? {
-                // SAFETY: nothing rewrites this file in place while an `Lm` has it mapped. The App's Resources and a user's data/lm are
+                // SAFETY: nothing rewrites this file in place while `TempMapped` is alive. The App's Resources and a user's data/lm are
                 // replaced only by rename (scripts/install-ime.sh, the installer, the Homebrew cask), and tools/build_trigram.py writes a
                 // temp file and renames it onto the target.
-                let map = unsafe { StagedMapped::open(&side) }.map_err(|_| LmError::TriTable)?;
-                lm.add_tri_staged(profile, StagedBytes::Staged(map))?;
+                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::TriTable)?;
+                lm.add_tri_staged(profile, staged)?;
             }
         }
         Ok(lm)
@@ -665,16 +848,16 @@ impl Lm {
             }
             (theta, beta, total)
         };
-        // Eagerly compute SHA-256 before `seal()` so `TinyLm::load_paired` -> `kn_sha256()` never re-faults `kn.sjkn`.
+        // Eagerly compute SHA-256 before `into_cached()` drops `TempMapped` so `TinyLm::load_paired` -> `kn_sha256()` needs zero runtime I/O.
         let sha = crate::eval::sha256(&side);
         let sha8: String = sha[..4].iter().map(|b| format!("{b:02x}")).collect();
-        let kn = Kn { beta, theta, total, raw: side.seal(), hashed: (sha, sha8) };
+        let kn = Kn { beta, theta, total, raw: side.into_cached(), hashed: (sha, sha8) };
         self.kn = Some(kn);
         Ok(())
     }
 
     /// The summary-line suffix `+kn:<side file sha8>:θ<θ>:β<β>` (same text as reference/proto/lm_eval.py) with the β `profile` scores
-    /// with (`kn_beta`); `None` when the Kneser-Ney term is off. The side file's hash is computed eagerly in `add_kn_staged` before `seal()`.
+    /// with (`kn_beta`); `None` when the Kneser-Ney term is off. The side file's hash is computed eagerly in `add_kn_staged` before `into_cached()`.
     pub fn kn_tag(&self, profile: Profile) -> Option<String> {
         let k = self.kn.as_ref()?;
         Some(format!("+kn:{}:θ{}:β{}", k.hashed().1, k.theta, fmt_g(kn_beta(k, Some(profile)))))
@@ -689,6 +872,8 @@ impl Lm {
 
     /// `load` with `active`'s trigram table mapped and verified immediately, and the other profile's table deferred
     /// until `Lm::ensure_tri` is called (TRIGRAM-SLIM-2A, A0a).
+    ///
+    /// Retained as a public/test API without `.sjli` index loading; `Engine::load_lm` uses [`Lm::load_indexed_for_profile`].
     pub fn load_for_profile(path: &Path, active: Profile) -> Result<Lm, LmError> {
         Lm::load_lazy(path, true, true, active, None)
     }
@@ -733,9 +918,9 @@ impl Lm {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(_) => Err(()),
                     Ok(_) => {
-                        // SAFETY: same read-only mmap contract as `load_opts` (docs/spec/models.md §2.2).
-                        let map = unsafe { StagedMapped::open(path) }.map_err(|_| ())?;
-                        let tri = Tri::parse_staged(StagedBytes::Staged(map), self.v, &self.sha).map_err(|_| ())?;
+                        // SAFETY: same read-only staging contract as `load_opts` (docs/spec/models.md §2.2).
+                        let staged = unsafe { StagedBytes::open_staged(path, None) }.map_err(|_| ())?;
+                        let tri = Tri::parse_staged(staged, self.v, &self.sha).map_err(|_| ())?;
                         Ok(Some(tri))
                     }
                 });
@@ -873,7 +1058,7 @@ impl Lm {
             }
             (k3, mu, cls_off, emit_off, pc_off)
         };
-        self.classes = Some(Classes { raw: classes.seal(), k3, mu, cls_off, emit_off, pc_off });
+        self.classes = Some(Classes { raw: classes.into_cached(), k3, mu, cls_off, emit_off, pc_off });
         Ok(())
     }
 
@@ -899,8 +1084,8 @@ impl Lm {
     /// its own `LmIdxError`: (1) with the model's header read and its SHA-256 taken, the file's magic, version, model hash, V and the
     /// word-offset section's place and length (`lmidx::check_head`); (2) each of the V + 1 offsets, all of them before a word is read
     /// through the table; (3) with the model's context count read, C and the back-off section's place, length and padding, and the file's
-    /// end (`lmidx::check_back`); (4) each weight, by its bits. All validation and hashing run before `raw.seal()` and `idx.seal()`, so
-    /// post-verification PTEs drop immediately.
+    /// end (`lmidx::check_back`); (4) each weight, by its bits. All validation and hashing run over `TempMapped` before `raw.into_cached()` and
+    /// `idx.into_cached()` unmap the temporary mappings and hand the open handles to `BlockFile`.
     fn parse_staged_idx(raw: StagedBytes, idx: Option<StagedBytes>) -> Result<Lm, LmError> {
         let total_len = raw.len();
         let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha) = {
@@ -1020,17 +1205,17 @@ impl Lm {
             };
             (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha)
         };
-        let sealed_idx = idx.map(|x| Arc::new(x.seal()));
-        let voff = match (&sealed_idx, voff_at) {
+        let cached_idx = idx.map(|x| Arc::new(x.into_cached()));
+        let voff = match (&cached_idx, voff_at) {
             (Some(img), Some(off)) => IdxTab::Mapped { img: img.clone(), off },
             _ => IdxTab::Heap(built_voff),
         };
-        let ctx_back = match (sealed_idx, back_at) {
+        let ctx_back = match (cached_idx, back_at) {
             (Some(img), Some(off)) => IdxTab::Mapped { img, off },
             _ => IdxTab::Heap(built_back),
         };
         Ok(Lm {
-            raw: raw.seal(),
+            raw: raw.into_cached(),
             n,
             d,
             p_eos: eos_total as f64 / n as f64,
@@ -1055,19 +1240,16 @@ impl Lm {
 
     #[inline]
     fn uni(&self, i: usize) -> u64 {
-        le_u64(&self.raw, self.uni_off + 8 * i)
+        self.raw.read_u64_le(self.uni_off + 8 * i)
     }
     #[inline]
-    fn off(&self, i: usize) -> u32 {
-        le_u32(&self.raw, self.off_off + 4 * i)
-    }
-    #[inline]
-    fn nxt(&self, j: usize) -> u32 {
-        le_u32(&self.raw, self.nxt_off + 4 * j)
+    fn off_pair(&self, i: usize) -> (usize, usize) {
+        let pair = self.raw.read_u64_le(self.off_off + 4 * i);
+        ((pair as u32) as usize, ((pair >> 32) as u32) as usize)
     }
     #[inline]
     fn cnt(&self, j: usize) -> u32 {
-        le_u32(&self.raw, self.cnt_off + 4 * j)
+        self.raw.read_u32_le(self.cnt_off + 4 * j)
     }
 
     /// Vocabulary id; ids 0 and 1 are the sentence markers, the rest are sorted by UTF-8 bytes.
@@ -1077,13 +1259,14 @@ impl Lm {
             "</s>" => return Some(1),
             _ => {}
         }
-        let raw: &[u8] = &self.raw;
         let wb = w.as_bytes();
         let (mut lo, mut hi) = (2usize, self.v);
         while lo < hi {
-            let mid = (lo + hi) / 2;
-            let word = &raw[self.voff.get(mid) as usize + 2..self.voff.get(mid + 1) as usize];
-            match word.cmp(wb) {
+            let mid = lo + (hi - lo) / 2;
+            let (v0, v1) = self.voff.get_pair(mid);
+            let start = v0 as usize + 2;
+            let end = v1 as usize;
+            match self.raw.cmp_bytes_at(start, end - start, wb) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Some(mid as u32),
@@ -1096,39 +1279,42 @@ impl Lm {
     /// words by number) cost one walk of the vocabulary together: the ids from 2 on are strictly ascending by bytes (`parse` checks it), so a
     /// word at or above every word before it has its id at or after where the walk stands. A word below an earlier one, or a sentence
     /// marker, is looked up by `word_id` itself.
+    #[cfg(test)]
     pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
-        let raw: &[u8] = &self.raw;
-        let word = |j: usize| &raw[self.voff.get(j) as usize + 2..self.voff.get(j + 1) as usize];
-        let (mut j, mut top) = (2usize, &b""[..]);
-        words
-            .map(|w| {
-                let wb = w.as_bytes();
-                if wb < top || w == "<s>" || w == "</s>" {
-                    return self.word_id(w).unwrap_or(u32::MAX);
-                }
-                top = wb;
-                while j < self.v && word(j) < wb {
-                    j += 1;
-                }
-                if j < self.v && word(j) == wb { j as u32 } else { u32::MAX }
-            })
-            .collect()
+        self.word_ids_iter(words).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn word_ids_iter<'s, 'a, I: Iterator<Item = &'a str>>(&'s self, words: I) -> WordIds<'s, 'a, I> {
+        WordIds { lm: self, words, j: 2, top: b"", buf: Vec::new(), buf_off: 0, buf_len: 0 }
     }
 
     fn ctx_of(&self, id: Option<u32>) -> Ctx {
-        let idx = id.and_then(|id| {
-            LeU32Slice(&self.raw[self.ctx_id_off..self.ctx_id_off + 4 * self.c]).binary_search(&id).ok()
-        });
-        Ctx { id, idx }
+        let idx = id.and_then(|id| self.raw.binary_search_u32_le(self.ctx_id_off, self.c, id).ok());
+        let (lo, hi, tot, back_bits) = match idx {
+            Some(i) => {
+                let (lo, hi) = self.off_pair(i);
+                let tot = self.raw.read_u64_le(self.ctx_tot_off + 8 * i);
+                let back_bits = self.ctx_back.get(i).to_bits();
+                (lo, hi, tot, back_bits)
+            }
+            None => (0, 0, 0, 1.0f64.to_bits()),
+        };
+        let cv = match (&self.classes, id) {
+            (Some(c), Some(v)) => c.cls(v as usize),
+            _ => NO_CLASS,
+        };
+        Ctx { id, idx, lo, hi, tot, back_bits, cv }
     }
 
     /// Whether the table keeps the bigram (v, w) with a non-zero count: the branch of `prob_c_kn` that does not back off
     /// (SR-TW-M: the colloquial lc tells a word seen at the sentence start from an unseen one).
     pub fn has_bigram(&self, v: &str, w: &str) -> bool {
-        let (Some(i), Some(w)) = (self.ctx_of(self.word_id(v)).idx, self.word_id(w)) else { return false };
-        let lo = self.off(i) as usize;
-        let hi = self.off(i + 1) as usize;
-        LeU32Slice(&self.raw[self.nxt_off + 4 * lo..self.nxt_off + 4 * hi]).binary_search(&w).is_ok_and(|j| self.cnt(lo + j) != 0)
+        let (ctx, Some(w)) = (self.ctx_of(self.word_id(v)), self.word_id(w)) else { return false };
+        if ctx.lo >= ctx.hi {
+            return false;
+        }
+        self.raw.binary_search_u32_le(self.nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w).is_ok_and(|j| self.cnt(ctx.lo + j) != 0)
     }
 
     /// P(w | context) with the backoff distribution value `pb` (lm.py `prob`): the one probability function every
@@ -1154,32 +1340,38 @@ impl Lm {
         self.prob_c_kn(ctx, w, pb, None)
     }
 
-    /// `prob_c` with the Kneser-Ney substitution at `beta` (`None`: skipped).
-    fn prob_c_kn(&self, ctx: Ctx, w: Option<u32>, pb: f64, beta: Option<f64>) -> f64 {
+    /// `prob_c` with the Kneser-Ney substitution at `beta` (`None`: skipped), also returning whether `w` is in `ctx`'s successor list.
+    #[inline]
+    fn prob_c_kn_seen(&self, ctx: Ctx, w: Option<u32>, pb: f64, beta: Option<f64>) -> (bool, f64) {
         let pb = match (&self.kn, beta, w) {
             (Some(kn), Some(beta), Some(w)) if w >= 2 => beta * kn.np1(w as usize) as f64 / kn.total as f64 + (1.0 - beta) * pb,
             _ => pb,
         };
-        let back = match ctx.idx {
-            None => 1.0,
-            Some(i) => {
-                let raw: &[u8] = &self.raw;
-                let lo = le_u32(raw, self.off_off + 4 * i) as usize;
-                let hi = le_u32(raw, self.off_off + 4 * (i + 1)) as usize;
-                let found = w.and_then(|w| LeU32Slice(&raw[self.nxt_off + 4 * lo..self.nxt_off + 4 * hi]).binary_search(&w).ok());
-                if let Some(k) = found.map(|j| le_u32(raw, self.cnt_off + 4 * (lo + j))).filter(|&k| k != 0) {
-                    return (k as f64 - self.d) / (le_u64(raw, self.ctx_tot_off + 8 * i) as f64) + self.ctx_back.get(i) * pb;
+        let back = f64::from_bits(ctx.back_bits);
+        let mut seen = false;
+        if ctx.lo < ctx.hi {
+            if let Some(j) = w.and_then(|w| self.raw.binary_search_u32_le(self.nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w).ok()) {
+                seen = true;
+                let k = self.cnt(ctx.lo + j);
+                if k != 0 {
+                    return (true, (k as f64 - self.d) / (ctx.tot as f64) + back * pb);
                 }
-                self.ctx_back.get(i)
-            }
-        };
-        if let (Some(c), Some(v), Some(w)) = (&self.classes, ctx.id, w) {
-            let (cv, cw) = (c.cls(v as usize), c.cls(w as usize));
-            if cv != NO_CLASS && cw != NO_CLASS {
-                return back * ((1.0 - c.mu) * pb + c.mu * c.pc(cv as usize, cw as usize) * c.emit(w as usize));
             }
         }
-        back * pb
+        if ctx.cv != NO_CLASS {
+            if let (Some(c), Some(w)) = (&self.classes, w) {
+                let cw = c.cls(w as usize);
+                if cw != NO_CLASS {
+                    return (seen, back * ((1.0 - c.mu) * pb + c.mu * c.pc(ctx.cv as usize, cw as usize) * c.emit(w as usize)));
+                }
+            }
+        }
+        (seen, back * pb)
+    }
+
+    /// `prob_c` with the Kneser-Ney substitution at `beta` (`None`: skipped).
+    fn prob_c_kn(&self, ctx: Ctx, w: Option<u32>, pb: f64, beta: Option<f64>) -> f64 {
+        self.prob_c_kn_seen(ctx, w, pb, beta).1
     }
 
     /// `prob_c` by word strings. Includes the Kneser-Ney term when a side file is loaded; lm.py's `prob` does not (it applies
@@ -1225,15 +1417,8 @@ impl Lm {
 
     /// What `prob_back` reads of a context, for a caller that adds its value over a word set in pieces (contract slowkey-1 §1.1).
     pub(crate) fn plain_ctx(&self, ctx: Ctx) -> PlainCtx<'_> {
-        let (back, tot) = match ctx.idx {
-            None => (1.0, 0.0),
-            Some(i) => (self.ctx_back.get(i), le_u64(&self.raw, self.ctx_tot_off + 8 * i) as f64),
-        };
-        let cv = match (&self.classes, ctx.id) {
-            (Some(c), Some(v)) => Some(c.cls(v as usize)).filter(|&cv| cv != NO_CLASS).map(|cv| cv as usize),
-            _ => None,
-        };
-        PlainCtx { lm: self, idx: ctx.idx, back, tot, cv }
+        let cv = (ctx.cv != NO_CLASS).then_some(ctx.cv as usize);
+        PlainCtx { lm: self, lo: ctx.lo, hi: ctx.hi, back: f64::from_bits(ctx.back_bits), tot: ctx.tot as f64, cv }
     }
 
     /// lm.py `prob`: P(w | context) for a `pb` that is already `unigram_back`'s value (the side file is not applied again, unlike `prob`).
@@ -1302,6 +1487,25 @@ impl Lm {
         cfg.lam * self.prob_tri(cfg, tri, self.ctx_of(vid), Some(1), self.p_eos).log10()
     }
 
+    /// Pure LM log10 probability of a decoded word sequence given `start` (no EOS, no lambda blend, no penalties),
+    /// in the same scale as `AutoTable::lp_e` for Flypy valid-pair English promotion.
+    pub(crate) fn path_lp(&self, lex: &CappedLexicon, cfg: Scoring, start: &str, words: &[(&str, f64)]) -> f64 {
+        let mut memo = TriMemo::default();
+        let mut last_id = lex.model_id(self, start);
+        let mut prev_id = if start == "<s>" { last_id } else { None };
+        let mut total = 0.0f64;
+        for &(w, lp) in words {
+            let wid = lex.model_id(self, w);
+            let ctx = self.ctx_of(last_id);
+            let tri = self.tri_of(cfg, prev_id, last_id, &mut memo);
+            let p = self.prob_tri(cfg, tri, ctx, wid, pow10(lp));
+            total += p.log10();
+            prev_id = last_id;
+            last_id = wid;
+        }
+        total
+    }
+
     /// lm.py `eos`: lam * log10 P(</s>|v).
     pub fn eos(&self, lam: f64, v: &str) -> f64 {
         lam * self.prob(v, "</s>", self.p_eos).log10()
@@ -1318,13 +1522,9 @@ impl Lm {
     }
 
     /// Ids of the words listed after `v` in the model, ascending; empty when `v` has no context entry.
-    pub fn successor_ids(&self, v: &str) -> LeU32Slice<'_> {
-        let range = self.ctx_of(self.word_id(v)).idx.map_or(0..0, |i| {
-            let lo = self.nxt_off + 4 * self.off(i) as usize;
-            let hi = self.nxt_off + 4 * self.off(i + 1) as usize;
-            lo..hi
-        });
-        LeU32Slice(&self.raw[range])
+    pub fn successor_ids(&self, v: &str) -> Successors<'_> {
+        let ctx = self.ctx_of(self.word_id(v));
+        Successors { raw: &self.raw, off: self.nxt_off + 4 * ctx.lo, len: ctx.hi - ctx.lo }
     }
 
     /// `word` for a caller that looked the ids up once: `ctx` from `context_of(v)`, `w` from `word_id`. `cfg` as in `unigram_back`: the
@@ -1335,8 +1535,107 @@ impl Lm {
         word_term(cfg.lam, self.prob_c_kn(ctx, w, pow10(lp), self.kn_beta_of(cfg)), lp)
     }
 
+    /// Single-search equivalent of `(w.is_some_and(|w| succ.binary_search(&w).is_ok()), word_by_id(cfg, ctx, w, lp))`
+    /// for `predict_capped` and `predict_english`.
+    #[allow(dead_code)]
+    pub(crate) fn word_by_id_seen(&self, cfg: impl Into<Scoring>, ctx: Ctx, w: Option<u32>, lp: f64) -> (bool, f64) {
+        let cfg = cfg.into();
+        let (seen, p) = self.prob_c_kn_seen(ctx, w, pow10(lp), self.kn_beta_of(cfg));
+        (seen, word_term(cfg.lam, p, lp))
+    }
+
+    /// Pre-materializes a single prediction query's context (`nxt` & `cnt` slices if <= 1 MiB each,
+    /// read directly without polluting `BlockCache`, plus `classes.pc[cv, ..]` ~4 KiB) so scanning
+    /// a large prediction bucket avoids per-candidate `BlockCache` locks and `cnt` misses.
+    pub(crate) fn pred_ctx(&self, v: &str) -> PredCtx {
+        #[cfg(test)]
+        PRED_CTX_CALLS.with(|c| c.set(c.get() + 1));
+        const MAX_SUCC_MAT: usize = 262_144; // 1 MiB per Vec (< macOS 2 MiB Malloc Large)
+        let ctx = self.ctx_of(self.word_id(v));
+        let deg = ctx.hi - ctx.lo;
+        let read_u32_vec = |base_off: usize| -> Vec<u32> {
+            let mut out = Vec::with_capacity(deg);
+            let use_direct = deg > 256 && self.raw.block_file().is_some();
+            if use_direct {
+                let bf = self.raw.block_file().unwrap();
+                let chunk_elems = deg.min(16_384); // <= 64 KiB
+                let mut buf = vec![0u8; chunk_elems * 4];
+                let mut cur = 0usize;
+                while cur < deg {
+                    let take = (deg - cur).min(chunk_elems);
+                    bf.read_direct_exact_at(base_off + 4 * (ctx.lo + cur), &mut buf[..take * 4]);
+                    for c in buf[..take * 4].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    cur += take;
+                }
+            } else {
+                let mut buf = [0u8; 4096];
+                let mut cur = 0usize;
+                while cur < deg {
+                    let take = (deg - cur).min(1024);
+                    self.raw.read_exact_at(base_off + 4 * (ctx.lo + cur), &mut buf[..take * 4]);
+                    for c in buf[..take * 4].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                    cur += take;
+                }
+            }
+            out
+        };
+        let (succ, succ_cnt) = if deg > 0 && deg <= MAX_SUCC_MAT {
+            (Some(read_u32_vec(self.nxt_off)), Some(read_u32_vec(self.cnt_off)))
+        } else {
+            (None, None)
+        };
+        let pc_row = if ctx.cv != NO_CLASS {
+            self.classes.as_ref().map(|c| {
+                let mut row = Vec::with_capacity(c.k3);
+                let mut buf = [0u8; 4096];
+                let base = c.pc_off + 8 * (ctx.cv as usize * c.k3);
+                let mut cur = 0usize;
+                while cur < c.k3 {
+                    let take = (c.k3 - cur).min(512);
+                    c.raw.read_exact_at(base + 8 * cur, &mut buf[..take * 8]);
+                    for ch in buf[..take * 8].chunks_exact(8) {
+                        row.push(f64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]));
+                    }
+                    cur += take;
+                }
+                row
+            })
+        } else {
+            None
+        };
+        PredCtx { ctx, succ, succ_cnt, pc_row }
+    }
+
     pub fn context_of(&self, v: &str) -> Ctx {
         self.ctx_of(self.word_id(v))
+    }
+
+    /// Transient load-time direct views (`TempMapped` over the same open regular `File` handles,
+    /// unmapped immediately on drop) used inside `predidx::open` / `LpzCore::build_from` so one-shot
+    /// startup sweeps never populate or fragment the global `BlockCache`.
+    pub(crate) fn startup_view(&self) -> LmStartupView<'_> {
+        fn map_opt<'a>(m: &'a MappedBytes) -> Option<SliceOrTemp<'a>> {
+            if let Some(s) = m.mem_slice() {
+                return Some(SliceOrTemp::Borrowed(s));
+            }
+            let bf = m.block_file()?;
+            // SAFETY: `bf` holds the exact validated regular immutable file opened at load time under
+            // the caller's no-in-place-mutation contract; `TempMapped` is `!Send + !Sync` and drops
+            // before startup returns.
+            unsafe { crate::mmap::TempMapped::from_open_file(bf.file_ref(), bf.len()) }.ok().map(SliceOrTemp::Temp)
+        }
+        let raw = map_opt(&self.raw);
+        let voff_img = match &self.voff {
+            IdxTab::Heap(_) => None,
+            IdxTab::Mapped { img, .. } => map_opt(img),
+        };
+        let classes = self.classes.as_ref().and_then(|c| map_opt(&c.raw));
+        let kn = self.kn.as_ref().and_then(|k| map_opt(&k.raw));
+        LmStartupView { lm: self, raw, voff_img, classes, kn }
     }
 
     /// Tests: up to `per` vocabulary words of each kind of context `prob_back` meets (ids from 2 up, so the same words every time): a word with
@@ -1348,14 +1647,221 @@ impl Lm {
             let pc = self.plain_ctx(self.ctx_of(Some(id as u32)));
             let k = usize::from(pc.tot != 0.0) * 2 + usize::from(pc.cv.is_some());
             if out[k].len() < per {
-                let raw: &[u8] = &self.raw;
-                out[k].push(String::from_utf8_lossy(&raw[self.voff.get(id) as usize + 2..self.voff.get(id + 1) as usize]).into_owned());
+                let start = self.voff.get(id) as usize + 2;
+                let end = self.voff.get(id + 1) as usize;
+                let mut buf = vec![0u8; end - start];
+                self.raw.read_exact_at(start, &mut buf);
+                out[k].push(String::from_utf8_lossy(&buf).into_owned());
             }
             if out.iter().all(|v| v.len() == per) {
                 break;
             }
         }
         out
+    }
+}
+
+enum SliceOrTemp<'a> {
+    Borrowed(&'a [u8]),
+    Temp(crate::mmap::TempMapped),
+}
+
+impl SliceOrTemp<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            SliceOrTemp::Borrowed(s) => s,
+            SliceOrTemp::Temp(t) => t,
+        }
+    }
+}
+
+/// Non-`Send`, non-`Sync` load-time view over `Lm`'s underlying files (`TempMapped` dropped before `load_lm` returns).
+pub(crate) struct LmStartupView<'a> {
+    lm: &'a Lm,
+    raw: Option<SliceOrTemp<'a>>,
+    voff_img: Option<SliceOrTemp<'a>>,
+    classes: Option<SliceOrTemp<'a>>,
+    kn: Option<SliceOrTemp<'a>>,
+}
+
+impl<'a> LmStartupView<'a> {
+    #[inline]
+    fn voff_get(&self, i: usize) -> usize {
+        match (&self.lm.voff, &self.voff_img) {
+            (IdxTab::Heap(v), _) => v[i] as usize,
+            (IdxTab::Mapped { off, .. }, Some(img)) => crate::le32(img.as_slice(), off + 4 * i) as usize,
+            _ => self.lm.voff.get(i) as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn word_id(&self, w: &str) -> Option<u32> {
+        let Some(raw) = self.raw.as_ref().map(SliceOrTemp::as_slice) else {
+            return self.lm.word_id(w);
+        };
+        match w {
+            "<s>" => return Some(0),
+            "</s>" => return Some(1),
+            _ => {}
+        }
+        let wb = w.as_bytes();
+        let (mut lo, mut hi) = (2usize, self.lm.v);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = self.voff_get(mid) + 2;
+            let end = self.voff_get(mid + 1);
+            match raw[start..end].cmp(wb) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn count(&self, w: &str) -> u64 {
+        let Some(id) = self.word_id(w) else { return 0 };
+        match self.raw.as_ref().map(SliceOrTemp::as_slice) {
+            Some(raw) => crate::le64(raw, self.lm.uni_off + 8 * id as usize),
+            None => self.lm.uni(id as usize),
+        }
+    }
+
+    pub(crate) fn word_ids_iter<'s, 'w, I: Iterator<Item = &'w str>>(&'s self, words: I) -> StartupWordIds<'s, 'a, 'w, I> {
+        StartupWordIds { sv: self, words, j: 2, top: b"" }
+    }
+
+    #[inline]
+    pub(crate) fn unigram_back_both(&self, w: Option<u32>, lp: f64) -> [f64; 2] {
+        let (Some(kn), Some(kn_bytes), Some(id)) = (&self.lm.kn, self.kn.as_ref().map(SliceOrTemp::as_slice), w) else {
+            return self.lm.unigram_back_both(w, lp);
+        };
+        if id < 2 {
+            let pb = pow10(lp);
+            return [pb, pb];
+        }
+        let pb = pow10(lp);
+        let np1 = crate::le32(kn_bytes, KN_N + 4 * id as usize) as u64 + 1;
+        // Exact left-to-right IEEE-754 operation order matching `Lm::kn_blend`: `(beta * np1) / total + (1 - beta) * pb`.
+        [Profile::Chat, Profile::Formal].map(|p| match self.lm.kn_beta_of(Scoring { lam: p.lambda(), profile: Some(p) }) {
+            Some(beta) => beta * np1 as f64 / kn.total as f64 + (1.0 - beta) * pb,
+            None => pb,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn class_emit(&self, w: Option<u32>) -> Option<(usize, f64)> {
+        let (Some(c), Some(cb), Some(id)) = (&self.lm.classes, self.classes.as_ref().map(SliceOrTemp::as_slice), w) else {
+            return self.lm.class_emit(w);
+        };
+        let i = id as usize;
+        let cw = u16::from_le_bytes(cb[c.cls_off + 2 * i..c.cls_off + 2 * i + 2].try_into().unwrap());
+        (cw != NO_CLASS).then(|| {
+            let em = f64::from_le_bytes(cb[c.emit_off + 8 * i..c.emit_off + 8 * i + 8].try_into().unwrap());
+            (cw as usize, em)
+        })
+    }
+}
+
+pub(crate) struct StartupWordIds<'s, 'a, 'w, I> {
+    sv: &'s LmStartupView<'a>,
+    words: I,
+    j: usize,
+    top: &'w [u8],
+}
+
+impl<'s, 'a, 'w, I: Iterator<Item = &'w str>> Iterator for StartupWordIds<'s, 'a, 'w, I> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let w = self.words.next()?;
+        let wb = w.as_bytes();
+        if wb < self.top || w == "<s>" || w == "</s>" {
+            return Some(self.sv.word_id(w).unwrap_or(u32::MAX));
+        }
+        self.top = wb;
+        if self.j >= self.sv.lm.v {
+            return Some(u32::MAX);
+        }
+        let raw = self.sv.raw.as_ref().map(SliceOrTemp::as_slice);
+        let mut v0 = self.sv.voff_get(self.j);
+        while self.j < self.sv.lm.v {
+            let v1 = self.sv.voff_get(self.j + 1);
+            let ord = match raw {
+                Some(b) => b[v0 + 2..v1].cmp(wb),
+                None => self.sv.lm.raw.cmp_bytes_at(v0 + 2, v1 - (v0 + 2), wb),
+            };
+            match ord {
+                std::cmp::Ordering::Less => {
+                    self.j += 1;
+                    v0 = v1;
+                }
+                std::cmp::Ordering::Equal => return Some(self.j as u32),
+                std::cmp::Ordering::Greater => return Some(u32::MAX),
+            }
+        }
+        Some(u32::MAX)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRED_CTX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_pred_ctx_calls_for_test() -> usize {
+    PRED_CTX_CALLS.with(|c| c.replace(0))
+}
+
+/// Transient per-query prediction context returned by `Lm::pred_ctx` (dropped at the end of `predict_capped`).
+pub(crate) struct PredCtx {
+    ctx: Ctx,
+    succ: Option<Vec<u32>>,
+    succ_cnt: Option<Vec<u32>>,
+    pc_row: Option<Vec<f64>>,
+}
+
+impl PredCtx {
+    #[inline]
+    pub(crate) fn find_succ(&self, lm: &Lm, w: u32) -> Option<usize> {
+        if self.ctx.lo >= self.ctx.hi {
+            return None;
+        }
+        match &self.succ {
+            Some(s) => s.binary_search(&w).ok(),
+            None => lm.raw.binary_search_u32_le(lm.nxt_off + 4 * self.ctx.lo, self.ctx.hi - self.ctx.lo, w).ok(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn word_by_id_found(&self, lm: &Lm, cfg: Scoring, w: Option<u32>, found: Option<usize>, lp: f64) -> f64 {
+        let pb = lm.kn_blend(lm.kn_beta_of(cfg), w, pow10(lp));
+        let back = f64::from_bits(self.ctx.back_bits);
+        if let Some(j) = found {
+            let k = match &self.succ_cnt {
+                Some(sc) => sc[j],
+                None => lm.cnt(self.ctx.lo + j),
+            };
+            if k != 0 {
+                return word_term(cfg.lam, (k as f64 - lm.d) / (self.ctx.tot as f64) + back * pb, lp);
+            }
+        }
+        if self.ctx.cv != NO_CLASS {
+            if let (Some(c), Some(w)) = (&lm.classes, w) {
+                let cw = c.cls(w as usize);
+                if cw != NO_CLASS {
+                    let pc = match &self.pc_row {
+                        Some(r) => r[cw as usize],
+                        None => c.pc(self.ctx.cv as usize, cw as usize),
+                    };
+                    return word_term(cfg.lam, back * ((1.0 - c.mu) * pb + c.mu * pc * c.emit(w as usize)), lp);
+                }
+            }
+        }
+        word_term(cfg.lam, back * pb, lp)
     }
 }
 
@@ -1530,24 +2036,32 @@ impl CappedEnts {
             CappedEnts::Mapped { n, .. } => *n,
         }
     }
-    /// The elements of the mapped section.
-    #[inline]
-    fn le(image: &[u8], off: usize, n: usize) -> &[[u8; CAPPED_ENT_BYTES]] {
-        image[off..off + n * CAPPED_ENT_BYTES].as_chunks::<CAPPED_ENT_BYTES>().0
-    }
     /// The entry at position `p`; panics past the end, like a slice.
     #[inline]
     pub(crate) fn get(&self, p: usize) -> crate::Ent {
         match self {
             CappedEnts::Built(v) => v[p],
-            CappedEnts::Mapped { image, off, n } => capped_ent_from_le(&Self::le(image, *off, *n)[p]),
+            CappedEnts::Mapped { image, off, n } => {
+                assert!(p < *n, "capped entry index out of bounds");
+                let b = image.read_array::<CAPPED_ENT_BYTES>(off + p * CAPPED_ENT_BYTES);
+                capped_ent_from_le(&b)
+            }
         }
     }
     /// The entries at the positions `range`, in order.
     pub(crate) fn to_vec(&self, range: std::ops::Range<usize>) -> Vec<crate::Ent> {
         match self {
             CappedEnts::Built(v) => v[range].to_vec(),
-            CappedEnts::Mapped { image, off, n } => Self::le(image, *off, *n)[range].iter().map(capped_ent_from_le).collect(),
+            CappedEnts::Mapped { image, off, n } => {
+                assert!(range.start <= range.end && range.end <= *n, "capped entry range out of bounds");
+                let count = range.len();
+                if count == 0 {
+                    return Vec::new();
+                }
+                let mut buf = vec![0u8; count * CAPPED_ENT_BYTES];
+                image.read_exact_at(off + range.start * CAPPED_ENT_BYTES, &mut buf);
+                buf.as_chunks::<CAPPED_ENT_BYTES>().0.iter().map(capped_ent_from_le).collect()
+            }
         }
     }
 }
@@ -1783,14 +2297,17 @@ pub const PACK_OOV_TAG: &str = "acg-oov";
 
 /// An overlay word's score capped at its corpus frequency, or lowered by the unseen penalty when the model never saw it.
 /// `ceil` (`with_packs_ceil`, evaluation only): for a never-seen word of a generated overlay source the count it may at most be scored as.
-fn capped_score(lm: &Lm, score: f64, w: &str, ceil: Option<f64>) -> f64 {
-    let c = lm.count(w);
+fn capped_score_with_count(total: u64, score: f64, c: u64, ceil: Option<f64>) -> f64 {
     if c != 0 {
-        score.min((c as f64 / lm.total() as f64).log10())
+        score.min((c as f64 / total as f64).log10())
     } else {
         let s = score - UNSEEN_OVERLAY_PENALTY;
-        ceil.map_or(s, |k| s.min((k / lm.total() as f64).log10()))
+        ceil.map_or(s, |k| s.min((k / total as f64).log10()))
     }
+}
+
+fn capped_score(lm: &Lm, score: f64, w: &str, ceil: Option<f64>) -> f64 {
+    capped_score_with_count(lm.total(), score, lm.count(w), ceil)
 }
 
 /// Column 4 of the overlay rows built from title lists and dictionary headwords without any usage count (tools/build_overlay.py:
@@ -1860,6 +2377,8 @@ fn cap_part(
     bits: &mut PartBits,
     lm: &Lm,
 ) -> Vec<(u32, u32)> {
+    let sv = lm.startup_view();
+    let total = lm.total();
     let mut packs = Vec::new();
     for range in ranges {
         let range = range.start - shift..range.end - shift;
@@ -1867,7 +2386,8 @@ fn cap_part(
             let e = &mut ents[i];
             let w = base.str_at(e.off, e.len);
             let WordFlags { overlay: over, pack: in_pack, forced: in_forced, generated } = class(i, w);
-            let unseen_pack = !in_forced && over && in_pack && lm.count(w) == 0;
+            let count = if over && !in_forced { Some(sv.count(w)) } else { None };
+            let unseen_pack = !in_forced && over && in_pack && count == Some(0);
             bits.overlay[i / 64] |= (over as u64) << (i % 64);
             if !bits.pack.is_empty() {
                 bits.pack[i / 64] |= ((in_forced || unseen_pack) as u64) << (i % 64);
@@ -1879,7 +2399,7 @@ fn cap_part(
             if in_forced {
                 packs.push((e.off, e.len));
             } else if over && !unseen_pack {
-                e.score = capped_score(lm, e.score, w, ceil);
+                e.score = capped_score_with_count(total, e.score, count.unwrap(), ceil);
             }
         }
         ents[range].sort_by(|a, b| desc(a.score, b.score));
@@ -1918,7 +2438,8 @@ impl CappedCore {
         self.index.set(Arc::new(index)).is_ok()
     }
 
-    /// Where the core part of the prediction index came from: `mmap` (a mapped `predidx-core.sjpi`, `engine::load_capped_core`) or `text`
+    /// Where the core part of the prediction index came from: `mmap` (read on demand from a file-backed `predidx-core.sjpi`
+    /// via `BlockFile` + `BlockCache`, `engine::load_capped_core`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text`
     /// (built, or not built yet).
     pub fn index_source(&self) -> &'static str {
         self.index().map_or("text", |i| i.source())
@@ -1936,13 +2457,18 @@ impl CappedCore {
         (&self.ents, &self.overlay_bits)
     }
 
-    /// Where the capped entries came from: `mmap` (the `capped_ents` section of a mapped `predidx-core.sjpi`, `engine::load_capped_core`) or
-    /// `text` (capped at load time from overlay-add.tsv and names-add.tsv).
+    /// Where the capped entries came from: `mmap` (the `capped_ents` section of a file-backed `predidx-core.sjpi`,
+    /// `engine::load_capped_core`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (capped at load time).
     pub fn source(&self) -> &'static str {
         if matches!(self.ents, CappedEnts::Mapped { .. }) { "mmap" } else { "text" }
     }
 
-    /// Resolves `demote` over borrowed little-endian `capped_ents` bytes (before `predidx-core.sjpi` is sealed).
+    #[cfg(test)]
+    pub(crate) fn is_block_cached(&self) -> bool {
+        matches!(&self.ents, CappedEnts::Mapped { image, .. } if image.is_block_cached())
+    }
+
+    /// Resolves `demote` over borrowed little-endian `capped_ents` bytes (over `TempMapped` before unmapping into `BlockFile`).
     pub(crate) fn resolve_demote_le(base: &Lexicon, ents: &[[u8; CAPPED_ENT_BYTES]], demote: Option<&Demote>) -> (Vec<(usize, f64)>, Vec<bool>) {
         assert!(!base.has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
         match demote {
@@ -1952,7 +2478,7 @@ impl CappedCore {
     }
 
     /// The capped core over the two tables of a `predidx-core.sjpi` that `predidx::load` / `predidx::open` has checked against `base`
-    /// (the lexicon's core view) and bound to `lm`, with `deltas`/`found` already resolved before `seal()`.
+    /// (the lexicon's core view) and bound to `lm`, with `deltas`/`found` already resolved before unmapping `TempMapped`.
     pub(crate) fn from_mapped_resolved(base: &Lexicon, ents: CappedEnts, overlay_bits: Vec<u64>, deltas: Vec<(usize, f64)>, found: Vec<bool>, lm: &Lm) -> CappedCore {
         assert!(!base.has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
         CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits, pack_bits: Vec::new(), packs: Vec::new(), unseen_ceil: None, ceil_bits: Vec::new(), curated_bits: Vec::new(), curated_extra: HashSet::new(), built_for: lm.identity() }
@@ -2507,6 +3033,9 @@ pub const MIXED_BONUS: f64 = 2.0;
 /// docs/spec/decoder.md §4.7: the mixed words that may start the segment: each (the syllables its Han part covers from the segment's start, the Han part), and
 /// the bonus (`MIXED_BONUS`; another value only from the engine's evaluation hook). The caller decides that the segment stands right behind the English part.
 pub type MixedEdges<'e, 'a> = (&'e [(usize, &'a str)], f64);
+
+/// Mixed-word edges for toneless Flypy decoding: `(syllable_count, han_part, toned_reading)` and bonus (`MIXED_BONUS`).
+pub type TonelessMixedEdges<'e, 'a> = (&'e [(usize, &'a str, &'a [String])], f64);
 
 /// A path: total score and its words.
 pub type Scored<'a> = (f64, Vec<DecodedWord<'a>>);
@@ -3121,6 +3650,7 @@ struct ZhuyinCacheTag {
     tone3_delta_bits: Option<u64>,
     neutral_delta_bits: u64,
     learn_present: bool,
+    learn_ptr: usize,
     before_tail: String,
     learn_today: i64,
     learn_eps_bits: u64,
@@ -3128,8 +3658,15 @@ struct ZhuyinCacheTag {
     sinit: Sinit,
 }
 
-/// `(lex_pos, lp, delta, syllables, sound, sinit_mark)`
-type CachedZhuyinWord = (usize, f64, f64, usize, bool, Option<(f64, f64)>);
+/// Source reference for a cached Zhuyin DP word: either a lexicon entry position or a learned new word
+/// resolved back to `&'a str` from `learn.learner.new_words(&syls[start..start + l], learn.today)`.
+enum CachedWordRef {
+    Lex(usize),
+    Fresh { start: usize, word: String },
+}
+
+/// `(word_ref, lp, delta, syllables, sound, sinit_mark)`
+type CachedZhuyinWord = (CachedWordRef, f64, f64, usize, bool, Option<(f64, f64)>);
 
 struct CachedZhuyinHyp {
     score: f64,
@@ -3765,6 +4302,7 @@ fn decode_segment_impl<'a>(
                 tone3_delta_bits: tone3.map(|(_, d)| d.to_bits()),
                 neutral_delta_bits: crate::tone3::neutral_delta().to_bits(),
                 learn_present: learn.is_some(),
+                learn_ptr: learn.map_or(0, |l| l.learner as *const Learner as usize),
                 before_tail: before_tail.clone(),
                 learn_today: learn.map_or(0, |l| l.today),
                 learn_eps_bits: learn.map_or(0, |l| l.eps_global.to_bits()),
@@ -3806,15 +4344,39 @@ fn decode_segment_impl<'a>(
                 if reuse_k > 0 {
                     let start_col = if reuse_k == n { n } else { (reuse_k + 1).saturating_sub(max_l) }.max(1);
                     if start_col <= reuse_k {
-                        for (dst_slot, src_col) in hyps[start_col..=reuse_k].iter_mut().zip(&cache.cols[start_col - 1..reuse_k]) {
+                        let mut all_resolved = true;
+                        let mut fresh_cache: HashMap<(usize, usize), Vec<(&'a str, f64)>> = HashMap::new();
+                        'restore: for col_idx in start_col..=reuse_k {
+                            let src_col = &cache.cols[col_idx - 1];
                             let mut dst = Vec::with_capacity(src_col.len());
                             for ch in src_col {
                                 let mut words = Vec::with_capacity(ch.words.len());
                                 let mut word_pos = Vec::with_capacity(ch.words.len());
-                                for &(pos, lp, delta, l, sound, sinit_mark) in &ch.words {
-                                    let w = lex.word_of(&lex.cent(pos));
-                                    words.push((w, lp, delta, l, sound, sinit_mark, false));
-                                    word_pos.push(Some(pos));
+                                for (wref, lp, delta, l, sound, sinit_mark) in &ch.words {
+                                    match wref {
+                                        CachedWordRef::Lex(pos) => {
+                                            let w = lex.word_of(&lex.cent(*pos));
+                                            words.push((w, *lp, *delta, *l, *sound, *sinit_mark, false));
+                                            word_pos.push(Some(*pos));
+                                        }
+                                        CachedWordRef::Fresh { start, word } => {
+                                            let Some(ln) = learn else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            let Some(span) = syls.get(*start..*start + *l) else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            let list = fresh_cache.entry((*start, *l)).or_insert_with(|| ln.learner.new_words(span, ln.today));
+                                            let Some(&(w, _)) = list.iter().find(|&&(w, _)| w == word.as_str()) else {
+                                                all_resolved = false;
+                                                break 'restore;
+                                            };
+                                            words.push((w, *lp, *delta, *l, *sound, *sinit_mark, false));
+                                            word_pos.push(None);
+                                        }
+                                    }
                                 }
                                 dst.push(Hyp {
                                     score: ch.score,
@@ -3829,7 +4391,13 @@ fn decode_segment_impl<'a>(
                                     boosted: ch.boosted,
                                 });
                             }
-                            *dst_slot = dst;
+                            hyps[col_idx] = dst;
+                        }
+                        if !all_resolved {
+                            for slot in &mut hyps[1..=reuse_k] {
+                                slot.clear();
+                            }
+                            reuse_k = 0;
                         }
                     }
                 }
@@ -4156,24 +4724,35 @@ fn decode_segment_impl<'a>(
         }
         if zcache_open {
             if let Some((cache, _)) = zhuyin_cache.as_mut() {
-                let all_lex = cand.iter().all(|h| h.word_pos.len() == h.words.len() && h.word_pos.iter().all(Option::is_some));
-                if all_lex {
+                let all_trackable = cand.iter().all(|h| h.word_pos.len() == h.words.len());
+                if all_trackable {
                     let cached_col: Vec<CachedZhuyinHyp> = cand
                         .iter()
-                        .map(|h| CachedZhuyinHyp {
-                            score: h.score,
-                            surface: h.surface.clone(),
-                            words: h
+                        .map(|h| {
+                            let mut start = 0usize;
+                            let words = h
                                 .words
                                 .iter()
                                 .zip(h.word_pos.iter())
-                                .map(|(&(_, lp, delta, l, sound, sinit_mark, _), pos)| (pos.unwrap(), lp, delta, l, sound, sinit_mark))
-                                .collect(),
-                            prev: h.prev,
-                            last: h.last,
-                            ctx: h.ctx,
-                            tri: h.tri,
-                            boosted: h.boosted,
+                                .map(|(&(w, lp, delta, l, sound, sinit_mark, _), pos)| {
+                                    let wref = match *pos {
+                                        Some(p) => CachedWordRef::Lex(p),
+                                        None => CachedWordRef::Fresh { start, word: w.to_string() },
+                                    };
+                                    start += l;
+                                    (wref, lp, delta, l, sound, sinit_mark)
+                                })
+                                .collect();
+                            CachedZhuyinHyp {
+                                score: h.score,
+                                surface: h.surface.clone(),
+                                words,
+                                prev: h.prev,
+                                last: h.last,
+                                ctx: h.ctx,
+                                tri: h.tri,
+                                boosted: h.boosted,
+                            }
                         })
                         .collect();
                     cache.cols.push(cached_col);
@@ -4317,7 +4896,7 @@ struct TonelessItem<'a> {
 #[allow(clippy::too_many_arguments)]
 fn toneless_span_items<'a, 'f>(
     lex: &'a CappedLexicon,
-    combos: Vec<Vec<u16>>,
+    combos: Vec<Vec<u32>>,
     span_segs: &[crate::flypy::FlySeg],
     l: usize,
     learn: Option<&Learner>,
@@ -4531,13 +5110,14 @@ pub(crate) fn flypy_sstart_layer(
     }
 }
 
-/// Composition-scoped prefix DP cache for toneless Xiaohe Shuangpin (`decode_segment_toneless`).
+/// Composition-scoped prefix DP cache for toneless Double Pinyin (`decode_segment_toneless`).
 /// Holds user input/candidate strings: never derives `Debug` (R2).
 #[derive(PartialEq, Eq)]
 struct TonelessCacheTag {
     capped_ptr: usize,
     lex_ptr: usize,
     lm_ptr: usize,
+    scheme_gen: u64,
     lam_bits: u64,
     profile: Option<Profile>,
     start: String,
@@ -4592,7 +5172,7 @@ impl TonelessDecodeCache {
     }
 }
 
-/// Sentence / segment LM beam decoder for toneless Xiaohe Shuangpin (`segs` must be complete `Full` segments).
+/// Sentence / segment LM beam decoder for toneless Double Pinyin (`segs` must be complete `Full` segments).
 /// Mirrors `decode_segment_fuzzy`: `Demote`, `WordBoost`, `ReadingDecode`, `RecurGrams`, `Sinit`, `FUZZY_SOUND` (bits 0..=3),
 /// `colloq`, and `Learner` (across any toned reading of a toneless span).
 #[allow(clippy::too_many_arguments)]
@@ -4610,8 +5190,9 @@ pub fn decode_segment_toneless<'a>(
     delta_sound: f64,
     recur: Option<&RecurGrams>,
     colloq: bool,
+    mixed: Option<TonelessMixedEdges<'_, 'a>>,
 ) -> Result<Vec<ScoredToneless<'a>>, Error> {
-    decode_segment_toneless_impl(lex, segs, lm, scoring, start, end, beam, learn, demote, fuzzy, delta_sound, recur, colloq, None)
+    decode_segment_toneless_impl(lex, segs, lm, scoring, start, end, beam, learn, demote, fuzzy, delta_sound, recur, colloq, mixed, None)
 }
 
 /// Lossless composition-cached equivalent of `decode_segment_toneless`: reuses DP prefix columns across
@@ -4632,7 +5213,9 @@ pub(crate) fn decode_segment_toneless_cached<'a>(
     delta_sound: f64,
     recur: Option<&RecurGrams>,
     recur_gen: u64,
+    scheme_gen: u64,
     colloq: bool,
+    mixed: Option<TonelessMixedEdges<'_, 'a>>,
     cache: &mut TonelessDecodeCache,
 ) -> Result<Vec<ScoredToneless<'a>>, Error> {
     decode_segment_toneless_impl(
@@ -4649,7 +5232,8 @@ pub(crate) fn decode_segment_toneless_cached<'a>(
         delta_sound,
         recur,
         colloq,
-        Some((cache, recur_gen)),
+        mixed,
+        Some((cache, recur_gen, scheme_gen)),
     )
 }
 
@@ -4668,7 +5252,8 @@ fn decode_segment_toneless_impl<'a>(
     delta_sound: f64,
     recur: Option<&RecurGrams>,
     colloq: bool,
-    mut toneless_cache: Option<(&mut TonelessDecodeCache, u64)>,
+    mixed: Option<TonelessMixedEdges<'_, 'a>>,
+    mut toneless_cache: Option<(&mut TonelessDecodeCache, u64, u64)>,
 ) -> Result<Vec<ScoredToneless<'a>>, Error> {
     let recur = recur.filter(|r| !r.is_empty());
     let boost = lex.boost_now();
@@ -4676,7 +5261,8 @@ fn decode_segment_toneless_impl<'a>(
     let tl = base.toneless();
     let fresh_on = learn.filter(|ln| ln.learner.has_new_words());
     let fresh_entries: Vec<(&[String], &str, f64)> = fresh_on.map(|ln| ln.learner.new_word_entries(ln.today, true)).unwrap_or_default();
-    let max_l = if fresh_on.is_some() { base.max_len.max(NEWWORD_MAX) } else { base.max_len };
+    let base_max = tl.max_len(colloq);
+    let max_l = if fresh_on.is_some() { base_max.max(NEWWORD_MAX) } else { base_max };
     let cfg: Scoring = scoring.into();
     let lam = cfg.lam;
     let tri_on = lm.tri_table(cfg).is_some();
@@ -4702,16 +5288,18 @@ fn decode_segment_toneless_impl<'a>(
         tri: lm.tri_of(cfg, start_prev, start_id, &mut memo),
     });
 
-    let use_tcache = toneless_cache.is_some();
+    let use_tcache = mixed.is_none() && toneless_cache.is_some();
     let mut reuse_k = 0usize;
     let mut tcache_open = use_tcache;
     if use_tcache {
-        if let Some((cache, recur_gen)) = toneless_cache.as_mut() {
+        if let Some((cache, recur_gen, scheme_gen)) = toneless_cache.as_mut() {
             let recur_gen = *recur_gen;
+            let scheme_gen = *scheme_gen;
             let tag = TonelessCacheTag {
                 capped_ptr: lex as *const CappedLexicon as usize,
                 lex_ptr: Arc::as_ptr(&lex.base) as usize,
                 lm_ptr: lm as *const Lm as usize,
+                scheme_gen,
                 lam_bits: lam.to_bits(),
                 profile: cfg.profile,
                 start: start.to_string(),
@@ -4990,6 +5578,36 @@ fn decode_segment_toneless_impl<'a>(
                 }
             }
         }
+        for &(_, han, r_span) in mixed.iter().flat_map(|m| m.0).filter(|e| e.0 == i) {
+            let Some(s) = cand.iter().filter(|h| h.words.first().is_some_and(|w| !w.0.6)).map(|h| h.score).max_by(f64::total_cmp) else {
+                continue;
+            };
+            let sc = s + mixed.map_or(0.0, |m| m.1);
+            let nh = TonelessHyp {
+                score: sc,
+                surface: han.to_string(),
+                words: vec![((han, sc, 0.0, i, false, None, true), None, Arc::<[String]>::from(r_span))],
+                prev: start_id,
+                last: lex.model_id(lm, han),
+                ctx: lm.ctx_of(None),
+                tri: None,
+            };
+            let before = if tri_on { start } else { "" };
+            match idx.get(han).and_then(|s| s.find(before, han)) {
+                Some(q) if !(sc > cand[q].score) => {}
+                Some(q) => cand[q] = nh,
+                None => {
+                    let q = cand.len();
+                    match idx.get_mut(han) {
+                        Some(slot) => slot.push(before, han, q),
+                        None => {
+                            idx.insert(han.to_string(), TCandSlot::One(before, han, q));
+                        }
+                    }
+                    cand.push(nh);
+                }
+            }
+        }
         cand.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         cand.truncate(beam);
         for h in &mut cand {
@@ -4997,7 +5615,7 @@ fn decode_segment_toneless_impl<'a>(
             h.tri = lm.tri_of(cfg, h.prev, h.last, &mut memo);
         }
         if tcache_open {
-            if let Some((cache, _)) = toneless_cache.as_mut() {
+            if let Some((cache, _, _)) = toneless_cache.as_mut() {
                 let all_lex = cand.iter().all(|h| h.words.iter().all(|(_, pos, _)| pos.is_some()));
                 if all_lex {
                     let cached_col: Vec<CachedTonelessHyp> = cand
@@ -5028,7 +5646,7 @@ fn decode_segment_toneless_impl<'a>(
         hyps[i] = cand;
     }
     if use_tcache {
-        if let Some((cache, _)) = toneless_cache.as_mut() {
+        if let Some((cache, _, _)) = toneless_cache.as_mut() {
             cache.segs.clear();
             cache.segs.extend_from_slice(segs);
         }
@@ -5195,12 +5813,13 @@ fn newword_toneless_item<'a>(r_span: &[String], word: &'a str, wt: f64) -> Tonel
 }
 
 impl CappedLexicon {
-    /// LM-ranked candidate items for Flypy prefix spans (`l = n..=1`), or single-key incomplete candidates.
+    /// LM-ranked candidate items for Double Pinyin prefix spans (`l = n..=1`), or single-key incomplete candidates.
     #[allow(clippy::too_many_arguments)]
     pub fn toneless_candidates(
         &self,
         segs: &[crate::flypy::FlySeg],
         incomplete_key: Option<char>,
+        fkb: &crate::flypy::FirstKeyBodies,
         lm: &Lm,
         profile: Profile,
         before: &str,
@@ -5233,7 +5852,7 @@ impl CappedLexicon {
         let mut seen: HashSet<(String, usize)> = HashSet::new();
 
         if let Some(key) = incomplete_key {
-            let combos: Vec<Vec<u16>> = tl.first_key_bodies(key).iter().map(|&id| vec![id]).collect();
+            let combos: Vec<Vec<u32>> = fkb.get(key).iter().map(|&id| vec![id]).collect();
             let items = toneless_span_items(self, combos, &[], 1, None, &[], 0, delta_sound, colloq, None);
             let mut scored: Vec<(crate::flypy::TonelessCand, bool)> = items
                 .iter()
@@ -5261,7 +5880,7 @@ impl CappedLexicon {
         }
 
         let n = segs.len();
-        let max_span = base.max_len.max(NEWWORD_MAX).min(n);
+        let max_span = tl.max_len(colloq).max(NEWWORD_MAX).min(n);
         for l in (1..=max_span).rev() {
             let span_segs = &segs[..l];
             let items = toneless_span_items(
@@ -5307,12 +5926,13 @@ impl CappedLexicon {
     }
 
     /// Computes trailing-key (`trailing_key == Some(_)`) and phrase-prefix (`predict_on == true`)
-    /// completions for Xiaohe Shuangpin (`Layout::Flypy`).
+    /// completions for Double Pinyin (`Layout::Flypy`).
     #[allow(clippy::too_many_arguments)]
     pub fn flypy_completions(
         &self,
         segs: &[crate::flypy::FlySeg],
         trailing_key: Option<char>,
+        fkb: &crate::flypy::FirstKeyBodies,
         decoded: &[crate::flypy::FlypyDecodedSlice<'_>],
         lm: &Lm,
         profile: Profile,
@@ -5345,19 +5965,19 @@ impl CappedLexicon {
             demote,
             allow_sstart_multi: true,
         };
-        let env = FlypyCompEnv::new(self, lm, profile, before, &hist_key, scfg0, decoded, decoded_text, colloq, new_words);
+        let env = FlypyCompEnv::new(self, fkb, lm, profile, before, &hist_key, scfg0, decoded, decoded_text, colloq, new_words);
         let mut by_word: HashMap<String, crate::flypy::FlypyCompletion> = HashMap::new();
 
         if let Some(tail_key) = trailing_key {
             env.collect_trailing_exact(segs, tail_key, &mut by_word);
             env.collect_tail_lexicon(segs, tail_key, &mut by_word);
-            let tail_bodies = env.tl.first_key_bodies(tail_key);
+            let tail_bodies = env.fkb.get(tail_key);
             if !tail_bodies.is_empty() {
                 let max_next_len = if predict_on && n <= 6 { (8 - n).max(1) } else { 1 };
                 env.collect_bigram_continuations(1, max_next_len, Some(tail_bodies), 16, 12, &mut by_word);
             }
             if predict_on {
-                let pcombos = env.tl.span_trailing_prefix_combos(segs, tail_key);
+                let pcombos = env.tl.span_trailing_prefix_combos(segs, tail_key, env.fkb);
                 env.scan_prefix_buckets(&pcombos, 32, false, &mut by_word);
                 env.collect_new_words(segs, Some(tail_key), false, &mut by_word);
             }
@@ -5365,7 +5985,7 @@ impl CappedLexicon {
             let pcombos = env.tl.span_prefix_combos(segs);
             env.scan_prefix_buckets(&pcombos, 64, false, &mut by_word);
             if n == 1 && !pcombos.is_empty() {
-                let mut first_bodies: Vec<u16> = pcombos.iter().filter_map(|c| c.first().copied()).collect();
+                let mut first_bodies: Vec<u32> = pcombos.iter().filter_map(|c| c.first().copied()).collect();
                 first_bodies.sort_unstable();
                 first_bodies.dedup();
                 env.collect_single_syl_ctx_recall(&first_bodies, &mut by_word);
@@ -5386,6 +6006,7 @@ struct FlypyCompEnv<'a> {
     capped: &'a CappedLexicon,
     base: &'a crate::Lexicon,
     tl: &'a crate::flypy::TonelessIndex,
+    fkb: &'a crate::flypy::FirstKeyBodies,
     idx: &'a crate::predict::Index,
     lm: &'a Lm,
     scoring: Scoring,
@@ -5411,6 +6032,7 @@ impl<'a> FlypyCompEnv<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         capped: &'a CappedLexicon,
+        fkb: &'a crate::flypy::FirstKeyBodies,
         lm: &'a Lm,
         profile: Profile,
         before: &'a str,
@@ -5476,6 +6098,7 @@ impl<'a> FlypyCompEnv<'a> {
             capped,
             base,
             tl,
+            fkb,
             idx,
             lm,
             scoring,
@@ -5582,7 +6205,7 @@ impl<'a> FlypyCompEnv<'a> {
         }
     }
 
-    fn scan_prefix_buckets(&self, prefixes: &[Vec<u16>], cap: usize, exact_trailing: bool, map: &mut HashMap<String, crate::flypy::FlypyCompletion>) {
+    fn scan_prefix_buckets(&self, prefixes: &[Vec<u32>], cap: usize, exact_trailing: bool, map: &mut HashMap<String, crate::flypy::FlypyCompletion>) {
         let mut pool: Vec<(f64, usize, crate::flypy::TonelessSourceId)> = Vec::new();
         for prefix in prefixes {
             for (bkey, sids) in self.tl.find_prefix_buckets(prefix) {
@@ -5625,7 +6248,7 @@ impl<'a> FlypyCompEnv<'a> {
 
     fn collect_trailing_exact(&self, segs: &[crate::flypy::FlySeg], tail_key: char, map: &mut HashMap<String, crate::flypy::FlypyCompletion>) {
         let n = segs.len();
-        let exact_combos = self.tl.span_trailing_exact_combos(segs, tail_key);
+        let exact_combos = self.tl.span_trailing_exact_combos(segs, tail_key, self.fkb);
         let items = toneless_span_items(
             self.capped,
             exact_combos,
@@ -5674,7 +6297,7 @@ impl<'a> FlypyCompEnv<'a> {
         scfg_tail.learn_ctx = &tail_learn_ctx;
         let env_tail = TonelessScoreEnv::from_ctx(self.capped, self.lm, self.scoring, self.tail_ctx, self.tail_tri, scfg_tail);
 
-        let tail_combos = self.tl.span_trailing_exact_combos(tail_segs, tail_key);
+        let tail_combos = self.tl.span_trailing_exact_combos(tail_segs, tail_key, self.fkb);
         let tail_items = toneless_span_items(
             self.capped,
             tail_combos,
@@ -5709,7 +6332,7 @@ impl<'a> FlypyCompEnv<'a> {
             });
         }
         for &(reading_nw, word, wt) in self.new_words {
-            if wt >= crate::learn::ACTIVE && self.tl.reading_matches_segs_and_tail(reading_nw, tail_segs, tail_key) && !self.base.has_with(reading_nw, word, self.colloq) {
+            if wt >= crate::learn::ACTIVE && self.tl.reading_matches_segs_and_tail(reading_nw, tail_segs, tail_key, self.fkb) && !self.base.has_with(reading_nw, word, self.colloq) {
                 let ts_tail = env_tail.score(&newword_toneless_item(reading_nw, word, wt));
                 let mut full_reading = self.tail_prefix_reading.clone();
                 full_reading.extend(reading_nw.iter().cloned());
@@ -5737,7 +6360,7 @@ impl<'a> FlypyCompEnv<'a> {
         &self,
         min_len: usize,
         max_len: usize,
-        allowed_bodies: Option<&[u16]>,
+        allowed_bodies: Option<&[u32]>,
         single_cap: usize,
         multi_cap: usize,
         map: &mut HashMap<String, crate::flypy::FlypyCompletion>,
@@ -5793,7 +6416,7 @@ impl<'a> FlypyCompEnv<'a> {
         }
     }
 
-    fn collect_single_syl_ctx_recall(&self, first_bodies: &[u16], map: &mut HashMap<String, crate::flypy::FlypyCompletion>) {
+    fn collect_single_syl_ctx_recall(&self, first_bodies: &[u32], map: &mut HashMap<String, crate::flypy::FlypyCompletion>) {
         if self.scfg0.hist_key == crate::learn::SENTINEL || self.env0.ctx.idx.is_none() {
             return;
         }
@@ -5844,9 +6467,9 @@ impl<'a> FlypyCompEnv<'a> {
                 continue;
             }
             let matched = if exact_trailing {
-                tail_key.is_some_and(|tk| self.tl.reading_matches_segs_and_tail(reading_nw, segs, tk))
+                tail_key.is_some_and(|tk| self.tl.reading_matches_segs_and_tail(reading_nw, segs, tk, self.fkb))
             } else {
-                self.tl.reading_has_prefix_segs(reading_nw, segs, tail_key)
+                self.tl.reading_has_prefix_segs(reading_nw, segs, tail_key, self.fkb)
             };
             if matched && !self.base.has_with(reading_nw, word, self.colloq) {
                 let ts = self.env0.score(&newword_toneless_item(reading_nw, word, wt));
@@ -5883,8 +6506,8 @@ impl<'a> FlypyCompEnv<'a> {
                 continue;
             }
             let matches_reading = match trailing_key {
-                Some(tk) => self.tl.reading_matches_segs_and_tail(&r.reading, segs, tk) || (predict_on && self.tl.reading_has_prefix_segs(&r.reading, segs, Some(tk))),
-                None => predict_on && self.tl.reading_has_prefix_segs(&r.reading, segs, None),
+                Some(tk) => self.tl.reading_matches_segs_and_tail(&r.reading, segs, tk, self.fkb) || (predict_on && self.tl.reading_has_prefix_segs(&r.reading, segs, Some(tk), self.fkb)),
+                None => predict_on && self.tl.reading_has_prefix_segs(&r.reading, segs, None, self.fkb),
             };
             if !matches_reading {
                 continue;
@@ -7304,8 +7927,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn le_u32_slice_bounds_and_search() {
-        let empty = LeU32Slice(&[]);
+    fn successors_bounds_and_search() {
+        let empty_raw = MappedBytes::Mem(Vec::new());
+        let empty = Successors { raw: &empty_raw, off: 0, len: 0 };
         assert_eq!(empty.len(), 0);
         assert!(empty.is_empty());
         assert_eq!(empty.get(0), None);
@@ -7318,7 +7942,8 @@ pub(crate) mod tests {
         for x in [2u32, 5, 9, 14] {
             bytes.extend(x.to_le_bytes());
         }
-        let s = LeU32Slice(&bytes);
+        let raw = MappedBytes::Mem(bytes);
+        let s = Successors { raw: &raw, off: 0, len: 4 };
         assert_eq!(s.len(), 4);
         assert!(!s.is_empty());
         assert_eq!(s.get(0), Some(2));
@@ -7447,7 +8072,9 @@ pub(crate) mod tests {
         let lm = Lm::parse(&tiny()).unwrap();
         let capped = CappedLexicon::with_packs(lex, "", "", &lm, None).unwrap();
 
-        let segs = crate::flypy::segment("nihc");
+        let ms = crate::flypy::ShuangpinScheme::builtin_microsoft();
+        let fkb = crate::flypy::FirstKeyBodies::build(capped.base.toneless(), &ms);
+        let segs = crate::flypy::segment_with(&ms, "nihk");
         let paths = decode_segment_toneless(
             &capped,
             &segs,
@@ -7462,10 +8089,61 @@ pub(crate) mod tests {
             crate::fuzzy::DELTA_SOUND,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!((paths[0].1[0].0).0, "你好");
         assert_eq!(paths[0].1[0].1, vec!["ㄋㄧˇ".to_string(), "ㄏㄠˇ".to_string()]);
+
+        // Mixed-word edge ("值" under ["ㄓˊ"]) beats a higher-unigram homophone ("直") on toneless "vi".
+        let mixed_lex_text = "\
+ㄓˊ 直 -0.5
+ㄓˊ 值 -3.0
+";
+        let mixed_lex = Arc::new(crate::Lexicon::parse(mixed_lex_text).unwrap());
+        let mixed_capped = CappedLexicon::with_packs(mixed_lex, "", "", &lm, None).unwrap();
+        let vi_segs = crate::flypy::segment("vi");
+        let plain_vi = decode_segment_toneless(
+            &mixed_capped,
+            &vi_segs,
+            &lm,
+            lm.scoring(Profile::Chat),
+            "<s>",
+            End::Eos,
+            crate::BEAM_S1,
+            None,
+            false,
+            0,
+            crate::fuzzy::DELTA_SOUND,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!((plain_vi[0].1[0].0).0, "直");
+        assert!(!(plain_vi[0].1[0].0).6);
+        let r_val = vec!["ㄓˊ".to_string()];
+        let edges = [(1usize, "值", r_val.as_slice())];
+        let mixed_vi = decode_segment_toneless(
+            &mixed_capped,
+            &vi_segs,
+            &lm,
+            lm.scoring(Profile::Chat),
+            "<s>",
+            End::Eos,
+            crate::BEAM_S1,
+            None,
+            false,
+            0,
+            crate::fuzzy::DELTA_SOUND,
+            None,
+            false,
+            Some((edges.as_slice(), MIXED_BONUS)),
+        )
+        .unwrap();
+        assert_eq!((mixed_vi[0].1[0].0).0, "值");
+        assert!((mixed_vi[0].1[0].0).6, "mixed-word edge marker must be set");
+        assert_eq!(mixed_vi[0].1[0].1, r_val);
 
         // Cross-tone learning under ["ㄋㄧˋ", "ㄏㄠˋ"] with context "他" boosts "匿號" above "你好".
         let mut learner = Learner::default();
@@ -7498,6 +8176,7 @@ pub(crate) mod tests {
             crate::fuzzy::DELTA_SOUND,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!((learned_paths[0].1[0].0).0, "匿號");
@@ -7509,6 +8188,7 @@ pub(crate) mod tests {
         let cands = capped.toneless_candidates(
             &segs,
             None,
+            &fkb,
             &lm,
             Profile::Chat,
             "",
@@ -7539,6 +8219,7 @@ pub(crate) mod tests {
             crate::fuzzy::DELTA_SOUND,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!((f_paths[0].1[0].0).0, "宗");
@@ -7548,6 +8229,7 @@ pub(crate) mod tests {
         let icands = capped.toneless_candidates(
             &[],
             Some('n'),
+            &fkb,
             &lm,
             Profile::Chat,
             "",
@@ -7563,8 +8245,8 @@ pub(crate) mod tests {
 
     #[test]
     fn flypy_sstart_layer_splits_on_fine_sep_and_respects_end_marker() {
-        let segs2 = crate::flypy::segment("hcma"); // ㄏㄠ, ㄇㄚ
-        let segs3 = crate::flypy::segment("hcmabj"); // ㄏㄠ, ㄇㄚ, ㄅㄢ
+        let segs2 = crate::flypy::segment("hkma"); // ㄏㄠ, ㄇㄚ
+        let segs3 = crate::flypy::segment("hkmabj"); // ㄏㄠ, ㄇㄚ, ㄅㄢ
 
         let coarse = crate::learn::record_key(crate::learn::SENTINEL.to_string(), Some("ㄏㄠˇ"));
         let mid = crate::learn::mid_key(Some("ㄏㄠˇ"), Some("ㄇㄚ")).unwrap();
@@ -7912,13 +8594,14 @@ pub(crate) mod tests {
             check(&mut cache, &non_han_seq[..k], "好", End::Eos, Some(&ln), true, 0, None, false, &format!("non-han-{k}"));
         }
 
-        // Fresh non-lexicon new word + forget invalidating via learn_gen.
+        // Fresh non-lexicon new word + forget invalidating via learn_gen; columns holding a fresh word must stay cached.
         learner.learn_new(&["ㄋㄧˇ".into(), "ㄇㄚ˙".into()], "你嗎", today);
         let nw_seq = ["ㄨㄛˇ", "ㄋㄧˇ", "ㄇㄚ˙", "ㄏㄠˇ"];
         for k in 1..=nw_seq.len() {
             let ln = Learn { learner: &learner, before: "", after: None, today, eps_global: 1.0, sinit: Sinit::Off };
             check(&mut cache, &nw_seq[..k], "<s>", End::Eos, Some(&ln), true, 0, None, false, &format!("newword-{k}"));
         }
+        assert_eq!(cache.cols.len(), nw_seq.len(), "ZhuyinDecodeCache must keep caching columns that contain fresh new words");
         learner.forget(&["ㄋㄧˇ".into(), "ㄇㄚ˙".into()], "你嗎");
         let ln_after_forget = Learn { learner: &learner, before: "", after: None, today, eps_global: 1.0, sinit: Sinit::Off };
         check(&mut cache, &nw_seq, "<s>", End::Eos, Some(&ln_after_forget), true, 0, None, false, "after-forget");
@@ -7969,10 +8652,10 @@ pub(crate) mod tests {
             let rec_ref = recur.map(|(r, _)| r);
             let rec_gen = recur.map_or(0, |(_, g)| g);
             let uncached = decode_segment_toneless(
-                &capped, segs, &lm, 0.5, start, end, 12, learn, demote, fuzzy, crate::fuzzy::DELTA_SOUND, rec_ref, colloq,
+                &capped, segs, &lm, 0.5, start, end, 12, learn, demote, fuzzy, crate::fuzzy::DELTA_SOUND, rec_ref, colloq, None,
             );
             let cached = decode_segment_toneless_cached(
-                &capped, segs, &lm, 0.5, start, end, 12, learn, demote, fuzzy, crate::fuzzy::DELTA_SOUND, rec_ref, rec_gen, colloq, cache,
+                &capped, segs, &lm, 0.5, start, end, 12, learn, demote, fuzzy, crate::fuzzy::DELTA_SOUND, rec_ref, rec_gen, 1, colloq, None, cache,
             );
             match (uncached, cached) {
                 (Ok(a), Ok(b)) => assert_toneless_bits_eq(&a, &b, label),
@@ -7982,7 +8665,7 @@ pub(crate) mod tests {
         };
 
         // 1. Incremental typing + repeated same-length refresh (odd trailing key) + backspace.
-        let segs = crate::flypy::segment("nihcwoxlma"); // ni hc wo xl ma -> ㄋㄧ ㄏㄠ ㄨㄛ ㄒㄧㄤ ㄇㄚ
+        let segs = crate::flypy::segment("nihkwoxdma"); // ni hk wo xd ma -> ㄋㄧ ㄏㄠ ㄨㄛ ㄒㄧㄤ ㄇㄚ
         assert_eq!(segs.len(), 5);
         for k in 1..=segs.len() {
             check(&mut cache, &segs[..k], "<s>", End::Eos, None, true, 0, None, false, &format!("flypy-inc-{k}"));
@@ -7992,7 +8675,7 @@ pub(crate) mod tests {
         check(&mut cache, &segs[..3], "<s>", End::Eos, None, true, 0, None, false, "flypy-bs-3");
 
         // 2. NoPath on trailing unmapped segment followed by prefix fallback (`n - 1` cache hit).
-        let with_nopath = crate::flypy::segment("nihcdi"); // di -> ㄉㄧ (not in tiny lex -> NoPath)
+        let with_nopath = crate::flypy::segment("nihkdi"); // di -> ㄉㄧ (not in tiny lex -> NoPath)
         check(&mut cache, &with_nopath, "<s>", End::Eos, None, true, 0, None, false, "flypy-nopath");
         check(&mut cache, &with_nopath[..2], "<s>", End::Eos, None, true, 0, None, false, "flypy-nopath-fallback");
 
@@ -8020,7 +8703,7 @@ pub(crate) mod tests {
         check(&mut cache, &segs[..4], "<s>", End::Eos, Some(&ln_fg), true, 0, None, false, "flypy-after-forget");
 
         // 4. Fuzzy sound, colloq, demote, RecurGrams with bumped recur_gen.
-        let vs_segs = crate::flypy::segment("nihcvs"); // vs -> ㄓㄨㄥ (fuzzy bit 1 rescues ㄗㄨㄥ 宗)
+        let vs_segs = crate::flypy::segment("nihkvs"); // vs -> ㄓㄨㄥ (fuzzy bit 1 rescues ㄗㄨㄥ 宗)
         let r1 = RecurGrams::from_text("你好");
         let r2 = RecurGrams::from_text("我想");
         check(&mut cache, &vs_segs, "<s>", End::Eos, None, true, 0, Some((&r1, 1)), false, "flypy-fuzzy0");
@@ -8042,11 +8725,11 @@ pub(crate) mod tests {
         );
         let mut tcache = TonelessDecodeCache::default();
         assert_eq!(
-            decode_segment_toneless_cached(&tiny_capped, &segs[..1], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, false, &mut tcache).unwrap_err(),
+            decode_segment_toneless_cached(&tiny_capped, &segs[..1], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, 1, false, None, &mut tcache).unwrap_err(),
             Error::NoPath { len: 1 }
         );
         assert_eq!(
-            decode_segment_toneless_cached(&tiny_capped, &segs[..2], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, false, &mut tcache).unwrap_err(),
+            decode_segment_toneless_cached(&tiny_capped, &segs[..2], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, 1, false, None, &mut tcache).unwrap_err(),
             Error::NoPath { len: 2 }
         );
 
@@ -8065,11 +8748,148 @@ pub(crate) mod tests {
         let tie_dem = Demote::parse("ㄋㄧ\t乙\t3.5\ttest\ttest\nㄋㄧ\t甲\t3.5\ttest\ttest\n").unwrap();
         let tie_capped = CappedLexicon::new(tie_lex, "", &lm, Some(&tie_dem)).unwrap();
         let ni = crate::flypy::segment("ni");
-        let tie_uncached = decode_segment_toneless(&tie_capped, &ni, &lm, 0.0, "<s>", End::Eos, 1, None, true, 0, crate::fuzzy::DELTA_SOUND, None, false).unwrap();
+        let tie_uncached = decode_segment_toneless(&tie_capped, &ni, &lm, 0.0, "<s>", End::Eos, 1, None, true, 0, crate::fuzzy::DELTA_SOUND, None, false, None).unwrap();
         assert_eq!(tie_uncached[0].1[0].0 .0, "甲", "first-seen tie order must keep 甲 ahead of 丙");
         let mut tie_cache = TonelessDecodeCache::default();
-        let tie_cached = decode_segment_toneless_cached(&tie_capped, &ni, &lm, 0.0, "<s>", End::Eos, 1, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, false, &mut tie_cache).unwrap();
+        let tie_cached = decode_segment_toneless_cached(&tie_capped, &ni, &lm, 0.0, "<s>", End::Eos, 1, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, 1, false, None, &mut tie_cache).unwrap();
         assert_toneless_bits_eq(&tie_uncached, &tie_cached, "flypy-beam1-tie-order");
+
+        // 7. Mixed edges bypass the cache without polluting cached plain prefix columns.
+        let mixed_r = vec!["ㄋㄧˇ".to_string(), "ㄏㄠˇ".to_string()];
+        let mixed_edges = [(2usize, "你號", mixed_r.as_slice())];
+        let mixed_uncached = decode_segment_toneless(
+            &capped, &segs[..2], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, false, Some((&mixed_edges, MIXED_BONUS)),
+        )
+        .unwrap();
+        let mixed_cached = decode_segment_toneless_cached(
+            &capped, &segs[..2], &lm, 0.5, "<s>", End::Eos, 12, None, true, 0, crate::fuzzy::DELTA_SOUND, None, 0, 1, false, Some((&mixed_edges, MIXED_BONUS)), &mut cache,
+        )
+        .unwrap();
+        assert_toneless_bits_eq(&mixed_uncached, &mixed_cached, "flypy-mixed-bypass");
+        assert!((mixed_cached[0].1[0].0).6);
+        check(&mut cache, &segs[..3], "<s>", End::Eos, None, true, 0, None, false, "flypy-after-mixed-bypass");
+    }
+
+    #[test]
+    fn flypy_lm_decode_reads_colloquial_word_length_when_colloq_is_on() {
+        // The general lexicon only has one-syllable words; the colloquial table has the two-syllable `你好`.
+        let lex = Arc::new(
+            crate::Lexicon::parse_layers(
+                "ㄋㄧˇ 你 -1.0\n",
+                &[("ㄋㄧˇ-ㄏㄠ˙\t你好\t-1.5\tcolloq\n", crate::OverlayLayer::Extra)],
+                None,
+            )
+            .unwrap(),
+        );
+        let lm = Lm::parse(&tiny()).unwrap();
+        let capped = CappedLexicon::with_packs(lex, "", "", &lm, None).unwrap();
+        let segs = crate::flypy::segment("nihk");
+        let run = |colloq: bool| {
+            decode_segment_toneless(
+                &capped,
+                &segs,
+                &lm,
+                lm.scoring(Profile::Chat),
+                "<s>",
+                End::Eos,
+                crate::BEAM_S1,
+                None,
+                false,
+                0,
+                crate::fuzzy::DELTA_SOUND,
+                None,
+                colloq,
+                None,
+            )
+        };
+        let on = run(true).unwrap();
+        assert_eq!(on[0].1.len(), 1);
+        assert_eq!((on[0].1[0].0).0, "你好");
+        assert!(run(false).is_err(), "colloq off: `hk` has no general-lexicon reading");
+    }
+
+    #[test]
+    fn flypy_candidate_window_spans_colloquial_word_length_when_colloq_is_on() {
+        // A five-syllable colloquial word, longer than `NEWWORD_MAX` and than anything in the general lexicon.
+        let lex = Arc::new(
+            crate::Lexicon::parse_layers(
+                "ㄋㄧˇ 你 -1.0\n",
+                &[("ㄋㄧˇ-ㄋㄧˇ-ㄋㄧˇ-ㄋㄧˇ-ㄋㄧˇ\t你你你你你\t-1.5\tcolloq\n", crate::OverlayLayer::Extra)],
+                None,
+            )
+            .unwrap(),
+        );
+        let lm = Lm::parse(&tiny()).unwrap();
+        let capped = CappedLexicon::with_packs(lex, "", "", &lm, None).unwrap();
+        let ms = crate::flypy::ShuangpinScheme::builtin_microsoft();
+        let fkb = crate::flypy::FirstKeyBodies::build(capped.base.toneless(), &ms);
+        let segs = crate::flypy::segment_with(&ms, &"ni".repeat(5));
+        let cands = |colloq: bool| {
+            capped.toneless_candidates(&segs, None, &fkb, &lm, Profile::Chat, "", None, false, 0, crate::fuzzy::DELTA_SOUND, colloq, &[])
+        };
+        assert!(cands(true).iter().any(|c| c.word == "你你你你你" && c.span_len == 5));
+        assert!(!cands(false).iter().any(|c| c.span_len == 5));
+    }
+
+    #[test]
+    fn flypy_completions_finds_trailing_match_beyond_256_prefixes() {
+        let ms = crate::flypy::ShuangpinScheme::builtin_microsoft();
+        let mut lines = String::new();
+        for mask in 0u16..512 {
+            let mut syls = Vec::with_capacity(11);
+            for bit in 0..9 {
+                syls.push(if (mask >> (8 - bit)) & 1 == 0 { "ㄌㄨㄢ" } else { "ㄌㄩㄢ" });
+            }
+            if mask < 256 {
+                syls.push("ㄋㄧˇ");
+                lines.push_str(&format!("{} {} -2.0\n", syls.join("-"), "甲".repeat(10)));
+                syls.push("ㄚ");
+                lines.push_str(&format!("{} {} -2.5\n", syls.join("-"), "乙".repeat(11)));
+            } else if mask == 256 {
+                syls.push("ㄏㄠˇ");
+                lines.push_str(&format!("{} {} -1.0\n", syls.join("-"), "標".repeat(10)));
+                syls.push("ㄚ");
+                lines.push_str(&format!("{} {} -1.5\n", syls.join("-"), "長".repeat(11)));
+            }
+        }
+        let lex = Arc::new(crate::Lexicon::parse(&lines).unwrap());
+        let lm = Lm::parse(&tiny()).unwrap();
+        let capped = CappedLexicon::with_packs(lex, "", "", &lm, None).unwrap();
+        let fkb = crate::flypy::FirstKeyBodies::build(capped.base.toneless(), &ms);
+        let segs = crate::flypy::segment_with(&ms, &"lr".repeat(9));
+        let prefix_reading: Vec<String> = std::iter::once("ㄌㄩㄢ".to_string())
+            .chain(std::iter::repeat_n("ㄌㄨㄢ".to_string(), 8))
+            .collect();
+        let decoded = [crate::flypy::FlypyDecodedSlice {
+            word: "前九字詞語前九字詞",
+            span_len: 9,
+            reading: &prefix_reading,
+            lp: -1.0,
+            delta: 0.0,
+        }];
+        let comps = capped.flypy_completions(
+            &segs,
+            Some('h'),
+            &fkb,
+            &decoded,
+            &lm,
+            Profile::Chat,
+            "",
+            None,
+            false,
+            false,
+            &[],
+            true,
+        );
+        let found_words: Vec<(&str, bool)> = comps.iter().map(|c| (c.word.as_str(), c.exact_trailing)).collect();
+        assert!(
+            comps.iter().any(|c| c.word == "標".repeat(10) && c.exact_trailing),
+            "257th prefix trailing exact completion must be found: {found_words:?}"
+        );
+        assert!(
+            comps.iter().any(|c| c.word == "長".repeat(11) && !c.exact_trailing),
+            "257th prefix trailing long-prefix completion must be found: {found_words:?}"
+        );
     }
 
     #[test]
@@ -8092,5 +8912,59 @@ pub(crate) mod tests {
         assert!(!plain.is_curated("台北"));
         let with_cur = CappedLexicon::with_packs_ceil_curated(lex, overlay, "", &lm, None, None, Some(&cap)).unwrap();
         assert!(with_cur.is_curated("台北"));
+    }
+
+    #[test]
+    fn startup_view_unigram_back_both_bit_exact() {
+        // Synthetic check with non-power-of-2 chat beta (0.65) and formal beta (0.75) on values where
+        // `(beta * np1) / total` differs by 1 ULP from `beta * (np1 / total)` (e.g. np1 = 19, 23).
+        let raw = tiny();
+        let mut lm = Lm::parse(&raw).unwrap();
+        let v = lm.v;
+        let mut kn_bytes = vec![0u8; KN_N + 4 * v];
+        kn_bytes[..8].copy_from_slice(b"SJKN0002");
+        kn_bytes[8..12].copy_from_slice(&(v as u32).to_le_bytes());
+        kn_bytes[12..44].copy_from_slice(&crate::eval::sha256(&raw));
+        kn_bytes[44..48].copy_from_slice(&1u32.to_le_bytes());
+        kn_bytes[48..56].copy_from_slice(&0.65f64.to_le_bytes());
+        let mut n_vals = vec![0u32; v];
+        let mut total = 0u64;
+        for (i, slot) in n_vals.iter_mut().enumerate().skip(2) {
+            let n = if i == 2 { 18 } else if i == 3 { 22 } else { (i as u32) * 7 + 5 };
+            *slot = n;
+            total += n as u64 + 1;
+            kn_bytes[KN_N + 4 * i..KN_N + 4 * i + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        // Bump total slightly inside legal range? total must equal sum of unique class reps <= sum(N');
+        // keep exact sum, and add an extra synthetic check directly on shipped kn.sjkn below.
+        kn_bytes[56..64].copy_from_slice(&total.to_le_bytes());
+        lm.add_kn(&kn_bytes).unwrap();
+        let sv = lm.startup_view();
+        for lp in [-1.25f64, -3.5, -6.75] {
+            for id in 0..v as u32 {
+                assert_eq!(
+                    sv.unigram_back_both(Some(id), lp).map(f64::to_bits),
+                    lm.unigram_back_both(Some(id), lp).map(f64::to_bits),
+                    "1-ULP mismatch for id={id} lp={lp}"
+                );
+            }
+            assert_eq!(
+                sv.unigram_back_both(None, lp).map(f64::to_bits),
+                lm.unigram_back_both(None, lp).map(f64::to_bits),
+            );
+        }
+
+        // Also check across the full shipped model + kn.sjkn when present.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let shipped = root.join("data/lm/bigram.sjlm");
+        if shipped.is_file() {
+            let lm = Lm::load_for_profile(&shipped, Profile::Chat).unwrap();
+            let sv = lm.startup_view();
+            for id in (2..lm.v as u32).step_by(17) {
+                let got = sv.unigram_back_both(Some(id), -3.25).map(f64::to_bits);
+                let want = lm.unigram_back_both(Some(id), -3.25).map(f64::to_bits);
+                assert_eq!(got, want, "shipped kn.sjkn 1-ULP mismatch at id={id}");
+            }
+        }
     }
 }

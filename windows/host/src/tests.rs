@@ -187,14 +187,14 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of an older protocol (PROTO 4..=10) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3, WIN-CAND-SIZE).
+/// A client of an older protocol (PROTO 4..=11) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3, WIN-CAND-SIZE, WIN-RAW-PREEDIT).
 #[test]
 fn a_proto_5_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-    for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16] {
+    for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16] {
         // SAFETY: NUL-terminated name.
         let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
         let pipe = Pipe::new(h).need("event");
@@ -383,7 +383,7 @@ fn warm_up_failing_midway_still_resets() {
 
 /// The virtual keys of the text service's mapping table, the digits, letters and punctuation keys, the page keys, and the unmapped ones.
 fn all_vks() -> Vec<u32> {
-    let mut vks: Vec<u32> = vec![0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09, 0x21, 0x22, 0x70, 0x60, 0x10, 0x11, 0x12, 0xE5];
+    let mut vks: Vec<u32> = vec![0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09, 0x21, 0x22, 0x70, 0x60, 0x61, 0x6B, 0x6E, 0x10, 0x11, 0x12, 0xE5];
     vks.extend(0x30..=0x39);
     vks.extend(0x41..=0x5A);
     vks.extend([0xBA, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xBB, 0xBD, 0xBC, 0xBE]);
@@ -444,15 +444,15 @@ fn open_syllable_flypy(core: &Direct) {
     core.key(chr('n'));
 }
 
-/// A composing Flypy sequence `"nihc"` (你好).
+/// A composing Double Pinyin (Microsoft) sequence `"nihk"` (你好).
 fn open_composition_flypy(core: &Direct) {
     core.reset();
-    for c in ['n', 'i', 'h', 'c'] {
+    for c in ['n', 'i', 'h', 'k'] {
         core.key(chr(c));
     }
 }
 
-/// Opens a Flypy composition with selection moved off item 0 (`"nihc"` + Down).
+/// Opens a Flypy composition with selection moved off item 0 (`"nihk"` + Down).
 fn open_window_flypy(core: &Direct) {
     open_composition_flypy(core);
     let o = core.key(kind(DOWN));
@@ -548,7 +548,10 @@ fn may_eat_matches_the_core_in_both_schemes() {
     use crate::keys::{map_key, may_eat, may_eat_either, passthrough_ascii, Mods};
     use shanjie_win_proto::settings::{Settings, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK};
     let vks = all_vks();
-    let mut configs = Vec::new();
+    // Pre-initialize shared immutable tables once before fanning out across the 4 independent layouts.
+    let _warm = Direct::with_settings(&Settings::default());
+    drop(_warm);
+    let mut by_layout: [Vec<Settings>; 4] = Default::default();
     for scheme in [0u8, 1] {
         for layout in [0u8, 1, 2, 3] {
             for punct_layout in [0u8, 1] {
@@ -559,7 +562,7 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     s.punct_layout = punct_layout;
                     s.half_punct = hp_mask != 0;
                     s.half_punct_mask = hp_mask;
-                    configs.push(s);
+                    by_layout[layout as usize].push(s);
                 }
             }
             for english in [false, true] {
@@ -569,81 +572,89 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     s.layout = layout;
                     s.english = english;
                     s.abbreviation = abbreviation;
-                    configs.push(s);
+                    by_layout[layout as usize].push(s);
                 }
             }
         }
     }
-    for s in configs {
-        let core = Direct::with_settings(&s);
-        let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
-        if s.layout == 1 {
-            check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
-        }
-        let states: [(&str, fn(&Direct), bool, bool); 4] = match s.layout {
-            0 => [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)],
-            1 => [
-                ("empty", Direct::reset, false, false),
-                ("syllable", open_syllable_eten, true, false),
-                ("composition", open_composition_eten, true, false),
-                ("window", open_window_eten, true, true),
-            ],
-            2 => [
-                ("empty", Direct::reset, false, false),
-                ("syllable", open_syllable_flypy, true, false),
-                ("composition", open_composition_flypy, true, false),
-                ("window", open_window_flypy, true, true),
-            ],
-            _ => [
-                ("empty", Direct::reset, false, false),
-                ("syllable", open_syllable_pinyin, true, false),
-                ("composition", open_composition_pinyin, true, false),
-                ("window", open_window_pinyin, true, true),
-            ],
-        };
-        let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
-        for (name, prepare, composing, window) in states {
-            for &vk in &vks {
-                for bits in 0..8u32 {
-                    let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                    let Some(k) = map_key(vk, mods, window) else { continue };
-                    prepare(&core);
-                    let snap = core.key(k);
-                    let core_takes = snap.handled || !snap.commit.is_empty();
-                    let eat = may_eat(&cfg, composing, window, k);
-                    combos += 1;
-                    eaten += u32::from(eat);
-                    taken += u32::from(core_takes);
-                    let what = format!(
-                        "scheme {}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
-                        s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
-                    );
-                    check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
-                    if mods.caps {
-                        check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
+    std::thread::scope(|scope| {
+        for configs in &by_layout {
+            let vks = &vks;
+            scope.spawn(move || {
+                for s in configs {
+                    let core = Direct::with_settings(s);
+                    let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
+                    if s.layout == 1 {
+                        check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
                     }
-                    if !composing && !window {
-                        check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
-                        check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
-                    } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
-                        let is_printable_vk = (0x41..=0x5A).contains(&vk)
-                            || (0x30..=0x39).contains(&vk)
-                            || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
-                        if is_printable_vk {
-                            check(
-                                passthrough_ascii(vk, mods).is_some(),
-                                &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
-                            );
+                    let states: [(&str, fn(&Direct), bool, bool); 4] = match s.layout {
+                        0 => [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)],
+                        1 => [
+                            ("empty", Direct::reset, false, false),
+                            ("syllable", open_syllable_eten, true, false),
+                            ("composition", open_composition_eten, true, false),
+                            ("window", open_window_eten, true, true),
+                        ],
+                        2 => [
+                            ("empty", Direct::reset, false, false),
+                            ("syllable", open_syllable_flypy, true, false),
+                            ("composition", open_composition_flypy, true, false),
+                            ("window", open_window_flypy, true, true),
+                        ],
+                        _ => [
+                            ("empty", Direct::reset, false, false),
+                            ("syllable", open_syllable_pinyin, true, false),
+                            ("composition", open_composition_pinyin, true, false),
+                            ("window", open_window_pinyin, true, true),
+                        ],
+                    };
+                    let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
+                    for (name, prepare, composing, window) in states {
+                        for &vk in vks {
+                            for bits in 0..8u32 {
+                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                                let Some(k) = map_key(vk, mods, window) else { continue };
+                                prepare(&core);
+                                let snap = core.key(k);
+                                let core_takes = snap.handled || !snap.commit.is_empty();
+                                let eat = may_eat(&cfg, composing, window, k);
+                                combos += 1;
+                                eaten += u32::from(eat);
+                                taken += u32::from(core_takes);
+                                let what = format!(
+                                    "scheme {}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                                    s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                                );
+                                check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                                if mods.caps {
+                                    check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
+                                }
+                                if !composing && !window {
+                                    check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
+                                    check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
+                                } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                                    let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                                        || (0x30..=0x39).contains(&vk)
+                                        || (!mods.shift && ((0x60..=0x69).contains(&vk) || matches!(vk, 0x6A | 0x6B | 0x6D | 0x6E | 0x6F)))
+                                        || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                                    if is_printable_vk {
+                                        check(
+                                            passthrough_ascii(vk, mods).is_some(),
+                                            &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
+                    println!(
+                        "scheme {} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
+                        s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                    );
                 }
-            }
+            });
         }
-        println!(
-            "scheme {} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
-            s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
-        );
-    }
+    });
 }
 
 // ---- key scheme 1 (docs/spec/keys-and-composition.md §4.1.1, docs/spec/windows-tip.md §3.4, §5.2, §5.3) ----
@@ -913,6 +924,8 @@ fn out_of(s: &Snap) -> Out {
         english_run_utf16_len: s.english_run_utf16_len,
         active_span_utf16_start: s.active_span_start,
         active_span_utf16_len: s.active_span_len,
+        unfinished_span_utf16_start: 0,
+        unfinished_span_utf16_len: 0,
         candidates: if open { s.candidates.clone() } else { Vec::new() },
     }
 }
@@ -1319,6 +1332,10 @@ fn pipe_server_default_mask_29_and_quotes_hot_reload() {
     check(type_word(&mut c, MEME_KEYS) == w("可以色色"), "pipe default mask 29 decodes meme");
     check(type_word(&mut c, BEAUTY_KEYS) == w("眉彩膏"), "pipe default mask 29 decodes beauty");
     check(type_word(&mut c, QUOTES_KEYS) != w("馬冬梅"), "pipe default mask 29 keeps quotes off");
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(wire_cfg) => check(wire_cfg.loaded_packs_mask == 29, "pipe GetConfig reports default loaded_packs_mask 29"),
+        _ => fail("GetConfig did not return Config"),
+    }
 
     let mut initial = Settings::default();
     initial.key_scheme = 0;
@@ -1326,11 +1343,24 @@ fn pipe_server_default_mask_29_and_quotes_hot_reload() {
 
     let mut quotes_on = initial.clone();
     quotes_on.pack_quotes = true;
-    check(driver.apply(quotes_on), "ReloadDriver applies quotes=true");
+    check(driver.apply(quotes_on.clone()), "ReloadDriver applies quotes=true");
     check(type_word(&mut c, QUOTES_KEYS) == w("馬冬梅"), "pipe hot-reloaded quotes=true decodes 馬冬梅");
+
+    let mut all_on = quotes_on;
+    all_on.pack_medical = true;
+    all_on.pack_legal = true;
+    check(driver.apply(all_on), "ReloadDriver applies medical=true and legal=true");
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(wire_cfg) => check(wire_cfg.loaded_packs_mask == 0x7F, "pipe GetConfig propagates loaded_packs_mask 0x7F"),
+        _ => fail("GetConfig did not return Config"),
+    }
 
     check(driver.apply(initial), "ReloadDriver restores default mask 29");
     check(type_word(&mut c, QUOTES_KEYS) != w("馬冬梅"), "pipe restored mask 29 turns quotes off");
+    match c.call(&ClientMsg::GetConfig) {
+        ServerMsg::Config(wire_cfg) => check(wire_cfg.loaded_packs_mask == 29, "pipe GetConfig restores loaded_packs_mask 29"),
+        _ => fail("GetConfig did not return Config"),
+    }
     restore_test_baseline();
 }
 
@@ -2004,7 +2034,7 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     // 5. `T_PICK` while `RR` is in flight (`GATE` held): returns immediately without `catch_up` (`ENTER_WAITS` unchanged).
     {
         let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, candidates: Vec::new() };
+        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, unfinished_span_utf16_start: 0, unfinished_span_utf16_len: 0, candidates: Vec::new() };
         for k in parse_keys("j i 3 2 / 3 u space v u 8 4 y 9 4 e j i 4 f m 4") {
             last = a.keyk(ctx, k);
         }

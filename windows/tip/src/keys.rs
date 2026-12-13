@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub const KIND_CHAR: u32 = 1;
+pub const KIND_KEYPAD: u32 = 16;
 
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_CONTROL: u32 = 2;
@@ -54,6 +55,25 @@ const OEM: [(u32, char); 11] = [
     (0xBE, '.'),  // VK_OEM_PERIOD
 ];
 
+/// Right-hand numeric keypad character keys (`VK_NUMPAD0..9`, `*`, `+`, `-`, `.`, `/`; `NUMPAD-1`).
+const KEYPAD: [(u32, char); 15] = [
+    (0x60, '0'), // VK_NUMPAD0
+    (0x61, '1'), // VK_NUMPAD1
+    (0x62, '2'), // VK_NUMPAD2
+    (0x63, '3'), // VK_NUMPAD3
+    (0x64, '4'), // VK_NUMPAD4
+    (0x65, '5'), // VK_NUMPAD5
+    (0x66, '6'), // VK_NUMPAD6
+    (0x67, '7'), // VK_NUMPAD7
+    (0x68, '8'), // VK_NUMPAD8
+    (0x69, '9'), // VK_NUMPAD9
+    (0x6A, '*'), // VK_MULTIPLY
+    (0x6B, '+'), // VK_ADD
+    (0x6D, '-'), // VK_SUBTRACT
+    (0x6E, '.'), // VK_DECIMAL
+    (0x6F, '/'), // VK_DIVIDE
+];
+
 const VK_PRIOR: u32 = 0x21;
 const VK_NEXT: u32 = 0x22;
 /// `PAGE_UP` and `PAGE_DOWN` of shanjie.h.
@@ -74,6 +94,8 @@ pub fn map_key(vk: u32, m: Mods, page_keys_open: bool) -> Option<Key> {
         (kind, 0)
     } else if (vk == VK_PRIOR || vk == VK_NEXT) && page_keys_open && modifiers == 0 {
         (if vk == VK_PRIOR { KIND_PAGE_UP } else { KIND_PAGE_DOWN }, 0)
+    } else if let Some(&(_, c)) = KEYPAD.iter().find(|(v, _)| *v == vk) {
+        (KIND_KEYPAD, c as u32)
     } else if let Some(&(_, c)) = OEM.iter().find(|(v, _)| *v == vk) {
         (KIND_CHAR, c as u32)
     } else if (0x30..=0x39).contains(&vk) {
@@ -125,12 +147,13 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('/', 20),
 ];
 
-/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS` is ALWAYS refused here (even with a composition or
-/// candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` in any state and leaves the composition untouched; refusing it in
-/// `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every
-/// mapped key may be eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9,
-/// Up, Down, Left, Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host
-/// crate's `window_keys_match_the_core`.
+/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS`, and any `KIND_KEYPAD` key with `MOD_CONTROL`, is
+/// ALWAYS refused here (even with a composition or candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` or Ctrl+keypad in
+/// any state and leaves the composition untouched; refusing them in `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` or `Ctrl+Numpad...`
+/// (such as browser zoom `Ctrl+` / `Ctrl-` / `Ctrl+0`) as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every mapped key may be
+/// eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9, Up, Down, Left,
+/// Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host crate's
+/// `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
 /// - plain (`modifiers == 0`) character keys:
@@ -140,15 +163,18 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 ///     `5` and `6` are neither Zhuyin, tone, nor `PLAIN_PUNCT`, so the core passes them through);
 ///   - `key_scheme == 1` (MS, Zhuyin): passes through `MS_PLAIN_PUNCT` (`[ ] \ ' =`) when not Zhuyin/tone on the layout (ETen keeps `'` `=` as Zhuyin; ETen `5` `6` still pass through); plain `` ` `` enters the rule 2b backtick leader and is eaten on both Zhuyin layouts;
 /// - `MOD_SHIFT`:
-///   - `Shift+A..Z` when `english_shadow` (`cfg.english && cfg.layout == 0 && !cfg.abbreviation`) is true (both schemes);
+///   - `Shift+A..Z` when `shift_en_run_on` (`cfg.english && cfg.ascii_on()`) is true (both schemes);
 ///   - `key_scheme == 1`: all shifted symbols pass through to the app as half-width ASCII (regardless of `half_punct_mask` / `punct_layout`);
 ///   - `key_scheme == 0`: any keycap whose bit is set in `cfg.half_punct_mask`, else `SHIFT_PUNCT`, plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo);
 /// - `MOD_CONTROL`: `\` in scheme 0; `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
 /// - `MOD_CONTROL | MOD_SHIFT`: `1` `/` `;` `[` `]` in scheme 1 (passes through in scheme 0).
-/// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!english_shadow`, Caps Lock on, other modifiers. Those must be
+/// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!shift_en_run_on`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
     if k.modifiers & MOD_CAPS != 0 {
+        return false;
+    }
+    if k.kind == KIND_KEYPAD && k.modifiers & MOD_CONTROL != 0 {
         return false;
     }
     if composing || window {
@@ -163,7 +189,7 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
     let ms = cfg.key_scheme == 1;
     let eten = cfg.layout == 1;
     let flypy_or_pinyin = matches!(cfg.layout, 2 | 3);
-    let english_shadow = cfg.english && cfg.layout == 0 && !cfg.abbreviation;
+    let shift_en_run_on = cfg.english && cfg.ascii_on();
     match k.modifiers {
         0 => {
             if flypy_or_pinyin {
@@ -180,7 +206,7 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
             true
         }
         MOD_SHIFT => {
-            if english_shadow && ch.is_ascii_lowercase() {
+            if shift_en_run_on && ch.is_ascii_lowercase() {
                 return true;
             }
             if ms {
@@ -271,7 +297,7 @@ fn shift_ascii_char(c: char) -> Option<char> {
     })
 }
 
-/// Translates a printable ASCII key (without Ctrl/Alt/Win/Caps) when `ascii_mode && composing && layout == 0 && !abbreviation`
+/// Translates a printable ASCII key (without Ctrl/Alt/Win/Caps) when `ascii_mode && composing && ((layout == 0 && !abbreviation) || layout == 2)`
 /// into `Key { kind: KIND_CHAR, ch: shifted_ascii, modifiers: 0 }` (matching `core/src/engine.rs:4989` and `shanjie.h:411`).
 /// Non-char keys and keys with Ctrl or Caps Lock pass through untouched.
 pub fn translate_ascii_composing(k: Key) -> Key {
@@ -306,6 +332,9 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
     }
     if let Some(&(_, base)) = OEM.iter().find(|(v, _)| *v == vk) {
         return if m.shift { shift_ascii_char(base) } else { Some(base) };
+    }
+    if let Some(&(_, c)) = KEYPAD.iter().find(|(v, _)| *v == vk) {
+        return if m.shift { None } else { Some(c) };
     }
     if vk == 0x20 {
         return Some(' ');
@@ -348,9 +377,35 @@ mod tests {
     #[test]
     fn unlisted_keys_are_not_sent() {
         for window in [false, true] {
-            for vk in [0x10, 0x11, 0x12, 0x14, 0x70, 0x60, 0x6B, 0xE5, 0x00] {
+            for vk in [0x10, 0x11, 0x12, 0x14, 0x70, 0x71, 0x90, 0xE5, 0x00] {
                 assert!(map_key(vk, plain(), window).is_none(), "vk {vk:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn keypad_keys_map_to_kind_keypad_and_pass_through_when_empty() {
+        let cfg = ClientConfig::default();
+        for &(vk, expected) in &KEYPAD {
+            let k = map_key(vk, plain(), false).expect("keypad mapped");
+            assert!(k.kind == KIND_KEYPAD && k.ch == expected as u32 && k.modifiers == 0, "vk {vk:#x}");
+            assert!(!may_eat(&cfg, false, false, k), "empty keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, k), "composing keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, k), "window keypad may be eaten: vk {vk:#x}");
+            let shifted = map_key(vk, Mods { shift: true, ..plain() }, false).expect("shifted keypad");
+            assert!(shifted.kind == KIND_KEYPAD && shifted.modifiers == MOD_SHIFT);
+            assert!(!may_eat(&cfg, false, false, shifted), "empty shifted keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, shifted), "composing shifted keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, shifted), "window shifted keypad may be eaten: vk {vk:#x}");
+            for m in [Mods { ctrl: true, ..plain() }, Mods { ctrl: true, shift: true, ..plain() }] {
+                let ctrl_k = map_key(vk, m, false).expect("ctrl keypad mapped");
+                assert!(ctrl_k.kind == KIND_KEYPAD && ctrl_k.modifiers & MOD_CONTROL != 0);
+                assert!(!may_eat(&cfg, false, false, ctrl_k), "empty ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, true, false, ctrl_k), "composing ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, false, true, ctrl_k), "window ctrl keypad passes through: vk {vk:#x}");
+            }
+            assert!(map_key(vk, Mods { alt: true, ..plain() }, false).is_none());
+            assert!(map_key(vk, Mods { win: true, ..plain() }, false).is_none());
         }
     }
 
@@ -439,17 +494,25 @@ mod tests {
         assert!(!may_eat(&c0, false, false, key(0xBD, Mods { shift: true, ..plain() })));
         assert!(!may_eat(&c0, false, false, key(0x41, Mods { caps: true, ..plain() })));
         assert!(!may_eat(&c0, false, false, key(0x31, Mods { caps: true, ..plain() })));
-        // When english_shadow is on (English=1, Layout=0, Abbreviation=0), Shift+A..Z is eaten in S0/S1.
+        // When shift_en_run_on is enabled (English=1 with (Layout=0, Abbreviation=0) or Layout=2), Shift+A..Z is eaten in S0/S1.
         let c_abbr = ClientConfig { abbreviation: true, ..c0_en };
         let c_eten = ClientConfig { layout: 1, ..c0_en };
+        let c0_flypy = ClientConfig { layout: 2, ..c0_en };
+        let c1_flypy = ClientConfig { key_scheme: 1, layout: 2, abbreviation: true, ..c0_en };
+        let c_flypy_off = ClientConfig { english: false, ..c0_flypy };
+        let c_pinyin = ClientConfig { layout: 3, ..c0_en };
         for vk in 0x41..=0x5A {
             let k = key(vk, Mods { shift: true, ..plain() });
             assert!(may_eat(&c0_en, false, false, k), "S0 Shift+vk {vk:#x}");
             assert!(may_eat(&c1_en, false, false, k), "S1 Shift+vk {vk:#x}");
+            assert!(may_eat(&c0_flypy, false, false, k), "Flypy S0 Shift+vk {vk:#x}");
+            assert!(may_eat(&c1_flypy, false, false, k), "Flypy S1 Shift+vk {vk:#x}");
             assert!(!may_eat(&c0, false, false, k), "shadow off S0 Shift+vk {vk:#x}");
             assert!(!may_eat(&c1, false, false, k), "shadow off S1 Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_flypy_off, false, false, k), "Flypy english off Shift+vk {vk:#x}");
             assert!(!may_eat(&c_abbr, false, false, k), "abbr on Shift+vk {vk:#x}");
             assert!(!may_eat(&c_eten, false, false, k), "eten on Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_pinyin, false, false, k), "pinyin on Shift+vk {vk:#x}");
         }
         // Everything else goes to the app.
         for vk in [0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09] {
@@ -638,6 +701,8 @@ mod tests {
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            unfinished_span_utf16_start: 0,
+            unfinished_span_utf16_len: 0,
             candidates: vec![vec![0x597D], vec![0x5011]],
         };
         // Passive vertical/horizontal prediction rows: page_keys_open is false.
@@ -785,7 +850,15 @@ mod tests {
             }
         }
 
-        // Non-printable special, navigation, modifier, numpad, and function keys must return None.
+        // Keypad keys (unmodified only; Shift+Numpad acts as navigation on Windows).
+        for &(vk, expected) in &KEYPAD {
+            assert_eq!(passthrough_ascii(vk, plain()), Some(expected), "plain keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps), Some(expected), "CapsLock keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, shift), None, "Shift keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, Mods { ctrl: true, ..plain() }), None, "Ctrl keypad {vk:#x}");
+        }
+
+        // Non-printable special, navigation, modifier, and function keys must return None.
         let non_printable = [
             0x0D, // VK_RETURN
             0x1B, // VK_ESCAPE
@@ -796,8 +869,8 @@ mod tests {
             0x24, 0x23, // Home, End
             0x21, 0x22, // PageUp, PageDown
             0x10, 0x11, 0x12, 0x14, // Shift, Ctrl, Alt, CapsLock
-            0x60, 0x6B, // Numpad0, Add
             0x70, 0x7B, // F1, F12
+            0x90, // VK_NUMLOCK
             0xE5, 0x00, // VK_PROCESSKEY, 0
         ];
         for vk in non_printable {

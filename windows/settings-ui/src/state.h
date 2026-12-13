@@ -40,6 +40,7 @@ struct SettingsData {
     bool english_reversal_guard = true;
     bool english_key_order = true;
     bool english_overwrite = false;
+    bool english_raw_preedit = false;
     bool shift_toggle = true;
     uint8_t shift_side = 0;
     bool cjk_spacing = false;
@@ -52,12 +53,19 @@ struct SettingsData {
     bool pack_it = true;
     bool pack_meme = true;
     bool pack_beauty = true;
+    bool pack_medical = false;
+    bool pack_legal = false;
 
     uint32_t fuzzy_flags = 0;
     bool tone3_sandhi = true;
     bool candidate_vertical = true;
     uint8_t candidate_size = 0;
     bool diag_log = true;
+
+    // SHUANGPIN-SCHEME-2: 0 Microsoft (default) / 1 GB / 2 custom; the name exists only for a stored custom file.
+    uint8_t shuangpin_scheme = 0;
+    bool shuangpin_custom_installed = false;
+    std::optional<std::string> shuangpin_custom_name;
 };
 
 struct UpdateState {
@@ -187,6 +195,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("english_reversal_guard")) dst.english_reversal_guard = p->AsBool(true);
         if (auto* p = s->Get("english_key_order")) dst.english_key_order = p->AsBool(true);
         if (auto* p = s->Get("english_overwrite")) dst.english_overwrite = p->AsBool(false);
+        if (auto* p = s->Get("english_raw_preedit")) dst.english_raw_preedit = p->AsBool(false);
         if (auto* p = s->Get("shift_toggle")) dst.shift_toggle = p->AsBool(true);
         if (auto* p = s->Get("shift_side")) dst.shift_side = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("cjk_spacing")) dst.cjk_spacing = p->AsBool(false);
@@ -198,11 +207,18 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("pack_it")) dst.pack_it = p->AsBool(true);
         if (auto* p = s->Get("pack_meme")) dst.pack_meme = p->AsBool(true);
         if (auto* p = s->Get("pack_beauty")) dst.pack_beauty = p->AsBool(true);
+        if (auto* p = s->Get("pack_medical")) dst.pack_medical = p->AsBool(false);
+        if (auto* p = s->Get("pack_legal")) dst.pack_legal = p->AsBool(false);
         if (auto* p = s->Get("fuzzy_flags")) dst.fuzzy_flags = p->AsUInt32(0);
         if (auto* p = s->Get("tone3_sandhi")) dst.tone3_sandhi = p->AsBool(true);
         if (auto* p = s->Get("candidate_vertical")) dst.candidate_vertical = p->AsBool(true);
         if (auto* p = s->Get("candidate_size")) dst.candidate_size = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("diag_log")) dst.diag_log = p->AsBool(true);
+        if (auto* p = s->Get("shuangpin_scheme")) dst.shuangpin_scheme = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
+        if (auto* p = s->Get("shuangpin_custom_installed")) dst.shuangpin_custom_installed = p->AsBool(false);
+        if (auto* p = s->Get("shuangpin_custom_name"); p && p->IsString() && dst.shuangpin_custom_installed) {
+            dst.shuangpin_custom_name = p->AsString();
+        }
     }
 
     if (auto* u = root.Get("update"); u && u->IsObject()) {

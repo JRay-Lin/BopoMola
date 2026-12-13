@@ -1,38 +1,14 @@
 //! Settings (LINUX-C2S §2.3; docs/spec/linux.md §4.1): the file, its path, its line rule, its hardened reader and the Linux
 //! defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2 per LINUX-C8, `ShiftToggle` default false) are the shared
-//! `bopomola-settings-file` crate's (one implementation for the engine and the settings program, LINUX-C7 §2.3 item 1). Here
-//! only the engine's run-time `Prediction` override and startup loading. Startup and every hot reload (`reload`) read the file
-//! through the same reader ([`read_hardened`]) and [`parse`]; a missing, refused or empty file gives the Linux defaults at
-//! startup and keeps the current settings on a reload.
+//! `bopomola-settings-file` crate's (one implementation for the engine and the settings program, LINUX-C7 §2.3 item 1).
+//! Startup and every hot reload (`reload`) read the file through the same reader ([`read_hardened`]) and [`parse`]; a missing,
+//! refused or empty file gives the Linux defaults at startup and keeps the current settings on a reload.
 
 #[cfg(unix)]
 pub use bopomola_settings_file::read_hardened;
-pub use bopomola_settings_file::{path, Refused, FILE_MAX, LINE_MAX};
+pub use bopomola_settings_file::{parse, path, Refused, FILE_MAX, LINE_MAX};
+#[cfg(unix)]
 use shanjie_win_proto::settings::Settings;
-
-fn parse_with_prediction_ui(text: &str, prediction_ui: bool) -> Settings {
-    let mut s = bopomola_settings_file::parse(text);
-    // ponytail: the prediction row (Tab, LINUX-C2) has no UI on IBus yet; with prediction on, Tab would enter a row nobody sees
-    // and Down would list its items first. Forced off there, whatever the file says; the fcitx5 addon draws the row (LINUX-C5
-    // §2.2 item 6), so `--socket` turns the file's value back on with `prediction_has_ui`.
-    if !prediction_ui {
-        s.prediction = false;
-    }
-    s
-}
-
-/// Settings from the file's text (`bopomola_settings_file::parse`), with the engine's override on top.
-pub fn parse(text: &str) -> Settings {
-    parse_with_prediction_ui(text, PREDICTION_UI.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-static PREDICTION_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// This process's entry draws the passive prediction row (`--socket`, the fcitx5 addon): `parse` keeps the file's `Prediction`.
-/// Called once, before the first `load`.
-pub fn prediction_has_ui() {
-    PREDICTION_UI.store(true, std::sync::atomic::Ordering::Relaxed);
-}
 
 /// The settings for this run and the stamp of the file that gave them (`None`: the defaults, nothing read). Startup only.
 #[cfg(unix)]
@@ -43,6 +19,21 @@ pub fn load() -> (Settings, Option<crate::reload::Stamp>) {
     }
 }
 
+/// Reads `shuangpin-custom.dat` only when `s.shuangpin_scheme == 2` (LINUX-W2-PARITY §3.3).
+/// Returns `None` without touching disk for built-in schemes (`0`/`1`), and fails closed (`None`) on any read error.
+#[cfg(unix)]
+pub fn load_shuangpin_custom(s: &Settings) -> Option<Vec<u8>> {
+    load_shuangpin_custom_with(s, || bopomola_settings_file::shuangpin::read_custom_scheme().ok().flatten())
+}
+
+#[cfg(unix)]
+fn load_shuangpin_custom_with(s: &Settings, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if s.shuangpin_scheme != 2 {
+        return None;
+    }
+    read()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,7 +41,7 @@ mod tests {
     #[test]
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle), (2, 2, false, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle), (2, 2, true, false));
         assert!(s.rerank && s.candidate_vertical);
     }
 
@@ -69,18 +60,13 @@ mod tests {
     }
 
     #[test]
-    fn junk_lines_are_ignored_and_prediction_stays_off() {
+    fn junk_lines_are_ignored_and_prediction_follows_the_file() {
         let s = parse("garbage\nKeyScheme=x\n=1\nUnknown=1\nPrediction=1\n");
-        assert_eq!((s.key_scheme, s.prediction), (2, false));
-    }
-
-    #[test]
-    fn prediction_ui_keeps_file_prediction_without_mutating_global() {
-        // Mirrors `prediction_has_ui()` without toggling the process-wide atomic in parallel unit tests.
-        assert!(!parse_with_prediction_ui("Prediction=1\n", false).prediction);
-        assert!(parse_with_prediction_ui("Prediction=1\n", true).prediction);
-        assert!(parse_with_prediction_ui("", true).prediction);
-        assert!(!parse_with_prediction_ui("Prediction=0\n", true).prediction);
+        assert_eq!((s.key_scheme, s.prediction), (2, true));
+        assert!(!parse("Prediction=0\n").prediction);
+        assert!(parse("Prediction=7\n").prediction, "out of range falls back to the default (on)");
+        assert!(parse("ShiftToggle=1\nShiftSide=1\n").shift_toggle);
+        assert_eq!(parse("ShiftToggle=1\nShiftSide=1\n").shift_side, 1);
     }
 
     #[test]
@@ -96,5 +82,44 @@ mod tests {
         assert_eq!(parse("KeyScheme=+1\n").key_scheme, 1);
         assert_eq!(parse("KeyScheme=1\r\nCandidateVertical=0\r\n").key_scheme, 1);
         assert!(!parse("KeyScheme=1\r\nCandidateVertical=0\r\n").candidate_vertical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_shuangpin_custom_skips_disk_unless_scheme_is_custom_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Built-in schemes 0 and 1 must never invoke the disk reader.
+        for scheme in [0u8, 1] {
+            let s = Settings { shuangpin_scheme: scheme, ..Settings::default() };
+            assert_eq!(load_shuangpin_custom_with(&s, || panic!("disk read for scheme {scheme}")), None);
+        }
+        // Scheme 2 reads from the verified directory and fails closed on missing/symlink/unsafe files.
+        let s2 = Settings { shuangpin_scheme: 2, ..Settings::default() };
+        let d = std::env::temp_dir().join(format!("bopomola-cfg-sp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let b = d.join("bopomola");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let read_in = || bopomola_settings_file::shuangpin::read_custom_scheme_with(Some(d.as_os_str()), None, uid).ok().flatten();
+        // Missing file -> None (fail-closed).
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        // Valid file -> Some(bytes).
+        let dat = b.join(bopomola_settings_file::shuangpin::CUSTOM_FILE_NAME);
+        let payload = b"{\"format\":\"shanjie.shuangpin.v1\"}";
+        std::fs::write(&dat, payload).unwrap();
+        std::fs::set_permissions(&dat, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in).as_deref(), Some(payload.as_slice()));
+        // Group-writable file -> None (fail-closed).
+        std::fs::set_permissions(&dat, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        // Symlink -> None (fail-closed).
+        let target = d.join("real.dat");
+        std::fs::write(&target, payload).unwrap();
+        std::fs::remove_file(&dat).unwrap();
+        std::os::unix::fs::symlink(&target, &dat).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

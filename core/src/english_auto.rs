@@ -76,6 +76,36 @@ fn intern(arena: &mut String, s: &str) -> Option<Span> {
     Some(Span { off, len })
 }
 
+#[derive(Default)]
+struct AutoCounts {
+    d_cnt: usize,
+    d_bytes: usize,
+    e_cnt: usize,
+    e_bytes: usize,
+    g3_cnt: usize,
+}
+
+impl AutoCounts {
+    fn feed(&mut self, line: &str) {
+        if line.is_empty() || line.starts_with('#') {
+            return;
+        }
+        let mut it = line.split('\t');
+        match (it.next(), it.next()) {
+            (Some("D"), Some(k)) => {
+                self.d_cnt += 1;
+                self.d_bytes = self.d_bytes.saturating_add(k.len());
+            }
+            (Some("E"), Some(k)) => {
+                self.e_cnt += 1;
+                self.e_bytes = self.e_bytes.saturating_add(k.len());
+            }
+            (Some("G"), _) => self.g3_cnt += 1,
+            _ => {}
+        }
+    }
+}
+
 impl AutoTable {
     /// The heap bytes of each section (`core_size` prints them): the arena, then every array as length × element size; and the row counts.
     #[cfg(test)]
@@ -91,57 +121,139 @@ impl AutoTable {
         ]
     }
 
-    pub fn parse(text: &str) -> Option<AutoTable> {
-        let (mut t, mut n, mut a, mut l) = (0, 0, 0, [0; MAX_LEN + 1]);
-        let (mut d, mut e, mut g3): (Vec<(&str, u64, u64)>, Vec<(&str, u64, bool)>, Vec<([u8; 3], u64)>) = (Vec::new(), Vec::new(), Vec::new());
-        for line in text.split('\n') {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    /// Read `english.tsv` from `path` in two 64 KiB buffered passes so the file text is never held in memory,
+    /// matching `parse(&std::fs::read_to_string(path))` on every valid and malformed input (CRLF included).
+    pub fn load(path: &std::path::Path) -> Option<AutoTable> {
+        use std::io::{BufRead, BufReader, Seek};
+        let file = std::fs::File::open(path).ok()?;
+        let mut r = BufReader::with_capacity(64 * 1024, file);
+        let mut counts = AutoCounts::default();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if r.read_line(&mut line).ok()? == 0 {
+                break;
             }
-            let f: Vec<&str> = line.split('\t').collect();
-            // Digits only: `parse` alone would take a leading `+`, which the Python reader refuses.
-            let num = |i: usize| f.get(i).filter(|x| x.bytes().all(|b| b.is_ascii_digit())).and_then(|x| x.parse::<u64>().ok());
-            match *f.first()? {
-                "T" => t = num(1)?,
-                "N" => n = num(1)?,
-                "A" => a = num(1)?,
-                "D" => d.push((*f.get(1)?, num(2)?, num(3)?)),
+            counts.feed(line.strip_suffix('\n').unwrap_or(&line));
+        }
+        r.rewind().ok()?;
+        AutoTable::parse_stream(counts, |on_line| {
+            loop {
+                line.clear();
+                if r.read_line(&mut line).ok()? == 0 {
+                    return Some(());
+                }
+                if !on_line(line.strip_suffix('\n').unwrap_or(&line)) {
+                    return None;
+                }
+            }
+        })
+    }
+
+    pub fn parse(text: &str) -> Option<AutoTable> {
+        let mut counts = AutoCounts::default();
+        for line in text.split('\n') {
+            counts.feed(line);
+        }
+        AutoTable::parse_stream(counts, |on_line| {
+            for line in text.split('\n') {
+                if !on_line(line) {
+                    return None;
+                }
+            }
+            Some(())
+        })
+    }
+
+    fn parse_stream(counts: AutoCounts, drive: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> Option<()>) -> Option<AutoTable> {
+        let (mut t, mut n, mut a, mut l) = (0, 0, 0, [0; MAX_LEN + 1]);
+        let mut d_arena = String::with_capacity(counts.d_bytes);
+        let mut arena = String::with_capacity(counts.e_bytes.saturating_add(counts.d_bytes));
+        let mut d: Vec<(Span, u64, u64)> = Vec::with_capacity(counts.d_cnt);
+        let mut e: Vec<(Span, u64, bool)> = Vec::with_capacity(counts.e_cnt);
+        let mut g3: Vec<([u8; 3], u64)> = Vec::with_capacity(counts.g3_cnt);
+        // Digits only: `parse` alone would take a leading `+`, which the Python reader refuses.
+        let num = |x: Option<&str>| x.filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u64>().ok());
+        let mut parse_line = |line: &str| -> Option<()> {
+            if line.is_empty() || line.starts_with('#') {
+                return Some(());
+            }
+            let mut it = line.split('\t');
+            let f0 = it.next()?;
+            let f1 = it.next();
+            let f2 = it.next();
+            let f3 = it.next();
+            let f4 = it.next();
+            match f0 {
+                "T" => t = num(f1)?,
+                "N" => n = num(f1)?,
+                "A" => a = num(f1)?,
+                "D" => {
+                    let sp = intern(&mut d_arena, f1?)?;
+                    d.push((sp, num(f2)?, num(f3)?));
+                }
                 "E" => {
-                    let k = *f.get(1)?;
+                    let k = f1?;
                     if !valid(k) {
                         return None;
                     }
                     // An optional fourth field, the mark `nopredict` and nothing else (docs/spec/english-mixed.md §16.5).
-                    let marked = match f.get(3..) {
-                        Some([]) | None => false,
-                        Some([m]) if *m == NO_PREDICT => true,
+                    let marked = match (f3, f4) {
+                        (None, _) => false,
+                        (Some(m), None) if m == NO_PREDICT => true,
                         _ => return None,
                     };
-                    e.push((k, num(2)?, marked));
+                    let sp = intern(&mut arena, k)?;
+                    e.push((sp, num(f2)?, marked));
                 }
                 "G" => {
-                    let g: [u8; 3] = f.get(1)?.as_bytes().try_into().ok()?;
+                    let g: [u8; 3] = f1?.as_bytes().try_into().ok()?;
                     let ok = |c: u8, extra: u8| c.is_ascii_lowercase() || c == extra;
                     if !(ok(g[0], b'^') && ok(g[1], b'^') && ok(g[2], b'$')) {
                         return None;
                     }
-                    g3.push((g, num(2)?));
+                    g3.push((g, num(f2)?));
                 }
                 "L" => {
-                    let k = num(1).and_then(|n| usize::try_from(n).ok()).filter(|k| (UNSEEN_MIN..=MAX_LEN).contains(k))?;
-                    l[k] = num(2)?;
+                    let k = num(f1).and_then(|v| usize::try_from(v).ok()).filter(|k| (UNSEEN_MIN..=MAX_LEN).contains(k))?;
+                    l[k] = num(f2)?;
                 }
                 _ => return None,
             }
-        }
+            Some(())
+        };
+        drive(&mut |line| parse_line(line).is_some())?;
         // A repeated D row: the last one wins. A repeated E or G row: no table.
-        d.sort_by_key(|r| r.0);
+        d.sort_by(|x, y| {
+            let sx = &d_arena[x.0.off as usize..x.0.off as usize + x.0.len as usize];
+            let sy = &d_arena[y.0.off as usize..y.0.off as usize + y.0.len as usize];
+            sx.cmp(sy)
+        });
         d.reverse();
-        d.dedup_by_key(|r| r.0);
+        d.dedup_by(|x, y| {
+            let sx = &d_arena[x.0.off as usize..x.0.off as usize + x.0.len as usize];
+            let sy = &d_arena[y.0.off as usize..y.0.off as usize + y.0.len as usize];
+            sx == sy
+        });
         d.reverse();
-        e.sort_by_key(|r| r.0);
-        g3.sort_by_key(|r| r.0);
-        if e.windows(2).any(|w| w[0].0 == w[1].0) || g3.windows(2).any(|w| w[0].0 == w[1].0) {
+        for row in &mut d {
+            let k = &d_arena[row.0.off as usize..row.0.off as usize + row.0.len as usize];
+            row.0 = intern(&mut arena, k)?;
+        }
+        drop(d_arena);
+        // `e` and `g3` reject duplicates below, so unstable in-place sort avoids allocating a merge buffer.
+        e.sort_unstable_by(|x, y| {
+            let sx = &arena[x.0.off as usize..x.0.off as usize + x.0.len as usize];
+            let sy = &arena[y.0.off as usize..y.0.off as usize + y.0.len as usize];
+            sx.cmp(sy)
+        });
+        g3.sort_unstable_by_key(|r| r.0);
+        if e.windows(2).any(|w| {
+            let s0 = &arena[w[0].0.off as usize..w[0].0.off as usize + w[0].0.len as usize];
+            let s1 = &arena[w[1].0.off as usize..w[1].0.off as usize + w[1].0.len as usize];
+            s0 == s1
+        }) || g3.windows(2).any(|w| w[0].0 == w[1].0)
+        {
             return None;
         }
         let mut g2: Vec<([u8; 2], u64)> = Vec::new();
@@ -155,10 +267,7 @@ impl AutoTable {
         if !(t > 0 && n > 0) {
             return None;
         }
-        let mut arena = String::with_capacity(d.iter().map(|r| r.0.len()).chain(e.iter().map(|r| r.0.len())).sum());
-        let d: Option<Vec<_>> = d.iter().map(|&(k, x, y)| Some((intern(&mut arena, k)?, x, y))).collect();
-        let e: Option<Vec<_>> = e.iter().map(|&(k, x, m)| Some((intern(&mut arena, k)?, x, m))).collect();
-        Some(AutoTable { t, n, a, arena: arena.into_boxed_str(), d: d?.into(), e: e?.into(), g3: g3.into(), g2: g2.into(), l, sum_l })
+        Some(AutoTable { t, n, a, arena: arena.into_boxed_str(), d: d.into_boxed_slice(), e: e.into_boxed_slice(), g3: g3.into_boxed_slice(), g2: g2.into_boxed_slice(), l, sum_l })
     }
 
     fn s(&self, sp: Span) -> &str {
@@ -467,5 +576,50 @@ mod tests {
         let key = |n: usize| "a".repeat(n);
         assert!(AutoTable::parse(&format!("{head}D\t{}\t1\t1\n", key(u16::MAX as usize))).is_some());
         assert!(AutoTable::parse(&format!("{head}D\t{}\t1\t1\n", key(u16::MAX as usize + 1))).is_none());
+    }
+
+    #[test]
+    fn load_matches_parse_on_valid_and_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("shanjie-auto-load-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let head = "T\t100\nN\t10\nA\t5\n";
+        let valid_text = format!(
+            "# comment\n\n{head}D\ta\t1\t2\nD\ta\t3\t4\nD\tb\t2\t5\nL\t5\t7\nL\t5\t8\nE\tok\t3\tnopredict\nE\tchat\t9\nG\t^^s\t2\nG\t^^t\t3\n"
+        );
+        let p_valid = write("valid.tsv", valid_text.as_bytes());
+        let (parsed, loaded) = (AutoTable::parse(&valid_text).unwrap(), AutoTable::load(&p_valid).unwrap());
+        assert_eq!(loaded.field_bytes(), parsed.field_bytes());
+        assert_eq!(loaded.words().collect::<Vec<_>>(), parsed.words().collect::<Vec<_>>());
+        assert_eq!(loaded.no_predict_words().collect::<Vec<_>>(), parsed.no_predict_words().collect::<Vec<_>>());
+        for (c, w) in [("a", "ok"), ("b", "chat"), ("z", "abcde")] {
+            assert_eq!(loaded.lp_e(c, w).to_bits(), parsed.lp_e(c, w).to_bits());
+        }
+        // Duplicates, CRLF, missing file, non-UTF-8, and u16::MAX key boundary
+        assert!(AutoTable::load(&write("dup-e.tsv", format!("{head}E\tok\t1\nE\tok\t2\n").as_bytes())).is_none());
+        assert!(AutoTable::load(&write("dup-g.tsv", format!("{head}G\t^^s\t1\nG\t^^s\t2\n").as_bytes())).is_none());
+        assert!(AutoTable::load(&write("crlf.tsv", b"T\t100\r\nN\t10\n")).is_none());
+        assert!(AutoTable::load(&write("bad-utf8.tsv", b"T\t100\n\xff\xfe\n")).is_none());
+        assert!(AutoTable::load(&dir.join("does-not-exist.tsv")).is_none());
+        let kmax = "a".repeat(u16::MAX as usize);
+        let kover = "a".repeat(u16::MAX as usize + 1);
+        assert!(AutoTable::load(&write("kmax.tsv", format!("{head}D\t{kmax}\t1\t1\n").as_bytes())).is_some());
+        assert!(AutoTable::load(&write("kover.tsv", format!("{head}D\t{kover}\t1\t1\n").as_bytes())).is_none());
+        // Shipped english.tsv parity
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lexicon/english.tsv");
+        if shipped.is_file() {
+            let text = std::fs::read_to_string(&shipped).unwrap();
+            let (p, l) = (AutoTable::parse(&text).unwrap(), AutoTable::load(&shipped).unwrap());
+            assert_eq!(l.field_bytes(), p.field_bytes());
+            assert_eq!(l.words().collect::<Vec<_>>(), p.words().collect::<Vec<_>>());
+            for (c, w) in [("的", "ok"), ("是", "chatgpt"), ("", "unseenword")] {
+                assert_eq!(l.lp_e(c, w).to_bits(), p.lp_e(c, w).to_bits());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

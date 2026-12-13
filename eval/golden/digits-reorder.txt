@@ -1,7 +1,7 @@
 # digits-reorder golden (reference/proto/golden_digits.py --reorder). Python is the baseline; Rust must match the scores as f64 bits.
 # digits.tsv sha256=a75a328ba4e30d13d5773cdc6f4c5e61a606bfc35e7459d16114c288dc6a6800
 # models: bigram.sjlm sha256=e3fb60561ea0c9a1908e8c4fc2cd8c28c36ffacd015ba45c17223a046148eb5a classes.sjc sha256=4c1071f2d6fb609c47724ddb1aace69f9b458c2cc69026ea9fe4d4b749a8ff43 kn.sjkn sha256=880ee87c6cbedf4097a8f73540de335a5bfe6abb48413513a83e7f75254e985a
-# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=fce5d2b30f77e83e3ce727d35f6f234fa0fc39e3b1f8564e80193d89b58bb195 sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
+# lexicon: mcbpmf-data.txt sha256=25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553 overlay-add.tsv sha256=14760cf0e20c28625cf3d04655ce95ca1bcc1a1a5ffbcab7bbcad585cb5590d5 sandhi-add.tsv sha256=50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee names-add.tsv sha256=4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02 demote.tsv sha256=973cbf433561c20a3c15ef64b1d7cac80828ce469d623a44cfb1c4968c101920 variant-order.tsv sha256=c9ef138e7491bd53a912bcd312b0b533dcff62c5ed3d3fb90348d4bdda6439b3
 # theta=3.0 beta=1.0 gamma=1.0 mode=score max_buffer=4 rho=7.0 rho_sym=4.0
 # generated on Darwin arm64, python 3.15.2
 # format: the `## n` rows and key lines are those of digits-score.txt (decide with reorder on); an `L` line is one `late_decision` call: `L\tctx=\tbefore=\tkeys=\tpend=\tclosing=\trho=\trho_sym=\ttake=\tmerge=\ts_z=\ts_d=[\tleft=\tscript=]`, ∅ is none
@@ -69,7 +69,7 @@ L	ctx=<s>	before=1	keys=.	pend=su	closing=␣	rho=7.0	rho_sym=4.0	take=1	merge=1
 L	ctx=<s>	before=31	keys=8	pend=w	closing=␣	rho=7.0	rho_sym=4.0	take=1	merge=1	s_z=-15.221773607696115	s_d=∅
 L	ctx=下午	before=3	keys=8	pend=w	closing=␣	rho=7.0	rho_sym=4.0	take=1	merge=1	s_z=-17.846278953130717	s_d=∅
 L	ctx=<s>	before=∅	keys=1.	pend=u	closing=3	rho=7.0	rho_sym=4.0	take=1	merge=0	s_z=-12.849953364757345	s_d=-7.285271157908252
-L	ctx=<s>	before=∅	keys=1	pend=u	closing=3	rho=7.0	rho_sym=4.0	take=1	merge=0	s_z=-6.590848896083397	s_d=-5.322795807002327
+L	ctx=<s>	before=∅	keys=1	pend=u	closing=3	rho=7.0	rho_sym=4.0	take=1	merge=0	s_z=-6.590596187152542	s_d=-5.322795807002327
 L	ctx=<s>	before=∅	keys=1	pend=∅	closing=3	rho=7.0	rho_sym=4.0	take=∅	merge=0	s_z=∅	s_d=∅
 L	ctx=<s>	before=∅	keys=8	pend=q	closing=6	rho=7.0	rho_sym=4.0	take=1	merge=1	s_z=-7.948092121476069	s_d=∅	left=∅	script=8 q 6
 L	ctx=<s>	before=∅	keys=/	pend=j	closing=3	rho=7.0	rho_sym=4.0	take=1	merge=1	s_z=-8.063370963147259	s_d=-8.442487709352983	left=∅	script=/ j 3

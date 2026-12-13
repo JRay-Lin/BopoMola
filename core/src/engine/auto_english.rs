@@ -42,7 +42,7 @@ impl Engine {
     /// Test and tool hook: read `english.tsv` at `path`; false (nothing changes) when it is missing or malformed.
     #[doc(hidden)]
     pub fn load_auto_english(&mut self, path: &Path) -> bool {
-        let Some(t) = std::fs::read_to_string(path).ok().and_then(|t| AutoTable::parse(&t)) else { return false };
+        let Some(t) = AutoTable::load(path) else { return false };
         self.auto_table = Some(Arc::new(t));
         self.en_index = None;
         true

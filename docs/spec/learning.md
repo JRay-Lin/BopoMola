@@ -41,7 +41,8 @@
 - **讀一次**：每次組字開始、第一次 `setMarkedText` 之前讀；只有「不帶 Control、Option、Command、Caps Lock 的字元鍵」且殼目前不在組字中時才讀（Ctrl+\ 與規則 1o 的 Option 鍵在空的組字區開的組字不讀，沒有前文）。組字期間與送出前不再讀。
 - **什麼時候算沒有前文**：`selectedRange` 是 `NSNotFound`；或 client 還有 marked text（`markedRange` 長度大於 0，且位置不是 `NSNotFound`）；或讀取回傳 nil；或隱私閘門擋住（擋時不讀，傳 NULL）。`markedRange` 長度是 0 時不論位置都算沒有 marked text，照樣讀：實機上 VS Code、Chrome、Finder 搜尋框回 `{插入點, 0}`，有的 App 回 `{NSNotFound, NSNotFound}`。
 - **範圍**：最多請求插入點前 256 個 UTF-16 單位（`LeftContext.maxUTF16`）；App 回傳更長時先夾到最後 256 個單位。範圍被截過（起點大於 0 或回傳被夾）時丟掉第一個 grapheme，避免切到代理對或 grapheme 中間。
-- **送給核心的內容**：從最後一個換行（`Character.isNewline`）或 NUL 之後取起（NUL 是斷點，不是刪掉），保留最後 64 個 grapheme 的原文（`LeftContext.maxGraphemes`）。終端機類 App（`LeftContext.terminals`）只傳尾端連續的漢字、最多 2 字，因為終端機的一行裡是指令與輸出。
+- **送給核心的內容**：從最後一個換行（`Character.isNewline`）或 NUL 之後取起（NUL 是斷點，不是刪掉），空白鍵設成「句尾送出並加空格」時去掉結尾的空白（半形空白、U+3000、Tab；不含換行；見下），保留最後 64 個 grapheme 的原文（`LeftContext.maxGraphemes`）。終端機類 App（`LeftContext.terminals`）只傳尾端連續的漢字、最多 2 字（那個設定下同樣先去掉結尾空白），因為終端機的一行裡是指令與輸出。
+- **句尾送出模式下結尾空白不算前文**：空白鍵設成「句尾送出並加空格」（`docs/spec/keys-and-composition.md` §4.1.4）時，App 裡是「你好 」核心拿到「你好」：這個模式每次送出都會留一個結尾空格，不去掉的話下一段的前文鍵（§2.1 只取尾端連續的漢字）是空的；這個模式下手動打的結尾空格也一樣去掉。其他兩個設定照原文讀，和沒有這個設定時逐字相同（「T 」仍是「T 」）；雙拼與漢語拼音不用這個設定（同節），存著的值是「句尾送出並加空格」也照原文讀。「中英文之間自動加空格」用的前一個字元（`docs/spec/english-mixed.md` §9）仍是原文的最後一個字元，所以看得到那個空格。
 - 前文只存在記憶體：殼不另外存放，核心在每次 commit、reset、錯誤碼 4、規則 22 放行之後清掉；空組字區收到按鍵而沒有剛設過前文時也清（`docs/spec/semantic-rerank.md` §5.2）。
 
 ### 2.3 核心收前文
@@ -97,7 +98,7 @@
 | Esc、Backspace／Delete 清空 | 不學 |
 | 解碼失敗（`key()` 回 4，引擎重置） | 不學 |
 
-- **小鶴雙拼（`layout = 2`）**：以空白鍵、數字鍵 `1`–`9` 或標點送出整段組字時呼叫 `learn_flypy_commit` 記錄已確認段落之選字與 2–4 字新詞；其中選取非第 `0` 項（`index != 0`）之詞庫或二元接續補全項會記下空字串被取代詞 `displaced = Some("")`（以空白鍵或第 `0` 項接受預設尾鍵補全則不寫入學習記錄，維持 §4.2 僅學習改選的原則），而選取學習新詞補全（`learned_new`）則走 §8.4 既有新詞使用路徑。按 `Enter`／`Shift+Enter` 直接送出原始 ASCII 按鍵，不寫入中文學習；按 `Cmd+Backspace` 可遺忘目前反白之小鶴候選詞、補全項或使用者新詞。
+- **雙拼（`layout = 2`）**：以空白鍵、數字鍵 `1`–`9` 或標點送出整段組字時呼叫 `learn_flypy_commit` 記錄已確認段落之選字與 2–4 字新詞；其中選取非第 `0` 項（`index != 0`）之詞庫或二元接續補全項會記下空字串被取代詞 `displaced = Some("")`（以空白鍵或第 `0` 項接受預設尾鍵補全則不寫入學習記錄，維持 §4.2 僅學習改選的原則），而選取學習新詞補全（`learned_new`）則走 §8.4 既有新詞使用路徑。按 `Enter`／`Shift+Enter` 直接送出原始 ASCII 按鍵，不寫入中文學習；按 `Cmd+Backspace` 可遺忘目前反白之小鶴候選詞、補全項或使用者新詞。
 - **漢語拼音（`layout = 3`）**：沿用同一份 `learning.tsv` 與隱私閘門；透過 `Learner::by_first` 與 `matching_readings` 依詞庫實際帶聲調注音讀音讀寫，讓完整拼音、簡拼、容錯與注音共用紀錄（句首因拼音無法提供後續帶調音節，一律以 `^>$` 讀寫，與注音以 `^><下一音節>` 記下的句首紀錄不直接互通，全域化 `*` 與句尾 `^>$`、漢字前文紀錄則共用；見 `docs/spec/pinyin.md` §4）。
 
 ### 4.2 哪些選字算改選

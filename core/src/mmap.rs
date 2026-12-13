@@ -1,15 +1,15 @@
-//! A whole file mapped read-only (docs/spec/decoder.md §3.5, docs/spec/semantic-rerank.md §2.2): the n-gram model and its side files
-//! (bigram/colloquial `.sjlm`, `classes.sjc`, `kn.sjkn`, the trigram tables; `StagedMapped::open`, re-exported by `trigram.rs` next to
-//! `MappedBytes` / `StagedBytes` for `lm.rs`), the small model's `.sjtl` (`tinylm.rs`), and the prebuilt lexicon/prediction binaries
-//! (`lexbin.rs`, `predidx.rs`; `StagedMapped::open_bounded` with a cap). The only read-only mapping in the crate.
+//! Read-only file mapping primitives (docs/spec/decoder.md §3.5, docs/spec/semantic-rerank.md §2.2):
+//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings retained by
+//!   `lexicon-core.sjlx` (`lexbin.rs`) and `tinylm.sjtl` (`tinylm.rs`). The loader validates and hashes the file through
+//!   `&StagedMapped`, then calls `seal()` to close any staged descriptor/section handle and make a best-effort release of
+//!   post-verification PTEs back to the OS page cache / Standby List while retaining clean pages in kernel cache.
+//! - `open_regular_file` + `TempMapped`: load-time temporary read-only mapping over an already-opened regular `File` used
+//!   by the 7 block-cached model/index assets (`bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`, `trigram*.sjt3`,
+//!   `colloquial.sjlm`, `predidx-core.sjpi`). After validation, `TempMapped` is dropped (unmapping the VMA completely) and
+//!   the exact same open `File` handle is handed to `block_cache::BlockFile`.
 //!
-//! Loading uses a consuming typestate (`StagedMapped` -> `seal(self) -> Mapped`): the loader validates and hashes the file through
-//! `&StagedMapped`, then calls `seal()` to close any staged descriptor/section handle and make a best-effort release of
-//! post-verification PTEs back to the OS page cache / Standby List while retaining clean pages in kernel cache. `seal()` always
-//! returns a valid immutable `Mapped` handle holding only `{ ptr, len }` with zero retained file descriptors or section handles and
-//! no interior mutability, even when the OS reclamation hint fails (Linux `madvise`) or remapping falls back to retaining the
-//! existing view (Apple/BSD, Windows). One open, the checks on that same handle, then one mapping of exactly the length checked, so
-//! the file checked is the file mapped. R2: errors carry a kind only; `seal()` is infallible and emits no logs or paths.
+//! One open, the checks on that same handle, then one mapping of exactly the length checked, so the file checked is the
+//! file mapped. R2: errors carry a kind only; `seal()` is infallible and emits no logs or paths.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_void;
@@ -21,9 +21,9 @@ use std::path::Path;
 
 /// `O_NONBLOCK`: opening a FIFO for reading must not wait for a writer (it is rejected right after, as not a regular file).
 #[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
+pub(crate) const O_NONBLOCK: i32 = 0o4000;
 #[cfg(all(unix, not(target_os = "linux")))]
-const O_NONBLOCK: i32 = 0x0004; // macOS, iOS and the BSDs
+pub(crate) const O_NONBLOCK: i32 = 0x0004; // macOS, iOS and the BSDs
 
 // <sys/mman.h>: PROT_READ and MAP_PRIVATE have the same values on macOS, iOS, BSDs, x86_64 Linux and aarch64 Linux (the generic values;
 // this block is Unix only); `off_t` is 64 bits on all supported targets. std has no names for them and the crate has no libc dependency.
@@ -115,6 +115,125 @@ fn checked_len(len64: u64, max: Option<u64>) -> Result<usize, MapError> {
     usize::try_from(len).map_err(|_| MapError::TooLarge)
 }
 
+/// Opens `path` once with all SEC-05/07/R2 regular-file and length checks:
+/// - Unix: `O_NONBLOCK` (so a FIFO does not block; stdlib sets `O_CLOEXEC`), `meta.is_file()`, and `checked_len`.
+/// - Windows: `GENERIC_READ` with `FILE_SHARE_READ` only (non-inheritable handle), `meta.is_file()`,
+///   `GetFileType == FILE_TYPE_DISK`, and `checked_len`.
+/// No `O_NOFOLLOW`: development checkouts symlink model files.
+#[cfg(unix)]
+pub(crate) fn open_regular_file(path: &Path, max: Option<u64>) -> Result<(std::fs::File, usize), MapError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).map_err(|_| MapError::Io)?;
+    let meta = f.metadata().map_err(|_| MapError::Io)?;
+    if !meta.is_file() {
+        return Err(MapError::Io);
+    }
+    let len = checked_len(meta.len(), max)?;
+    Ok((f, len))
+}
+
+/// Windows `open_regular_file`: preserves `FILE_SHARE_READ` and `FILE_TYPE_DISK` verification.
+#[cfg(windows)]
+pub(crate) fn open_regular_file(path: &Path, max: Option<u64>) -> Result<(std::fs::File, usize), MapError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_SHARE_READ, FILE_TYPE_DISK};
+    let f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|_| MapError::Io)?;
+    let meta = f.metadata().map_err(|_| MapError::Io)?;
+    let h = f.as_raw_handle();
+    // SAFETY: `h` is the open handle owned by `f`.
+    if !meta.is_file() || unsafe { GetFileType(h) } != FILE_TYPE_DISK {
+        return Err(MapError::Io);
+    }
+    let len = checked_len(meta.len(), max)?;
+    Ok((f, len))
+}
+
+/// Temporary read-only mapping over an already-opened regular `File` for load-time validation and hashing only.
+/// Distinct from `StagedMapped`: neither `Send` nor `Sync` (raw pointer field), non-sealable (`SEC-BC-01`),
+/// and `Drop` unmaps the view only without closing the caller's `File`.
+pub(crate) struct TempMapped {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+impl TempMapped {
+    /// Maps `0..len` of an already-opened regular `file` read-only for validation before switching to `BlockFile`.
+    /// Defensively rejects `len == 0` (`MapError::Empty`) and `len > isize::MAX as usize` (`MapError::TooLarge`).
+    ///
+    /// # Safety
+    /// The file must not be truncated or rewritten in place while `TempMapped` is alive.
+    #[cfg(unix)]
+    pub(crate) unsafe fn from_open_file(file: &std::fs::File, len: usize) -> Result<TempMapped, MapError> {
+        if len == 0 {
+            return Err(MapError::Empty);
+        }
+        if len > isize::MAX as usize {
+            return Err(MapError::TooLarge);
+        }
+        // SAFETY: `file` is a valid open descriptor and `0 < len <= isize::MAX`.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED || ptr.is_null() {
+            return Err(MapError::Io);
+        }
+        Ok(TempMapped { ptr, len })
+    }
+
+    /// Windows `TempMapped::from_open_file`: creates a read-only section for `len` bytes, maps one view, and
+    /// immediately closes the section handle (the active view holds its own kernel reference). `Drop` unmaps the view only.
+    ///
+    /// # Safety
+    /// As the Unix `from_open_file`.
+    #[cfg(windows)]
+    pub(crate) unsafe fn from_open_file(file: &std::fs::File, len: usize) -> Result<TempMapped, MapError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
+        if len == 0 {
+            return Err(MapError::Empty);
+        }
+        if len > isize::MAX as usize {
+            return Err(MapError::TooLarge);
+        }
+        let len64 = len as u64;
+        let h = file.as_raw_handle();
+        // SAFETY: `h` is a valid open read-only file handle; `len64` is non-zero and `<= isize::MAX`.
+        let map = unsafe { CreateFileMappingW(h, std::ptr::null(), PAGE_READONLY, (len64 >> 32) as u32, len64 as u32, std::ptr::null()) };
+        if map.is_null() {
+            return Err(MapError::Io);
+        }
+        // SAFETY: `map` is a valid read-only section of `len` bytes.
+        let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, len) };
+        // SAFETY: `map` is uniquely owned here and closed immediately once the view is created.
+        let _ = unsafe { CloseHandle(map) };
+        if view.Value.is_null() {
+            return Err(MapError::Io);
+        }
+        Ok(TempMapped { ptr: view.Value, len })
+    }
+}
+
+impl Deref for TempMapped {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `ptr` maps `len` readable bytes until `drop`; `0 < len <= isize::MAX`.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
+
+impl Drop for TempMapped {
+    fn drop(&mut self) {
+        // SAFETY: unmaps only the temporary mapping; never closes the caller's `File`.
+        #[cfg(unix)]
+        let _ = unsafe { munmap(self.ptr, self.len) };
+        #[cfg(windows)]
+        let _ = unsafe {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr })
+        };
+    }
+}
+
 /// RAII wrapper around a Windows file-mapping section handle (`CreateFileMappingW`) kept during `StagedMapped` verification so `seal()`
 /// can remap the exact same section without re-opening the path, and any error or panic deterministically closes the handle.
 #[cfg(windows)]
@@ -145,12 +264,11 @@ pub(crate) struct StagedMapped {
 }
 
 impl StagedMapped {
-    /// `open_bounded` without a cap, for the n-gram files (`lm.rs`): with no cap `TooLarge` can only mean past `isize::MAX`. Each caller
-    /// names the error for its file: `staged_or_empty` turns `Empty` into an empty buffer (the parser reports `Format`, as a `std::fs::read`
-    /// of it did) and `Io` or `TooLarge` into `LmError::Io`; `kn.sjkn` is `KnSide` and the trigram tables `TriTable` for any refusal.
+    /// `open_bounded` without a cap (test-only uncapped helper): with no cap `TooLarge` can only mean past `isize::MAX`.
     ///
     /// # Safety
     /// As `open_bounded`.
+    #[allow(dead_code)]
     pub(crate) unsafe fn open(path: &Path) -> Result<StagedMapped, MapError> {
         // SAFETY: the caller's promise, passed on.
         unsafe { Self::open_bounded(path, None) }
@@ -168,16 +286,10 @@ impl StagedMapped {
     /// view exists, but not an in-place write by a process that opens the file for writing later; that stays the caller's promise.
     #[cfg(unix)]
     pub(crate) unsafe fn open_bounded(path: &Path, max: Option<u64>) -> Result<StagedMapped, MapError> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).map_err(|_| MapError::Io)?;
-        let meta = f.metadata().map_err(|_| MapError::Io)?;
-        if !meta.is_file() {
-            return Err(MapError::Io);
-        }
-        let len = checked_len(meta.len(), max)?;
+        let (f, len) = open_regular_file(path, max)?;
         // SAFETY: a valid descriptor and a checked non-zero length.
         let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0) };
-        if ptr == MAP_FAILED {
+        if ptr == MAP_FAILED || ptr.is_null() {
             return Err(MapError::Io);
         }
         #[cfg(target_os = "linux")]
@@ -200,19 +312,11 @@ impl StagedMapped {
     /// As the Unix `open_bounded`.
     #[cfg(windows)]
     pub(crate) unsafe fn open_bounded(path: &Path, max: Option<u64>) -> Result<StagedMapped, MapError> {
-        use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_SHARE_READ, FILE_TYPE_DISK};
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
-        let f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|_| MapError::Io)?;
-        let meta = f.metadata().map_err(|_| MapError::Io)?;
+        let (f, len) = open_regular_file(path, max)?;
+        let len64 = len as u64;
         let h = f.as_raw_handle();
-        // SAFETY: `h` is the open handle `f` owns until `drop(f)` below.
-        if !meta.is_file() || unsafe { GetFileType(h) } != FILE_TYPE_DISK {
-            return Err(MapError::Io);
-        }
-        let len64 = meta.len();
-        let len = checked_len(len64, max)?;
         // SAFETY: a valid read-only handle; the size is the checked non-zero length of the file; no name, default security.
         let map = unsafe { CreateFileMappingW(h, std::ptr::null(), PAGE_READONLY, (len64 >> 32) as u32, len64 as u32, std::ptr::null()) };
         if map.is_null() {
@@ -478,6 +582,85 @@ mod tests {
     #[test]
     fn mapped_layout_holds_no_fd_or_handle() {
         assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<TempMapped>(), 2 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn temp_mapped_from_open_file_drop_preserves_file_for_positioned_io() {
+        let dir = temp_dir("temp-mapped");
+        let path = dir.join("sample.bin");
+        let payload: Vec<u8> = (0..16_384usize).map(|i| ((i * 41) ^ (i >> 4)) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let (file, len) = open_regular_file(&path, Some(payload.len() as u64)).unwrap();
+        assert_eq!(len, payload.len());
+        // SAFETY: invalid length 0 is rejected by `TempMapped::from_open_file` before any OS mapping call.
+        assert_eq!(unsafe { TempMapped::from_open_file(&file, 0) }.err(), Some(MapError::Empty));
+        // SAFETY: invalid length > `isize::MAX` is rejected by `TempMapped::from_open_file` before any OS mapping call.
+        assert_eq!(
+            unsafe { TempMapped::from_open_file(&file, (isize::MAX as usize).saturating_add(1)) }.err(),
+            Some(MapError::TooLarge)
+        );
+
+        // SAFETY: `len` was checked on this exact open handle `file`, and the test never mutates or truncates `path` while `temp` is alive.
+        let temp = unsafe { TempMapped::from_open_file(&file, len) }.unwrap();
+        assert_eq!(&*temp, &payload[..]);
+        drop(temp);
+
+        // After `TempMapped` drops, the exact same `File` handle stays open and readable via positioned I/O.
+        let mut buf = vec![0u8; payload.len()];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut off = 0usize;
+            while off < buf.len() {
+                let n = file.read_at(&mut buf[off..], off as u64).unwrap();
+                assert!(n > 0);
+                off += n;
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut off = 0usize;
+            while off < buf.len() {
+                let n = file.seek_read(&mut buf[off..], off as u64).unwrap();
+                assert!(n > 0);
+                off += n;
+            }
+        }
+        assert_eq!(buf, payload);
+
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn temp_mapped_no_fd_leak_across_512_open_and_failure_paths() {
+        let dir = temp_dir("temp-fdleak");
+        let ok = dir.join("ok.bin");
+        let empty = dir.join("empty.bin");
+        let missing = dir.join("missing.bin");
+        let payload = b"temp-mapped-fd-leak-check";
+        std::fs::write(&ok, payload).unwrap();
+        std::fs::write(&empty, b"").unwrap();
+
+        // 512 iterations (> macOS default RLIMIT_NOFILE = 256) covering both success drop and failure paths.
+        for _ in 0..512 {
+            let (f, len) = open_regular_file(&ok, Some(payload.len() as u64)).unwrap();
+            // SAFETY: `len` was checked on this exact open handle `f`, and `ok` is immutable for the lifetime of `temp`.
+            let temp = unsafe { TempMapped::from_open_file(&f, len) }.unwrap();
+            assert_eq!(&*temp, payload);
+            drop(temp);
+            drop(f);
+
+            assert_eq!(open_regular_file(&ok, Some(4)).err(), Some(MapError::TooLarge));
+            assert_eq!(open_regular_file(&empty, None).err(), Some(MapError::Empty));
+            assert_eq!(open_regular_file(&dir, None).err(), Some(MapError::Io));
+            assert_eq!(open_regular_file(&missing, None).err(), Some(MapError::Io));
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// SEC-05, SEC-07: the length bounds (0 is `Empty`; past the cap or past `isize::MAX`, which no test host can make a file of, is `TooLarge`;
@@ -781,6 +964,20 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_linux_zero_vmas_for(label: &str, filenames: &[&str]) {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        for line in maps.lines() {
+            for &name in filenames {
+                let suffix = format!("/{name}");
+                assert!(
+                    !line.ends_with(&suffix) && !line.contains(&format!("{suffix} (deleted)")),
+                    "{label}: unexpected persistent VMA for {name} in /proc/self/maps"
+                );
+            }
+        }
+    }
+
     fn assert_sealed_cold(label: &str, bytes: &[u8]) {
         assert!(!bytes.is_empty(), "{label}: empty mapping");
         #[cfg(target_os = "macos")]
@@ -1026,21 +1223,21 @@ mod tests {
         crate::lexbin::write_atomic(&dir.join(crate::engine::PREDIDX_BIN_FILE), &sjpi).unwrap();
     }
 
-    /// Per-loader residency & lazy-hash regression test across all 8 mapped assets on multi-MiB synthetic fixtures (runs on macOS, Linux, Windows CI).
+    /// Per-loader residency & lazy-hash regression test across all 9 mapped assets on multi-MiB synthetic fixtures (runs on macOS, Linux, Windows CI).
     #[test]
-    fn all_eight_loaders_drop_resident_pages_synthetic() {
-        #[cfg(target_os = "macos")]
+    fn all_nine_loaders_drop_resident_pages_synthetic() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
                 let out = std::process::Command::new(exe)
-                    .args(["--exact", "mmap::tests::all_eight_loaders_drop_resident_pages_synthetic", "--test-threads=1", "--nocapture"])
+                    .args(["--exact", "mmap::tests::all_nine_loaders_drop_resident_pages_synthetic", "--test-threads=1", "--nocapture"])
                     .env("SHANJIE_MMAP_RSS_CHILD", "1")
                     .output()
                     .expect("spawn isolated RSS test child");
                 assert!(
                     out.status.success(),
-                    "isolated macOS 8-loader synthetic RSS child failed:\nstdout:\n{}\nstderr:\n{}",
+                    "isolated 9-loader synthetic RSS child failed:\nstdout:\n{}\nstderr:\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
@@ -1048,8 +1245,8 @@ mod tests {
             }
         }
 
-        let dir = temp_dir("all8-synth");
-        let v = 393_216usize; // ~6.5 MiB bigram, ~3.75 MiB classes, ~1.5 MiB kn
+        let dir = temp_dir("all9-synth");
+        let v = 393_216usize; // ~6.5 MiB bigram, ~3.75 MiB classes, ~1.5 MiB kn, ~1.5 MiB sjli
         let model_bytes = synth_sjlm(v);
         let classes_bytes = synth_classes(&model_bytes, v);
         let kn_bytes = synth_kn(&model_bytes, v);
@@ -1068,31 +1265,36 @@ mod tests {
         std::fs::write(&colloq_path, &model_bytes).unwrap();
         std::fs::write(&sjtl_path, &sjtl_bytes).unwrap();
         drop((model_bytes, classes_bytes, kn_bytes, tri_chat_bytes, tri_formal_bytes, sjtl_bytes));
+        let sjli_bytes = crate::lmidx::build_image(&model_path).unwrap();
+        crate::lexbin::write_atomic(&dir.join("bigram.sjli"), &sjli_bytes).unwrap();
+        drop(sjli_bytes);
 
-        // 1-4: bigram.sjlm, classes.sjc, kn.sjkn, active trigram-chat.sjt3 + 6: tinylm.sjtl via load_paired (exercises kn_sha256 + file_sha!)
-        let lm = crate::lm::Lm::load_for_profile(&model_path, crate::lm::Profile::Chat).unwrap();
+        // 1-6: bigram.sjlm, bigram.sjli, classes.sjc, kn.sjkn, active trigram-chat.sjt3 + tinylm.sjtl via load_paired (exercises kn_sha256 + file_sha!)
+        let lm = crate::lm::Lm::load_indexed_for_profile(&model_path, crate::lm::LmIdxFrom::Beside, crate::lm::Profile::Chat).unwrap();
+        assert_eq!(lm.index_source(), "mmap");
         let tl = crate::tinylm::TinyLm::load_paired(&sjtl_path, &lm).unwrap();
         assert!(!tl.file_sha256().is_empty());
         assert!(lm.kn_sha256().is_some());
 
-        assert_sealed_cold("synth bigram.sjlm", lm.raw_bytes());
-        assert_sealed_cold("synth classes.sjc", lm.classes_raw_bytes().unwrap());
-        assert_sealed_cold("synth kn.sjkn (after TinyLm::load_paired)", lm.kn_raw_bytes().unwrap());
-        assert_sealed_cold("synth trigram-chat.sjt3 (active)", lm.tri_raw_bytes(crate::lm::Profile::Chat).unwrap());
+        assert!(lm.is_block_cached(), "synth bigram.sjlm must be block-cached");
+        assert!(lm.lmidx_is_block_cached(), "synth bigram.sjli must be block-cached");
+        assert_eq!(lm.classes_is_block_cached(), Some(true), "synth classes.sjc must be block-cached");
+        assert_eq!(lm.kn_is_block_cached(), Some(true), "synth kn.sjkn must be block-cached");
+        assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "synth trigram-chat.sjt3 must be block-cached");
         assert_sealed_cold("synth tinylm.sjtl (after load_paired)", tl.raw_bytes());
 
-        // 5: deferred trigram.sjt3 via Lm::ensure_tri(Formal)
+        // 7: deferred trigram.sjt3 via Lm::ensure_tri(Formal)
         assert!(lm.tri_deferred_pending(crate::lm::Profile::Formal));
         lm.ensure_tri(crate::lm::Profile::Formal).unwrap();
-        assert_sealed_cold("synth trigram.sjt3 (deferred ensure_tri)", lm.tri_raw_bytes(crate::lm::Profile::Formal).unwrap());
+        assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Formal), Some(true), "synth trigram.sjt3 (deferred ensure_tri) must be block-cached");
 
-        // 6: colloquial.sjlm (via Lm::load_opts(..., false, false, &[]) which ColloquialTable::load delegates to, plus ColloquialTable::load)
+        // 8: colloquial.sjlm (via Lm::load_opts(..., false, false, &[]) which ColloquialTable::load delegates to, plus ColloquialTable::load)
         let colloq_lm = crate::lm::Lm::load_opts(&colloq_path, false, false, &[]).unwrap();
-        assert_sealed_cold("synth colloquial.sjlm", colloq_lm.raw_bytes());
+        assert!(colloq_lm.is_block_cached(), "synth colloquial.sjlm must be block-cached");
         let colloq_tbl = crate::colloquial::ColloquialTable::load(&colloq_path).unwrap();
         assert!(colloq_tbl.is_mapped());
 
-        // 7-8: lexicon-core.sjlx & predidx-core.sjpi
+        // 9-10 (lexicon + predidx): lexicon-core.sjlx (persistent Mapped) & predidx-core.sjpi (block-cached)
         let lex_dir = dir.join("lex");
         std::fs::create_dir_all(&lex_dir).unwrap();
         write_synth_lexicon_dir(&lex_dir, &lm);
@@ -1115,7 +1317,26 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_sealed_cold("synth predidx-core.sjpi", capped.index().unwrap().mapped_image_bytes().unwrap());
+        assert!(capped.is_block_cached(), "synth predidx-core.sjpi capped_ents must be block-cached");
+        assert!(capped.index().unwrap().is_block_cached(), "synth predidx-core.sjpi index must be block-cached");
+        assert!(
+            crate::block_cache::resident_bytes() <= crate::block_cache::cap_bytes(),
+            "BlockCache resident_bytes exceeded cap_bytes"
+        );
+        #[cfg(target_os = "linux")]
+        assert_linux_zero_vmas_for(
+            "synth 7 block-cached assets",
+            &[
+                "bigram.sjlm",
+                "bigram.sjli",
+                "classes.sjc",
+                "kn.sjkn",
+                "trigram-chat.sjt3",
+                "trigram.sjt3",
+                "colloquial.sjlm",
+                "predidx-core.sjpi",
+            ],
+        );
 
         drop((capped, base, colloq_tbl, colloq_lm, tl, lm));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1140,7 +1361,7 @@ mod tests {
         }
         let model_path = lm_dir.join("bigram.sjlm");
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
@@ -1151,7 +1372,7 @@ mod tests {
                     .expect("spawn isolated real-model RSS child");
                 assert!(
                     out.status.success(),
-                    "isolated macOS real-model RSS child failed:\nstdout:\n{}\nstderr:\n{}",
+                    "isolated real-model RSS child failed:\nstdout:\n{}\nstderr:\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr),
                 );
@@ -1162,22 +1383,29 @@ mod tests {
         let sjtl_path = lm_dir.join("tinylm.sjtl");
         let colloq_path = lm_dir.join("colloquial.sjlm");
 
-        let lm = crate::lm::Lm::load_for_profile(&model_path, crate::lm::Profile::Chat).unwrap();
+        // Build real bigram.sjli, lexicon-core.sjlx & predidx-core.sjpi in a temp dir (never writing into data/lm/).
+        let dir = temp_dir("real-lex");
+        let sjli_path = dir.join("bigram.sjli");
+        let sjli = crate::lmidx::build_image(&model_path).unwrap();
+        crate::lexbin::write_atomic(&sjli_path, &sjli).unwrap();
+        drop(sjli);
+
+        let lm = crate::lm::Lm::load_indexed_for_profile(&model_path, crate::lm::LmIdxFrom::File(&sjli_path), crate::lm::Profile::Chat).unwrap();
+        assert_eq!(lm.index_source(), "mmap");
         let tl = crate::tinylm::TinyLm::load_paired(&sjtl_path, &lm).unwrap();
-        assert_sealed_cold("real bigram.sjlm", lm.raw_bytes());
-        assert_sealed_cold("real classes.sjc", lm.classes_raw_bytes().unwrap());
-        assert_sealed_cold("real kn.sjkn (after TinyLm::load_paired)", lm.kn_raw_bytes().unwrap());
-        assert_sealed_cold("real trigram-chat.sjt3 (active)", lm.tri_raw_bytes(crate::lm::Profile::Chat).unwrap());
+        assert!(lm.is_block_cached(), "real bigram.sjlm must be block-cached");
+        assert!(lm.lmidx_is_block_cached(), "real bigram.sjli must be block-cached");
+        assert_eq!(lm.classes_is_block_cached(), Some(true), "real classes.sjc must be block-cached");
+        assert_eq!(lm.kn_is_block_cached(), Some(true), "real kn.sjkn must be block-cached");
+        assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "real trigram-chat.sjt3 must be block-cached");
         assert_sealed_cold("real tinylm.sjtl (after load_paired)", tl.raw_bytes());
 
         lm.ensure_tri(crate::lm::Profile::Formal).unwrap();
-        assert_sealed_cold("real trigram.sjt3 (deferred ensure_tri)", lm.tri_raw_bytes(crate::lm::Profile::Formal).unwrap());
+        assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Formal), Some(true), "real trigram.sjt3 (deferred ensure_tri) must be block-cached");
 
         let colloq_lm = crate::lm::Lm::load_opts(&colloq_path, false, false, &[]).unwrap();
-        assert_sealed_cold("real colloquial.sjlm", colloq_lm.raw_bytes());
+        assert!(colloq_lm.is_block_cached(), "real colloquial.sjlm must be block-cached");
 
-        // Build real lexicon-core.sjlx & predidx-core.sjpi in a temp mirror of data/lexicon.
-        let dir = temp_dir("real-lex");
         for entry in std::fs::read_dir(root.join("data/lexicon")).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
@@ -1199,9 +1427,138 @@ mod tests {
         let demote_text = std::fs::read_to_string(dir.join("demote.tsv")).unwrap();
         let demote = crate::lm::Demote::parse(&demote_text).unwrap();
         let capped = crate::predidx::open(&dir.join(crate::engine::PREDIDX_BIN_FILE), base.clone(), &lm, Some(&demote)).unwrap();
-        assert_sealed_cold("real predidx-core.sjpi", capped.index().unwrap().mapped_image_bytes().unwrap());
+        assert!(capped.is_block_cached(), "real predidx-core.sjpi capped_ents must be block-cached");
+        assert!(capped.index().unwrap().is_block_cached(), "real predidx-core.sjpi index must be block-cached");
+        assert!(
+            crate::block_cache::resident_bytes() <= crate::block_cache::cap_bytes(),
+            "BlockCache resident_bytes exceeded cap_bytes"
+        );
+        #[cfg(target_os = "linux")]
+        assert_linux_zero_vmas_for(
+            "real 7 block-cached assets",
+            &[
+                "bigram.sjlm",
+                "bigram.sjli",
+                "classes.sjc",
+                "kn.sjkn",
+                "trigram-chat.sjt3",
+                "trigram.sjt3",
+                "colloquial.sjlm",
+                "predidx-core.sjpi",
+            ],
+        );
 
         drop((capped, base, colloq_lm, tl, lm));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn unix_open_fd_count() -> usize {
+        #[cfg(target_os = "linux")]
+        let p = "/proc/self/fd";
+        #[cfg(not(target_os = "linux"))]
+        let p = "/dev/fd";
+        std::fs::read_dir(p).unwrap().count()
+    }
+
+    /// FD hygiene test (`RLIMIT_NOFILE = 256` guard):
+    /// - Steady-state FD delta for full `Engine::new_with_packs` + `load_lm` + `load_tinylm` + `load_colloquial` is `<= 8`.
+    /// - 100 consecutive `Engine::new_shared` pack switches add `0` FDs.
+    #[cfg(unix)]
+    #[test]
+    fn engine_fd_hygiene_and_100_shared_pack_switches() {
+        if std::env::var_os("SHANJIE_FD_HYGIENE_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "mmap::tests::engine_fd_hygiene_and_100_shared_pack_switches", "--test-threads=1", "--nocapture"])
+                .env("SHANJIE_FD_HYGIENE_CHILD", "1")
+                .output()
+                .expect("spawn isolated FD hygiene child");
+            assert!(
+                out.status.success(),
+                "isolated FD hygiene child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        let dir = temp_dir("fd-hygiene");
+        let lm_dir = dir.join("lm");
+        let lex_dir = dir.join("lex");
+        let packs_dir = dir.join("packs");
+        std::fs::create_dir_all(&lm_dir).unwrap();
+        std::fs::create_dir_all(&lex_dir).unwrap();
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        std::fs::write(packs_dir.join("acg-add.tsv"), "ㄅㄚ-ㄅㄚ\t測試\t-5.0\tacg\n").unwrap();
+
+        // Compact synthetic fixtures covering all 9 asset files.
+        let v = 4096usize;
+        let model_bytes = synth_sjlm(v);
+        let classes_bytes = synth_classes(&model_bytes, v);
+        let kn_bytes = synth_kn(&model_bytes, v);
+        let tri_chat_bytes = synth_tri(&model_bytes, v, 16, 16);
+        let tri_formal_bytes = synth_tri(&model_bytes, v, 16, 16);
+        let sjtl_bytes = synth_sjtl_v4(&model_bytes, &kn_bytes);
+
+        let model_path = lm_dir.join("bigram.sjlm");
+        let colloq_path = lm_dir.join("colloquial.sjlm");
+        let sjtl_path = lm_dir.join("tinylm.sjtl");
+        std::fs::write(&model_path, &model_bytes).unwrap();
+        std::fs::write(lm_dir.join("classes.sjc"), &classes_bytes).unwrap();
+        std::fs::write(lm_dir.join("kn.sjkn"), &kn_bytes).unwrap();
+        std::fs::write(lm_dir.join("trigram-chat.sjt3"), &tri_chat_bytes).unwrap();
+        std::fs::write(lm_dir.join("trigram.sjt3"), &tri_formal_bytes).unwrap();
+        std::fs::write(&colloq_path, &model_bytes).unwrap();
+        std::fs::write(&sjtl_path, &sjtl_bytes).unwrap();
+        let sjli_bytes = crate::lmidx::build_image(&model_path).unwrap();
+        crate::lexbin::write_atomic(&lm_dir.join("bigram.sjli"), &sjli_bytes).unwrap();
+
+        {
+            let tmp_lm = crate::lm::Lm::load(&model_path).unwrap();
+            write_synth_lexicon_dir(&lex_dir, &tmp_lm);
+            std::fs::write(lex_dir.join("std-exempt.tsv"), "").unwrap();
+        }
+        drop((model_bytes, classes_bytes, kn_bytes, tri_chat_bytes, tri_formal_bytes, sjtl_bytes, sjli_bytes));
+
+        let fds_baseline = unix_open_fd_count();
+
+        let mut eng = crate::engine::Engine::new_with_packs(&lex_dir, crate::engine::Layout::Standard, None).unwrap();
+        eng.load_lm(&model_path).unwrap();
+        eng.load_tinylm(&sjtl_path).unwrap();
+        eng.load_colloquial(&colloq_path).unwrap();
+
+        let fds_loaded = unix_open_fd_count();
+        let delta = fds_loaded.saturating_sub(fds_baseline);
+        assert!(
+            delta <= 8,
+            "steady-state FD delta for full engine load must be <= 8 (got {delta}: baseline={fds_baseline}, loaded={fds_loaded})"
+        );
+
+        let shared = eng.share().expect("engine with LM loaded must produce Shared");
+        let fds_before_switches = unix_open_fd_count();
+        for i in 0..100usize {
+            let packs = if i % 2 == 0 { Some((packs_dir.as_path(), 1u32)) } else { Some((packs_dir.as_path(), 0u32)) };
+            let e2 = crate::engine::Engine::new_shared(&shared, crate::engine::Layout::Standard, packs).unwrap();
+            let fds_live = unix_open_fd_count();
+            assert_eq!(
+                fds_live, fds_before_switches,
+                "live Engine::new_shared pack switch #{i} must add 0 FDs (before={fds_before_switches}, live={fds_live})"
+            );
+            drop(e2);
+        }
+        let fds_after_switches = unix_open_fd_count();
+        assert_eq!(
+            fds_after_switches, fds_before_switches,
+            "100 consecutive Engine::new_shared pack switches must add 0 FDs (before={fds_before_switches}, after={fds_after_switches})"
+        );
+
+        drop((shared, eng));
+        assert_eq!(
+            unix_open_fd_count(),
+            fds_baseline,
+            "dropping engine and Shared must release all opened FDs"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

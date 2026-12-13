@@ -628,6 +628,8 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     no_packs.pack_it = false;
     no_packs.pack_meme = false;
     no_packs.pack_beauty = false;
+    no_packs.pack_medical = false;
+    no_packs.pack_legal = false;
     check(engine::active_packs_mask(&no_packs) == 0, "packs mask is 0");
     let rebuilt_0 = engine::rebuild_from_shared(&shared, root, &no_packs).need("rebuild with packs=0");
     let gen_before_swap = probe::eng_gen();
@@ -653,8 +655,8 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     s.end(&[a]);
 }
 
-/// WIN-W6 §3.1: full 5-pack mask (`0x1F`, default `29` = ACG | IT | Meme | Beauty, Quotes off) across cold start and
-/// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, including mid-composition without breaking composition).
+/// WIN-W6 §3.1 + WIN-PACKS-MED-LEGAL: full 7-pack mask (`0x7F`, default `29` = ACG | IT | Meme | Beauty, Quotes/Medical/Legal off) across cold start and
+/// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, `medical`, `legal`, including mid-composition without breaking composition).
 #[test]
 fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     // Representative unique words from data/packs/{acg,it,meme,beauty,quotes}-add.tsv:
@@ -731,50 +733,56 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     let (p, c) = type_and_commit(BEAUTY_KEYS);
     check(p != w("眉彩膏") && c != w("眉彩膏"), "beauty off no longer decodes beauty word");
 
-    // 5. Mid-composition hot-switch to all 5 packs ON (mask 0x1F = 31):
+    // 5. Mid-composition hot-switch to all 7 packs ON (mask 0x7F = 127):
     //    must NOT break the active composition, and takes effect immediately once idle.
     let mid = type_keys(a, QUOTES_PREFIX_KEYS);
     check(!mid.preedit.is_empty(), "active composition before hot-switch");
     let mut all_on = cfg.clone();
     all_on.pack_quotes = true;
-    check(engine::active_packs_mask(&all_on) == engine::PACK_ALL && engine::PACK_ALL == 0x1F, "all 5 packs mask is 0x1F (31)");
-    let eng_31 = engine::rebuild_from_shared(&shared, root, &all_on).need("rebuild mask 31");
+    all_on.pack_medical = true;
+    all_on.pack_legal = true;
+    check(engine::active_packs_mask(&all_on) == engine::PACK_ALL && engine::PACK_ALL == 0x7F, "all 7 packs mask is 0x7F (127)");
+    let eng_127 = engine::rebuild_from_shared(&shared, root, &all_on).need("rebuild mask 127");
     let gen_before = probe::eng_gen();
-    engine::install_rebuilt(eng_31, &all_on);
-    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "mask 31 engine parked during composition");
+    engine::install_rebuilt(eng_127, &all_on);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "mask 127 engine parked during composition");
+    check(engine::client_config().loaded_packs_mask == 5, "live_packs_mask stays 5 while mask 127 is parked");
 
     let tail = type_keys(a, QUOTES_TAIL_KEYS);
     check(!tail.took_over && tail.preedit.len() == 3 && tail.preedit != w("馬冬梅"), "active composition stays unbroken on old engine");
     let committed = key(a, kind(ENTER));
     check(!committed.commit.is_empty() && committed.commit != w("馬冬梅") && committed.preedit.is_empty(), "Enter commits old composition cleanly");
-    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "mask 31 promoted immediately at idle boundary");
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "mask 127 promoted immediately at idle boundary");
+    check(engine::client_config().loaded_packs_mask == 0x7F, "live_packs_mask updates to 0x7F (127) on promotion");
 
-    // Immediately verify all 5 packs decode on mask 31!
+    // Immediately verify decoded packs and live_packs_mask == 127!
     let (p, c) = type_and_commit(QUOTES_KEYS);
     check(p == w("馬冬梅") && c == w("馬冬梅"), "quotes on decodes quotes word immediately after idle boundary");
     let (p, c) = type_and_commit(MEME_KEYS);
-    check(p == w("可以色色") && c == w("可以色色"), "mask 31 decodes meme word");
+    check(p == w("可以色色") && c == w("可以色色"), "mask 127 decodes meme word");
     let (p, c) = type_and_commit(BEAUTY_KEYS);
-    check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 31 decodes beauty word");
+    check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 127 decodes beauty word");
     let (p, c) = type_and_commit(ACG_KEYS);
-    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 31 decodes ACG word");
+    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 127 decodes ACG word");
     let (p, c) = type_and_commit(IT_KEYS);
-    check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 31 decodes IT word");
+    check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 127 decodes IT word");
 
-    // 6. Mid-composition hot-switch quotes back OFF (mask 29):
+    // 6. Mid-composition hot-switch quotes, medical, and legal back OFF (mask 29):
     //    in-flight quotes composition finishes as 馬冬梅, then mask 29 takes effect on next composition.
     let mid2 = type_keys(a, QUOTES_PREFIX_KEYS);
-    check(!mid2.preedit.is_empty(), "active composition before switching quotes off");
+    check(!mid2.preedit.is_empty(), "active composition before switching quotes/medical/legal off");
     let eng_29 = engine::rebuild_from_shared(&shared, root, &cfg).need("rebuild mask 29");
     let gen_before2 = probe::eng_gen();
     engine::install_rebuilt(eng_29, &cfg);
     check(probe::has_pending_eng() && probe::eng_gen() == gen_before2, "mask 29 engine parked during composition");
+    check(engine::client_config().loaded_packs_mask == 0x7F, "live_packs_mask stays 0x7F while mask 29 is parked");
 
     let tail2 = type_keys(a, QUOTES_TAIL_KEYS);
-    check(!tail2.took_over && tail2.preedit == w("馬冬梅"), "in-flight composition completes on mask 31 without disruption");
+    check(!tail2.took_over && tail2.preedit == w("馬冬梅"), "in-flight composition completes on mask 127 without disruption");
     let committed2 = key(a, kind(ENTER));
     check(committed2.commit == w("馬冬梅") && committed2.preedit.is_empty(), "Enter commits in-flight 馬冬梅");
     check(!probe::has_pending_eng() && probe::eng_gen() == gen_before2 + 1, "mask 29 promoted immediately after commit");
+    check(engine::client_config().loaded_packs_mask == 29, "live_packs_mask returns to default 29 on promotion");
 
     let (p, c) = type_and_commit(QUOTES_KEYS);
     check(p != w("馬冬梅") && c != w("馬冬梅"), "quotes off again immediately after idle boundary");
@@ -2587,4 +2595,257 @@ fn apply_settings_in_place_hot_reloads_candidate_size_without_rebuild() {
 
     restore_test_baseline();
     idle();
+}
+
+/// WIN-RAW-PREEDIT: `EnglishRawPreedit` hot-reloads in place without rebuild, forwards valid
+/// `unfinished_span_utf16_{start,len}`, distinguishes Windows default `KeyScheme = 1` (`Enter` no-op
+/// on unfinished syllable) vs `KeyScheme = 0` (`Enter` commits shown raw keys), and falls back to
+/// Zhuyin when `Abbreviation = true` or `Layout != 0`.
+#[test]
+fn english_raw_preedit_hot_reload_unfinished_span_and_key_schemes() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    installed();
+    quiet();
+    restore_test_baseline();
+
+    let mut base = Settings::default();
+    base.key_scheme = 1;
+    base.layout = 0;
+    base.english = true;
+    base.abbreviation = false;
+    base.english_raw_preedit = false;
+    base.rerank = false;
+    base.prediction = false;
+    let gen0 = engine::apply_settings_in_place(&base);
+    let eng_gen0 = probe::eng_gen();
+
+    let mut raw_on = base.clone();
+    raw_on.english_raw_preedit = true;
+    check(!engine::affects_rebuild(&base, &raw_on), "EnglishRawPreedit never triggers rebuild");
+    check(engine::affects_w3_english_setter(&base, &raw_on), "EnglishRawPreedit is an English setter");
+    check(engine::affects_in_place_setter(&base, &raw_on), "EnglishRawPreedit is an in-place setter");
+    let gen1 = engine::apply_settings_in_place(&raw_on);
+    check(gen1 > gen0 && probe::eng_gen() == eng_gen0, "EnglishRawPreedit hot-reloads without rebuild");
+
+    // 1. KeyScheme = 1 (Windows default Microsoft Zhuyin): `s u` shows `su` with unfinished_span (0, 2);
+    //    `Enter` on an unfinished syllable is a K1 no-op; `3` completes 你 with unfinished_span (0, 0);
+    //    following `s u` shows `你su` with unfinished_span (1, 2).
+    let a = owner(330);
+    let o_su = type_keys(a, "s u");
+    check(
+        proto::out_ok(&o_su)
+            && o_su.preedit == w("su")
+            && o_su.unfinished_span_utf16_start == 0
+            && o_su.unfinished_span_utf16_len == 2,
+        "KeyScheme=1 EnglishRawPreedit=1: `s u` shows `su` with unfinished_span (0, 2)",
+    );
+    let o_enter_ms = key(a, kind(ENTER));
+    check(
+        proto::out_ok(&o_enter_ms)
+            && o_enter_ms.commit.is_empty()
+            && o_enter_ms.preedit == w("su")
+            && o_enter_ms.unfinished_span_utf16_start == 0
+            && o_enter_ms.unfinished_span_utf16_len == 2,
+        "KeyScheme=1: Enter on unfinished `su` is a no-op (keeps preedit and unfinished_span)",
+    );
+    let o_ni = type_keys(a, "3");
+    check(
+        proto::out_ok(&o_ni)
+            && o_ni.preedit == w("你")
+            && o_ni.unfinished_span_utf16_start == 0
+            && o_ni.unfinished_span_utf16_len == 0,
+        "KeyScheme=1: tone `3` completes 你 and clears unfinished_span",
+    );
+    let o_nisu = type_keys(a, "s u");
+    check(
+        proto::out_ok(&o_nisu)
+            && o_nisu.preedit == w("你su")
+            && o_nisu.unfinished_span_utf16_start == 1
+            && o_nisu.unfinished_span_utf16_len == 2,
+        "KeyScheme=1: `你` + `s u` shows `你su` with unfinished_span (1, 2)",
+    );
+    engine::release(a);
+
+    // 2. KeyScheme = 0 (Mac): `s u` + `Enter` commits shown raw keys `"su"` directly.
+    let mut mac_raw = raw_on.clone();
+    mac_raw.key_scheme = 0;
+    engine::apply_settings_in_place(&mac_raw);
+    let b = owner(331);
+    let o_su_mac = type_keys(b, "s u");
+    check(
+        proto::out_ok(&o_su_mac)
+            && o_su_mac.preedit == w("su")
+            && o_su_mac.unfinished_span_utf16_start == 0
+            && o_su_mac.unfinished_span_utf16_len == 2,
+        "KeyScheme=0 EnglishRawPreedit=1: `s u` shows `su`",
+    );
+    let o_enter_mac = key(b, kind(ENTER));
+    check(
+        proto::out_ok(&o_enter_mac)
+            && o_enter_mac.commit == w("su")
+            && o_enter_mac.preedit.is_empty()
+            && o_enter_mac.unfinished_span_utf16_start == 0
+            && o_enter_mac.unfinished_span_utf16_len == 0,
+        "KeyScheme=0: Enter commits raw `su` directly and clears unfinished_span",
+    );
+    engine::release(b);
+
+    // 3. Abbreviation = true disables raw preedit display even when EnglishRawPreedit = true.
+    let mut abbr_on = raw_on.clone();
+    abbr_on.abbreviation = true;
+    engine::apply_settings_in_place(&abbr_on);
+    let c = owner(332);
+    let o_abbr = type_keys(c, "s u");
+    check(
+        proto::out_ok(&o_abbr)
+            && o_abbr.preedit == w("ㄋㄧ")
+            && o_abbr.unfinished_span_utf16_start == 0
+            && o_abbr.unfinished_span_utf16_len == 2,
+        "Abbreviation=1 falls back to Zhuyin `ㄋㄧ` with unfinished_span (0, 2)",
+    );
+    engine::release(c);
+
+    // 4. Layout != 0 (ETen) falls back to Zhuyin even when EnglishRawPreedit = true.
+    let mut eten_cfg = raw_on.clone();
+    eten_cfg.layout = 1;
+    let e_base = engine::load_with_settings(repo_root(), &base).need("load base for shared");
+    // SAFETY: `e_base` is unexposed.
+    let shared = unsafe { engine::share(e_base) }.need("share base");
+    engine::install_with_settings(e_base, &base);
+    let box_eten = engine::rebuild_from_shared(&shared, repo_root(), &eten_cfg).need("rebuild ETen");
+    engine::install_rebuilt(box_eten, &eten_cfg);
+    let d = owner(333);
+    // In ETen, `n` is ㄋ and `e` is ㄧ.
+    let o_eten = type_keys(d, "n e");
+    check(
+        proto::out_ok(&o_eten)
+            && o_eten.preedit == w("ㄋㄧ")
+            && o_eten.unfinished_span_utf16_start == 0
+            && o_eten.unfinished_span_utf16_len == 2,
+        "Layout=1 (ETen) falls back to Zhuyin even with EnglishRawPreedit=1",
+    );
+    engine::release(d);
+
+    // 5. Restore standard layout + EnglishRawPreedit = false -> `s u` shows Zhuyin `ㄋㄧ`.
+    let box_std = engine::rebuild_from_shared(&shared, repo_root(), &base).need("rebuild Standard");
+    engine::install_rebuilt(box_std, &base);
+    let f = owner(334);
+    let o_off = type_keys(f, "s u");
+    check(
+        proto::out_ok(&o_off)
+            && o_off.preedit == w("ㄋㄧ")
+            && o_off.unfinished_span_utf16_start == 0
+            && o_off.unfinished_span_utf16_len == 2,
+        "EnglishRawPreedit=0 displays Zhuyin `ㄋㄧ` with unfinished_span (0, 2)",
+    );
+    engine::release(f);
+
+    restore_test_baseline();
+    idle();
+}
+
+/// SHUANGPIN-SCHEME-2 (SEC-02): the Double Pinyin scheme follows the payload read outside `SHARED` on every path. A custom scheme set in
+/// place while a rebuilt engine is parked behind a composition reaches both engines, so promotion keeps it (and leaves the window
+/// closed); a custom scheme the core refuses (bad JSON, empty) falls back to Microsoft and never keeps the earlier custom scheme.
+#[test]
+fn shuangpin_custom_scheme_survives_parking_and_promotion_and_fails_closed() {
+    use crate::engine::ShuangpinPayload;
+    use crate::testkit::CUSTOM_Q_JSON;
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+    let a = owner(91);
+    let has = |o: &Out, t: &str| o.candidates.iter().any(|c| *c == w(t));
+    let microsoft = ShuangpinPayload::Builtin(0);
+    let custom = || ShuangpinPayload::Custom(CUSTOM_Q_JSON.as_bytes().to_vec());
+
+    // 1. Layout 2 on built-in Microsoft: `q;` is ㄑㄧㄥ, `b;` is ㄅㄧㄥ.
+    let mut ms = Settings::default();
+    ms.key_scheme = 0;
+    ms.rerank = true;
+    ms.prediction = false;
+    ms.layout = 2;
+    let eng = engine::rebuild_from_shared_with_payload(&shared, root, &ms, &microsoft).need("rebuild layout 2");
+    engine::install_rebuilt_with_payload(eng, &ms, &microsoft);
+    check(engine::client_config().layout == 2, "layout 2 is live");
+    check(!has(&type_keys(a, "q ;"), "並"), "Microsoft reads q; as ㄑㄧㄥ");
+    engine::release(a);
+    check(has(&type_keys(a, "b ;"), "並"), "Microsoft reads b; as ㄅㄧㄥ");
+    engine::release(a);
+
+    // 2. A rebuild parks behind a composition; the custom scheme then arrives in place and goes onto both engines.
+    let mid = type_keys(a, "n i");
+    check(!mid.preedit.is_empty(), "a composition is open");
+    let mut quotes = ms.clone();
+    quotes.pack_quotes = true;
+    let parked = engine::rebuild_from_shared_with_payload(&shared, root, &quotes, &microsoft).need("rebuild with quotes");
+    let gen_before = probe::eng_gen();
+    engine::install_rebuilt_with_payload(parked, &quotes, &microsoft);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "the rebuilt engine is parked behind the composition");
+    let mut cust = quotes.clone();
+    cust.shuangpin_scheme = 2;
+    cust.shuangpin_custom_gen = 1;
+    engine::apply_settings_in_place_with_payload(&cust, &custom());
+    check(!probe::window(), "the scheme switch closes the window bookkeeping");
+    engine::release(a);
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "the parked engine is promoted at the idle boundary");
+    check(engine::client_config().loaded_packs_mask & 2 != 0, "the promoted engine is the parked one (quotes on)");
+    check(!probe::window(), "promotion leaves the window closed");
+    let o = type_keys(a, "q ;");
+    check(has(&o, "並") && o.preedit != w("q;"), "the promoted engine kept the custom scheme (q; reads ㄅㄧㄥ)");
+    engine::release(a);
+
+    // 3. Fail closed: refused custom bytes fall back to Microsoft, not to the custom scheme before them.
+    let bad_json = br#"{"format":"shanjie.shuangpin.v1","unknown":1}"#.to_vec();
+    for (gen, bad) in [(2u32, bad_json), (3, Vec::new())] {
+        let mut next = cust.clone();
+        next.shuangpin_custom_gen = gen;
+        engine::apply_settings_in_place_with_payload(&next, &ShuangpinPayload::Custom(bad));
+        check(!has(&type_keys(a, "q ;"), "並"), "a refused custom scheme leaves no custom mapping");
+        engine::release(a);
+        check(has(&type_keys(a, "b ;"), "並"), "a refused custom scheme falls back to Microsoft");
+        engine::release(a);
+    }
+    // A new generation with good bytes loads the custom scheme again; switching to GB goes through the plain wrapper.
+    let mut again = cust.clone();
+    again.shuangpin_custom_gen = 4;
+    engine::apply_settings_in_place_with_payload(&again, &custom());
+    check(has(&type_keys(a, "q ;"), "並"), "a new custom generation reloads the scheme");
+    engine::release(a);
+
+    // 4. A menu toggle whose snapshot predates a watcher switch to Microsoft must not write the stale custom settings back
+    // (failure: reselecting the same custom generation is skipped as "unchanged" and the engine stays on Microsoft).
+    let mut to_ms = again.clone();
+    to_ms.shuangpin_scheme = 0;
+    let fired = std::cell::Cell::new(false);
+    engine::update_in_place_field(|st| {
+        if !fired.replace(true) {
+            // Runs on the snapshot, outside `SHARED`: the watcher lands between the snapshot and the write-back.
+            engine::apply_settings_in_place(&to_ms);
+        }
+        st.demote_sensitive = true;
+    });
+    check(has(&type_keys(a, "b ;"), "並"), "the watcher's Microsoft switch is live after the menu toggle");
+    engine::release(a);
+    let mut reselect = again.clone();
+    reselect.demote_sensitive = true;
+    engine::apply_settings_in_place_with_payload(&reselect, &custom());
+    check(has(&type_keys(a, "q ;"), "並"), "reselecting the same custom generation after the menu toggle loads it again");
+    engine::release(a);
+    let mut gb = again.clone();
+    gb.shuangpin_scheme = 1;
+    engine::apply_settings_in_place(&gb);
+    check(!has(&type_keys(a, "q ;"), "並"), "GB reads q as ㄑ");
+    engine::release(a);
+
+    // Back to the test baseline (layout 0, Microsoft), then the usual end with a rerank job.
+    let base = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(base, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    type_sentence(a);
+    finished(a);
+    s.end(&[a]);
 }

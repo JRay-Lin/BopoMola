@@ -443,6 +443,13 @@ impl ReloadDriver {
     /// Processes a freshly read `Settings` snapshot. Returns `true` if any active state changed
     /// (`affects_anything` covers active engine setters, rebuilds, `ClientConfig`, and `DiagLog`; `app_profiles` covers per-app overrides).
     pub fn apply(&mut self, next: Settings) -> bool {
+        // SHUANGPIN-SCHEME-2 (SEC-02): the custom Double Pinyin file is read here, outside `SHARED`, once per pass; every path below gets this one payload.
+        let payload = engine::load_shuangpin_payload(&next);
+        self.apply_with_payload(next, &payload)
+    }
+
+    /// [`ReloadDriver::apply`] with the Double Pinyin payload already read (tests pass their own).
+    pub(crate) fn apply_with_payload(&mut self, next: Settings, payload: &engine::ShuangpinPayload) -> bool {
         let profiles_changed = self.current.app_profiles != next.app_profiles;
         if !engine::affects_anything(&self.current, &next) && !profiles_changed {
             // Unrelated change (e.g. `Update\*` subkey or unchanged values): do not touch engine or bump config_gen.
@@ -461,28 +468,30 @@ impl ReloadDriver {
                 }
             }
             self.last_rebuild = Some(Instant::now());
-            let rebuilt = self.shared.as_ref().and_then(|s| engine::rebuild_from_shared(s, &self.dir, &next));
+            let rebuilt = self.shared.as_ref().and_then(|s| engine::rebuild_from_shared_with_payload(s, &self.dir, &next, payload));
             if let Some(new_eng) = rebuilt {
-                let gen = engine::install_rebuilt(new_eng, &next);
+                let gen = engine::install_rebuilt_with_payload(new_eng, &next, payload);
                 diag::record_settings_reload(gen, next.key_scheme, next.rerank, engine::active_packs_mask(&next), true);
                 self.current = next;
                 return true;
             }
-            // Rebuild failed: preserve existing live engine (never exit the host), keep all 5 old pack bits and layout,
-            // and still apply non-rebuild settings / ClientConfig updates.
+            // Rebuild failed: preserve existing live engine (never exit the host), keep all 7 old pack bits and layout,
+            // and still apply non-rebuild settings / ClientConfig updates (the Double Pinyin scheme and generation come from `next`).
             let mut kept = next;
             kept.pack_acg = self.current.pack_acg;
             kept.pack_quotes = self.current.pack_quotes;
             kept.pack_it = self.current.pack_it;
             kept.pack_meme = self.current.pack_meme;
             kept.pack_beauty = self.current.pack_beauty;
+            kept.pack_medical = self.current.pack_medical;
+            kept.pack_legal = self.current.pack_legal;
             kept.layout = self.current.layout;
-            let gen = engine::apply_settings_in_place(&kept);
+            let gen = engine::apply_settings_in_place_with_payload(&kept, payload);
             diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, engine::active_packs_mask(&kept), false);
             self.current = kept;
             return true;
         }
-        let gen = engine::apply_settings_in_place(&next);
+        let gen = engine::apply_settings_in_place_with_payload(&next, payload);
         diag::record_settings_reload(gen, next.key_scheme, next.rerank, engine::active_packs_mask(&next), true);
         self.current = next;
         true
@@ -679,9 +688,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Write 8 distinct DWORD values in a rapid burst (< 50 ms total), covering all 5 pack keys.
+        // Write 10 distinct DWORD values in a rapid burst (< 50 ms total), covering all 7 pack keys.
         let burst_start = Instant::now();
-        let writes: [(&str, u32); 8] = [
+        let writes: [(&str, u32); 10] = [
             (settings::VAL_KEY_SCHEME, 0),
             (settings::VAL_RERANK_LEVEL, 2),
             (settings::VAL_DEMOTE_SENSITIVE, 0),
@@ -690,6 +699,8 @@ mod tests {
             (settings::VAL_PACK_IT, 0),
             (settings::VAL_PACK_MEME, 0),
             (settings::VAL_PACK_BEAUTY, 0),
+            (settings::VAL_PACK_MEDICAL, 1),
+            (settings::VAL_PACK_LEGAL, 1),
         ];
         for (name, val) in writes {
             let nw = wide_nul(name);
@@ -719,18 +730,21 @@ mod tests {
         }
 
         let got = applies.lock().unwrap();
-        assert_eq!(got.len(), 1, "8 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
+        assert_eq!(got.len(), 1, "10 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
         let last = &got[0];
         assert_eq!(last.key_scheme, 0);
         assert_eq!(last.rerank_level, 2);
         assert!(!last.demote_sensitive);
-        assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty);
-        assert_eq!(engine::active_packs_mask(last), settings::PACK_QUOTES);
+        assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty && last.pack_medical && last.pack_legal);
+        assert_eq!(
+            engine::active_packs_mask(last),
+            settings::PACK_QUOTES | settings::PACK_MEDICAL | settings::PACK_LEGAL
+        );
     }
 
-    /// WIN-W6: `ReloadDriver` detects changes to `pack_meme`, `pack_beauty`, `pack_quotes` and preserves all 5 old pack bits on rebuild failure.
+    /// WIN-W6: `ReloadDriver` detects changes to all 7 packs (`meme`, `beauty`, `quotes`, `medical`, `legal`, etc.) and preserves all 7 old pack bits on rebuild failure.
     #[test]
-    fn reload_driver_tracks_and_preserves_all_five_packs_on_failure() {
+    fn reload_driver_tracks_and_preserves_all_seven_packs_on_failure() {
         let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::testkit::installed();
         crate::testkit::quiet();
@@ -738,16 +752,69 @@ mod tests {
 
         let initial = Settings::default();
         let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, initial.clone());
-        // Toggle meme, beauty, quotes with shared=None (simulates rebuild failure):
-        // ReloadDriver must detect pack change (`apply` returns true) and keep all 5 old pack bits.
+        // Toggle meme, beauty, quotes, medical, legal with shared=None (simulates rebuild failure):
+        // ReloadDriver must detect pack change (`apply` returns true) and keep all 7 old pack bits.
         let mut next = initial.clone();
         next.pack_meme = false;
         next.pack_beauty = false;
         next.pack_quotes = true;
+        next.pack_medical = true;
+        next.pack_legal = true;
         next.key_scheme = 0;
-        assert!(driver.apply(next), "toggling meme/beauty/quotes must trigger ReloadDriver");
-        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 5 old pack bits");
+        assert!(driver.apply(next), "toggling meme/beauty/quotes/medical/legal must trigger ReloadDriver");
+        assert!(!driver.current.pack_medical && !driver.current.pack_legal, "failed rebuild must preserve medical=false and legal=false");
+        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 7 old pack bits");
 
+        crate::testkit::restore_test_baseline();
+    }
+
+    /// SHUANGPIN-SCHEME-2 (R3 item 1): a pass whose rebuild fails (`shared = None`) takes the `kept` path, which still applies the
+    /// payload read for `next`: switching from Microsoft to the custom `q=ㄅ` scheme there makes `q;` offer 並.
+    #[test]
+    fn reload_driver_kept_fallback_applies_the_custom_shuangpin_payload() {
+        use crate::engine::{Answer, Owner, ShuangpinPayload};
+        use crate::testkit::{chr, CUSTOM_Q_JSON};
+        let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::testkit::installed();
+        crate::testkit::quiet();
+        crate::testkit::restore_test_baseline();
+        let root = crate::testkit::repo_root().to_path_buf();
+        let src = crate::testkit::Direct::with(0, true);
+        // SAFETY: live engine exclusive to this thread.
+        let shared = unsafe { engine::share(src.0) }.expect("shanjie_engine_share succeeds");
+        drop(src);
+
+        let mut base = Settings::default();
+        base.key_scheme = 0;
+        base.prediction = false;
+        base.layout = 2;
+        let eng = engine::rebuild_from_shared(&shared, &root, &base).expect("rebuild layout 2");
+        engine::install_rebuilt(eng, &base);
+        let me = Owner { conn: 1 << 41, ctx: 7 };
+        let q_semicolon_has_bing = || {
+            let mut last = None;
+            for c in ['q', ';'] {
+                if let Answer::Out(o) = engine::key(me, chr(c)) {
+                    last = Some(o);
+                }
+            }
+            engine::release(me);
+            last.is_some_and(|o| o.candidates.iter().any(|c| *c == "並".encode_utf16().collect::<Vec<u16>>()))
+        };
+        assert!(!q_semicolon_has_bing(), "Microsoft reads q; as ㄑㄧㄥ");
+
+        let mut driver = ReloadDriver::new(root.clone(), None, base.clone());
+        let mut next = base.clone();
+        next.pack_quotes = true; // needs a rebuild, which fails with `shared = None`
+        next.shuangpin_scheme = 2;
+        next.shuangpin_custom_gen = 1;
+        assert!(driver.apply_with_payload(next, &ShuangpinPayload::Custom(CUSTOM_Q_JSON.as_bytes().to_vec())));
+        assert!(!driver.current.pack_quotes && driver.current.shuangpin_scheme == 2, "kept: old packs, new scheme");
+        assert!(q_semicolon_has_bing(), "the kept path applied the custom scheme");
+
+        let default = Settings { key_scheme: 0, prediction: false, ..Settings::default() };
+        let eng = engine::rebuild_from_shared(&shared, &root, &default).expect("rebuild baseline");
+        engine::install_rebuilt(eng, &default);
         crate::testkit::restore_test_baseline();
     }
 

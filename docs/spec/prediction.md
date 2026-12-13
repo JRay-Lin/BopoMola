@@ -23,7 +23,7 @@
 
 ### 1.2 什麼時候有預測列
 
-- 必須同時成立：已載入語言模型、`set_prediction` 開著（預設開）、游標在組字區尾端、候選窗關閉、沒有開著的英文段（`run`）。例外：Shift 開的、全是字母的英文段有自己的預測列（§3.5：中英混合詞與英文補完），不需要語言模型。
+- 必須同時成立：已載入語言模型、`set_prediction` 開著（預設開）、游標在組字區尾端、候選窗關閉、沒有開著的英文段（`run`）。例外：非英數狀態、全是字母的英文段（Shift 開的或直接中英混打回退開的）有自己的預測列（§3.5：中英混合詞與英文補完），不需要語言模型。
 - 重算的時機：注音鍵放進未完成音節、完成一個音節、Backspace 刪未完成音節的符號、開始新的未完成音節；這些處理完仍符合上一條時才重算（引擎內以 `pred_dirty` 標記，鍵處理完統一重算一次）。詞庫沒有的音節不完成時（`finish_syllable` 提早返回），預測列不變。
 - 其他所有狀態變化都清掉預測列：標點、聲調符號放進空組字區、開候選窗、候選窗裡的按鍵、游標移動、刪音節、送出、Esc、`reset`、`set_profile`、`pick`、選了預測、回傳碼 4、組字區達到 `MAX_SYLLABLES`（128）而自動送出。
 - 什麼都不做的鍵（例如游標已在尾端時按 → 或 End）不清預測列。
@@ -66,7 +66,7 @@
 
 ### 2.4 索引
 
-- 索引把詞庫項目依 (-lp、字數、讀音、詞) 排序，再依第一個音節的每個符號前綴分桶（`by_prefix`），查詢只掃第一個單位符號序列對應的桶。主詞庫部分的 `by_prefix` 是依鍵排序的扁平表（`Prefixes`），查詢用二分搜尋；它和 `ents`、`rd_to_lex` 可以從預編譯檔 `predidx-core.sjpi` 唯讀映射，不在載入時建（`docs/spec/prediction-index-binary.md`；同一個檔也帶主詞庫封頂後的分數），兩條路的輸出相同。
+- 索引把詞庫項目依 (-lp、字數、讀音、詞) 排序，再依第一個音節的每個符號前綴分桶（`by_prefix`），查詢只掃第一個單位符號序列對應的桶。主詞庫部分的 `by_prefix` 是依鍵排序的扁平表（`Prefixes`），查詢用二分搜尋；它和 `ents`、`rd_to_lex` 可以從預編譯檔 `predidx-core.sjpi` 經載入期暫時映射驗證後解除映射，改由 `BlockFile`＋共用 4 KiB `BlockCache` 隨需讀取，不在載入時於 heap 建表（`docs/spec/prediction-index-binary.md`；同一個檔也帶主詞庫封頂後的分數），兩條路的輸出相同。
 - 索引分兩部分（`docs/spec/lexicon-and-packs.md` §1.5）：主詞庫的部分（`IndexCore`，掛在封頂後的主詞庫上，引擎之間共用）與詞包層的部分（`IndexLayer`，只有層的讀音的項目）。每一部分各自排序、分桶，項目都是同樣的 24 位元組（`Ent`：`lp: f64`、`wid`、`wix`、`rd`、`wlen` 各 `u32`），不存詞的字串：`wix` 是詞的編號，主詞庫的詞是它在主詞庫 `by_word` 的位置（位元組序，所以同詞同 `wix`、主詞庫部分排序時 `wix` 的大小等於詞的位元組序），層自己的詞接在主詞庫的詞之後（層 `by_word` 的位置加主詞庫的詞數）；詞由共用的 `Lexicon` 取出（`Lexicon::word_by_wix`）。讀音也不複製：`rd`（所屬部分內讀音文字序的名次，四個只有聲調的音節所在的讀音不列入）經 `rd_to_lex` 對到 `Lexicon` 的讀音編號，音節編號與名稱都讀 `Lexicon`，`syls` 以詞庫的音節編號索引（只有聲調的四個音節是 `None`）。主詞庫部分的 `ents` 以主詞庫的條目數 `main_ents` 為上界預配、建好後緊縮，`by_prefix` 各桶建好後緊縮。
 - 層部分的排序鍵 (-lp、字數、讀音) 都相同時，一律比詞的位元組：層的 `wix` 不在主詞庫詞的位元組序裡（層自己的詞編號在主詞庫之後），所以層部分的 `wix` 只用來去重與取字串，不當排序鍵。層接管的讀音裡從主詞庫複製來的項目與詞包項目照同一條規則排（`core/tests/pack_layer.rs` 的固定案例）。
 - 查詢時把兩部分的桶歸併成一個順序：主詞庫裡被層取代的讀音的項目跳過（每個項目一個位元）；層的每個讀音記著它在主詞庫讀音名次裡的位置，兩部分的項目才比得出「讀音」那一欄的先後；層的項目少，所以主詞庫在層的下一個項目之前的那一段用跳躍搜尋找出來、整段照發。歸併出來的順序和把詞包列併進一份文字建的索引相同（`core/tests/pack_layer.rs` 逐桶比對）。
@@ -118,7 +118,7 @@
 
 學習權重 = `learner.lookup(起點的前文鍵, 讀音, 今天)` 命中裡該詞的權重；只算 `Exact` 與 `LastChar` 層，`Global` 層算 0（全域記錄不能蓋過模型有把握的結果）。前文鍵是句首 `^` 時查 `^>$`（預測的詞結束在游標，後面還沒有音節）。學習記錄是空的時，預測列與沒有學習機制時逐項相同。
 
-候選字數上限（`set_candidate_length_cap`，預設關；iOS 鍵盤打開，macOS 殼不碰）：開著而且組字區有未送出的注音音節或未完成單位時，每一種帶注音的查詢（起點之後有完整音節或未完成單位，含多個起點、縮寫的各切法、只有完整音節而沒有未完成單位的查詢，以及數字脈絡 `predict_digits_capped`、英文脈絡 `predict_english_capped` 在有音節或單位時的查詢）中，候選詞的字數（`chars().count()`）不得超過「從起點到組字區結尾的完整音節數＋那種切法的未完成單位數」。超過上限的候選在 `tiered` 掃描桶時直接略過，不進已見詞集合、不算進 `PREDICT_MAX`／`PREDICT_SCAN` 的視窗，也不佔第 2 步 `i < 9` 的名次，因此預測列照樣補滿。音節與單位都沒有的那一列（送出後組字區空了、或數字／英文後面還沒打注音，只有後繼詞），以及英文段的預測列（`run_row`），不套用字數上限。小鶴雙拼（`Layout::Flypy`）下開著時，不納入長於精確 `(n + 1)` 尾鍵或目前解碼音節數的詞組前綴與多字接續補全（見 `docs/spec/keys-and-composition.md` §2.3）。上限關著時，預測列逐項和沒有這個開關時相同。
+候選字數上限（`set_candidate_length_cap`，預設關；iOS 鍵盤打開，macOS 殼不碰）：開著而且組字區有未送出的注音音節或未完成單位時，每一種帶注音的查詢（起點之後有完整音節或未完成單位，含多個起點、縮寫的各切法、只有完整音節而沒有未完成單位的查詢，以及數字脈絡 `predict_digits_capped`、英文脈絡 `predict_english_capped` 在有音節或單位時的查詢）中，候選詞的字數（`chars().count()`）不得超過「從起點到組字區結尾的完整音節數＋那種切法的未完成單位數」。超過上限的候選在 `tiered` 掃描桶時直接略過，不進已見詞集合、不算進 `PREDICT_MAX`／`PREDICT_SCAN` 的視窗，也不佔第 2 步 `i < 9` 的名次，因此預測列照樣補滿。音節與單位都沒有的那一列（送出後組字區空了、或數字／英文後面還沒打注音，只有後繼詞），以及英文段的預測列（`run_row`），不套用字數上限。雙拼（`Layout::Flypy`）下開著時，不納入長於精確 `(n + 1)` 尾鍵或目前解碼音節數的詞組前綴與多字接續補全（見 `docs/spec/keys-and-composition.md` §2.3）。上限關著時，預測列逐項和沒有這個開關時相同。
 
 設計取捨：
 
@@ -141,9 +141,9 @@
 
 ### 3.5 英文段開著時的預測列（中英混合詞與英文補完）
 
-- **條件**：英文段是 Shift＋字母開的、內容全是字母（1 到 32 個，第一個是大寫，其餘大小寫都可以；有數字、符號或聲調數字就不算），不是英數狀態打的、不是回退開的；`set_prediction` 開著、中英混打開著、游標在組字區尾端。判斷只看英文段現在的文字，所以用 Backspace 從 token 重開的段內容符合時也算。不需要語言模型。
+- **條件**：英文段不是英數狀態打的、內容全是字母（1 到 32 個，大小寫皆可，包含 Shift＋字母開的與直接中英混打回退開的；有數字、符號或聲調數字就不算）；`set_prediction` 開著、中英混打開著、游標在組字區尾端。判斷只看英文段現在的文字，所以用 Backspace 從 token 重開的段內容符合時也算。不需要語言模型。
 - **項目分兩類，先混合詞、後英文補完**：
-  - **混合詞**：只在內容恰好是 1 到 16 個大寫字母 U 時有，是中英混合詞表（`docs/spec/english-mixed.md` §5.7）裡英文等於 U 的小寫、而且沒有標 `nopredict` 的列的寫法欄（標了的列不進預測列，其餘照舊：Shift+A 的預測列沒有「A片」，打完 ㄆㄧㄢˋ 照樣是「A片」）。同一個寫法只列一次：有好幾列時取次數最大的那一列，同次數取讀音字串（音節以空白相接）最小的那一列，選取時接的就是這一列的讀音（`get不到` 的 ㄅㄨˊ ㄉㄠˋ）。排序：有學習紀錄的在前，依衰減後權重由大到小（紀錄的鍵是 `^en:`＋U 的小寫，衰減後權重 ≥ 0.5 才算，`docs/spec/learning.md` §4.3）；其餘依次數由大到小；同分依寫法字串。
+  - **混合詞**：只在英文段不是回退開的、且內容恰好是 1 到 16 個大寫字母 U 時有，是中英混合詞表（`docs/spec/english-mixed.md` §5.7）裡英文等於 U 的小寫、而且沒有標 `nopredict` 的列的寫法欄（標了的列不進預測列，其餘照舊：Shift+A 的預測列沒有「A片」，打完 ㄆㄧㄢˋ 照樣是「A片」）。同一個寫法只列一次：有好幾列時取次數最大的那一列，同次數取讀音字串（音節以空白相接）最小的那一列，選取時接的就是這一列的讀音（`get不到` 的 ㄅㄨˊ ㄉㄠˋ）。排序：有學習紀錄的在前，依衰減後權重由大到小（紀錄的鍵是 `^en:`＋U 的小寫，衰減後權重 ≥ 0.5 才算，`docs/spec/learning.md` §4.3）；其餘依次數由大到小；同分依寫法字串。
   - **英文補完**：英文表 `english.tsv` 的 `E` 列（字母開頭的）、`data/english-extra.txt`、`data/lexicon/names-english.txt` 裡，小寫以目前內容的小寫開頭、而且比目前內容長的字；同一個小寫只列一次；英文表裡標了 `nopredict` 的字（`data/english-nopredict.txt`：成人、性、髒話與歧視字眼）不列，三份來源的同一個字都不列，打字、自動判斷與 ↓ 清單照舊。寫法：正式寫法表有這個字就用正式寫法（`Chatg` → `ChatGPT`）；沒有時，目前內容以兩個以上的大寫字母開頭的整個字大寫（`OK` → `OKAY`），否則是照打的內容接上這個字其餘的小寫字母（`Kar` → `Karaoke`）。排序：有 `E` 列次數的依次數由大到小，沒有次數的（只在另外兩份裡的字）排在後面；同次數或同為沒有次數時依小寫字串。沒載入英文表的引擎只有另外兩份的字。
   - **格數**：兩類合計最多 `PREDICT_MAX` 個；英文補完至少佔 min(3, 英文補完數) 格，混合詞多時從混合詞那邊少放。
 - **輸出**：和一般預測列相同的欄位（`candidates`、`selected` −1、`total`），英文段的範圍照舊在 `english_run_utf16_*`。殼在候選窗的位置顯示預測列、不顯示「空白：英文斷開」的提示（`docs/spec/english-mixed.md` §4.6）；兩類項目同一種樣式。兩類都沒有項目時沒有預測列，殼顯示提示。
@@ -230,7 +230,7 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
   - 上限：一種切法的單位數不超過 `ABBR_MAX_UNITS`，前面已有的完整音節數加單位數不超過 `MAX_SYLLABLES`。R3 的過濾與單位數上限都在截到 `ABBR_MAX_CUTS`（64）種之前做，最後取前 64 種（撞到 64 種上限＝過濾後還有第 65 種切法）。
 - 查詢與混排：每種切法各自的單位序列（起點後的完整音節＋那種切法的單位），模式照單位數（一個單位的切法用現有的多個起點與 P 模式；兩個以上單位只查游標、用 PA 模式）；`PREDICT_MAX`／`PREDICT_SCAN` 的上限、候選字數上限（開著時照那一種切法的單位數）、學習的權重與 gate（`reading_matches_in`）都用那一種切法自己的單位與模式。混排只取代游標那一步的候選（`cursor_items`）：各切法的候選合成一張清單，同一個詞只留最好的一筆（先比是否後繼詞，再比分數），照 `tiered` 的順序排，之後的排序與去重步驟不變。數字脈絡與英文的分支照舊用組字器的單位（能接就接的那一種切法）。只有一種切法時，預測列逐項和單一切法相同。縮寫選取與前綴補完的選取同樣被學習，從另一種切法出來時照樣有學習權重。
 - 關掉縮寫，或關掉預測列，而當時有兩個以上單位：清掉全部單位並回傳清掉後的狀態；只有一個單位時不動。打開縮寫不改任何已有狀態；同時結束進行中的英文段（見 `docs/spec/english-mixed.md`）。
-- 殼：存在 UserDefaults 鍵 `abbreviation`，預設關；`Shell.build()` 每建一個引擎就送一次設定（換排列、開關詞包都會重建引擎，新引擎的預設是 0）。選單項目「可省略韻母」緊接在「即時預測」之後，預測列關閉或排列為小鶴雙拼時反灰（仍顯示勾選狀態）。
+- 殼：存在 UserDefaults 鍵 `abbreviation`，預設關；`Shell.build()` 每建一個引擎就送一次設定（換排列、開關詞包都會重建引擎，新引擎的預設是 0）。選單項目「可省略韻母」緊接在「即時預測」之後，預測列關閉或排列為雙拼時反灰（仍顯示勾選狀態）。
 - 打開縮寫時瀏覽器第一個音節的隱藏規則不生效（見 §9），因為「ㄋㄔ」是兩個未完成單位，只能靠預測列解決。
 
 ### 6.1 縮寫的離線量測 `shanjie-eval --abbr`
@@ -277,8 +277,8 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
 
 ## 7. 設定與 C ABI
 
-- `shanjie_engine_set_prediction(engine, 0|1, out)`：預設 1；0 或 1 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。小鶴雙拼（`Layout::Flypy`）下控制完整音節詞組前綴補全與更長尾鍵詞組補全，並立即刷新目前候選快照（保留仍存在的選取項，否則重設為第 0 項）。沒有載入模型時沒有效果。
-- `shanjie_engine_set_candidate_length_cap(engine, 0|1, out)`：預設 0（關）；0 或 1 回 0，其他值回 2（狀態不變），`engine` 或 `out` 為 NULL 回 1，內部錯誤回 4 並重置組字。組字區不空且預測列開著時依新設定重算預測列並回傳快照（小鶴雙拼組字開啟中亦刷新目前候選快照並保留仍存在的選取項）；其他時候只記住設定。與 `set_abbreviation` 開關獨立（見 §3.3）。iOS 鍵盤打開它，macOS 殼不呼叫。
+- `shanjie_engine_set_prediction(engine, 0|1, out)`：預設 1；0 或 1 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。雙拼（`Layout::Flypy`）下控制完整音節詞組前綴補全與更長尾鍵詞組補全，並立即刷新目前候選快照（保留仍存在的選取項，否則重設為第 0 項）。沒有載入模型時沒有效果。
+- `shanjie_engine_set_candidate_length_cap(engine, 0|1, out)`：預設 0（關）；0 或 1 回 0，其他值回 2（狀態不變），`engine` 或 `out` 為 NULL 回 1，內部錯誤回 4 並重置組字。組字區不空且預測列開著時依新設定重算預測列並回傳快照（雙拼組字開啟中亦刷新目前候選快照並保留仍存在的選取項）；其他時候只記住設定。與 `set_abbreviation` 開關獨立（見 §3.3）。iOS 鍵盤打開它，macOS 殼不呼叫。
 - `set_profile` 的快照同時清掉預測列再重算。
 - `shanjie_engine_pick` 的規則見 §4.3，回傳碼：1（engine 或 out 為 NULL）、2（沒有候選窗也沒有預測列，或 index 超出）、4（內部錯誤，引擎重置）；錯誤時 `*out` 是 NULL。
 - `core/include/shanjie.h` 的註解與 `core/tests/c/abi_smoke.c`（第一鍵就有預測列、`set_prediction` 的 0、1、2 回傳碼）一致。ABI 的整體說明見 `docs/spec/c-abi.md`。
@@ -306,7 +306,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 預測列這個輸出（`candidate_selected == -1`、有候選、沒有英文段提示）在同時滿足下列條件時，殼不顯示（`hideCandidates()`）：
 
-- 開關 `browserFirstSyllable` 開著（預設關，給 Chrome 156 以前用；「即時預測」關掉或排列為小鶴雙拼／漢語拼音時這個開關反灰，設定保留；小鶴雙拼與漢語拼音沒有被動預測列，殼不套用此隱藏規則）。
+- 開關 `browserFirstSyllable` 開著（預設關，給 Chrome 156 以前用；「即時預測」關掉或排列為雙拼／漢語拼音時這個開關反灰，設定保留；雙拼與漢語拼音沒有被動預測列，殼不套用此隱藏規則）。
 - 「可省略韻母」關著。
 - 組字區只有一個音節（`Shell.singleSyllable`）：核心以唯讀的 `shanjie_engine_unfinished_span` 提供未完成音節在畫面上的 UTF-16 範圍；這段合算一個，即使原始按鍵顯示為 `su`。其餘連續的注音符號（ㄅ 至 ㄩ，U+3105 至 U+3129）與聲調（ˊ ˇ ˋ ˙）合算一個，其他每個字元各算一個，總數 ≤ 1 就算。「ㄘㄜ」「測」「1」、空字串與未完成的 `su` 都符合；「測ㄕ」及「你cl」不符合。英文段不當成未完成注音。
 - 目前 App 的 bundle ID 在 `Shell.browserApps`。
@@ -319,7 +319,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 9.4 開關與判斷位置
 
-- 設定視窗「選字」區，「即時預測」下面：開關「在瀏覽器裡，第一個字不顯示預測」，下面一行說明（給 Chrome 156 以前或同代 Chromium 瀏覽器的 Google 文件用、打開會擋掉第一個字的預測列、Chrome 157 起不需要）；「即時預測」關閉或排列為小鶴雙拼／漢語拼音時反灰，設定值保留（見 §9.2）；選單不加。
+- 設定視窗「選字」區，「即時預測」下面：開關「在瀏覽器裡，第一個字不顯示預測」，下面一行說明（給 Chrome 156 以前或同代 Chromium 瀏覽器的 Google 文件用、打開會擋掉第一個字的預測列、Chrome 157 起不需要）；「即時預測」關閉或排列為雙拼／漢語拼音時反灰，設定值保留（見 §9.2）；選單不加。
 - 存在 `PredictionStore` 的 `browserFirstSyllable`（UserDefaults 鍵 `browserFirstSyllable`），沒存過算關；存過的（在設定裡改過，不論開或關）照存的值。
 - 判斷放在 `Session.apply(_:)`（`hidesFirstSyllableRow`），所以每一種輸出都照同一條：按鍵、點選、重排工作、各個設定的快照、activate。bundle 不另外讀：Session 記住最近一次既有讀取的值（`send` 每鍵讀的那一次，以及 `applyProfile(bundle:)` 收到的那一次），不新增 `bundleIdentifier` 讀取。
 
@@ -337,7 +337,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 - `testTheSwitchIsStored`：預設關；打開後存成 true、重建 Shell 仍是開；再關掉存成 false。
 - `testANonKeyOutputFollowsTheRule`：非按鍵的輸出（設定快照）也套用同一條。
 - `testAbbreviationOnKeepsTheRow`：縮寫開時預測列不隱藏。
-- `FlypyShellTests.testFlypyTrailingCompletionPhrasePrefixAndBrowserSwitchInShell` 與 `PinyinShellTests.testMenuAndSettingsModelExposePinyinAndDisableUnsupportedTogglesPreservingValues`：直接以合成被動輸出驗證 `hidesFirstSyllableRow` 於 `.flypy`／`.pinyin` 停用（僅 `.standard` 隱藏），且設定開關 `browserFirstSyllableEnabled` 於小鶴雙拼與漢語拼音時反灰。
+- `FlypyShellTests.testFlypyTrailingCompletionPhrasePrefixAndBrowserSwitchInShell` 與 `PinyinShellTests.testMenuAndSettingsModelExposePinyinAndDisableUnsupportedTogglesPreservingValues`：直接以合成被動輸出驗證 `hidesFirstSyllableRow` 於 `.flypy`／`.pinyin` 停用（僅 `.standard` 隱藏），且設定開關 `browserFirstSyllableEnabled` 於雙拼與漢語拼音時反灰。
 
 ### 9.6 已知限制
 

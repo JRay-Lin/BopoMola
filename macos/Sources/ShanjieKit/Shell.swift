@@ -311,11 +311,15 @@ public final class MemoryFuzzyStore: FuzzyStore {
 }
 
 /// Where the "部分符號使用半形" switch and its 27-bit symbol mask are kept (docs/spec/keys-and-composition.md §8.1):
-/// `halfPunct` `nil` means never chosen (off); `halfPunctMask` `nil` means never chosen (`CoreEngine.halfPunctDefaultMask`).
+/// `halfPunct` `nil` means never chosen (off); `halfPunctMask` `nil` means never chosen (`CoreEngine.halfPunctDefaultMask`). It also keeps
+/// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): `ctrlPunct` `nil` means never chosen (off). And 空白鍵 (§4.1.4):
+/// `spaceBehavior` is a `SpaceBehavior` raw value, `nil` or unknown means the rules as they are.
 @MainActor
 public protocol HalfPunctStore: AnyObject {
     var halfPunct: Bool? { get set }
     var halfPunctMask: UInt32? { get set }
+    var ctrlPunct: Bool? { get set }
+    var spaceBehavior: String? { get set }
 }
 
 /// The in-memory HalfPunctStore.
@@ -323,9 +327,33 @@ public protocol HalfPunctStore: AnyObject {
 public final class MemoryHalfPunctStore: HalfPunctStore {
     public var halfPunct: Bool?
     public var halfPunctMask: UInt32?
-    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil) {
+    public var ctrlPunct: Bool?
+    public var spaceBehavior: String?
+    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, spaceBehavior: String? = nil) {
         self.halfPunct = halfPunct
         self.halfPunctMask = halfPunctMask
+        self.ctrlPunct = ctrlPunct
+        self.spaceBehavior = spaceBehavior
+    }
+}
+
+/// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition. Stored by raw value; `code` is the C ABI's value.
+public enum SpaceBehavior: String, CaseIterable, Sendable {
+    /// The rules as they are (rule 15: Space opens the window).
+    case original
+    /// At the end of the composition, commit it and a space; elsewhere a space unit.
+    case commit
+    /// A space unit at the cursor; Down opens the window.
+    case compose
+
+    public init(stored: String?) { self = stored.flatMap(SpaceBehavior.init(rawValue:)) ?? .original }
+
+    var code: UInt32 {
+        switch self {
+        case .original: 0
+        case .commit: 1
+        case .compose: 2
+        }
     }
 }
 
@@ -851,11 +879,27 @@ public final class Shell {
     private let halfPunctStore: HalfPunctStore
     /// docs/spec/keys-and-composition.md §8.1: whether selected symbol keys send half-width characters directly (default off); sent to every engine `setUp` configures.
     public private(set) var halfPunctOn = false
+    /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, default off): sent to every engine `build()` makes and on every change.
+    public private(set) var ctrlPunctOn = false
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
+    public private(set) var spaceBehavior = SpaceBehavior.original
     /// docs/spec/keys-and-composition.md §8.1: the 27-bit symbol mask kept even while `halfPunctOn` is off; unknown bits are masked off on load and write.
     public private(set) var halfPunctMask: UInt32 = CoreEngine.halfPunctDefaultMask
     var effectiveHalfPunctMask: UInt32 { halfPunctOn ? halfPunctMask : 0 }
     /// What `setUp` sent to each engine it configured, in order (test hook, like `fuzzySent`).
     private(set) var halfPunctSent: [UInt32] = []
+    private let shuangpinStore: ShuangpinStore
+    /// Where the imported scheme file lives (docs/spec/privacy.md §6.1); `nil` (the tests' default) keeps none, so 自訂 never shows.
+    private let shuangpinFileStore: ShuangpinFileStore?
+    /// docs/spec/macos-shell.md §9.3: the Double Pinyin scheme layout 2 uses (default Microsoft). Falls back to Microsoft, in memory only, when
+    /// the custom file is missing or refused (fail closed).
+    public private(set) var shuangpinScheme = ShuangpinScheme.microsoft
+    /// Whether a custom scheme file is stored and loadable (read from the file, never from the preferences); 自訂 is offered only then.
+    public private(set) var hasCustomShuangpin = false
+    /// The sanitized basename of the imported file while one is stored, re-sanitized on every read; never a path.
+    public var shuangpinCustomName: String? {
+        hasCustomShuangpin ? ShuangpinNameSanitizer.sanitize(shuangpinStore.shuangpinCustomName) : nil
+    }
     /// docs/spec/macos-shell.md §13: the in-memory diagnostic log of the Shift toggle.
     public let diag: DiagLog
     /// docs/spec/macos-shell.md §13.1 (`flags`): the system's running count of `flagsChanged` events in this login session
@@ -927,6 +971,8 @@ public final class Shell {
     private(set) var lastBuiltAscii: Bool?
     /// The composition cursor (UTF-16) of the last snapshot applied: where the Shift hint anchors while composing.
     var composingCursor = 0
+    /// The composition's length (UTF-16) in the last snapshot applied: with `composingCursor`, whether the cursor is at the end (空白鍵's commit, §4.1.4).
+    var composingLength = 0
     /// docs/spec/keys-and-composition.md §9.2: the apps (bundle ID, `""` for a client with none) whose state is English. In memory only: a restart
     /// of the input method puts every app back to Chinese.
     var asciiApps: Set<String> = []
@@ -1068,16 +1114,18 @@ public final class Shell {
     /// The settings window's 強度 control (docs/spec/semantic-rerank.md §8.2) is enabled only when the switch is on and can do something, and the loaded
     /// model offers the conservative and the aggressive set (a version 3 file); otherwise it shows greyed with the stored choice.
     var rerankLevelEnabled: Bool { rerankOn && rerankEnabled && rerankLevels & 0b101 == 0b101 }
-    /// The 中英混打（實驗） menu item and settings toggle, likewise: the standard layout (the core records no
-    /// shadow in the Eten layout, docs/spec/english-mixed.md §1.2, so the switch would do nothing there). The checkmark still shows the choice.
-    var englishEnabled: Bool { mode == .standard }
-    /// docs/spec/english-mixed.md §17: raw-key display needs the shadow record (standard layout, English mixing on, abbreviation off).
-    var englishRawPreeditEnabled: Bool { englishEnabled && englishOn && !abbreviationOn }
+    /// The 中英混打（實驗） menu item and settings toggle: available on Standard Zhuyin and Flypy (in Eten and Pinyin
+    /// English mixing does nothing, so the switch is greyed while the checkmark/toggle still shows the stored choice).
+    var englishEnabled: Bool { mode == .standard || mode == .flypy }
+    /// docs/spec/english-mixed.md §17: raw-key display is a Zhuyin shadow feature (standard layout, English mixing on, abbreviation off).
+    var englishRawPreeditEnabled: Bool { mode == .standard && englishOn && !abbreviationOn }
     /// The four fuzzy sound-pair checkboxes: disabled in Pinyin, which has built-in tolerant fuzzy matching (`effective_fuzzy_for` == 0).
     var fuzzySoundEnabled: Bool { mode != .pinyin }
     /// 從游標右側選字 changes Zhuyin composition only (`standard` / `eten`); Flypy and Pinyin keep their own candidate rows,
     /// so the toggle is greyed there (the value is kept; docs/spec/keys-and-composition.md §6.1).
     var candidateForwardEnabled: Bool { mode != .flypy && mode != .pinyin }
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): Double Pinyin and Hanyu Pinyin keep Space as their choosing key, so the picker is greyed there (the value is kept).
+    var spaceBehaviorEnabled: Bool { mode != .flypy && mode != .pinyin }
     /// The adjacent-key checkbox of 模糊輸入: the core's neighbour table is the standard layout's keyboard, so bit 4 does nothing
     /// in Eten, Flypy, or Pinyin and the checkbox is greyed there (the value is kept; docs/spec/decoder.md §6.1).
     var fuzzyAdjacentEnabled: Bool { mode == .standard }
@@ -1087,8 +1135,8 @@ public final class Shell {
     /// The browser first-syllable passive prediction row hiding only applies to Zhuyin layouts (`standard` / `eten`),
     /// so in Flypy and Pinyin (always-open candidate bar) the toggle is greyed while keeping its stored value.
     var browserFirstSyllableEnabled: Bool { mode != .flypy && mode != .pinyin && predictionOn }
-    /// The 重打同一個位置算英文 choice under it is enabled on the same condition and while the switch itself is on.
-    var englishOverwriteEnabled: Bool { englishEnabled && englishOn }
+    /// The 重複打同一個位置算英文 choice (Zhuyin-only): enabled in the standard layout while 中英混打 is on.
+    var englishOverwriteEnabled: Bool { mode == .standard && englishOn }
     /// The 依按鍵順序判斷英文 choice is greyed on the same condition as the overwrite choice.
     var englishKeyOrderEnabled: Bool { englishOverwriteEnabled }
     /// The 快打時鍵序顛倒不當英文 choice is greyed unless the key-order choice is enabled and on (the setting is kept). Trigger (b) and the tone
@@ -1228,6 +1276,8 @@ public final class Shell {
     /// `Shell.shipsAbbreviation`, which the tests read.
     /// `halfPunctStore`: the 部分符號使用半形 switch and its 27-bit symbol mask (docs/spec/keys-and-composition.md §8.1). The default (in
     /// memory, off) is for the tests; the app passes its own.
+    /// `shuangpinStore`, `shuangpinFileStore`: the Double Pinyin scheme choice and the imported file (docs/spec/macos-shell.md §9.3). The defaults (in memory,
+    /// no file store) are for the tests; the app passes its UserDefaults-backed store and `DiskShuangpinFileStore(directory: Shell.shuangpinSchemesURL())`.
     /// `predictionAsyncStore`, `predRunner`: the diagnostic preferences of the prediction row's background mode and the timing log, and the runner of its jobs
     /// (docs/spec/macos-shell.md §14). The defaults (in memory with the background mode off, so the synchronous behaviour every other test rig expects; the
     /// app's queue runner) are for the tests; the app passes the `defaults`-backed store (absent means on) and `QueuePredRunner`.
@@ -1257,8 +1307,13 @@ public final class Shell {
                 halfPunctStore: HalfPunctStore = MemoryHalfPunctStore(),
                 predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
                 predRunner: PredRunner = QueuePredRunner(),
+                shuangpinStore: ShuangpinStore = MemoryShuangpinStore(),
+                shuangpinFileStore: ShuangpinFileStore? = nil,
                 simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore()) {
         self.resources = resources
+        self.shuangpinStore = shuangpinStore
+        self.shuangpinFileStore = shuangpinFileStore
+        shuangpinScheme = shuangpinStore.shuangpinScheme.flatMap(ShuangpinScheme.init(rawValue:)) ?? .microsoft
         self.simplifiedOutputStore = simplifiedOutputStore
         simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
         self.predictionAsyncStore = predictionAsyncStore
@@ -1271,6 +1326,8 @@ public final class Shell {
         punctLayout = PunctLayout(stored: layoutStore.punctLayout)
         self.halfPunctStore = halfPunctStore
         halfPunctOn = halfPunctStore.halfPunct ?? false
+        ctrlPunctOn = halfPunctStore.ctrlPunct ?? false
+        spaceBehavior = SpaceBehavior(stored: halfPunctStore.spaceBehavior)
         halfPunctMask = (halfPunctStore.halfPunctMask ?? CoreEngine.halfPunctDefaultMask) & CoreEngine.halfPunctAllMask
         self.shiftHint = shiftHint
         self.englishNoticeStore = englishNoticeStore
@@ -1435,6 +1492,14 @@ public final class Shell {
 
     func applyHalfPunctMask(_ mask: UInt32) {
         if let o = owner { o.applyHalfPunctMask(mask) } else { dropOnFailure(setHalfPunctMask(mask)) }
+    }
+
+    func applyCtrlPunct(_ on: Bool) {
+        if let o = owner { o.applyCtrlPunct(on) } else { dropOnFailure(setCtrlPunct(on)) }
+    }
+
+    func applySpaceBehavior(_ b: SpaceBehavior) {
+        if let o = owner { o.applySpaceBehavior(b) } else { dropOnFailure(setSpaceBehavior(b)) }
     }
 
     func applyEnglishOverwrite(_ on: Bool) {
@@ -1602,7 +1667,7 @@ public final class Shell {
         return engine?.setTone3(on)
     }
 
-    /// The settings window's 重打同一個位置算英文 choice (docs/spec/english-mixed.md §11): stored, and sent to the engine; the snapshot is for the
+    /// The settings window's 重複打同一個位置算英文 choice (docs/spec/english-mixed.md §11): stored, and sent to the engine; the snapshot is for the
     /// caller to show (nothing on screen changes: an English run is text).
     func setEnglishOverwrite(_ on: Bool) -> CoreResult? {
         englishOverwriteOn = on
@@ -1675,6 +1740,24 @@ public final class Shell {
         halfPunctStore.halfPunctMask = clean
         defer { changed() }
         return engine?.setHalfPunct(effectiveHalfPunctMask)
+    }
+
+    /// The settings window's 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): stored, and sent to the engine, whose next key reads it.
+    /// Nothing shown changes, so the snapshot is not applied.
+    func setCtrlPunct(_ on: Bool) -> CoreResult? {
+        ctrlPunctOn = on
+        halfPunctStore.ctrlPunct = on
+        defer { changed() }
+        return engine?.setCtrlPunct(on)
+    }
+
+    /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): stored, and sent to the engine, whose next Space reads it.
+    /// Nothing shown changes, so the snapshot is not applied.
+    func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult? {
+        spaceBehavior = b
+        halfPunctStore.spaceBehavior = b.rawValue
+        defer { changed() }
+        return engine?.setSpaceBehavior(b)
     }
 
     /// The menu's choice (docs/spec/semantic-rerank.md §8.2): stored, and sent to the engine, which recomputes the composition (off: the n-gram
@@ -1927,9 +2010,9 @@ public final class Shell {
     }
 
     /// Whether the core's ASCII state is available, so that it keeps a composition through a switch to English (its `ascii_on()`): the
-    /// standard layout and the abbreviation composer off, whatever the English mixing switch says. Without it a switch to English first sends the
+    /// standard layout with the abbreviation composer off, or Flypy (`mode == .flypy`), whatever the English mixing switch says. Without it a switch to English first sends the
     /// composition (docs/spec/keys-and-composition.md §9.2).
-    var asciiOn: Bool { mode == .standard && !abbreviationOn }
+    var asciiOn: Bool { (mode == .standard && !abbreviationOn) || mode == .flypy }
 
     /// The settings window's 單按 Shift 切換中英: stored; off clears every app's state and the core's (docs/spec/keys-and-composition.md §9.1). The snapshot is shown by the owner.
     func applyShiftToggle(_ on: Bool) {
@@ -1973,6 +2056,9 @@ public final class Shell {
         engineBuilds += result.attempts
         packBuildShared.append(false)
         Shell.log(result.notes)
+        // docs/spec/macos-shell.md §9.3: whether 自訂 is offered comes from the file. Read on this synchronous path (start, layout change) only,
+        // and only for layout 2; with the custom scheme chosen, `setUp` reads it anyway.
+        if mode == .flypy, shuangpinScheme != .custom { hasCustomShuangpin = shuangpinFileStore?.load() != nil }
         guard let e = CoreEngine.adopt(result.takeEngine()) else { return }
         setUp(e, result)
     }
@@ -2079,6 +2165,14 @@ public final class Shell {
         if case .failed(let c) = e.setHalfPunct(halfPunct) {
             Log.shell.error("shanjie_engine_set_half_punct failed, code \(c)")
         }
+        // And rule 1m's Ctrl keys (docs/spec/keys-and-composition.md §4.1.1), every time: the core's default is off.
+        if case .failed(let c) = e.setCtrlPunct(ctrlPunctOn) {
+            Log.shell.error("shanjie_engine_set_ctrl_punct failed, code \(c)")
+        }
+        // And the Space preference (§4.1.4), every time: the core's default is the rules as they are.
+        if case .failed(let c) = e.setSpaceBehavior(spaceBehavior) {
+            Log.shell.error("shanjie_engine_set_space_behavior failed, code \(c)")
+        }
         // A rebuilt engine starts with the core's default (off since S7c-2c), and load_tinylm leaves the switch alone: the shell's
         // own value is sent every time, so the core's default never decides.
         rerankSent.append(rerankOn)
@@ -2106,8 +2200,141 @@ public final class Shell {
             learningOpenFailed = code != 0
             if code != 0 { Log.shell.error("shanjie_engine_learning_open failed, code \(code)") }
         }
+        // The Double Pinyin scheme (docs/spec/keys-and-composition.md §2.3): only a layout 2 engine gets it, and only the custom scheme reads the
+        // disk, so a pack swap of a built-in scheme or of another layout does no file I/O here.
+        if mode == .flypy { applyStoredShuangpin(to: e) }
         engine = e
     }
+
+    /// A new layout 2 engine starts with Microsoft; GB is sent, the custom file is loaded and sent. A custom file that is missing or refused
+    /// falls back to Microsoft, sent explicitly, in memory only (the caller posts the change: `installIfReady`, `selectLayout`; nothing in `init`).
+    private func applyStoredShuangpin(to e: CoreEngine) {
+        switch shuangpinScheme {
+        case .microsoft:
+            return
+        case .gb:
+            if case .failed(let c) = e.setShuangpinScheme(CoreEngine.shuangpinGB) {
+                Log.shell.error("shanjie_engine_set_shuangpin_scheme failed, code \(c)")
+            }
+        case .custom:
+            if let data = shuangpinFileStore?.load() {
+                switch e.setShuangpinCustom(data) {
+                case .ok:
+                    hasCustomShuangpin = true
+                    return
+                case .failed(let c):
+                    Log.shell.error("shanjie_engine_set_shuangpin_custom failed, code \(c)")
+                }
+            } else {
+                Log.shell.error("custom Double Pinyin scheme unavailable, using the default")
+            }
+            shuangpinScheme = .microsoft
+            hasCustomShuangpin = false
+            if case .failed(let c) = e.setShuangpinScheme(CoreEngine.shuangpinMicrosoft) {
+                Log.shell.error("shanjie_engine_set_shuangpin_scheme failed, code \(c)")
+            }
+        }
+    }
+
+    // MARK: the Double Pinyin scheme (docs/spec/macos-shell.md §9.3)
+
+    /// The settings window's 雙拼方案: stored, and sent to the current engine when it is layout 2 (other layouts get it when layout 2 is built).
+    /// 自訂 loads the stored file; a missing or refused one falls back to Microsoft (in memory, explicitly sent) and the choice is not stored.
+    func applyShuangpinScheme(_ s: ShuangpinScheme) {
+        defer { changed() }
+        let live = mode == .flypy ? engine : nil
+        switch s {
+        case .microsoft, .gb:
+            shuangpinScheme = s
+            shuangpinStore.shuangpinScheme = s.rawValue
+            if let live { finishShuangpinSwitch(live.setShuangpinScheme(s == .gb ? CoreEngine.shuangpinGB : CoreEngine.shuangpinMicrosoft)) }
+        case .custom:
+            var took = false
+            if let data = shuangpinFileStore?.load() {
+                took = live.map { finishShuangpinSwitch($0.setShuangpinCustom(data)) } ?? (CoreEngine.validateShuangpin(data) == 0)
+            }
+            if took {
+                shuangpinScheme = .custom
+                hasCustomShuangpin = true
+                shuangpinStore.shuangpinScheme = s.rawValue
+            } else {
+                Log.shell.error("custom Double Pinyin scheme unavailable, using the default")
+                shuangpinFallback()
+            }
+        }
+    }
+
+    /// An imported scheme, read and validated off the main thread (`ShuangpinImporter`): saved atomically first, then sent to the live layout 2
+    /// engine, then the choice and the sanitized name are stored. `nil` on success.
+    func importShuangpinCustom(_ data: ShuangpinSchemeData, name: String) -> ShuangpinImportFailure? {
+        defer { changed() }
+        guard let fileStore = shuangpinFileStore, fileStore.save(data) else {
+            Log.shell.error("custom Double Pinyin scheme: saving failed")
+            return .save
+        }
+        if mode == .flypy, let engine, !finishShuangpinSwitch(engine.setShuangpinCustom(data)) {
+            _ = fileStore.delete()
+            shuangpinStore.shuangpinCustomName = nil
+            shuangpinStore.shuangpinScheme = nil
+            shuangpinFallback()
+            return .invalid
+        }
+        shuangpinStore.shuangpinCustomName = ShuangpinNameSanitizer.sanitize(name)
+        shuangpinStore.shuangpinScheme = ShuangpinScheme.custom.rawValue
+        shuangpinScheme = .custom
+        hasCustomShuangpin = true
+        return nil
+    }
+
+    /// 恢復預設: the file (and a stale temporary file) deleted, the name and the choice cleared, Microsoft sent. False when the delete failed.
+    func resetShuangpinScheme() -> Bool {
+        defer { changed() }
+        let deleted = shuangpinFileStore?.delete() ?? true
+        if !deleted { Log.shell.error("custom Double Pinyin scheme: deleting failed") }
+        shuangpinStore.shuangpinCustomName = nil
+        shuangpinStore.shuangpinScheme = nil
+        shuangpinFallback()
+        hasCustomShuangpin = !deleted && shuangpinFileStore?.load() != nil
+        return deleted
+    }
+
+    /// Microsoft, in memory, sent to a live layout 2 engine.
+    private func shuangpinFallback() {
+        shuangpinScheme = .microsoft
+        hasCustomShuangpin = false
+        if mode == .flypy, let engine { finishShuangpinSwitch(engine.setShuangpinScheme(CoreEngine.shuangpinMicrosoft)) }
+    }
+
+    /// A live switch's result. 0: the core cleared the composition and made its jobs stale, so the waiting rerank and prediction jobs go (one running
+    /// gets 5 from the core) and the cleared snapshot is shown by the owner (or the panel hidden). 2: refused, state unchanged, nothing reset.
+    /// Anything else (4: the engine reset itself): handled like a failed key. Returns whether the switch took.
+    @discardableResult
+    private func finishShuangpinSwitch(_ r: CoreResult) -> Bool {
+        if case .failed(let c) = r, c == 2 {
+            Log.shell.error("Double Pinyin scheme refused, code \(c)")
+            return false
+        }
+#if SHANJIE_TIMING
+        if let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 4) }
+#endif
+        rerankPending = nil
+        dropPredJobs()
+        switch r {
+        case .ok(let o):
+            if let o2 = owner { o2.applyShuangpinOutput(o) } else {
+                hideCandidates()
+                composing = false
+            }
+            return true
+        case .failed(let c):
+            if let o2 = owner { o2.failShuangpin(c) } else { dropOnFailure(r) }
+            return false
+        }
+    }
+
+    /// Test hooks: whether a rerank job waits for the runner, and whether a prediction job is queued behind the running one.
+    var hasPendingRerank: Bool { rerankPending != nil }
+    var hasQueuedPred: Bool { predQueued != nil }
 
     // MARK: pack switches (docs/spec/macos-shell.md §2.1, docs/spec/lexicon-and-packs.md §4.1–§4.3)
 
@@ -2297,15 +2524,15 @@ public final class Session {
     /// Returns whether the key was consumed. `event` is nil when IMK passes nil.
     public func handle(_ event: NSEvent?) -> Bool {
         shell.flagsHandle(event)  // docs/spec/macos-shell.md §13.1: counted before anything can return, with no engine and with the Shift toggle off too
+        guard shell.engine != nil else { return false }
         if let event, event.type == .keyDown, event.keyCode == UInt16(kVK_ANSI_G),
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.control, .command] {
+           event.modifierFlags.intersection([.control, .command, .option, .shift]) == [.control, .command] {
             if !event.isARepeat {
                 perform(.toggleSimplifiedOutput)
                 showCaretHint(shell.simplifiedOutputOn ? "簡體中文輸出：開" : "簡體中文輸出：關")
             }
             return true
         }
-        guard shell.engine != nil else { return false }
         if let event, event.type == .flagsChanged { return handleFlags(event) }
         guard event == nil || event?.type == .keyDown else { return false }
         // docs/spec/english-mixed.md §10.3: the key is handled as usual first; the window (when armed) shows after it.
@@ -2357,15 +2584,18 @@ public final class Session {
             return send(ShanjieKey(kind: kind, ch: 0, modifiers: 0))
         }
         guard let event,
-              let key = (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags)
+              let key = (KeyMap.keypadChars[event.keyCode] != nil
+                  ? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags)
+                  : (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
         else {
             // nil, or a key outside the tables: never sent to the core.
             if shell.composing { finish(mode: 0) }
             return false
         }
         // docs/spec/keys-and-composition.md §7.3: after claim/applyProfile/syncAscii (a profile change would stale the job), right before
-        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise) reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
-        if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter) {
+        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.4)
+        // reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
+        if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter || spaceCommits(key)) {
             shell.waitForRerank(session: self)
         }
         return send(key)
@@ -2624,7 +2854,7 @@ public final class Session {
         }
     }
 
-    /// The settings window's 重打同一個位置算英文 choice: the snapshot is shown, if this session owns the composition.
+    /// The settings window's 重複打同一個位置算英文 choice: the snapshot is shown, if this session owns the composition.
     func applyEnglishOverwrite(_ on: Bool) {
         switch shell.setEnglishOverwrite(on) {
         case .ok(let o)? where shell.owner === self: apply(o)
@@ -2705,6 +2935,16 @@ public final class Session {
     /// 部分符號使用半形: nothing shown changes, so only a failure is handled.
     func applyHalfPunct(_ on: Bool) {
         if case .failed(let c)? = shell.setHalfPunct(on) { _ = fail(c) }
+    }
+
+    /// 用 Ctrl 打全形標點: nothing shown changes, so only a failure is handled.
+    func applyCtrlPunct(_ on: Bool) {
+        if case .failed(let c)? = shell.setCtrlPunct(on) { _ = fail(c) }
+    }
+
+    /// 空白鍵: nothing shown changes, so only a failure is handled.
+    func applySpaceBehavior(_ b: SpaceBehavior) {
+        if case .failed(let c)? = shell.setSpaceBehavior(b) { _ = fail(c) }
     }
 
     func applyHalfPunctMask(_ mask: UInt32) {
@@ -2819,6 +3059,14 @@ public final class Session {
         }
     }
 
+    /// docs/spec/keys-and-composition.md §4.1.4: whether this key is the Space that commits under 空白鍵's commit mode: unmodified, the cursor at the
+    /// end of a composition with no unfinished syllable (Space there is the first tone, which must not wait). An open window is `waitForRerank`'s own check.
+    func spaceCommits(_ key: ShanjieKey) -> Bool {
+        guard key.kind == KeyMap.space, key.modifiers == 0, shell.spaceBehavior == .commit, shell.composing,
+              shell.composingCursor == shell.composingLength else { return false }
+        return (shell.engine?.unfinishedSpan()?.length ?? 0) == 0
+    }
+
     /// The single place a key reaches the core.
     func send(_ key: ShanjieKey) -> Bool {
 #if SHANJIE_TIMING
@@ -2832,8 +3080,9 @@ public final class Session {
         self.bundle = bundle
         let paused = applyLearningGate(engine, bundle: bundle)
         // docs/spec/keys-and-composition.md §9.2: once per composition, before the key that may start it and so before its
-        // first setMarkedText. Only a character key without Control, Option, Command or Caps Lock
-        // can start one, so pass-through keys outside a composition never read the client.
+        // first setMarkedText. Only a character key without Control, Option, Command or Caps Lock reads the client here, so
+        // pass-through keys outside a composition never read it. The modified keys that can also start a composition (Ctrl+\, rule
+        // 1o's Option keys and, with set_ctrl_punct, rule 1m's Control keys) start it without a left context.
         // docs/spec/english-mixed.md §9: p starts as unknown for every key that may start a composition, modifiers or not, and is
         // taken from the same read.
         if !shell.composing {
@@ -2885,6 +3134,7 @@ public final class Session {
 #endif
         let seq = seq ?? shell.predLog.seq
         shell.composingCursor = Int(o.cursorUTF16)
+        shell.composingLength = o.preedit.utf16.count
         if !o.commit.isEmpty {
             insertCommit(o.commit, addSpacing: shell.spacingOn)
         }
@@ -3004,4 +3254,11 @@ public final class Session {
     /// docs/spec/macos-shell.md §4: the marked text this session last sent to its client (nil after clearing it).
     private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int }
     private var sentMarked: Marked?
+}
+
+extension Session {
+    /// The cleared snapshot of a Double Pinyin scheme switch (docs/spec/macos-shell.md §9.3): shown like any output, so the marked text goes.
+    func applyShuangpinOutput(_ o: CoreOutput) { apply(o) }
+    /// A failed scheme switch (4: the engine has reset itself): handled like a failed key.
+    func failShuangpin(_ code: Int32) { _ = fail(code) }
 }

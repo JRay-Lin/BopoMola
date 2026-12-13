@@ -17,6 +17,15 @@ typedef struct BopomolaClient BopomolaClient;
 typedef struct BopomolaCtx BopomolaCtx;
 typedef struct BopomolaOut BopomolaOut;
 
+/* Quick settings exposed in fcitx5's Configuration page (LINUX-W2-CLEAR-FCITX §3.2):
+ * key_scheme: 0 Mac / 1 Microsoft / 2 Chewing; booleans: 0 off / 1 on. */
+typedef struct BopomolaQuickSettings {
+    uint32_t key_scheme;
+    uint32_t prediction;
+    uint32_t rerank;
+    uint32_t candidate_vertical;
+} BopomolaQuickSettings;
+
 /* Flags returned by key, pick, tick and update (addon.rs). */
 #define BOPOMOLA_EAT 1u   /* the key is the engine's: filterAndAccept */
 #define BOPOMOLA_APPLY 2u /* *out is set: commit it, then show its preedit and candidates */
@@ -42,6 +51,9 @@ void bopomola_focus_in(BopomolaClient *client, BopomolaCtx *ctx, const uint8_t *
 void bopomola_release(BopomolaClient *client, BopomolaCtx *ctx);
 bool bopomola_ascii(const BopomolaCtx *ctx);
 bool bopomola_reap(BopomolaClient *client);
+bool bopomola_settings_read(BopomolaClient *client, BopomolaQuickSettings *out);
+bool bopomola_settings_apply_async(BopomolaClient *client, const BopomolaQuickSettings *prev,
+                                   const BopomolaQuickSettings *next);
 
 void bopomola_out_free(BopomolaOut *out);
 void bopomola_out_commit(const BopomolaOut *out, const uint8_t **ptr, size_t *len);

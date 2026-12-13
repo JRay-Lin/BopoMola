@@ -19,9 +19,9 @@
 //!   (pixel cache holds bytes only, zero GDI handles at rest); `MenuGuard` / `HwndGuard` destroy transient popup
 //!   `HMENU` / `HWND` handles on every exit path; `LangBarButton` tracks `dll::OBJECTS`;
 //!   `detach()` breaks the back-reference to `TextService`, clears sinks, and drops cached pixels.
-//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 5 fixed pack names).
+//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 7 fixed pack names).
 
-use shanjie_win_proto::settings::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PACK_QUOTES};
+use shanjie_win_proto::settings::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 #[cfg(test)]
 use shanjie_win_proto::APP_CHAT_FORMAL;
 use shanjie_win_proto::{
@@ -185,14 +185,16 @@ pub enum MenuEntry {
     },
 }
 
-/// Fixed display order of the 5 word packs for Item 9 (WIN-W12 §1.2):
-/// `動漫與遊戲詞`, `經典台詞`, `資訊與 AI 詞`, `美妝與保養詞`, `迷因與實況用語`.
-pub const PACK_MENU_ORDER: [(u8, &str); 5] = [
+/// Fixed display order of the 7 word packs for Item 9 (WIN-W12 §1.2), matching macOS `Learning.swift`:
+/// `動漫與遊戲詞`, `經典台詞`, `資訊與 AI 詞`, `美妝與保養詞`, `迷因與實況用語`, `醫學與藥品詞`, `法律與法規詞`.
+pub const PACK_MENU_ORDER: [(u8, &str); 7] = [
     (PACK_ACG as u8, "動漫與遊戲詞"),
     (PACK_QUOTES as u8, "經典台詞"),
     (PACK_IT as u8, "資訊與 AI 詞"),
     (PACK_BEAUTY as u8, "美妝與保養詞"),
     (PACK_MEME as u8, "迷因與實況用語"),
+    (PACK_MEDICAL as u8, "醫學與藥品詞"),
+    (PACK_LEGAL as u8, "法律與法規詞"),
 ];
 
 /// Builds the exact ordered native TSF right-click menu entries from `ClientConfig` and `MenuInputs` (WIN-W12 §1.2).
@@ -233,10 +235,10 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         enabled: act,
     });
 
-    // 3b. 小鶴雙拼
+    // 3b. 雙拼 (layout 2; the scheme itself is chosen in the settings app, SHUANGPIN-SCHEME-2)
     items.push(MenuEntry::Item {
         id: MenuCmd::LayoutFlypy.id(),
-        label: "小鶴雙拼".to_owned(),
+        label: "雙拼".to_owned(),
         checked: cfg.layout == 2,
         enabled: act,
     });
@@ -273,12 +275,12 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         enabled: act && cfg.prediction && !matches!(cfg.layout, 2 | 3),
     });
 
-    // 7. 中英混打（實驗） (enabled only in Standard layout, preserving checkmark)
+    // 7. 中英混打（實驗） (enabled in Standard and Flypy layouts, preserving checkmark)
     items.push(MenuEntry::Item {
         id: MenuCmd::ToggleEnglish.id(),
         label: "中英混打（實驗）".to_owned(),
         checked: cfg.english,
-        enabled: act && cfg.layout == 0,
+        enabled: act && matches!(cfg.layout, 0 | 2),
     });
 
     // 8. 語意校正 (grayed out when !demote_sensitive || rerank_levels_mask == 0, preserving checkmark)
@@ -289,8 +291,8 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         enabled: act && cfg.demote_sensitive && cfg.rerank_levels_mask != 0,
     });
 
-    // 9. 已開啟的詞包 block (only when loaded_packs_mask != 0)
-    if cfg.loaded_packs_mask != 0 {
+    // 9. 已開啟的詞包 block (only when at least one menu-listed pack bit is loaded)
+    if PACK_MENU_ORDER.iter().any(|&(bit, _)| (cfg.loaded_packs_mask & bit) != 0) {
         items.push(MenuEntry::Separator);
         items.push(MenuEntry::Item {
             id: ID_HEADER_LOADED_PACKS,
@@ -1698,7 +1700,7 @@ mod win_impl {
                 learning_status_flags: LEARNING_STATUS_UNAVAILABLE,
                 demote_sensitive: true,
                 rerank: true,
-                loaded_packs_mask: 0x1F,
+                loaded_packs_mask: 0x7F,
                 app_chat_state: APP_CHAT_CHAT,
                 update_avail: (2, 1, 0),
                 candidate_size: 0,
@@ -1851,7 +1853,7 @@ mod tests {
             assert_eq!(MenuCmd::from_id(id), Some(expected));
             assert_eq!(expected.id(), id);
         }
-        for ignored in [0u32, 1, 100, 114, 201, 202, 203, 210, 214, u32::MAX] {
+        for ignored in [0u32, 1, 100, 114, 201, 202, 203, 210, 214, 215, 216, u32::MAX] {
             assert_eq!(MenuCmd::from_id(ignored), None, "id {ignored} must be ignored");
         }
     }
@@ -1859,7 +1861,7 @@ mod tests {
     #[test]
     fn menu_spec_full_15_items_order_labels_packs_and_rules() {
         let mut cfg = base_cfg();
-        cfg.loaded_packs_mask = 0x1F; // all 5 packs loaded
+        cfg.loaded_packs_mask = 0x7F; // all 7 packs loaded
         cfg.app_chat_state = APP_CHAT_CHAT;
         cfg.update_avail = (1, 2, 3);
         cfg.learning_status_flags = LEARNING_STATUS_UNAVAILABLE;
@@ -1882,7 +1884,7 @@ mod tests {
                 "學習已暫停（安全輸入）",
                 "標準鍵盤",
                 "倚天鍵盤",
-                "小鶴雙拼",
+                "雙拼",
                 "漢語拼音",
                 "避免把敏感字詞排在前面",
                 "即時預測",
@@ -1896,6 +1898,8 @@ mod tests {
                 "資訊與 AI 詞",
                 "美妝與保養詞",
                 "迷因與實況用語",
+                "醫學與藥品詞",
+                "法律與法規詞",
                 "---",
                 "這個 App 用聊天設定",
                 "有新版本 1.2.3，按此更新…",
@@ -1904,6 +1908,8 @@ mod tests {
                 "選字記憶無法存檔",
             ]
         );
+        assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 215, label, checked: false, enabled: false } if label == "醫學與藥品詞")));
+        assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 216, label, checked: false, enabled: false } if label == "法律與法規詞")));
     }
 
     #[test]
@@ -1963,10 +1969,10 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(find_flypy("小鶴雙拼"), Some((true, true)));
+        assert_eq!(find_flypy("雙拼"), Some((true, true)));
         assert_eq!(find_flypy("漢語拼音"), Some((false, true)));
         assert_eq!(find_flypy("可省略韻母"), Some((true, false)), "abbreviation preserves checkmark while grayed in Flypy");
-        assert_eq!(find_flypy("中英混打（實驗）"), Some((true, false)), "english preserves checkmark while grayed in Flypy");
+        assert_eq!(find_flypy("中英混打（實驗）"), Some((true, true)), "english enabled in Flypy");
 
         let mut cfg_pinyin = base_cfg();
         cfg_pinyin.layout = 3;
@@ -1980,7 +1986,7 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(find_pinyin("小鶴雙拼"), Some((false, true)));
+        assert_eq!(find_pinyin("雙拼"), Some((false, true)));
         assert_eq!(find_pinyin("漢語拼音"), Some((true, true)));
         assert_eq!(find_pinyin("可省略韻母"), Some((true, false)), "abbreviation preserves checkmark while grayed in Pinyin");
         assert_eq!(find_pinyin("中英混打（實驗）"), Some((true, false)), "english preserves checkmark while grayed in Pinyin");
@@ -2064,5 +2070,16 @@ mod tests {
             assert!(m.radius > 0.0 && m.radius < inner * 0.5, "corner radius fits cleanly at size={size}");
             assert!(m.nudge_y < 0.0 && m.nudge_y.abs() < s * 0.1, "optical nudge stays subtle at size={size}");
         }
+    }
+
+    #[test]
+    fn menu_omits_packs_header_when_only_unlisted_pack_bits_set() {
+        let mut cfg = base_cfg();
+        cfg.loaded_packs_mask = 0x80; // bit 7 only (unlisted in 7-pack menu)
+        let entries = build_menu_spec(&cfg, default_inputs());
+        assert!(
+            !entries.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ID_HEADER_LOADED_PACKS)),
+            "must not render an empty 已開啟的詞包 header when no listed pack bit is set"
+        );
     }
 }

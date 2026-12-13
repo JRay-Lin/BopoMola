@@ -2,7 +2,7 @@
 # Build the input method bundle (docs/spec/macos-shell.md §1, §1.2, docs/spec/install-and-update.md §2.3, §2.1, §2.6, §6.1, §2.2–§2.4): the Rust
 # core, the Swift shell, the bundle with its data, model and licenses, Sparkle.framework (no XPC services) and the standalone
 # updater 善解更新.app in Contents/Helpers (docs/spec/install-and-update.md §4), then an ad-hoc signature (without the
-# hardened runtime, see the signing step) with the three App Sandbox entitlements on the input method only. Used locally and in CI;
+# hardened runtime, see the signing step) with the four App Sandbox entitlements on the input method only. Used locally and in CI;
 # it never touches a keychain, installs or launches the app. Developer ID signing happens only in
 # .github/workflows/release.yml, which signs the app with its own literal copy of the same entitlements.
 #
@@ -70,16 +70,16 @@ shasum -a 256 -c data/kn.sjkn.sha256 >/dev/null \
 shasum -a 256 -c data/tinylm.sjtl.sha256 >/dev/null \
   || fail "data/lm/tinylm.sjtl does not match data/tinylm.sjtl.sha256; download sj-sr-10-31m (會意 SJ-SR-10-31M) again"
 # The trigram table of the formal profile (docs/spec/decoder.md §3.4): bound to the bigram model's hash; the core loads it from beside the model.
-[ -f data/lm/trigram.sjt3 ] || fail "data/lm/trigram.sjt3 is missing (the trigram table of the formal profile). Download the sj-cx-2-7.7m release asset:
-  gh release download sj-cx-2-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D data/lm"
+[ -f data/lm/trigram.sjt3 ] || fail "data/lm/trigram.sjt3 is missing (the trigram table of the formal profile). Download the sj-cx-3-7.7m release asset:
+  gh release download sj-cx-3-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D data/lm"
 shasum -a 256 -c data/trigram.sjt3.sha256 >/dev/null \
-  || fail "data/lm/trigram.sjt3 does not match data/trigram.sjt3.sha256; download sj-cx-2-7.7m again"
+  || fail "data/lm/trigram.sjt3 does not match data/trigram.sjt3.sha256; download sj-cx-3-7.7m again"
 # The trigram table of the chat profile (docs/spec/decoder.md §3.6): bound to the same bigram.sjlm; the core loads it from beside the model too, and a
 # missing one would silently leave chat on the bigram.
-[ -f data/lm/trigram-chat.sjt3 ] || fail "data/lm/trigram-chat.sjt3 is missing (the trigram table of the chat profile, docs/spec/decoder.md §3.4). Download the sj-cx-2-950k release asset:
-  gh release download sj-cx-2-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D data/lm"
+[ -f data/lm/trigram-chat.sjt3 ] || fail "data/lm/trigram-chat.sjt3 is missing (the trigram table of the chat profile, docs/spec/decoder.md §3.4). Download the sj-cx-3-950k release asset:
+  gh release download sj-cx-3-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D data/lm"
 shasum -a 256 -c data/trigram-chat.sjt3.sha256 >/dev/null \
-  || fail "data/lm/trigram-chat.sjt3 does not match data/trigram-chat.sjt3.sha256; download sj-cx-2-950k again"
+  || fail "data/lm/trigram-chat.sjt3 does not match data/trigram-chat.sjt3.sha256; download sj-cx-3-950k again"
 # The colloquial table of the chat rerank (docs/spec/semantic-rerank.md §4.6) and the list that attributes the public sentences
 # its counts come from (docs/spec/semantic-rerank.md §4.7): both are assets of the data release sj-cl-2-69k, and both must match the hashes recorded in git.
 [ -f data/lm/colloquial.sjlm ] || fail "data/lm/colloquial.sjlm is missing (the colloquial table, 常談). Download the sj-cl-2-69k release assets:
@@ -383,8 +383,9 @@ PLIST
   plutil -lint "$RES/container-migration.plist" >/dev/null
 fi
 
-# docs/spec/install-and-update.md §2.3, §2.2, §3.6: exactly three entitlements, derived from BUNDLE_ID: the
-# sandbox, the network (the feed probe) and the IMK connection name (must equal InputMethodConnectionName above). Checked by
+# docs/spec/install-and-update.md §2.3, §2.2, §3.6: exactly four entitlements, derived from BUNDLE_ID: the
+# sandbox, the network (the feed probe), read-only access to the file the user picks in the open panel (the 雙拼 custom scheme
+# import, docs/spec/macos-shell.md §9.3) and the IMK connection name (must equal InputMethodConnectionName above). Checked by
 # scripts/check-entitlements.sh; release.yml signs with its own literals. The file stays next to the app
 # in $OUT_DIR (ignored by git).
 ENTITLEMENTS="$ROOT/$OUT_DIR/.entitlements-$BUNDLE_ID.plist"
@@ -395,6 +396,7 @@ cat > "$ENTITLEMENTS" <<PLIST
 <dict>
   <key>com.apple.security.app-sandbox</key><true/>
   <key>com.apple.security.network.client</key><true/>
+  <key>com.apple.security.files.user-selected.read-only</key><true/>
   <key>com.apple.security.temporary-exception.mach-register.global-name</key>
   <array>
     <string>${BUNDLE_ID}_Connection</string>

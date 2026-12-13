@@ -66,6 +66,10 @@ pub const ESC: u32 = 6;
 pub const DOWN: u32 = 10;
 pub const PAGE_DOWN: u32 = 15;
 
+/// SHUANGPIN-SCHEME-2: the custom scheme of `core/tests/c/abi_smoke.c` (`run_shuangpin_scheme`): `q` is the initial ㄅ and `q;` reads ㄅㄧㄥ, so
+/// its candidates hold 並; both built-in schemes read `q` as ㄑ.
+pub const CUSTOM_Q_JSON: &str = r#"{"format":"shanjie.shuangpin.v1","initials":{"n":"ㄋ","h":"ㄏ","q":"ㄅ"},"zero_starts":["o"],"pairs":{"ni":["ㄋㄧ"],"hk":["ㄏㄠ"],"q;":["ㄅㄧㄥ"]}}"#;
+
 pub fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).need("repository root")
 }
@@ -191,6 +195,19 @@ unsafe fn snap_of(o: *mut ShanjieOutput) -> Snap {
 /// is off unless `with` asks for it; then `settle` plays the host's take, run and apply in one call, on this thread.
 pub struct Direct(pub *mut ShanjieEngine);
 
+fn shared_base() -> &'static Mutex<engine::SharedHandle> {
+    static BASE: std::sync::OnceLock<Mutex<engine::SharedHandle>> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let s = shanjie_win_proto::settings::Settings::default();
+        let raw = engine::load_with_settings(repo_root(), &s).need("the engine loads from data/ (scripts/fetch-models.sh)");
+        // SAFETY: `raw` is a live loaded engine handle owned exclusively on this initializing thread.
+        let sh = unsafe { engine::share(raw) }.need("shanjie_engine_share succeeds on loaded engine");
+        // SAFETY: uniquely owned temporary base engine, freed once after sharing its immutable tables.
+        unsafe { core_ffi::shanjie_engine_free(raw) };
+        Mutex::new(sh)
+    })
+}
+
 impl Direct {
     /// Key scheme 0, named: the tests that use it were written for the current rules. No rerank: every answer is the n-gram's.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -204,12 +221,19 @@ impl Direct {
     }
 
     pub fn with(scheme: u32, rerank: bool) -> Direct {
-        Direct(engine::load(repo_root(), scheme, rerank).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+        let s = shanjie_win_proto::settings::Settings {
+            key_scheme: (scheme as u8).min(2),
+            rerank,
+            prediction: false,
+            ..shanjie_win_proto::settings::Settings::default()
+        };
+        Direct::with_settings(&s)
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn with_settings(settings: &shanjie_win_proto::settings::Settings) -> Direct {
-        Direct(engine::load_with_settings(repo_root(), settings).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+        let g = shared_base().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = engine::rebuild_from_shared(&g, repo_root(), settings).need("the engine rebuilds from shared tables");
+        Direct(b.into_raw())
     }
 
     #[allow(dead_code)]
@@ -220,7 +244,7 @@ impl Direct {
         s.demote_sensitive = true;
         s.rerank_level = 1;
         s.prediction = true;
-        Direct(engine::load_with_settings(repo_root(), &s).need("the engine loads from data/ (scripts/fetch-models.sh)"))
+        Direct::with_settings(&s)
     }
 
     pub fn key(&self, k: Key) -> Snap {

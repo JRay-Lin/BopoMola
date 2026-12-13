@@ -19,6 +19,15 @@ pub const VAL_HALF_PUNCT: &str = "HalfPunct";
 pub const VAL_HALF_PUNCT_MASK: &str = "HalfPunctMask";
 pub const VAL_PROFILE_MODE: &str = "ProfileMode";
 pub const SUBKEY_APP_PROFILES: &str = "AppProfiles";
+/// Double Pinyin scheme (SHUANGPIN-SCHEME-2): `0` Microsoft (default), `1` GB/T 34947-2017, `2` the imported custom scheme.
+pub const VAL_SHUANGPIN_SCHEME: &str = "ShuangpinScheme";
+/// Monotonic generation of the imported custom scheme (`u32`, default `0`): bumped by every successful import so the host re-reads the file.
+pub const VAL_SHUANGPIN_CUSTOM_GEN: &str = "ShuangpinCustomGen";
+/// `REG_SZ` display name (sanitized basename) of the imported custom scheme. Read and written ONLY by `shanjie-settings.exe`: never part of
+/// `Settings`, `ClientConfig`, the host, the text service, or any log (R2).
+pub const VAL_SHUANGPIN_CUSTOM_NAME: &str = "ShuangpinCustomName";
+/// Highest valid `ShuangpinScheme` (`2` = custom).
+pub const SHUANGPIN_SCHEME_MAX: u8 = 2;
 
 // Candidates page
 pub const VAL_CANDIDATE_FORWARD: &str = "CandidateForward";
@@ -29,6 +38,7 @@ pub const VAL_ENGLISH: &str = "English";
 pub const VAL_ENGLISH_REVERSAL_GUARD: &str = "EnglishReversalGuard";
 pub const VAL_ENGLISH_KEY_ORDER: &str = "EnglishKeyOrder";
 pub const VAL_ENGLISH_OVERWRITE: &str = "EnglishOverwrite";
+pub const VAL_ENGLISH_RAW_PREEDIT: &str = "EnglishRawPreedit";
 pub const VAL_SHIFT_TOGGLE: &str = "ShiftToggle";
 pub const VAL_SHIFT_SIDE: &str = "ShiftSide";
 pub const VAL_CJK_SPACING: &str = "CjkSpacing";
@@ -42,6 +52,8 @@ pub const VAL_PACK_QUOTES: &str = "PackQuotes";
 pub const VAL_PACK_IT: &str = "PackIt";
 pub const VAL_PACK_MEME: &str = "PackMeme";
 pub const VAL_PACK_BEAUTY: &str = "PackBeauty";
+pub const VAL_PACK_MEDICAL: &str = "PackMedical";
+pub const VAL_PACK_LEGAL: &str = "PackLegal";
 
 // Fuzzy input (Candidates page)
 pub const VAL_FUZZY_FLAGS: &str = "FuzzyFlags";
@@ -79,7 +91,9 @@ pub const PACK_QUOTES: u32 = 2;
 pub const PACK_IT: u32 = 4;
 pub const PACK_MEME: u32 = 8;
 pub const PACK_BEAUTY: u32 = 16;
-/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expands this to `0x1F`.
+pub const PACK_MEDICAL: u32 = 32;
+pub const PACK_LEGAL: u32 = 64;
+/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expanded this to `0x1F`; v1.2.0 expands to `0x7F` (7 packs).
 pub const W1_PACKS_MASK: u32 = PACK_ACG | PACK_IT;
 
 /// Maximum number of `AppProfiles` entries loaded from HKCU.
@@ -139,6 +153,10 @@ pub struct Settings {
     pub profile_mode: u8,
     /// Per-app profile overrides (`lowercase exe basename` -> `0` chat / `1` formal), capped at 256 entries.
     pub app_profiles: BTreeMap<String, u8>,
+    /// Double Pinyin scheme `0` Microsoft / `1` GB / `2` custom (default 0; an out-of-range DWORD loads as 0). Not in `ClientConfig`.
+    pub shuangpin_scheme: u8,
+    /// Generation of the imported custom scheme (default 0). Not in `ClientConfig`.
+    pub shuangpin_custom_gen: u32,
 
     // Candidates
     pub candidate_forward: bool,
@@ -149,6 +167,7 @@ pub struct Settings {
     pub english_reversal_guard: bool,
     pub english_key_order: bool,
     pub english_overwrite: bool,
+    pub english_raw_preedit: bool,
     pub shift_toggle: bool,
     /// 0 both / 1 right / 2 left (default 0).
     pub shift_side: u8,
@@ -164,6 +183,8 @@ pub struct Settings {
     pub pack_it: bool,
     pub pack_meme: bool,
     pub pack_beauty: bool,
+    pub pack_medical: bool,
+    pub pack_legal: bool,
 
     // Fuzzy input
     /// 6-bit mask `0..=63` (default 0).
@@ -190,6 +211,8 @@ impl Default for Settings {
             half_punct_mask: HALF_PUNCT_DEFAULT_MASK,
             profile_mode: 0,
             app_profiles: BTreeMap::new(),
+            shuangpin_scheme: 0,
+            shuangpin_custom_gen: 0,
             candidate_forward: false,
             prediction: true,
             browser_first_syllable: false,
@@ -198,6 +221,7 @@ impl Default for Settings {
             english_reversal_guard: true,
             english_key_order: true,
             english_overwrite: false,
+            english_raw_preedit: false,
             shift_toggle: true,
             shift_side: 0,
             cjk_spacing: false,
@@ -209,6 +233,8 @@ impl Default for Settings {
             pack_it: true,
             pack_meme: true,
             pack_beauty: true,
+            pack_medical: false,
+            pack_legal: false,
             fuzzy_flags: 0,
             tone3_sandhi: true,
             candidate_vertical: true,
@@ -259,7 +285,60 @@ pub fn sanitize_app_profile_name(raw: &str) -> Option<String> {
     Some(raw.to_ascii_lowercase())
 }
 
+/// Most Unicode scalars kept in a custom Double Pinyin display name.
+pub const SHUANGPIN_NAME_MAX_CHARS: usize = 64;
+/// Most UTF-8 bytes kept in a custom Double Pinyin display name.
+pub const SHUANGPIN_NAME_MAX_BYTES: usize = 128;
+
+/// Characters a custom Double Pinyin display name never keeps: NUL and C0/C1 controls, DEL, BiDi controls, line and paragraph
+/// separators, zero-width characters, word joiners, BOM and Tag characters (SEC-06).
+fn is_hidden_name_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00..=0x1F | 0x7F | 0x80..=0x9F
+        | 0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        | 0x2028..=0x2029
+        | 0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF | 0xE0000..=0xE007F)
+}
+
+/// Display name of an imported custom Double Pinyin scheme from a file's basename (SHUANGPIN-SCHEME-2, SEC-06), in this order:
+/// 1. any `\`, `/` or `:` refuses the whole name (never split at `:`: no ADS suffix or path prefix survives);
+/// 2. hidden characters ([`is_hidden_name_char`]) are removed;
+/// 3. `trim()`; empty, `.` or `..` refuses;
+/// 4. cut at a scalar boundary to at most 64 scalars and 128 UTF-8 bytes;
+/// 5. `trim_end()`; empty, `.` or `..` refuses.
+pub fn sanitize_shuangpin_custom_name(raw_basename: &str) -> Option<String> {
+    if raw_basename.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let visible: String = raw_basename.chars().filter(|&c| !is_hidden_name_char(c)).collect();
+    let trimmed = visible.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    let mut out = String::new();
+    for c in trimmed.chars().take(SHUANGPIN_NAME_MAX_CHARS) {
+        if out.len() + c.len_utf8() > SHUANGPIN_NAME_MAX_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim_end();
+    (!out.is_empty() && out != "." && out != "..").then(|| out.to_owned())
+}
+
 impl Settings {
+    /// The built-in scheme a non-custom setting selects (`1` GB, anything else Microsoft): the fail-closed fallback when the custom
+    /// scheme cannot be read or loaded is always Microsoft (`0`).
+    pub fn shuangpin_builtin(&self) -> u32 {
+        u32::from(self.shuangpin_scheme == 1)
+    }
+
+    /// Whether the Double Pinyin scheme the engine must load changed: the scheme, or the custom file's generation while custom stays selected.
+    pub fn affects_shuangpin(&self, other: &Self) -> bool {
+        self.shuangpin_scheme != other.shuangpin_scheme
+            || (self.shuangpin_scheme == 2 && other.shuangpin_scheme == 2 && self.shuangpin_custom_gen != other.shuangpin_custom_gen)
+    }
+
     /// Parses and clamps all settings from a key-value lookup (missing / wrong-type values are `None`)
     /// and an iterator of raw `(value_name, dword)` pairs from `AppProfiles`.
     pub fn from_lookup<I>(get: impl Fn(&str) -> Option<u32>, raw_profiles: I) -> Self
@@ -286,6 +365,8 @@ impl Settings {
             half_punct_mask: clamp_half_punct_mask(get(VAL_HALF_PUNCT_MASK)),
             profile_mode: clamp_enum(get(VAL_PROFILE_MODE), 2, def.profile_mode),
             app_profiles,
+            shuangpin_scheme: clamp_enum(get(VAL_SHUANGPIN_SCHEME), SHUANGPIN_SCHEME_MAX, def.shuangpin_scheme),
+            shuangpin_custom_gen: get(VAL_SHUANGPIN_CUSTOM_GEN).unwrap_or(def.shuangpin_custom_gen),
             candidate_forward: clamp_bool(get(VAL_CANDIDATE_FORWARD), def.candidate_forward),
             prediction: clamp_bool(get(VAL_PREDICTION), def.prediction),
             browser_first_syllable: clamp_bool(get(VAL_BROWSER_FIRST_SYLLABLE), def.browser_first_syllable),
@@ -294,6 +375,7 @@ impl Settings {
             english_reversal_guard: clamp_bool(get(VAL_ENGLISH_REVERSAL_GUARD), def.english_reversal_guard),
             english_key_order: clamp_bool(get(VAL_ENGLISH_KEY_ORDER), def.english_key_order),
             english_overwrite: clamp_bool(get(VAL_ENGLISH_OVERWRITE), def.english_overwrite),
+            english_raw_preedit: clamp_bool(get(VAL_ENGLISH_RAW_PREEDIT), def.english_raw_preedit),
             shift_toggle: clamp_bool(get(VAL_SHIFT_TOGGLE), def.shift_toggle),
             shift_side: clamp_enum(get(VAL_SHIFT_SIDE), 2, def.shift_side),
             cjk_spacing: clamp_bool(get(VAL_CJK_SPACING), def.cjk_spacing),
@@ -305,6 +387,8 @@ impl Settings {
             pack_it: clamp_bool(get(VAL_PACK_IT), def.pack_it),
             pack_meme: clamp_bool(get(VAL_PACK_MEME), def.pack_meme),
             pack_beauty: clamp_bool(get(VAL_PACK_BEAUTY), def.pack_beauty),
+            pack_medical: clamp_bool(get(VAL_PACK_MEDICAL), def.pack_medical),
+            pack_legal: clamp_bool(get(VAL_PACK_LEGAL), def.pack_legal),
             fuzzy_flags: clamp_fuzzy_flags(get(VAL_FUZZY_FLAGS)),
             tone3_sandhi: clamp_bool(get(VAL_TONE3_SANDHI), def.tone3_sandhi),
             candidate_vertical: clamp_bool(get(VAL_CANDIDATE_VERTICAL), def.candidate_vertical),
@@ -313,13 +397,15 @@ impl Settings {
         }
     }
 
-    /// Full 5-bit pack mask (`SHANJIE_PACK_*`).
+    /// Full 7-bit pack mask (`SHANJIE_PACK_*`).
     pub fn packs_mask(&self) -> u32 {
         (u32::from(self.pack_acg) * PACK_ACG)
             | (u32::from(self.pack_quotes) * PACK_QUOTES)
             | (u32::from(self.pack_it) * PACK_IT)
             | (u32::from(self.pack_meme) * PACK_MEME)
             | (u32::from(self.pack_beauty) * PACK_BEAUTY)
+            | (u32::from(self.pack_medical) * PACK_MEDICAL)
+            | (u32::from(self.pack_legal) * PACK_LEGAL)
     }
 
     /// W1-active pack mask: restricted to the packs currently shipped in the MSI (`ACG | IT = 0x5`).
@@ -412,14 +498,16 @@ mod tests {
         assert!(s.english_reversal_guard);
         assert!(s.english_key_order);
         assert!(!s.english_overwrite);
+        assert!(!s.english_raw_preedit);
         assert!(s.shift_toggle);
         assert_eq!(s.shift_side, 0);
         assert!(!s.cjk_spacing);
         assert!(s.demote_sensitive);
         assert!(s.rerank);
         assert_eq!(s.rerank_level, 1);
-        assert!(s.pack_acg && !s.pack_quotes && s.pack_it && s.pack_meme && s.pack_beauty);
+        assert!(s.pack_acg && !s.pack_quotes && s.pack_it && s.pack_meme && s.pack_beauty && !s.pack_medical && !s.pack_legal);
         assert_eq!(s.packs_mask(), PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY);
+        assert_eq!(s.packs_mask(), 29);
         assert_eq!(s.w1_packs_mask(), 0x5);
         assert_eq!(s.fuzzy_flags, 0);
         assert!(s.tone3_sandhi);
@@ -627,6 +715,23 @@ mod tests {
     }
 
     #[test]
+    fn english_raw_preedit_parses_clamps_and_does_not_affect_client_config() {
+        let def = Settings::default();
+        assert!(!def.english_raw_preedit);
+        let s_none = Settings::from_lookup(|_| None, std::iter::empty());
+        assert!(!s_none.english_raw_preedit);
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_ENGLISH_RAW_PREEDIT, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.english_raw_preedit, want, "raw={raw}");
+            assert!(!s.affects_client_config(&def));
+            assert!(!s.affects_w1_engine_setter(&def));
+            assert!(!s.affects_w1_packs(&def));
+        }
+    }
+
+    #[test]
     fn candidate_size_parses_clamps_projects_and_affects_client_config() {
         let def = Settings::default();
         assert_eq!(def.candidate_size, 0);
@@ -652,5 +757,101 @@ mod tests {
         let mut oob = Settings::default();
         oob.candidate_size = 9;
         assert_eq!(oob.to_client_config(1, 0, 0).candidate_size, CANDIDATE_SIZE_MAX);
+    }
+
+    #[test]
+    fn medical_and_legal_packs_parse_clamp_and_mask() {
+        let def = Settings::default();
+        assert_eq!(def.packs_mask(), 29);
+
+        // Absent -> default false, mask 29.
+        let s_none = Settings::from_lookup(|_| None, std::iter::empty());
+        assert!(!s_none.pack_medical && !s_none.pack_legal);
+        assert_eq!(s_none.packs_mask(), 29);
+
+        // 0 -> false, 1 -> true, out-of-range (2, u32::MAX) -> default false via clamp_bool.
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_PACK_MEDICAL, raw);
+            m.insert(VAL_PACK_LEGAL, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.pack_medical, want, "medical raw={raw}");
+            assert_eq!(s.pack_legal, want, "legal raw={raw}");
+            let expected_mask = if want { 29 | PACK_MEDICAL | PACK_LEGAL } else { 29 };
+            assert_eq!(s.packs_mask(), expected_mask, "raw={raw}");
+        }
+
+        // All 7 packs enabled -> 0x7F (127).
+        let mut all = HashMap::new();
+        for key in [
+            VAL_PACK_ACG,
+            VAL_PACK_QUOTES,
+            VAL_PACK_IT,
+            VAL_PACK_MEME,
+            VAL_PACK_BEAUTY,
+            VAL_PACK_MEDICAL,
+            VAL_PACK_LEGAL,
+        ] {
+            all.insert(key, 1u32);
+        }
+        let s_all = Settings::from_lookup(|k| all.get(k).copied(), std::iter::empty());
+        assert!(s_all.pack_acg && s_all.pack_quotes && s_all.pack_it && s_all.pack_meme && s_all.pack_beauty && s_all.pack_medical && s_all.pack_legal);
+        assert_eq!(s_all.packs_mask(), 0x7F);
+        assert_eq!(s_all.packs_mask(), 127);
+    }
+
+    #[test]
+    fn shuangpin_scheme_and_gen_parse_clamp_and_stay_out_of_client_config() {
+        let def = Settings::default();
+        assert_eq!((def.shuangpin_scheme, def.shuangpin_custom_gen), (0, 0));
+        for (raw, want) in [(0u32, 0u8), (1, 1), (2, 2), (3, 0), (u32::MAX, 0)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SHUANGPIN_SCHEME, raw);
+            m.insert(VAL_SHUANGPIN_CUSTOM_GEN, 7);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.shuangpin_scheme, want, "raw={raw}");
+            assert_eq!(s.shuangpin_custom_gen, 7);
+            assert!(!s.affects_client_config(&def), "the scheme never reaches ClientConfig");
+            // Fail-closed built-in: only `1` selects GB; custom and anything else fall back to Microsoft.
+            assert_eq!(s.shuangpin_builtin(), u32::from(want == 1));
+        }
+        let mut a = Settings::default();
+        let mut b = Settings::default();
+        assert!(!a.affects_shuangpin(&b));
+        b.shuangpin_custom_gen = 5;
+        assert!(!a.affects_shuangpin(&b), "a generation change outside the custom scheme reloads nothing");
+        a.shuangpin_scheme = 2;
+        b.shuangpin_scheme = 2;
+        assert!(a.affects_shuangpin(&b), "a new custom file while custom stays selected reloads");
+        b.shuangpin_custom_gen = 0;
+        assert!(!a.affects_shuangpin(&b));
+        b.shuangpin_scheme = 1;
+        assert!(a.affects_shuangpin(&b));
+    }
+
+    #[test]
+    fn shuangpin_custom_name_sanitizer_follows_the_sec06_order() {
+        assert_eq!(sanitize_shuangpin_custom_name("微軟雙拼.json").as_deref(), Some("微軟雙拼.json"));
+        assert_eq!(sanitize_shuangpin_custom_name("  a b.yaml \t").as_deref(), Some("a b.yaml"));
+        // Separators refuse the whole name (no split at `:`, so no ADS or path survives).
+        for bad in ["a.json:stream", "C:\\a\\b.json", "a/b.json", "\\\\server\\share\\a.json", ":"] {
+            assert_eq!(sanitize_shuangpin_custom_name(bad), None, "{bad:?}");
+        }
+        // Hidden characters go first, then trim: what is left must not be empty, `.` or `..`.
+        for bad in ["\u{202E}..\u{202C}", "\u{200B}  ", "", " ", ".", "\u{FEFF}.", "\u{E0041}\u{2066}", "\u{0}\u{7F}\u{85}", "\u{2028}..\u{2029}"] {
+            assert_eq!(sanitize_shuangpin_custom_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(sanitize_shuangpin_custom_name("a\u{202E}b\u{200D}c\u{0}d\u{1F}e.json").as_deref(), Some("abcde.json"));
+        // 65 CJK characters: 3 bytes each, so the 128-byte cap stops at 42 (126 bytes).
+        let long: String = "雙".repeat(65);
+        let cut = sanitize_shuangpin_custom_name(&long).unwrap();
+        assert_eq!((cut.chars().count(), cut.len()), (42, 126));
+        // 65 ASCII characters: the 64-scalar cap.
+        assert_eq!(sanitize_shuangpin_custom_name(&"a".repeat(65)).unwrap().len(), 64);
+        // A cut that ends in spaces is trimmed again.
+        let spaced = format!("{}{}", "a".repeat(63), "  b");
+        assert_eq!(sanitize_shuangpin_custom_name(&spaced).as_deref(), Some("a".repeat(63).as_str()));
+        // Unpaired surrogates never reach the sanitizer: the caller converts strictly (`String::from_utf16`).
+        assert!(String::from_utf16(&[0x61, 0xD800, 0x62]).ok().and_then(|s| sanitize_shuangpin_custom_name(&s)).is_none());
     }
 }

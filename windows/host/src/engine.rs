@@ -24,8 +24,8 @@ use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
 use shanjie_win_proto::settings::{self, Settings};
 use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
-/// Full 5-pack mask enabled in W6 (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY`).
-pub const PACK_ALL: u32 = 0x1F;
+/// Full 7-pack mask (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL`).
+pub const PACK_ALL: u32 = 0x7F;
 const _: () = assert!(
     PACK_ALL
         == settings::PACK_ACG
@@ -33,11 +33,99 @@ const _: () = assert!(
             | settings::PACK_IT
             | settings::PACK_MEME
             | settings::PACK_BEAUTY
+            | settings::PACK_MEDICAL
+            | settings::PACK_LEGAL
 );
 
-/// Effective 5-pack mask from `Settings` (`0..=0x1F`, default `29` = ACG + IT + Meme + Beauty).
+/// Effective 7-pack mask from `Settings` (`0..=0x7F`, default `29` = ACG + IT + Meme + Beauty).
 pub fn active_packs_mask(settings: &Settings) -> u32 {
     settings.packs_mask() & PACK_ALL
+}
+
+/// The Double Pinyin scheme an engine must load (SHUANGPIN-SCHEME-2, SEC-02): a built-in id, or the bytes of the custom file read
+/// OUTSIDE `SHARED` (`load_shuangpin_payload`). R2: the bytes are never logged; this type does not derive `Debug`.
+pub enum ShuangpinPayload {
+    /// `0` Microsoft Double Pinyin, `1` GB/T 34947-2017.
+    Builtin(u32),
+    /// The custom scheme file as read (validated again by the core when applied).
+    Custom(Vec<u8>),
+}
+
+impl ShuangpinPayload {
+    /// The payload of `s` without reading any file: its built-in scheme (custom falls back to Microsoft). Used by the five
+    /// signature-stable entry points that tests and Linux call.
+    pub fn builtin_of(s: &Settings) -> Self {
+        Self::Builtin(s.shuangpin_builtin())
+    }
+}
+
+/// Reads the Double Pinyin payload for `s`. ALWAYS called outside `SHARED`: on Windows the custom scheme (`ShuangpinScheme = 2`) is read from
+/// `%LOCALAPPDATA%\<IDS.timing_dir>\shuangpin-custom.dat` through the hardened reader; a missing or rejected file fails closed to Microsoft.
+/// Off Windows (Linux shares this file) no file is read.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn load_shuangpin_payload(s: &Settings) -> ShuangpinPayload {
+    #[cfg(windows)]
+    {
+        if s.shuangpin_scheme == 2 {
+            return crate::shuangpin_io::read_custom_scheme().map_or(ShuangpinPayload::Builtin(0), ShuangpinPayload::Custom);
+        }
+    }
+    ShuangpinPayload::builtin_of(s)
+}
+
+/// Applies `payload` to one engine. A custom scheme the core refuses falls back to built-in Microsoft (fail-closed: no earlier scheme
+/// survives, nothing is logged). Returns `false` only when even the built-in switch failed.
+///
+/// # Safety
+/// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
+unsafe fn apply_shuangpin_payload_raw(e: *mut ShanjieEngine, payload: &ShuangpinPayload) -> bool {
+    // SAFETY: caller contract; `bytes` stays alive and unchanged for the call; snapshots are freed by `snap`.
+    unsafe {
+        match payload {
+            ShuangpinPayload::Builtin(id) => snap(|o| core_ffi::shanjie_engine_set_shuangpin_scheme(e, (*id).min(1), o)),
+            ShuangpinPayload::Custom(bytes) => {
+                snap(|o| core_ffi::shanjie_engine_set_shuangpin_custom(e, bytes.as_ptr(), bytes.len(), o))
+                    || snap(|o| core_ffi::shanjie_engine_set_shuangpin_scheme(e, 0, o))
+            }
+        }
+    }
+}
+
+/// [`apply_shuangpin_payload_raw`] for a freshly created engine, which already starts on built-in Microsoft (shanjie.h): skips that no-op
+/// switch so a layout 2 engine does not rebuild its first-key table twice.
+///
+/// # Safety
+/// `e` is a live, uniquely owned engine handle not yet installed.
+unsafe fn apply_fresh_shuangpin_raw(e: *mut ShanjieEngine, payload: &ShuangpinPayload) -> bool {
+    // ponytail: relies on the core's documented default (scheme 0 on a new engine); apply unconditionally if that default ever changes.
+    // SAFETY: caller contract.
+    matches!(payload, ShuangpinPayload::Builtin(0)) || unsafe { apply_shuangpin_payload_raw(e, payload) }
+}
+
+/// Under `SHARED`: puts `payload` on the live engine (and on the parked one when `pending` is set) and clears the composition bookkeeping.
+fn apply_shuangpin_locked(g: &mut Shared, payload: &ShuangpinPayload, pending: bool) {
+    if let Some(eng) = g.eng.as_ref() {
+        // SAFETY: live engine under `SHARED`.
+        let _ = unsafe { apply_shuangpin_payload_raw(eng.as_ptr(), payload) };
+    }
+    if pending {
+        if let Some(p) = g.pending_eng.as_ref() {
+            // SAFETY: live parked engine under `SHARED`.
+            let _ = unsafe { apply_shuangpin_payload_raw(p.eng.as_ptr(), payload) };
+        }
+    }
+    clear_after_shuangpin_switch(g);
+}
+
+/// Clears the owner's composition bookkeeping after a Double Pinyin scheme switch (the core cleared the composition and its jobs).
+fn clear_after_shuangpin_switch(g: &mut Shared) {
+    g.composing = false;
+    g.window = false;
+    g.selected_top = false;
+    g.snap = None;
+    drop(rr().discard());
+    RR_CHANGED.notify_all();
+    pred::discard();
 }
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
@@ -66,10 +154,10 @@ unsafe impl Send for EngineBox {}
 
 impl EngineBox {
     /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0..=3)
-    /// and loaded 5-pack mask (`0..=0x1F`).
+    /// and loaded 7-pack mask (`0..=0x7F`).
     ///
     /// # Safety
-    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0x1F`.
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0x7F`.
     pub unsafe fn from_raw_layout_packs(p: *mut ShanjieEngine, layout: u8, loaded_packs_mask: u8) -> Self {
         Self { ptr: p, layout: layout.min(3), loaded_packs_mask: loaded_packs_mask & shanjie_win_proto::LOADED_PACKS_MAX_MASK }
     }
@@ -102,6 +190,13 @@ impl EngineBox {
 
     pub fn loaded_packs_mask(&self) -> u8 {
         self.loaded_packs_mask
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_raw(mut self) -> *mut ShanjieEngine {
+        let p = self.ptr;
+        self.ptr = ptr::null_mut();
+        p
     }
 }
 
@@ -164,7 +259,7 @@ pub struct Shared {
     eng: Option<EngineBox>,
     /// Keyboard layout (`0`, `1`, `2`, or `3`) of the currently installed live `eng` (never reflects a parked `pending_eng`).
     live_layout: u8,
-    /// 5-bit pack mask actually loaded in the currently installed live `eng` (never reflects a parked `pending_eng`).
+    /// 7-bit pack mask actually loaded in the currently installed live `eng` (never reflects a parked `pending_eng`).
     live_packs_mask: u8,
     /// Validated newer release version from `HKCU\<IDS.settings_key>\Update`, or `(0, 0, 0)` when none (WIN-W12 S5).
     update_avail: (u16, u16, u16),
@@ -425,21 +520,27 @@ pub fn client_config_for(identity: Option<profile::AppIdentity>) -> ClientConfig
 }
 
 /// Applies an in-place single-field mutation to the live `Settings` without touching `SharedHandle` (WIN-W12 S7).
+/// `mutate` runs twice: once on a snapshot (only to start worker threads outside `SHARED`), then on the
+/// latest `g.settings` under the same lock that writes it back, so a field the watcher changed in between
+/// (e.g. `ShuangpinScheme`/`ShuangpinCustomGen`) is never overwritten by a stale copy.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn update_in_place_field(mutate: impl FnOnce(&mut Settings)) -> u64 {
-    let mut updated = {
+pub fn update_in_place_field(mutate: impl Fn(&mut Settings)) -> u64 {
+    let mut probe = {
         let g = lock_wait();
         g.settings.clone().unwrap_or_default()
     };
-    mutate(&mut updated);
-    if updated.rerank {
+    mutate(&mut probe);
+    if probe.rerank {
         ensure_rerank_thread();
     }
-    if updated.prediction {
+    if probe.prediction {
         pred::ensure_pred_thread();
     }
     let mut g = lock_wait();
     let old = g.settings.clone().unwrap_or_default();
+    let mut updated = old.clone();
+    // If the watcher turned rerank/prediction on in between, its own path already started that thread.
+    mutate(&mut updated);
     let setters_changed = affects_in_place_setter(&old, &updated);
     let flags = compute_learning_status_flags(&g);
     let mut next_cfg = updated.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
@@ -645,7 +746,7 @@ pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
     install_with_settings(e, &s);
 }
 
-/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0x1F`, `Layout`, or `chewing_lists`: the Windows
+/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0x7F`, `Layout`, or `chewing_lists`: the Windows
 /// punctuation table is installed only when the engine is built (`configure_engine_raw`), so a switch into or out of libchewing's
 /// lists takes a rebuild to match a fresh start; the registry clamps `KeyScheme` and `PunctLayout` to 1, so on Windows it never changes).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -659,12 +760,13 @@ pub(crate) fn chewing_lists(s: &Settings) -> bool {
     s.key_scheme >= 2 && s.punct_layout >= 2
 }
 
-/// Whether any W3-active English engine setter changed (`English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`).
+/// Whether any W3-active English engine setter changed (`English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`, `EnglishRawPreedit`).
 pub(crate) fn affects_w3_english_setter(old: &Settings, new: &Settings) -> bool {
     old.english != new.english
         || old.english_reversal_guard != new.english_reversal_guard
         || old.english_key_order != new.english_key_order
         || old.english_overwrite != new.english_overwrite
+        || old.english_raw_preedit != new.english_raw_preedit
 }
 
 /// Whether `a` and `b` differ in any in-place engine setter active in WIN-W1/W2/W3/W7/W8.
@@ -679,6 +781,7 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.punct_layout.min(2) != b.punct_layout.min(2)
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
         || affects_w3_english_setter(a, b)
+        || a.affects_shuangpin(b)
 }
 
 /// Whether any host-relevant setting (rebuild setting, in-place engine setters, `ClientConfig`, or diagnostics) changed.
@@ -698,7 +801,7 @@ unsafe fn reset_ascii_raw(e: *mut ShanjieEngine) {
 
 /// Applies all active in-place setters (`KeyScheme`, `CandidateForward`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
 /// `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`, `PunctLayout`, `HalfPunct`/`HalfPunctMask`,
-/// `English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`) to a single engine.
+/// `English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`, `EnglishRawPreedit`) to a single engine.
 ///
 /// # Safety
 /// `e` is a live engine handle, used exclusively on the calling thread or under `SHARED`.
@@ -721,6 +824,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
     let rev_guard = u32::from(s.english_reversal_guard);
     let key_order = u32::from(s.english_key_order);
     let overwrite = u32::from(s.english_overwrite);
+    let raw_preedit = u32::from(s.english_raw_preedit);
     // SAFETY: caller contract; snapshots returned by setters are freed immediately by `snap`.
     unsafe {
         snap(|o| core_ffi::shanjie_engine_set_demote(e, demote, o))
@@ -739,6 +843,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
             && snap(|o| core_ffi::shanjie_engine_set_english_reversal_guard(e, rev_guard, o))
             && snap(|o| core_ffi::shanjie_engine_set_english_key_order(e, key_order, o))
             && snap(|o| core_ffi::shanjie_engine_set_english_overwrite(e, overwrite, o))
+            && snap(|o| core_ffi::shanjie_engine_set_english_raw_preedit(e, raw_preedit, o))
     }
 }
 
@@ -903,6 +1008,9 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
         if old.english_overwrite != new.english_overwrite {
             let _ = snap(|o| core_ffi::shanjie_engine_set_english_overwrite(e, u32::from(new.english_overwrite), o));
         }
+        if old.english_raw_preedit != new.english_raw_preedit {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_english_raw_preedit(e, u32::from(new.english_raw_preedit), o));
+        }
     }
 }
 
@@ -913,7 +1021,15 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
 /// (while leaving per-document ASCII mode untouched; WIN-W12 §1.1).
 /// Invariant (b): `ClientConfig.layout` strictly preserves `g.live_layout` (never changes while `pending_eng` is parked).
 /// Increments `config_gen` only when `ClientConfig` (at `g.live_layout`) or active engine setters changed.
+// The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn apply_settings_in_place(new: &Settings) -> u64 {
+    apply_settings_in_place_with_payload(new, &ShuangpinPayload::builtin_of(new))
+}
+
+/// [`apply_settings_in_place`] with the Double Pinyin `payload` read outside `SHARED` (SHUANGPIN-SCHEME-2): when the scheme (or the custom
+/// file's generation) changed, `payload` goes onto `g.eng` and `g.pending_eng` inside `SHARED`, and the composition bookkeeping is cleared.
+pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &ShuangpinPayload) -> u64 {
     if new.rerank {
         ensure_rerank_thread();
     }
@@ -945,6 +1061,9 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
             // SAFETY: live parked engine under `SHARED`.
             unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, new) };
         }
+        if old.affects_shuangpin(new) {
+            apply_shuangpin_locked(&mut g, payload, true);
+        }
         // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
         next_cfg.learning_status_flags = compute_learning_status_flags(&g);
         if !new.rerank {
@@ -973,9 +1092,16 @@ pub fn apply_settings_in_place(new: &Settings) -> u64 {
 }
 
 /// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W6; WIN-W7 §1.1).
-/// Uses `settings.layout.min(3)` and full 5-pack mask (`active_packs_mask(settings) & 0x1F`), then applies all active settings
+/// Uses `settings.layout.min(3)` and full 7-pack mask (`active_packs_mask(settings) & 0x7F`), then applies all active settings
 /// and enables async prediction (`set_pred_async(1)`). Returns `None` on any failure without affecting the live engine.
+// The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Settings) -> Option<EngineBox> {
+    rebuild_from_shared_with_payload(shared, dir, settings, &ShuangpinPayload::builtin_of(settings))
+}
+
+/// [`rebuild_from_shared`] that also loads the Double Pinyin `payload` (read outside `SHARED`) onto the new engine.
+pub(crate) fn rebuild_from_shared_with_payload(shared: &SharedHandle, dir: &Path, settings: &Settings, payload: &ShuangpinPayload) -> Option<EngineBox> {
     let packs_dir = CString::new(dir.join("data").join("packs").to_str()?).ok()?;
     let packs = active_packs_mask(settings);
     let layout = settings.layout.min(3);
@@ -986,7 +1112,7 @@ pub fn rebuild_from_shared(shared: &SharedHandle, dir: &Path, settings: &Setting
         return None;
     }
     // SAFETY: uniquely owned fresh engine, not yet installed.
-    let ok = unsafe { configure_engine_raw(e, settings) };
+    let ok = unsafe { configure_engine_raw(e, settings) && apply_fresh_shuangpin_raw(e, payload) };
     if !ok {
         // SAFETY: failed fresh engine, freed once outside `SHARED`.
         unsafe { core_ffi::shanjie_engine_free(e) };
@@ -1025,7 +1151,16 @@ fn swap_engine_locked(g: &mut Shared, new_eng: EngineBox) -> Option<EngineBox> {
 /// - If `g.owner.is_some() && g.composing`, parks it in `g.pending_eng` (replacing any earlier parked engine)
 ///   while keeping `ClientConfig.layout` at `g.live_layout`, to be promoted via `promote_pending` -> `swap_engine_locked`.
 /// - Old engines (swapped-out `eng` or superseded `pending_eng`) are ALWAYS dropped AFTER releasing `SHARED`.
+// The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
+    install_rebuilt_with_payload(new_eng, settings, &ShuangpinPayload::builtin_of(settings))
+}
+
+/// [`install_rebuilt`] with the Double Pinyin `payload` read outside `SHARED`. `new_eng` already carries it (built by
+/// `rebuild_from_shared_with_payload`); when the engine is parked behind an active composition and the scheme changed, `payload`
+/// also goes onto the live `g.eng` so the new scheme takes effect at once.
+pub(crate) fn install_rebuilt_with_payload(new_eng: EngineBox, settings: &Settings, payload: &ShuangpinPayload) -> u64 {
     if settings.rerank {
         ensure_rerank_thread();
     }
@@ -1070,6 +1205,10 @@ pub fn install_rebuilt(new_eng: EngineBox, settings: &Settings) -> u64 {
                 if let Some(eng) = g.eng.as_ref() {
                     // SAFETY: live engine under `SHARED`.
                     unsafe { apply_changed_setters_raw(eng.as_ptr(), &old_settings, settings) };
+                }
+                if old_settings.affects_shuangpin(settings) {
+                    // The engine being parked already carries `payload`; any earlier parked engine is replaced below.
+                    apply_shuangpin_locked(&mut g, payload, false);
                 }
                 if !settings.rerank {
                     drop(rr().discard());
@@ -1201,10 +1340,17 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
 
 /// Loads the engine of `dir/data` using all active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
 /// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`,
-/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1F`, `English`, `EnglishReversalGuard`,
+/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x7F`, `English`, `EnglishReversalGuard`,
 /// `EnglishKeyOrder`, `EnglishOverwrite` [default 0]) with async prediction (`set_pred_async(1)`),
 /// vertical 3-column expand (`set_vertical_expand(1)`), `ascii = 0`, and `Learning = 0`.
+// The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut ShanjieEngine> {
+    load_with_settings_with_payload(dir, settings, &ShuangpinPayload::builtin_of(settings))
+}
+
+/// [`load_with_settings`] that also loads the Double Pinyin `payload` (read outside `SHARED`).
+pub(crate) fn load_with_settings_with_payload(dir: &Path, settings: &Settings, payload: &ShuangpinPayload) -> Option<*mut ShanjieEngine> {
     fn c(p: PathBuf) -> Option<CString> {
         CString::new(p.to_str()?).ok()
     }
@@ -1222,7 +1368,8 @@ pub fn load_with_settings(dir: &Path, settings: &Settings) -> Option<*mut Shanji
         let ok = core_ffi::shanjie_engine_load_lm(e, lm.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_tinylm(e, tiny.as_ptr()) == 0
             && core_ffi::shanjie_engine_load_colloquial(e, colloquial.as_ptr()) == 0
-            && configure_engine_raw(e, settings);
+            && configure_engine_raw(e, settings)
+            && apply_fresh_shuangpin_raw(e, payload);
         if !ok {
             core_ffi::shanjie_engine_free(e);
             return None;
@@ -1261,7 +1408,7 @@ pub(crate) const WARM_KEYS: [Key; 14] = [
     chr('4'),
 ];
 
-pub(crate) const WARM_KEYS_FLYPY: [Key; 4] = [chr('n'), chr('i'), chr('h'), chr('c')];
+pub(crate) const WARM_KEYS_FLYPY: [Key; 4] = [chr('n'), chr('i'), chr('h'), chr('k')];
 pub(crate) const WARM_KEYS_PINYIN: [Key; 5] = [chr('n'), chr('i'), chr('h'), chr('a'), chr('o')];
 
 #[cfg(feature = "timing")]
@@ -1312,6 +1459,11 @@ pub unsafe fn warm_with(e: *mut ShanjieEngine, keys: &[Key]) -> bool {
 }
 
 pub fn warmed_with_settings(dir: &Path, settings: &Settings, e: *mut ShanjieEngine) -> Option<*mut ShanjieEngine> {
+    warmed_with_settings_with_payload(dir, settings, e, &ShuangpinPayload::builtin_of(settings))
+}
+
+/// [`warmed_with_settings`] whose fallback reload carries the same Double Pinyin `payload` as the engine it replaces.
+pub(crate) fn warmed_with_settings_with_payload(dir: &Path, settings: &Settings, e: *mut ShanjieEngine, payload: &ShuangpinPayload) -> Option<*mut ShanjieEngine> {
     if warm_disabled() {
         return Some(e);
     }
@@ -1329,7 +1481,7 @@ pub fn warmed_with_settings(dir: &Path, settings: &Settings, e: *mut ShanjieEngi
     }
     // SAFETY: freed once, never installed.
     unsafe { core_ffi::shanjie_engine_free(e) };
-    load_with_settings(dir, settings)
+    load_with_settings_with_payload(dir, settings, payload)
 }
 
 #[allow(dead_code)]
@@ -1354,16 +1506,21 @@ struct CoreOut {
     english_run_utf16_len: u32,
     active_span_utf16_start: u32,
     active_span_utf16_len: u32,
+    unfinished_span_utf16_start: u32,
+    unfinished_span_utf16_len: u32,
     candidates: Vec<String>,
 }
 
 /// Copies and frees one output of the core; `None` for NULL.
 /// Passes through both open windows (`candidate_selected >= 0`) and passive prediction rows
-/// (`candidate_selected == -1 && candidate_count > 0`, `candidate_vertical ∈ {0, 2}`).
+/// (`candidate_selected == -1 && candidate_count > 0`, `candidate_vertical ∈ {0, 2}`), and queries
+/// `shanjie_engine_unfinished_span` on `e` (clamped against `preedit` UTF-16 length so the host never
+/// emits an `Out` that fails `proto::out_ok`).
 ///
 /// # Safety
+/// `e` is NULL or a live engine handle under `SHARED` whose state matches `o`;
 /// `o` is NULL or a live output of the core that nothing else frees.
-unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
+unsafe fn copy_out(e: *mut ShanjieEngine, o: *mut ShanjieOutput) -> Option<CoreOut> {
     if o.is_null() {
         return None;
     }
@@ -1375,10 +1532,24 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
         let candidates = if has_cands { (0..r.candidate_count as usize).map(|i| s(*r.candidates.add(i))).collect() } else { Vec::new() };
         let vertical = if has_cands { (r.candidate_vertical.min(2)) as u8 } else { 0 };
         let cols = if r.candidate_selected >= 0 && matches!(r.candidate_columns, 0 | 3 | 9) { r.candidate_columns as u8 } else { 0 };
+        let preedit = s(r.preedit);
+        let pre_u16_len = preedit.encode_utf16().count() as u64;
+        let mut u_start = 0u32;
+        let mut u_len = 0u32;
+        let (unfinished_span_utf16_start, unfinished_span_utf16_len) =
+            if !e.is_null()
+                && core_ffi::shanjie_engine_unfinished_span(e, &mut u_start, &mut u_len) == 0
+                && u_len > 0
+                && u64::from(u_start) + u64::from(u_len) <= pre_u16_len
+            {
+                (u_start, u_len)
+            } else {
+                (0, 0)
+            };
         CoreOut {
             handled: r.handled != 0,
             commit: s(r.commit),
-            preedit: s(r.preedit),
+            preedit,
             cursor: r.cursor_utf16,
             candidate_selected: r.candidate_selected,
             candidate_first: if has_cands { r.candidate_first } else { 0 },
@@ -1389,6 +1560,8 @@ unsafe fn copy_out(o: *mut ShanjieOutput) -> Option<CoreOut> {
             english_run_utf16_len: r.english_run_utf16_len,
             active_span_utf16_start: r.active_span_utf16_start,
             active_span_utf16_len: r.active_span_utf16_len,
+            unfinished_span_utf16_start,
+            unfinished_span_utf16_len,
             candidates,
         }
     };
@@ -1403,8 +1576,8 @@ unsafe fn send(e: *mut ShanjieEngine, k: Key) -> Option<CoreOut> {
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: caller contract; `o` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_key(e, ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
-    // SAFETY: the output of the call above.
-    let out = unsafe { copy_out(o) };
+    // SAFETY: the output of the call above, on the same live `e` under `SHARED`.
+    let out = unsafe { copy_out(e, o) };
     out.filter(|_| rc == 0)
 }
 
@@ -1443,6 +1616,8 @@ pub fn empty_out(handled: bool) -> Out {
         english_run_utf16_len: 0,
         active_span_utf16_start: 0,
         active_span_utf16_len: 0,
+        unfinished_span_utf16_start: 0,
+        unfinished_span_utf16_len: 0,
         candidates: Vec::new(),
     }
 }
@@ -1469,6 +1644,8 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
             english_run_utf16_len: o.english_run_utf16_len,
             active_span_utf16_start: o.active_span_utf16_start,
             active_span_utf16_len: o.active_span_utf16_len,
+            unfinished_span_utf16_start: o.unfinished_span_utf16_start,
+            unfinished_span_utf16_len: o.unfinished_span_utf16_len,
             candidates: o.candidates.iter().map(|c| c.encode_utf16().collect()).collect(),
         },
         None => Out {
@@ -1491,6 +1668,8 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
             english_run_utf16_len: 0,
             active_span_utf16_start: 0,
             active_span_utf16_len: 0,
+            unfinished_span_utf16_start: 0,
+            unfinished_span_utf16_len: 0,
             candidates: Vec::new(),
         },
     }
@@ -1539,7 +1718,8 @@ unsafe fn pred_pending_raw(e: *mut ShanjieEngine) -> bool {
 unsafe fn apply(g: &mut Shared, e: *mut ShanjieEngine, job: Job) -> (Option<CoreOut>, Option<EngineBox>) {
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: caller contract; the job's run has returned and it is freed right after apply.
-    let (rc, out) = unsafe { (core_ffi::shanjie_engine_rerank_apply(e, job.0, &mut o), copy_out(o)) };
+    let rc = unsafe { core_ffi::shanjie_engine_rerank_apply(e, job.0, &mut o) };
+    let out = unsafe { copy_out(e, o) };
     drop(job);
     match rc {
         0 => (out, None),
@@ -1562,7 +1742,8 @@ unsafe fn apply(g: &mut Shared, e: *mut ShanjieEngine, job: Job) -> (Option<Core
 unsafe fn apply_pred(g: &mut Shared, e: *mut ShanjieEngine, job: PredJob) -> (Option<CoreOut>, Option<EngineBox>) {
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: caller contract; the job's run has returned and it is freed right after apply.
-    let (rc, out) = unsafe { (core_ffi::shanjie_engine_pred_apply(e, job.as_ptr(), &mut o), copy_out(o)) };
+    let rc = unsafe { core_ffi::shanjie_engine_pred_apply(e, job.as_ptr(), &mut o) };
+    let out = unsafe { copy_out(e, o) };
     drop(job);
     match rc {
         0 => (out, None),
@@ -1932,7 +2113,7 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_pick(e, index, &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
-    let out = unsafe { copy_out(o_ptr) };
+    let out = unsafe { copy_out(e, o_ptr) };
     sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
@@ -2035,7 +2216,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o_ptr` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_page(e, i32::from(delta), &mut o_ptr) };
     // SAFETY: output of the call above, copied and freed once.
-    let out = unsafe { copy_out(o_ptr) };
+    let out = unsafe { copy_out(e, o_ptr) };
     sync_learning_flags_if_changed(&mut g);
     match rc {
         0 => {
@@ -2084,7 +2265,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
 ///   `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
 /// - Owner (`g.owner == Some(me)`): enforces `set_learning_read(auth.read)` and
 ///   `set_learning(auth.write && g.ctx_allow_learning)` immediately before the core call under `SHARED`;
-///   when `effective_on && !(layout == 0 && !abbreviation)`, runs `shanjie_engine_reset(e, 2, ...)`
+///   when `effective_on && !((layout == 0 && !abbreviation) || layout == 2)`, runs `shanjie_engine_reset(e, 2, ...)`
 ///   to discard unfinished syllables and commit completed ones (empty `preedit`); otherwise runs
 ///   `shanjie_engine_set_ascii(e, effective_on, ...)`.
 /// - Drains BOTH `shanjie_engine_rerank_take` and `shanjie_engine_pred_take`.
@@ -2117,7 +2298,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     }
     // Taskbar left-click `OnClick` toggles Chinese/English freely via `T_SET_ASCII` (WIN-W12 §1.1).
     let effective_on = on;
-    let ascii_on = g.client_config.layout == 0 && !g.client_config.abbreviation;
+    let ascii_on = g.client_config.ascii_on();
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o` is freed by `copy_out`.
     let rc = unsafe {
@@ -2128,7 +2309,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
         }
     };
     // SAFETY: output of the call above.
-    let out = unsafe { copy_out(o) }.filter(|_| rc == 0);
+    let out = unsafe { copy_out(e, o) }.filter(|_| rc == 0);
     sync_learning_flags_if_changed(&mut g);
     let mut j: *mut ShanjieRerankJob = ptr::null_mut();
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
@@ -2437,6 +2618,9 @@ pub mod probe {
     pub fn has_pending_eng() -> bool {
         lock_wait().pending_eng.is_some()
     }
+    pub fn window() -> bool {
+        lock_wait().window
+    }
     pub fn current_profile() -> u32 {
         lock_wait().profile
     }
@@ -2509,7 +2693,7 @@ mod tests {
         // SAFETY: live engine owned by this test; `o` is valid out pointer and freed by `copy_out`.
         let rc = unsafe { core_ffi::shanjie_engine_key(e, ShanjieKey { kind: k.kind, ch: k.ch, modifiers: k.modifiers }, &mut o) };
         // SAFETY: output returned by the core call above.
-        let out = unsafe { copy_out(o) };
+        let out = unsafe { copy_out(e, o) };
         check(rc == 0, "core accepts key");
         out.need("non-NULL output")
     }
@@ -2721,7 +2905,7 @@ mod tests {
 
         let prep_empty = |e| {
             // SAFETY: live engine owned by this test.
-            check(unsafe { reset(e) }, "Flypy reset succeeds");
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 0, o)) && reset(e) }, "Flypy reset succeeds");
         };
         let prep_initial = |e| {
             prep_empty(e);
@@ -2729,7 +2913,7 @@ mod tests {
         };
         let prep_comp = |e| {
             prep_empty(e);
-            for c in ['n', 'i', 'h', 'c'] {
+            for c in ['n', 'i', 'h', 'k'] {
                 let _ = send_key(e, chr(c));
             }
         };
@@ -2737,6 +2921,15 @@ mod tests {
             prep_comp(e);
             let o = send_key(e, kind(DOWN));
             check(o.candidate_selected == 1 && !o.candidates.is_empty(), "Flypy Down moves selection to 1");
+        };
+        let prep_en_run = |e| {
+            prep_empty(e);
+            let _ = send_key(e, shanjie_win_proto::Key { modifiers: 1, ..chr('c') });
+        };
+        let prep_ascii_comp = |e| {
+            prep_comp(e);
+            // SAFETY: live engine owned by this test.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 1, o)) }, "Flypy set_ascii(1) succeeds");
         };
 
         for s in configs {
@@ -2761,17 +2954,21 @@ mod tests {
             }
             prep_comp(e);
             let space_commit = send_key(e, kind(SPACE));
-            check(space_commit.handled && space_commit.commit == "你好" && space_commit.preedit.is_empty(), "Flypy nihc + Space commits 你好");
+            check(space_commit.handled && space_commit.commit == "你好" && space_commit.preedit.is_empty(), "Flypy nihk + Space commits 你好");
             prep_comp(e);
             let enter_commit = send_key(e, kind(ENTER));
-            check(enter_commit.handled && enter_commit.commit == "nihc" && enter_commit.preedit.is_empty(), "Flypy nihc + Enter commits raw nihc");
+            check(enter_commit.handled && enter_commit.commit == "nihk" && enter_commit.preedit.is_empty(), "Flypy nihk + Enter commits raw nihk");
 
-            let states: [(&str, &dyn Fn(*mut ShanjieEngine), bool, bool); 4] = [
+            let mut states: Vec<(&str, &dyn Fn(*mut ShanjieEngine), bool, bool)> = vec![
                 ("empty", &prep_empty, false, false),
                 ("initial", &prep_initial, true, true),
                 ("composition", &prep_comp, true, true),
                 ("window_moved", &prep_moved, true, true),
+                ("ascii_comp", &prep_ascii_comp, true, false),
             ];
+            if s.english {
+                states.push(("en_run", &prep_en_run, true, false));
+            }
 
             for (name, prepare, composing, window) in states {
                 for &vk in &vks {

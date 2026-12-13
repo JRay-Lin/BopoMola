@@ -293,7 +293,7 @@ impl Engine {
     }
 
     /// A key on an empty pinyin composition:
-    /// - `key_scheme == 1` `Ctrl+<sym>` / `Ctrl+Shift+<sym>` (`MS_CTRL_PUNCT` / `MS_CTRL_SHIFT_PUNCT`) commit full-width punctuation;
+    /// - `key_scheme == 1` (or `ctrl_punct`) `Ctrl+<sym>` / `Ctrl+Shift+<sym>` (`MS_CTRL_PUNCT` / `MS_CTRL_SHIFT_PUNCT`) commit full-width punctuation;
     /// - `Option` / `Option+Shift` rule 1o commits its full-width character;
     /// - `a-z` without modifiers starts composing;
     /// - `flypy_punct` commits punctuation (`key_scheme == 0`: `, . ; /`, `` ` [ ] \ ' ``, `Shift+sym`, `Ctrl+\`; `key_scheme == 1`: `, . ; /`);
@@ -307,8 +307,8 @@ impl Engine {
             return (false, String::new());
         }
 
-        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation.
-        if ms && is_char {
+        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation; under key scheme 0 with `ctrl_punct` too.
+        if (ms || self.ctrl_punct) && is_char {
             let ms_mark = if m == MOD_CONTROL {
                 MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
             } else if m == (MOD_CONTROL | MOD_SHIFT) {
@@ -358,6 +358,7 @@ impl Engine {
     fn pinyin_composing_key(&mut self, st: &mut PinyinState, k: Key) -> (bool, String) {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         // While a candidate window is open, keep the key scheme it opened with through the window-closing key (shanjie.h).
         let ms = if st.cands.is_empty() { self.key_scheme == 1 } else { st.cand_ms };
         let eaten = (true, String::new());
@@ -375,8 +376,8 @@ impl Engine {
             return eaten;
         }
 
-        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> commit best sentence + full-width mark.
-        if ms && is_char && !self.ascii {
+        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> commit best sentence + full-width mark; under key scheme 0 with `ctrl_punct` too.
+        if (ms || self.ctrl_punct) && is_char && !self.ascii {
             let ms_mark = if m == MOD_CONTROL {
                 MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
             } else if m == (MOD_CONTROL | MOD_SHIFT) {
@@ -410,6 +411,33 @@ impl Engine {
             self.pinyin_learn_commit(st);
             self.pinyin_done(st);
             return (false, text);
+        }
+        // NUMPAD-1: in ASCII state, unmodified keypad key commits raw letters + char atomically (`handled = true`
+        // so Windows IMM32 never drops a claimed key).
+        if self.ascii && is_keypad && m == 0 {
+            let mut text = Self::pinyin_raw_text(st);
+            text.push(k.ch);
+            self.pinyin_learn_commit(st);
+            self.pinyin_done(st);
+            return (true, text);
+        }
+        // NUMPAD-1: outside ASCII state, unmodified keypad `1`-`9` picks candidate on current page when candidates
+        // exist (or commits best Chinese + literal char when candidate list is empty); other keypad chars commit
+        // best Chinese + literal char atomically.
+        if is_keypad && m == 0 {
+            if ('1'..='9').contains(&k.ch) && !st.cands.is_empty() {
+                let i = st.sel / PAGE_SIZE * PAGE_SIZE + (k.ch as usize - '1' as usize);
+                return self.pinyin_pick(st, i).unwrap_or(eaten);
+            }
+            let p = if self.fw() { super::full_ascii(k.ch) } else { k.ch };
+            let mut text = Self::pinyin_best_text(st);
+            text.push(p);
+            self.pinyin_learn_commit(st);
+            self.pinyin_done(st);
+            return (true, text);
+        }
+        if is_keypad {
+            return eaten;
         }
 
         // Precedence while composing (BOTH key_scheme == 0 and key_scheme == 1):
@@ -821,6 +849,7 @@ impl Engine {
                     eps_sinit: self.eps_sinit,
                     left: job_left,
                     stretches,
+                    pool: self.rerank_pool,
                 });
             }
         }

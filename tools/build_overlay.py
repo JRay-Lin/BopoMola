@@ -940,7 +940,8 @@ def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None
     同一個（讀音, 詞）不能出現兩次。不符就中止並指出行號。分數＝scores[字數]＋MANUAL_BONUS＋可選的第四欄「加分」（只有網路用語，tag="slang"；
     0.5 的倍數、0 < 加分 ≤ BOOST_MAX；網路用語輸給沒人這樣講的組合時加分，見 docs/spec/lexicon-and-packs.md §2.10）。
     refill（詞 → 它在基底與 sandhi-add.tsv 的最高分）裡的詞（基底詞，不在詞包與名單層）在 taken 裡也收，但產生的每一個（讀音, 詞）都不能在
-    fixed（基底與 sandhi-add.tsv）：這種列是補讀音（§2.9），分數取上面的分數與那個最高分的較大者（同一個詞換一個讀音，常用的程度不變）。"""
+    fixed（基底與 sandhi-add.tsv）：這種列是補讀音（§2.9），2 字以上分數取上面的分數與那個最高分的較大者（同一個詞換一個讀音，常用的程度不變）；
+    基底已有的單字（tag="manual" 且 len(w) == 1 且 w in refill）也允許補讀音，分數直接取 refill[w]（不加 MANUAL_BONUS），不收基底沒有的單字。"""
     refill = refill or {}
     rows, seen = [], set()
     with open(path, encoding="utf-8-sig") as f:
@@ -960,12 +961,16 @@ def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None
         if ok:
             w, reading = fields[:2]
             syls = reading.split(" ")
-            ok = bool(MANUAL_WORD.match(w)) and len(w) in scores and len(syls) == len(w) and all(s in syllables for s in syls) and (w not in taken or w in refill)
+            single_refill = len(w) == 1 and tag == "manual" and w in refill
+            ok = bool(MANUAL_WORD.match(w)) and (len(w) in scores or single_refill) and len(syls) == len(w) and all(s in syllables for s in syls) and (w not in taken or w in refill)
         if not ok:
             raise SystemExit(f"{path}:{n}: bad manual row")
-        score = scores[len(w)] + MANUAL_BONUS + boost
-        if w in refill:
-            score = max(score, refill[w])
+        if len(w) == 1:
+            score = refill[w]
+        else:
+            score = scores[len(w)] + MANUAL_BONUS + boost
+            if w in refill:
+                score = max(score, refill[w])
         for r in overlay_rows(w, syls, round(score, 8), tag):
             key = tuple(r.split("\t")[:2])
             if key in fixed:

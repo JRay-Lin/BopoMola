@@ -155,20 +155,32 @@ impl std::error::Error for PredidxError {}
 
 type R<T> = Result<T, PredidxError>;
 
-/// The bytes a mapped index reads: a file mapped read-only, or an image in memory (the builder's own check, the tests). Unmapped with the
-/// last table that holds it.
+/// The bytes a loaded index reads: `BlockFile` backed by the shared 4 KiB `BlockCache`, or an image in memory
+/// (the builder's own check, the tests).
 pub(crate) enum Image {
-    Owned(Box<[u8]>),
-    Mapped(crate::mmap::Mapped),
+    Owned(Vec<u8>),
+    Cached(crate::block_cache::BlockFile),
 }
 
-impl std::ops::Deref for Image {
-    type Target = [u8];
+impl Image {
+    #[cfg(test)]
+    pub(crate) fn is_block_cached(&self) -> bool {
+        matches!(self, Image::Cached(_))
+    }
+
     #[inline]
-    fn deref(&self) -> &[u8] {
+    pub(crate) fn read_exact_at(&self, off: usize, dst: &mut [u8]) {
         match self {
-            Image::Owned(b) => b,
-            Image::Mapped(m) => m,
+            Image::Owned(b) => dst.copy_from_slice(&b[off..off + dst.len()]),
+            Image::Cached(bf) => bf.read_exact_at(off, dst),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_array<const N: usize>(&self, off: usize) -> [u8; N] {
+        match self {
+            Image::Owned(b) => b[off..off + N].try_into().unwrap(),
+            Image::Cached(bf) => bf.read_array::<N>(off),
         }
     }
 }
@@ -358,13 +370,14 @@ fn check_rd_to_lex(rd: U32View<'_>, base: &Lexicon, t: &SylTables) -> R<()> {
 /// often (so a word has exactly the entries the build gives it, which bounds the chains `LpzCore::build` walks). The sum of the first
 /// syllables' character counts over the entries is returned for the buckets' check. O(N + W + V) but for the readings with several entries,
 /// whose words are sorted; the allocations are sized by the sections' lengths and the lexicon's word count.
-fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, lm: &Lm, t: &SylTables) -> R<u64> {
+fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, sv: &crate::lm::LmStartupView<'_>, t: &SylTables) -> R<u64> {
+    use crate::predict::PagedU32;
     use PredidxError as E;
     let (n_rd, n_words) = (rd.len(), base.core_word_count());
-    // The model's id of every word of the lexicon, by word number: one walk of the two sorted vocabularies (`Lm::word_ids`) instead of a
-    // search of the model's per entry. The same function of the word as `Lm::word_id`.
-    let wids = lm.word_ids((0..n_words as u32).map(|w| base.word_by_wix(w)));
-    let mut ends = vec![0u32; n_rd];
+    // The model's id of every word of the lexicon, by word number: one walk of the two sorted vocabularies (`LmStartupView::word_ids_iter`)
+    // instead of a search of the model's per entry. Stored in 1 MiB pages (`PagedU32`) so transient startup allocations stay below macOS `Malloc Large`.
+    let wids = PagedU32::from_iter_len(n_words, sv.word_ids_iter((0..n_words as u32).map(|w| base.word_by_wix(w))));
+    let mut ends = PagedU32::new(n_rd, 0);
     let (mut first_total, mut prev) = (0u64, None::<Ent>);
     for e in ents.iter() {
         if e.rd as usize >= n_rd {
@@ -383,43 +396,49 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, lm: &Lm, t: &
         if prev.is_some_and(|p| ent_order(&p, &e) == Ordering::Greater) {
             return Err(E::EntOrder);
         }
-        if e.wid != wids[e.wix as usize] {
+        if e.wid != wids.get(e.wix as usize) {
             return Err(E::EntModelId);
         }
-        ends[e.rd as usize] += 1;
+        ends.add_assign(e.rd as usize, 1);
         first_total += t.first_chars(base, r).ok_or(E::RdSyllable)?.len() as u64;
         prev = Some(e);
     }
     drop(wids);
     // A counting sort of the words by reading: `ends[rd]` becomes where the group of `rd` starts, then (as it is filled) where it ends.
     let mut at = 0u32;
-    for c in ends.iter_mut() {
-        (*c, at) = (at, at + *c);
+    for i in 0..n_rd {
+        let c = ends.get(i);
+        ends.set(i, at);
+        at += c;
     }
-    let mut wixs = vec![0u32; ents.len()];
+    let mut wixs = PagedU32::new(ents.len(), 0);
     for e in ents.iter() {
-        wixs[ends[e.rd as usize] as usize] = e.wix;
-        ends[e.rd as usize] += 1;
+        let pos = ends.get(e.rd as usize);
+        wixs.set(pos as usize, e.wix);
+        ends.set(e.rd as usize, pos + 1);
     }
     // Per reading, the entries' words against the lexicon's rows of it, as multisets of the words themselves: a word number is its word
     // (`word_by_wix`, read in place) and `find_wix` is the inverse of that, so this is the multiset of `find_wix` of the rows without a search
     // per row. A row whose word has no number equals no entry's word.
     let (mut start, mut got, mut want) = (0usize, Vec::<&str>::new(), Vec::<&str>::new());
-    for (k, &end) in ends.iter().enumerate() {
-        let (group, rows) = (&wixs[start..end as usize], base.range(rd.at(k) as usize));
-        start = end as usize;
-        if group.len() != rows.len() {
+    for k in 0..n_rd {
+        let end = ends.get(k) as usize;
+        let rows = base.range(rd.at(k) as usize);
+        let glen = end - start;
+        if glen != rows.len() {
             return Err(E::EntWords);
         }
-        if let [one] = group {
-            if base.word_by_wix(*one) != base.entry(rows.start).0 {
+        if glen == 1 {
+            if base.word_by_wix(wixs.get(start)) != base.entry(rows.start).0 {
                 return Err(E::EntWords);
             }
+            start = end;
             continue;
         }
         (got.clear(), want.clear());
-        got.extend(group.iter().map(|&w| base.word_by_wix(w)));
+        got.extend((start..end).map(|i| base.word_by_wix(wixs.get(i))));
         want.extend(rows.map(|p| base.entry(p).0));
+        start = end;
         (got.sort_unstable(), want.sort_unstable());
         if got != want {
             return Err(E::EntWords);
@@ -542,7 +561,7 @@ fn check_capped(ents: &[[u8; CAPPED_ENT_BYTES]], bits: &[u8], base: &Lexicon) ->
     Ok(())
 }
 
-/// All checked layout offsets and heap tables computed over borrowed `&[u8]` strictly before `StagedMapped::seal()` + `Arc::new`.
+/// All checked layout offsets and heap tables computed over borrowed `&[u8]` strictly before unmapping `TempMapped` into `BlockFile`.
 struct ValidatedPredidx {
     segs: [(usize, usize); NSEG],
     syls: Vec<Option<Syl>>,
@@ -553,7 +572,7 @@ struct ValidatedPredidx {
 }
 
 /// Runs container, content hash, binding, all structural checks, overlay-bit extraction, `demote` resolution, and `LpzCore::build_from`
-/// purely over borrowed `&[u8]`, shared by both `load` (in-memory `Image::Owned`) and `open` (`&StagedMapped` before `seal()`).
+/// purely over borrowed `&[u8]`, shared by both `load` (in-memory `Image::Owned`) and `open` (`&TempMapped` before unmapping into `BlockFile`).
 fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&Demote>) -> R<ValidatedPredidx> {
     let segs = container(b)?;
     if b[HASH_AT..HASH_AT + 32] != content_hash(b) {
@@ -566,10 +585,11 @@ fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&De
     let ents = EntsView::Le(section(SEG_ENTS).as_chunks::<ENT_BYTES>().0);
     let rd_to_lex = u32_view(SEG_RD_TO_LEX);
     let prefixes = PrefixesView { chars: u32_view(SEG_KEY_CHARS), tab: u32_view(SEG_KEY_TAB), pos: u32_view(SEG_BUCKETS) };
+    let sv = lm.startup_view();
     let t = SylTables::new(base);
     check_rd_to_lex(rd_to_lex, base, &t)?;
     crate::lap!("predidx_rd");
-    let first_total = check_ents(ents, rd_to_lex, base, lm, &t)?;
+    let first_total = check_ents(ents, rd_to_lex, base, &sv, &t)?;
     crate::lap!("predidx_ents");
     check_prefixes(prefixes, ents, rd_to_lex, base, &t, first_total)?;
     crate::lap!("predidx_validate");
@@ -579,7 +599,8 @@ fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&De
     crate::lap!("predidx_capped");
     let overlay_bits: Vec<u64> = bits_slice.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
     let (deltas, found) = CappedCore::resolve_demote_le(base, capped_slice, demote);
-    let lpz = LpzCore::build_from(base, ents, &t.syls, rd_to_lex, prefixes, lm);
+    let lpz = LpzCore::build_from_with_view(base, ents, &t.syls, rd_to_lex, prefixes, lm, &sv);
+    drop(sv);
     Ok(ValidatedPredidx { segs, syls: t.syls, overlay_bits, deltas, found, lpz })
 }
 
@@ -604,24 +625,32 @@ fn finish_load(v: ValidatedPredidx, image: Arc<Image>, base: Arc<Lexicon>, lm: &
 /// checked tables. The caller gets the two only together, so a file's index is never on another capped core.
 /// Nothing here panics or loops on any bytes.
 pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
-    let validated = validate_and_precompute(&image, &base, lm, demote)?;
+    let Image::Owned(bytes) = &*image else {
+        return Err(PredidxError::Io);
+    };
+    let validated = validate_and_precompute(bytes, &base, lm, demote)?;
     Ok(finish_load(validated, image, base, lm))
 }
 
-/// `load` of the file at `path`, mapped read-only via `StagedMapped`: all checks, `demote` resolution, and `LpzCore::build_from` run on
-/// `&StagedMapped` strictly before `staged.seal()` + `Arc::new(Image::Mapped(...))` so post-verification PTEs drop immediately.
+/// `load` of the file at `path`, opened once and temporarily mapped read-only (`TempMapped`): all checks, `demote` resolution,
+/// and `LpzCore::build_from` run on `&TempMapped`, then `TempMapped` drops completely and the exact same open `File` handle is
+/// wrapped in `Image::Cached(BlockFile)`.
 pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
-    // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while it is mapped. The App's copy is replaced with
-    // the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given to
-    // `--predidx-bin` is the operator's promise. Breaking it is a SIGBUS, or bytes that change after `validate_and_precompute` checked them:
-    // every read of the tables is bounds-checked, so that is a panic, never a read outside the mapping. The mapping is checked in full before `seal()`.
-    let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(|e| match e {
+    let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(|e| match e {
+        crate::mmap::MapError::Io => PredidxError::Io,
+        crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
+    })?;
+    // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while `TempMapped` is alive. The App's copy is
+    // replaced with the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given
+    // to `--predidx-bin` is the operator's promise. `temp` is declared after `file` so error-path drop unmaps before closing `file`.
+    let temp = unsafe { crate::mmap::TempMapped::from_open_file(&file, len) }.map_err(|e| match e {
         crate::mmap::MapError::Io => PredidxError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
     })?;
     crate::lap!("predidx_map");
-    let validated = validate_and_precompute(&staged, &base, lm, demote)?;
-    let image = Arc::new(Image::Mapped(staged.seal()));
+    let validated = validate_and_precompute(&temp, &base, lm, demote)?;
+    drop(temp);
+    let image = Arc::new(Image::Cached(crate::block_cache::BlockFile::from_open_file(Arc::new(file), len)));
     Ok(finish_load(validated, image, base, lm))
 }
 
@@ -631,8 +660,12 @@ pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Dem
 /// next are the ones the lexicon file was built from: the binding to that file's hash is a binding to their bytes), capped as
 /// `Engine::load_lm` caps a lexicon without this file (`capped_core_streamed`: overlay-add.tsv and names-add.tsv, no pack), `IndexCore::new`;
 /// checked by `load` (the same checks as loading) before it is returned.
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "<dir>".into())
+}
+
 pub fn build_image(data_dir: &Path, lm_path: &Path) -> Result<Vec<u8>, String> {
-    let lm = Lm::load(lm_path).map_err(|e| format!("cannot load the model {}: {e}", lm_path.display()))?;
+    let lm = Lm::load(lm_path).map_err(|e| format!("cannot load the model {}: {e}", file_name(lm_path)))?;
     build_image_with(data_dir, &lm, TOOL)
 }
 
@@ -640,15 +673,15 @@ pub fn build_image(data_dir: &Path, lm_path: &Path) -> Result<Vec<u8>, String> {
 pub(crate) fn build_image_with(data_dir: &Path, lm: &Lm, tool: &str) -> Result<Vec<u8>, String> {
     let lex_path = data_dir.join(crate::engine::LEXICON_BIN_FILE);
     if matches!(std::fs::symlink_metadata(&lex_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return Err(format!("no {} in {}: build it first (shanjie-eval lexbin build)", crate::engine::LEXICON_BIN_FILE, data_dir.display()));
+        return Err(format!("no {} in {}: build it first (shanjie-eval lexbin build)", crate::engine::LEXICON_BIN_FILE, file_name(data_dir)));
     }
-    let core = crate::lexbin::open(&lex_path, data_dir, true, crate::tone3::neutral_delta(), true).map_err(|e| format!("{}: {e}", lex_path.display()))?;
+    let core = crate::lexbin::open(&lex_path, data_dir, true, crate::tone3::neutral_delta(), true).map_err(|e| format!("{}: {e}", crate::engine::LEXICON_BIN_FILE))?;
     let base = Arc::new(Lexicon::over(Arc::new(core)));
-    let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|e| format!("cannot read {} ({:?})", data_dir.join("demote.tsv").display(), e.kind()))?;
+    let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|e| format!("cannot read demote.tsv ({:?})", e.kind()))?;
     let demote = crate::lm::Demote::parse(&demote).ok_or("cannot parse demote.tsv")?;
     let capped = crate::engine::capped_core_streamed(&base, data_dir, lm, Some(&demote)).map_err(|_| "cannot read overlay-add.tsv or names-add.tsv")?;
     let image = encode(&capped, &capped.index_core(base.clone(), lm), &Bind::of(&base, lm), tool);
-    load(Arc::new(Image::Owned(image.clone().into_boxed_slice())), base, lm, Some(&demote)).map_err(|e| format!("the built image fails its own checks: {e}"))?;
+    load(Arc::new(Image::Owned(image.clone())), base, lm, Some(&demote)).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }
 

@@ -581,7 +581,7 @@ fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usi
         }
         Backend::Plain => {
             let ran = gemm_kernel(selected_kernel(), a, b, c, (m, k, n), trans_b);
-            debug_assert!(ran, "the selected kernel is one this CPU has");
+            assert!(ran, "the selected kernel is one this CPU has");
         }
     }
 }
@@ -644,6 +644,399 @@ fn gemm_q8(kernel: Kernel, a: &[f32], bq: &[u8], b_scale: &[f32], c: &mut [f32],
         }
     }
     true
+}
+
+/// docs/spec/semantic-rerank.md §2.4 (LINUX-MT-2): the not-transposed `gemm_q8` split by rows over a resident pool of 3 worker threads.
+/// The first three segments take `m / 4` rows each, the last takes the rest and runs on the calling thread; below 16 rows (or with an
+/// empty segment) the product runs on the calling thread alone. Every segment is the unchanged single-thread `gemm_q8` on its own rows of
+/// `a` and `c`; `c[i][j]` of the not-transposed product depends only on row i of `a` and the whole of `b`, so the split changes no bit.
+///
+/// Off unless a shell turns it on: the pool exists only after `get_or_build` (an engine set to 4 threads over the C ABI, or the evaluation
+/// CLI's `--rerank-threads 4`), and a product goes to it only inside `scope(Some(pool), ..)` on the calling thread (a rerank job made by
+/// such an engine, or a decoding thread of that CLI run). Worker threads never set the scope, so their products never re-enter the pool.
+///
+/// Limits (documented, not detected): a `fork` after the pool is built leaves the child without workers (a product there would wait
+/// forever); the Linux shell forks only before it builds the pool, and execs at once. The core is linked statically; a build as an
+/// unloadable dynamic library with 4 threads on is not supported. Workers are not joined: at process exit they are parked on their
+/// condition variable or computing into a heap the blocked caller owns, and hold no file, lock or other outside resource.
+pub mod rowpool {
+    use super::{check_gemm_q8, gemm_q8, Kernel};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+
+    /// Worker threads; the calling thread runs the fourth segment.
+    const WORKERS: usize = 3;
+    /// Segments of one product: the workers' and the caller's.
+    const SEGMENTS: usize = WORKERS + 1;
+    /// Fewer rows than this: the calling thread alone (`linux-mt-1` measured 16 and 4 within run-to-run spread).
+    const MIN_ROWS: usize = 16;
+    /// The stack of a worker: what the single-thread path's rerank thread gets (the restore tile is on the heap, the kernels hold only small arrays).
+    const STACK: usize = 512 * 1024;
+
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    static SEGMENTS_DONE: AtomicU64 = AtomicU64::new(0);
+
+    /// The process's one pool (3 workers parked on a condition variable when idle). `Sync`, so `&'static Pool` is `Copy` and `Send`.
+    pub struct Pool {
+        shared: Arc<Shared>,
+    }
+
+    struct Shared {
+        q: Mutex<VecDeque<Job<'static>>>,
+        cv: Condvar,
+    }
+
+    /// One product's state: jobs not finished yet, whether a worker segment panicked, whether every kernel ran.
+    struct Latch {
+        state: Mutex<LatchState>,
+        cv: Condvar,
+    }
+
+    struct LatchState {
+        left: usize,
+        panicked: bool,
+        ok: bool,
+        /// Worker segments that finished computing (tests: the I1 check).
+        #[cfg(test)]
+        written: usize,
+    }
+
+    /// One worker segment: references, not raw pointers (`Send` comes from the field types). Its lifetime is extended to `'static` in
+    /// exactly one place (`Pool::gemm_q8`), under the invariants written there.
+    struct Job<'a> {
+        kernel: Kernel,
+        a: &'a [f32],
+        bq: &'a [u8],
+        sc: &'a [f32],
+        c: &'a mut [f32],
+        dims: (usize, usize, usize),
+        latch: Arc<Latch>,
+        #[cfg(test)]
+        inject: test_hooks::JobInject,
+    }
+
+    thread_local! {
+        /// The pool the products of this thread go to; `None` (the default, and always on a worker) is the single-thread path.
+        static CURRENT: Cell<Option<&'static Pool>> = const { Cell::new(None) };
+    }
+
+    /// Runs `f` with this thread's products going to `pool` (`None`: the single-thread path), and restores the previous value when `f`
+    /// returns or unwinds.
+    pub fn scope<R>(pool: Option<&'static Pool>, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<&'static Pool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(CURRENT.with(|c| c.replace(pool)));
+        f()
+    }
+
+    /// The pool of the innermost `scope` on this thread.
+    pub(super) fn current() -> Option<&'static Pool> {
+        CURRENT.with(|c| c.get())
+    }
+
+    /// Read-only counters, in shipping builds too (tests and the CLI read them; no behavior depends on them).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Stats {
+        /// Pools built by `get_or_build` (0 or 1 in a process).
+        pub builds: u64,
+        /// Segments the workers finished.
+        pub segments: u64,
+    }
+
+    pub fn stats() -> Stats {
+        Stats { builds: BUILDS.load(Relaxed), segments: SEGMENTS_DONE.load(Relaxed) }
+    }
+
+    /// The process's pool, built on the first call. `None` when a worker thread could not be started; then every later call is `None`
+    /// too and nothing is tried again (the workers already started stay parked and never get a job). Two first calls at once: the
+    /// second waits for the first (`OnceLock`).
+    pub fn get_or_build() -> Option<&'static Pool> {
+        static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            #[cfg(test)]
+            let p = if test_hooks::fail_next_build() { build(WORKERS, &|_, _| false) } else { build(WORKERS, &spawn_worker) };
+            #[cfg(not(test))]
+            let p = build(WORKERS, &spawn_worker);
+            if p.is_some() {
+                BUILDS.fetch_add(1, Relaxed);
+            }
+            p
+        })
+        .as_ref()
+    }
+
+    /// Starts `workers` threads with `spawn` (false: it could not); `None` at the first failure. Nothing here panics (no `expect`/`unwrap`), so
+    /// a failed build never makes the `OnceLock` retry and start more threads.
+    fn build(workers: usize, spawn: &dyn Fn(usize, Arc<Shared>) -> bool) -> Option<Pool> {
+        let shared = Arc::new(Shared { q: Mutex::new(VecDeque::new()), cv: Condvar::new() });
+        for i in 0..workers {
+            if !spawn(i, Arc::clone(&shared)) {
+                return None;
+            }
+        }
+        Some(Pool { shared })
+    }
+
+    /// A worker inherits the building thread's signal mask, CPU affinity and nice value, and gets no priority of its own (like the rerank
+    /// thread of the shared host engine). The name is fixed and at most 15 bytes.
+    fn spawn_worker(i: usize, shared: Arc<Shared>) -> bool {
+        std::thread::Builder::new().name(format!("sj-rowpool-{i}")).stack_size(STACK).spawn(move || worker(&shared)).is_ok()
+    }
+
+    /// Calls `std::process::abort` if dropped: guards the two stretches that must not unwind (`mem::forget` at their normal end).
+    struct AbortOnUnwind;
+    impl Drop for AbortOnUnwind {
+        fn drop(&mut self) {
+            std::process::abort();
+        }
+    }
+
+    /// Created by a worker as soon as it holds a job (I7): its `Drop`, outside the job's `catch_unwind`, counts the job as finished exactly
+    /// once, even if the worker unwinds past the `catch_unwind`.
+    struct Done {
+        latch: Arc<Latch>,
+        panicked: bool,
+        ok: bool,
+        #[cfg(test)]
+        wrote: bool,
+    }
+
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let sentinel = AbortOnUnwind;
+            SEGMENTS_DONE.fetch_add(1, Relaxed);
+            let mut g = self.latch.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // I7: never below zero (no wrap in release either).
+            g.left = match g.left.checked_sub(1) {
+                Some(l) => l,
+                None => std::process::abort(),
+            };
+            g.panicked |= self.panicked;
+            g.ok &= self.ok;
+            #[cfg(test)]
+            {
+                g.written += usize::from(self.wrote);
+            }
+            self.latch.cv.notify_all();
+            drop(g);
+            std::mem::forget(sentinel);
+        }
+    }
+
+    fn worker(shared: &Shared) {
+        loop {
+            let job = {
+                let mut q = shared.q.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(j) = q.pop_front() {
+                        break j;
+                    }
+                    q = shared.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let Job { kernel, a, bq, sc, c, dims, latch, #[cfg(test)] inject } = job;
+            // `panicked` stays true unless the segment returns: an unwind past the `catch_unwind` still reports a panic.
+            let mut done = Done { latch, panicked: true, ok: false, #[cfg(test)] wrote: false };
+            #[cfg(test)]
+            test_hooks::pause(inject.before);
+            // I6: the slices are moved into the closure and gone when it ends, before `done` counts the job as finished.
+            let r = catch_unwind(AssertUnwindSafe(move || {
+                #[cfg(test)]
+                if inject.panic {
+                    std::panic::panic_any(test_hooks::INJECTED);
+                }
+                gemm_q8(kernel, a, bq, sc, c, dims, false)
+            }));
+            match r {
+                Ok(ok) => {
+                    done.panicked = false;
+                    done.ok = ok;
+                    #[cfg(test)]
+                    {
+                        done.wrote = true;
+                    }
+                }
+                // Dropped nowhere: a payload's own `Drop` could panic outside the `catch_unwind`.
+                Err(payload) => std::mem::forget(payload),
+            }
+            #[cfg(test)]
+            test_hooks::pause(inject.after);
+            drop(done);
+        }
+    }
+
+    /// Waits, when dropped, until every job of its product has finished: the calling thread neither returns nor unwinds past it before
+    /// then (the guarantee `std::thread::scope` gives, with resident threads). Its `Drop` only locks, compares and waits.
+    struct WaitAll<'l>(&'l Latch);
+    impl Drop for WaitAll<'_> {
+        fn drop(&mut self) {
+            let mut g = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while g.left > 0 {
+                g = self.0.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    impl Pool {
+        /// The not-transposed `gemm_q8` (c (m x n) += a (m x k) . b), split by rows over this pool. False when this CPU lacks `kernel`.
+        /// A worker segment that panics makes this panic (fixed message, no content) after every segment has finished; a panic of the
+        /// caller's own segment resumes after that too. Either way the half-written `c` reaches no result: `shanjie_rerank_run` catches
+        /// the panic, returns 4 and keeps no result (docs/spec/semantic-rerank.md §2.4).
+        pub(super) fn gemm_q8(&self, kernel: Kernel, a: &[f32], bq: &[u8], sc: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize)) -> bool {
+            check_gemm_q8(a, bq, sc, c, (m, k, n), false);
+            let seg = m / SEGMENTS;
+            if m < MIN_ROWS || seg == 0 {
+                return gemm_q8(kernel, a, bq, sc, c, (m, k, n), false);
+            }
+            #[cfg(test)]
+            let inject = test_hooks::call_inject();
+            let latch = Arc::new(Latch {
+                state: Mutex::new(LatchState { left: WORKERS, panicked: false, ok: true, #[cfg(test)] written: 0 }),
+                cv: Condvar::new(),
+            });
+            // Outside any lock (design §3): the three jobs over disjoint rows (`split_at_mut`, I2); lengths from the slices themselves (I3).
+            let (mut a_rest, mut c_rest) = (a, c);
+            let jobs: [Job<'_>; WORKERS] = std::array::from_fn(|_i| {
+                let (a0, a1) = a_rest.split_at(seg * k);
+                let (c0, c1) = std::mem::take(&mut c_rest).split_at_mut(seg * n);
+                (a_rest, c_rest) = (a1, c1);
+                Job { kernel, a: a0, bq, sc, c: c0, dims: (seg, k, n), latch: Arc::clone(&latch), #[cfg(test)] inject: inject.job(_i) }
+            });
+            let wait = WaitAll(&latch);
+            {
+                // From the guard being built until all three jobs are queued nothing may unwind: a panic here would leave queued jobs
+                // without a waiting caller.
+                let sentinel = AbortOnUnwind;
+                let mut q = self.shared.q.lock().unwrap_or_else(PoisonError::into_inner);
+                for j in jobs {
+                    // SAFETY: the one `unsafe` of the pool, a lifetime extension. Sound because:
+                    // I1 the references in `j` are used only until this call returns or unwinds: `wait` (built above) blocks both until
+                    //    every job has finished, and nothing between building `wait` and queueing the last job can unwind (`sentinel`);
+                    // I2 the `c` of the three jobs and `c_rest` are disjoint (`split_at_mut`); `a`, `bq`, `sc` are only read;
+                    // I3 every length is the slice's own; `gemm_q8` on the worker checks the dimensions again;
+                    // I4 a worker's thread-local pool is always `None`, so its `gemm_q8` never re-enters a pool and waits on itself;
+                    // I5 a worker's last access to the slices happens before it takes the latch lock to count the job, and `wait` reads the
+                    //    count under that same lock;
+                    // I6 a worker's slices end with its `catch_unwind` closure, before its `Done` counts the job;
+                    // I7 each job is counted exactly once (`Done::drop`, outside the `catch_unwind`, aborting below zero).
+                    q.push_back(unsafe { std::mem::transmute::<Job<'_>, Job<'static>>(j) });
+                }
+                drop(q);
+                self.shared.cv.notify_all();
+                std::mem::forget(sentinel);
+            }
+            #[cfg(test)]
+            test_hooks::pause(inject.caller_after_push);
+            let own = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if inject.caller_panic {
+                    std::panic::panic_any(test_hooks::INJECTED);
+                }
+                gemm_q8(kernel, a_rest, bq, sc, c_rest, (m - seg * WORKERS, k, n), false)
+            }));
+            #[cfg(test)]
+            test_hooks::pause(inject.caller_before_wait);
+            drop(wait);
+            let (panicked, ok) = {
+                let g = latch.state.lock().unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                test_hooks::record_written(g.written);
+                (g.panicked, g.ok)
+            };
+            match own {
+                Err(payload) => resume_unwind(payload),
+                Ok(_) if panicked => panic!("rowpool: a worker segment panicked"),
+                Ok(own_ok) => own_ok && ok,
+            }
+        }
+    }
+
+    /// Test-only injection (design §9): per call, carried from the calling thread's flag into its jobs, so tests running in parallel do
+    /// not see each other's injections; and the "next build fails" switch, armed only in a child process.
+    #[cfg(test)]
+    pub(crate) mod test_hooks {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Duration;
+
+        pub(crate) const INJECTED: &str = "rowpool test: injected panic";
+
+        /// What one call injects; `job_panic` bit i makes job i panic, `job_before`/`job_after` are per-job pauses in ms.
+        #[derive(Clone, Copy, Default)]
+        pub(crate) struct CallInject {
+            pub job_panic: u8,
+            pub job_before: [u64; 3],
+            pub job_after: [u64; 3],
+            pub caller_panic: bool,
+            pub caller_after_push: u64,
+            pub caller_before_wait: u64,
+        }
+
+        #[derive(Clone, Copy, Default)]
+        pub(super) struct JobInject {
+            pub panic: bool,
+            pub before: u64,
+            pub after: u64,
+        }
+
+        impl CallInject {
+            pub(super) fn job(&self, i: usize) -> JobInject {
+                JobInject { panic: self.job_panic & (1 << i) != 0, before: self.job_before[i], after: self.job_after[i] }
+            }
+        }
+
+        thread_local! {
+            static NEXT: Cell<CallInject> = const { Cell::new(CallInject {
+                job_panic: 0, job_before: [0; 3], job_after: [0; 3], caller_panic: false, caller_after_push: 0, caller_before_wait: 0,
+            }) };
+            static WRITTEN: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+        static FAIL_NEXT_BUILD: AtomicBool = AtomicBool::new(false);
+
+        /// Arms the injection of this thread's calls (until changed).
+        pub(crate) fn set(i: CallInject) {
+            NEXT.with(|n| n.set(i));
+        }
+        pub(super) fn call_inject() -> CallInject {
+            NEXT.with(|n| n.get())
+        }
+        pub(super) fn pause(ms: u64) {
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        pub(super) fn record_written(w: usize) {
+            WRITTEN.with(|x| x.set(Some(w)));
+        }
+        /// Worker segments that had finished computing when this thread's last split product stopped waiting.
+        pub(crate) fn last_written() -> Option<usize> {
+            WRITTEN.with(|x| x.get())
+        }
+        /// Child processes only (it changes the process's one pool): the next `get_or_build` fails to start its workers.
+        pub(crate) fn arm_fail_next_build() {
+            FAIL_NEXT_BUILD.store(true, Relaxed);
+        }
+        pub(super) fn fail_next_build() -> bool {
+            FAIL_NEXT_BUILD.swap(false, Relaxed)
+        }
+    }
+
+    /// Tests: a pool of their own (not the process's), and the injection hooks.
+    #[cfg(test)]
+    pub(super) fn test_pool() -> Pool {
+        build(WORKERS, &spawn_worker).expect("test pool")
+    }
+    #[cfg(test)]
+    pub(super) fn failing_build() -> Option<Pool> {
+        build(WORKERS, &|_, _| false)
+    }
 }
 
 /// Runs one kernel; false (and nothing computed) when this CPU does not have it. The one place the vector kernels are called from: it
@@ -1510,6 +1903,78 @@ struct Layer {
     fc2_b: Vec<f32>,
 }
 
+/// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
+/// `docs/spec/privacy.md` §5.2).
+///
+/// Intentionally does NOT implement `Debug` (`docs/spec/c-abi.md` §7). Every buffer is pre-reserved
+/// with `try_reserve` (falling back to on-demand growth) and grown monotonically via `ensure_len`
+/// so pages beyond the historical high-water mark are never touched.
+struct Scratch {
+    x: Vec<f32>,
+    ln: Vec<f32>,
+    proj: Vec<f32>,
+    rows: Vec<f32>,
+    big: Vec<f32>,
+    kv: Vec<f32>,
+}
+
+fn mul_checked(a: usize, b: usize) -> usize {
+    a.checked_mul(b).expect("tinylm scratch size overflow")
+}
+
+fn try_reserve_buf(cap: Option<usize>) -> Vec<f32> {
+    let mut buf = Vec::new();
+    if let Some(n) = cap {
+        let _ = buf.try_reserve(n);
+    }
+    buf
+}
+
+fn ensure_len(buf: &mut Vec<f32>, need: usize) -> &mut [f32] {
+    if buf.len() < need {
+        buf.resize(need, 0.0);
+    }
+    &mut buf[..need]
+}
+
+impl Scratch {
+    fn new(n_layers: usize, d: usize, ctx: usize, v: usize) -> Self {
+        let max_rows = BATCH.checked_mul(ctx);
+        let max_score_rows = ctx.checked_sub(1).and_then(|c| BATCH.checked_mul(c));
+        let x_cap = max_rows.and_then(|r| r.checked_mul(d));
+        let rows_cap = max_score_rows.and_then(|r| r.checked_mul(d));
+        let big_hidden_cap = x_cap.and_then(|rd| rd.checked_mul(12));
+        let big_logits_cap = max_score_rows.and_then(|r| r.checked_mul(v));
+        let big_cap = big_hidden_cap.zip(big_logits_cap).map(|(a, b)| a.max(b));
+        let kv_cap = n_layers
+            .checked_mul(2)
+            .and_then(|n| max_rows.and_then(|r| n.checked_mul(r)))
+            .and_then(|nr| nr.checked_mul(d));
+        Self {
+            x: try_reserve_buf(x_cap),
+            ln: try_reserve_buf(x_cap),
+            proj: try_reserve_buf(x_cap),
+            rows: try_reserve_buf(rows_cap),
+            big: try_reserve_buf(big_cap),
+            kv: try_reserve_buf(kv_cap),
+        }
+    }
+}
+
+enum ScratchLoan<'a> {
+    Locked(std::sync::MutexGuard<'a, Option<Scratch>>),
+    Temp(Scratch),
+}
+
+impl ScratchLoan<'_> {
+    fn as_mut(&mut self) -> &mut Scratch {
+        match self {
+            ScratchLoan::Locked(g) => g.as_mut().expect("tinylm scratch initialized on lock"),
+            ScratchLoan::Temp(s) => s,
+        }
+    }
+}
+
 pub struct TinyLm {
     n_head: usize,
     d: usize,
@@ -1550,6 +2015,10 @@ pub struct TinyLm {
     /// Test-only fault injection for runtime SME error codes (`0` none, `1` TPIDR2, `2` SVL).
     #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
     inject_sme_error: std::sync::atomic::AtomicU8,
+    /// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
+    /// `docs/spec/privacy.md` §5.2). Lazily created on the first scored forward pass;
+    /// dropped with the model.
+    scratch: std::sync::Mutex<Option<Scratch>>,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -1866,6 +2335,7 @@ impl TinyLm {
             logits_route_a: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
             inject_sme_error: std::sync::atomic::AtomicU8::new(0),
+            scratch: std::sync::Mutex::new(None),
             raw: raw.seal(),
         })
     }
@@ -2052,20 +2522,40 @@ impl TinyLm {
         self.rerank_ll_with_hook(be, cands, k, || {})
     }
 
+    fn borrow_scratch(&self) -> ScratchLoan<'_> {
+        let make = || Scratch::new(self.layers.len(), self.d, self.ctx, self.v);
+        match self.scratch.try_lock() {
+            Ok(mut g) => {
+                g.get_or_insert_with(make);
+                ScratchLoan::Locked(g)
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut g = e.into_inner();
+                g.get_or_insert_with(make);
+                ScratchLoan::Locked(g)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => ScratchLoan::Temp(make()),
+        }
+    }
+
     /// ITEM-E §3.1–§3.3: scores `cands` under shared key `k` by grouping non-empty candidates with
     /// the same truncated prefix `&seq[..st]` (`[BOS] + k_eff`), running one packed prefix forward
-    /// pass with a single-call local KV cache, one packed suffix forward pass reading cached prefix
-    /// K/V then suffix K/V in exact ascending `tj` order, and one combined `mul_logits` pass that
-    /// computes shared first-token logits (`p = st - 1`) once per group. `between_passes` is a
-    /// no-op in production and lets tests force purgeable slabs empty between prefix and suffix.
+    /// pass writing per-layer prefix K/V into the model's reusable `Scratch` buffer, one packed
+    /// suffix forward pass reading those K/V values then suffix K/V in exact ascending `tj` order,
+    /// and one combined `mul_logits` pass that computes shared first-token logits (`p = st - 1`)
+    /// once per group. `between_passes` is a no-op in production and lets tests force purgeable
+    /// slabs empty between prefix and suffix.
     fn rerank_ll_with_hook(
         &self, be: Backend, cands: &[&str], k: &str, between_passes: impl FnOnce(),
     ) -> Result<Vec<f64>, TinyLmError> {
         let seqs = cands.iter().map(|c| self.sequence(k, c)).collect::<Result<Vec<_>, _>>()?;
-        // SEC-11: no scored position (every candidate empty): return all 0 without pinning any slab.
+        // SEC-11: no scored position (every candidate empty): return all 0 without pinning any slab or creating Scratch.
         if seqs.iter().all(|(q, st)| q.len() <= *st) {
             return Ok(vec![0.0; seqs.len()]);
         }
+        let mut loan = self.borrow_scratch();
+        let scratch = loan.as_mut();
+
         let groups = group_by_effective_prefix(&seqs);
         // §3.2 (rev 6.5): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
         // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink;
@@ -2083,7 +2573,7 @@ impl TinyLm {
         if apple_small_model || short_prefix {
             let mut out = Vec::with_capacity(seqs.len());
             for chunk in seqs.chunks(BATCH) {
-                out.extend(self.ll_batch(be, chunk));
+                out.extend(self.ll_batch(be, chunk, scratch));
             }
             return Ok(out);
         }
@@ -2124,161 +2614,206 @@ impl TinyLm {
             }
         }
 
-        // --- Pass 1 (§3.2): Prefix forward pass + single-call local KV cache ---
-        let mut x_pre = vec![0f32; r_pre * d];
+        // --- Pass 1 (§3.2): Prefix forward pass + single-call prefix K/V into `scratch.kv` ---
+        let rd_pre = mul_checked(r_pre, d);
+        let big_need_pre = mul_checked(12, rd_pre);
+        let kv_layer_stride = mul_checked(2, rd_pre);
+        let kv_need = mul_checked(self.layers.len(), kv_layer_stride);
+
         let mut emb_tmp = vec![0f32; d];
-        for (g, &(pre_off, pre_len)) in groups.iter().zip(&pre_spans) {
-            for ti in 0..pre_len {
-                self.emb_row(g.prefix[ti] as usize, &mut emb_tmp);
-                let p = &self.pos[ti * d..][..d];
-                let r = pre_off + ti;
-                x_pre[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
-            }
-        }
-
-        let mut kv_cache: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(self.layers.len());
         let mut s = vec![0f32; max_seq_len];
-        for l in &self.layers {
-            let mut qkv_pre = bias_rows(&l.qkv_b, r_pre);
-            self.mul(be, &layer_norm(&x_pre, &l.ln1_w, &l.ln1_b), &l.qkv_w, &mut qkv_pre, (r_pre, d, 3 * d), false);
+        let last_pre_lnf = {
+            let x_pre = ensure_len(&mut scratch.x, rd_pre);
+            let ln_pre = ensure_len(&mut scratch.ln, rd_pre);
+            let proj_pre = ensure_len(&mut scratch.proj, rd_pre);
+            let big_pre = ensure_len(&mut scratch.big, big_need_pre);
+            let kv_buf = ensure_len(&mut scratch.kv, kv_need);
 
-            let mut k_layer = Vec::with_capacity(r_pre * d);
-            let mut v_layer = Vec::with_capacity(r_pre * d);
-            for row in qkv_pre.chunks_exact(3 * d) {
-                k_layer.extend_from_slice(&row[d..2 * d]);
-                v_layer.extend_from_slice(&row[2 * d..3 * d]);
-            }
-            kv_cache.push((k_layer, v_layer));
-
-            let mut att_pre = vec![0f32; r_pre * d];
-            for &(pre_off, pre_len) in &pre_spans {
-                for hd in 0..h {
-                    for ti in 0..pre_len {
-                        let q = &qkv_pre[(pre_off + ti) * 3 * d + hd * dh..][..dh];
-                        for tj in 0..=ti {
-                            let k = &qkv_pre[(pre_off + tj) * 3 * d + d + hd * dh..][..dh];
-                            s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
-                        }
-                        let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        // Scalar exp on both paths: identical to `hidden()`.
-                        s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
-                        let sum: f32 = s[..=ti].iter().sum();
-                        let o = &mut att_pre[(pre_off + ti) * d + hd * dh..][..dh];
-                        for tj in 0..=ti {
-                            let v = &qkv_pre[(pre_off + tj) * 3 * d + 2 * d + hd * dh..][..dh];
-                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
-                        }
-                    }
+            for (g, &(pre_off, pre_len)) in groups.iter().zip(&pre_spans) {
+                for ti in 0..pre_len {
+                    self.emb_row(g.prefix[ti] as usize, &mut emb_tmp);
+                    let p = &self.pos[ti * d..][..d];
+                    let r = pre_off + ti;
+                    x_pre[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
                 }
             }
-            let mut proj = bias_rows(&l.proj_b, r_pre);
-            self.mul(be, &att_pre, &l.proj_w, &mut proj, (r_pre, d, d), false);
-            x_pre.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
-            let mut f = bias_rows(&l.fc1_b, r_pre);
-            self.mul(be, &layer_norm(&x_pre, &l.ln2_w, &l.ln2_b), &l.fc1_w, &mut f, (r_pre, d, 4 * d), false);
-            gelu(be, &mut f);
-            let mut o = bias_rows(&l.fc2_b, r_pre);
-            self.mul(be, &f, &l.fc2_w, &mut o, (r_pre, 4 * d, d), false);
-            x_pre.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
-        }
 
-        // Final LayerNorm of each group's last prefix position (`p = st - 1`) for §3.3 shared logits.
-        let mut last_pre_x = Vec::with_capacity(groups.len() * d);
-        for &(pre_off, pre_len) in &pre_spans {
-            let last_r = pre_off + pre_len - 1;
-            last_pre_x.extend_from_slice(&x_pre[last_r * d..(last_r + 1) * d]);
-        }
-        drop(x_pre);
-        let last_pre_lnf = layer_norm(&last_pre_x, &self.lnf_w, &self.lnf_b);
+            let (seg0, rest) = big_pre.split_at_mut(mul_checked(4, rd_pre));
+            let (fc1, tanh_buf) = rest.split_at_mut(mul_checked(4, rd_pre));
+
+            for (li, l) in self.layers.iter().enumerate() {
+                {
+                    let (qkv_pre, att_pre) = seg0.split_at_mut(mul_checked(3, rd_pre));
+                    bias_rows_into(&l.qkv_b, r_pre, qkv_pre);
+                    layer_norm_into(x_pre, &l.ln1_w, &l.ln1_b, ln_pre);
+                    self.mul(be, ln_pre, &l.qkv_w, qkv_pre, (r_pre, d, 3 * d), false);
+
+                    let kv_base = mul_checked(li, kv_layer_stride);
+                    let (k_layer, v_layer) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at_mut(rd_pre);
+                    for (ri, row) in qkv_pre.chunks_exact(3 * d).enumerate() {
+                        let dst = ri * d;
+                        k_layer[dst..dst + d].copy_from_slice(&row[d..2 * d]);
+                        v_layer[dst..dst + d].copy_from_slice(&row[2 * d..3 * d]);
+                    }
+
+                    att_pre.fill(0.0);
+                    for &(pre_off, pre_len) in &pre_spans {
+                        for hd in 0..h {
+                            for ti in 0..pre_len {
+                                let q = &qkv_pre[(pre_off + ti) * 3 * d + hd * dh..][..dh];
+                                for tj in 0..=ti {
+                                    let k = &qkv_pre[(pre_off + tj) * 3 * d + d + hd * dh..][..dh];
+                                    s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                                }
+                                let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                // Scalar exp on both paths: identical to `hidden()`.
+                                s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
+                                let sum: f32 = s[..=ti].iter().sum();
+                                let o = &mut att_pre[(pre_off + ti) * d + hd * dh..][..dh];
+                                for tj in 0..=ti {
+                                    let v = &qkv_pre[(pre_off + tj) * 3 * d + 2 * d + hd * dh..][..dh];
+                                    o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                                }
+                            }
+                        }
+                    }
+                    bias_rows_into(&l.proj_b, r_pre, proj_pre);
+                    self.mul(be, att_pre, &l.proj_w, proj_pre, (r_pre, d, d), false);
+                    x_pre.iter_mut().zip(proj_pre.iter()).for_each(|(a, b)| *a += b);
+                }
+                bias_rows_into(&l.fc1_b, r_pre, fc1);
+                layer_norm_into(x_pre, &l.ln2_w, &l.ln2_b, ln_pre);
+                self.mul(be, ln_pre, &l.fc1_w, fc1, (r_pre, d, 4 * d), false);
+                gelu_into(be, fc1, seg0, tanh_buf);
+                bias_rows_into(&l.fc2_b, r_pre, proj_pre);
+                self.mul(be, fc1, &l.fc2_w, proj_pre, (r_pre, 4 * d, d), false);
+                x_pre.iter_mut().zip(proj_pre.iter()).for_each(|(a, b)| *a += b);
+            }
+
+            // Final LayerNorm of each group's last prefix position (`p = st - 1`) for §3.3 shared logits.
+            // Kept as a small local Vec (`groups.len() * d`) so Pass 2 can reuse `scratch.ln`.
+            let mut last_pre_x = Vec::with_capacity(mul_checked(groups.len(), d));
+            for &(pre_off, pre_len) in &pre_spans {
+                let last_r = pre_off + pre_len - 1;
+                last_pre_x.extend_from_slice(&x_pre[last_r * d..(last_r + 1) * d]);
+            }
+            layer_norm(&last_pre_x, &self.lnf_w, &self.lnf_b)
+        };
 
         between_passes();
 
-        // --- Pass 2 (§3.2): Suffix forward pass using cached prefix K, V ---
-        let mut x_suf = vec![0f32; r_suf * d];
-        for item in &suf_items {
-            let pre_len = pre_spans[item.group_idx].1;
-            let seq = &seqs[item.cand_idx].0;
-            for rel in 0..item.suf_len {
-                let abs_pos = pre_len + rel;
-                self.emb_row(seq[abs_pos] as usize, &mut emb_tmp);
-                let p = &self.pos[abs_pos * d..][..d];
-                let r = item.suf_off + rel;
-                x_suf[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
-            }
-        }
+        // --- Pass 2 (§3.2): Suffix forward pass using prefix K, V in `scratch.kv` ---
+        let rd_suf = mul_checked(r_suf, d);
+        let big_need_suf = mul_checked(12, rd_suf);
+        {
+            let x_suf = ensure_len(&mut scratch.x, rd_suf);
+            let ln_suf = ensure_len(&mut scratch.ln, rd_suf);
+            let proj_suf = ensure_len(&mut scratch.proj, rd_suf);
+            let big_suf = ensure_len(&mut scratch.big, big_need_suf);
+            let kv_buf = &scratch.kv[..kv_need];
 
-        for (li, l) in self.layers.iter().enumerate() {
-            let mut qkv_suf = bias_rows(&l.qkv_b, r_suf);
-            self.mul(be, &layer_norm(&x_suf, &l.ln1_w, &l.ln1_b), &l.qkv_w, &mut qkv_suf, (r_suf, d, 3 * d), false);
-
-            let (k_pre, v_pre) = &kv_cache[li];
-            let mut att_suf = vec![0f32; r_suf * d];
             for item in &suf_items {
-                let (pre_off, pre_len) = pre_spans[item.group_idx];
-                let (suf_off, suf_len) = (item.suf_off, item.suf_len);
-                for hd in 0..h {
-                    for rel in 0..suf_len {
-                        let abs_ti = pre_len + rel;
-                        let q = &qkv_suf[(suf_off + rel) * 3 * d + hd * dh..][..dh];
-                        for tj in 0..pre_len {
-                            let k = &k_pre[(pre_off + tj) * d + hd * dh..][..dh];
-                            s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
-                        }
-                        for rj in 0..=rel {
-                            let k = &qkv_suf[(suf_off + rj) * 3 * d + d + hd * dh..][..dh];
-                            s[pre_len + rj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
-                        }
-                        let m = s[..=abs_ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        // Scalar exp on both paths: identical to `hidden()`.
-                        s[..=abs_ti].iter_mut().for_each(|e| *e = (*e - m).exp());
-                        let sum: f32 = s[..=abs_ti].iter().sum();
-                        let o = &mut att_suf[(suf_off + rel) * d + hd * dh..][..dh];
-                        for tj in 0..pre_len {
-                            let v = &v_pre[(pre_off + tj) * d + hd * dh..][..dh];
-                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
-                        }
-                        for rj in 0..=rel {
-                            let v = &qkv_suf[(suf_off + rj) * 3 * d + 2 * d + hd * dh..][..dh];
-                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[pre_len + rj] / sum * v);
-                        }
-                    }
+                let pre_len = pre_spans[item.group_idx].1;
+                let seq = &seqs[item.cand_idx].0;
+                for rel in 0..item.suf_len {
+                    let abs_pos = pre_len + rel;
+                    self.emb_row(seq[abs_pos] as usize, &mut emb_tmp);
+                    let p = &self.pos[abs_pos * d..][..d];
+                    let r = item.suf_off + rel;
+                    x_suf[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
                 }
             }
-            let mut proj = bias_rows(&l.proj_b, r_suf);
-            self.mul(be, &att_suf, &l.proj_w, &mut proj, (r_suf, d, d), false);
-            x_suf.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
-            let mut f = bias_rows(&l.fc1_b, r_suf);
-            self.mul(be, &layer_norm(&x_suf, &l.ln2_w, &l.ln2_b), &l.fc1_w, &mut f, (r_suf, d, 4 * d), false);
-            gelu(be, &mut f);
-            let mut o = bias_rows(&l.fc2_b, r_suf);
-            self.mul(be, &f, &l.fc2_w, &mut o, (r_suf, 4 * d, d), false);
-            x_suf.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+
+            let (seg0, rest) = big_suf.split_at_mut(mul_checked(4, rd_suf));
+            let (fc1, tanh_buf) = rest.split_at_mut(mul_checked(4, rd_suf));
+
+            for (li, l) in self.layers.iter().enumerate() {
+                {
+                    let (qkv_suf, att_suf) = seg0.split_at_mut(mul_checked(3, rd_suf));
+                    bias_rows_into(&l.qkv_b, r_suf, qkv_suf);
+                    layer_norm_into(x_suf, &l.ln1_w, &l.ln1_b, ln_suf);
+                    self.mul(be, ln_suf, &l.qkv_w, qkv_suf, (r_suf, d, 3 * d), false);
+
+                    let kv_base = mul_checked(li, kv_layer_stride);
+                    let (k_pre, v_pre) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at(rd_pre);
+                    att_suf.fill(0.0);
+                    for item in &suf_items {
+                        let (pre_off, pre_len) = pre_spans[item.group_idx];
+                        let (suf_off, suf_len) = (item.suf_off, item.suf_len);
+                        for hd in 0..h {
+                            for rel in 0..suf_len {
+                                let abs_ti = pre_len + rel;
+                                let q = &qkv_suf[(suf_off + rel) * 3 * d + hd * dh..][..dh];
+                                for tj in 0..pre_len {
+                                    let k = &k_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                                    s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                                }
+                                for rj in 0..=rel {
+                                    let k = &qkv_suf[(suf_off + rj) * 3 * d + d + hd * dh..][..dh];
+                                    s[pre_len + rj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                                }
+                                let m = s[..=abs_ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                                // Scalar exp on both paths: identical to `hidden()`.
+                                s[..=abs_ti].iter_mut().for_each(|e| *e = (*e - m).exp());
+                                let sum: f32 = s[..=abs_ti].iter().sum();
+                                let o = &mut att_suf[(suf_off + rel) * d + hd * dh..][..dh];
+                                for tj in 0..pre_len {
+                                    let v = &v_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                                    o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                                }
+                                for rj in 0..=rel {
+                                    let v = &qkv_suf[(suf_off + rj) * 3 * d + 2 * d + hd * dh..][..dh];
+                                    o.iter_mut().zip(v).for_each(|(o, v)| *o += s[pre_len + rj] / sum * v);
+                                }
+                            }
+                        }
+                    }
+                    bias_rows_into(&l.proj_b, r_suf, proj_suf);
+                    self.mul(be, att_suf, &l.proj_w, proj_suf, (r_suf, d, d), false);
+                    x_suf.iter_mut().zip(proj_suf.iter()).for_each(|(a, b)| *a += b);
+                }
+                bias_rows_into(&l.fc1_b, r_suf, fc1);
+                layer_norm_into(x_suf, &l.ln2_w, &l.ln2_b, ln_suf);
+                self.mul(be, ln_suf, &l.fc1_w, fc1, (r_suf, d, 4 * d), false);
+                gelu_into(be, fc1, seg0, tanh_buf);
+                bias_rows_into(&l.fc2_b, r_suf, proj_suf);
+                self.mul(be, fc1, &l.fc2_w, proj_suf, (r_suf, 4 * d, d), false);
+                x_suf.iter_mut().zip(proj_suf.iter()).for_each(|(a, b)| *a += b);
+            }
+            layer_norm_into(x_suf, &self.lnf_w, &self.lnf_b, ln_suf);
         }
-        drop(kv_cache);
-        let lnf_suf = layer_norm(&x_suf, &self.lnf_w, &self.lnf_b);
 
         // --- Pass 3 (§3.3): One combined `mul_logits` for shared first-token rows + remaining suffix rows ---
         let rem_rows_cap = r_suf - suf_items.len();
-        let mut logits_in = Vec::with_capacity((groups.len() + rem_rows_cap) * d);
-        logits_in.extend_from_slice(&last_pre_lnf);
+        let total_rows = groups.len() + rem_rows_cap;
+        let rows_need = mul_checked(total_rows, d);
+        let logits_in = ensure_len(&mut scratch.rows, rows_need);
+        let lnf_suf = &scratch.ln[..rd_suf];
+        let mut off = 0usize;
+        logits_in[off..off + last_pre_lnf.len()].copy_from_slice(&last_pre_lnf);
+        off += last_pre_lnf.len();
         let mut rem_targets: Vec<(usize, usize)> = Vec::with_capacity(rem_rows_cap);
         for item in &suf_items {
             let pre_len = pre_spans[item.group_idx].1;
             let seq = &seqs[item.cand_idx].0;
             for rel in 0..item.suf_len - 1 {
                 let r = item.suf_off + rel;
-                logits_in.extend_from_slice(&lnf_suf[r * d..(r + 1) * d]);
+                logits_in[off..off + d].copy_from_slice(&lnf_suf[r * d..(r + 1) * d]);
+                off += d;
                 rem_targets.push((item.cand_idx, seq[pre_len + rel + 1] as usize));
             }
         }
+        assert_eq!(off, rows_need, "tinylm rows cursor mismatch");
+        assert_eq!(groups.len() + rem_targets.len(), total_rows, "tinylm total_rows mismatch");
 
         let v = self.v;
-        let total_rows = groups.len() + rem_targets.len();
-        let mut logits = vec![0f32; total_rows * v];
-        self.mul_logits(be, &logits_in, &mut logits, (total_rows, d, v));
+        let logits_need = mul_checked(total_rows, v);
+        let logits = ensure_len(&mut scratch.big, logits_need);
+        logits.fill(0.0);
+        self.mul_logits(be, logits_in, logits, (total_rows, d, v));
 
         let (mut ll, mut e) = (vec![0f64; seqs.len()], vec![0f32; v]);
-        let (shared_logits, rem_logits) = logits.split_at_mut(groups.len() * v);
+        let (shared_logits, rem_logits) = logits.split_at_mut(mul_checked(groups.len(), v));
         // §3.3: compute max, exp, and f64 log_sum once per group for `p = st - 1` (first candidate char).
         for (z, g) in shared_logits.chunks_exact_mut(v).zip(&groups) {
             let m = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -2400,38 +2935,57 @@ impl TinyLm {
 
     pub fn ll_many_with(&self, be: Backend, items: &[(&str, &str)]) -> Result<Vec<f64>, TinyLmError> {
         let mut out = Vec::with_capacity(items.len());
+        let mut loan: Option<ScratchLoan<'_>> = None;
         for chunk in items.chunks(BATCH) {
             let seqs = chunk.iter().map(|(k, c)| self.sequence(k, c)).collect::<Result<Vec<_>, _>>()?;
-            out.extend(self.ll_batch(be, &seqs));
+            // SEC-11: no scored position (every c empty): every LL is 0 without running the model or creating Scratch.
+            if seqs.iter().all(|(q, st)| q.len() <= *st) {
+                out.resize(out.len() + seqs.len(), 0.0);
+                continue;
+            }
+            let scratch = loan.get_or_insert_with(|| self.borrow_scratch()).as_mut();
+            out.extend(self.ll_batch(be, &seqs, scratch));
         }
         Ok(out)
     }
 
     /// One right-padded batch: the hidden states, then the logits of only the positions that predict a token of c.
-    fn ll_batch(&self, be: Backend, seqs: &[(Vec<u32>, usize)]) -> Vec<f64> {
+    fn ll_batch(&self, be: Backend, seqs: &[(Vec<u32>, usize)], scratch: &mut Scratch) -> Vec<f64> {
         // SEC-11: no scored position (every c empty): every LL is 0, as the products over zero rows would give, without running the model
         // (no matrix restored or pinned, no m = 0 product).
         if seqs.iter().all(|(q, st)| q.len() <= *st) {
             return vec![0.0; seqs.len()];
         }
         let (d, t) = (self.d, seqs.iter().map(|(q, _)| q.len()).max().unwrap());
-        let mut ids = vec![PAD; seqs.len() * t];
+        let mut ids = vec![PAD; mul_checked(seqs.len(), t)];
         for (b, (q, _)) in seqs.iter().enumerate() {
             ids[b * t..b * t + q.len()].copy_from_slice(q);
         }
         let lens: Vec<usize> = seqs.iter().map(|(q, _)| q.len()).collect();
-        let x = self.hidden(be, &ids, &lens, t);
+        self.hidden(be, &ids, &lens, t, scratch);
+        // Final-LayerNorm hidden states are in `scratch.ln[..ids.len() * d]`.
         // Position p of sequence b predicts token p + 1; the scored ones are p = st - 1 ..= len - 2.
-        let (mut rows, mut targets) = (Vec::new(), Vec::new());
+        let total_rows: usize = seqs.iter().map(|(q, st)| q.len().saturating_sub(*st)).sum();
+        let rows_need = mul_checked(total_rows, d);
+        let rows = ensure_len(&mut scratch.rows, rows_need);
+        let x = &scratch.ln[..mul_checked(ids.len(), d)];
+        let mut targets = Vec::with_capacity(total_rows);
+        let mut off = 0usize;
         for (b, (q, st)) in seqs.iter().enumerate() {
             for p in st - 1..q.len() - 1 {
-                rows.extend_from_slice(&x[(b * t + p) * d..(b * t + p + 1) * d]);
+                let src = mul_checked(b * t + p, d);
+                rows[off..off + d].copy_from_slice(&x[src..src + d]);
+                off += d;
                 targets.push((b, q[p + 1] as usize));
             }
         }
+        assert_eq!(off, rows_need, "tinylm rows cursor mismatch");
+        assert_eq!(targets.len(), total_rows, "tinylm targets count mismatch");
         let v = self.v;
-        let mut logits = vec![0f32; targets.len() * v];
-        self.mul_logits(be, &rows, &mut logits, (targets.len(), d, v));
+        let logits_need = mul_checked(total_rows, v);
+        let logits = ensure_len(&mut scratch.big, logits_need);
+        logits.fill(0.0);
+        self.mul_logits(be, rows, logits, (total_rows, d, v));
         let (mut ll, mut e) = (vec![0f64; seqs.len()], vec![0f32; v]);
         for (z, &(b, target)) in logits.chunks_exact_mut(v).zip(&targets) {
             let m = z.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -2444,12 +2998,19 @@ impl TinyLm {
         ll
     }
 
-    /// The final-LayerNorm hidden states (B * T rows of d) of the padded batch `ids` (B * T) with real lengths `lens`.
+    /// Writes the final-LayerNorm hidden states (B * T rows of d) of the padded batch `ids` (B * T)
+    /// with real lengths `lens` into `scratch.ln[..ids.len() * d]`.
     /// Attention only runs for real positions and only looks backwards (the causal mask); padded rows are never read.
-    fn hidden(&self, be: Backend, ids: &[u32], lens: &[usize], t: usize) -> Vec<f32> {
+    fn hidden(&self, be: Backend, ids: &[u32], lens: &[usize], t: usize, scratch: &mut Scratch) {
         let (d, h) = (self.d, self.n_head);
         let (dh, rows) = (d / h, ids.len());
-        let mut x = vec![0f32; rows * d];
+        let rd = mul_checked(rows, d);
+        let big_need = mul_checked(12, rd);
+        let x = ensure_len(&mut scratch.x, rd);
+        let ln = ensure_len(&mut scratch.ln, rd);
+        let proj = ensure_len(&mut scratch.proj, rd);
+        let big = ensure_len(&mut scratch.big, big_need);
+
         let mut e = vec![0f32; d];
         for (r, &id) in ids.iter().enumerate() {
             self.emb_row(id as usize, &mut e);
@@ -2458,41 +3019,48 @@ impl TinyLm {
         }
         let scale = (dh as f32).sqrt();
         let mut s = vec![0f32; t];
+        let (seg0, rest) = big.split_at_mut(mul_checked(4, rd));
+        let (fc1, tanh_buf) = rest.split_at_mut(mul_checked(4, rd));
         for l in &self.layers {
-            let mut qkv = bias_rows(&l.qkv_b, rows);
-            self.mul(be, &layer_norm(&x, &l.ln1_w, &l.ln1_b), &l.qkv_w, &mut qkv, (rows, d, 3 * d), false);
-            let mut att = vec![0f32; rows * d];
-            for (b, &len) in lens.iter().enumerate() {
-                for hd in 0..h {
-                    for ti in 0..len {
-                        let q = &qkv[(b * t + ti) * 3 * d + hd * dh..][..dh];
-                        for tj in 0..=ti {
-                            let k = &qkv[(b * t + tj) * 3 * d + d + hd * dh..][..dh];
-                            s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
-                        }
-                        let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        // Scalar exp on both paths: at most ctx values per row, where a vForce call per row costs more than it saves.
-                        s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
-                        let sum: f32 = s[..=ti].iter().sum();
-                        let o = &mut att[(b * t + ti) * d + hd * dh..][..dh];
-                        for tj in 0..=ti {
-                            let v = &qkv[(b * t + tj) * 3 * d + 2 * d + hd * dh..][..dh];
-                            o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+            {
+                let (qkv, att) = seg0.split_at_mut(mul_checked(3, rd));
+                bias_rows_into(&l.qkv_b, rows, qkv);
+                layer_norm_into(x, &l.ln1_w, &l.ln1_b, ln);
+                self.mul(be, ln, &l.qkv_w, qkv, (rows, d, 3 * d), false);
+                att.fill(0.0);
+                for (b, &len) in lens.iter().enumerate() {
+                    for hd in 0..h {
+                        for ti in 0..len {
+                            let q = &qkv[(b * t + ti) * 3 * d + hd * dh..][..dh];
+                            for tj in 0..=ti {
+                                let k = &qkv[(b * t + tj) * 3 * d + d + hd * dh..][..dh];
+                                s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                            }
+                            let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            // Scalar exp on both paths: at most ctx values per row, where a vForce call per row costs more than it saves.
+                            s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
+                            let sum: f32 = s[..=ti].iter().sum();
+                            let o = &mut att[(b * t + ti) * d + hd * dh..][..dh];
+                            for tj in 0..=ti {
+                                let v = &qkv[(b * t + tj) * 3 * d + 2 * d + hd * dh..][..dh];
+                                o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                            }
                         }
                     }
                 }
+                bias_rows_into(&l.proj_b, rows, proj);
+                self.mul(be, att, &l.proj_w, proj, (rows, d, d), false);
+                x.iter_mut().zip(proj.iter()).for_each(|(a, b)| *a += b);
             }
-            let mut proj = bias_rows(&l.proj_b, rows);
-            self.mul(be, &att, &l.proj_w, &mut proj, (rows, d, d), false);
-            x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
-            let mut f = bias_rows(&l.fc1_b, rows);
-            self.mul(be, &layer_norm(&x, &l.ln2_w, &l.ln2_b), &l.fc1_w, &mut f, (rows, d, 4 * d), false);
-            gelu(be, &mut f);
-            let mut o = bias_rows(&l.fc2_b, rows);
-            self.mul(be, &f, &l.fc2_w, &mut o, (rows, 4 * d, d), false);
-            x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+            bias_rows_into(&l.fc1_b, rows, fc1);
+            layer_norm_into(x, &l.ln2_w, &l.ln2_b, ln);
+            self.mul(be, ln, &l.fc1_w, fc1, (rows, d, 4 * d), false);
+            gelu_into(be, fc1, seg0, tanh_buf);
+            bias_rows_into(&l.fc2_b, rows, proj);
+            self.mul(be, fc1, &l.fc2_w, proj, (rows, 4 * d, d), false);
+            x.iter_mut().zip(proj.iter()).for_each(|(a, b)| *a += b);
         }
-        layer_norm(&x, &self.lnf_w, &self.lnf_b)
+        layer_norm_into(x, &self.lnf_w, &self.lnf_b, ln);
     }
 
     /// The int8 matrices in file order: the embedding, then each layer's qkv, proj, fc1 and fc2.
@@ -2570,8 +3138,15 @@ impl TinyLm {
                         return gemm(be, a, &pin, c, dims, trans_b);
                     }
                 }
-                let ran = gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b);
-                debug_assert!(ran, "the selected kernel is one this CPU has");
+                // docs/spec/semantic-rerank.md §2.4: the not-transposed product splits by rows when this thread is in a pool's scope, on
+                // the portable path only: Accelerate's fallback here (a slab that could not be pinned) stays on one thread, so on Apple the
+                // pool stays idle unless the caller asked for Backend::Plain (the bench).
+                let ran = match rowpool::current() {
+                    Some(pool) if !trans_b && be == Backend::Plain => pool.gemm_q8(selected_kernel(), a, q, scales, c, dims),
+                    _ => gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b),
+                };
+                // In release too: a kernel that did not run would leave `c` at the bias and pass it on as the result.
+                assert!(ran, "the selected kernel is one this CPU has");
             }
         }
     }
@@ -2664,36 +3239,62 @@ impl TinyLm {
             Weights::Q8 { at, scales, .. } => {
                 let q = &self.raw[*at..*at + self.emb.rows * self.emb.cols];
                 let ran = gemm_q8(selected_kernel(), a, q, scales, c, dims, true);
-                debug_assert!(ran, "the selected kernel is one this CPU has");
+                assert!(ran, "the selected kernel is one this CPU has");
             }
         }
     }
 }
 
-/// `rows` copies of `b` (the bias; the product is then accumulated onto it).
-fn bias_rows(b: &[f32], rows: usize) -> Vec<f32> {
-    b.iter().cloned().cycle().take(rows * b.len()).collect()
+/// Writes `rows` copies of `b` into `dst` (the bias; the product is then accumulated onto it).
+fn bias_rows_into(b: &[f32], rows: usize, dst: &mut [f32]) {
+    let width = b.len();
+    assert_eq!(dst.len(), mul_checked(rows, width), "tinylm bias_rows_into length mismatch");
+    for row in dst.chunks_exact_mut(width) {
+        row.copy_from_slice(b);
+    }
 }
 
-/// LayerNorm over the last axis, eps 1e-5, as numpy: (x - mean) / sqrt(var + eps) * w + b.
-fn layer_norm(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+/// `rows` copies of `b` as a freshly allocated `Vec` (used by tests).
+#[cfg(test)]
+fn bias_rows(b: &[f32], rows: usize) -> Vec<f32> {
+    let mut dst = vec![0f32; mul_checked(rows, b.len())];
+    bias_rows_into(b, rows, &mut dst);
+    dst
+}
+
+/// LayerNorm over the last axis into `dst`, eps 1e-5, as numpy: (x - mean) / sqrt(var + eps) * w + b.
+fn layer_norm_into(x: &[f32], w: &[f32], b: &[f32], dst: &mut [f32]) {
     let d = w.len();
-    let mut out = Vec::with_capacity(x.len());
-    for row in x.chunks_exact(d) {
+    assert_eq!(dst.len(), x.len(), "tinylm layer_norm_into length mismatch");
+    assert_eq!(b.len(), d, "tinylm layer_norm_into bias length mismatch");
+    assert!(d > 0 && x.len().is_multiple_of(d), "tinylm layer_norm_into shape mismatch");
+    for (row, out_row) in x.chunks_exact(d).zip(dst.chunks_exact_mut(d)) {
         let mu = row.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
         let var = row.iter().map(|&v| (v as f64 - mu).powi(2)).sum::<f64>() / d as f64;
         let inv = 1.0 / (var + 1e-5).sqrt();
-        out.extend(row.iter().zip(w.iter().zip(b)).map(|(&v, (&w, &b))| ((v as f64 - mu) * inv) as f32 * w + b));
+        for ((o, &v), (&w, &b)) in out_row.iter_mut().zip(row).zip(w.iter().zip(b)) {
+            *o = ((v as f64 - mu) * inv) as f32 * w + b;
+        }
     }
+}
+
+/// LayerNorm over the last axis returning a fresh `Vec` (used for small per-group slices).
+fn layer_norm(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    layer_norm_into(x, w, b, &mut out);
     out
 }
 
-/// GELU, tanh form: 0.5 x (1 + tanh(0.7978845608028654 (x + 0.044715 x^3))).
-fn gelu(be: Backend, x: &mut [f32]) {
-    let u: Vec<f32> = x.iter().map(|&v| 0.797_884_560_802_865_4_f32 * (v + 0.044715_f32 * v * v * v)).collect();
-    let mut t = vec![0f32; u.len()];
-    tanh_into(be, &u, &mut t);
-    x.iter_mut().zip(&t).for_each(|(v, t)| *v = 0.5 * *v * (1.0 + t));
+/// GELU, tanh form: 0.5 x (1 + tanh(0.7978845608028654 (x + 0.044715 x^3))), using caller-provided
+/// scratch buffers `u` and `t` of the same length as `x`.
+fn gelu_into(be: Backend, x: &mut [f32], u: &mut [f32], t: &mut [f32]) {
+    assert_eq!(u.len(), x.len(), "tinylm gelu_into u length mismatch");
+    assert_eq!(t.len(), x.len(), "tinylm gelu_into t length mismatch");
+    for (o, &v) in u.iter_mut().zip(x.iter()) {
+        *o = 0.797_884_560_802_865_4_f32 * (v + 0.044715_f32 * v * v * v);
+    }
+    tanh_into(be, u, t);
+    x.iter_mut().zip(t.iter()).for_each(|(v, t)| *v = 0.5 * *v * (1.0 + t));
 }
 
 /// ITEM-E §3.2 (rev 6.5): minimum model dimension `d` for which Apple `Backend::Accelerate`
@@ -3888,19 +4489,22 @@ mod tests {
         assert!(got.iter().all(|x| x.is_finite() && *x < 0.0), "{got:?}");
     }
 
-    /// SEC-11: a batch with no scored position (every candidate empty) is all 0, as before, without running the model: no slab is pinned.
+    /// SEC-11: a batch with no scored position (every candidate empty) is all 0, as before, without running the model: no slab is pinned and no Scratch is created.
     #[test]
     fn ll_many_empty_candidates_short_circuits() {
         let m = TinyLm::parse(&random_file(true)).unwrap();
         for be in [Backend::Plain, Backend::DEFAULT] {
             assert_eq!(m.ll_many_with(be, &[("\u{4e01}\u{4e02}", ""), ("", "")]).unwrap(), [0.0, 0.0]);
+            assert_eq!(m.rerank_ll_with(be, &["", ""], "\u{4e01}\u{4e02}").unwrap(), [0.0, 0.0]);
         }
+        assert!(m.scratch.lock().unwrap().is_none(), "no Scratch was created for empty candidates");
         #[cfg(target_vendor = "apple")]
         assert_eq!(m.purgeable_stats().pin_ok, 0, "no slab was pinned");
         // a batch with one scored candidate still scores it, and the empty one stays 0
         let mixed = m.ll_many(&[("", ""), ("", "\u{4e00}")]).unwrap();
         assert_eq!(mixed[0], 0.0);
         assert!(mixed[1] < 0.0);
+        assert!(m.scratch.lock().unwrap().is_some(), "Scratch initialized on first scored call");
     }
 
     /// docs/spec/semantic-rerank.md §2.3: `load_paired` hashes the mapping it parses; on the shipped files that is the hash of the file on disk and the
@@ -6306,5 +6910,578 @@ mod tests {
         // SINIT opens the gate, but GAMMA_SPLIT = 3.0 still applies to candidate 1's score.
         assert_eq!(pick_masked_penalized(&[0.0, -3.0], &[-2.0, 0.0], 1.0, 2.0, 0.0, &[], &[0.0, 2.5], &[0, 1]), 0);
         assert_eq!(pick_masked_penalized(&[0.0, -3.0], &[-2.0, 0.0], 1.0, 2.0, 0.0, &[], &[0.0, 4.5], &[0, 1]), 1);
+    }
+
+    /// TLM-SCRATCH-1 (a): reusing one model's `Scratch` across long -> short -> long calls,
+    /// interleaving prefix-KV (`rerank_ll_with`) and `ll_batch` (`ll_many_with`), and exceeding
+    /// the pre-reserved `BATCH * ctx` / `BATCH * (ctx - 1)` row cap produces bit-identical LLs
+    /// to a fresh model on every call.
+    #[test]
+    fn scratch_reuse_bit_for_bit_across_shapes_and_over_capacity() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        let check = |label: &str, bytes: &[u8], be: Backend, expect_prefix_kv: bool| {
+            let m = TinyLm::parse(bytes).unwrap();
+            let k_long = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            let k_short = word(&[12, 13, 14, 15, 16, 17, 18, 19]);
+
+            let c1 = word(&[20]);
+            let c1b = word(&[41]);
+            let c2 = word(&[21, 22]);
+            let c3 = word(&[23, 24, 25]);
+            let c4 = word(&[26, 27, 28, 29]);
+            let c5 = word(&[30, 31, 32, 33, 34]);
+            let c5b = word(&[42, 43, 44, 45, 46]);
+            let c6 = word(&[35, 36, 37, 38, 39, 40]);
+
+            // 1. Long multi-group prefix-KV call on ctx = 16:
+            //    c1/c1b/c2/c3 share 12-char k_long (pre_len = 13, 4 members -> saved = 39),
+            //    c5/c5b share 10-char truncated k_long (pre_len = 11, 2 members -> saved = 11),
+            //    c4/c6 form two more groups -> total saved = 50 >= MIN_SAVED_PREFIX_ROWS (32).
+            let cands_long = [c1.as_str(), c1b.as_str(), c2.as_str(), c3.as_str(), c4.as_str(), c5.as_str(), c5b.as_str(), c6.as_str()];
+            let before = prefix_kv_counter::count();
+            let got1 = m.rerank_ll_with(be, &cands_long, &k_long).unwrap();
+            if expect_prefix_kv {
+                assert_eq!(prefix_kv_counter::count() - before, 1, "{label}: step 1 must enter prefix-KV");
+            }
+            let want1 = TinyLm::parse(bytes).unwrap().rerank_ll_with(be, &cands_long, &k_long).unwrap();
+            assert_eq!(bits(&got1), bits(&want1), "{label}: step 1 (long prefix-KV) mismatch");
+
+            // 2. Short ragged `ll_many_with` (much smaller than step 1)
+            let items_short = [(k_short.as_str(), c1.as_str()), ("", c2.as_str()), (k_short.as_str(), "")];
+            let got2 = m.ll_many_with(be, &items_short).unwrap();
+            let want2 = TinyLm::parse(bytes).unwrap().ll_many_with(be, &items_short).unwrap();
+            assert_eq!(bits(&got2), bits(&want2), "{label}: step 2 (short ll_batch) mismatch");
+
+            // 3. Long multi-chunk ragged `ll_many_with` (> BATCH items)
+            let items_long: Vec<(&str, &str)> = vec![
+                (&k_long, &c6),
+                (&k_short, &c1),
+                (&k_long, &c4),
+                ("", &c5),
+                (&k_long, &c2),
+                (&k_short, &c3),
+                (&k_long, &c1),
+                (&k_short, &c6),
+                (&k_long, &c5),
+                (&k_short, &c2),
+            ];
+            let got3 = m.ll_many_with(be, &items_long).unwrap();
+            let want3 = TinyLm::parse(bytes).unwrap().ll_many_with(be, &items_long).unwrap();
+            assert_eq!(bits(&got3), bits(&want3), "{label}: step 3 (long multi-chunk ll_batch) mismatch");
+
+            // 4. Shorter prefix-KV call (smaller `r_pre` than step 1; checks `kv` & `big` reuse)
+            let cands_mid = [c1.as_str(), c2.as_str(), c3.as_str(), c1.as_str(), c2.as_str(), c3.as_str()];
+            let before = prefix_kv_counter::count();
+            let got4 = m.rerank_ll_with(be, &cands_mid, &k_short).unwrap();
+            if expect_prefix_kv {
+                assert_eq!(prefix_kv_counter::count() - before, 1, "{label}: step 4 must enter prefix-KV");
+            }
+            let want4 = TinyLm::parse(bytes).unwrap().rerank_ll_with(be, &cands_mid, &k_short).unwrap();
+            assert_eq!(bits(&got4), bits(&want4), "{label}: step 4 (shorter prefix-KV) mismatch");
+
+            // 5. Over-capacity call: 20 candidates of length 7 with 8-char prefix on ctx = 16 ->
+            //    r_suf = 140 > BATCH * ctx (128) and total_rows = 121 > BATCH * (ctx - 1) (120),
+            //    forcing x/ln/proj/rows/big to grow past initial `try_reserve`.
+            let owned_over: Vec<String> = (0..20u32)
+                .map(|i| word(&[10 + (i % 40), 11 + (i % 40), 12 + (i % 40), 13 + (i % 40), 14 + (i % 40), 15 + (i % 40), 16 + (i % 40)]))
+                .collect();
+            let cands_over: Vec<&str> = owned_over.iter().map(String::as_str).collect();
+            let before = prefix_kv_counter::count();
+            let got5 = m.rerank_ll_with(be, &cands_over, &k_short).unwrap();
+            if expect_prefix_kv {
+                assert_eq!(prefix_kv_counter::count() - before, 1, "{label}: step 5 must enter prefix-KV");
+            }
+            let want5 = TinyLm::parse(bytes).unwrap().rerank_ll_with(be, &cands_over, &k_short).unwrap();
+            assert_eq!(bits(&got5), bits(&want5), "{label}: step 5 (over-capacity prefix-KV) mismatch");
+
+            // 6. Follow-up short call after over-capacity growth (large retained tail beyond `need`).
+            let got6 = m.ll_many_with(be, &items_short).unwrap();
+            assert_eq!(bits(&got6), bits(&want2), "{label}: step 6 (post-over-cap short ll_batch) mismatch");
+        };
+
+        let bytes_d64 = random_file_dims(Store::Int8, 2, 4, 64, 16, 120);
+        check("d64/plain", &bytes_d64, Backend::Plain, true);
+        #[cfg(not(target_vendor = "apple"))]
+        check("d64/default", &bytes_d64, Backend::DEFAULT, true);
+        #[cfg(target_vendor = "apple")]
+        {
+            check("d64/default", &bytes_d64, Backend::DEFAULT, false);
+            let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 16, 120);
+            check("d512/default", &bytes_d512, Backend::DEFAULT, true);
+        }
+    }
+
+    /// TLM-SCRATCH-1 (b): when `self.scratch` is held by another caller, `try_lock` falls back to
+    /// a temporary `Scratch` without blocking and matches a fresh model bit-for-bit.
+    #[test]
+    fn scratch_contention_uses_temp_and_matches_bit_for_bit() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+        let k = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let c1 = word(&[10]);
+        let c2 = word(&[11, 12]);
+        let c3 = word(&[13, 14, 15]);
+        let c4 = word(&[16, 17]);
+        let c5 = word(&[18, 19, 20]);
+        let cands = [c1.as_str(), c2.as_str(), c3.as_str(), c4.as_str(), c5.as_str()];
+        let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
+
+        let check = |label: &str, bytes: &[u8], be: Backend| {
+            let m = TinyLm::parse(bytes).unwrap();
+            // Warm once so the Mutex holds Some(Scratch).
+            let _ = m.ll_many_with(be, &items[..1]).unwrap();
+            let _held = m.scratch.lock().unwrap();
+            let got_batch = m.ll_many_with(be, &items).unwrap();
+            let got_rerank = m.rerank_ll_with(be, &cands, &k).unwrap();
+            drop(_held);
+            let fresh = TinyLm::parse(bytes).unwrap();
+            let want_batch = fresh.ll_many_with(be, &items).unwrap();
+            let want_rerank = fresh.rerank_ll_with(be, &cands, &k).unwrap();
+            assert_eq!(bits(&got_batch), bits(&want_batch), "{label}: contended ll_many_with mismatch");
+            assert_eq!(bits(&got_rerank), bits(&want_rerank), "{label}: contended rerank_ll_with mismatch");
+        };
+
+        let bytes_d64 = random_file_dims(Store::Int8, 2, 4, 64, 24, 120);
+        check("d64/plain", &bytes_d64, Backend::Plain);
+        check("d64/default", &bytes_d64, Backend::DEFAULT);
+        #[cfg(target_vendor = "apple")]
+        {
+            let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 24, 120);
+            check("d512/default", &bytes_d512, Backend::DEFAULT);
+        }
+    }
+
+    /// TLM-SCRATCH-1 (c): recovering from a poisoned `Mutex<Option<Scratch>>` whose 6 buffers
+    /// (including `kv` and tails extending past `need`) are filled with `f32::NAN` produces
+    /// bit-identical LLs on both ragged-padded `ll_batch` and multi-group prefix-KV `rerank_ll_with`
+    /// for both `Backend::DEFAULT` and `Backend::Plain`.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn scratch_poison_recovers_from_nan_filled_buffers_bit_for_bit() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+
+        let k_long = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        let c1 = word(&[21]);
+        let c2 = word(&[22, 23]);
+        let c3 = word(&[24, 25, 26, 27]);
+        let c4 = word(&[28, 29, 30, 31, 32, 33]);
+        let c5 = word(&[34, 35, 36, 37, 38, 39]);
+        // Multi-group: on ctx = 24, c1..c2 share 19-char k_long (20 tok), c3 gets 19->19, c4..c5 truncate k_long to 17 chars (18 tok).
+        let cands_multi = [c1.as_str(), c2.as_str(), c3.as_str(), c4.as_str(), c5.as_str(), c1.as_str()];
+        let items_ragged = [
+            (k_long.as_str(), c4.as_str()),
+            ("", c1.as_str()),
+            (k_long.as_str(), c2.as_str()),
+            ("", ""),
+            (k_long.as_str(), c3.as_str()),
+        ];
+
+        let poison_with_nan = |bytes: &[u8], be: Backend| -> std::sync::Arc<TinyLm> {
+            let m = std::sync::Arc::new(TinyLm::parse(bytes).unwrap());
+            // Initialize Scratch via a real scored call so all 6 buffers exist.
+            let _ = m.rerank_ll_with(be, &cands_multi, &k_long).unwrap();
+            let m2 = std::sync::Arc::clone(&m);
+            let h = std::thread::spawn(move || {
+                let mut g = m2.scratch.lock().unwrap();
+                let s = g.as_mut().expect("scratch initialized");
+                for buf in [&mut s.x, &mut s.ln, &mut s.proj, &mut s.rows, &mut s.big, &mut s.kv] {
+                    let target = buf.len() + 1024;
+                    buf.resize(target, f32::NAN);
+                    buf.fill(f32::NAN);
+                }
+                panic!("intentional scratch poison");
+            });
+            assert!(h.join().is_err(), "poisoning thread must panic");
+            assert!(m.scratch.lock().is_err(), "scratch mutex must be poisoned");
+            m
+        };
+
+        let check = |label: &str, bytes: &[u8], be: Backend, expect_prefix_kv: bool| {
+            let fresh = TinyLm::parse(bytes).unwrap();
+            let want_ragged = fresh.ll_many_with(be, &items_ragged).unwrap();
+            let want_prefix = fresh.rerank_ll_with(be, &cands_multi, &k_long).unwrap();
+
+            // Fresh poisoned instance with 100% NaN buffers for ragged `ll_batch`.
+            let m_batch = poison_with_nan(bytes, be);
+            let got_ragged = m_batch.ll_many_with(be, &items_ragged).unwrap();
+            assert!(got_ragged.iter().all(|v| v.is_finite()), "{label}: ragged ll_batch produced non-finite");
+            assert_eq!(bits(&got_ragged), bits(&want_ragged), "{label}: poisoned ragged ll_batch mismatch");
+
+            // Fresh poisoned instance with 100% NaN buffers (incl. `kv` + tail) for multi-group prefix-KV.
+            let m_prefix = poison_with_nan(bytes, be);
+            let before = prefix_kv_counter::count();
+            let got_prefix = m_prefix.rerank_ll_with(be, &cands_multi, &k_long).unwrap();
+            if expect_prefix_kv {
+                assert_eq!(prefix_kv_counter::count() - before, 1, "{label}: must enter multi-group prefix-KV");
+            }
+            assert!(got_prefix.iter().all(|v| v.is_finite()), "{label}: prefix-KV produced non-finite");
+            assert_eq!(bits(&got_prefix), bits(&want_prefix), "{label}: poisoned multi-group prefix-KV mismatch");
+        };
+
+        let bytes_d64 = random_file_dims(Store::Int8, 2, 4, 64, 24, 120);
+        check("d64/plain", &bytes_d64, Backend::Plain, true);
+        #[cfg(not(target_vendor = "apple"))]
+        check("d64/default", &bytes_d64, Backend::DEFAULT, true);
+        #[cfg(target_vendor = "apple")]
+        {
+            check("d64/default", &bytes_d64, Backend::DEFAULT, false);
+            let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 24, 120);
+            check("d512/default", &bytes_d512, Backend::DEFAULT, true);
+        }
+    }
+}
+
+/// docs/spec/semantic-rerank.md §2.4 and the LINUX-MT-2 design page §9: the row-split pool. These call the split product directly on a pool
+/// of their own (passed in), not through `Backend::DEFAULT`, so they run on every platform, Apple included, and never touch the process's
+/// pool (`get_or_build`; the two tests that need it are in `ffi`, in child processes).
+#[cfg(test)]
+mod rowpool_tests {
+    use super::rowpool::{self, test_hooks, test_hooks::CallInject, Pool};
+    use super::{gemm_q8, restore_rows, selected_kernel, Kernel};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    /// The bits left in `c`'s guard bands; any other value there means a write outside `c`.
+    const GUARD: u32 = 0x7fa5_5a5a;
+
+    /// The test framework has no timeout: a hung pool test aborts the test binary after `secs` instead of running into the CI job's limit.
+    struct Watchdog(Arc<AtomicBool>);
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    fn watchdog(what: &'static str, secs: u64) -> Watchdog {
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                if d.load(Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // a test that ended during the last sleep is not a hang
+            if d.load(Relaxed) {
+                return;
+            }
+            eprintln!("rowpool test {what}: no end after {secs} s, aborting");
+            std::process::abort();
+        });
+        Watchdog(done)
+    }
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+    fn rnd(state: &mut u64, s: f32) -> f32 {
+        ((lcg(state) >> 7) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * s
+    }
+
+    /// a (m x k), int8 b (k x n) with its k scales, and c0 (m x n, the bias rows), from a fixed seed.
+    struct Mats {
+        a: Vec<f32>,
+        bq: Vec<u8>,
+        sc: Vec<f32>,
+        c0: Vec<f32>,
+        dims: (usize, usize, usize),
+    }
+    fn mats((m, k, n): (usize, usize, usize), seed: u64) -> Mats {
+        let mut st = seed;
+        Mats {
+            a: (0..m * k).map(|_| rnd(&mut st, 1.0)).collect(),
+            bq: (0..k * n).map(|_| (rnd(&mut st, 128.0) as i32).clamp(-128, 127) as i8 as u8).collect(),
+            sc: (0..k).map(|_| rnd(&mut st, 0.01).abs() + 1e-4).collect(),
+            c0: (0..m * n).map(|_| rnd(&mut st, 0.5)).collect(),
+            dims: (m, k, n),
+        }
+    }
+
+    fn bits(c: &[f32]) -> Vec<u32> {
+        c.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The single-thread product.
+    fn one(x: &Mats) -> Vec<u32> {
+        let mut c = x.c0.clone();
+        assert!(gemm_q8(selected_kernel(), &x.a, &x.bq, &x.sc, &mut c, x.dims, false));
+        bits(&c)
+    }
+
+    /// The split product on unguarded copies.
+    fn split(pool: &Pool, x: &Mats) -> Vec<u32> {
+        let mut c = x.c0.clone();
+        assert!(pool.gemm_q8(selected_kernel(), &x.a, &x.bq, &x.sc, &mut c, x.dims));
+        bits(&c)
+    }
+
+    /// The split product with every input in the middle of a larger buffer: a and the scales between NaN (a read outside them puts a NaN
+    /// in c), b between -128 bytes, c between the guard pattern (checked unchanged).
+    fn split_guarded(pool: &Pool, x: &Mats, pad: usize) -> Vec<u32> {
+        let ga = [vec![f32::NAN; pad], x.a.clone(), vec![f32::NAN; pad]].concat();
+        let gq = [vec![0x80u8; pad], x.bq.clone(), vec![0x80u8; pad]].concat();
+        let gs = [vec![f32::NAN; pad], x.sc.clone(), vec![f32::NAN; pad]].concat();
+        let g = f32::from_bits(GUARD);
+        let mut gc = [vec![g; pad], x.c0.clone(), vec![g; pad]].concat();
+        let n = x.c0.len();
+        assert!(pool.gemm_q8(
+            selected_kernel(),
+            &ga[pad..pad + x.a.len()],
+            &gq[pad..pad + x.bq.len()],
+            &gs[pad..pad + x.sc.len()],
+            &mut gc[pad..pad + n],
+            x.dims
+        ));
+        assert!(gc[..pad].iter().chain(&gc[pad + n..]).all(|v| v.to_bits() == GUARD), "a segment wrote outside c, dims {:?}", x.dims);
+        let out = &gc[pad..pad + n];
+        assert!(out.iter().all(|v| !v.is_nan()), "a segment read outside a or the scales, dims {:?}", x.dims);
+        bits(out)
+    }
+
+    /// The four shapes of the shipped model's not-transposed products (qkv, proj, fc1, fc2), (k, n).
+    const SHIPPED: [(usize, usize); 4] = [(512, 1536), (512, 512), (512, 2048), (2048, 512)];
+
+    /// Bit for bit the single-thread product: m = 1, 15 (below the split), 16, 17, 31 and 263 (not multiples of 4), 72, 264 (the longest
+    /// left context's rows) and 1,003, on the four shipped shapes, with guard bands. A debug build (slow scalar arithmetic) runs every m on
+    /// proj and m = 16, 17 on the three larger shapes; a release build runs every m on every shape. Both builds run on CI.
+    #[test]
+    fn the_split_product_is_the_single_thread_product_bit_for_bit() {
+        let _w = watchdog("bit for bit", 600);
+        let pool = rowpool::test_pool();
+        let ms = [1usize, 15, 16, 17, 31, 72, 263, 264, 1003];
+        let mut cases = 0;
+        for (s, &(k, n)) in SHIPPED.iter().enumerate() {
+            for &m in &ms {
+                if cfg!(debug_assertions) && (k, n) != (512, 512) && m != 16 && m != 17 {
+                    continue;
+                }
+                let x = mats((m, k, n), 0x5eed ^ ((s as u64) << 32) ^ m as u64);
+                assert!(split_guarded(&pool, &x, 64 + m % 16) == one(&x), "split vs one thread, m={m} k={k} n={n}");
+                cases += 1;
+            }
+        }
+        println!("rowpool bit for bit: {cases} products, kernel {:?}", selected_kernel());
+    }
+
+    /// The restored-f32 view agrees too: the split product on int8 b equals the single-thread product on the f32 b it restores to.
+    #[test]
+    fn the_split_product_matches_the_restored_f32_product() {
+        let _w = watchdog("restored f32", 120);
+        let pool = rowpool::test_pool();
+        let x = mats((40, 64, 48), 7);
+        let mut bx = vec![0f32; 64 * 48];
+        restore_rows(&x.bq, &x.sc, 48, &mut bx);
+        let mut want = x.c0.clone();
+        assert!(super::gemm_kernel(Kernel::Scalar, &x.a, &bx, &mut want, x.dims, false));
+        // the scalar kernel defines the bits every kernel gives (kernels_agree_bit_for_bit)
+        assert!(split(&pool, &x) == bits(&want));
+    }
+
+    /// 1,000 products in a row on one pool, then two calling threads at once with hundreds each: every result bit for bit, no deadlock.
+    #[test]
+    fn the_pool_holds_under_sequential_and_concurrent_load() {
+        let _w = watchdog("stress", 300);
+        let pool: &'static Pool = Box::leak(Box::new(rowpool::test_pool()));
+        let sets: Vec<(Mats, Vec<u32>)> = (0..8u64).map(|i| mats((16 + 3 * i as usize, 64, 48), 100 + i)).map(|x| {
+            let w = one(&x);
+            (x, w)
+        }).collect();
+        for i in 0..1000 {
+            let (x, want) = &sets[i % sets.len()];
+            assert!(split(pool, x) == *want, "sequential call {i}");
+        }
+        let sets = Arc::new(sets);
+        let start = Arc::new(Barrier::new(2));
+        let hs: Vec<_> = (0..2)
+            .map(|t| {
+                let (sets, start) = (Arc::clone(&sets), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    for i in 0..400 {
+                        let (x, want) = &sets[(i * 3 + t) % sets.len()];
+                        assert!(split(pool, x) == *want, "thread {t} call {i}");
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().expect("a calling thread failed");
+        }
+    }
+
+    /// I1 (design §9): the caller's own segment panics at once while every worker segment waits 50 ms before computing. The call must not
+    /// unwind before the three worker segments have finished, and nothing may write `c` after it has: a late-write sentinel fills `c`
+    /// after the unwind and checks it 60 ms later.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_caller_waits_for_every_worker_segment() {
+        let _w = watchdog("I1", 120);
+        let pool = rowpool::test_pool();
+        let x = mats((64, 64, 48), 11);
+        let mut c = x.c0.clone();
+        test_hooks::set(CallInject { caller_panic: true, job_before: [50; 3], ..CallInject::default() });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.gemm_q8(selected_kernel(), &x.a, &x.bq, &x.sc, &mut c, x.dims)));
+        test_hooks::set(CallInject::default());
+        assert!(r.is_err(), "the caller's panic comes back");
+        assert_eq!(test_hooks::last_written(), Some(3), "every worker segment had finished when the call unwound");
+        let pattern = f32::from_bits(GUARD);
+        c.fill(pattern);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(c.iter().all(|v| v.to_bits() == GUARD), "a worker wrote c after the call had returned");
+        // and the pool still works
+        assert!(split(&pool, &x) == one(&x));
+    }
+
+    /// The same with the workers delayed after computing (before they count their job): the call still returns only after all three.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_worker_slow_to_report_is_waited_for() {
+        let _w = watchdog("slow report", 120);
+        let pool = rowpool::test_pool();
+        let x = mats((48, 64, 48), 12);
+        test_hooks::set(CallInject { job_after: [30, 10, 50], caller_before_wait: 5, ..CallInject::default() });
+        let got = split(&pool, &x);
+        test_hooks::set(CallInject::default());
+        assert_eq!(test_hooks::last_written(), Some(3));
+        assert!(got == one(&x));
+    }
+
+    /// A worker segment's panic makes the call panic (after every segment finished), with a fixed message and no content of the payload.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_worker_panic_comes_back_as_the_callers_panic() {
+        let _w = watchdog("worker panic", 120);
+        let pool = rowpool::test_pool();
+        let x = mats((32, 64, 48), 13);
+        test_hooks::set(CallInject { job_panic: 0b010, job_before: [20, 0, 20], ..CallInject::default() });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split(&pool, &x)));
+        test_hooks::set(CallInject::default());
+        let payload = r.expect_err("a worker's panic comes back");
+        let msg = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("");
+        assert_eq!(msg, "rowpool: a worker segment panicked");
+        assert_eq!(test_hooks::last_written(), Some(2), "the two other segments finished before the call came back");
+    }
+
+    /// More panicking segments than there are workers, call after call: no worker dies, the pool still finishes work.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn workers_survive_repeated_panics() {
+        let _w = watchdog("repeated panics", 120);
+        let pool = rowpool::test_pool();
+        let x = mats((20, 64, 48), 14);
+        test_hooks::set(CallInject { job_panic: 0b111, ..CallInject::default() });
+        for i in 0..5 {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split(&pool, &x))).is_err(), "call {i}");
+        }
+        test_hooks::set(CallInject::default());
+        for _ in 0..20 {
+            assert!(split(&pool, &x) == one(&x));
+        }
+    }
+
+    /// Two callers on one pool, only one of them injecting panics: the other's results are all bit for bit, every call of the first fails.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panic_touches_only_its_own_call() {
+        let _w = watchdog("isolation", 300);
+        let pool: &'static Pool = Box::leak(Box::new(rowpool::test_pool()));
+        let x = Arc::new(mats((36, 64, 48), 15));
+        let want = Arc::new(one(&x));
+        let start = Arc::new(Barrier::new(2));
+        let bad = {
+            let (x, start) = (Arc::clone(&x), Arc::clone(&start));
+            std::thread::spawn(move || {
+                test_hooks::set(CallInject { job_panic: 0b001, job_before: [1, 0, 0], ..CallInject::default() });
+                start.wait();
+                (0..150).filter(|_| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split(pool, &x))).is_err()).count()
+            })
+        };
+        let good = {
+            let (x, want, start) = (Arc::clone(&x), Arc::clone(&want), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                (0..150).filter(|_| split(pool, &x) == *want).count()
+            })
+        };
+        assert_eq!(bad.join().expect("panicking caller"), 150, "every injected call failed");
+        assert_eq!(good.join().expect("clean caller"), 150, "every clean call was bit for bit");
+    }
+
+    /// Two callers, fixed-seed random pauses at every injection point and a panic in about one call in five (a worker's or the caller's):
+    /// hundreds of rounds, every call that did not inject a panic bit for bit, none hangs (the watchdog).
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn interleaved_calls_with_random_pauses_and_panics() {
+        let _w = watchdog("interleave", 300);
+        let pool: &'static Pool = Box::leak(Box::new(rowpool::test_pool()));
+        let x = Arc::new(mats((28, 64, 48), 16));
+        let want = Arc::new(one(&x));
+        let hs: Vec<_> = (0..2u64)
+            .map(|t| {
+                let (x, want) = (Arc::clone(&x), Arc::clone(&want));
+                std::thread::spawn(move || {
+                    let mut st = 0xC0FFEE ^ t;
+                    let (mut ok, mut failed) = (0, 0);
+                    for _ in 0..250 {
+                        let mut inj = CallInject::default();
+                        for j in 0..3 {
+                            inj.job_before[j] = lcg(&mut st) % 3;
+                            inj.job_after[j] = lcg(&mut st) % 3;
+                        }
+                        inj.caller_after_push = lcg(&mut st) % 3;
+                        inj.caller_before_wait = lcg(&mut st) % 2;
+                        let roll = lcg(&mut st) % 10;
+                        if roll == 0 {
+                            inj.caller_panic = true;
+                        } else if roll == 1 {
+                            inj.job_panic = 1 << (lcg(&mut st) % 3);
+                        }
+                        let panics = inj.caller_panic || inj.job_panic != 0;
+                        test_hooks::set(inj);
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| split(pool, &x)));
+                        match (panics, r) {
+                            (false, Ok(got)) => {
+                                assert!(got == *want, "thread {t}: a clean call differs");
+                                ok += 1;
+                            }
+                            (true, Err(_)) => failed += 1,
+                            (p, r) => panic!("thread {t}: injected panic {p}, call ok {}", r.is_ok()),
+                        }
+                    }
+                    test_hooks::set(CallInject::default());
+                    (ok, failed)
+                })
+            })
+            .collect();
+        for h in hs {
+            let (ok, failed) = h.join().expect("an interleaving thread failed");
+            assert!(ok > 150 && failed > 10, "the mix ran: {ok} clean, {failed} injected");
+        }
+    }
+
+    /// A pool whose workers cannot be started is `None` (not a panic, not a half-built pool). Only `build` with a failing spawn: the
+    /// process's pool and its counter are not touched (the engine-level case runs in a child process, in `ffi`).
+    #[test]
+    fn a_pool_that_cannot_start_is_none() {
+        assert!(rowpool::failing_build().is_none());
+    }
+
+    /// Below 16 rows, and outside any scope, nothing goes to a pool.
+    #[test]
+    fn small_products_and_no_scope_stay_on_the_calling_thread() {
+        let _w = watchdog("small", 60);
+        let pool = rowpool::test_pool();
+        let x = mats((15, 64, 48), 17);
+        test_hooks::set(CallInject { job_panic: 0b111, ..CallInject::default() });
+        // 15 rows never reach a worker, so the injected worker panics never fire
+        assert!(split(&pool, &x) == one(&x));
+        test_hooks::set(CallInject::default());
+        assert!(rowpool::scope(None, rowpool::current).is_none());
     }
 }

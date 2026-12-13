@@ -31,7 +31,8 @@
     <!-- The check boxes of KeepDlg (an unticked MSI check box is "not defined", so they are not KEEPSETTINGS / KEEPMEMORY themselves). -->
     <Property Id="KEEPBOX" Value="1" />
     <Property Id="KEEPMEMBOX" Value="1" />
-    <!-- Files in use: no Restart Manager, no files-in-use dialog, no reboot (the files in use are moved to C:\Config.Msi and deleted at the next restart). -->
+    <!-- Files in use: disable Restart Manager (never forcibly close foreground apps / Explorer) and suppress forced reboots;
+         in Full UI, Windows Installer falls back to our custom FilesInUse dialog below, and locked files are moved to C:\Config.Msi and deleted at next restart. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="REBOOT" Value="ReallySuppress" />
     <!-- Hide the MSI's own Add/Remove Programs entry; CArp below registers shanjie-maintain.exe transactionally (WIN-W11 S4). -->
@@ -97,6 +98,16 @@
       <Component Id="CPackBeautyAdd" Directory="PacksDir" Guid="*"><File Id="FPackBeautyAdd" Source="$(var.Repo)\data\packs\beauty-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackBeautySources" Directory="PacksDir" Guid="*"><File Id="FPackBeautySources" Source="$(var.Repo)\data\packs\beauty-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackBeautyJson" Directory="PacksDir" Guid="*"><File Id="FPackBeautyJson" Source="$(var.Repo)\data\packs\beauty.json" KeyPath="yes" /></Component>
+      <Component Id="CPackMedicalAdd" Directory="PacksDir" Guid="*"><File Id="FPackMedicalAdd" Source="$(var.Repo)\data\packs\medical-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMedicalBoost" Directory="PacksDir" Guid="*"><File Id="FPackMedicalBoost" Source="$(var.Repo)\data\packs\medical-boost.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMedicalProtect" Directory="PacksDir" Guid="*"><File Id="FPackMedicalProtect" Source="$(var.Repo)\data\packs\medical-protect.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMedicalSources" Directory="PacksDir" Guid="*"><File Id="FPackMedicalSources" Source="$(var.Repo)\data\packs\medical-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackMedicalJson" Directory="PacksDir" Guid="*"><File Id="FPackMedicalJson" Source="$(var.Repo)\data\packs\medical.json" KeyPath="yes" /></Component>
+      <Component Id="CPackLegalAdd" Directory="PacksDir" Guid="*"><File Id="FPackLegalAdd" Source="$(var.Repo)\data\packs\legal-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackLegalBoost" Directory="PacksDir" Guid="*"><File Id="FPackLegalBoost" Source="$(var.Repo)\data\packs\legal-boost.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackLegalProtect" Directory="PacksDir" Guid="*"><File Id="FPackLegalProtect" Source="$(var.Repo)\data\packs\legal-protect.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackLegalSources" Directory="PacksDir" Guid="*"><File Id="FPackLegalSources" Source="$(var.Repo)\data\packs\legal-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackLegalJson" Directory="PacksDir" Guid="*"><File Id="FPackLegalJson" Source="$(var.Repo)\data\packs\legal.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <!-- docs/spec/models.md §2.4: the word offsets and back-off weights of bigram.sjlm, beside it (scripts/windows/build-msi.ps1 builds the file into the binaries folder). -->
@@ -206,10 +217,11 @@
     </InstallExecuteSequence>
 <?endif ?>
 
-    <!-- ===== Dialogs: WiX's welcome, verify, progress, exit and maintenance-welcome pages, plus two of ours (the repair-or-remove page without a
-         Change button, and the keep page). No licence page, no folder or feature page, no MsiRMFilesInUse (the Restart Manager is off).
-         WiX's FilesInUse page is there: with the full UI, Windows Installer's built-in files-in-use handling shows the package's FilesInUse
-         dialog, and without one it showed error 2803 twice instead (test VM, an upgrade with Notepad holding the DLL).
+    <!-- ===== Dialogs: WiX's welcome, verify, progress, exit and maintenance-welcome pages, plus three of ours (the repair-or-remove page without a
+         Change button, the keep page, and a custom FilesInUse page with Ignore as the default button and clear two-prompt upgrade guidance).
+         No licence page, no folder or feature page, no MsiRMFilesInUse (the Restart Manager is off).
+         Without a FilesInUse dialog, Full UI showed error 2803 twice instead (test VM, an upgrade with Notepad holding the DLL); stock WiX FilesInUse
+         made Retry the default button and omitted Ignore from its zh-TW copy (Issue #414).
          WixUI_Common is not referenced. The WiX pages bring WiX's icons and text styles with them, and its two dialog bitmaps, which the two
          WixVariable lines below replace with ours (windows/installer/assets, made by scripts/windows/gen-msi-bitmaps.py). The bitmaps are replaced
          through WixUIBannerBmp and WixUIDialogBmp, not by defining Binary WixUI_Bmp_Banner and WixUI_Bmp_Dialog ourselves: a first build that
@@ -227,7 +239,6 @@
       <UIRef Id="WixUI_ErrorProgressText" />
       <DialogRef Id="ErrorDlg" />
       <DialogRef Id="FatalError" />
-      <DialogRef Id="FilesInUse" />
       <DialogRef Id="PrepareDlg" />
       <DialogRef Id="ProgressDlg" />
       <DialogRef Id="ResumeDlg" />
@@ -242,6 +253,26 @@
       <!-- The one action a dialog starts. -->
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartHost" Order="1">NOT Installed</Publish>
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+
+      <!-- Custom FilesInUse dialog (Issue #414): Ignore is the default button and the text states that in-place MSI upgrades prompt twice. -->
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="[ProductName] 安裝程式" KeepModeless="yes">
+        <Control Id="Ignore" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Text="忽略(&amp;I)">
+          <Publish Event="EndDialog" Value="Ignore">1</Publish>
+        </Control>
+        <Control Id="Retry" Type="PushButton" X="235" Y="243" Width="56" Height="17" Text="重試(&amp;R)">
+          <Publish Event="EndDialog" Value="Retry">1</Publish>
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="166" Y="243" Width="56" Height="17" Cancel="yes" Text="結束(&amp;X)">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Text" Type="Text" X="20" Y="53" Width="330" Height="36" NoPrefix="yes" Text="下列程式正在使用善解輸入法元件。直接按「忽略」即可繼續（覆蓋升級時會出現兩次，請兩次都按「忽略」；完成後重開這些程式即套用新版），或先關閉這些程式再按「重試」。" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="23" Width="280" Height="20" Transparent="yes" NoPrefix="yes" Text="有些需要更新或移除的檔案目前正在使用中。" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}檔案使用中" />
+        <Control Id="List" Type="ListBox" X="20" Y="91" Width="330" Height="128" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+      </Dialog>
 
       <!-- The maintenance page: Repair and Remove only (there is no feature to change). -->
       <Dialog Id="RepairRemoveDlg" Width="370" Height="270" Title="[ProductName] 安裝程式">

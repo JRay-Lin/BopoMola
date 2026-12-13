@@ -87,8 +87,8 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var browserFirstSyllable = false
     @Published public private(set) var browserFirstSyllableEnabled = true
     @Published public private(set) var abbreviation = false
-    /// The 中英混打（實驗） toggle (docs/spec/english-mixed.md §1.1, §11), and whether it is enabled: the standard layout, like
-    /// the menu item (false: the toggle is greyed, the setting kept).
+    /// The 中英混打（實驗） toggle (docs/spec/english-mixed.md §1.1, §11), and whether it is enabled: the standard and Flypy layouts, like
+    /// the menu item (false in Eten/Pinyin: the toggle is greyed, the setting kept).
     @Published public private(set) var english = false
     @Published public private(set) var englishEnabled = true
     @Published public private(set) var englishRawPreedit = false
@@ -111,7 +111,7 @@ public final class SettingsModel: ObservableObject {
     /// The sentence about the 單一注音打錯 checkbox in the same note (the window shows it; FuzzyShellTests pins it).
     public static let oneSymNote = "單一注音打錯：打出詞庫沒有的讀音時，把聲母、介音或韻母換一個符號來猜（標準與倚天排列皆適用）。單獨開著時，多鍵小寫英文（如 line、steam）維持英文，部分簡短小寫英文（如 go、cp、cpu）會收成中文；同時開啟「鄰鍵打錯」時由鄰鍵規則優先；要英文可按住 Shift 打，或關閉此項。"
     public static let tone3Note = "變調與口語讀音：照實際讀音打的變調（眨眼打 ㄓㄚˊ ㄧㄢˇ、小姐打 ㄒㄧㄠˊ ˙ㄐㄧㄝ）與口語讀音（厲害打 ㄌㄧˋ ˙ㄏㄞ、熱騰騰打 ㄖㄜˋ ㄊㄥ ㄊㄥ）也解得出來。"
-    /// The 重打同一個位置算英文 choice under the 中英混打 toggle (docs/spec/english-mixed.md §11): a key over the symbol already in its column reverts
+    /// The 重複打同一個位置算英文 choice under the 中英混打 toggle (docs/spec/english-mixed.md §11): a key over the symbol already in its column reverts
     /// to the raw keys as English. Default false since docs/spec/english-mixed.md §10.1. Enabled when the toggle is enabled and on.
     @Published public private(set) var englishOverwrite = false
     @Published public private(set) var englishOverwriteEnabled = false
@@ -158,6 +158,33 @@ public final class SettingsModel: ObservableObject {
     /// 部分符號使用半形 (docs/spec/keys-and-composition.md §8.1): switch and 27-bit symbol mask (mask kept when off).
     @Published public private(set) var halfPunct = false
     @Published public private(set) var halfPunctMask: UInt32 = CoreEngine.halfPunctDefaultMask
+    /// 雙拼方案 (docs/spec/macos-shell.md §9.3), shown only while the layout is 雙拼: the choice, whether 自訂 is offered (a stored, loadable file),
+    /// the file's sanitized basename, whether an import is running (one at a time), and the last failure's fixed message.
+    @Published public private(set) var shuangpinScheme = ShuangpinScheme.microsoft
+    @Published public private(set) var hasCustomShuangpin = false
+    @Published public private(set) var shuangpinCustomName: String?
+    @Published public private(set) var shuangpinImportBusy = false
+    @Published public private(set) var shuangpinError: String?
+    /// Bumped by every import and cancel: a read that comes back to another generation is dropped.
+    private var shuangpinImportGeneration = 0
+    /// The importer's queue: serial, off the main thread (a slow file provider or network volume stalls only it).
+    private static let shuangpinImportQueue = DispatchQueue(label: "shanjie.shuangpin-import", qos: .userInitiated)
+    /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1).
+    @Published public private(set) var ctrlPunct = false
+    public static let ctrlPunctTitle = "用 Ctrl 打全形標點"
+    public static let ctrlPunctNote = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同 Windows 版微軟注音按鍵習慣）。開啟後，中文狀態下這些組合鍵不再交給 App，例如終端機的 Ctrl+[ 不再當 Esc。"
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4); greyed in Double Pinyin and Hanyu Pinyin, the value kept.
+    @Published public private(set) var spaceBehavior = SpaceBehavior.original
+    @Published public private(set) var spaceBehaviorEnabled = true
+    public static let spaceBehaviorTitle = "空白鍵"
+    public static func spaceBehaviorLabel(_ b: SpaceBehavior) -> String {
+        switch b {
+        case .original: "選字（原有規則）"
+        case .commit: "句尾送出並加空格"
+        case .compose: "插入空格"
+        }
+    }
+    public static let spaceBehaviorNote = "組字中按空白鍵時：「插入空格」在游標處打一個空格，留在組字區可再編輯；「句尾送出並加空格」在句尾把整句送出再加一個空格，在句中則插入空格。兩者都改用 ↓ 選字。注音打到一半時空白鍵仍是一聲，候選窗開著時照舊。雙拼與漢語拼音不適用。"
     /// The grey "資料更新至 …" line under the 動漫與遊戲詞 toggle (docs/spec/lexicon-and-packs.md §4.5): the same text as the menu's, `nil` for no line.
     public var acgDataLine: String? { shell.acgDataDate.map(MenuEntry.Text.acgDataDate) }
     @Published public private(set) var backupExcluded = false
@@ -246,6 +273,12 @@ public final class SettingsModel: ObservableObject {
         punctLayout = shell.punctLayout
         halfPunct = shell.halfPunctOn
         halfPunctMask = shell.halfPunctMask
+        shuangpinScheme = shell.shuangpinScheme
+        hasCustomShuangpin = shell.hasCustomShuangpin
+        shuangpinCustomName = shell.shuangpinCustomName
+        ctrlPunct = shell.ctrlPunctOn
+        spaceBehavior = shell.spaceBehavior
+        spaceBehaviorEnabled = shell.spaceBehaviorEnabled
         glassTint = shell.glassTint
         candidateVertical = shell.candidateVertical
         candidateForward = shell.candidateForward
@@ -323,6 +356,8 @@ public final class SettingsModel: ObservableObject {
         shell.applyHalfPunctMask(on ? (shell.halfPunctMask | bitMask) : (shell.halfPunctMask & ~bitMask))
     }
     public func resetHalfPunctMask() { shell.applyHalfPunctMask(CoreEngine.halfPunctDefaultMask) }
+    public func setCtrlPunct(_ on: Bool) { shell.applyCtrlPunct(on) }
+    public func setSpaceBehavior(_ b: SpaceBehavior) { shell.applySpaceBehavior(b) }
     /// In Eten, `=` (bit 22, ㄦ) and `'` (bit 26, ㄘ) are Zhuyin keys; in Flypy and Pinyin, `=` (bit 22) pages candidates. Those checkboxes stay greyed while keeping their bits.
     public func isHalfPunctBitDisabled(_ bit: Int) -> Bool {
         (layout == .eten && (bit == 22 || bit == 26)) || ((layout == .flypy || layout == .pinyin) && bit == 22)
@@ -335,6 +370,51 @@ public final class SettingsModel: ObservableObject {
         case .flypy: return MenuEntry.Text.halfPunctFlypyNote
         case .pinyin: return MenuEntry.Text.halfPunctPinyinNote
         }
+    }
+    /// Whether the 雙拼方案 controls are shown (they hide for the other layouts).
+    public var showsShuangpinScheme: Bool { layout == .flypy }
+    public func selectShuangpinScheme(_ s: ShuangpinScheme) {
+        shuangpinError = nil
+        shell.applyShuangpinScheme(s)
+    }
+    /// 匯入自訂方案…: `url` is what the open panel returned. One import at a time: false (nothing done) while one runs. The file is read and
+    /// validated on a background queue; back on the main thread, unless cancelled meanwhile, it is saved and applied (`Shell.importShuangpinCustom`).
+    /// `done` gets whether it was imported.
+    @discardableResult
+    public func importShuangpinCustom(from url: URL, done: (@MainActor @Sendable (Bool) -> Void)? = nil) -> Bool {
+        guard !shuangpinImportBusy else { return false }
+        shuangpinImportBusy = true
+        shuangpinError = nil
+        shuangpinImportGeneration &+= 1
+        let generation = shuangpinImportGeneration
+        let name = ShuangpinNameSanitizer.sanitize(url.lastPathComponent)
+        Self.shuangpinImportQueue.async { [weak self] in
+            let result = ShuangpinImporter.read(url)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.finishShuangpinImport(generation, result, name: name, done: done) }
+            }
+        }
+        return true
+    }
+    private func finishShuangpinImport(_ generation: Int, _ result: ShuangpinImportResult, name: String, done: (@MainActor @Sendable (Bool) -> Void)?) {
+        guard generation == shuangpinImportGeneration else { return }
+        shuangpinImportBusy = false
+        let failure: ShuangpinImportFailure?
+        switch result {
+        case .ok(let data): failure = shell.importShuangpinCustom(data, name: name)
+        case .failed(let f): failure = f
+        }
+        shuangpinError = failure.map(MenuEntry.Text.shuangpinError)
+        done?(failure == nil)
+    }
+    /// The window closed or its sheet was dismissed: a read still running is dropped when it comes back.
+    public func cancelShuangpinImport() {
+        shuangpinImportGeneration &+= 1
+        shuangpinImportBusy = false
+    }
+    /// 恢復預設.
+    public func resetShuangpinScheme() {
+        shuangpinError = shell.resetShuangpinScheme() ? nil : MenuEntry.Text.shuangpinError(.save)
     }
     public func setBackupExcluded(_ on: Bool) {
         shell.setBackupExcluded(on)

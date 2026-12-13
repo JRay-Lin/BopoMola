@@ -20,6 +20,8 @@ pub use auto_english::AutoEvent;
 use crate::english_auto::{AutoTable, Params as AutoParams};
 mod digit_layer;
 mod pinyin_mode;
+mod space_behavior;
+use space_behavior::is_pref_space_unit;
 pub use pinyin_mode::{PINYIN_K, PINYIN_MAX_LETTERS, PINYIN_SENTENCES, PINYIN_WORDS};
 #[cfg(feature = "pred-probe")]
 pub mod pred_probe;
@@ -207,6 +209,9 @@ pub struct RerankJob {
     /// the last L characters of `Engine::left_full` (docs/spec/semantic-rerank.md §5.2; nothing longer is copied into a job).
     left: String,
     stretches: Vec<Stretch>,
+    /// docs/spec/semantic-rerank.md §2.4: the engine's row-split pool when the job was made (`Engine::set_rerank_pool`; `None`: one thread),
+    /// copied here because the job never reads the engine again. `run` puts it in its thread's scope.
+    pool: Option<&'static crate::tinylm::rowpool::Pool>,
 }
 
 /// One stretch's choice: index into the job's paths, and that path when it is not the first.
@@ -242,7 +247,14 @@ impl RerankJob {
     /// order (put together here, once per stretch): the gate, the colloquial term, the fusion, delta and the learning term all take the new first
     /// candidate as the anchor, and the chosen position is mapped back to a `paths` index (a position outside `order` is no choice: the new first).
     /// An error of the small model keeps `paths[0]`, the decoder's first, before any mapping. With an empty `order` every list is the stretch's own.
+    ///
+    /// The small model's not-transposed products go to the job's row-split pool when it has one (docs/spec/semantic-rerank.md §2.4): the same
+    /// bits as on one thread.
     pub fn run(&self) -> RerankResult {
+        crate::tinylm::rowpool::scope(self.pool, || self.run_scoped())
+    }
+
+    fn run_scoped(&self) -> RerankResult {
         let mut before = self.left.clone();
         let choices = self
             .stretches
@@ -867,7 +879,7 @@ impl Layout {
 }
 
 /// The fuzzy flags the decoder, the window and the learning guard read (docs/spec/decoder.md §6.1): the Eten layout has no standard
-/// keyboard rows, so it never reads the adjacent-key bit; Flypy (Xiaohe Shuangpin) only applies the four sound pairs (`FUZZY_SOUND`);
+/// keyboard rows, so it never reads the adjacent-key bit; Double Pinyin (`Layout::Flypy`) only applies the four sound pairs (`FUZZY_SOUND`);
 /// every other bit, and the standard layout, as set.
 pub fn effective_fuzzy_for(layout: Layout, flags: u32) -> u32 {
     match layout {
@@ -910,19 +922,21 @@ pub enum KeyKind {
     /// only then. Anywhere else they pass through and change nothing.
     PageUp,
     PageDown,
+    /// Right-hand numeric keypad character key (`0`-`9`, `.`, `+`, `-`, `*`, `/`, `=`; `NUMPAD-1`).
+    Keypad,
 }
 
 impl KeyKind {
-    /// ABI code (1..=15) to kind.
+    /// ABI code (1..=16) to kind.
     pub fn from_code(code: u32) -> Option<KeyKind> {
         use KeyKind::*;
-        [Char, Space, Enter, Backspace, Delete, Esc, Left, Right, Up, Down, Home, End, Tab, PageUp, PageDown]
+        [Char, Space, Enter, Backspace, Delete, Esc, Left, Right, Up, Down, Home, End, Tab, PageUp, PageDown, Keypad]
             .get((code as usize).checked_sub(1)?)
             .copied()
     }
 }
 
-/// Key event. `ch` is the keycap character without Shift; ignored unless `kind` is `Char`.
+/// Key event. `ch` is the keycap character without Shift for `Char`, or the keypad character for `Keypad`; ignored for other kinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub kind: KeyKind,
@@ -936,6 +950,9 @@ impl Key {
     }
     pub fn ch(ch: char, modifiers: u32) -> Key {
         Key { kind: KeyKind::Char, ch, modifiers }
+    }
+    pub fn keypad(ch: char, modifiers: u32) -> Key {
+        Key { kind: KeyKind::Keypad, ch, modifiers }
     }
 }
 
@@ -1242,10 +1259,14 @@ struct Replay {
 type Shadow = (char, u8);
 
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
-/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `classes.sjc`, `kn.sjkn` and the two trigram tables `trigram*.sjt3`
-/// inside it are read-only memory maps), the small model, the colloquial table (its `.sjlm` is a read-only memory map),
-/// the reading table, the digit table and the English follower table, all `Arc`s, plus the data folder. It owns no user input and borrows
-/// nothing from the engine, so it outlives it, and it never changes after it is made.
+/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
+/// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
+/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`mmap::Mapped`) and
+/// prediction index (`BlockFile` + `BlockCache`), the reading table, the digit table and the English follower table, all `Arc`s, plus the
+/// data folder. It owns no raw user text,
+/// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
+/// tables never change after creation; `TinyLm` holds only internal inference scratch buffers (`Mutex<Option<Scratch>>`,
+/// docs/spec/privacy.md §5.2) and Apple purgeable-slab state.
 pub struct Shared {
     data_dir: PathBuf,
     /// The always-on lexicon (no pack layer, no rerank-protect rows) and its capped entries (with the core's part of the prediction index and
@@ -1294,17 +1315,75 @@ struct FlypyConfirmed {
     is_single_key: bool,
     decoded_parts: Vec<FlypyDecodedWord>,
     displaced_new: Vec<(Vec<String>, String)>,
+    is_english: bool,
+    is_ascii_symbol: bool,
+    en_verbatim: bool,
+    en_own: Option<String>,
+    en_mixed_learn: Option<(String, Vec<String>, String)>,
+}
+
+impl FlypyConfirmed {
+    fn english(word: String, raw: String, en_verbatim: bool) -> Self {
+        Self {
+            word,
+            reading: Vec::new(),
+            raw,
+            displaced: None,
+            is_new: false,
+            is_single_key: false,
+            decoded_parts: Vec::new(),
+            displaced_new: Vec::new(),
+            is_english: true,
+            is_ascii_symbol: false,
+            en_verbatim,
+            en_own: None,
+            en_mixed_learn: None,
+        }
+    }
+
+    fn ascii_symbol(ch: String) -> Self {
+        Self {
+            word: ch.clone(),
+            reading: Vec::new(),
+            raw: ch,
+            displaced: None,
+            is_new: false,
+            is_single_key: false,
+            decoded_parts: Vec::new(),
+            displaced_new: Vec::new(),
+            is_english: false,
+            is_ascii_symbol: true,
+            en_verbatim: false,
+            en_own: None,
+            en_mixed_learn: None,
+        }
+    }
+
+    fn is_ascii_token(&self) -> bool {
+        self.is_english || self.is_ascii_symbol
+    }
 }
 
 struct FlypyDecodedWord {
     word: String,
     span_len: usize,
     reading: Vec<String>,
+    is_mixed: bool,
 }
 
 const FLYPY_TRAILING_HEAD: usize = 5;
 const FLYPY_TRAILING_CAP: usize = 18;
 const FLYPY_PRED_CAP: usize = 3;
+/// Pure-LM log10 floor protecting common single-word Chinese decodes (`錯的` -5.27, `馬克` -4.44, `那麼` -3.60)
+/// while allowing obscure overlay/surname entries (`普桑` -6.40, `寺澤` -6.40) to yield to higher-probability English.
+const FLYPY_SINGLE_WORD_PROTECT_LP: f64 = -6.1;
+
+#[derive(Clone, Copy)]
+struct FlypyCandView {
+    vertical: bool,
+    ms: bool,
+    win_expand: bool,
+}
 
 struct FlypyCandMeta {
     reading: Vec<String>,
@@ -1314,6 +1393,23 @@ struct FlypyCandMeta {
     is_whole_sentence: bool,
     is_single_key: bool,
     is_completion: bool,
+    is_english: bool,
+    en_verbatim: bool,
+    keep_prefix_mixed: bool,
+}
+
+enum FlypyCandPromo {
+    None,
+    RawKeys,
+    Mixed(String, usize),
+}
+
+struct FlypyRunMixedRow {
+    word: String,
+    reading: Vec<String>,
+    count: u64,
+    weight: f64,
+    key: String,
 }
 
 #[derive(Default)]
@@ -1321,24 +1417,30 @@ struct FlypyState {
     raw_buf: String,
     confirmed: Vec<FlypyConfirmed>,
     decoded: Vec<FlypyDecodedWord>,
+    promoted_mixed: Option<(String, usize)>,
     trailing_raw: String,
     preedit_unconfirmed: String,
     cand_meta: Vec<FlypyCandMeta>,
-    rerank_readings: Vec<Vec<(String, usize, Vec<String>)>>,
+    rerank_readings: Vec<Vec<(String, usize, Vec<String>, bool)>>,
+    en_run: String,
+    en_run_ascii: bool,
 }
 
 impl FlypyState {
     fn is_empty(&self) -> bool {
-        self.raw_buf.is_empty() && self.confirmed.is_empty()
+        self.raw_buf.is_empty() && self.confirmed.is_empty() && self.en_run.is_empty()
     }
     fn clear(&mut self) {
         self.raw_buf.clear();
         self.confirmed.clear();
         self.decoded.clear();
+        self.promoted_mixed = None;
         self.trailing_raw.clear();
         self.preedit_unconfirmed.clear();
         self.cand_meta.clear();
         self.rerank_readings.clear();
+        self.en_run.clear();
+        self.en_run_ascii = false;
     }
     fn confirmed_text(&self) -> String {
         let mut s = String::new();
@@ -1350,7 +1452,7 @@ impl FlypyState {
     fn confirmed_raw(&self) -> String {
         let mut s = String::new();
         for c in &self.confirmed {
-            s.push_str(&c.raw);
+            s.push_str(if c.raw.is_empty() { &c.word } else { &c.raw });
         }
         s
     }
@@ -1409,6 +1511,16 @@ pub struct Engine {
     /// docs/spec/keys-and-composition.md §6.1: under key scheme 0, Space and Down on a composition open the window over the range rule 15d
     /// takes under key scheme 1 (rightward from the cursor, the last unit at the end), with the shown item first (default off; `set_candidate_forward`).
     candidate_forward: bool,
+    /// docs/spec/keys-and-composition.md §4.1.1: under key scheme 0, rule 1m's 11 `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` keys put their full-width
+    /// mark in as they do under key scheme 1 (default off; `set_ctrl_punct`). Key scheme 1 always takes them.
+    ctrl_punct: bool,
+    /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
+    /// every key scheme, the Zhuyin layouts (`set_space_behavior`).
+    space_behavior: u8,
+    /// docs/spec/keys-and-composition.md §4.1.4: set while the digit layer sends its Space on (the original rules handle that Space).
+    space_hold: bool,
+    /// Set when `put_english` puts an English token in: tells `finish_syllable_then_pref_space` the close made English, even when the cap committed it.
+    space_english: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
@@ -1547,6 +1659,9 @@ pub struct Engine {
     generation: u64,
     /// The job of the last refresh, until `take_rerank_job` or the next change.
     rerank_job: Option<RerankJob>,
+    /// docs/spec/semantic-rerank.md §2.4: the row-split pool the jobs of this engine use (`set_rerank_pool`, from
+    /// `shanjie_engine_set_rerank_threads`); `None` (the default) is one thread. Not shared with engines made from this one's parts.
+    rerank_pool: Option<&'static crate::tinylm::rowpool::Pool>,
     /// zhen-mixed: the switch (default off; `set_english`).
     english: bool,
     /// Show an unfinished syllable's raw key record (default off); parsing and key dispatch are unchanged.
@@ -1662,6 +1777,11 @@ pub struct Engine {
     late_in: Option<Late>,
     /// The two penalties of the column-order reading (`digits::RHO`, `digits::RHO_SYM`); the tool hook `set_reorder_penalty` changes them.
     reorder: (f64, f64),
+    /// Opt-in B1 toggle (docs/spec/english-mixed.md §1.1, §7.3; default false): whole-run (`d == 0`) column-reordered closing syllables
+    /// score with `penalty = 0.0` (`set_digit_reorder_zhuyin_first`).
+    digit_reorder_zhuyin_first: bool,
+    /// Penalty of A5 compound-word continuation (`digits::RHO_COMP`); the tool hook `set_rho_comp` changes it.
+    rho_comp: f64,
     /// Test and tool hook: the rejoin tests made.
     ltrace: Option<Vec<LateEvent>>,
     /// docs/spec/keys-and-composition.md §5.3 step 3: the syllable ranges ⌘⌫ forgot an entry over in the latest `key()`; the head freeze leaves them alone, so
@@ -1675,15 +1795,19 @@ pub struct Engine {
     free: Vec<(usize, usize)>,
     /// Test hook (`decodes`): how many times `refresh` decoded the composition.
     decodes: u64,
-    /// State of the Xiaohe Shuangpin (`Layout::Flypy`) frontend.
+    /// State of the Double Pinyin (`Layout::Flypy`) frontend.
     flypy: FlypyState,
+    /// Active Double Pinyin scheme (default built-in Microsoft Double Pinyin, `scheme_id = 0`).
+    shuangpin_scheme: Arc<crate::flypy::ShuangpinScheme>,
+    /// Per-engine `FirstKeyBodies` table paired with `shuangpin_scheme.gen()` (built lazily on first lookup / scheme switch).
+    shuangpin_fkb: Option<(u64, Arc<crate::flypy::FirstKeyBodies>)>,
     /// Cached pattern index for the lexicon this engine decodes with (`pattern_index`), keyed by `Arc<Lexicon>` pointer identity.
     pattern_index: Option<(Arc<Lexicon>, Arc<crate::pattern::PatternIndex>)>,
     /// State of the toneless continuous Hanyu Pinyin (`Layout::Pinyin`) frontend.
     pinyin: pinyin_mode::PinyinState,
     /// Composition-scoped lossless prefix DP caches for Zhuyin free stretches (cleared on `clear_all` / setting changes).
     zhuyin_caches: Vec<ZhuyinDecodeCache>,
-    /// Composition-scoped lossless prefix DP cache for Xiaohe Shuangpin (`Layout::Flypy`).
+    /// Composition-scoped lossless prefix DP cache for Double Pinyin (`Layout::Flypy`).
     flypy_cache: TonelessDecodeCache,
     /// Monotonic counter incremented whenever `self.recur` is rebuilt or cleared.
     recur_gen: u64,
@@ -1743,32 +1867,47 @@ pub const PACK_FILES: [(u32, &str); 7] = [
     (PACK_LEGAL, "legal-add.tsv"),
 ];
 
-/// Why a lexicon load failed, for messages: the file that could not be read and its `ErrorKind`, or the lexicon text
-/// that did not parse (`path` is the data directory the files came from, `detail` the `Lexicon` parse error). The C ABI
-/// and `EngineError` stay as they were; the plain functions map this to `LoadFailed`.
+/// Which input slot a [`LoadError`] came from (pathless, so CLI callers can format the exact path without guessing by basename).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadSource {
+    DataDir,
+    DataDirRoot,
+    PackDir,
+    ExtraFile,
+    LexiconBin,
+}
+
+/// Why a lexicon load failed, for messages: the file name that could not be read and its `ErrorKind`, or the lexicon text
+/// that did not parse (`file` is the file or directory name without parent directories, `detail` the `Lexicon` parse error).
+/// The C ABI and `EngineError` stay as they were; the plain functions map this to `LoadFailed`.
 #[derive(Debug)]
 pub enum LoadError {
-    Read { path: PathBuf, kind: std::io::ErrorKind },
-    Parse { path: PathBuf, detail: String },
+    Read { source: LoadSource, file: String, kind: std::io::ErrorKind },
+    Parse { source: LoadSource, file: String, detail: String },
 }
 
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LoadError::Read { path, kind } => write!(f, "cannot read {} ({kind:?})", path.display()),
-            LoadError::Parse { path, detail } => write!(f, "cannot parse the lexicon in {}: {detail}", path.display()),
+            LoadError::Read { file, kind, .. } => write!(f, "cannot read {file} ({kind:?})"),
+            LoadError::Parse { file, detail, .. } => write!(f, "cannot parse the lexicon in {file}: {detail}"),
         }
     }
 }
 
-fn read_file(p: PathBuf) -> Result<String, LoadError> {
-    std::fs::read_to_string(&p).map_err(|e| LoadError::Read { kind: e.kind(), path: p })
+fn load_file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "<dir>".into())
+}
+
+fn read_file(p: PathBuf, source: LoadSource) -> Result<String, LoadError> {
+    std::fs::read_to_string(&p).map_err(|e| LoadError::Read { source, kind: e.kind(), file: load_file_name(&p) })
 }
 
 /// The lines of a file (line ends `\n` or `\r\n` removed, like `str::lines`), read through a 64 KiB buffer.
-fn stream_lines(path: PathBuf, on_line: impl FnMut(&str)) -> Result<(), LoadError> {
-    let f = std::fs::File::open(&path).map_err(|e| LoadError::Read { kind: e.kind(), path: path.clone() })?;
-    crate::reading::for_each_line(std::io::BufReader::with_capacity(64 * 1024, f), on_line).map_err(|e| LoadError::Read { kind: e.kind(), path })
+fn stream_lines(path: PathBuf, source: LoadSource, on_line: impl FnMut(&str)) -> Result<(), LoadError> {
+    let f = std::fs::File::open(&path).map_err(|e| LoadError::Read { source, kind: e.kind(), file: load_file_name(&path) })?;
+    crate::reading::for_each_line(std::io::BufReader::with_capacity(64 * 1024, f), on_line)
+        .map_err(|e| LoadError::Read { source, kind: e.kind(), file: load_file_name(&path) })
 }
 
 /// The enabled packs' overlay rows in `dir`, concatenated; a pack whose file is missing contributes
@@ -1781,6 +1920,161 @@ pub fn read_packs_detailed(dir: &Path, mask: u32) -> Result<String, LoadError> {
 /// `text[..len]`, exactly what `read_packs_detailed(dir, mask & PACK_OOV)` returns (the dedupe below never drops a row of the pack read first).
 pub fn read_packs_split(dir: &Path, mask: u32) -> Result<(String, usize), LoadError> {
     read_packs_parts(dir, mask).map(|(text, oov_len, _)| (text, oov_len))
+}
+
+/// Shared `PACK-DUP` helpers (`read_packs_parts` and `stream_packs_into_layer`):
+/// A row's `"{reading}\t{word}"` slice from its four tab-separated fields, without parsing the score;
+/// `None` for a row dedupe leaves alone (not four fields, `colloq`, `manual`).
+fn pack_row_key(line: &str) -> Option<&str> {
+    let mut it = line.split('\t');
+    let (Some(r), Some(w), Some(_), Some(tag), None) = (it.next(), it.next(), it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    (tag != crate::tone3::COLLOQ_TAG && tag != crate::MANUAL_TAG).then_some(&line[..r.len() + 1 + w.len()])
+}
+
+#[derive(Default)]
+struct PackFx(u64);
+impl std::hash::Hasher for PackFx {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut a = [0u8; 8];
+            a[..c.len()].copy_from_slice(c);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(a)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type PackFxBuild = std::hash::BuildHasherDefault<PackFx>;
+
+fn pack_word_bit(w: &str) -> usize {
+    let x = w.bytes().take(8).fold(w.len() as u64, |x, c| x.wrapping_mul(31).wrapping_add(c as u64));
+    ((x ^ (x >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize
+}
+
+fn pack_key_shard(k: &str) -> usize {
+    use std::hash::Hasher;
+    let mut h = PackFx::default();
+    h.write(k.as_bytes());
+    (h.finish() as usize) & 3
+}
+
+/// Stream a pack file line by line through a 64 KiB buffer, matching `str::lines()` on the
+/// `read_packs_parts` partition (`strip_final_cr` = whether `joined_lf` inserts `\n` after this file).
+fn stream_pack_lines<E>(path: &Path, strip_final_cr: bool, mut on_line: impl FnMut(&str) -> Result<(), E>) -> Result<Result<(), E>, LoadError> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).map_err(|e| LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(path) })?;
+    let mut r = std::io::BufReader::with_capacity(64 * 1024, f);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = r.read_line(&mut line).map_err(|e| LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(path) })?;
+        if n == 0 {
+            return Ok(Ok(()));
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        } else if strip_final_cr && line.ends_with('\r') {
+            line.pop();
+        }
+        if let Err(e) = on_line(&line) {
+            return Ok(Err(e));
+        }
+    }
+}
+
+/// Stream enabled pack files in `dir` directly into `core.layer_builder()` with 64 KiB buffered reads
+/// and 4-shard `PACK-DUP` dedupe, avoiding >2 MiB whole-file / concatenated pack text allocations.
+fn stream_packs_into_layer(core: &Lexicon, dir: &Path, mask: u32) -> Result<Result<Lexicon, crate::Error>, LoadError> {
+    let mut files: Vec<(bool, PathBuf)> = Vec::new();
+    for oov in [true, false] {
+        for (bit, name) in PACK_FILES {
+            if mask & bit == 0 || (bit & PACK_OOV != 0) != oov {
+                continue;
+            }
+            let p = dir.join(name);
+            match std::fs::File::open(&p) {
+                Ok(_) => files.push((oov, p)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(&p) }),
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(Ok(core.core_view()));
+    }
+    let same_next_oov = |i: usize| files.get(i + 1).is_some_and(|f| f.0 == files[i].0);
+    let mut first: [HashMap<Box<str>, usize, PackFxBuild>; 4] = std::array::from_fn(|_| HashMap::default());
+    if files.len() > 1 {
+        for i in 1..files.len() {
+            let _ = stream_pack_lines::<std::convert::Infallible>(&files[i].1, same_next_oov(i), |l| {
+                if let Some(k) = pack_row_key(l) {
+                    let s = &mut first[pack_key_shard(k)];
+                    if !s.contains_key(k) {
+                        s.insert(Box::from(k), i);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if first.iter().any(|s| !s.is_empty()) {
+            let mut filter = vec![0u64; 1 << 10];
+            for shard in &first {
+                for k in shard.keys() {
+                    if let Some((_, w)) = k.split_once('\t') {
+                        let b = pack_word_bit(w);
+                        filter[b >> 6] |= 1 << (b & 63);
+                    }
+                }
+            }
+            let _ = stream_pack_lines::<std::convert::Infallible>(&files[0].1, same_next_oov(0), |l| {
+                let Some(w) = l.split_once('\t').and_then(|(_, rest)| rest.split_once('\t')).map(|(w, _)| w) else { return Ok(()) };
+                let b = pack_word_bit(w);
+                if filter[b >> 6] & (1 << (b & 63)) == 0 {
+                    return Ok(());
+                }
+                if let Some(k) = pack_row_key(l) {
+                    if let Some(v) = first[pack_key_shard(k)].get_mut(k) {
+                        *v = 0;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let first_empty = first.iter().all(HashMap::is_empty);
+    let mut builder = core.layer_builder();
+    for (i, (oov, path)) in files.iter().enumerate() {
+        let layer = if *oov { OverlayLayer::PackOov } else { OverlayLayer::PackOther };
+        let strip_cr = same_next_oov(i);
+        if i == 0 || first_empty {
+            if let Err(e) = stream_pack_lines(path, strip_cr, |line| builder.feed(line, layer))? {
+                return Ok(Err(e));
+            }
+        } else {
+            let mut dropped_here: HashSet<Box<str>, PackFxBuild> = HashSet::default();
+            if let Err(e) = stream_pack_lines(path, strip_cr, |line| {
+                if let Some(k) = pack_row_key(line) {
+                    if first[pack_key_shard(k)].get(k).is_some_and(|&f| f < i)
+                        && crate::overlay_row(line).is_some()
+                        && !dropped_here.contains(k)
+                    {
+                        dropped_here.insert(Box::from(k));
+                        return Ok(());
+                    }
+                }
+                builder.feed(line, layer)
+            })? {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(builder.finish())
 }
 
 /// The enabled packs' files in reading order (`PACK_OOV` first, then `PACK_FILES` order), joined, with a row dropped when its (reading, word)
@@ -1796,7 +2090,7 @@ fn read_packs_parts(dir: &Path, mask: u32) -> Result<(String, usize, Vec<usize>)
             if mask & bit == 0 || (bit & PACK_OOV != 0) != oov {
                 continue;
             }
-            match read_file(dir.join(name)) {
+            match read_file(dir.join(name), LoadSource::PackDir) {
                 Ok(t) => files.push((oov, t)),
                 Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => {}
                 Err(e) => return Err(e),
@@ -1911,7 +2205,7 @@ fn read_packs_parts(dir: &Path, mask: u32) -> Result<(String, usize, Vec<usize>)
 
 /// The pack file and the row in it that row `row` (from 1) of the text `read_packs_split` returns is: the files are read in that function's order,
 /// so a row's number over the whole text, counted back over the rows the dedupe dropped, counts the lines of the files before it.
-fn pack_row_site(dir: &Path, mask: u32, row: usize) -> Option<(PathBuf, usize)> {
+fn pack_row_site(dir: &Path, mask: u32, row: usize) -> Option<(&'static str, usize)> {
     let (_, _, dropped) = read_packs_parts(dir, mask).ok()?;
     let mut row = row;
     for d in dropped {
@@ -1927,9 +2221,9 @@ fn pack_row_site(dir: &Path, mask: u32, row: usize) -> Option<(PathBuf, usize)> 
             if mask & bit == 0 || (bit & PACK_OOV != 0) != oov {
                 continue;
             }
-            let n = read_file(dir.join(name)).map_or(0, |t| t.lines().count());
+            let n = read_file(dir.join(name), LoadSource::PackDir).map_or(0, |t| t.lines().count());
             if row <= seen + n {
-                return Some((dir.join(name), row - seen));
+                return Some((name, row - seen));
             }
             seen += n;
         }
@@ -2047,7 +2341,8 @@ fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError>
     if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return load_lexicon_core_text(data_dir, names);
     }
-    let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some()).map_err(|e| LoadError::Parse { path, detail: e.to_string() })?;
+    let source = if forced.is_some() { LoadSource::LexiconBin } else { LoadSource::DataDir };
+    let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some()).map_err(|e| LoadError::Parse { source, file: load_file_name(&path), detail: e.to_string() })?;
     Ok(Lexicon::over(Arc::new(core)))
 }
 
@@ -2058,15 +2353,15 @@ pub(crate) fn load_lexicon_core_text(data_dir: &Path, names: bool) -> Result<Lex
     // overlay) is ever held. The files are read in the order of the layers (base, overlay, sandhi, names), so a read error names the first
     // unreadable one; a bad base score or overlay row stops the feeding (the builder's own flags) while the reading goes on.
     let mut b = Builder::default();
-    stream_lines(data_dir.join("mcbpmf-data.txt"), |line| b.feed_base_line(line))?;
+    stream_lines(data_dir.join("mcbpmf-data.txt"), LoadSource::DataDir, |line| b.feed_base_line(line))?;
     b.finish_base();
     let layers = [("overlay-add.tsv", OverlayLayer::Overlay), ("sandhi-add.tsv", OverlayLayer::Sandhi), (NAMES_FILE, OverlayLayer::Names)];
     for (file, layer) in layers.into_iter().filter(|&(_, l)| names || l != OverlayLayer::Names) {
-        stream_lines(data_dir.join(file), |line| b.feed_overlay_line(line, layer))?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| b.feed_overlay_line(line, layer))?;
     }
     // Required like the other data files (docs/spec/decoder.md §2.3): missing, malformed, or naming a spelling the lexicon lacks is a load failure.
-    let variants = VariantOrder::parse(&read_file(data_dir.join(VARIANT_ORDER_FILE))?).map_err(|e| LoadError::Parse { path: data_dir.join(VARIANT_ORDER_FILE), detail: e.to_string() })?;
-    b.finish(Some(&variants), crate::apply_variant_order).map_err(|e| LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() })
+    let variants = VariantOrder::parse(&read_file(data_dir.join(VARIANT_ORDER_FILE), LoadSource::DataDir)?).map_err(|e| LoadError::Parse { source: LoadSource::DataDir, file: VARIANT_ORDER_FILE.into(), detail: e.to_string() })?;
+    b.finish(Some(&variants), crate::apply_variant_order).map_err(|e| LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(data_dir), detail: e.to_string() })
 }
 
 /// `load_lexicon_split` over an always-on lexicon that is already loaded (`core`: a lexicon without a layer; `None` reads it): the packs' rows and the
@@ -2092,24 +2387,31 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
     // `read_packs_split` puts a line break between two files when the first lacks one: if it is the first byte of `rest`, it ends the last `PackOov` line.
     let rest = rest.strip_prefix('\n').filter(|_| !oov.is_empty() && !oov.ends_with('\n')).unwrap_or(rest);
     let extra_rows = match extra_file {
-        Some(f) => read_file(f.to_path_buf())?,
+        Some(f) => read_file(f.to_path_buf(), LoadSource::ExtraFile)?,
         None => String::new(),
     };
     let lex = core.with_layer_parts(&[(oov, OverlayLayer::PackOov), (rest, OverlayLayer::PackOther), (&extra_rows, OverlayLayer::Extra)]).map_err(|e| {
         if let (crate::Error::LayerColloqRow { row }, Some((dir, mask))) = (&e, packs) {
-            if let Some((path, k)) = pack_row_site(dir, mask, *row) {
-                return LoadError::Parse { path, detail: format!("{e} (row {k} of this pack file)") };
+            if let Some((file, k)) = pack_row_site(dir, mask, *row) {
+                return LoadError::Parse { source: LoadSource::PackDir, file: file.into(), detail: format!("{e} (row {k} of this pack file)") };
             }
         }
-        LoadError::Parse { path: data_dir.to_path_buf(), detail: e.to_string() }
+        LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(data_dir), detail: e.to_string() }
     })?;
     crate::lap!("lex_layer");
     if !extra_rows.is_empty() {
         extra = join_overlays(extra, &extra_rows);
     }
     // Required too (docs/spec/lexicon-and-packs.md §2.12): the rerank-protect words join the manual mask; missing or malformed is a load failure.
-    let protect = read_file(data_dir.join(RERANK_PROTECT_FILE))?;
-    let mut lex = lex.with_protected(&protect).map_err(|detail| LoadError::Parse { path: data_dir.join(RERANK_PROTECT_FILE), detail })?;
+    let lex = apply_rerank_protect(lex, data_dir, packs)?;
+    crate::lap!("lex_protect");
+    Ok((Arc::new(lex), extra))
+}
+
+/// Apply `rerank-protect.tsv` and each loaded pack's optional `<pack>-protect.tsv` onto `lex`.
+fn apply_rerank_protect(lex: Lexicon, data_dir: &Path, packs: Option<(&Path, u32)>) -> Result<Lexicon, LoadError> {
+    let protect = read_file(data_dir.join(RERANK_PROTECT_FILE), LoadSource::DataDir)?;
+    let mut lex = lex.with_protected(&protect).map_err(|detail| LoadError::Parse { source: LoadSource::DataDir, file: RERANK_PROTECT_FILE.into(), detail })?;
     // Each loaded pack's own protect table (`<pack>-protect.tsv`, docs/spec/lexicon-and-packs.md §2.12), in `PACK_FILES` order: optional like
     // `<pack>-boost.tsv`, read only for a pack whose bit is set and whose `-add.tsv` is there, so with the packs off nothing here runs.
     if let Some((pdir, mask)) = packs {
@@ -2118,18 +2420,48 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
                 continue;
             }
             let path = pdir.join(add_file.replace("-add.tsv", PACK_PROTECT_SUFFIX));
-            let text = match read_file(path.clone()) {
+            let text = match read_file(path.clone(), LoadSource::PackDir) {
                 Ok(t) => t,
                 Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => continue,
                 Err(e) => return Err(e),
             };
             // The file name and the row only (docs/spec/privacy.md §4): the pack folder is the caller's path.
-            let file = PathBuf::from(add_file.replace("-add.tsv", PACK_PROTECT_SUFFIX));
-            lex = lex.with_protected(&text).map_err(|detail| LoadError::Parse { path: file, detail })?;
+            let file = add_file.replace("-add.tsv", PACK_PROTECT_SUFFIX);
+            lex = lex.with_protected(&text).map_err(|detail| LoadError::Parse { source: LoadSource::PackDir, file, detail })?;
         }
     }
+    Ok(lex)
+}
+
+/// Engine-only lexicon load (`Engine::build`): streams enabled pack files line by line into `LayerBuilder`
+/// without allocating the concatenated `extra` text string that `Engine::build` discards.
+fn load_lexicon_engine(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>) -> Result<Arc<Lexicon>, LoadError> {
+    let loaded;
+    let core = match core {
+        Some(c) => c,
+        None => {
+            loaded = load_lexicon_core(data_dir, true)?;
+            &loaded
+        }
+    };
+    crate::lap!("lex_core");
+    let lex_res = match packs {
+        Some((dir, mask)) => stream_packs_into_layer(core, dir, mask)?,
+        None => Ok(core.core_view()),
+    };
+    crate::lap!("lex_read_packs");
+    let lex = lex_res.map_err(|e| {
+        if let (crate::Error::LayerColloqRow { row }, Some((dir, mask))) = (&e, packs) {
+            if let Some((file, k)) = pack_row_site(dir, mask, *row) {
+                return LoadError::Parse { source: LoadSource::PackDir, file: file.into(), detail: format!("{e} (row {k} of this pack file)") };
+            }
+        }
+        LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(data_dir), detail: e.to_string() }
+    })?;
+    crate::lap!("lex_layer");
+    let lex = apply_rerank_protect(lex, data_dir, packs)?;
     crate::lap!("lex_protect");
-    Ok((Arc::new(lex), extra))
+    Ok(Arc::new(lex))
 }
 
 /// The rerank-protect list in the data directory (docs/spec/lexicon-and-packs.md §2.12): words the rerank may not take out of the n-gram's
@@ -2148,8 +2480,8 @@ pub fn capping_overlay(data_dir: &Path, layer_rows: &str) -> Result<String, Engi
 }
 
 pub fn capping_overlay_detailed(data_dir: &Path, layer_rows: &str) -> Result<String, LoadError> {
-    let overlay = read_file(data_dir.join("overlay-add.tsv"))?;
-    let overlay = join_overlays(overlay, &read_file(data_dir.join(NAMES_FILE))?);
+    let overlay = read_file(data_dir.join("overlay-add.tsv"), LoadSource::DataDir)?;
+    let overlay = join_overlays(overlay, &read_file(data_dir.join(NAMES_FILE), LoadSource::DataDir)?);
     Ok(if layer_rows.is_empty() { overlay } else { join_overlays(overlay, layer_rows) })
 }
 
@@ -2160,7 +2492,7 @@ pub(crate) fn stream_capping_word_bits(lex: &Lexicon, data_dir: &Path) -> Result
     let colloq: HashSet<&str> = lex.colloq_ranges().flatten().map(|p| lex.word(p)).collect();
     let mut cap = crate::lm::CapMask::new(lex);
     for (file, curated_all) in [("overlay-add.tsv", false), (NAMES_FILE, true)] {
-        stream_lines(data_dir.join(file), |line| cap.feed_line(lex, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_line(lex, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
     }
     Ok(cap)
 }
@@ -2171,7 +2503,7 @@ fn stream_curated_word_bits(core: &Lexicon, data_dir: &Path, names: bool) -> Res
     let mut colloq: Option<HashSet<String>> = None;
     let files: &[(&str, bool)] = if names { &[("overlay-add.tsv", false), (NAMES_FILE, true)] } else { &[("overlay-add.tsv", false)] };
     for &(file, curated_all) in files {
-        stream_lines(data_dir.join(file), |line| cap.feed_curated_line(core, &mut colloq, line, curated_all))?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_curated_line(core, &mut colloq, line, curated_all))?;
     }
     Ok(cap)
 }
@@ -2225,11 +2557,11 @@ pub fn load_reading_decode(lex: &Lexicon, data_dir: &Path) -> Result<crate::read
     // `mcbpmf-data.txt` is read twice, line by line (the table, then the mass step), so its 7.5 MB text is never held; a file that is not UTF-8
     // fails the first read whatever the lexicon holds, as the whole-file read did.
     let base = data_dir.join("mcbpmf-data.txt");
-    let open = || std::fs::File::open(&base).map(std::io::BufReader::new).map_err(|e| LoadError::Read { kind: e.kind(), path: base.clone() });
-    let fail = |e: std::io::Error| LoadError::Read { kind: e.kind(), path: base.clone() };
+    let open = || std::fs::File::open(&base).map(std::io::BufReader::new).map_err(|e| LoadError::Read { source: LoadSource::DataDir, kind: e.kind(), file: "mcbpmf-data.txt".into() });
+    let fail = |e: std::io::Error| LoadError::Read { source: LoadSource::DataDir, kind: e.kind(), file: "mcbpmf-data.txt".into() };
     let rd = crate::reading::ReadingDecode::new_from_reader(lex, open()?).map_err(fail)?;
-    let exempt = read_file(data_dir.join(READING_EXEMPT_FILE))?;
-    let rd = rd.with_exempt(&exempt).map_err(|detail| LoadError::Parse { path: data_dir.join(READING_EXEMPT_FILE), detail })?;
+    let exempt = read_file(data_dir.join(READING_EXEMPT_FILE), LoadSource::DataDir)?;
+    let rd = rd.with_exempt(&exempt).map_err(|detail| LoadError::Parse { source: LoadSource::DataDir, file: READING_EXEMPT_FILE.into(), detail })?;
     Ok(rd.with_mass_from_reader(lex, open()?).map_err(fail)?.with_syllable_norm(lex))
 }
 
@@ -2251,7 +2583,7 @@ const SCHOOL_LIST_TAG: &str = "school-list";
 /// bytes are the ones it was read from, it is returned and no lexicon file is read.
 pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoost>>) -> Result<Option<Arc<WordBoost>>, LoadError> {
     let path = data_dir.join(WORD_BOOST_FILE);
-    let text = match read_file(path.clone()) {
+    let text = match read_file(path.clone(), LoadSource::DataDir) {
         Ok(t) => t,
         Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => return Ok(None),
         Err(e) => return Err(e),
@@ -2259,14 +2591,14 @@ pub fn load_word_boost(data_dir: &Path, names: bool, reuse: Option<&Arc<WordBoos
     if let Some(wb) = reuse.filter(|wb| wb.sha256() == crate::eval::sha256_hex(text.as_bytes())) {
         return Ok(Some(wb.clone()));
     }
-    let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+    let bad = |detail: String| LoadError::Parse { source: LoadSource::DataDir, file: WORD_BOOST_FILE.into(), detail };
     let rows: Vec<WordBoostRow> = WordBoost::parse_rows(&text).map_err(bad)?.into_iter().filter(|r| names || !r.school).collect();
-    check_word_boost_rows(data_dir, &path, rows, &text, "wb").map(|wb| Some(Arc::new(wb)))
+    check_word_boost_rows(data_dir, &path, LoadSource::DataDir, rows, &text, "wb").map(|wb| Some(Arc::new(wb)))
 }
 
 /// The rows of a word-boost table checked against the layers of `data_dir` (the rules of `load_word_boost`), as the table whose summary mark is `<label>:<sha8 of text>`.
-fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, text: &str, label: &str) -> Result<WordBoost, LoadError> {
-    let bad = |detail: String| LoadError::Parse { path: path.to_path_buf(), detail };
+fn check_word_boost_rows(data_dir: &Path, path: &Path, source: LoadSource, rows: Vec<WordBoostRow>, text: &str, label: &str) -> Result<WordBoost, LoadError> {
+    let bad = |detail: String| LoadError::Parse { source, file: load_file_name(path), detail };
     // (reading with `-` between the syllables, word) of every row of each layer, and which of them a file of its layer held (a key is in one
     // layer only: `parse_rows` refuses it twice).
     let key = |r: &WordBoostRow| (r.syls.join("-"), r.word.clone());
@@ -2281,13 +2613,13 @@ fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, 
     };
     if !want.is_empty() {
         // As `Builder::feed_base_line` reads the base (three whitespace-separated fields; `#` and `_` lines are no rows).
-        stream_lines(data_dir.join("mcbpmf-data.txt"), |line| {
+        stream_lines(data_dir.join("mcbpmf-data.txt"), LoadSource::DataDir, |line| {
             let mut it = line.split_whitespace();
             if let (Some(r), Some(w), Some(_), None, false) = (it.next(), it.next(), it.next(), it.next(), line.starts_with(['#', '_'])) {
                 hit(&want, r, w);
             }
         })?;
-        stream_lines(data_dir.join("overlay-add.tsv"), |line| {
+        stream_lines(data_dir.join("overlay-add.tsv"), LoadSource::DataDir, |line| {
             let mut it = line.split('\t');
             if let (Some(r), Some(w), Some(_), Some(tag)) = (it.next(), it.next(), it.next(), it.next()) {
                 if tag != crate::tone3::COLLOQ_TAG {
@@ -2297,7 +2629,7 @@ fn check_word_boost_rows(data_dir: &Path, path: &Path, rows: Vec<WordBoostRow>, 
         })?;
     }
     if !want_school.is_empty() {
-        stream_lines(data_dir.join(NAMES_FILE), |line| {
+        stream_lines(data_dir.join(NAMES_FILE), LoadSource::DataDir, |line| {
             let mut it = line.split('\t');
             if let (Some(r), Some(w), Some(_), Some(SCHOOL_LIST_TAG)) = (it.next(), it.next(), it.next(), it.next()) {
                 hit(&want_school, r, w);
@@ -2328,12 +2660,12 @@ pub fn load_word_boosts(data_dir: &Path, packs: Option<(&Path, u32)>, names: boo
         if mask & bit == 0 || !pdir.join(add_file).is_file() {
             continue;
         }
-        let text = match read_file(path.clone()) {
+        let text = match read_file(path.clone(), LoadSource::PackDir) {
             Ok(t) => t,
             Err(LoadError::Read { kind: std::io::ErrorKind::NotFound, .. }) => continue,
             Err(e) => return Err(e),
         };
-        let bad = |detail: String| LoadError::Parse { path: path.clone(), detail };
+        let bad = |detail: String| LoadError::Parse { source: LoadSource::PackDir, file: load_file_name(&path), detail };
         let rows = WordBoost::parse_rows(&text).map_err(bad)?;
         if let Some(r) = rows.iter().find(|r| r.school) {
             return Err(bad(format!("line {}: a pack's table takes layer base only", r.line)));
@@ -2341,7 +2673,7 @@ pub fn load_word_boosts(data_dir: &Path, packs: Option<(&Path, u32)>, names: boo
         if let Some(r) = rows.iter().find(|r| !seen.insert((r.syls.clone(), r.word.clone()))) {
             return Err(bad(format!("line {}: this word under this reading is in word-boost.tsv or an earlier pack table", r.line)));
         }
-        tables.push(check_word_boost_rows(data_dir, &path, rows, &text, &format!("pb:{name}"))?);
+        tables.push(check_word_boost_rows(data_dir, &path, LoadSource::PackDir, rows, &text, &format!("pb:{name}"))?);
     }
     if tables.is_empty() {
         return Ok((file.clone(), file));
@@ -2361,6 +2693,14 @@ fn join_overlays(mut overlay: String, sandhi: &str) -> String {
     }
     overlay.push_str(sandhi);
     overlay
+}
+
+fn trailing_completion_key(seg: &crate::flypy::FlySeg, fkb: &crate::flypy::FirstKeyBodies) -> Option<char> {
+    match *seg {
+        crate::flypy::FlySeg::Initial { key, .. } | crate::flypy::FlySeg::ZeroStart { key } => Some(key),
+        crate::flypy::FlySeg::Raw { first, second: None } if !fkb.get(first).is_empty() => Some(first),
+        _ => None,
+    }
 }
 
 impl Engine {
@@ -2384,8 +2724,8 @@ impl Engine {
             return Err(EngineError::LoadFailed);
         }
         let packs = packs.filter(|&(_, m)| m != 0);
-        // The packs' text is not kept: the layer of `lex` knows what the cap and the colloquial word set need of its rows.
-        let (lex, _) = load_lexicon_over(shared.map(|s| &*s.lex_core), data_dir, packs, None, true).map_err(|_| EngineError::LoadFailed)?;
+        // The packs' text is never concatenated in memory: `load_lexicon_engine` streams enabled packs line by line into the layer.
+        let lex = load_lexicon_engine(shared.map(|s| &*s.lex_core), data_dir, packs).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
         crate::lap!("with_lexicon");
         // Required like the other data files, and every row must name an entry of the lexicon (docs/spec/decoder.md §2.4); `load_lm` reads it again to resolve it against the capped lexicon.
@@ -2411,7 +2751,7 @@ impl Engine {
         // Optional (docs/spec/english-mixed.md §16.5): a missing or malformed table leaves the comparison off and says nothing.
         e.auto_table = match shared {
             Some(s) => s.auto_table.clone(),
-            None => std::fs::read_to_string(data_dir.join("english.tsv")).ok().and_then(|t| AutoTable::parse(&t)).map(Arc::new),
+            None => AutoTable::load(&data_dir.join("english.tsv")).map(Arc::new),
         };
         // Optional (docs/spec/english-mixed.md §5.7): a missing table, or one with a row that breaks a rule, loads nothing and says nothing.
         if let Ok(t) = std::fs::read_to_string(data_dir.join("mixed-words.tsv")) {
@@ -2437,16 +2777,17 @@ impl Engine {
         self.lex.core_source()
     }
 
-    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
-    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or
+    /// `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
     /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
     pub fn predidx_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
     }
 
-    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read in place
-    /// from a mapped `predidx-core.sjpi`; overlay-add.tsv and names-add.tsv were not read to cap it) or `text` (capped by `load_lm` from those
-    /// two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
+    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; overlay-add.tsv and names-add.tsv were not read to cap it) or
+    /// `text` (capped by `load_lm` from those two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
     /// `--pred-row-dump` and `pack_switch_bench` print it as `capped: source=…`; the C ABI does not carry it.
     pub fn capped_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().source())
@@ -2465,8 +2806,9 @@ impl Engine {
         self.predidx_error
     }
 
-    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read in place from
-    /// the model's mapped `.sjli`) or `text` (built on the heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
+    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read on demand from
+    /// file-backed `.sjli` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (built on the
+    /// heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
     /// reports its source's. The evaluation CLI's `--pred-row-dump`, the replay and `pack_switch_bench` print it as `lmidx: source=…`; the
     /// C ABI does not carry it.
     pub fn lmidx_source(&self) -> &'static str {
@@ -2556,6 +2898,10 @@ impl Engine {
             predict_on: true,
             cand_vertical: false,
             candidate_forward: false,
+            ctrl_punct: false,
+            space_behavior: 0,
+            space_hold: false,
+            space_english: false,
             key_scheme: 0,
             vertical_expand: false,
             punct_layout: 0,
@@ -2612,6 +2958,7 @@ impl Engine {
             fuzzy_skips: 0,
             generation: next_generation(),
             rerank_job: None,
+            rerank_pool: None,
             english: false,
             english_raw_preedit: false,
             shadow_key: [None; 3],
@@ -2663,12 +3010,16 @@ impl Engine {
             late: None,
             late_in: None,
             reorder: (crate::digits::RHO, crate::digits::RHO_SYM),
+            digit_reorder_zhuyin_first: false,
+            rho_comp: crate::digits::RHO_COMP,
             ltrace: None,
             forgot: Vec::new(),
             cap: None,
             free: Vec::new(),
             decodes: 0,
             flypy: FlypyState::default(),
+            shuangpin_scheme: crate::flypy::ShuangpinScheme::builtin_microsoft(),
+            shuangpin_fkb: None,
             pattern_index: None,
             pinyin: pinyin_mode::PinyinState::default(),
             zhuyin_caches: Vec::new(),
@@ -2884,6 +3235,17 @@ impl Engine {
         self.rerank_job.take()
     }
 
+    /// docs/spec/semantic-rerank.md §2.4: the row-split pool of the jobs made from now on (`None`: one thread). A job already made keeps
+    /// the value it was made with. Changes no decoding and no output.
+    pub fn set_rerank_pool(&mut self, pool: Option<&'static crate::tinylm::rowpool::Pool>) {
+        self.rerank_pool = pool;
+    }
+
+    /// The row-split pool of the jobs (`set_rerank_pool`).
+    pub fn rerank_pool(&self) -> Option<&'static crate::tinylm::rowpool::Pool> {
+        self.rerank_pool
+    }
+
     /// docs/spec/semantic-rerank.md §6.4: puts the chosen paths into the composition and returns the new output. `None` (nothing changes) when the
     /// result is stale (another decode since the job, docs/spec/semantic-rerank.md §6.2), `path` no longer holds the words the job was
     /// made from at every stretch (e.g. the same job's other result was applied), the candidate window is open, the
@@ -2891,7 +3253,7 @@ impl Engine {
     /// are not touched; the prediction row is recomputed only when one is showing (a row the key rules cleared stays cleared).
     pub fn apply_rerank(&mut self, r: RerankResult) -> Result<Option<Output>, EngineError> {
         let cands_ok = match self.layout {
-            Layout::Flypy => self.cands.as_ref().is_none_or(|c| c.sel == 0 && c.first == 0 && !c.expanded),
+            Layout::Flypy => self.flypy.en_run.is_empty() && self.cands.as_ref().is_none_or(|c| c.sel == 0 && c.first == 0 && !c.expanded),
             Layout::Pinyin => self.pinyin.sel == 0 && self.pinyin.has_cands(),
             _ => self.cands.is_none(),
         };
@@ -2920,27 +3282,41 @@ impl Engine {
             self.path.splice(c.at..c.at + c.expect.len(), c.words.into_iter().map(|(word, lp, delta, syllables, sinit, mixed)| PathWord { word, lp, sinit, is_punct: false, delta, syllables, mixed }));
         }
         if self.layout == Layout::Flypy {
+            self.flypy_restore_last_en_own();
             let decoded_text: String = self.path.iter().map(|p| p.word.as_str()).collect();
             self.flypy.decoded = match flypy_pick {
                 Some(words_with_r) => words_with_r
                     .into_iter()
-                    .map(|(word, span_len, reading)| FlypyDecodedWord { word, span_len, reading })
+                    .map(|(word, span_len, reading, is_mixed)| FlypyDecodedWord { word, span_len, reading, is_mixed })
                     .collect(),
                 None => self
                     .path
                     .iter()
-                    .map(|p| FlypyDecodedWord { word: p.word.clone(), span_len: p.syllables, reading: Vec::new() })
+                    .map(|p| FlypyDecodedWord { word: p.word.clone(), span_len: p.syllables, reading: Vec::new(), is_mixed: p.mixed })
                     .collect(),
             };
+            self.flypy_sync_mixed_casing();
             self.flypy.preedit_unconfirmed = format!("{decoded_text}{}", self.flypy.trailing_raw);
-            let (vertical, ms, win_expand) = self
-                .cands
-                .as_ref()
-                .map_or((self.cand_vertical, self.key_scheme == 1, self.vertical_expand), |c| (c.vertical, c.ms, c.win_expand));
-            let segs = crate::flypy::segment(&self.flypy.raw_buf);
+            let view = self.cands.as_ref().map_or(
+                FlypyCandView {
+                    vertical: self.cand_vertical,
+                    ms: self.key_scheme == 1,
+                    win_expand: self.vertical_expand,
+                },
+                |c| FlypyCandView { vertical: c.vertical, ms: c.ms, win_expand: c.win_expand },
+            );
+            let segs = crate::flypy::segment_with(&self.shuangpin_scheme, &self.flypy.raw_buf);
             let total_span: usize = self.flypy.decoded.iter().map(|w| w.span_len).sum();
             let decoded_n = total_span.min(crate::flypy::valid_prefix_len(&segs));
-            self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, vertical, ms, win_expand);
+            let promo = self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, None, view);
+            if let Some((word, new_consumed)) = self.flypy_apply_cand_promo(promo, segs.len()) {
+                if new_consumed == 0 {
+                    self.flypy.preedit_unconfirmed = self.flypy.raw_buf.clone();
+                } else {
+                    self.flypy.trailing_raw.clear();
+                    self.flypy.preedit_unconfirmed = word;
+                }
+            }
             return self.handled().map(Some);
         }
         if self.layout == Layout::Pinyin {
@@ -3074,6 +3450,7 @@ impl Engine {
             self.flypy.confirmed.iter_mut().for_each(|c| {
                 c.displaced = None;
                 c.displaced_new.clear();
+                c.en_mixed_learn = None;
             });
             self.pinyin.clear_pending();
             if !self.syls.is_empty() || self.pend.iter().any(Option::is_some) || !self.flypy.is_empty() || !self.pinyin.is_empty() {
@@ -3147,6 +3524,7 @@ impl Engine {
             c.displaced = None;
             c.displaced_new.clear();
             c.is_new = false;
+            c.en_mixed_learn = None;
         });
         self.pinyin.clear_pending();
         self.clear_decode_caches();
@@ -3474,6 +3852,8 @@ impl Engine {
     /// Failure leaves the previous state. The composition display is not recomputed;
     /// the next change to it decodes with the new model.
     pub fn load_lm(&mut self, path: &Path) -> Result<(), EngineError> {
+        self.predidx_error = None;
+        self.lmidx_error = None;
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: a new model changes what the row queries and keeps the row; an owed row is computed first
         self.invalidate();
         if self.data_dir.is_none() {
@@ -3486,7 +3866,6 @@ impl Engine {
         // there is one (or the `set_lmidx_bin` file), every element checked against the model; the word offsets and the back-off weights
         // are then read in place. A file that fails a check fails the load (`lmidx_error` names it), never the heap tables instead.
         // Only the current profile's trigram table is mapped now; the other one waits for `set_profile` (TRIGRAM-SLIM-2A).
-        self.lmidx_error = None;
         let forced = LMIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let idx = forced.as_deref().map_or(crate::lm::LmIdxFrom::Beside, crate::lm::LmIdxFrom::File);
         let lm = Lm::load_indexed_for_profile(path, idx, self.profile).map_err(|e| {
@@ -3539,7 +3918,7 @@ impl Engine {
             // Reusable (docs/spec/decoder.md §5): the table reads only one-syllable readings, which no enabled pack adds to. The exemption list is
             // still read and parsed, so a list gone bad fails the load as it does in `load_reading_decode`.
             Some(rd) => {
-                let exempt = read_file(dir.join(READING_EXEMPT_FILE)).map_err(|_| EngineError::LoadFailed)?;
+                let exempt = read_file(dir.join(READING_EXEMPT_FILE), LoadSource::DataDir).map_err(|_| EngineError::LoadFailed)?;
                 crate::reading::parse_exempt(&exempt).map_err(|_| EngineError::LoadFailed)?;
                 capped.with_reading(rd.clone())
             }
@@ -3662,6 +4041,10 @@ impl Engine {
         self.setting_changed();
         self.predict_on = on;
         if self.layout == Layout::Flypy {
+            if !self.flypy.en_run.is_empty() {
+                self.recompute_pred();
+                return self.handled();
+            }
             if !self.flypy.is_empty() {
                 return self.refresh_flypy_preserving_selection();
             }
@@ -3693,6 +4076,14 @@ impl Engine {
     pub fn set_candidate_forward(&mut self, on: bool) -> Result<Output, EngineError> {
         self.setting_changed();
         self.candidate_forward = on;
+        self.handled()
+    }
+
+    /// docs/spec/keys-and-composition.md §4.1.1: rule 1m's 11 `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` keys under key scheme 0 (default off). On, they act
+    /// as under key scheme 1, the same code; `Ctrl+\` stays key scheme 0's (rule 2). Key scheme 1 always takes them. Nothing shown changes.
+    pub fn set_ctrl_punct(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.setting_changed();
+        self.ctrl_punct = on;
         self.handled()
     }
 
@@ -3864,7 +4255,7 @@ impl Engine {
         self.setting_changed();
         self.cand_len_cap = on;
         if self.layout == Layout::Flypy {
-            if !self.flypy.is_empty() && self.predict_on {
+            if !self.flypy.raw_buf.is_empty() && self.predict_on {
                 return self.refresh_flypy_preserving_selection();
             }
             return self.handled();
@@ -3893,6 +4284,18 @@ impl Engine {
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: `english` is read by the row (`digits_active`, so `digit_pred_v`) and the row may stay; an owed row is computed first
         self.english = on;
         self.setting_changed();
+        if self.layout == Layout::Flypy {
+            if !on {
+                self.clear_pred();
+                if !self.flypy.en_run.is_empty() {
+                    self.flypy_end_run();
+                }
+            }
+            if !self.flypy.raw_buf.is_empty() {
+                return self.refresh_flypy_preserving_selection();
+            }
+            return self.handled();
+        }
         if !on {
             let flushed = self.digit_flush()?; // docs/spec/english-mixed.md §1.1, §11: the buffered digits become tokens
             self.clear_shadow();
@@ -4074,6 +4477,15 @@ impl Engine {
         self.handled()
     }
 
+    /// docs/spec/english-mixed.md §1.1, §7.3, §12: opt-in toggle (default off) giving whole-run (`d == 0`) column-reordered closing
+    /// digit-row syllables zero reorder penalty (`penalty = 0.0`) when `english_reversal_guard` and `digits_active` are on; `d >= 1`
+    /// and late rejoin stay unchanged. Returns the snapshot.
+    pub fn set_digit_reorder_zhuyin_first(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.digit_reorder_zhuyin_first = on;
+        self.setting_changed();
+        self.handled()
+    }
+
     /// docs/spec/keys-and-composition.md §9.3: the ASCII state of the shell's per-app Shift toggle. `on` ends what the composition has open, in
     /// order: the window or the row (closed, nothing chosen), the digit run (flushed as `set_english(false)` does), the unfinished
     /// syllable (with English mixing on its shadow keys open the English run, as Shift+letter does; with it off the syllable is dropped,
@@ -4086,6 +4498,24 @@ impl Engine {
             return self.handled();
         }
         self.ascii = on;
+        if self.layout == Layout::Flypy {
+            if on {
+                self.backtick_leader = false;
+                self.cands = None;
+                self.clear_pred();
+                if !self.flypy.raw_buf.is_empty() {
+                    let trailing = self.flypy_confirm_decoded_and_take_trailing();
+                    if self.english {
+                        for ch in trailing.chars() {
+                            self.flypy_run_push(ch);
+                        }
+                    }
+                }
+            } else if !self.flypy.en_run.is_empty() {
+                self.flypy_end_run();
+            }
+            return self.handled();
+        }
         if self.layout == Layout::Pinyin {
             return self.handled();
         }
@@ -4164,17 +4594,16 @@ impl Engine {
         self.pend
     }
 
-    /// docs/spec/english-mixed.md §1.2: where the shadow is recorded and the reverts can happen (English is told apart automatically): English mixing on,
-    /// and where the ASCII state is available (`ascii_on`).
+    /// docs/spec/english-mixed.md §1.2: where the Zhuyin shadow and revert rules run: English mixing on,
+    /// standard layout, and the abbreviation composer off.
     fn shadow_on(&self) -> bool {
-        self.english && self.ascii_on()
+        self.english && !self.abbr && self.layout == Layout::Standard
     }
 
-    /// docs/spec/keys-and-composition.md §9.3: where the ASCII state is available (`set_ascii(1)` converts the composition and the ASCII branch of
-    /// `dispatch_key` applies): the standard layout and the abbreviation composer off, whatever the English mixing switch says. Everything else that
-    /// English mixing brings (reverts, the digit layer, Shift+letter, the mixed-word edges, Backspace reopening a token, Space after a token) asks `shadow_on`.
+    /// docs/spec/keys-and-composition.md §9.3: where the ASCII state is available (`set_ascii(1)` keeps the composition and the ASCII branch of
+    /// `dispatch_key`/`dispatch_flypy` applies): the standard layout with the abbreviation composer off, or Flypy (`layout = 2`).
     fn ascii_on(&self) -> bool {
-        !self.abbr && self.layout == Layout::Standard
+        (!self.abbr && self.layout == Layout::Standard) || self.layout == Layout::Flypy
     }
 
     fn clear_shadow(&mut self) {
@@ -4282,6 +4711,7 @@ impl Engine {
     /// The one place an English token goes in at the cursor: the unfinished syllable and the shadow go. `zh`: the Chinese syllable a
     /// revert remembers (docs/spec/english-mixed.md §3.2), the last item of the token's writings.
     fn put_english(&mut self, reading: String, word: String, zh: Option<String>) -> Result<String, EngineError> {
+        self.space_english = true;
         self.clear_pend();
         self.pred_dirty = true;
         Ok(self.insert_token(reading, Some(word), zh)?.commit)
@@ -4557,26 +4987,100 @@ impl Engine {
         self.en_complete = on;
     }
 
-    /// docs/spec/prediction.md §3.5: the row of an open English run that Shift opened (it starts with an upper-case letter, is letters only, was not typed in
-    /// the ASCII state nor opened by a revert), with the cursor at the end. First the mixed words when the run is 1 to 16 upper-case letters U: the
-    /// writings of the table's rows for U, those with a learned `^en:` record first by weight, the rest by count, then by writing. Then the English
-    /// words that start with the run's letters and are longer, by count (those without one last), then by the word. `PREDICT_MAX` items in all, of
-    /// which the completions get at least three (or all of them, when fewer).
+    /// docs/spec/prediction.md §3.5: the row of an open letters-only English run (opened by Shift or by a revert, never in
+    /// the ASCII state), with the cursor at the end. First the mixed words when the run was not opened by a revert and is 1 to 16
+    /// upper-case letters U: the writings of the table's rows for U, those with a learned `^en:` record first by weight, the rest
+    /// by count, then by writing. Then the English words that start with the run's letters and are longer, by count (those without
+    /// one last), then by the word. `PREDICT_MAX` items in all, of which the completions get at least three (or all of them, when fewer).
     fn run_row(&mut self) -> Vec<Pred> {
         let u = self.run.clone();
-        let shift = (1..=ENGLISH_RUN_MAX).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphabetic()) && u.as_bytes()[0].is_ascii_uppercase();
-        if !(shift && self.predict_on && self.english && !self.run_ascii && !self.run_rev && self.cursor == self.syls.len()) {
+        let letters = (1..=ENGLISH_RUN_MAX).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphabetic());
+        if !(letters && self.predict_on && self.english && !self.run_ascii && self.cursor == self.syls.len()) {
             return Vec::new();
         }
+        self.run_row_for(&u, self.cursor)
+    }
+
+    /// Matches an open `en_run` shaped `<UPPER><flypy_syllables>` (e.g. `CPvi`, `Kuu`, `Txu`)
+    /// against `mixed-words.tsv` (`k == segs.len()`), ordered by `^en:` weight desc, count desc, writing asc.
+    fn flypy_en_run_mixed_rows(&self, u: &str, skip_nopredict: bool) -> (usize, Vec<FlypyRunMixedRow>) {
+        let Some(table) = self.mixed.as_deref() else {
+            return (0, Vec::new());
+        };
+        let up_len = u.bytes().take_while(u8::is_ascii_uppercase).count();
+        if !(1..=16).contains(&up_len) || up_len >= u.len() {
+            return (0, Vec::new());
+        }
+        let tail = &u[up_len..];
+        if tail.len() < 2 || tail.len() % 2 != 0 || !tail.bytes().all(|b| b.is_ascii_lowercase() || b == b';') {
+            return (0, Vec::new());
+        }
+        let segs = crate::flypy::segment_with(&self.shuangpin_scheme, tail);
+        if segs.is_empty() || !segs.iter().all(crate::flypy::FlySeg::is_full) {
+            return (0, Vec::new());
+        }
+        let prefix = &u[..up_len];
+        let key = format!("{EN_PREFIX}{}", prefix.to_ascii_lowercase());
+        let learner = self.read_learner();
+        let today = if learner.is_none_or(Learner::is_empty) { 0 } else { self.today() };
+        let mut out: Vec<FlypyRunMixedRow> = table
+            .match_toneless(prefix, &segs, skip_nopredict)
+            .into_iter()
+            .filter(|m| m.syl_count == segs.len())
+            .map(|m| {
+                let weight = learner.map_or(0.0, |l| l.en_weight(&key, m.reading, m.writing, today));
+                FlypyRunMixedRow {
+                    word: m.writing.to_string(),
+                    reading: m.reading.to_vec(),
+                    count: m.count,
+                    weight,
+                    key: key.clone(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| b.count.cmp(&a.count)).then_with(|| a.word.cmp(&b.word)));
+        (up_len, out)
+    }
+
+    fn flypy_run_row(&mut self) -> Vec<Pred> {
+        let u = self.flypy.en_run.clone();
+        let shift = (1..=ENGLISH_RUN_MAX).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphabetic()) && u.as_bytes()[0].is_ascii_uppercase();
+        if !(shift && self.predict_on && self.english && !self.flypy.en_run_ascii) {
+            return Vec::new();
+        }
+        let start = self.flypy.confirmed.len();
+        let (up_len, mixed_matches) = self.flypy_en_run_mixed_rows(&u, true);
+        let mut words = self.run_row_for(&u, start);
+        if up_len == 0 || mixed_matches.is_empty() {
+            return words;
+        }
+        let mut rows: Vec<Pred> = mixed_matches
+            .into_iter()
+            .map(|m| Pred {
+                word: m.word,
+                reading: m.reading,
+                start,
+                weight: m.weight,
+                key: m.key,
+            })
+            .collect();
+        words.retain(|w| !rows.iter().any(|r| r.word == w.word));
+        rows.truncate(PREDICT_MAX - words.len().min(3));
+        words.truncate(PREDICT_MAX - rows.len());
+        rows.extend(words);
+        rows
+    }
+
+    fn run_row_for(&mut self, u: &str, start: usize) -> Vec<Pred> {
         let mut rows: Vec<Pred> = Vec::new();
-        if let Some(table) = self.mixed.as_ref().filter(|_| u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
+        if let Some(table) = self.mixed.as_ref().filter(|_| !self.run_rev && u.len() <= 16 && u.bytes().all(|b| b.is_ascii_uppercase())) {
             let key = format!("{EN_PREFIX}{}", u.to_ascii_lowercase());
             let learner = self.read_learner();
             let today = if learner.is_none_or(Learner::is_empty) { 0 } else { self.today() };
             rows = table
-                .of_english(&u)
+                .of_english(u)
                 .into_iter()
-                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start: self.cursor, weight: learner.map_or(0.0, |l| l.en_weight(&key, r, w, today)), key: key.clone() })
+                .map(|(w, r, _)| Pred { word: w.to_string(), reading: r.to_vec(), start, weight: learner.map_or(0.0, |l| l.en_weight(&key, r, w, today)), key: key.clone() })
                 .collect();
             rows.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // stable: `of_english` gives the count order
         }
@@ -4599,9 +5103,9 @@ impl Engine {
                     let word = match english_table().get(w) {
                         Some(official) => official.to_string(),
                         None if caps => w.to_ascii_uppercase(),
-                        None => format!("{u}{}", &w[u.len()..]),
+                        None => format!("{u}{}", w.get(u.len()..).unwrap_or("")),
                     };
-                    Pred { word, reading: Vec::new(), start: self.cursor, weight: 0.0, key: EN_WORD_KEY.to_string() }
+                    Pred { word, reading: Vec::new(), start, weight: 0.0, key: EN_WORD_KEY.to_string() }
                 })
                 .collect();
         }
@@ -4609,6 +5113,65 @@ impl Engine {
         words.truncate(PREDICT_MAX - rows.len());
         rows.extend(words);
         rows
+    }
+
+    fn flypy_push_mixed_split(
+        &mut self,
+        orig_prefix: String,
+        en_part: &str,
+        han_part: &str,
+        reading: Vec<String>,
+        han_raw: String,
+        en_mixed_learn: Option<(String, Vec<String>, String)>,
+    ) {
+        let mut tok = FlypyConfirmed::english(en_part.to_string(), orig_prefix.clone(), false);
+        if en_part != orig_prefix {
+            tok.en_own = Some(orig_prefix);
+        }
+        self.flypy.confirmed.push(tok);
+        if !han_part.is_empty() {
+            self.flypy.confirmed.push(FlypyConfirmed {
+                word: han_part.to_string(),
+                reading,
+                raw: han_raw,
+                displaced: None,
+                is_new: false,
+                is_single_key: false,
+                decoded_parts: Vec::new(),
+                displaced_new: Vec::new(),
+                is_english: false,
+                is_ascii_symbol: false,
+                en_verbatim: false,
+                en_own: None,
+                en_mixed_learn,
+            });
+        }
+    }
+
+    fn flypy_apply_pred(&mut self, p: Pred) -> Result<Output, EngineError> {
+        if self.flypy.en_run.is_empty() {
+            return self.handled();
+        }
+        let u = std::mem::take(&mut self.flypy.en_run);
+        self.flypy.en_run_ascii = false;
+        self.clear_pred();
+        if p.key == EN_WORD_KEY {
+            self.flypy.confirmed.push(FlypyConfirmed::english(p.word.clone(), p.word, false));
+            return self.handled();
+        }
+        if p.key.starts_with(EN_PREFIX) {
+            let en_len = p.key.len().saturating_sub(EN_PREFIX.len()).min(p.word.len());
+            if let (Some(en_part), Some(han_part)) = (p.word.get(..en_len), p.word.get(en_len..)) {
+                let orig_en = u.get(..en_len).unwrap_or(&u).to_string();
+                let en_mixed_learn = self.learning.then(|| (p.key, p.reading.clone(), p.word.clone()));
+                let han_raw = u.get(en_len..).unwrap_or("").to_string();
+                self.flypy_push_mixed_split(orig_en, en_part, han_part, p.reading, han_raw, en_mixed_learn);
+            } else {
+                self.flypy.confirmed.push(FlypyConfirmed::english(p.word, u, false));
+            }
+            return self.handled();
+        }
+        self.handled()
     }
 
     /// docs/spec/prediction.md §3.5: an English completion of the run's row is chosen. The run becomes the English token of that word; nothing is sent,
@@ -4797,6 +5360,12 @@ impl Engine {
                 Ok(self.view(true, commit))
             }
             KeyKind::Space => {
+                // docs/spec/keys-and-composition.md §4.1.4: with the Space preference set, one press ends the run and types the space (or commits).
+                if m == 0 {
+                    if let Some(r) = self.pref_space_after_run() {
+                        return r;
+                    }
+                }
                 let commit = self.end_run()?;
                 Ok(self.view(true, commit))
             }
@@ -5533,8 +6102,8 @@ impl Engine {
     /// docs/spec/prediction.md §3.1, §3.3: one `predict` per start (decoded word starts, positions inside words,
     /// the cursor), merged and reordered by what was learned. Plan, compute and apply in this call: the way every call site that
     /// stays synchronous gets its row (docs/spec/prediction.md §12.5).
-    /// Empty while off, without a model, when the cursor is not at the end, the candidate window is open or an English run is
-    /// open (docs/spec/english-mixed.md §4.1: Tab then ends the run first, there is no row to enter).
+    /// Empty while off, without a model (except open non-ASCII letters-only English runs, which compute `run_row()` without a
+    /// model, docs/spec/prediction.md §3.5), when the cursor is not at the end, or when the candidate window is open.
     fn recompute_pred(&mut self) {
         if let Some(job) = self.plan_pred() {
             let r = job.run();
@@ -5572,7 +6141,13 @@ impl Engine {
     /// first (as it always did) and returns the queries as a job, or `None` when there is none to run: the row is then final (empty, or an English run's).
     fn plan_pred(&mut self) -> Option<PredJob> {
         self.clear_pred();
-        if matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
+        if self.layout == Layout::Pinyin {
+            return None;
+        }
+        if self.layout == Layout::Flypy {
+            if !self.flypy.en_run.is_empty() {
+                self.pred = self.flypy_run_row();
+            }
             return None;
         }
         if !self.run.is_empty() {
@@ -5806,6 +6381,9 @@ impl Engine {
 
     /// `choose_pred` for an item already taken out of the row (or out of a window that carried the row, docs/spec/prediction.md §5).
     fn apply_pred(&mut self, mut p: Pred) -> Result<Output, EngineError> {
+        if self.layout == Layout::Flypy {
+            return self.flypy_apply_pred(p);
+        }
         if p.key == EN_WORD_KEY {
             return self.apply_word_pred(p);
         }
@@ -5935,9 +6513,17 @@ impl Engine {
     fn shown(&self) -> (String, u32, (u32, u32)) {
         if self.layout == Layout::Flypy {
             let mut text = self.flypy.confirmed_text();
-            text.push_str(&self.flypy.preedit_unconfirmed);
+            let run_start = text.encode_utf16().count() as u32;
+            let run = if !self.flypy.en_run.is_empty() {
+                text.push_str(&self.flypy.en_run);
+                let end_utf16 = text.encode_utf16().count() as u32;
+                (run_start, end_utf16 - run_start)
+            } else {
+                text.push_str(&self.flypy.preedit_unconfirmed);
+                (0, 0)
+            };
             let cursor_utf16 = text.encode_utf16().count() as u32;
-            return (text, cursor_utf16, (0, 0));
+            return (text, cursor_utf16, run);
         }
         let chars: Vec<char> = self.display.chars().collect();
         // Every path that sends what is shown (Enter, `reset(Commit)`, the token that reaches `MAX_SYLLABLES`) comes through here.
@@ -5964,6 +6550,9 @@ impl Engine {
             return (0, 0);
         }
         if self.layout == Layout::Flypy {
+            if english_run.1 > 0 {
+                return english_run;
+            }
             let total_utf16 = preedit.encode_utf16().count() as u32;
             let conf_utf16 = self.flypy.confirmed_text().encode_utf16().count() as u32;
             let unconf_utf16 = total_utf16.saturating_sub(conf_utf16);
@@ -6387,7 +6976,17 @@ impl Engine {
             // The conditions of docs/spec/semantic-rerank.md §4: a table is loaded, and `colloquial::applies` (chat, the
             // measured small model; any strength, docs/spec/semantic-rerank.md §4.4).
             let colloquial = self.colloquial.clone().filter(|_| colloquial::applies(self.profile, model));
-            self.rerank_job = Some(RerankJob { generation: self.generation, model: model.clone(), params, colloquial, level: self.rerank_level, eps_sinit: self.eps_sinit, left, stretches });
+            self.rerank_job = Some(RerankJob {
+                generation: self.generation,
+                model: model.clone(),
+                params,
+                colloquial,
+                level: self.rerank_level,
+                eps_sinit: self.eps_sinit,
+                left,
+                stretches,
+                pool: self.rerank_pool,
+            });
         }
         Ok(())
     }
@@ -6608,18 +7207,518 @@ impl Engine {
         r
     }
 
+    /// Active Double Pinyin scheme (default built-in Microsoft Double Pinyin, `0`).
+    pub fn shuangpin_scheme(&self) -> &Arc<crate::flypy::ShuangpinScheme> {
+        &self.shuangpin_scheme
+    }
+
+    /// Switches to a built-in Double Pinyin scheme (`0` Microsoft Double Pinyin, `1` GB/T 34947-2017).
+    /// On invalid `scheme_id`, preserves the active scheme and composition without modifying state.
+    pub fn set_shuangpin_scheme(&mut self, scheme_id: u32) -> Result<Output, crate::flypy::SchemeError> {
+        let scheme = crate::flypy::ShuangpinScheme::builtin(scheme_id)?;
+        Ok(self.apply_shuangpin_scheme(scheme))
+    }
+
+    /// Validates and switches to a custom Double Pinyin scheme from raw bytes (<= 64 KiB).
+    /// On invalid input, preserves the active scheme and composition without modifying state.
+    pub fn set_shuangpin_custom(&mut self, data: &[u8]) -> Result<Output, crate::flypy::SchemeError> {
+        let scheme = Arc::new(crate::flypy::ShuangpinScheme::from_bytes(data)?);
+        Ok(self.apply_shuangpin_scheme(scheme))
+    }
+
+    fn apply_shuangpin_scheme(&mut self, scheme: Arc<crate::flypy::ShuangpinScheme>) -> Output {
+        self.setting_changed();
+        self.clear_all();
+        let new_fkb = if self.layout == Layout::Flypy || self.shuangpin_fkb.is_some() {
+            Some((scheme.gen(), Arc::new(crate::flypy::FirstKeyBodies::build(self.lex.toneless(), &scheme))))
+        } else {
+            None
+        };
+        self.shuangpin_scheme = scheme;
+        self.shuangpin_fkb = new_fkb;
+        self.view(true, String::new())
+    }
+
+    fn flypy_first_key_bodies(&mut self) -> Arc<crate::flypy::FirstKeyBodies> {
+        let gen = self.shuangpin_scheme.gen();
+        if let Some((cached_gen, ref fkb)) = self.shuangpin_fkb {
+            if cached_gen == gen {
+                return Arc::clone(fkb);
+            }
+        }
+        let fkb = Arc::new(crate::flypy::FirstKeyBodies::build(self.lex.toneless(), &self.shuangpin_scheme));
+        self.shuangpin_fkb = Some((gen, Arc::clone(&fkb)));
+        fkb
+    }
+
+    fn flypy_apply_cand_promo(&mut self, promo: FlypyCandPromo, segs_len: usize) -> Option<(String, usize)> {
+        match promo {
+            FlypyCandPromo::None => {
+                self.flypy.promoted_mixed = None;
+                None
+            }
+            FlypyCandPromo::RawKeys => {
+                self.flypy.decoded.clear();
+                self.flypy.rerank_readings.clear();
+                self.path.clear();
+                self.flypy_restore_last_en_own();
+                self.flypy.promoted_mixed = None;
+                Some((String::new(), 0))
+            }
+            FlypyCandPromo::Mixed(word, key_len) => {
+                self.flypy.decoded.clear();
+                self.flypy.rerank_readings.clear();
+                self.path.clear();
+                self.flypy_restore_last_en_own();
+                self.flypy.promoted_mixed = Some((word.clone(), key_len));
+                Some((word, segs_len))
+            }
+        }
+    }
+
+    fn push_flypy_en_cands(
+        items: &[(String, bool)],
+        key_len: usize,
+        mut seen: Option<&mut HashSet<String>>,
+        list: &mut Vec<(String, usize)>,
+        meta: &mut Vec<FlypyCandMeta>,
+    ) {
+        for (word, verbatim) in items {
+            if seen.as_deref_mut().is_none_or(|s| s.insert(word.clone())) {
+                list.push((word.clone(), 0));
+                meta.push(FlypyCandMeta {
+                    reading: Vec::new(),
+                    span_len: 0,
+                    key_len,
+                    is_new: false,
+                    is_whole_sentence: false,
+                    is_single_key: false,
+                    is_completion: false,
+                    is_english: true,
+                    en_verbatim: *verbatim,
+                    keep_prefix_mixed: false,
+                });
+            }
+        }
+    }
+
+    fn push_flypy_mixed_cands(
+        items: &[(String, usize)],
+        seen: &mut HashSet<String>,
+        list: &mut Vec<(String, usize)>,
+        meta: &mut Vec<FlypyCandMeta>,
+    ) {
+        for (word, key_len) in items {
+            if seen.insert(word.clone()) {
+                list.push((word.clone(), 0));
+                meta.push(FlypyCandMeta {
+                    reading: Vec::new(),
+                    span_len: 0,
+                    key_len: *key_len,
+                    is_new: false,
+                    is_whole_sentence: false,
+                    is_single_key: false,
+                    is_completion: false,
+                    is_english: false,
+                    en_verbatim: false,
+                    keep_prefix_mixed: false,
+                });
+            }
+        }
+    }
     fn reset_flypy(&mut self, mode: ResetMode) -> Output {
+        let en_run = if !self.flypy.en_run.is_empty() {
+            if self.flypy.en_run_ascii {
+                self.flypy.en_run.clone()
+            } else {
+                english_writing(&self.flypy.en_run)
+            }
+        } else {
+            String::new()
+        };
         let commit = match mode {
             ResetMode::CommitFinished => {
                 let mut s = self.flypy.confirmed_text();
-                s.push_str(&self.flypy.decoded_text());
+                s.push_str(&en_run);
+                if !self.flypy.decoded.is_empty() {
+                    s.push_str(&self.flypy.decoded_text());
+                } else if let Some((word, _)) = &self.flypy.promoted_mixed {
+                    s.push_str(word);
+                }
                 s
             }
-            ResetMode::Commit => self.shown().0,
+            ResetMode::Commit => {
+                let mut s = self.flypy.confirmed_text();
+                if !self.flypy.en_run.is_empty() {
+                    s.push_str(&en_run);
+                } else {
+                    s.push_str(&self.flypy.preedit_unconfirmed);
+                }
+                s
+            }
             ResetMode::Discard => String::new(),
         };
         self.clear_all();
         self.view(true, commit)
+    }
+
+    fn flypy_confirm_decoded_and_take_trailing(&mut self) -> String {
+        let decoded_spans: usize = self.flypy.decoded.iter().map(|d| d.span_len).sum();
+        let consumed_keys = (decoded_spans * 2).min(self.flypy.raw_buf.len());
+        if !self.flypy.decoded.is_empty() && consumed_keys > 0 {
+            let word = self.flypy.decoded_text();
+            let raw: String = self.flypy.raw_buf.drain(..consumed_keys).collect();
+            let parts = std::mem::take(&mut self.flypy.decoded);
+            let reading = if parts.len() == 1 {
+                parts[0].reading.clone()
+            } else {
+                Vec::new()
+            };
+            let decoded_parts = if parts.len() > 1 { parts } else { Vec::new() };
+            self.flypy.confirmed.push(FlypyConfirmed {
+                word,
+                reading,
+                raw,
+                displaced: None,
+                is_new: false,
+                is_single_key: false,
+                decoded_parts,
+                displaced_new: Vec::new(),
+                is_english: false,
+                is_ascii_symbol: false,
+                en_verbatim: false,
+                en_own: None,
+                en_mixed_learn: None,
+            });
+        } else {
+            self.flypy.decoded.clear();
+            if let Some((word, key_len)) = self.flypy.promoted_mixed.take() {
+                let consumed_keys = key_len.min(self.flypy.raw_buf.len());
+                if consumed_keys > 0 {
+                    let raw: String = self.flypy.raw_buf.drain(..consumed_keys).collect();
+                    self.flypy.confirmed.push(FlypyConfirmed {
+                        word,
+                        reading: Vec::new(),
+                        raw,
+                        displaced: None,
+                        is_new: false,
+                        is_single_key: false,
+                        decoded_parts: Vec::new(),
+                        displaced_new: Vec::new(),
+                        is_english: false,
+                        is_ascii_symbol: false,
+                        en_verbatim: false,
+                        en_own: None,
+                        en_mixed_learn: None,
+                    });
+                }
+            }
+        }
+        let trailing = std::mem::take(&mut self.flypy.raw_buf);
+        self.flypy.trailing_raw.clear();
+        self.flypy.preedit_unconfirmed.clear();
+        self.flypy.cand_meta.clear();
+        self.flypy.rerank_readings.clear();
+        self.flypy.promoted_mixed = None;
+        self.path.clear();
+        self.unigram_spans.clear();
+        self.cands = None;
+        self.invalidate();
+        trailing
+    }
+
+    fn flypy_end_run(&mut self) {
+        self.clear_pred();
+        let raw = std::mem::take(&mut self.flypy.en_run);
+        let verbatim = std::mem::take(&mut self.flypy.en_run_ascii);
+        if raw.is_empty() {
+            return;
+        }
+        let word = if verbatim { raw.clone() } else { english_writing(&raw) };
+        self.flypy.confirmed.push(FlypyConfirmed::english(word, raw, verbatim));
+    }
+
+    fn flypy_run_push(&mut self, c: char) {
+        if self.flypy.en_run.len() == ENGLISH_RUN_MAX {
+            self.flypy_end_run();
+        }
+        self.flypy.en_run.push(c);
+        self.flypy.en_run_ascii |= self.ascii;
+    }
+
+    fn flypy_restore_last_en_own(&mut self) {
+        if let Some(last) = self.flypy.confirmed.last_mut() {
+            if let Some(own) = last.en_own.take() {
+                last.word = own;
+            }
+        }
+    }
+
+    fn flypy_mixed_english(&self) -> Option<String> {
+        if !self.english {
+            return None;
+        }
+        if self.flypy.confirmed.is_empty() {
+            return self.mixed_english(0);
+        }
+        let last = self.flypy.confirmed.last().filter(|c| c.is_english)?;
+        let w = last.en_own.as_deref().unwrap_or(&last.word);
+        ((1..=16).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| w.to_string())
+    }
+
+    fn flypy_sync_mixed_prefix(
+        english: bool,
+        mixed: Option<&MixedTable>,
+        confirmed: &mut [FlypyConfirmed],
+        reading: &[String],
+        expected_han: Option<&str>,
+    ) {
+        if !english {
+            return;
+        }
+        let Some(table) = mixed else { return };
+        let Some(last) = confirmed.last_mut().filter(|c| c.is_english) else { return };
+        let Some(full) = table.get(&last.word, reading) else { return };
+        if let Some(han) = expected_han {
+            if full.get(last.word.len()..) != Some(han) {
+                return;
+            }
+        }
+        let Some(prefix) = full.get(..last.word.len()) else { return };
+        if prefix != last.word {
+            let old = std::mem::replace(&mut last.word, prefix.to_string());
+            last.en_own = Some(old);
+        }
+    }
+
+    fn flypy_sync_mixed_casing_parts(english: bool, mixed: Option<&MixedTable>, decoded: &[FlypyDecodedWord], confirmed: &mut [FlypyConfirmed]) {
+        let Some(first) = decoded.first().filter(|d| d.is_mixed) else { return };
+        Self::flypy_sync_mixed_prefix(english, mixed, confirmed, &first.reading, None);
+    }
+
+    fn flypy_sync_mixed_casing(&mut self) {
+        Self::flypy_sync_mixed_casing_parts(self.english, self.mixed.as_deref(), &self.flypy.decoded, &mut self.flypy.confirmed);
+    }
+
+    fn flypy_en_completions(&mut self, prefix: &str, cap: usize) -> Vec<String> {
+        let index = self.english_index();
+        let mut hits: Vec<(&str, Option<u64>)> = index.completions(prefix).collect();
+        let order = |a: &(&str, Option<u64>), b: &(&str, Option<u64>)| b.1.cmp(&a.1).then(a.0.cmp(b.0));
+        if cap > 0 && hits.len() > cap {
+            hits.select_nth_unstable_by(cap - 1, order);
+            hits.truncate(cap);
+        }
+        hits.sort_by(order);
+        hits.into_iter()
+            .map(|(w, _)| english_table().get(w).map_or_else(|| w.to_string(), |o| (*o).to_string()))
+            .collect()
+    }
+
+    /// Classifies a lowercase ASCII slice for Flypy raw-English matching: `(valid_bounds, official_writing, in_auto_table)`.
+    fn flypy_english_match(&self, s: &str) -> (bool, Option<&'static str>, bool) {
+        if !(2..=ENGLISH_RUN_MAX).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_lowercase()) {
+            return (false, None, false);
+        }
+        let official = english_table().get(s).copied();
+        let in_auto = s.len() >= 3 && self.auto_table.as_ref().is_some_and(|t| t.has(s));
+        (true, official, in_auto)
+    }
+    fn flypy_raw_english_items(&mut self, segs: &[crate::flypy::FlySeg], decoded_n: usize) -> (bool, Vec<(String, bool)>) {
+        if !self.english {
+            return (false, Vec::new());
+        }
+        let raw = self.flypy.raw_buf.clone();
+        let (ok, official, in_auto) = self.flypy_english_match(&raw);
+        if !ok {
+            return (false, Vec::new());
+        }
+        let has_raw = segs.iter().any(|s| matches!(s, crate::flypy::FlySeg::Raw { .. }));
+        if !(has_raw || official.is_some() || in_auto) {
+            return (false, Vec::new());
+        }
+        let promote = decoded_n == 0 || (has_raw && (official.is_some() || in_auto));
+        let mut items: Vec<(String, bool)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(w) = official {
+            seen.insert(w.to_string());
+            items.push((w.to_string(), false));
+        }
+        if seen.insert(raw.clone()) {
+            items.push((raw.clone(), true));
+        }
+        if decoded_n == 0 && has_raw && self.predict_on && self.en_complete {
+            const RAW_EN_COMPLETE_CAP: usize = 5;
+            for word in self.flypy_en_completions(&raw, RAW_EN_COMPLETE_CAP) {
+                if seen.insert(word.clone()) {
+                    items.push((word, false));
+                }
+            }
+        }
+        (promote, items)
+    }
+
+    fn flypy_raw_mixed_items(
+        &self,
+        segs: &[crate::flypy::FlySeg],
+        decoded_n: usize,
+        trailing_key: Option<char>,
+        has_full_lex_word: bool,
+    ) -> (bool, Vec<(String, usize)>) {
+        if !self.english {
+            return (false, Vec::new());
+        }
+        let Some(table) = self.mixed.as_deref() else {
+            return (false, Vec::new());
+        };
+        let has_raw = segs.iter().any(|s| matches!(s, crate::flypy::FlySeg::Raw { .. }));
+        let (whole_ok, whole_off, whole_auto) = self.flypy_english_match(&self.flypy.raw_buf);
+        let whole_en_known = whole_ok && (whole_off.is_some() || whole_auto);
+        let raw_len = self.flypy.raw_buf.len();
+        let hits: Vec<(usize, usize, String)> = table
+            .match_flypy_raw(&self.shuangpin_scheme, &self.flypy.raw_buf)
+            .into_iter()
+            .filter(|m| m.en_len >= 2 || (m.en_len == 1 && has_raw && decoded_n == 0))
+            .map(|m| (m.en_len, m.key_len, m.writing.to_string()))
+            .collect();
+        let Some(&(first_en_len, first_key_len, _)) = hits.first() else {
+            return (false, Vec::new());
+        };
+        let promote = !whole_en_known
+            && ((has_raw && decoded_n == 0)
+                || (first_en_len >= 2
+                    && first_key_len == raw_len
+                    && (has_raw || trailing_key.is_some() || !has_full_lex_word)));
+        let items = hits.into_iter().map(|(_, key_len, writing)| (writing, key_len)).collect();
+        (promote, items)
+    }
+
+    /// When a valid Flypy Chinese prefix is followed by raw segments forming an English or mixed word
+    /// (e.g. `dcgithub`, `dcrust`, `dcchatgpt`, `vegecpvi`), returns the prefix syllable count `k` (`1..=n`).
+    fn flypy_trailing_en_split(&self, segs: &[crate::flypy::FlySeg], n: usize) -> Option<usize> {
+        if !self.english || n == 0 || !segs.iter().any(|s| matches!(s, crate::flypy::FlySeg::Raw { .. })) {
+            return None;
+        }
+        let (whole_ok, whole_off, whole_auto) = self.flypy_english_match(&self.flypy.raw_buf);
+        let whole_mixed = self.mixed.as_deref().is_some_and(|t| {
+            t.match_flypy_raw(&self.shuangpin_scheme, &self.flypy.raw_buf)
+                .iter()
+                .any(|m| m.en_len >= 2 && m.key_len == self.flypy.raw_buf.len())
+        });
+        if (whole_ok && (whole_off.is_some() || whole_auto)) || whole_mixed {
+            return None;
+        }
+        for k in (1..=n).rev() {
+            let Some(tail) = self.flypy.raw_buf.get(2 * k..) else { continue };
+            let (ok, official, in_auto) = self.flypy_english_match(tail);
+            let tail_mixed = self
+                .mixed
+                .as_deref()
+                .is_some_and(|t| t.match_flypy_raw(&self.shuangpin_scheme, tail).iter().any(|m| m.en_len >= 2 && m.key_len == tail.len()));
+            if (ok && (official.is_some() || in_auto)) || tail_mixed {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    fn dispatch_flypy_run(&mut self, k: Key, ms: bool, ctrl_bs: bool, old_pred: Vec<Pred>) -> Result<Output, EngineError> {
+        let m = k.modifiers;
+        let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
+        if is_char && (m == 0 || m == MOD_SHIFT) && k.ch.is_ascii_alphabetic() {
+            let c = if m == MOD_SHIFT { k.ch.to_ascii_uppercase() } else { k.ch.to_ascii_lowercase() };
+            self.flypy_run_push(c);
+            self.pred_dirty = true;
+            return self.handled();
+        }
+        if (is_char || is_keypad) && m == 0 && (k.ch.is_ascii_digit() || k.ch == '-') {
+            self.flypy_run_push(k.ch);
+            self.pred_dirty = true;
+            return self.handled();
+        }
+        match k.kind {
+            KeyKind::Backspace if m == 0 => {
+                self.flypy.en_run.pop();
+                self.flypy.en_run_ascii &= !self.flypy.en_run.is_empty();
+                if self.flypy.en_run.is_empty() {
+                    self.clear_pred();
+                    if self.flypy.is_empty() {
+                        self.clear_all();
+                    }
+                } else {
+                    self.pred_dirty = true;
+                }
+                self.handled()
+            }
+            KeyKind::Esc if m == 0 => {
+                self.flypy.en_run.clear();
+                self.flypy.en_run_ascii = false;
+                self.clear_pred();
+                if self.flypy.is_empty() {
+                    self.clear_all();
+                }
+                self.handled()
+            }
+            KeyKind::Space if m == 0 => {
+                if !self.flypy.en_run_ascii && self.english {
+                    let u = self.flypy.en_run.clone();
+                    let lower = u.to_ascii_lowercase();
+                    let is_known_en = english_table().contains_key(&lower) || self.auto_table.as_ref().is_some_and(|t| t.has(&lower));
+                    if !is_known_en {
+                        let (up_len, mixed_matches) = self.flypy_en_run_mixed_rows(&u, false);
+                        if up_len >= 2 {
+                            if let Some(rm) = mixed_matches.into_iter().next() {
+                                if let (Some(en_part), Some(han_part)) = (rm.word.get(..up_len), rm.word.get(up_len..)) {
+                                    let orig_prefix = &u[..up_len];
+                                    let tail = &u[up_len..];
+                                    self.flypy.en_run.clear();
+                                    self.flypy.en_run_ascii = false;
+                                    self.clear_pred();
+                                    self.flypy_push_mixed_split(orig_prefix.to_string(), en_part, han_part, rm.reading, tail.to_string(), None);
+                                    return self.handled();
+                                }
+                            }
+                        }
+                    }
+                }
+                self.flypy_end_run();
+                self.handled()
+            }
+            KeyKind::Enter if m == 0 || m == MOD_SHIFT => {
+                self.flypy_end_run();
+                let commit = self.flypy.confirmed_text();
+                self.learn_flypy_commit();
+                self.clear_all();
+                Ok(self.view(m & MOD_SHIFT == 0, commit))
+            }
+            _ => {
+                if is_keypad && m == 0 {
+                    let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+                    self.flypy_end_run();
+                    let mut commit = self.flypy.confirmed_text();
+                    commit.push(p);
+                    self.learn_flypy_commit();
+                    self.clear_all();
+                    return Ok(self.view(true, commit));
+                }
+                let punct = if is_char {
+                    self.flypy_punct(k.ch, m, ms, ctrl_bs)
+                        .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+                } else {
+                    None
+                };
+                if let Some(p) = punct {
+                    self.flypy_end_run();
+                    let mut commit = self.flypy.confirmed_text();
+                    commit.push(p);
+                    self.learn_flypy_commit();
+                    self.clear_all();
+                    return Ok(self.view(true, commit));
+                }
+                self.pred = old_pred;
+                self.handled()
+            }
+        }
     }
 
     fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<char> {
@@ -6654,11 +7753,32 @@ impl Engine {
     fn dispatch_flypy(&mut self, k: Key) -> Result<Output, EngineError> {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         let ms = self.cands.as_ref().map_or(self.key_scheme == 1, |c| c.ms);
 
         // PageUp / PageDown work when a vertical candidate window is open without modifiers.
         if matches!(k.kind, KeyKind::PageUp | KeyKind::PageDown) && !(m == 0 && self.cands.as_ref().is_some_and(|c| c.vertical)) {
             return self.passthrough(String::new());
+        }
+
+        // Cmd+Backspace forgets highlighted prediction-row item while entered (before rule 1).
+        if let (KeyKind::Backspace, true, Some(sel)) = (k.kind, m & MOD_COMMAND != 0, self.pred_sel) {
+            if self.pred[sel].key == EN_WORD_KEY {
+                return self.handled();
+            }
+            let Pred { word, reading, .. } = &self.pred[sel];
+            let (word, reading) = (word.clone(), reading.clone());
+            for item in &mut self.flypy.confirmed {
+                if item.en_mixed_learn.as_ref().is_some_and(|(_, r, w)| r == &reading && w == &word) {
+                    item.en_mixed_learn = None;
+                }
+            }
+            self.forget_entry(&reading, &word);
+            self.recompute_pred();
+            if !self.pred.is_empty() {
+                self.pred_sel = Some(self.pred.iter().position(|p| p.word == word).unwrap_or(0));
+            }
+            return self.handled();
         }
 
         // Cmd+Backspace forgets highlighted lexicon/learned candidate while composing.
@@ -6667,8 +7787,9 @@ impl Engine {
             return self.handled();
         }
 
-        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation.
-        if ms && is_char {
+        // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation; under key scheme 0 with `ctrl_punct` too.
+        // Not in the ASCII state or with an open English run, as in `dispatch_key` and pinyin mode: the keys pass on.
+        if (ms || self.ctrl_punct) && is_char && self.flypy.en_run.is_empty() && !self.ascii {
             let ms_mark = if m == MOD_CONTROL {
                 MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
             } else if m == (MOD_CONTROL | MOD_SHIFT) {
@@ -6689,8 +7810,8 @@ impl Engine {
             }
         }
 
-        // Rule 1o: Option / Option+Shift full-width characters.
-        if is_char && m & !MOD_SHIFT == MOD_OPTION {
+        // Rule 1o: Option / Option+Shift full-width characters outside the ASCII state.
+        if !self.ascii && is_char && m & !MOD_SHIFT == MOD_OPTION {
             if let Some(p) = option_char(k.ch, m & MOD_SHIFT != 0) {
                 if !self.flypy.is_empty() {
                     self.eaten = true;
@@ -6707,21 +7828,153 @@ impl Engine {
             return self.passthrough(String::new());
         }
 
+        // In-composition ASCII state (`set_ascii(1)`).
+        if self.ascii && self.ascii_on() {
+            if k.kind == KeyKind::Space
+                && m == 0
+                && self.cands.is_none()
+                && self.pred_sel.is_none()
+                && self.flypy.raw_buf.is_empty()
+                && (!self.flypy.en_run.is_empty() || self.flypy.confirmed.last().is_some_and(FlypyConfirmed::is_ascii_token))
+            {
+                if !self.flypy.en_run.is_empty() {
+                    self.flypy_end_run();
+                }
+                self.clear_pred();
+                self.flypy.confirmed.push(FlypyConfirmed::ascii_symbol(" ".to_string()));
+                return self.handled();
+            }
+            if is_char && m == 0 && ('!'..='~').contains(&k.ch) {
+                self.cands = None;
+                self.clear_pred();
+                if self.flypy.en_run.is_empty() && !self.flypy.raw_buf.is_empty() {
+                    let trailing = self.flypy_confirm_decoded_and_take_trailing();
+                    if self.english {
+                        for ch in trailing.chars() {
+                            self.flypy_run_push(ch);
+                        }
+                    }
+                }
+                if !(k.ch.is_ascii_alphanumeric() || ",.;/-".contains(k.ch)) {
+                    if !self.flypy.en_run.is_empty() {
+                        self.flypy_end_run();
+                    }
+                    self.flypy.confirmed.push(FlypyConfirmed::ascii_symbol(k.ch.to_string()));
+                    return self.handled();
+                }
+                self.flypy_run_push(k.ch);
+                return self.handled();
+            }
+            if is_keypad {
+                if m == 0 && !self.flypy.is_empty() {
+                    self.cands = None;
+                    self.clear_pred();
+                    if self.flypy.en_run.is_empty() && !self.flypy.raw_buf.is_empty() {
+                        let trailing = self.flypy_confirm_decoded_and_take_trailing();
+                        if self.english {
+                            for ch in trailing.chars() {
+                                self.flypy_run_push(ch);
+                            }
+                        }
+                    }
+                    if !matches!(k.ch, '0'..='9' | '.' | '/' | '-') {
+                        if !self.flypy.en_run.is_empty() {
+                            self.flypy_end_run();
+                        }
+                        self.flypy.confirmed.push(FlypyConfirmed::ascii_symbol(k.ch.to_string()));
+                        return self.handled();
+                    }
+                    self.flypy_run_push(k.ch);
+                    return self.handled();
+                }
+                if m == MOD_SHIFT {
+                    if self.cands.is_some() || !self.flypy.is_empty() {
+                        return self.handled();
+                    }
+                    return self.passthrough(String::new());
+                }
+            }
+        }
+
+        // Entered prediction row on an open Shift English run.
+        let was_pred_entered = self.pred_sel.is_some();
+        if let Some(sel) = self.pred_sel {
+            let len = self.pred.len();
+            let digit = ((is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+            match (k.kind, digit) {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
+                    if d < len {
+                        return self.choose_pred(d);
+                    }
+                    return self.handled();
+                }
+                (KeyKind::Left, _) => self.pred_sel = Some(sel.saturating_sub(1)),
+                (KeyKind::Right, _) => self.pred_sel = Some((sel + 1).min(len - 1)),
+                (KeyKind::Up, _) if self.cand_vertical => self.pred_sel = Some(sel.saturating_sub(1)),
+                (KeyKind::Down, _) if self.cand_vertical => self.pred_sel = Some((sel + 1).min(len - 1)),
+                (KeyKind::Tab, _) if m & MOD_SHIFT == 0 => self.pred_sel = Some((sel + 1).min(len - 1)),
+                (KeyKind::Tab, _) | (KeyKind::Esc, _) => self.pred_sel = None,
+                (KeyKind::Enter, _) => return self.choose_pred(sel),
+                (KeyKind::Space, _) if m == 0 => return self.choose_pred(sel),
+                _ => self.pred_sel = None,
+            }
+            if matches!(k.kind, KeyKind::Left | KeyKind::Right | KeyKind::Tab | KeyKind::Esc)
+                || (self.cand_vertical && matches!(k.kind, KeyKind::Up | KeyKind::Down))
+            {
+                return self.handled();
+            }
+        }
+
+        let old_pred = std::mem::take(&mut self.pred);
+        if !was_pred_entered
+            && ((k.kind == KeyKind::Tab && (m == 0 || m == MOD_SHIFT)) || (k.kind == KeyKind::Down && m == 0))
+            && !old_pred.is_empty()
+            && self.cands.is_none()
+        {
+            self.pred = old_pred;
+            self.pred_sel = Some(0);
+            return self.handled();
+        }
+
+        if !self.flypy.en_run.is_empty() {
+            return self.dispatch_flypy_run(k, ms, ctrl_bs, old_pred);
+        }
+
         if self.flypy.is_empty() {
             if is_char && m == 0 && k.ch.is_ascii_lowercase() {
                 self.flypy.raw_buf.push(k.ch);
                 self.refresh_flypy()?;
                 return self.handled();
             }
-            if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
-                self.clear_left();
-                return Ok(self.view(true, p.to_string()));
+            if is_char && m == MOD_SHIFT && k.ch.is_ascii_alphabetic() && self.english {
+                self.flypy_run_push(k.ch.to_ascii_uppercase());
+                self.pred_dirty = true;
+                return self.handled();
+            }
+            if is_char {
+                if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
+                    self.clear_left();
+                    return Ok(self.view(true, p.to_string()));
+                }
             }
             return self.passthrough(String::new());
         }
 
         // Composing state:
-        // 1. ASCII lowercase letter appends to buffer (capped at MAX_SYLLABLES * 2 keys).
+        // 0. Shift+<letter> confirms any decoded prefix (and carries undecodable trailing raw) into a new English run.
+        if is_char && m == MOD_SHIFT && k.ch.is_ascii_alphabetic() && self.english {
+            self.cands = None;
+            self.clear_pred();
+            let trailing = self.flypy_confirm_decoded_and_take_trailing();
+            for ch in trailing.chars() {
+                self.flypy_run_push(ch);
+            }
+            self.flypy_run_push(k.ch.to_ascii_uppercase());
+            self.pred_dirty = true;
+            return self.handled();
+        }
+
+        // 1. ASCII lowercase letter (or scheme-valid `';'` on odd key position) appends to buffer (capped at MAX_SYLLABLES * 2 keys).
         if is_char && m == 0 && k.ch.is_ascii_lowercase() {
             let max_keys = if self.key_scheme == 1 { MS_MAX_SYLLABLES } else { MAX_SYLLABLES } * 2;
             if self.flypy.raw_buf.len() < max_keys {
@@ -6730,9 +7983,20 @@ impl Engine {
             }
             return self.handled();
         }
+        if is_char && m == 0 && k.ch == ';' && self.flypy.raw_buf.len() % 2 == 1 {
+            let max_keys = if self.key_scheme == 1 { MS_MAX_SYLLABLES } else { MAX_SYLLABLES } * 2;
+            if self.flypy.raw_buf.len() < max_keys {
+                let prev = self.flypy.raw_buf.as_bytes()[self.flypy.raw_buf.len() - 1] as char;
+                if self.shuangpin_scheme.accepts_semicolon_after(prev) {
+                    self.flypy.raw_buf.push(';');
+                    self.refresh_flypy()?;
+                    return self.handled();
+                }
+            }
+        }
 
-        // 2. Digit 1..=9 picks corresponding item on current candidate page (or eats out-of-range).
-        if is_char && m == 0 && ('1'..='9').contains(&k.ch) {
+        // 2. Digit 1..=9 (main-row or keypad) picks corresponding item on current candidate page (or eats out-of-range).
+        if (is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch) {
             let d = k.ch as usize - '1' as usize;
             if let Some(c) = &self.cands {
                 let (first, n) = c.window();
@@ -6749,6 +8013,15 @@ impl Engine {
                 }
             }
             return self.handled();
+        }
+        // 2b. Remaining unmodified keypad keys (`0`, `.`, `+`, `-`, `*`, `/`, `=`) commit best Chinese + literal char atomically.
+        if is_keypad && m == 0 {
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let mut commit = self.shown().0;
+            commit.push(p);
+            self.learn_flypy_commit();
+            self.clear_all();
+            return Ok(self.view(true, commit));
         }
 
         // 3. Plain '-' / '=' and PageUp / PageDown page candidates while composing.
@@ -6779,8 +8052,16 @@ impl Engine {
             return self.handled();
         }
 
-        // 5. Enter / Shift+Enter commits raw ASCII without Chinese learning.
+        // 5. Enter / Shift+Enter commits finalized composition when ASCII state (`set_ascii(1)`) has no raw buffer
+        //    (open `en_run` is handled in `dispatch_flypy_run`); otherwise commits raw ASCII without Chinese learning.
         if k.kind == KeyKind::Enter && (m == 0 || m == MOD_SHIFT) {
+            if self.ascii && self.flypy.raw_buf.is_empty() {
+                let commit = self.flypy.confirmed_text();
+                self.flypy.decoded.clear();
+                self.learn_flypy_commit();
+                self.clear_all();
+                return Ok(self.view(m & MOD_SHIFT == 0, commit));
+            }
             let mut raw = self.flypy.confirmed_raw();
             raw.push_str(&self.flypy.raw_buf);
             self.clear_all();
@@ -6793,10 +8074,35 @@ impl Engine {
             return self.handled();
         }
 
-        // 7. Backspace edits unconfirmed buffer, or pops the last confirmed prefix back to raw keys.
+        // 7. Backspace edits unconfirmed buffer, reopens an English token when mixing/ASCII is on, drops a symbol unit, or pops the last confirmed Chinese prefix back to raw keys.
         if k.kind == KeyKind::Backspace && m == 0 {
             if self.flypy.raw_buf.pop().is_none() {
                 if let Some(last) = self.flypy.confirmed.pop() {
+                    if last.is_english {
+                        if self.english || self.ascii {
+                            let by_table = !last.en_verbatim && (last.word == english_writing(&last.raw) || last.en_own.is_some());
+                            let mut letters = if by_table { last.raw } else { last.word };
+                            letters.pop();
+                            self.flypy.en_run = letters;
+                            self.flypy.en_run_ascii = (self.ascii || !by_table) && !self.flypy.en_run.is_empty();
+                            if !self.flypy.en_run.is_empty() {
+                                self.pred_dirty = true;
+                            } else if self.flypy.is_empty() {
+                                self.clear_all();
+                            }
+                            return self.handled();
+                        }
+                        if self.flypy.is_empty() {
+                            self.clear_all();
+                        }
+                        return self.handled();
+                    }
+                    if last.is_ascii_symbol {
+                        if self.flypy.is_empty() {
+                            self.clear_all();
+                        }
+                        return self.handled();
+                    }
                     self.flypy.raw_buf = last.raw;
                 }
             }
@@ -6814,10 +8120,13 @@ impl Engine {
             return self.handled();
         }
 
-        // 9. Punctuation while composing commits best Chinese + punctuation mark.
-        let punct = self
-            .flypy_punct(k.ch, m, ms, ctrl_bs)
-            .or_else(|| if ms { self.ms_punct_of(k.ch, m, is_char) } else { None });
+        // 9. Punctuation while composing commits best shown text + punctuation mark.
+        let punct = if is_char {
+            self.flypy_punct(k.ch, m, ms, ctrl_bs)
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+        } else {
+            None
+        };
         if let Some(p) = punct {
             let mut commit = self.shown().0;
             commit.push(p);
@@ -6948,15 +8257,15 @@ impl Engine {
         segs: &[crate::flypy::FlySeg],
         decoded_n: usize,
         decoded_text: &str,
-        vertical: bool,
-        ms: bool,
-        win_expand: bool,
-    ) {
+        lm_en_cmp: Option<(&str, f64)>,
+        view: FlypyCandView,
+    ) -> FlypyCandPromo {
         self.flypy.cand_meta.clear();
         self.cands = None;
         if decoded_n == 0 {
-            return;
+            return FlypyCandPromo::None;
         }
+        let fkb = self.flypy_first_key_bodies();
         let fuzzy = self.effective_fuzzy();
         let colloq = self.colloq_on();
         let today = if self.learning_read && !self.learner.is_empty() { self.today() } else { 0 };
@@ -6979,17 +8288,16 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let top_is_mixed = is_single_lex && self.flypy.decoded[0].is_mixed;
         let top_is_new = is_single_lex
+            && !top_is_mixed
             && !single_reading.is_empty()
             && !self.in_lexicon(&single_reading, decoded_text)
             && self.learner.new_word_day(&single_reading, decoded_text).is_some();
 
         let valid_n = crate::flypy::valid_prefix_len(segs);
         let trailing_key = if decoded_n == valid_n && segs.len() == decoded_n + 1 {
-            match segs[decoded_n] {
-                crate::flypy::FlySeg::Initial { key, .. } | crate::flypy::FlySeg::ZeroStart { key } => Some(key),
-                _ => None,
-            }
+            trailing_completion_key(&segs[decoded_n], &fkb)
         } else {
             None
         };
@@ -7015,6 +8323,7 @@ impl Engine {
             st.capped.toneless_candidates(
                 &segs[..decoded_n],
                 None,
+                &fkb,
                 &st.lm,
                 self.profile,
                 &before_confirmed,
@@ -7026,14 +8335,16 @@ impl Engine {
                 &new_words,
             )
         } else {
-            self.lex.toneless_candidates(&segs[..decoded_n], trailing_key, colloq, fuzzy, &new_words)
+            self.lex.toneless_candidates(&segs[..decoded_n], trailing_key, &fkb, colloq, fuzzy, &new_words)
         };
 
+        let mut best_trailing_comp_score: Option<f64> = None;
         if let Some(tail_key) = trailing_key {
             let completions: Vec<crate::flypy::FlypyCompletion> = if let Some(st) = self.lm.clone() {
                 st.capped.flypy_completions(
                     &segs[..decoded_n],
                     Some(tail_key),
+                    &fkb,
                     &decoded_info,
                     &st.lm,
                     self.profile,
@@ -7046,10 +8357,11 @@ impl Engine {
                 )
             } else {
                 self.lex
-                    .flypy_trailing_completions(&segs[..decoded_n], tail_key, &decoded_info, &exact_cands, colloq, &active_new_words)
+                    .flypy_trailing_completions(&segs[..decoded_n], tail_key, &fkb, &decoded_info, &exact_cands, colloq, &active_new_words)
             };
 
             let has_lex_exact = completions.iter().any(|c| c.exact_trailing && c.is_lexicon_word);
+            best_trailing_comp_score = completions.iter().map(|c| c.score).reduce(f64::max);
             let (mut exact_t, mut long_t): (Vec<_>, Vec<_>) = completions.into_iter().partition(|c| c.exact_trailing);
             exact_t.sort_by(crate::flypy::FlypyCompletion::cmp_rank);
             long_t.sort_by(crate::flypy::FlypyCompletion::cmp_rank);
@@ -7102,6 +8414,9 @@ impl Engine {
                     is_whole_sentence: false,
                     is_single_key: false,
                     is_completion: true,
+                    is_english: false,
+                    en_verbatim: false,
+                    keep_prefix_mixed: false,
                 });
             }
         }
@@ -7116,6 +8431,9 @@ impl Engine {
                 is_whole_sentence: !is_single_lex,
                 is_single_key: false,
                 is_completion: false,
+                is_english: false,
+                en_verbatim: false,
+                keep_prefix_mixed: false,
             });
         }
 
@@ -7124,6 +8442,7 @@ impl Engine {
                 let mut completions = st.capped.flypy_completions(
                     &segs[..decoded_n],
                     None,
+                    &fkb,
                     &decoded_info,
                     &st.lm,
                     self.profile,
@@ -7158,11 +8477,15 @@ impl Engine {
                         is_whole_sentence: false,
                         is_single_key: false,
                         is_completion: true,
+                        is_english: false,
+                        en_verbatim: false,
+                        keep_prefix_mixed: false,
                     });
                 }
             }
         }
 
+        let has_full_exact_cand = exact_cands.iter().any(|c| c.span_len == decoded_n && !c.learned_new);
         for c in exact_cands {
             if c.span_len > decoded_n || (c.word == decoded_text && c.span_len == decoded_n) {
                 continue;
@@ -7179,10 +8502,135 @@ impl Engine {
                 is_whole_sentence: false,
                 is_single_key: false,
                 is_completion: false,
+                is_english: false,
+                en_verbatim: false,
+                keep_prefix_mixed: false,
             });
         }
+        let (mut promote_en, en_items) = self.flypy_raw_english_items(segs, decoded_n);
+        let has_raw = segs.iter().any(|s| matches!(s, crate::flypy::FlySeg::Raw { .. }));
+        if !promote_en
+            && !en_items.is_empty()
+            && self.auto_on
+            && !has_raw
+            && decoded_n >= 2
+            && !self.flypy.decoded.iter().any(|d| d.is_mixed)
+        {
+            if let (Some((ctx, lp_zh)), Some(table)) = (lm_en_cmp, &self.auto_table) {
+                let protected_single = self.flypy.decoded.len() == 1 && lp_zh >= FLYPY_SINGLE_WORD_PROTECT_LP;
+                if !protected_single && table.has(&self.flypy.raw_buf) {
+                    let lp_e = table.lp_e(ctx, &self.flypy.raw_buf);
+                    let zh_floor = best_trailing_comp_score.map_or(lp_zh, |s| lp_zh.max(s));
+                    if lp_e.is_finite() && lp_e > zh_floor {
+                        promote_en = true;
+                    }
+                }
+            }
+        }
+
+        let has_full_lex_word = is_single_lex || (!has_raw && trailing_key.is_none() && has_full_exact_cand);
+        let (promote_mixed, raw_mixed_items) = self.flypy_raw_mixed_items(segs, decoded_n, trailing_key, has_full_lex_word);
+
+        let mut trailing_en_matched = false;
+        let mut tail_list: Vec<(String, usize)> = Vec::new();
+        let mut tail_meta: Vec<FlypyCandMeta> = Vec::new();
+        if self.english && !promote_en && !promote_mixed && decoded_n >= 1 && has_raw {
+            if let Some(tail) = self.flypy.raw_buf.get(2 * decoded_n..) {
+                let (tail_ok, tail_official, tail_in_auto) = self.flypy_english_match(tail);
+                let tail_mixed: Vec<String> = self
+                    .mixed
+                    .as_deref()
+                    .map(|t| {
+                        t.match_flypy_raw(&self.shuangpin_scheme, tail)
+                            .into_iter()
+                            .filter(|m| m.en_len >= 2 && m.key_len == tail.len())
+                            .map(|m| m.writing.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if tail_ok || !tail_mixed.is_empty() {
+                    let prefix_mixed = self.flypy.decoded.first().is_some_and(|d| d.is_mixed);
+                    let key_len = self.flypy.raw_buf.len();
+                    let mut seen_tail = HashSet::new();
+                    let mut push_combined = |w: &str, is_english: bool, verbatim: bool| {
+                        if seen_tail.insert(w.to_string()) {
+                            tail_list.push((format!("{decoded_text}{w}"), 0));
+                            tail_meta.push(FlypyCandMeta {
+                                reading: Vec::new(),
+                                span_len: 0,
+                                key_len,
+                                is_new: false,
+                                is_whole_sentence: false,
+                                is_single_key: false,
+                                is_completion: false,
+                                is_english,
+                                en_verbatim: verbatim,
+                                keep_prefix_mixed: prefix_mixed,
+                            });
+                        }
+                    };
+                    if tail_official.is_some() || tail_in_auto || !tail_mixed.is_empty() {
+                        trailing_en_matched = true;
+                        for w in &tail_mixed {
+                            push_combined(w, false, false);
+                        }
+                        if let Some(w) = tail_official {
+                            push_combined(w, true, false);
+                        }
+                        if tail_official.is_some() || tail_in_auto {
+                            push_combined(tail, true, true);
+                        }
+                    } else if self.predict_on && self.en_complete && segs[decoded_n..].iter().any(|s| matches!(s, crate::flypy::FlySeg::Raw { .. })) {
+                        let tail_owned = tail.to_string();
+                        const RAW_TAIL_COMPLETE_CAP: usize = 3;
+                        for word in self.flypy_en_completions(&tail_owned, RAW_TAIL_COMPLETE_CAP) {
+                            push_combined(&word, true, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !trailing_en_matched && !en_items.is_empty() {
+            let insert_at = if promote_en { 0 } else { 1.min(list.len()) };
+            let key_len = self.flypy.raw_buf.len();
+            let mut en_list = Vec::with_capacity(en_items.len());
+            let mut en_meta = Vec::with_capacity(en_items.len());
+            Self::push_flypy_en_cands(&en_items, key_len, None, &mut en_list, &mut en_meta);
+            list.splice(insert_at..insert_at, en_list);
+            meta.splice(insert_at..insert_at, en_meta);
+        }
+        let mut promo_mixed: Option<(String, usize)> = None;
+        if !trailing_en_matched && !promote_en && !raw_mixed_items.is_empty() {
+            let insert_at = if promote_mixed { 0 } else { 1.min(list.len()) };
+            let mut mixed_list = Vec::with_capacity(raw_mixed_items.len());
+            let mut mixed_meta = Vec::with_capacity(raw_mixed_items.len());
+            let mut cand_words: HashSet<String> = list.iter().map(|(w, _)| w.clone()).collect();
+            Self::push_flypy_mixed_cands(&raw_mixed_items, &mut cand_words, &mut mixed_list, &mut mixed_meta);
+            if promote_mixed {
+                if let Some(((word, _), cm)) = mixed_list.first().zip(mixed_meta.first()) {
+                    if cm.key_len == self.flypy.raw_buf.len() {
+                        promo_mixed = Some((word.clone(), cm.key_len));
+                    }
+                }
+            }
+            list.splice(insert_at..insert_at, mixed_list);
+            meta.splice(insert_at..insert_at, mixed_meta);
+        }
+        if !tail_list.is_empty() {
+            let insert_at = if trailing_en_matched { 0 } else { 1.min(list.len()) };
+            list.splice(insert_at..insert_at, tail_list);
+            meta.splice(insert_at..insert_at, tail_meta);
+        }
         self.flypy.cand_meta = meta;
-        self.cands = Some(Cands::new(list, vertical, ms, win_expand));
+        self.cands = Some(Cands::new(list, view.vertical, view.ms, view.win_expand));
+        if promote_en {
+            FlypyCandPromo::RawKeys
+        } else if let Some((word, key_len)) = promo_mixed {
+            FlypyCandPromo::Mixed(word, key_len)
+        } else {
+            FlypyCandPromo::None
+        }
     }
 
     fn sinit_chars_flypy(&self, segs: &[crate::flypy::FlySeg], before: &str, today: i64) -> (SinitLayer, Vec<(char, f64)>) {
@@ -7289,24 +8737,25 @@ impl Engine {
         self.path.clear();
         self.unigram_spans.clear();
         self.flypy.decoded.clear();
+        self.flypy.promoted_mixed = None;
         self.flypy.trailing_raw.clear();
         self.flypy.preedit_unconfirmed.clear();
         self.flypy.cand_meta.clear();
         self.flypy.rerank_readings.clear();
         self.cands = None;
+        self.flypy_restore_last_en_own();
 
         if self.flypy.raw_buf.is_empty() {
             return Ok(());
         }
 
-        let segs = crate::flypy::segment(&self.flypy.raw_buf);
+        let segs = crate::flypy::segment_with(&self.shuangpin_scheme, &self.flypy.raw_buf);
         let n = crate::flypy::valid_prefix_len(&segs);
+        let decode_n = self.flypy_trailing_en_split(&segs, n).unwrap_or(n);
 
         let incomplete_key = if n == 0 && segs.len() == 1 {
-            match segs[0] {
-                crate::flypy::FlySeg::Initial { key, .. } | crate::flypy::FlySeg::ZeroStart { key } => Some(key),
-                _ => None,
-            }
+            let fkb = self.flypy_first_key_bodies();
+            trailing_completion_key(&segs[0], &fkb)
         } else {
             None
         };
@@ -7314,8 +8763,8 @@ impl Engine {
         let fuzzy = self.effective_fuzzy();
         let colloq = self.colloq_on();
         let today = if self.learning_read && !self.learner.is_empty() { self.today() } else { 0 };
-        let before_confirmed = format!("{}{}", self.left, self.flypy.confirmed_text());
-
+        let mixed_table = self.mixed.clone();
+        let mixed_en = self.flypy_mixed_english();
         let mut decoded_text = String::new();
         let mut consumed_segs = 0usize;
 
@@ -7324,6 +8773,7 @@ impl Engine {
         }
         if n > 0 {
             if let Some(st) = self.lm.clone() {
+                let before_confirmed = format!("{}{}", self.left, self.flypy.confirmed_text());
                 let cfg = st.lm.scoring(self.profile);
                 let ctx_k = context_key(&before_confirmed);
                 let prev = if ctx_k == crate::learn::SENTINEL { "<s>" } else { history(&ctx_k, &st.lm) };
@@ -7335,9 +8785,26 @@ impl Engine {
                     eps_global: self.eps_global,
                     sinit: Sinit::Off,
                 });
-                let mut decoded_n = n;
+                let mut decoded_n = decode_n;
                 let mut best_opt = None;
+                let mut winning_mixed: Vec<(usize, &str, &[String])> = Vec::new();
                 while decoded_n > 0 {
+                    let mixed_rows: Vec<(usize, &str, &[String])> = mixed_table
+                        .as_ref()
+                        .zip(mixed_en.as_deref())
+                        .map(|(table, en)| {
+                            table
+                                .match_toneless(en, &segs[..decoded_n], false)
+                                .into_iter()
+                                .filter(|m| {
+                                    st.capped.best_lp_delta(m.reading, m.han_part).is_some()
+                                        || m.han_part.chars().zip(m.reading.iter()).all(|(c, s)| self.lex.has(std::slice::from_ref(s), c.encode_utf8(&mut [0; 4])))
+                                })
+                                .map(|m| (m.syl_count, m.han_part, m.reading))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mixed_edges = (!mixed_rows.is_empty()).then_some((mixed_rows.as_slice(), self.mixed_bonus));
                     match decode_segment_toneless_cached(
                         &st.capped,
                         &segs[..decoded_n],
@@ -7352,11 +8819,14 @@ impl Engine {
                         crate::fuzzy::DELTA_SOUND,
                         self.recur_on.then_some(&self.recur),
                         self.recur_gen,
+                        self.shuangpin_scheme.gen(),
                         colloq,
+                        mixed_edges,
                         &mut self.flypy_cache,
                     ) {
                         Ok(b) => {
                             best_opt = Some(b);
+                            winning_mixed = mixed_rows;
                             break;
                         }
                         Err(crate::Error::NoPath { .. }) => {
@@ -7383,8 +8853,11 @@ impl Engine {
                             word: (*w).to_string(),
                             span_len: *l,
                             reading: r_span.clone(),
+                            is_mixed: *mixed,
                         });
                     }
+                    Self::flypy_sync_mixed_casing_parts(self.english, self.mixed.as_deref(), &self.flypy.decoded, &mut self.flypy.confirmed);
+                    let before_confirmed_synced = format!("{}{}", self.left, self.flypy.confirmed_text());
 
                     // Semantic rerank job for free Flypy segments (`decoded_n >= 2`).
                     if self.jobs_on() && decoded_n >= 2 && best.len() >= 2 {
@@ -7395,16 +8868,18 @@ impl Engine {
                             let pool = pool.filter(|p| p.len() >= 2);
                             let guarded = pool.is_some()
                                 && self.learn_guard
-                                && best[0].1.iter().any(|((w, lp, ..), r_span)| {
-                                    !r_span.iter().any(|s| !self.lex.has_syllable(s))
+                                && best[0].1.iter().any(|((w, lp, .., mixed), r_span)| {
+                                    !*mixed
+                                        && !r_span.iter().any(|s| !self.lex.has_syllable(s))
                                         && st.capped.best_lp_with(r_span, w, colloq).is_none_or(|b| *lp > b)
                                 });
                             self.guard_skips += usize::from(guarded);
                             if let Some(mut pool) = pool.filter(|_| !guarded) {
-                                let (sinit_layer, sinit_chars) = self.sinit_chars_flypy(&segs[..decoded_n], &before_confirmed, today);
+                                let (sinit_layer, sinit_chars) = self.sinit_chars_flypy(&segs[..decoded_n], &before_confirmed_synced, today);
                                 if let (Some(ln), false) = (learn.as_ref(), sinit_chars.is_empty()) {
                                     self.sinit.stretches += 1;
                                     let lift = Learn { sinit: Sinit::Lift, ..*ln };
+                                    let lifted_mixed = (!winning_mixed.is_empty()).then_some((winning_mixed.as_slice(), self.mixed_bonus));
                                     let lifted = decode_segment_toneless(
                                         &st.capped,
                                         &segs[..decoded_n],
@@ -7419,6 +8894,7 @@ impl Engine {
                                         crate::fuzzy::DELTA_SOUND,
                                         self.recur_on.then_some(&self.recur),
                                         colloq,
+                                        lifted_mixed,
                                     )
                                     .map_err(|_| EngineError::Internal)?;
                                     match sinit_swap_toneless(&mut best, &lifted, &mut pool, &sinit_chars) {
@@ -7444,17 +8920,18 @@ impl Engine {
                                     )
                                 };
                                 let pool_recur = self.pool_recur_on && self.recur_on && !self.recur.is_empty();
+                                let taken = best[0].1.first().filter(|((_, _, _, _, _, _, mixed), _)| *mixed).map(|((w, ..), _)| *w);
                                 let (masked, bonus, order) = pool_lists(
                                     &cands_ref,
                                     &ng,
                                     used,
                                     &self.lex.manual,
                                     pool_recur.then_some(&self.recur),
-                                    None,
+                                    taken,
                                 );
                                 self.flypy.rerank_readings = top_toneless
                                     .iter()
-                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, ..), r)| ((*w).to_string(), *l, r.clone())).collect())
+                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, .., mixed), r)| ((*w).to_string(), *l, r.clone(), *mixed)).collect())
                                     .collect();
                                 let paths = top_toneless
                                     .iter()
@@ -7467,7 +8944,7 @@ impl Engine {
                                 let raw_left = if model.left_len().is_some() {
                                     format!("{}{}", self.left_full, self.flypy.confirmed_text())
                                 } else {
-                                    format!("{}{}", self.left, self.flypy.confirmed_text())
+                                    before_confirmed_synced
                                 };
                                 let job_left = match model.left_len() {
                                     Some(l) => last_chars(&raw_left, l),
@@ -7502,20 +8979,47 @@ impl Engine {
                                     eps_sinit: self.eps_sinit,
                                     left: job_left,
                                     stretches,
+                                    pool: self.rerank_pool,
                                 });
                             }
                         }
                     }
 
-                    self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+                    let view = FlypyCandView {
+                        vertical: self.cand_vertical,
+                        ms: self.key_scheme == 1,
+                        win_expand: self.vertical_expand,
+                    };
+                    let zh_words: Vec<(&str, f64)> = best[0].1.iter().map(|((w, lp, ..), _)| (*w, *lp)).collect();
+                    let zh_lm_lp = st.lm.path_lp(&st.capped, cfg, prev, &zh_words);
+                    let promo = self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, Some((prev, zh_lm_lp)), view);
+                    if let Some((word, new_consumed)) = self.flypy_apply_cand_promo(promo, segs.len()) {
+                        self.invalidate();
+                        decoded_text = word;
+                        consumed_segs = new_consumed;
+                    }
                 }
             } else {
-                let mut decoded_n = n;
-                let mut best_opt = None;
+                let mut decoded_n = decode_n;
+                let mut best_words: Option<Vec<(String, usize, Vec<String>, bool)>> = None;
                 while decoded_n > 0 {
+                    if let Some((table, en)) = mixed_table.as_ref().zip(mixed_en.as_deref()) {
+                        if let Some(m) = table.match_toneless(en, &segs[..decoded_n], false).first().copied() {
+                            if m.syl_count == decoded_n {
+                                best_words = Some(vec![(m.han_part.to_string(), m.syl_count, m.reading.to_vec(), true)]);
+                                break;
+                            }
+                            if let Ok(rest) = decode_beam_toneless(&self.lex, &segs[m.syl_count..decoded_n], BEAM_S1, colloq, fuzzy) {
+                                let mut words = vec![(m.han_part.to_string(), m.syl_count, m.reading.to_vec(), true)];
+                                words.extend(rest[0].1.iter().map(|(w, l, r, _)| (w.clone(), *l, r.clone(), false)));
+                                best_words = Some(words);
+                                break;
+                            }
+                        }
+                    }
                     match decode_beam_toneless(&self.lex, &segs[..decoded_n], BEAM_S1, colloq, fuzzy) {
                         Ok(b) => {
-                            best_opt = Some(b);
+                            best_words = Some(b[0].1.iter().map(|(w, l, r, _)| (w.clone(), *l, r.clone(), false)).collect());
                             break;
                         }
                         Err(crate::Error::NoPath { .. }) => {
@@ -7524,26 +9028,41 @@ impl Engine {
                         Err(_) => return Err(EngineError::Internal),
                     }
                 }
-                if let Some(best) = best_opt {
+                if let Some(words) = best_words {
                     consumed_segs = decoded_n;
-                    for (w, l, r_span, _) in &best[0].1 {
-                        decoded_text.push_str(w);
+                    for (w, l, r_span, is_mixed) in words {
+                        decoded_text.push_str(&w);
                         self.flypy.decoded.push(FlypyDecodedWord {
-                            word: w.clone(),
-                            span_len: *l,
-                            reading: r_span.clone(),
+                            word: w,
+                            span_len: l,
+                            reading: r_span,
+                            is_mixed,
                         });
                     }
-                    self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+                    self.flypy_sync_mixed_casing();
+                    let view = FlypyCandView {
+                        vertical: self.cand_vertical,
+                        ms: self.key_scheme == 1,
+                        win_expand: self.vertical_expand,
+                    };
+                    let promo = self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, None, view);
+                    if let Some((word, new_consumed)) = self.flypy_apply_cand_promo(promo, segs.len()) {
+                        self.invalidate();
+                        decoded_text = word;
+                        consumed_segs = new_consumed;
+                    }
                 }
             }
         } else if let Some(key) = incomplete_key {
+            let before_confirmed = format!("{}{}", self.left, self.flypy.confirmed_text());
             let mut list: Vec<(String, usize)> = Vec::new();
             let mut meta: Vec<FlypyCandMeta> = Vec::new();
+            let fkb = self.flypy_first_key_bodies();
             let cands = if let Some(st) = self.lm.clone() {
                 st.capped.toneless_candidates(
                     &[],
                     Some(key),
+                    &fkb,
                     &st.lm,
                     self.profile,
                     &before_confirmed,
@@ -7555,7 +9074,7 @@ impl Engine {
                     &[],
                 )
             } else {
-                self.lex.toneless_candidates(&[], Some(key), colloq, 0, &[])
+                self.lex.toneless_candidates(&[], Some(key), &fkb, colloq, 0, &[])
             };
             for c in cands {
                 list.push((c.word, c.span_len));
@@ -7567,6 +9086,9 @@ impl Engine {
                     is_whole_sentence: false,
                     is_single_key: true,
                     is_completion: false,
+                    is_english: false,
+                    en_verbatim: false,
+                    keep_prefix_mixed: false,
                 });
             }
             if !list.is_empty() {
@@ -7575,10 +9097,37 @@ impl Engine {
             }
         }
 
+        let mut promoted_zero_preedit: Option<String> = None;
+        if consumed_segs == 0 && incomplete_key.is_none() && self.cands.is_none() {
+            let (promote_mixed, raw_mixed_items) = self.flypy_raw_mixed_items(&segs, 0, None, false);
+            let (_, en_items) = self.flypy_raw_english_items(&segs, 0);
+            if !raw_mixed_items.is_empty() || !en_items.is_empty() {
+                let en_key_len = self.flypy.raw_buf.len();
+                let mut list = Vec::new();
+                let mut meta = Vec::new();
+                let mut seen_cand: HashSet<String> = HashSet::new();
+                if promote_mixed {
+                    if let Some((word, key_len)) = raw_mixed_items.first() {
+                        self.flypy.promoted_mixed = Some((word.clone(), *key_len));
+                        promoted_zero_preedit = Some(format!("{word}{}", self.flypy.raw_buf.get(*key_len..).unwrap_or("")));
+                    }
+                    Self::push_flypy_mixed_cands(&raw_mixed_items, &mut seen_cand, &mut list, &mut meta);
+                    Self::push_flypy_en_cands(&en_items, en_key_len, Some(&mut seen_cand), &mut list, &mut meta);
+                } else {
+                    Self::push_flypy_en_cands(&en_items, en_key_len, Some(&mut seen_cand), &mut list, &mut meta);
+                    Self::push_flypy_mixed_cands(&raw_mixed_items, &mut seen_cand, &mut list, &mut meta);
+                }
+                if !list.is_empty() {
+                    self.flypy.cand_meta = meta;
+                    self.cands = Some(Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand));
+                }
+            }
+        }
+
         for seg in &segs[consumed_segs..] {
             seg.push_raw_to(&mut self.flypy.trailing_raw);
         }
-        self.flypy.preedit_unconfirmed = format!("{decoded_text}{}", self.flypy.trailing_raw);
+        self.flypy.preedit_unconfirmed = promoted_zero_preedit.unwrap_or_else(|| format!("{decoded_text}{}", self.flypy.trailing_raw));
         Ok(())
     }
 
@@ -7596,59 +9145,86 @@ impl Engine {
         let is_whole_sentence = meta.is_whole_sentence;
         let is_single_key = meta.is_single_key;
         let is_completion = meta.is_completion;
+        let is_english = meta.is_english;
+        let en_verbatim = meta.en_verbatim;
+        let keep_prefix_mixed = meta.keep_prefix_mixed;
 
-        // Top unpicked word over `span_len` on screen before this pick (only for real lexicon words when learning is on).
-        let displaced = if !self.learning || is_whole_sentence || is_single_key || is_new || reading.is_empty() {
-            None
-        } else if is_completion {
-            (index != 0).then(String::new)
-        } else if self.in_lexicon(&reading, &word) {
-            let shown_prefix: String = self.flypy.decoded_text().chars().take(span_len).collect();
-            (shown_prefix.chars().count() == span_len && shown_prefix != word).then_some(shown_prefix)
-        } else {
-            None
-        };
-
-        // Any learned new word on the decoded path overlapping `0..span_len` that this pick displaces.
-        let mut displaced_new: Vec<(Vec<String>, String)> = Vec::new();
-        if self.learning && self.learner.has_new_words() && !is_whole_sentence && !is_single_key && !is_completion {
-            let mut pos = 0usize;
-            for d in &self.flypy.decoded {
-                if pos < span_len
-                    && !(pos == 0 && d.span_len == span_len && d.word == word)
-                    && !d.reading.is_empty()
-                    && self.learner.new_word_day(&d.reading, &d.word).is_some()
-                    && !self.in_lexicon(&d.reading, &d.word)
-                {
-                    let entry = (d.reading.clone(), d.word.clone());
-                    if !displaced_new.contains(&entry) {
-                        displaced_new.push(entry);
-                    }
-                }
-                pos += d.span_len;
-                if pos >= span_len {
-                    break;
-                }
-            }
+        if !keep_prefix_mixed {
+            self.flypy_restore_last_en_own();
         }
 
-        let decoded_parts = if is_whole_sentence {
-            std::mem::take(&mut self.flypy.decoded)
+        if is_english {
+            let raw: String = self.flypy.raw_buf.drain(..key_len).collect();
+            self.flypy.confirmed.push(FlypyConfirmed::english(word, raw, en_verbatim));
         } else {
-            Vec::new()
-        };
+            // Top unpicked word over `span_len` on screen before this pick (only for real lexicon words when learning is on).
+            let displaced = if !self.learning || is_whole_sentence || is_single_key || is_new || reading.is_empty() {
+                None
+            } else if is_completion {
+                let first_zh_idx = self.flypy.cand_meta.iter().position(|m| !m.is_english).unwrap_or(0);
+                (index != first_zh_idx).then(String::new)
+            } else if self.in_lexicon(&reading, &word) {
+                let shown_prefix: String = self.flypy.decoded_text().chars().take(span_len).collect();
+                (shown_prefix.chars().count() == span_len && shown_prefix != word).then_some(shown_prefix)
+            } else {
+                None
+            };
 
-        let raw: String = self.flypy.raw_buf.drain(..key_len).collect();
-        self.flypy.confirmed.push(FlypyConfirmed {
-            word,
-            reading,
-            raw,
-            displaced,
-            is_new,
-            is_single_key,
-            decoded_parts,
-            displaced_new,
-        });
+            // Any learned new word on the decoded path overlapping `0..span_len` that this pick displaces.
+            let mut displaced_new: Vec<(Vec<String>, String)> = Vec::new();
+            if self.learning && self.learner.has_new_words() && !is_whole_sentence && !is_single_key && !is_completion {
+                let mut pos = 0usize;
+                for d in &self.flypy.decoded {
+                    if pos < span_len
+                        && !(pos == 0 && d.span_len == span_len && d.word == word)
+                        && !d.reading.is_empty()
+                        && self.learner.new_word_day(&d.reading, &d.word).is_some()
+                        && !self.in_lexicon(&d.reading, &d.word)
+                    {
+                        let entry = (d.reading.clone(), d.word.clone());
+                        if !displaced_new.contains(&entry) {
+                            displaced_new.push(entry);
+                        }
+                    }
+                    pos += d.span_len;
+                    if pos >= span_len {
+                        break;
+                    }
+                }
+            }
+
+            let decoded_parts = if is_whole_sentence {
+                std::mem::take(&mut self.flypy.decoded)
+            } else {
+                Vec::new()
+            };
+
+            let first_word_and_reading = if !decoded_parts.is_empty() {
+                decoded_parts.first().map(|d| (d.word.clone(), d.reading.clone()))
+            } else {
+                Some((word.clone(), reading.clone()))
+            };
+            if let Some((fw, fr)) = first_word_and_reading {
+                Self::flypy_sync_mixed_prefix(self.english, self.mixed.as_deref(), &mut self.flypy.confirmed, &fr, Some(fw.as_str()));
+            }
+
+            let raw: String = self.flypy.raw_buf.drain(..key_len).collect();
+            self.flypy.confirmed.push(FlypyConfirmed {
+                word,
+                reading,
+                raw,
+                displaced,
+                is_new,
+                is_single_key,
+                decoded_parts,
+                displaced_new,
+                is_english: false,
+                is_ascii_symbol: false,
+                en_verbatim: false,
+                en_own: None,
+                en_mixed_learn: None,
+            });
+        }
 
         if self.flypy.raw_buf.is_empty() {
             let commit = self.flypy.confirmed_text();
@@ -7779,7 +9355,8 @@ impl Engine {
             Vec::new()
         };
         let has_teach = self.flypy.confirmed.iter().any(|c| c.displaced.is_some() && !c.reading.is_empty() && !c.is_single_key);
-        if !has_teach && learns.is_empty() && halves.is_empty() && uses.is_empty() && !(new_on && self.learner.has_new_words()) {
+        let has_en_mixed = self.flypy.confirmed.iter().any(|c| c.en_mixed_learn.is_some());
+        if !has_teach && !has_en_mixed && learns.is_empty() && halves.is_empty() && uses.is_empty() && !(new_on && self.learner.has_new_words()) {
             return;
         }
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -7808,6 +9385,11 @@ impl Engine {
                 }
                 before_text.push_str(&c.word);
             }
+            for c in &self.flypy.confirmed {
+                if let Some((key, reading, word)) = &c.en_mixed_learn {
+                    touched.push(self.learner.teach_en(key, reading, word, today));
+                }
+            }
             for (reading, word) in &learns {
                 touched.push(self.learner.learn_new(reading, word, today));
             }
@@ -7826,6 +9408,7 @@ impl Engine {
     fn dispatch_key(&mut self, k: Key) -> Result<Output, EngineError> {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         // The key scheme in force for this key (docs/spec/keys-and-composition.md §4.1.1): the scheme the open window opened with, else the current setting. Read once, here:
         // a window that closes under rule 8 and lets the key go on does not change it, and a setting changed with a window open does not reach the rows until it closes.
         let ms = self.cands.as_ref().map_or(self.key_scheme == 1, |c| c.ms);
@@ -7841,7 +9424,7 @@ impl Engine {
                 && (matches!(
                     k.kind,
                     KeyKind::Space | KeyKind::Enter | KeyKind::Esc | KeyKind::Backspace | KeyKind::Up | KeyKind::Down | KeyKind::Left | KeyKind::Right | KeyKind::PageUp | KeyKind::PageDown
-                ) || (is_char && ('1'..='9').contains(&k.ch))))
+                ) || ((is_char || is_keypad) && ('1'..='9').contains(&k.ch))))
         {
             self.mark_noop();
             return self.handled();
@@ -7882,7 +9465,8 @@ impl Engine {
         // an exception to rule 1 (any unfinished syllable goes, including `drun_is_s1()`, and an open window closes);
         // `Ctrl+\` and all other `Ctrl+<key>` / `Ctrl+Shift+<key>` pass through.
         // Not with an English run or digit-showing `drun` open, nor in the ASCII state: those pass on as rule 1 says.
-        if ms && is_char && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
+        // Key scheme 0 with `ctrl_punct` (docs/spec/keys-and-composition.md §4.1.1) takes the same keys here; `Ctrl+\` stays its rule 2.
+        if (ms || self.ctrl_punct) && is_char && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
             let ms_mark = if m == MOD_CONTROL {
                 MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
             } else if m == (MOD_CONTROL | MOD_SHIFT) {
@@ -7940,6 +9524,12 @@ impl Engine {
         }
         // Key scheme 2, full-width state, ASCII state: Space with no run open types a full-width space unit (a run open: Space ends it, as below).
         if self.ascii && self.fw() && k.kind == KeyKind::Space && m == 0 && self.ascii_on() && self.run.is_empty() && self.cands.is_none() && self.pred_sel.is_none() && self.drun.is_none() {
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end of a composition commits it and the full-width space.
+            if !self.syls.is_empty() && self.space_commits() {
+                if let Some(r) = self.pref_space_key() {
+                    return r;
+                }
+            }
             self.clear_pred();
             self.pred_dirty = true;
             return self.insert_token(format!("{PUNCT_PREFIX}\u{3000}"), Some("\u{3000}".to_string()), None);
@@ -7955,6 +9545,10 @@ impl Engine {
             && self.pred_sel.is_none() && self.drun.is_none()
             && (!self.run.is_empty() || (self.cursor > 0 && self.is_ascii_token(self.cursor - 1)))
         {
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end commits; compose mode types the same space unit as below.
+            if let Some(r) = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() } {
+                return r;
+            }
             let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
             self.clear_pred();
             self.pred_dirty = true;
@@ -7987,12 +9581,49 @@ impl Engine {
             }
             return Ok(self.view(true, commit));
         }
+        // NUMPAD-1: keypad keys in ASCII state with an active composition mirror the ASCII branch above;
+        // Shift+Keypad is a no-op while composing/window open and passes through when empty.
+        if self.ascii && is_keypad && self.ascii_on() {
+            if m == 0 && !self.composition_empty() {
+                self.cands = None;
+                self.clear_pred();
+                let opened = self.run.is_empty();
+                if opened {
+                    self.run = std::mem::take(&mut self.typed);
+                    self.run_ascii = !self.run.is_empty();
+                    self.clear_pend();
+                }
+                let fw = self.fw();
+                if fw || !matches!(k.ch, '0'..='9' | '.' | '/' | '-') {
+                    let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
+                    let p = if fw { full_ascii(k.ch) } else { k.ch };
+                    let mut o = self.insert_token(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None)?;
+                    o.commit.insert_str(0, &sent);
+                    return Ok(o);
+                }
+                let full = self.run.len() == ENGLISH_RUN_MAX;
+                let commit = self.run_push(k.ch)?;
+                if (opened || full) && self.cursor < self.syls.len() {
+                    self.refresh()?;
+                }
+                return Ok(self.view(true, commit));
+            }
+            if m == MOD_SHIFT {
+                if self.cands.is_some() || !self.composition_empty() {
+                    self.mark_noop();
+                    return self.handled();
+                }
+                return self.passthrough(String::new());
+            }
+        }
+        // docs/spec/keys-and-composition.md §4.1.4: a Space that leaves the entered row goes on under the original rules.
+        let row_space = self.pred_sel.is_some() && k.kind == KeyKind::Space;
         // docs/spec/prediction.md §4.2: the entered prediction row, between rules 1 and 2. Any other key leaves it and goes on.
         if let Some(sel) = self.pred_sel {
             let len = self.pred.len();
-            let digit = (is_char && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+            let digit = ((is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     if d < len {
                         return self.choose_pred(d);
                     }
@@ -8013,6 +9644,12 @@ impl Engine {
             {
                 return self.handled();
             }
+            // NUMPAD-1: non-digit keypad key exiting a post-commit (empty composition) entered prediction row must
+            // return `handled = true` and clear the stale row so Windows IMM32 never drops a claimed key.
+            if is_keypad && self.composition_empty() {
+                self.clear_pred();
+                return self.handled();
+            }
         }
         // docs/spec/prediction.md §12.4 (catch-up point 1): every path from here on reads the row (`old`) or gives it back, so an owed row is computed first,
         // with the state the previous key left. The paths above return before this line and leave the owed row as it is (docs/spec/prediction.md §12.3).
@@ -8024,6 +9661,43 @@ impl Engine {
             self.pred_sel = Some(0);
             return self.handled();
         }
+        // NUMPAD-1: Shift+Keypad preserves passive prediction row and open runs while composing, and passes through when empty.
+        if is_keypad && m != 0 {
+            if self.cands.is_some() || !self.composition_empty() {
+                self.nothing(old);
+                return self.handled();
+            }
+            return self.passthrough(String::new());
+        }
+        // NUMPAD-1: unmodified keypad key while a digit run or English run is open settles/extends the run cleanly.
+        if is_keypad && self.drun.is_some() {
+            let (sent, _) = self.digit_end(true)?;
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            if !self.syls.is_empty() || !sent.is_empty() {
+                let mut o = self.insert_punct(p)?;
+                o.commit.insert_str(0, &sent);
+                return Ok(o);
+            }
+            self.clear_pend();
+            self.clear_left();
+            return Ok(self.view(true, p.to_string()));
+        }
+        if is_keypad && !self.run.is_empty() {
+            if matches!(k.ch, '0'..='9' | '.' | '/' | '-') && !self.fw() {
+                let full = self.run.len() == ENGLISH_RUN_MAX;
+                let commit = self.run_push(k.ch)?;
+                self.pred_dirty = true;
+                if full && self.cursor < self.syls.len() {
+                    self.refresh()?;
+                }
+                return Ok(self.view(true, commit));
+            }
+            let sent = self.end_run()?;
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let mut o = self.insert_punct(p)?;
+            o.commit.insert_str(0, &sent);
+            return Ok(o);
+        }
         // docs/spec/english-mixed.md §7.4: an open run of digit-alphabet keys sees the key before anything else (the entered row and the Tab
         // that enters it came first; a window cannot be open while a run is).
         if self.drun.is_some() {
@@ -8031,7 +9705,11 @@ impl Engine {
         }
         // docs/spec/english-mixed.md §4.1: an open English run sees the key before anything else.
         if !self.run.is_empty() {
-            return self.run_key(k);
+            // docs/spec/keys-and-composition.md §4.1.4: the Space that left the entered row ends the run under the original rules too.
+            self.space_hold = row_space;
+            let r = self.run_key(k);
+            self.space_hold = false;
+            return r;
         }
         if self.backtick_leader {
             debug_assert!(self.key_scheme == 1 && self.cands.is_none() && !self.ascii);
@@ -8143,9 +9821,29 @@ impl Engine {
             return self.start_run(k.ch.to_ascii_uppercase());
         }
         let zy = if is_char && plain { self.layout.symbol_of(k.ch) } else { None };
+        // NUMPAD-1: under key scheme 1 (`c.ms`), non-digit keypad keys (`0`, `.`, `+`, `-`, `*`, `/`, `=`) are eaten
+        // while a candidate window is open (matching `ms_punct_of`), regardless of `c.vertical`.
+        if is_keypad && !('1'..='9').contains(&k.ch) && self.cands.as_ref().is_some_and(|c| c.ms) {
+            self.mark_noop();
+            return self.handled();
+        }
         // 3-8: candidates open.
         if self.cands.is_some() && self.candidate_key(k)? {
             return self.chosen();
+        }
+        // NUMPAD-1: remaining unmodified keypad keys (no open window, or window just closed under schemes 0/2).
+        if is_keypad {
+            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            if !self.syls.is_empty() {
+                return self.insert_punct(p);
+            }
+            if self.pend.iter().any(Option::is_some) || !self.pend_prev.is_empty() {
+                self.clear_pend();
+                self.clear_left();
+                return Ok(self.view(true, p.to_string()));
+            }
+            self.clear_left();
+            return self.passthrough(String::new());
         }
         // docs/spec/english-mixed.md §7.4: a digit-alphabet key with nothing unfinished opens a run.
         if let Some(o) = self.digit_start(k)? {
@@ -8183,7 +9881,7 @@ impl Engine {
                         return self.handled();
                     }
                 }
-                self.late_keep(col);
+                self.late_keep(col, k.ch);
                 self.pend_tone = None;
                 if self.shadow_on() {
                     // docs/spec/english-mixed.md §16.1: what the closing key's comparison counts.
@@ -8196,6 +9894,9 @@ impl Engine {
                 self.pred_dirty = true;
             } else if let Some(t) = tone {
                 if self.pend_prev.is_empty() {
+                    if t == 0 && plain && self.space_behavior != 0 && !row_space && !self.space_hold {
+                        return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.4
+                    }
                     return self.finish_syllable(t, old, true);
                 }
                 self.nothing(old); // two or more units: tone and space do nothing (docs/spec/prediction.md §6)
@@ -8259,6 +9960,11 @@ impl Engine {
         }
         let n = self.syls.len();
         match k.kind {
+            // docs/spec/keys-and-composition.md §4.1.4: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
+            // (a space unit under key scheme 1 is rule 15m's own; a modified Space keeps the rules).
+            KeyKind::Space if m == 0 && !row_space && !self.space_hold && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
+                return self.pref_space_key().unwrap_or_else(|| self.handled());
+            }
             // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space.
             KeyKind::Space if self.cursor > 0 && self.breaks_with_space(self.cursor - 1) => {
                 self.pred_dirty = true; // docs/spec/english-mixed.md §8: the row behind English reaches the space unit (empty without the table, as before)
@@ -8316,8 +10022,17 @@ impl Engine {
             KeyKind::Enter => return self.commit_enter(m), // 19, 19a
             KeyKind::Esc => {
                 // docs/spec/english-mixed.md §16.6: right after the token the comparison made at Space, Esc is the syllable those keys are today.
-                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.cursor == i + 1 && english_of(&self.syls[*i]) == Some(e.as_str())) {
-                    return self.auto_undo(i, e, syl);
+                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.syls.get(*i).and_then(|r| english_of(r)) == Some(e.as_str())) {
+                    if self.cursor == i + 1 {
+                        return self.auto_undo(i, e, syl);
+                    }
+                    // docs/spec/keys-and-composition.md §4.1.4: the preference put a space unit after the token in the same press (compose mode, or commit
+                    // mode away from the end); Esc takes both back.
+                    if self.cursor == i + 2 && self.space_behavior != 0 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
+                        self.cursor = i + 1;
+                        self.remove_syllable(i + 1)?;
+                        return self.auto_undo(i, e, syl);
+                    }
                 }
                 self.clear_all()
             }
@@ -8337,14 +10052,14 @@ impl Engine {
         }
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, cols) = (c.list.len(), c.sel, PAGE_SIZE);
-        let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
+        let digit = (matches!(k.kind, KeyKind::Char | KeyKind::Keypad) && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
             .then(|| k.ch as usize - '1' as usize);
         if c.vertical {
             // docs/spec/macos-shell.md §8.6.2: `first` is the first visible row, nine rows (fewer at the end).
             let first = c.first;
             let last_first = len.saturating_sub(PAGE_SIZE); // the first row that still shows the last candidate in the ninth
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     if first + d < len {
                         self.choose(first + d)?;
                     }
@@ -8384,7 +10099,7 @@ impl Engine {
             // Next row, same column; a short last row ends at its last candidate.
             let below = ((row + 1) * cols + col).min(len - 1);
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     let idx = row * cols + d;
                     if idx < len {
                         self.choose(idx)?;
@@ -8418,7 +10133,7 @@ impl Engine {
         let page_start = sel / PAGE_SIZE * PAGE_SIZE;
         let next_page = (page_start + PAGE_SIZE < len).then_some(page_start + PAGE_SIZE);
         match (k.kind, digit) {
-            (KeyKind::Char, Some(d)) => {
+            (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                 let idx = page_start + d;
                 if idx < len {
                     self.choose(idx)?;
@@ -8450,14 +10165,15 @@ impl Engine {
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
         let (len, sel, first) = (c.list.len(), c.sel, c.first);
-        let digit = (k.kind == KeyKind::Char && k.modifiers == 0 && ('1'..='9').contains(&k.ch)).then(|| k.ch as usize - '1' as usize);
+        let digit = (matches!(k.kind, KeyKind::Char | KeyKind::Keypad) && k.modifiers == 0 && ('1'..='9').contains(&k.ch))
+            .then(|| k.ch as usize - '1' as usize);
         if c.expanded {
             let total = len;
             let n = (total - first).min(WIN_EXPAND_PAGE);
             let rel = sel - first;
             let last_first = total.saturating_sub(1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
             match (k.kind, digit) {
-                (KeyKind::Char, Some(d)) => {
+                (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                     let col = rel / PAGE_SIZE;
                     let idx = first + col * PAGE_SIZE + d;
                     if idx < first + n {
@@ -8523,7 +10239,7 @@ impl Engine {
                     c.first = (c.sel / WIN_EXPAND_PAGE) * WIN_EXPAND_PAGE;
                 }
             }
-            (KeyKind::Char, Some(d)) => {
+            (KeyKind::Char | KeyKind::Keypad, Some(d)) => {
                 if first + d < len {
                     self.choose(first + d)?;
                 }
@@ -9429,7 +11145,7 @@ impl Engine {
         let Some((word, l)) = c.list.get(c.sel).cloned() else { return Ok(()) };
         if self.layout == Layout::Flypy {
             let Some(meta) = self.flypy.cand_meta.get(c.sel) else { return Ok(()) };
-            if meta.is_whole_sentence || meta.is_single_key || meta.reading.is_empty() {
+            if meta.is_whole_sentence || meta.is_single_key || meta.is_english || meta.reading.is_empty() {
                 return Ok(());
             }
             let reading = meta.reading.clone();
@@ -10140,8 +11856,8 @@ mod measure_hook_tests {
 }
 
 /// The fields of `Shared`, listed with their types: it holds the loaded model and tables and the data folder, never the left context, a composition,
-/// the learner or the choice memory, nor anything built from user input. The pattern names every field, so adding one stops compiling here until
-/// the list (and docs/spec/privacy.md) is read again.
+/// the learner or the choice memory, nor raw user text (`Arc<TinyLm>` holds the reusable `f32` inference scratch buffer documented in
+/// docs/spec/privacy.md §5.2). The pattern names every field, so adding one stops compiling here until the list (and docs/spec/privacy.md) is read again.
 #[cfg(test)]
 mod shared_fields {
     use super::*;
@@ -10207,7 +11923,17 @@ mod pool_recur_tests {
         assert_eq!(pool_lists(&cands, &ng, Vec::new, &manual, None, None).0, [false; 4]);
     }
     fn job(s: Stretch, params: (f64, f64, f64)) -> RerankJob {
-        RerankJob { generation: 1, model: toy(), params, colloquial: None, level: RerankLevel::Standard, eps_sinit: 1.0, left: String::new(), stretches: vec![s] }
+        RerankJob {
+            generation: 1,
+            model: toy(),
+            params,
+            colloquial: None,
+            level: RerankLevel::Standard,
+            eps_sinit: 1.0,
+            left: String::new(),
+            stretches: vec![s],
+            pool: None,
+        }
     }
     fn none() -> ManualSet {
         ManualSet::default()
@@ -10373,9 +12099,19 @@ mod pool_recur_tests {
     #[test]
     fn a_job_holds_no_recurrence_set() {
         fn job_fields(j: RerankJob) {
-            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches } = j;
-            let _: (u64, Arc<TinyLm>, (f64, f64, f64), Option<Arc<Colloquial>>, RerankLevel, f64, String, Vec<Stretch>) =
-                (generation, model, params, colloquial, level, eps_sinit, left, stretches);
+            // `pool` is a reference to the process's thread pool (docs/spec/semantic-rerank.md §2.4): it holds no text of any kind.
+            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches, pool } = j;
+            let _: (
+                u64,
+                Arc<TinyLm>,
+                (f64, f64, f64),
+                Option<Arc<Colloquial>>,
+                RerankLevel,
+                f64,
+                String,
+                Vec<Stretch>,
+                Option<&'static crate::tinylm::rowpool::Pool>,
+            ) = (generation, model, params, colloquial, level, eps_sinit, left, stretches, pool);
         }
         fn stretch_fields(s: Stretch) {
             let Stretch { at, paths, ng, bonus, order, masked, broken_curated, b, layer, gap } = s;
@@ -10719,7 +12455,7 @@ mod core_size {
         e.set_lm(lm, capped);
         e.set_demote(false).unwrap();
 
-        for ch in ['n', 'i', 'h', 'c'] {
+        for ch in ['n', 'i', 'h', 'k'] {
             e.key(Key::ch(ch, 0)).unwrap();
         }
         assert_eq!(e.shown().0, "你好");
@@ -10801,7 +12537,7 @@ mod core_size {
         e.set_rerank(true).unwrap();
 
         e.set_demote(false).unwrap();
-        for ch in ['n', 'i', 'h', 'c'] {
+        for ch in ['n', 'i', 'h', 'k'] {
             e.key(Key::ch(ch, 0)).unwrap();
         }
         assert!(e.take_rerank_job().is_none(), "demotion off must suppress Flypy rerank job");
@@ -10880,7 +12616,7 @@ mod core_size {
         let fine = crate::learn::fine_key(Some("ㄏㄠˇ"), Some("ㄇㄚ"), None).unwrap();
         assert_eq!(e.learner.teach(&fine, &["ㄋㄧˊ".into()], "霓", "你", 100).len(), 1);
 
-        for ch in ['n', 'i', 'h', 'c', 'm', 'a'] {
+        for ch in ['n', 'i', 'h', 'k', 'm', 'a'] {
             e.key(Key::ch(ch, 0)).unwrap();
         }
         let stats = e.sinit_stats();
@@ -11088,5 +12824,193 @@ mod chewing_rows_tests {
         assert_eq!(full_ascii('a'), 'ａ');
         assert_eq!(full_ascii(' '), '\u{3000}');
         assert_eq!(full_ascii('~'), '～');
+    }
+}
+
+#[cfg(test)]
+mod map_reads_tests {
+    use super::*;
+
+    #[test]
+    fn load_lm_clears_predidx_and_lmidx_errors_before_early_return() {
+        let dir = std::env::temp_dir().join(format!("shanjie-load-lm-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lex_dir = dir.join("lex");
+        let lm_dir = dir.join("lm");
+        std::fs::create_dir_all(&lex_dir).unwrap();
+        std::fs::create_dir_all(&lm_dir).unwrap();
+        for (f, t) in [
+            ("mcbpmf-data.txt", "ㄅㄚ 八 -2.0\n"),
+            ("overlay-add.tsv", ""),
+            ("sandhi-add.tsv", ""),
+            ("names-add.tsv", ""),
+            ("variant-order.tsv", ""),
+            ("rerank-protect.tsv", ""),
+            ("demote.tsv", ""),
+        ] {
+            std::fs::write(lex_dir.join(f), t).unwrap();
+        }
+        let sjlx = crate::lexbin::build_image(&lex_dir).unwrap();
+        crate::lexbin::write_atomic(&lex_dir.join(LEXICON_BIN_FILE), &sjlx).unwrap();
+        // Minimal valid bigram.sjlm (V = 3: "<s>", "</s>", "八") and matching classes.sjc.
+        let mut lm_bytes = Vec::new();
+        lm_bytes.extend_from_slice(b"SJLM0001");
+        lm_bytes.extend_from_slice(&3u32.to_le_bytes());
+        lm_bytes.extend_from_slice(&10u64.to_le_bytes());
+        lm_bytes.extend_from_slice(&1u64.to_le_bytes());
+        lm_bytes.extend_from_slice(&0.75f64.to_le_bytes());
+        for s in ["<s>", "</s>", "八"] {
+            lm_bytes.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            lm_bytes.extend_from_slice(s.as_bytes());
+        }
+        for c in [0u64, 0, 10] {
+            lm_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        lm_bytes.extend_from_slice(&0u32.to_le_bytes()); // C = 0
+        lm_bytes.extend_from_slice(&0u32.to_le_bytes()); // off[0] = 0
+        lm_bytes.extend_from_slice(&0u32.to_le_bytes()); // E = 0
+        let lm_path = lm_dir.join("bigram.sjlm");
+        std::fs::write(&lm_path, &lm_bytes).unwrap();
+        let mut cls = Vec::new();
+        cls.extend_from_slice(b"SJCL0001");
+        cls.extend_from_slice(&crate::eval::sha256(&lm_bytes));
+        cls.extend_from_slice(&1u32.to_le_bytes()); // K = 1
+        cls.extend_from_slice(&0.5f64.to_le_bytes()); // mu
+        cls.extend_from_slice(&3u32.to_le_bytes()); // V = 3
+        for cid in [u16::MAX, u16::MAX, 0] {
+            cls.extend_from_slice(&cid.to_le_bytes());
+        }
+        for emit in [1.0f64, 1.0, 1.0] {
+            cls.extend_from_slice(&emit.to_le_bytes());
+        }
+        for _ in 0..4 * 4 {
+            cls.extend_from_slice(&0.25f64.to_le_bytes());
+        }
+        std::fs::write(lm_dir.join("classes.sjc"), &cls).unwrap();
+
+        let mut e = Engine::new(&lex_dir, Layout::Standard).unwrap();
+        // 1) Set predidx_error via a corrupt predidx-core.sjpi, then fail early in Lm::load_indexed_for_profile via bad .sjli.
+        std::fs::write(lex_dir.join(PREDIDX_BIN_FILE), b"bad").unwrap();
+        assert!(e.load_lm(&lm_path).is_err());
+        assert_eq!(e.predidx_error(), Some(crate::predidx::PredidxError::Size));
+        assert_eq!(e.lmidx_error(), None);
+
+        std::fs::write(lm_dir.join("bigram.sjli"), b"bad").unwrap();
+        assert!(e.load_lm(&lm_path).is_err());
+        assert_eq!(e.predidx_error(), None, "predidx_error must be cleared before early return in Lm::load_indexed_for_profile");
+        assert_eq!(e.lmidx_error(), Some(crate::lmidx::LmIdxError::Size));
+
+        // 2) Fail early on missing model file (LmError::Io, not Index): lmidx_error must be cleared.
+        assert!(e.load_lm(&lm_dir.join("missing.sjlm")).is_err());
+        assert_eq!(e.predidx_error(), None);
+        assert_eq!(e.lmidx_error(), None, "lmidx_error must be cleared before early return on missing model");
+
+        // 3) Re-set predidx_error, then call load_lm on an engine with data_dir == None (early return at top of load_lm).
+        let mut e_nodir = Engine::with_lexicon(e.lex.clone(), Layout::Standard);
+        e_nodir.predidx_error = Some(crate::predidx::PredidxError::Hash);
+        e_nodir.lmidx_error = Some(crate::lmidx::LmIdxError::Magic);
+        assert!(e_nodir.load_lm(&lm_path).is_err());
+        assert_eq!(e_nodir.predidx_error(), None);
+        assert_eq!(e_nodir.lmidx_error(), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_error_display_omits_parent_directories() {
+        let dir = std::env::temp_dir().join(format!("shanjie-loaderr-{}", std::process::id()));
+        let parent_marker = "shanjie-secret-parent";
+        let nested = dir.join(parent_marker).join("lexicon");
+        std::fs::create_dir_all(&nested).unwrap();
+        let Err(err_read) = load_lexicon_packs_detailed(&nested, None) else {
+            panic!("expected LoadError");
+        };
+        let s_read = err_read.to_string();
+        assert!(s_read.contains("mcbpmf-data.txt") && !s_read.contains(parent_marker) && !s_read.contains(std::path::MAIN_SEPARATOR), "{s_read}");
+
+        let err_parse = LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(&nested), detail: "bad".into() };
+        let s_parse = err_parse.to_string();
+        assert!(s_parse.contains("lexicon") && !s_parse.contains(parent_marker) && !s_parse.contains(std::path::MAIN_SEPARATOR), "{s_parse}");
+
+        // A `..`-terminated path has `Path::file_name() == None`; fallback must stay pathless.
+        let dotdot = nested.join("..");
+        let err_dotdot = LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(&dotdot), detail: "bad".into() };
+        let s_dotdot = err_dotdot.to_string();
+        assert!(s_dotdot.contains("<dir>") && !s_dotdot.contains(parent_marker) && !s_dotdot.contains(std::path::MAIN_SEPARATOR), "{s_dotdot}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stream_packs_into_layer_matches_read_packs_parts_on_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("shanjie-streampack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Lexicon::parse("ㄅㄚ 八 -3.0\nㄇㄚ 媽 -3.0\n").unwrap();
+        let compare = |pdir: &Path, mask: u32| {
+            let (text, oov_len) = read_packs_split(pdir, mask).unwrap();
+            let (oov, rest) = text.split_at(oov_len);
+            let rest = rest.strip_prefix('\n').filter(|_| !oov.is_empty() && !oov.ends_with('\n')).unwrap_or(rest);
+            let r_ref = core.with_layer_parts(&[(oov, OverlayLayer::PackOov), (rest, OverlayLayer::PackOther)]);
+            let r_str = stream_packs_into_layer(&core, pdir, mask).unwrap();
+            match (r_ref, r_str) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.layer_stats(), b.layer_stats(), "mask={mask}");
+                    for (r, w) in [("ㄅㄚ-ㄇㄚ", "八媽"), ("ㄅㄚ-ㄅㄚ", "八八"), ("ㄇㄚ-ㄇㄚ", "媽媽"), ("ㄅㄚ-ㄇㄚ", "媽八")] {
+                        let key: Vec<String> = r.split('-').map(String::from).collect();
+                        assert_eq!(a.entries(&key), b.entries(&key), "entries {r} mask={mask}");
+                        assert_eq!(a.is_overlay_only(w), b.is_overlay_only(w), "overlay_only {w} mask={mask}");
+                    }
+                }
+                (Err(ea), Err(eb)) => assert_eq!(ea.to_string(), eb.to_string(), "err mask={mask}"),
+                (a, b) => panic!("mismatch mask={mask}: ref={} stream={}", a.is_ok(), b.is_ok()),
+            }
+        };
+
+        // 1) Multi-pack PACK-DUP across PACK_OOV (acg) and PackOther (it, meme) + joined_lf trailing CR across partitions.
+        let p1 = dir.join("case1");
+        std::fs::create_dir_all(&p1).unwrap();
+        // acg ends with bare '\r' and is the last PackOov file (different partition from it) -> kept as '\r' in both paths.
+        std::fs::write(p1.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg-oov\nㄅㄚ-ㄅㄚ\t八八\t-4.5\tacg\n").unwrap();
+        // it duplicates (ㄅㄚ-ㄇㄚ, 八媽) from acg (dropped!) and ends with bare '\r' before meme (same PackOther partition -> stripped!).
+        std::fs::write(p1.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-1.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\r").unwrap();
+        std::fs::write(p1.join("meme-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-2.0\tmeme\nㄅㄚ-ㄇㄚ\t媽八\t-5.0\tmeme\n").unwrap();
+        compare(&p1, PACK_ACG | PACK_IT | PACK_MEME);
+        compare(&p1, PACK_IT | PACK_MEME);
+
+        // 2) Same-partition trailing CR followed by an empty file (joined_lf strips CR).
+        let p2 = dir.join("case2");
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p2.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\r").unwrap();
+        std::fs::write(p2.join("meme-add.tsv"), "").unwrap();
+        compare(&p2, PACK_IT | PACK_MEME);
+
+        // 3) Different-partition trailing CR (PackOov -> PackOther) is NOT stripped -> BadOverlayRow in both.
+        let p3 = dir.join("case3");
+        std::fs::create_dir_all(&p3).unwrap();
+        std::fs::write(p3.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\r").unwrap();
+        std::fs::write(p3.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\n").unwrap();
+        compare(&p3, PACK_ACG | PACK_IT);
+
+        // 4) Intra-file OverlayDuplicate still rejected even when the key was also in an earlier pack.
+        let p4 = dir.join("case4");
+        std::fs::create_dir_all(&p4).unwrap();
+        std::fs::write(p4.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\n").unwrap();
+        std::fs::write(p4.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-3.0\tit\nㄅㄚ-ㄇㄚ\t八媽\t-2.0\tit\n").unwrap();
+        compare(&p4, PACK_ACG | PACK_IT);
+
+        // 5) OverlayDuplicate precedes BadOverlayRow.
+        let p5 = dir.join("case5");
+        std::fs::create_dir_all(&p5).unwrap();
+        std::fs::write(p5.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-2.0\tit\nbad row\n").unwrap();
+        compare(&p5, PACK_IT);
+
+        // 6) LayerColloqRow rejected with identical 1-based row number and pack_row_site attribution.
+        let p6 = dir.join("case6");
+        std::fs::create_dir_all(&p6).unwrap();
+        std::fs::write(p6.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\n").unwrap();
+        std::fs::write(p6.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-3.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-3.0\tcolloq\n").unwrap();
+        compare(&p6, PACK_ACG | PACK_IT);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

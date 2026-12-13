@@ -25,4 +25,11 @@ final class SimplifiedConverterTests: XCTestCase {
         XCTAssertEqual(converter.convert("乾\u{E0100}"), "干\u{E0100}")
         XCTAssertEqual(converter.convert(""), "")
     }
+
+    func testInvalidOrMissingTablesThrow() {
+        XCTAssertThrowsError(try SimplifiedConverter(resources: URL(fileURLWithPath: "/nonexistent/opencc")))
+        XCTAssertThrowsError(try SimplifiedConverter(phrases: "", characters: "乾\t干"))
+        XCTAssertThrowsError(try SimplifiedConverter(phrases: "乾隆\t乾隆", characters: "乾隆\t乾隆"))
+        XCTAssertThrowsError(try SimplifiedConverter(phrases: "no_tab_line", characters: "乾\t干"))
+    }
 }
