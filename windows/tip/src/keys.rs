@@ -147,12 +147,13 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('/', 20),
 ];
 
-/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS` is ALWAYS refused here (even with a composition or
-/// candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` in any state and leaves the composition untouched; refusing it in
-/// `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every
-/// mapped key may be eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9,
-/// Up, Down, Left, Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host
-/// crate's `window_keys_match_the_core`.
+/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS`, and any `KIND_KEYPAD` key with `MOD_CONTROL`, is
+/// ALWAYS refused here (even with a composition or candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` or Ctrl+keypad in
+/// any state and leaves the composition untouched; refusing them in `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` or `Ctrl+Numpad...`
+/// (such as browser zoom `Ctrl+` / `Ctrl-` / `Ctrl+0`) as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every mapped key may be
+/// eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9, Up, Down, Left,
+/// Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host crate's
+/// `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
 /// - plain (`modifiers == 0`) character keys:
@@ -171,6 +172,9 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
     if k.modifiers & MOD_CAPS != 0 {
+        return false;
+    }
+    if k.kind == KIND_KEYPAD && k.modifiers & MOD_CONTROL != 0 {
         return false;
     }
     if composing || window {
@@ -390,6 +394,16 @@ mod tests {
             assert!(may_eat(&cfg, false, true, k), "window keypad may be eaten: vk {vk:#x}");
             let shifted = map_key(vk, Mods { shift: true, ..plain() }, false).expect("shifted keypad");
             assert!(shifted.kind == KIND_KEYPAD && shifted.modifiers == MOD_SHIFT);
+            assert!(!may_eat(&cfg, false, false, shifted), "empty shifted keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, shifted), "composing shifted keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, shifted), "window shifted keypad may be eaten: vk {vk:#x}");
+            for m in [Mods { ctrl: true, ..plain() }, Mods { ctrl: true, shift: true, ..plain() }] {
+                let ctrl_k = map_key(vk, m, false).expect("ctrl keypad mapped");
+                assert!(ctrl_k.kind == KIND_KEYPAD && ctrl_k.modifiers & MOD_CONTROL != 0);
+                assert!(!may_eat(&cfg, false, false, ctrl_k), "empty ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, true, false, ctrl_k), "composing ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, false, true, ctrl_k), "window ctrl keypad passes through: vk {vk:#x}");
+            }
             assert!(map_key(vk, Mods { alt: true, ..plain() }, false).is_none());
             assert!(map_key(vk, Mods { win: true, ..plain() }, false).is_none());
         }
