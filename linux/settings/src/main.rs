@@ -442,10 +442,12 @@ fn build(app: &adw::Application) {
                 dlg.destroy();
                 if resp != gtk::ResponseType::Accept {
                     ui_resp.set_busy(&me_resp, false);
+                    me_resp.reload();
                     return;
                 }
                 let Some(path) = picked else {
                     ui_resp.set_busy(&me_resp, false);
+                    me_resp.reload();
                     me_resp.win.add_toast(adw::Toast::new(ERR_IMPORT_READ));
                     return;
                 };
@@ -456,8 +458,9 @@ fn build(app: &adw::Application) {
                         .await
                         .unwrap_or(ImportOutcome::Store);
                     ui_bg.set_busy(&me_bg, false);
+                    me_bg.reload();
                     match outcome {
-                        ImportOutcome::Ok => me_bg.reload(),
+                        ImportOutcome::Ok => {}
                         ImportOutcome::Read => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_READ)),
                         ImportOutcome::Size => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_SIZE)),
                         ImportOutcome::Invalid => me_bg.win.add_toast(adw::Toast::new(ERR_IMPORT_INVALID)),

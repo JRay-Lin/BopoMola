@@ -593,17 +593,22 @@ def parity_w2_checks():
         check("Layout=2 ShuangpinScheme=2 missing .dat fails closed to Microsoft (nihk->你好, q;->ㄑㄧㄥ)",
               got == "你好" and bool(q_miss) and q_miss[0] in qing_chars, repr((got, q_miss)))
 
-        # Explicit Scheme=0 (Microsoft).
-        write_atomic(conf_path, "Layout=2\nShuangpinScheme=0\n")
-        ok, got = wait_until(lambda: (lambda c: (c == "你好", c))(t.type_letters_commit("nihk")[1]))
-        check("Layout=2 ShuangpinScheme=0 (Microsoft) decodes nihk->你好", ok, repr(got))
-
         # Hot-reload to Scheme=1 (GB/T 34947-2017: ao=c, so nihc->你好 and nihk!=你好).
         write_atomic(conf_path, "Layout=2\nShuangpinScheme=1\n")
         ok, got = wait_until(lambda: (lambda c: (c == "你好", c))(t.type_letters_commit("nihc")[1]))
         _, nihk_gb = t.type_letters_commit("nihk")
         check("Layout=2 ShuangpinScheme=1 (GB) hot-reloads and decodes nihc->你好 (nihk!=你好)",
               ok and nihk_gb != "你好", repr((got, nihk_gb)))
+
+        # Hot-reload back from Scheme=1 (GB) to explicit Scheme=0 (Microsoft), waiting for config_gen bump.
+        gen_before_ms = t.get_config()[0]
+        write_atomic(conf_path, "Layout=2\nShuangpinScheme=0\n")
+        ok_ms_gen, cfg_ms = wait_until(lambda: (lambda c: (c is not None and c[0] > gen_before_ms, c))(t.get_config()))
+        _, nihk_ms = t.type_letters_commit("nihk")
+        _, q_ms = t.type_letters_commit("q;")
+        check("Layout=2 ShuangpinScheme=0 (Microsoft) hot-reloads from GB (nihk->你好, q;->ㄑㄧㄥ)",
+              ok_ms_gen and nihk_ms == "你好" and bool(q_ms) and q_ms[0] in qing_chars,
+              repr((cfg_ms, nihk_ms, q_ms)))
 
         # Hot-reload to Scheme=2 with valid custom .dat (q; -> ㄅㄧㄥ).
         write_atomic(dat_path, custom_json, 0o600)
