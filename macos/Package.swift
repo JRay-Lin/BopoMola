@@ -53,6 +53,10 @@ let package = Package(
             dependencies: ["ShanjieInstall"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .executableTarget(
+            name: "ShanjieEnable",
+            dependencies: ["ShanjieInstall"]
+        ),
         // The decisions of the standalone updater (docs/spec/install-and-update.md §4.1–§4.5); Foundation only.
         .target(name: "UpdateHost"),
         // 善解更新.app, embedded at Contents/Helpers of the input method (scripts/build-app.sh). Sparkle.framework sits in its own

@@ -270,17 +270,25 @@ jobs:
           APP="$T/work/善解輸入法.app"
           # The layout of docs/spec/install-and-update.md §2.4, §2.5, §7.2, checked before signing and again by verify_sparkle on what
           # ships: no XPC service anywhere (the input method drives no installer service; the system has nothing to remember
-          # by path), Contents/Helpers exactly 善解更新.app, the input method's Sparkle.framework (Contents/Frameworks/Updater)
+          # by path), Contents/Helpers exactly 善解更新.app and the enable helper 善解輸入法 (a regular Mach-O executable, mode 755),
+          # the input method's Sparkle.framework (Contents/Frameworks/Updater)
           # without Autoupdate and Updater.app, the helper's own framework with both. The same assertions as
           # scripts/check-app.sh (this job runs no repository code; a change there goes here too).
           HELPER="$APP/Contents/Helpers/善解更新.app"
+          ENABLE="$APP/Contents/Helpers/善解輸入法"
           SPARKLE="$APP/Contents/Frameworks/Updater/Sparkle.framework"
           HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
           # layout <app>
           layout() {
             local S="$1/Contents/Frameworks/Updater/Sparkle.framework" HS="$1/Contents/Helpers/善解更新.app/Contents/Frameworks/Sparkle.framework"
+            local E="$1/Contents/Helpers/善解輸入法"
             [ -z "$(find "$1" -name '*.xpc')" ] || fail "the bundle contains an .xpc: $1"
-            [ "$(ls -A "$1/Contents/Helpers" 2>/dev/null)" = 善解更新.app ] || fail "Contents/Helpers is not exactly 善解更新.app: $1"
+            [ -d "$1/Contents/Helpers/善解更新.app" ] && [ -e "$E" ] \
+              && [ "$(find "$1/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 2 ] \
+              || fail "Contents/Helpers is not exactly 善解更新.app and 善解輸入法: $1"
+            [ -f "$E" ] && [ ! -L "$E" ] && [ -x "$E" ] && [ "$(stat -f '%Lp' "$E")" = 755 ] \
+              || fail "the enable helper is not a regular executable with mode 755: $E"
+            [[ "$(file -b "$E")" == Mach-O*" executable "* ]] || fail "the enable helper is not a Mach-O executable: $E"
             [ -d "$S" ] || fail "$S is missing"
             [ -z "$(find "$S" \( -name Autoupdate -o -name Updater.app \))" ] || fail "the input method's Sparkle.framework contains Autoupdate or Updater.app: $1"
             for code in "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app"; do
@@ -289,13 +297,13 @@ jobs:
           }
           layout "$APP"
           # Inside out, never --deep (docs/spec/install-and-update.md §2.4, §2.5, §7.2): the helper's Autoupdate, Updater.app and
-          # framework, the helper, the input method's framework, each with the hardened runtime, a secure timestamp and no
-          # entitlements; then the input method with the runtime, a timestamp and the four App Sandbox entitlements
+          # framework, the helper, the input method's framework, the enable helper, each with the hardened runtime, a secure
+          # timestamp and no entitlements; then the input method with the runtime, a timestamp and the four App Sandbox entitlements
           # written here from literals, not taken from the build artifact, so what ships does not
           # depend on the build job and verify() is a second check. (The ad-hoc build from `build` has no runtime: library
           # validation refuses an ad-hoc framework there; here all share the team, and verify_sparkle requires the flag on
           # each.)
-          for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE"; do
+          for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE" "$ENABLE"; do
             codesign --force --options runtime --timestamp --sign "$IDENTITY" --keychain "$KC" "$code"
           done
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
@@ -397,8 +405,8 @@ jobs:
           }
           # verify_sparkle <app>: the input method's Sparkle parts and 善解更新 (docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4,
           # docs/spec/install-and-update.md §2.4, §2.5, §7.2): the layout above; the helper, its framework with Autoupdate and Updater.app,
-          # and the input method's framework, each present (a missing path fails, never reads as "no entitlements") with
-          # the expected team, the hardened runtime and no entitlements; the app's team and runtime (its entitlements are
+          # the input method's framework and the enable helper, each present (a missing path fails, never reads as
+          # "no entitlements") with the expected team, the hardened runtime and no entitlements; the app's team and runtime (its entitlements are
           # verify()'s); the helper's ID and an Info.plist without SUFeedURL, SUPublicEDKey or any SUEnable* key; the input
           # method's Sparkle keys verbatim, with their types, against the values in this job's env (the installer launcher
           # off), SUEnableDownloaderService absent; and the permissions: every path o+r, directories and executables o+x,
@@ -407,9 +415,10 @@ jobs:
             V="$1"
             layout "$V"
             H="$V/Contents/Helpers/善解更新.app"
+            E="$V/Contents/Helpers/善解輸入法"
             S="$V/Contents/Frameworks/Updater/Sparkle.framework"
             HS="$H/Contents/Frameworks/Sparkle.framework"
-            for code in "$V" "$S" "$H" "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app"; do
+            for code in "$V" "$S" "$H" "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app" "$E"; do
               [ -e "$code" ] || fail "$code is missing"
               C_INFO=$(codesign -dv --verbose=2 "$code" 2>&1)
               grep -qx "TeamIdentifier=$EXPECTED_TEAM" <<<"$C_INFO" || fail "team identifier is not $EXPECTED_TEAM: $code"

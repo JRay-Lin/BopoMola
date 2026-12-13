@@ -47,9 +47,10 @@ cask "bopomola" do
 
   caveats <<~EOS
     After the first install, register and enable the input method:
-      "$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install
+      "$HOME/Library/Input Methods/善解輸入法.app/Contents/Helpers/善解輸入法"
+    When macOS asks whether to allow "善解輸入法" to enable BopoMola, choose Allow.
     If the command exits with 3, macOS has not accepted the input method yet:
-    add 善解輸入法 in System Settings > Keyboard > Input Sources (+ → 繁體中文 →
-    善解輸入法 → Add).
+    add it in System Settings > Keyboard > Input Sources > Edit… > + >
+    Chinese (Traditional) / 繁體中文 > 善解輸入法 > Add.
   EOS
 end

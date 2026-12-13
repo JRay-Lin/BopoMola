@@ -206,9 +206,12 @@ rm -rf "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPAR
 # SUEnable* key: Sparkle reads those from the host, the input method that contains it. Its own Sparkle.framework has no XPC
 # services either.
 HELPER="$APP/Contents/Helpers/善解更新.app"
+ENABLE="$APP/Contents/Helpers/善解輸入法"
 [ -x "$BIN_DIR/ShanjieUpdater" ] || fail "the Swift build produced no ShanjieUpdater executable"
+[ -x "$BIN_DIR/ShanjieEnable" ] || fail "the Swift build produced no ShanjieEnable executable"
 mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources" "$HELPER/Contents/Frameworks"
 cp "$BIN_DIR/ShanjieUpdater" "$HELPER/Contents/MacOS/shanjie-updater"
+install -m 755 "$BIN_DIR/ShanjieEnable" "$ENABLE"
 ditto "$BIN_DIR/Sparkle.framework" "$HELPER/Contents/Frameworks/Sparkle.framework"
 HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
 strip_xpc "$HSPARKLE"
@@ -415,7 +418,7 @@ chmod -R a+rX,go-w "$APP"
 # hardened runtime: with it, library validation refuses the ad-hoc Sparkle.framework (dyld: "mapping process and mapped file
 # (non-platform) have different Team IDs", measured 2026-10-16 with --selftest), since ad-hoc code has no Team ID to match; the
 # sandbox does not need it. The shipped app gets the runtime from release.yml's Developer ID signature.
-for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE"; do
+for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE" "$ENABLE"; do
   codesign --force --sign - "$code"
 done
 codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP"

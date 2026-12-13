@@ -147,7 +147,8 @@ public enum Registration {
         switch decide(modeListed: state.modeListed, accepted: state.accepted, legacyEnabled: state.legacyEnabled, moved: moved) {
         case .skipDone: return Result(outcome: .done, skipped: true)
         case .skipNotAccepted: return Result(outcome: .notAccepted, skipped: true)
-        case .fullFlow: return (fullFlow ?? Self.fullFlow(bundleURL:bundleID:defaults:))(bundleURL, bundleID, defaults)
+        case .fullFlow:
+            return fullFlow?(bundleURL, bundleID, defaults) ?? Self.fullFlow(bundleURL: bundleURL, bundleID: bundleID, defaults: defaults)
         }
     }
 
@@ -169,7 +170,10 @@ public enum Registration {
         return false
     }
 
-    static func fullFlow(bundleURL: URL, bundleID: String, defaults: UserDefaults) -> Result {
+    static func fullFlow(
+        bundleURL: URL, bundleID: String, defaults: UserDefaults,
+        waitForAcceptance: () -> Bool = { false }
+    ) -> Result {
         // Registered here: a bundle ID TIS already knows may still carry the old two-mode list.
         // Whether an already registered bundle reports an error here is not measured; it only
         // decides between registrationFailed and modeNotListed below.
@@ -188,7 +192,7 @@ public enum Registration {
             result.outcome = .enableFailed
             return result
         }
-        guard isAccepted(bundleID: bundleID) else {
+        guard isAccepted(bundleID: bundleID) || waitForAcceptance() else {
             result.outcome = .notAccepted
             return result
         }
