@@ -435,11 +435,11 @@
 ### 6.5 刪除音節與詞（`remove_syllable`、規則 1w）
 
 - 刪除前，畫面路徑上含該音節的詞（解碼出來的、凍結的、手動改選的都算）若有兩個以上音節，其餘音節就地變成單字凍結詞（有單字條目才保留，其餘交給解碼），標成「刪除拆出」；手動改選的那個詞本身照一般規則移除（待學紀錄跟著消失，拆出的單字是凍結詞、不學）。再刪那個音節，右邊的固定詞平移。標點、英文 token、空白單位只佔一個音節，不受影響。
-- Option+Backspace 先刪游標處整個未完成的注音單位。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
+- Option+Backspace 先刪游標處整個未完成的注音單位。開啟「可省略韻母」且有多個未完成單位時，只刪最後一個（例如 ㄋㄧㄏㄠ → ㄋㄧ）。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
 - 刪除已完成詞、整個未完成注音或在組字起點按 Option+Backspace 時清空預測列，撤銷已排的工作，且不建立新的預測工作。只在刪除後仍有開啟的英文段或數字串時重算。
-- 驗證規則 1w：`core/tests/engine.rs` 的 `option_backspace_*`、`engine_pred_async.rs` 的 `option_backspace_clears_prediction_without_planning_a_new_job`、`engine_repick.rs` 的 `option_backspace_keeps_the_split_word_and_rekeys_the_pick_to_its_right`。
+- 驗證規則 1w：`core/tests/engine.rs` 的 `option_backspace_*`、`engine_pred_async.rs` 的 `option_backspace_clears_prediction_without_planning_a_new_job`、`option_backspace_keeps_earlier_abbreviation_units`、`engine_repick.rs` 的 `option_backspace_keeps_the_split_word_and_rekeys_the_pick_to_its_right`。
 - 混打驗證：`engine_english.rs` 的 `option_backspace_preserves_the_earlier_part_of_an_open_english_run`、`option_backspace_removes_trailing_spaces_with_the_preceding_word`，以及 `engine_digits.rs` 的 `option_backspace_removes_the_zhuyin_tail_before_the_open_digit_run`。
-- 雙拼與漢語拼音驗證：`engine_flypy.rs` 的 `option_backspace_deletes_a_flypy_word_or_unfinished_tail`、`pinyin_compose.rs` 的 `option_backspace_deletes_pinyin_spelling_and_picked_words`，以及 macOS `ShellTests.swift` 的兩個 `testOptionDelete*`。
+- 雙拼與漢語拼音驗證：`engine_flypy.rs` 的 `option_backspace_deletes_a_flypy_word_or_unfinished_tail`、`pinyin_compose.rs` 的 `option_backspace_deletes_pinyin_spelling_and_picked_words`，以及 macOS `ShellTests.swift` 的三個 `testOptionDelete*`（含右側數字鍵盤在詞中插入、刪除後再輸入）。
 - 沒有「放開紀錄」：刪字不會把舊字放回（「她世界」Backspace →「她世」）。
 - 「刪除拆出」的單字在新打一個音節（`insert_token` 的音節）時、在解碼之前全部放開，照未固定的段落重新解碼（「他世界」Backspace →「他世」，再打 ㄏㄣˇ →「他是很」，與蘋果注音相同）。在那之前畫面照舊保留；Backspace、Delete、方向鍵、改選、送出都不放開。改選與預測選取凍結的詞、手動改選的詞不受影響。
 - 驗證：`backspace_after_a_merge_fixes_the_word_again`、`deleting_inside_a_frozen_word_keeps_the_rest`、`backspace_in_a_merged_or_frozen_word_like_apple`、`apple_case_2_backspace_keeps_the_rest_of_a_decoded_word`、`section_15_a_new_syllable_frees_the_pieces_a_backspace_split_off`、`section_15_arrow_keys_do_not_free_the_pieces_but_the_next_syllable_does`、`section_15_a_repick_freeze_is_not_released_by_a_new_syllable`（`core/tests/engine_repick.rs`）。

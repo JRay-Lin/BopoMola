@@ -74,6 +74,22 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.text, "ㄅ")
     }
 
+    func testOptionDeleteAfterKeypadInputKeepsTheSurroundingText() {
+        let c = Controller(makeShell(english: MemoryEnglishStore(false)))
+        c.session.activate()
+        c.type("su3cl3")
+        XCTAssertTrue(c.press(UInt16(kVK_LeftArrow)))
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad5)))
+        XCTAssertEqual(c.client.marked, "你5好")
+        XCTAssertTrue(c.press(UInt16(kVK_Delete), flags: .option))
+        XCTAssertEqual(c.client.marked, "你好")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad2)))
+        XCTAssertEqual(c.client.marked, "你2好")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "你2好")
+    }
+
     func testOptionDeleteClearsMarkedTextInDoublePinyinAndHanyuPinyin() {
         let delete = UInt16(kVK_Delete)
         for (layout, word, marked, next) in [("flypy", "nihk", "你好", "h"), ("pinyin", "women", "women", "w")] {

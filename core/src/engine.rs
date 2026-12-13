@@ -10707,6 +10707,10 @@ impl Engine {
                     self.remove_syllables(self.cursor, end)?;
                 }
             }
+        } else if let Some(previous) = self.pend_prev.pop() {
+            // Abbreviation mode can have several unfinished units. Keep all but the last one.
+            self.pend = previous;
+            self.pend_tone = None;
         } else if !self.pending().is_empty() {
             self.clear_pend();
         } else if self.cursor > 0 {

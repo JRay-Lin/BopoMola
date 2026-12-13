@@ -202,6 +202,25 @@ fn done_state(p: &mut Pair) {
 }
 
 #[test]
+fn option_backspace_keeps_earlier_abbreviation_units() {
+    let mut e = engine(true);
+    e.set_prediction(true).unwrap();
+    e.set_abbreviation(true).unwrap();
+    for key in pend_keys("ㄋㄧㄏㄠ") {
+        e.key(key).unwrap();
+    }
+    assert_eq!(e.pending_units(), ["ㄋㄧ", "ㄏㄠ"]);
+    let old = e.take_pred_job().unwrap().run();
+    let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
+    let out = e.key(delete).unwrap();
+    assert_eq!(out.preedit, "ㄋㄧ");
+    assert!(out.handled && out.commit.is_empty() && out.candidates.is_empty());
+    assert!(!e.pred_pending() && e.take_pred_job().is_none());
+    assert!(e.apply_pred_job(old).unwrap().is_none());
+    assert_eq!(e.key(digit(3)).unwrap().preedit, "你");
+}
+
+#[test]
 fn option_backspace_clears_prediction_without_planning_a_new_job() {
     let mut p = Pair::new(Timing::Raw);
     p.left("我想");
