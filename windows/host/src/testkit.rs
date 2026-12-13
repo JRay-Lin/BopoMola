@@ -200,7 +200,8 @@ fn shared_base() -> &'static Mutex<engine::SharedHandle> {
     BASE.get_or_init(|| {
         let s = shanjie_win_proto::settings::Settings::default();
         let raw = engine::load_with_settings(repo_root(), &s).need("the engine loads from data/ (scripts/fetch-models.sh)");
-        let sh = engine::share_raw(raw).need("shanjie_engine_share succeeds on loaded engine");
+        // SAFETY: `raw` is a live loaded engine handle owned exclusively on this initializing thread.
+        let sh = unsafe { engine::share(raw) }.need("shanjie_engine_share succeeds on loaded engine");
         // SAFETY: uniquely owned temporary base engine, freed once after sharing its immutable tables.
         unsafe { core_ffi::shanjie_engine_free(raw) };
         Mutex::new(sh)

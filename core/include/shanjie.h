@@ -51,9 +51,11 @@
  *    core/src/lm.rs) whatever beta the file records. The prediction row and the digit scores use the profile's beta too and never a trigram table.
  *    The model file (.sjlm), its optional index (.sjli), classes.sjc, kn.sjkn (when present), and the trigram tables
  *    (trigram.sjt3, trigram-chat.sjt3) are validated through a temporary read-only mapping (`TempMapped`), then unmapped and
- *    read on demand via `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5): while an engine has them
- *    loaded they must not be truncated or rewritten in place (runtime unexpected EOF fails closed); replace them by rename, as
- *    the install paths do.
+ *    read on demand via `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5): these model and index
+ *    files must not be overwritten or truncated in place while any `ShanjieShared` handle or engine using them is alive
+ *    (runtime unexpected EOF fails closed). On Unix, replace them atomically by rename (as the install paths do); on Windows,
+ *    `BlockFile` holds `FILE_SHARE_READ` handles without `FILE_SHARE_DELETE`, so release all engines and `ShanjieShared`
+ *    handles (e.g. stop the host, as the Windows installer does) before replacing the files.
  *  - data_dir must hold names-add.tsv (the always-on common proper nouns, docs/spec/lexicon-and-packs.md §1.1, §3) next to overlay-add.tsv and
  *    sandhi-add.tsv: shanjie_engine_new / _new_packs read it into the lexicon and shanjie_engine_load_lm reads it again to cap
  *    its words like overlay-add.tsv's; missing or unreadable, either call fails with 3.

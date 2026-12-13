@@ -34,7 +34,7 @@
   - 兩部分合起來讀到的詞庫，和把這些文字依序接成一份、同一個讀音下的所有列一起穩定排序（§1.3）建出來的詞庫相同：每個讀音的詞條與分數、每個詞的勝出列、音節（以文字對應）、錯誤的種類與先後都相同（`core/tests/pack_layer.rs`）；不同的只有 §1.5 列的幾處。
 - 一個要求的詞包，檔案不存在時什麼都不貢獻（引擎和沒有它逐位元組相同）；檔案存在卻讀不了或解析失敗是載入失敗。C ABI 與評測 CLI 的差別在 §4.1。
 - 封頂用的文字（`engine::capping_overlay`）= `overlay-add.tsv`、`names-add.tsv`、詞包列（沒有 `sandhi-add.tsv`）。封頂規則見 §1.4。`Engine::install_lm`（`load_lm`）不再另外接這份文字：`overlay-add.tsv` 與 `names-add.tsv` 逐行串流讀成主詞庫 `by_word` 的位元遮罩（見 `docs/spec/decoder.md` §2.5），詞包的詞由詞包層自己記著（§1.5），沒有任何一個檔案或詞包的整份文字留在引擎裡。`engine::capping_overlay` 與 `capping_overlay_detailed` 仍在，只給評測 CLI 與測試用。
-- **資料夾裡有 `predidx-core.sjpi` 時，`load_lm` 封頂不讀這兩個檔**：主詞庫封頂後的分數已經在那個檔裡（建檔時從這兩個檔算好，並經 `lexicon-core.sjlx` 綁住它們的內容，`docs/spec/prediction-index-binary.md` §2、§5），引擎於載入期以 `TempMapped` 驗證後解除映射並改由 `BlockFile`＋`BlockCache` 隨需讀取，不串流讀檔、不建位元遮罩。`overlay-add.tsv` 與 `names-add.tsv` 在執行時的其他讀取點不變，所以兩個檔照舊必須在資料夾裡：
+- **資料夾裡有 `predidx-core.sjpi` 時，`load_lm` 不重算主詞庫封頂分數**：主詞庫封頂後的分數已經在那個檔裡（建檔時從這兩個檔算好，並經 `lexicon-core.sjlx` 綁住它們的內容，`docs/spec/prediction-index-binary.md` §2、§5），引擎於載入期以 `TempMapped` 驗證後解除映射並改由 `BlockFile`＋`BlockCache` 隨需讀取，不重算封頂分數、不建封頂遮罩；不過 `load_capped_core` 仍會逐行串流讀 `overlay-add.tsv` 與 `names-add.tsv` 建立防拆詞遮罩（移走任一檔 `load_lm` 仍回 3），且兩個檔在執行時的其他讀取點不變，照舊必須在資料夾裡：
   - 映射 `lexicon-core.sjlx` 時（`lexbin::open`）對五份必備來源各取一次大小，缺檔或大小不同就是載入失敗；評測 CLI 的 `--lexicon-bin` 與 `predidx build` 另外整份讀來核對 SHA-256。第 2 版起 `digits.tsv` 是第六個、選用的來源（數字表編在檔裡）：檔頭記「在」就要在而且大小相同，記「不在」就必須不在（`docs/spec/lexicon-binary.md` §5）。
   - 建立引擎時檢查指定詞加分表（`load_word_boost`，§2.13）：表裡有 `base` 列就逐行讀 `mcbpmf-data.txt` 與 `overlay-add.tsv`，有 `school-list` 列就逐行讀 `names-add.tsv`（出貨的表兩種列都有）。
   - 沒有 `lexicon-core.sjlx` 時從文字建主詞庫；評測 CLI 的解碼路自己讀這兩個檔組封頂用的文字（`capping_overlay_detailed`），常談表的檢查（`Colloquial::load_from_dir`，只有評測 CLI）也讀。

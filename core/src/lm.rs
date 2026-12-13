@@ -4333,6 +4333,7 @@ fn decode_segment_impl<'a>(
                     let start_col = if reuse_k == n { n } else { (reuse_k + 1).saturating_sub(max_l) }.max(1);
                     if start_col <= reuse_k {
                         let mut all_resolved = true;
+                        let mut fresh_cache: HashMap<(usize, usize), Vec<(&'a str, f64)>> = HashMap::new();
                         'restore: for col_idx in start_col..=reuse_k {
                             let src_col = &cache.cols[col_idx - 1];
                             let mut dst = Vec::with_capacity(src_col.len());
@@ -4355,7 +4356,8 @@ fn decode_segment_impl<'a>(
                                                 all_resolved = false;
                                                 break 'restore;
                                             };
-                                            let Some((w, _)) = ln.learner.new_words(span, ln.today).into_iter().find(|(w, _)| *w == word.as_str()) else {
+                                            let list = fresh_cache.entry((*start, *l)).or_insert_with(|| ln.learner.new_words(span, ln.today));
+                                            let Some(&(w, _)) = list.iter().find(|&&(w, _)| w == word.as_str()) else {
                                                 all_resolved = false;
                                                 break 'restore;
                                             };

@@ -548,17 +548,17 @@ OpenCC 的對照表（`STCharacters`、`STPhrases`、`TWVariants`、`TWPhrases`�
 - 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並由 `scripts/check-app.sh` 核對逐位元組相同。
 
 ```sh
-t=$(mktemp -d) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-wc-6-512c -R Nanako0129/BopoMola -p classes.sjc -D "$t" && mv "$t/classes.sjc" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-kn-2-397k -R Nanako0129/BopoMola -p kn.sjkn -D "$t" && mv "$t/kn.sjkn" data/lm/ && rmdir "$t"
-gh release download sj-sr-10-31m -R Nanako0129/BopoMola -p tinylm.sjtl -D data/lm
-t=$(mktemp -d) && gh release download sj-cl-2-69k -R Nanako0129/BopoMola -p colloquial.sjlm -p colloquial-attribution.tsv -D "$t" && mv "$t/colloquial.sjlm" "$t/colloquial-attribution.tsv" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-cx-3-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D "$t" && mv "$t/trigram.sjt3" data/lm/ && rmdir "$t"
-t=$(mktemp -d) && gh release download sj-cx-3-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D "$t" && mv "$t/trigram-chat.sjt3" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-wc-6-512c -R Nanako0129/BopoMola -p classes.sjc -D "$t" && mv "$t/classes.sjc" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-kn-2-397k -R Nanako0129/BopoMola -p kn.sjkn -D "$t" && mv "$t/kn.sjkn" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-sr-10-31m -R Nanako0129/BopoMola -p tinylm.sjtl -D "$t" && mv "$t/tinylm.sjtl" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-cl-2-69k -R Nanako0129/BopoMola -p colloquial.sjlm -p colloquial-attribution.tsv -D "$t" && mv "$t/colloquial.sjlm" "$t/colloquial-attribution.tsv" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-cx-3-7.7m -R Nanako0129/BopoMola -p trigram.sjt3 -D "$t" && mv "$t/trigram.sjt3" data/lm/ && rmdir "$t"
+t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-cx-3-950k -R Nanako0129/BopoMola -p trigram-chat.sjt3 -D "$t" && mv "$t/trigram-chat.sjt3" data/lm/ && rmdir "$t"
 shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sha256 data/tinylm.sjtl.sha256 data/trigram.sjt3.sha256 data/trigram-chat.sjt3.sha256 data/colloquial.sjlm.sha256 data/colloquial-attribution.tsv.sha256
 ```
 
-- 所有 n-gram 模型、索引與伴生檔（`bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`）以及持久映射的會意模型（`tinylm.sjtl`）更新時皆須先下載到暫存目錄再 `mv` 進 `data/lm`，不要用 `--clobber` 原地覆蓋：正在執行的程序在載入期暫時映射（`TempMapped`）或持久映射（`tinylm.sjtl`）期間原地改寫會觸發 SIGBUS，轉為 `BlockFile` 後遭原地截斷或改寫則會 fail closed（panic 轉 `SHANJIE_ERR_INTERNAL`）或讀到不一致資料，rename 則不會。
+- 所有 n-gram 模型、索引與伴生檔（`bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`）以及持久映射的會意模型（`tinylm.sjtl`）更新時皆須在目標目錄 `data/lm/` 內建暫存目錄（確保與目標位於同一個檔案系統，使 `mv` 為原子 rename）先下載再移入，不要用 `--clobber` 原地覆蓋：正在執行的程序在載入期暫時映射（`TempMapped`）或持久映射（`tinylm.sjtl`）期間原地改寫會觸發 SIGBUS，轉為 `BlockFile` 後遭原地截斷或改寫則會 fail closed（panic 轉 `SHANJIE_ERR_INTERNAL`）或讀到不一致資料，同檔案系統原子 rename 則不會。
 - 沒有登入 `gh` 時，改用 `https://github.com/Nanako0129/BopoMola/releases/download/<Release>/<檔名>` 下載。
 - CI 的下載是 `scripts/fetch-models.sh`（`docs/spec/release-and-ci.md` §2.2）。
 

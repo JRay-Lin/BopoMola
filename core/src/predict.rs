@@ -1385,6 +1385,13 @@ impl Index {
         best
     }
 
+    /// Total core + layer entries in the bucket of `prefix` (`0` when absent).
+    fn bucket_len(&self, prefix: &[char]) -> usize {
+        let a = self.core.by_prefix.get(prefix).map_or(0, |v| v.len());
+        let b = self.layer.as_ref().and_then(|l| l.by_prefix.get(prefix)).map_or(0, Vec::len);
+        a + b
+    }
+
     /// The entries of the bucket of `prefix`, in index order.
     fn bucket<'i>(&'i self, prefix: &[char]) -> Option<Merge<'i>> {
         let a = self.core.by_prefix.get(prefix);
@@ -2044,7 +2051,7 @@ pub(crate) fn predict_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, bool, Vec<String>)> {
-    if limit == 0 || units.is_empty() {
+    if limit == 0 || units.is_empty() || idx.bucket_len(units[0].chars.as_slice()) == 0 {
         return Vec::new();
     }
     let cfg = cfg.into();
@@ -2427,7 +2434,7 @@ pub(crate) fn predict_english_capped(
         });
         return known_row(rows, limit);
     }
-    if limit == 0 {
+    if limit == 0 || idx.bucket_len(units[0].chars.as_slice()) == 0 {
         return Vec::new();
     }
     let pctx = lm.pred_ctx(v);

@@ -594,12 +594,15 @@ mod tests {
 
         let (file, len) = open_regular_file(&path, Some(payload.len() as u64)).unwrap();
         assert_eq!(len, payload.len());
+        // SAFETY: invalid length 0 is rejected by `TempMapped::from_open_file` before any OS mapping call.
         assert_eq!(unsafe { TempMapped::from_open_file(&file, 0) }.err(), Some(MapError::Empty));
+        // SAFETY: invalid length > `isize::MAX` is rejected by `TempMapped::from_open_file` before any OS mapping call.
         assert_eq!(
             unsafe { TempMapped::from_open_file(&file, (isize::MAX as usize).saturating_add(1)) }.err(),
             Some(MapError::TooLarge)
         );
 
+        // SAFETY: `len` was checked on this exact open handle `file`, and the test never mutates or truncates `path` while `temp` is alive.
         let temp = unsafe { TempMapped::from_open_file(&file, len) }.unwrap();
         assert_eq!(&*temp, &payload[..]);
         drop(temp);
@@ -645,6 +648,7 @@ mod tests {
         // 512 iterations (> macOS default RLIMIT_NOFILE = 256) covering both success drop and failure paths.
         for _ in 0..512 {
             let (f, len) = open_regular_file(&ok, Some(payload.len() as u64)).unwrap();
+            // SAFETY: `len` was checked on this exact open handle `f`, and `ok` is immutable for the lifetime of `temp`.
             let temp = unsafe { TempMapped::from_open_file(&f, len) }.unwrap();
             assert_eq!(&*temp, payload);
             drop(temp);
@@ -968,7 +972,7 @@ mod tests {
                 let suffix = format!("/{name}");
                 assert!(
                     !line.ends_with(&suffix) && !line.contains(&format!("{suffix} (deleted)")),
-                    "{label}: unexpected persistent VMA for {name} in /proc/self/maps: {line}"
+                    "{label}: unexpected persistent VMA for {name} in /proc/self/maps"
                 );
             }
         }
@@ -1482,8 +1486,11 @@ mod tests {
         let dir = temp_dir("fd-hygiene");
         let lm_dir = dir.join("lm");
         let lex_dir = dir.join("lex");
+        let packs_dir = dir.join("packs");
         std::fs::create_dir_all(&lm_dir).unwrap();
         std::fs::create_dir_all(&lex_dir).unwrap();
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        std::fs::write(packs_dir.join("acg-add.tsv"), "ㄅㄚ-ㄅㄚ\t測試\t-5.0\tacg\n").unwrap();
 
         // Compact synthetic fixtures covering all 9 asset files.
         let v = 4096usize;
@@ -1530,8 +1537,14 @@ mod tests {
 
         let shared = eng.share().expect("engine with LM loaded must produce Shared");
         let fds_before_switches = unix_open_fd_count();
-        for _ in 0..100 {
-            let e2 = crate::engine::Engine::new_shared(&shared, crate::engine::Layout::Standard, None).unwrap();
+        for i in 0..100usize {
+            let packs = if i % 2 == 0 { Some((packs_dir.as_path(), 1u32)) } else { Some((packs_dir.as_path(), 0u32)) };
+            let e2 = crate::engine::Engine::new_shared(&shared, crate::engine::Layout::Standard, packs).unwrap();
+            let fds_live = unix_open_fd_count();
+            assert_eq!(
+                fds_live, fds_before_switches,
+                "live Engine::new_shared pack switch #{i} must add 0 FDs (before={fds_before_switches}, live={fds_live})"
+            );
             drop(e2);
         }
         let fds_after_switches = unix_open_fd_count();

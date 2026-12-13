@@ -1266,6 +1266,29 @@ mod tests {
 
     #[test]
     fn cache_hard_cap_holds_above_32mib_scan() {
+        // Run in an isolated single-threaded child so concurrent `concurrent_stress_with_purge_all`
+        // cannot purge the global cache between the 33 MiB scan and `resident_bytes()`.
+        if std::env::var_os("SHANJIE_BC_HARDCAP_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "block_cache::tests::cache_hard_cap_holds_above_32mib_scan",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_BC_HARDCAP_CHILD", "1")
+                .output()
+                .expect("spawn isolated hardcap child");
+            assert!(
+                out.status.success(),
+                "isolated hardcap child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
         let dir = temp_dir("hardcap");
         let path = dir.join("big33m.bin");
         let total = 33usize << 20; // 33 MiB > 32 MiB
