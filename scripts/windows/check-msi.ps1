@@ -1607,6 +1607,52 @@ foreach ($d in 'LicenseAgreementDlg', 'WelcomeEulaDlg', 'InstallDirDlg', 'Browse
     if ($dialogIds -ccontains $d) { Fail 'Dialogs' "has $d" }
 }
 if ($dialogIds -cnotcontains 'FilesInUse') { Fail 'Dialogs' 'has no FilesInUse (the full UI shows error 2803 without it)' }
+else {
+    $fiuList = @(Nodes "//w:Dialog[@Id='FilesInUse']/w:Control[@Id='List']")
+    if ($fiuList.Count -ne 1 -or (Attr $fiuList[0] 'Type') -cne 'ListBox' -or (Attr $fiuList[0] 'Property') -cne 'FileInUseProcess') {
+        Fail 'Dialogs' 'FilesInUse/List must be a ListBox bound to FileInUseProcess'
+    }
+    $fiuText = @(Nodes "//w:Dialog[@Id='FilesInUse']/w:Control[@Id='Text']")
+    if ($fiuText.Count -ne 1) {
+        Fail 'Dialogs' 'FilesInUse has no Text control'
+    } else {
+        $ft = Attr $fiuText[0] 'Text'
+        if (-not $ft) { $ft = $fiuText[0].InnerText }
+        if ($ft -notmatch '忽略' -or $ft -notmatch '兩次') {
+            Fail 'Dialogs' "FilesInUse/Text must explain clicking Ignore twice on upgrade (got '$ft')"
+        }
+    }
+    $fiuEndEvents = @(Nodes '//w:Publish[@Event="EndDialog"]')
+    function Has-FiuEndEvent([string]$ctrlId, [string]$val) {
+        foreach ($p in $fiuEndEvents) {
+            $dlg = Attr $p 'Dialog'; if (-not $dlg -and $p.ParentNode.ParentNode.LocalName -eq 'Dialog') { $dlg = Attr $p.ParentNode.ParentNode 'Id' }
+            $ctl = Attr $p 'Control'; if (-not $ctl -and $p.ParentNode.LocalName -eq 'Control') { $ctl = Attr $p.ParentNode 'Id' }
+            if ($dlg -ceq 'FilesInUse' -and $ctl -ceq $ctrlId -and (Attr $p 'Value') -ceq $val -and $p.InnerText.Trim() -ceq '1') { return $true }
+        }
+        return $false
+    }
+    foreach ($spec in @(
+            @{ Id = 'Ignore'; Val = 'Ignore'; WantDefault = $true;  WantCancel = $false },
+            @{ Id = 'Retry';  Val = 'Retry';  WantDefault = $false; WantCancel = $false },
+            @{ Id = 'Exit';   Val = 'Exit';   WantDefault = $false; WantCancel = $true })) {
+        $btn = @(Nodes "//w:Dialog[@Id='FilesInUse']/w:Control[@Id='$($spec.Id)']")
+        if ($btn.Count -ne 1 -or (Attr $btn[0] 'Type') -cne 'PushButton') {
+            Fail 'Dialogs' "FilesInUse/$($spec.Id) PushButton missing"
+            continue
+        }
+        $isDef = (Attr $btn[0] 'Default') -ceq 'yes'
+        if ($isDef -ne $spec.WantDefault) {
+            Fail 'Dialogs' "FilesInUse/$($spec.Id) Default='$(Attr $btn[0] 'Default')', expected Default=$($spec.WantDefault)"
+        }
+        $isCan = (Attr $btn[0] 'Cancel') -ceq 'yes'
+        if ($isCan -ne $spec.WantCancel) {
+            Fail 'Dialogs' "FilesInUse/$($spec.Id) Cancel='$(Attr $btn[0] 'Cancel')', expected Cancel=$($spec.WantCancel)"
+        }
+        if (-not (Has-FiuEndEvent $spec.Id $spec.Val)) {
+            Fail 'Dialogs' "FilesInUse/$($spec.Id) missing EndDialog='$($spec.Val)' event"
+        }
+    }
+}
 foreach ($c in Nodes '//w:Control') {
     if (@('SelectionTree', 'DirectoryCombo', 'DirectoryList', 'PathEdit', 'ScrollableText') -contains (Attr $c 'Type')) {
         Fail 'Dialogs' "control $(Attr $c.ParentNode 'Id')/$(Attr $c 'Id') is a $(Attr $c 'Type') (feature tree, folder browsing or licence text)"

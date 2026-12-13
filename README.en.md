@@ -82,7 +82,7 @@ Each clip below was recorded unedited (BopoMola v0.9.1) inside a macOS virtual m
 flowchart LR
   K["Keystrokes and cursor context
 (up to 64 chars on same line)"] --> D["Whole-sentence decoder
-(every keystroke, 3.18 ms p95 on M1)
+(every keystroke, 3.17 ms p95 on M1)
 Bigram, trigram, word-class, KN models"]
   D -->|"Top 64 paths"| M["Local selection memory
 (per-context corrections
@@ -99,7 +99,7 @@ Background pass, no unseen words"]
 2. **Background semantic reranking**: On a typing pause or before commit, the ~30.57M-parameter character language model (`SJ-SR-10-31M`) reads up to 62 characters before the cursor and reranks the top 8 candidates without introducing unseen characters.
 3. **Local selection memory**: Corrections made in the candidate window and picks from prediction are saved per context inside the local app sandbox and never leave the device.
 
-On v1.2.0 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 ms** (Chat) / **0.67 ms** (Formal) per-key p50 and **3.18 ms** (Chat) / **3.21 ms** (Formal) per-key p95 latency, **234.5 MiB** (Chat) / **268.5 MiB** (Formal) replay-process peak RSS (`bench.py`, without TinyLM; v1.1.0: `383.2 MiB` / `378.7 MiB`), and **95.7%** (Chat) / **96.4%** (Formal) whole-sentence accuracy. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
+On v1.2.2 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 ms** (Chat) / **0.67 ms** (Formal) per-key p50, **3.17 ms** (Chat) / **3.16 ms** (Formal) per-key p95 latency, **16.41 ms** p50 / **22.84 ms** p95 semantic rerank per row, **229.5 MiB** (Chat) / **263.5 MiB** (Formal) replay-process peak RSS (`bench.py`, without TinyLM; same-run v1.2.0: `233.8 MiB` / `268.1 MiB`), and **95.7%** (Chat) / **96.4%** (Formal) whole-sentence accuracy. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
 
 ### Memory Breakdown (v1.2.0)
 
@@ -191,7 +191,7 @@ More troubleshooting tips (Chinese): [bopomola.dev/faq](https://bopomola.dev/faq
 
 ## Open-Source Projects That Benefit from BopoMola
 
-BopoMola's lexicon, models, and published specifications are open for other Bopomofo input methods to reuse. These projects use or can load BopoMola's lexicon and models, or draw on its published model design and specifications; each is maintained independently by its author:
+BopoMola's lexicon, models, and published specifications are open for other Bopomofo input methods to reuse. These projects use or can load BopoMola's lexicon and models, draw on its published model design and specifications, or collaborate on corpus and evaluation methodology; each is maintained independently by its author:
 
 | Project | Description |
 |---|---|
@@ -199,6 +199,7 @@ BopoMola's lexicon, models, and published specifications are open for other Bopo
 | [vChewing (唯音輸入法)](https://github.com/vChewing/vChewing-macOS) | Does not bundle BopoMola data, but can load a BopoMola dictionary built specifically in vChewing's own dictionary build format (see the next section). |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | Open-source Bopomofo IME whose models, lexicon, and code are trained and written independently of BopoMola; its neural reranker architecture and sizes, binary header naming, Traditional/Simplified guard test sentences, and other designs draw on BopoMola's published specifications. Technical comparison (Chinese): [bopomola.dev/project-key](https://bopomola.dev/project-key) |
 | [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | Community reference fork (archived): prototype adding Traditional Hanyu Pinyin and Simplified output mode on top of BopoMola; since v1.2.0 ships built-in Traditional Hanyu Pinyin, the author has archived the fork and directs users to official BopoMola releases |
+| [ChiaKey](https://github.com/chiakich/ChiaKey) | Open-source Bopomofo IME with an independently built engine, lexicon, and statistical model; collaborated with BopoMola on corpus methodology and evaluation practices for v2.0 |
 
 ## For vChewing Users
 

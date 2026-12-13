@@ -46,7 +46,7 @@
 <main>
 
 <h1>善解輸入法怎麼選字</h1>
-<p class="sub">注音最常見的困擾，是打出了「同音的另一個字」。善解每按一個鍵，就在本機把整句重新解一次；停下來時，再用一個小模型看前文，從前幾名裡挑最通順的一句。這頁寫最新發佈的 v1.2.1 怎麼做、量到多少（核心解碼與模型和 v1.2.0 相同，沿用 v1.2.0 實測數字）。</p>
+<p class="sub">注音最常見的困擾，是打出了「同音的另一個字」。善解每按一個鍵，就在本機把整句重新解一次；停下來時，再用一個小模型看前文，從前幾名裡挑最通順的一句。這頁寫最新發佈的 v1.2.2 怎麼做、量到多少。</p>
 
 <ul class="toc" aria-label="本頁目錄">
   <li><a href="#flow">選字的流程</a></li><li><a href="#models">內附的模型</a></li><li><a href="#measure">實測</a></li><li><a href="#memory">記憶體組成</a></li>
@@ -56,13 +56,13 @@
 <h2 id="flow">選字的流程</h2>
 <div class="layers">
   <div class="layer"><div><h3>整句解碼</h3><p>詞庫列出每一段可能的詞，語言模型依詞與詞的搭配算出整句的分數，產生前 64 名候選；接著你送出過的前文選第一個詞；同一行、游標前最多 64 個字出現過的詞，再打同音詞時比較會選同一個寫法（前文重現）。每個字也看它讀成你打的音的機率，讀音對不上的字比較不會被選上；兩個上聲連在一起、前一個字唸成陽平的三聲變調，照唸的打也收。聊天設定另外參考口語詞頻表，書面設定多看前兩個詞。</p><div class="when">每次按鍵・本機・每鍵 p95 約 3.2 毫秒（AWS EC2 mac2 Apple M1）</div></div></div>
-  <div class="layer"><div><h3>語意校正</h3><p>約 3,057 萬參數的小型字元語言模型（會意）看游標前最多 62 個字的前文，在前 8 名之間重新排序。它不產生新字，只能從候選裡挑；有把握時才換掉第一名。</p><div class="when">停頓或送出前・本機背景・每列 p95 約 25 毫秒（AWS EC2 mac2 Apple M1）</div></div></div>
+  <div class="layer"><div><h3>語意校正</h3><p>約 3,057 萬參數的小型字元語言模型（會意）看游標前最多 62 個字的前文，在前 8 名之間重新排序。它不產生新字，只能從候選裡挑；有把握時才換掉第一名。</p><div class="when">停頓或送出前・本機背景・每列 p95 約 23 毫秒（AWS EC2 mac2 Apple M1）</div></div></div>
   <div class="layer"><div><h3>選字記憶</h3><p>你在候選窗改選的字，依前文分開記住；單字只在前文相同時套用，不會一次改選就污染所有句子。</p><div class="when">你改選時・只留在本機電腦</div></div></div>
 </div>
 <p class="note">前文：輸入法讀取同一行、游標前最多 64 個字。整句解碼的前文重現用到這 64 個字（在終端機裡只用游標前緊接的兩個漢字）；語意校正的小模型讀游標前最後 62 個字元，語意校正開著、前文 32 個字以上時，候選池也會加重和前文同一個寫法的候選。按鍵與設定見<a href="/guide">使用說明</a>。</p>
 
 <h2 id="models">內附的模型</h2>
-<p class="sub">v1.2.1 隨 App 內附七個檔（與 v1.2.0 相同，檔案數和 v0.9.0～v1.1.0 相同；v0.9.0 把會意換成 SJ-SR-10-31M，v1.2.0 把連文換成無損精簡格式的 SJ-CX-3，內容與選字不變），設定的「關於」頁也列出它們。全部在本機執行。</p>
+<p class="sub">v1.2.2 隨 App 內附七個檔（與 v1.2.0 相同，檔案數和 v0.9.0～v1.1.0 相同；v0.9.0 把會意換成 SJ-SR-10-31M，v1.2.0 把連文換成無損精簡格式的 SJ-CX-3，內容與選字不變），設定的「關於」頁也列出它們。全部在本機執行。</p>
 <div class="table">
 <table>
 <thead><tr><th>名稱</th><th>代號</th><th>用途</th></tr></thead>
@@ -81,7 +81,7 @@
 <h2 id="measure">實測</h2>
 <p class="sub">「整句正確」是輸入法實際送出的整句和正解完全相同（「她／他」「臺／台」這類寫法視為相同），錯一個字整句就算錯。都是出貨設定。</p>
 
-<h3>開發與回歸用的集合（v1.2.0，2026-12-12）</h3>
+<h3>開發與回歸用的集合（v1.2.2，2026-12-13）</h3>
 <div class="table">
 <table>
 <thead><tr><th>集合</th><th class="num">句數</th><th class="num">聊天設定</th><th class="num">書面設定</th></tr></thead>
@@ -92,41 +92,41 @@
 </tbody>
 </table>
 </div>
-<p class="note">這些集合在開發時看得到，調整時會受它們影響，所以只用來確認沒有變差；判斷有沒有進步看下面的保留集。v1.1.0 → v1.2.0：三個集合兩種設定逐句相同。v1.0.0 → v1.1.0：開發集聊天與書面各改對 2 句、改壞 0 句；打字測驗逐句相同；錯字回報聊天與書面各改對 2 句、改壞 0 句。v0.9.1 → v1.0.0 與 v0.9.0 → v0.9.1：三個集合兩種設定逐句相同。v0.8.0 → v0.9.0：開發集聊天改對 6 句、改壞 1 句，書面改對 10 句、改壞 1 句；打字測驗逐句相同；錯字回報聊天改對 3、改壞 2，書面改對 5、改壞 1。</p>
+<p class="note">這些集合在開發時看得到，調整時會受它們影響，所以只用來確認沒有變差；判斷有沒有進步看下面的保留集。v1.2.0 → v1.2.2 與 v1.1.0 → v1.2.0：三個集合兩種設定逐句相同。v1.0.0 → v1.1.0：開發集聊天與書面各改對 2 句、改壞 0 句；打字測驗逐句相同；錯字回報聊天與書面各改對 2 句、改壞 0 句。v0.9.1 → v1.0.0 與 v0.9.0 → v0.9.1：三個集合兩種設定逐句相同。v0.8.0 → v0.9.0：開發集聊天改對 6 句、改壞 1 句，書面改對 10 句、改壞 1 句；打字測驗逐句相同；錯字回報聊天改對 3、改壞 2，書面改對 5、改壞 1。</p>
 
 <h3>保留集（發版前量一次）</h3>
 <div class="table">
 <table>
-<thead><tr><th>半邊</th><th class="num">句數</th><th>設定</th><th class="num">v0.5.0</th><th class="num">v0.6.0</th><th class="num">v0.6.1</th><th class="num">v0.7.0</th><th class="num">v0.8.0</th><th class="num">v0.9.0</th><th class="num">v0.9.1</th><th class="num">v1.0.0</th><th class="num">v1.1.0</th><th class="num">v1.2.0</th></tr></thead>
+<thead><tr><th>半邊</th><th class="num">句數</th><th>設定</th><th class="num">v0.5.0</th><th class="num">v0.6.0</th><th class="num">v0.6.1</th><th class="num">v0.7.0</th><th class="num">v0.8.0</th><th class="num">v0.9.0</th><th class="num">v0.9.1</th><th class="num">v1.0.0</th><th class="num">v1.1.0</th><th class="num">v1.2.0</th><th class="num">v1.2.2</th></tr></thead>
 <tbody>
-<tr><td>口語（舊的一份）</td><td class="num">150</td><td>聊天</td><td class="num">76.7%（115）</td><td class="num">82.7%（124）</td><td class="num">82.7%（124）</td><td class="num">84.7%（127）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
-<tr><td>口語（新的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">88.0%（132）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">—</td></tr>
-<tr><td>口語（v1.2.0 起的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
-<tr><td>新聞（舊的一份）</td><td class="num">150</td><td>書面</td><td class="num">83.3%（125）</td><td class="num">85.3%（128）</td><td class="num">85.3%（128）</td><td class="num">84.0%（126）</td><td class="num">84.7%（127）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
-<tr><td>新聞（新的一份）</td><td class="num">150</td><td>書面</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
+<tr><td>口語（舊的一份）</td><td class="num">150</td><td>聊天</td><td class="num">76.7%（115）</td><td class="num">82.7%（124）</td><td class="num">82.7%（124）</td><td class="num">84.7%（127）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>口語（新的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">88.0%（132）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">90.0%（135）</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>口語（v1.2.0 起的一份）</td><td class="num">150</td><td>聊天</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
+<tr><td>新聞（舊的一份）</td><td class="num">150</td><td>書面</td><td class="num">83.3%（125）</td><td class="num">85.3%（128）</td><td class="num">85.3%（128）</td><td class="num">84.0%（126）</td><td class="num">84.7%（127）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>新聞（新的一份）</td><td class="num">150</td><td>書面</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">86.7%（130）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td><td class="num">87.3%（131）</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v1.1.0 → v1.2.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）；口語半邊的前一份在 v1.1.0 用滿 8 次，v1.2.0 起換用新的一份，v1.1.0 在這一份是 131 句，和前一份的 135 句不能互相比。v1.0.0 → v1.1.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
+<p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v1.2.0 → v1.2.2：兩個半邊皆為改對 0 句、改壞 0 句（p 1.0）。v1.1.0 → v1.2.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）；口語半邊的前一份在 v1.1.0 用滿 8 次，v1.2.0 起換用新的一份，v1.1.0 在這一份是 131 句，和前一份的 135 句不能互相比。v1.0.0 → v1.1.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
 
-<h3>速度與記憶體（v1.2.0，2026-12-12，AWS EC2 mac2 Apple M1）</h3>
+<h3>速度與記憶體（v1.2.2，2026-12-13，AWS EC2 mac2 Apple M1）</h3>
 <div class="table">
 <table>
 <thead><tr><th>項目</th><th class="num">聊天設定</th><th class="num">書面設定</th></tr></thead>
 <tbody>
 <tr><td>每個按鍵的處理時間（p50）</td><td class="num">0.67 ms</td><td class="num">0.67 ms</td></tr>
-<tr><td>每個按鍵的處理時間（p95）</td><td class="num">3.18 ms</td><td class="num">3.21 ms</td></tr>
-<tr><td>最長的一鍵</td><td class="num">4.3 ms</td><td class="num">4.3 ms</td></tr>
-<tr><td>引擎載入</td><td class="num">1,766 ms</td><td class="num">1,811 ms</td></tr>
-<tr><td>記憶體（RSS，重播子行程峰值，含唯讀 mmap 頁快取）</td><td class="num">234.5 MiB</td><td class="num">268.5 MiB</td></tr>
-<tr><td>語意校正每列（p50／p95，背景執行）</td><td class="num">19.38／24.94 ms</td><td class="num">—</td></tr>
+<tr><td>每個按鍵的處理時間（p95）</td><td class="num">3.17 ms</td><td class="num">3.16 ms</td></tr>
+<tr><td>最長的一鍵</td><td class="num">4.1 ms</td><td class="num">4.4 ms</td></tr>
+<tr><td>引擎載入</td><td class="num">1,790 ms</td><td class="num">1,834 ms</td></tr>
+<tr><td>記憶體（RSS，重播子行程峰值，含唯讀 mmap 頁快取）</td><td class="num">229.5 MiB</td><td class="num">263.5 MiB</td></tr>
+<tr><td>語意校正每列（p50／p95，背景執行）</td><td class="num">16.41／22.84 ms</td><td class="num">—</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">重播開發集 dev302 共 8,336 個按鍵，不載詞包、沒有前文、不載會意模型（語意校正另於獨立子行程量耗時）；在獨立量測機 AWS EC2 mac2（Apple M1，macOS 26.7.3）和 v1.1.0 同場交錯輪流量，三輪取中位數、記憶體以 <code>ru_maxrss / 2^20</code>（MiB）取三輪最大值（不與舊版在另一台 Mac 上量的數字互比）。同場的 v1.1.0：聊天每鍵 p50 1.18 ms、p95 3.28 ms、最長 11.6 ms、載入 1,795 ms、記憶體 383.2 MiB；書面每鍵 p50 1.25 ms、p95 3.33 ms、最長 12.0 ms、載入 1,792 ms、記憶體 378.7 MiB；語意校正每列 p50／p95 19.47／24.95 ms。速度這一段開始與結束時負載 1.44、1.26，零降頻警告。v1.2.0 的連文模型改用無損精簡格式（選字不變）。語意校正略過把握度高的句子，在背景執行、不算在每個按鍵的時間裡。</p>
+<p class="note">重播開發集 dev302 共 8,336 個按鍵，不載詞包、沒有前文、不載會意模型（語意校正另於獨立子行程量耗時）；在獨立量測機 AWS EC2 mac2（Apple M1，macOS 26.7.3）和 v1.2.0 同場交錯輪流量，三輪取中位數、記憶體以 <code>ru_maxrss / 2^20</code>（MiB）取三輪最大值（不與舊版在另一台 Mac 上量的數字互比）。同場的 v1.2.0：聊天每鍵 p50 0.67 ms、p95 3.18 ms、最長 4.4 ms、載入 1,763 ms、記憶體 233.8 MiB；書面每鍵 p50 0.67 ms、p95 3.20 ms、最長 4.2 ms、載入 1,810 ms、記憶體 268.1 MiB；語意校正每列 p50／p95 19.38／24.86 ms。速度這一段開始與結束時負載 1.42、1.52，零降頻警告。v1.2.2 重用會意工作區緩衝，語意校正每列 p50 縮短 15.3%、p95 縮短 8.1%。語意校正略過把握度高的句子，在背景執行、不算在每個按鍵的時間裡。</p>
 
 <h3 id="memory">記憶體組成比例（為什麼 RSS 比活動監視器看到的大）</h3>
-<p>常見疑問是「活動監視器顯示的記憶體不到 100 MiB，為什麼 RSS 大得多？」——因為 <strong>RSS（Resident Set Size）把作業系統從硬碟直接映射（<code>mmap</code>）進頁快取的唯讀模型與詞庫檔全部算了進去</strong>，而這些唯讀頁全部是 <code>0 KB dirty</code>，系統記憶體吃緊時作業系統會零成本直接回收，<strong>不計入 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）</strong>。上表的 234.5 MiB／268.5 MiB 是未載會意的重播子行程峰值 RSS；下圖與下表則是另行載入預設 4 詞包與會意、以聊天設定打完後同一行程的 <code>vmmap</code> 逐檔拆解（引擎常駐合計 <code>262.0 MiB</code>，不含 macOS 系統共用程式庫）。</p>
+<p>常見疑問是「活動監視器顯示的記憶體不到 100 MiB，為什麼 RSS 大得多？」——因為 <strong>RSS（Resident Set Size）把作業系統從硬碟直接映射（<code>mmap</code>）進頁快取的唯讀模型與詞庫檔全部算了進去</strong>，而這些唯讀頁全部是 <code>0 KB dirty</code>，系統記憶體吃緊時作業系統會零成本直接回收，<strong>不計入 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）</strong>。上表的 229.5 MiB／263.5 MiB 是未載會意的重播子行程峰值 RSS；下圖與下表則是 v1.2.0 另行載入預設 4 詞包與會意、以聊天設定打完後同一行程的 <code>vmmap</code> 逐檔拆解（引擎常駐合計 <code>262.0 MiB</code>，不含 macOS 系統共用程式庫）。</p>
 
 <figure class="mem-chart-card" aria-label="善解 v1.2.0 引擎記憶體組成比例圖">
   <div class="mem-bar-group">

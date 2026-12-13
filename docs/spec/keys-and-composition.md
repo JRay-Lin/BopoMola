@@ -60,7 +60,8 @@
 - 殼（`KeyMap`）只讀實體鍵碼和修飾旗標，不讀 `event.characters`：鍵碼對到 ANSI 排列的不按 Shift 的字元，所以鍵盤配置和死鍵不會改變核心收到的東西。唯一的例外是單按 Shift 切成英數狀態時（§9.2）：組字區有字時，可印字元改送 `event.characters` 的字元；帶 Option 的鍵改用只套 Shift 的字元（`event.characters(byApplyingModifiers:)`；組字區空時由殼直接送出）。中文模式下帶 Option 的鍵照一般的表：`ch` 是鍵位不按 Shift 的字元，修飾旗標照實帶 Shift 與 Option（Option+Shift+; 是 `;` 加 bit0、bit2），由核心的規則 1o 查表。
 - 特殊鍵：Return（36）與數字鍵盤 Enter（76）都是 Enter；空白、Backspace（51）、Forward Delete（117）、Esc、四個方向鍵、Home、End、Tab。
 - Page Up（116）、Page Down（121）不在一般的表裡；殼只在最後一次輸出的 `candidate_vertical` 為 1（直排候選窗開著）而且沒有任何修飾鍵（含 Caps Lock）時，才送成 kind 14、15。
-- 兩張表都沒有的鍵（數字鍵盤的數字、功能鍵等）不進核心：組字中時殼先送出組字區（`reset` 模式 0），再讓這個鍵直通。
+- 右方數字鍵盤字元鍵（`KEYPAD`，kind 16，允許字元 `'0'`–`'9'`、`.`、`+`、`-`、`*`、`/`、`=`；見 §4.1.3）：由 `KeyMap.keypadChars`（16 個 `kVK_ANSI_Keypad*` 鍵碼）對到 `kind = 16`，並在英文組字狀態下優先於 `asciiKey` 翻譯，保留修飾旗標；小鍵盤 Enter（76）仍維持 `ENTER`（kind 3）。
+- 兩張表都沒有的鍵（功能鍵等，如 `kVK_F1`；不含右方數字鍵盤字元鍵）不進核心：組字中時殼先送出組字區（`reset` 模式 0），再讓這個鍵直通。
 - 修飾旗標：bit0 Shift、bit1 Control、bit2 Option、bit3 Command、bit4 Caps Lock。
 - 驗證：`KeyMapTests`（見 `docs/spec/macos-shell.md`）。
 
@@ -81,17 +82,18 @@
 - 互動規則（`dispatch_flypy`）：
   - **分號 `';'` 路由**：閒置時一律送出全形 `；`；組字中僅在 `is_char && m == 0 && raw_buf.len() % 2 == 1 && raw_buf.len() < max_keys` 且目前方案 `accepts_semicolon_after(prev)` 為真時（如微軟 `b;`）將 `';'` 納入音節第二鍵；其餘情形（國標 `b;`、微軟 `f;`、偶數位置 `ni;`、`Shift+;`、`Ctrl+;`）皆不進入音節緩衝而照標點或直通規則處理。
   - **空白鍵**：選擇目前反白候選（已消耗完所有按鍵則直接送出並寫入學習記憶；僅部分消耗則鎖定為已確認前綴，對剩餘按鍵繼續組字；沒有候選時，若已有已確認前綴且未確認緩衝為空則送出已確認前綴並寫入學習記憶，否則吃掉）。
-  - **數字鍵 `1`–`9`**（組字中、無修飾鍵）：選取目前可見頁對應項目（支援展開網格；超出現有頁範圍則吃掉）。組字區空時 `1`–`9`、`0` 直接直通。
+  - **數字鍵 `1`–`9` 與右方數字鍵盤（`KeyKind::Keypad = 16`）**：組字區空（`flypy.is_empty()`）或帶規則 1 修飾鍵（Option、Command、Caps Lock、Control）時，數字鍵盤一律直通（`handled = 0`）。組字中（`!flypy.is_empty()`）：無修飾鍵的 `1`–`9`（主鍵列與數字鍵盤皆同）選取目前可見頁對應項目（支援展開網格；超出現有頁範圍則吃掉）；其餘無修飾鍵數字鍵盤鍵（`0`、`.`、`+`、`-`、`*`、`/`、`=`）**絕不觸發** `flypy_punct` 全形標點（`flypy_punct` 僅接受 `KeyKind::Char`），而是將目前最佳中文顯示（`shown().0`）與字面字元 `p`（按鍵習慣 2 開著全形狀態 `fw()` 時為全形 `full_ascii(ch)`，否則為半形 ASCII）依序原子送出並寫入學習記憶、清空組字區（`handled = 1`）；帶 `Shift` 的數字鍵盤鍵在組字中吃掉不動（`handled = 1`）。組字區空時主鍵列 `1`–`9`、`0` 同樣直接直通。
   - **翻頁與導覽**：組字中無修飾鍵的 `-`／`=` 與直排下的 `PageUp`／`PageDown` 向前／後翻頁（組字區空時 `-` 與 `=` 直接直通）；`↑`／`↓`／`←`／`→`／`Tab` 移動選取（含直／橫排展開）。
-  - **`Enter`／`Shift+Enter`**：將目前原始 ASCII 鍵序列（已確認前綴原鍵 ＋ 未確認緩衝）直接送出，**不寫入中文學習**；`Shift+Enter` 送出後回傳 `handled = 0` 將按鍵交還 App。
+  - **`Enter`／`Shift+Enter`**：僅在英數狀態開啟（`set_ascii(1)`）且無未完成按鍵緩衝時，送出已確認組字（並寫入中文學習）；其餘情況一律將目前原始 ASCII 鍵序列（已確認前綴原鍵 ＋ 未確認緩衝）直接送出，**不寫入中文學習**（小鶴雙拼的中文與中英混打組字請以 **`Space`** 送出）。`Shift+Enter` 送出後回傳 `handled = 0` 將按鍵交還 App。
   - **`Esc`**：清空整段組字（含已確認前綴）與候選窗；**`Backspace`**：刪除未確認緩衝最後一鍵，緩衝已空時將最後一段已確認前綴還原為其原始按鍵繼續編輯；**`Cmd+Backspace`**：遺忘目前反白之學習／詞庫／補全候選。
   - **標點符號**：組字區空時立即送出標點；組字中先送出目前組字區內容（並學習已確認前綴），再接上該標點。按鍵習慣 `0` 支援 `, . ; /`（`， 。 ； ／`）、`Shift+`（`SHIFT_PUNCT`／`SHIFT_PUNCT_1`）、單按 `` ` [ ] \ ' ``（`PLAIN_PUNCT`／`PLAIN_PUNCT_1`）、`Ctrl+\`（`、`）與 `half_punct_of`（不含 bit 22 `=`）；按鍵習慣 `1` 支援 `, . ; /`、`Ctrl+, . ; ' [ ]`（`MS_CTRL_PUNCT`）與 `Ctrl+Shift+1 / ; [ ]`（`MS_CTRL_SHIFT_PUNCT`），其餘 `MS_PLAIN_PUNCT` 與 `Shift+<symbol>` 於空區直通、組字中於送出中文後補接該半形 ASCII。`set_ctrl_punct` 開著時，按鍵習慣 `0` 也套用 `MS_CTRL_PUNCT` 與 `MS_CTRL_SHIFT_PUNCT` 這 11 個鍵，結果與按鍵習慣 `1` 相同（§4.1.1）。
-  - **功能邊界**：僅套用 `FUZZY_SOUND`（位元 `0..=3` 四對模糊音），自動忽略 `FUZZY_ADJACENT`（bit 4）與 `FUZZY_ONE_SYM`（bit 5）；中英混打、數字層與可省略韻母在 `Layout::Flypy` 不生效；`set_ascii` 在 `Layout::Flypy` 有兩個作用：規則 1m 的 11 個鍵在 ASCII 狀態下直通（按鍵習慣 `1` 與 `set_ctrl_punct` 皆同），按鍵習慣 `0` 的 `Shift+<symbol>` 與單按 `` ` [ ] \ ' `` 在 ASCII 狀態下不套用 `half_punct_of`（照全形表）。
-- 驗證：`core/src/flypy/mod.rs` 單元測試（微軟／國標 414 音節完備性、分號 `FirstKeyBodies`、PikeVM 對抗型 ReDoS），`core/tests/engine_flypy.rs`（涵蓋微軟／國標與 `';'` 正負向路由、四格式逐筆等價性、完整安全矩陣、64 音節＋`FUZZY_SOUND` 偶／奇鍵 `< 50 ms` DoS 防護、雙引擎 `Shared` 隔離與 `RerankJob`/`PredJob` 作廢、10,240 次跨四格式突變 fuzz），`core/src/lm.rs` 與 `core/src/engine.rs` 單元測試，`core/src/ffi.rs`（`flypy_through_the_c_abi`、`shuangpin_r2_zero_leak_through_c_abi`）與 `core/tests/c/abi_smoke.c`（`run_shuangpin_scheme`，編號 1401–1422）。
+  - **功能邊界與組字內中英混打**：僅套用 `FUZZY_SOUND`（位元 `0..=3` 四對模糊音），自動忽略 `FUZZY_ADJACENT`（bit 4）與 `FUZZY_ONE_SYM`（bit 5）；數字層（`digits.tsv`）、可省略韻母與注音四項英文子開關（`set_english_raw_preedit`／`set_english_overwrite`／`set_english_key_order`／`set_english_reversal_guard`）在 `Layout::Flypy` 不生效。`set_english(1)` 下支援：(1) `Shift+<字母>` 開啟組字內英文段（含 `data/english-extra.txt`／`data/lexicon/names-english.txt` 正式寫法、英文段開著時的被動混合詞／補全預測列、`Tab`／`Shift+Tab`／`↓` 進入後支援 `Space`／`Enter`／`1`–`9` 選取與 `^en:` 學習／`⌘⌫` 遺忘、`Backspace` 重開英文 token、輸入「`1–16` 個大寫字母＋合法雙拼尾段」如 `CPvi` 時於預測列列出混合詞且對 ≥ 2 個大寫字母之非已知英文詞直接按 `Space` 亦切分為混合詞 `CP值`，`Space` 結束並留在組字中；非 `set_ascii(1)` 下第一下 `Space` 結束英文段、無未確認緩衝與候選窗時第二下 `Space` 直接送出組字區，若需於組字中插入半形空白單位則於 `set_ascii(1)` 下操作）；(2) `mixed-words.tsv` 中英混合詞於英文 token（或 TinyLM 前文）後的無聲調解碼（含／不含語言模型皆適用）及前綴大小寫同步／還原；(3) 出現 `FlySeg::Raw` 或完整原始按鍵命中 `english.tsv`／正式寫法表時列出原始按鍵英文候選（含語言模型對合法雙拼英文詞如 `push`／`macos`／`linux` 與中文路徑之評分提升、合法中文前綴後接原始英文尾段如 `dkgithub`／`dkrust`／`dkgith` 之合併候選與補全，及 `Enter` 仍送出原始小寫 ASCII 且不寫入中文學習）。另透過 `ascii_on()`（`Layout::Flypy` 不受 `abbreviation` 限制）支援 `set_ascii(1)`／`set_ascii(0)` 在保留進行中組字下切換英數狀態（ASCII 狀態下規則 1m 的 11 個鍵直通，按鍵習慣 `1` 與 `set_ctrl_punct` 皆同；按鍵習慣 `0` 帶 `MOD_SHIFT` 的標點鍵不套用 `half_punct_of`，而無修飾鍵可印 ASCII 則由 ASCII 分支吸收）。
+- 驗證：`core/src/flypy/mod.rs` 單元測試（微軟／國標 414 音節完備性、分號 `FirstKeyBodies`、PikeVM 對抗型 ReDoS）、`core/src/mixed.rs`（`match_toneless_matches_case_insensitively_and_dedups_tones`、`match_flypy_raw_matches_and_dedups`）、`core/tests/engine_flypy.rs`（涵蓋微軟／國標與 `';'` 正負向路由、四格式逐筆等價性、完整安全矩陣、64 音節＋`FUZZY_SOUND` 偶／奇鍵 `< 50 ms` DoS 防護、雙引擎 `Shared` 隔離與 `RerankJob`/`PredJob` 作廢、10,240 次跨四格式突變 fuzz，以及 `Shift` 英文段／預測列／`set_ascii`／`mixed-words.tsv` 中英混合詞／原始按鍵英文候選與補全），`core/src/lm.rs` 與 `core/src/engine.rs` 單元測試，`core/src/ffi.rs`（`flypy_through_the_c_abi`、`shuangpin_r2_zero_leak_through_c_abi`）與 `core/tests/c/abi_smoke.c`（`run_shuangpin_scheme`，編號 1401–1422）。
 
 ### 2.4 漢語拼音（Pinyin，`layout = 3`）
 
 - 透過 `Layout::Pinyin`（C ABI `layout = 3`）提供無聲調連續漢語拼音前端（`core/src/pattern.rs`、`core/src/pinyin/`、`core/src/engine/pinyin_mode.rs`，改作自 Alston Hsiao `alstonhsiao/BopoMola-pinyin`，Apache-2.0），支援整句連打、簡拼、內建容錯、未完成尾音節、`'` 音節分隔與非同步 TinyLM 語意重排，並與 `Layout::Flypy` 共用 Mac／微軟雙套標點與 Windows IMM32 `may_eat` 規則；完整規格見 `docs/spec/pinyin.md`。
+- **右方數字鍵盤（`KeyKind::Keypad = 16`）**：空區（`pinyin_empty_key`）或組字中帶規則 1 修飾鍵（Option、Command、Caps Lock、Control）時一律直通（`handled = 0`）。組字中（`pinyin_composing_key`）：`set_ascii(1)` 開著且無修飾鍵時將原始拼音字母（`pinyin_raw_text`）加該字面字元原子送出並學習、`handled = 1`（避免 Windows IMM32 `may_eat` 宣稱吃鍵後被吞掉）；非 ASCII 狀態且無修飾鍵時，`'1'`–`'9'` 於候選清單非空時選取目前頁對應項（超範圍吃掉），若候選清單為空或鍵為 `0`、`.`、`+`、`-`、`*`、`/`、`=` 則將目前最佳中文結果（`pinyin_best_text`）與字面字元 `p`（習慣 2 開著全形時為 `full_ascii(ch)`，否則為半形）原子送出並學習（`handled = 1`）；組字中帶 `Shift` 的數字鍵盤鍵吃掉不動（`handled = 1`）。
 
 ## 3. 拼音節
 
@@ -128,15 +130,15 @@
 
 判斷順序（`dispatch_key`）：
 
-1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）。
+1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）；符號選單開著時（`key_scheme == 2`、`cands.sym != 0`）緊接在後處理，只收無修飾鍵視窗鍵（含 `CHAR` 與 `KEYPAD` `'1'`–`'9'`），其餘鍵（含數字鍵盤 `'0'`、運算子與修飾鍵）一律吃掉不動（§4.1.2、§4.1.3）。
 2. 預測列已進入時的 ⌘⌫（規則 0）；候選窗開著時的 ⌘⌫（遺忘選取的詞，見 `docs/spec/learning.md`；規則 0a）。這兩條在規則 1 之前，否則 ⌘ 會被直通。
 3. 規則 1o（Option 加主鍵區的鍵：全形字元），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
-4. 單按 Shift 切換的英數狀態（§9.3）。
-5. 已進入的預測列（規則 1a–1e）。
-6. 數字串、英文段（`docs/spec/english-mixed.md`）。
+4. 單按 Shift 切換的英數狀態（§9.3；`KEYPAD` 見 §4.1.3 第 3 步）。
+5. 已進入的預測列（規則 1a–1e；`KEYPAD` 見 §4.1.3 第 4 步）。
+6. 數字串、英文段（`docs/spec/english-mixed.md`；緊接在取出被動預測列 `old` 與檢查 `Tab` 之後先執行 `Shift+Keypad` 守衛，再處理無修飾鍵 `KEYPAD` 的 `drun`/`run`，見 §4.1.3 第 5–6 步）。
 7. 按鍵習慣 1（`key_scheme == 1`）走規則 2m（全部 21 個 `Shift+<symbol>` 與 6 個單按非注音／非聲調符號鍵出半形 ASCII，不經 `half_punct_of`、`punct_layout` 與 Mac 規則 2）；按鍵習慣 0（`key_scheme == 0`）先檢查半形符號覆寫 `half_punct_of`（§8.1：`half_punct_mask != 0`、非 `ascii`、沒有 Option／Control／Command／Caps Lock、且該鍵在目前排列不是注音鍵也不是聲調鍵時生效，與 `english`、`abbr` 無關；倚天排列的 `'`＝`ㄘ`、`=`＝`ㄦ` 維持注音；規則 1o 永遠排在第 3 步先執行，仍出全形），再走規則 2（`Ctrl+\`／`punct_of` 標點）。
 8. Shift＋字母開英文段。
-9. 候選窗開著（規則 3–8），數字列的起頭。
+9. 候選窗開著（規則 3–8；`KEYPAD` 見 §4.1.3 第 8 步），數字列的起頭。
 10. 有未完成音節（規則 9–13）、沒有未完成音節（規則 14–22）。
 
 由上往下，第一條符合的生效。「注音鍵」「聲調鍵」只指沒按 Shift 的鍵。
@@ -274,6 +276,33 @@
 
 5. **組字區上限**：和習慣 0 相同，128 個單位（§5.2）。
 6. **驗證**：`core/tests/engine_scheme2.rs`（符號選單兩層、Esc、滑鼠選、被吃掉的狀態、檔案缺席；全形狀態在中文與 ASCII 兩種模式；標點排列 2 的 26 個鍵與 ↓ 清單、19 個標點的鍵與 ↓ 位置；從習慣 1 開著 `` ` `` 前導切到習慣 2 再送鍵不當機；習慣 0、1 不開選單）、`core/src/engine.rs` 的 `chewing_rows_tests`（55 列）、`core/src/symbols.rs`（載入邊界與出貨的檔）、`core/src/ffi.rs` 的 `scheme_2_through_the_c_abi`、`core/tests/c/abi_smoke.c`、`linux/engine/e2e/e2e.sh`（IBus 的 19 個標點、選單、全形空白）。
+
+### 4.1.3 右方數字鍵盤（`KeyKind::Keypad = 16`）
+
+右方數字鍵盤的 16 個字元鍵（`'0'`–`'9'`、`.`、`+`、`-`、`*`、`/`、`=`）由各平台殼以 `KeyKind::Keypad`（`kind = 16`）送入核心（數字鍵盤 Enter 仍對應 `KeyKind::Enter = 3`）；雙拼與漢語拼音排列見 §2.3 與 §2.4，標準與倚天排列在 `dispatch_key` 的精確執行順序如下：
+
+1. **符號選單（`key_scheme == 2`、`cands.sym != 0`）**：無修飾鍵的 `'1'`–`'9'` 選取選單第 1–9 項（與主鍵列 `1`–`9` 相同）；其餘 `KEYPAD` 鍵（`'0'`、`.`、`+`、`-`、`*`、`/`、`=`、`MOD_SHIFT`）被符號選單吃掉不動（`mark_noop`、`handled = 1`）。
+2. **規則 1（修飾鍵直通）**：帶 `MOD_OPTION`、`MOD_COMMAND`、`MOD_CAPSLOCK` 或 `MOD_CONTROL` 的 `KEYPAD` 鍵一律直通（`handled = 0`、`commit` 空），不走規則 1o（Option 表只對應主鍵區 `KeyKind::Char`）。
+3. **ASCII 狀態（`self.ascii && self.ascii_on()`，標準排列且可省略韻母關）**：
+   - **組字區非空且無修飾鍵（`m == 0`）**：關掉候選窗與預測列；若沒有開著的英文段則把 `typed` 移入 `run` 並清掉未完成音節；開著習慣 2 全形（`fw()`）或鍵為 `+`、`*`、`=` 時先以 `end_run()` 結算開著的英文段，再以 `p = full_ascii(ch)`（`fw()`）或半形 `ch` 插入 `_punct_<p>` 標點單位並把結算輸出接在 `commit` 前頭；否則（未開全形且為 `0`–`9`、`.`、`/`、`-`）推入英文段 `run_push`（達 32 字元上限先結算，且在段開頭或滿段時若游標在組字中間則重算）。
+   - **組字區空且無修飾鍵**：不進 ASCII 分支，落到下方直通。
+   - **`MOD_SHIFT`**：候選窗開著或組字區非空時吃掉不動（`mark_noop`、`handled = 1`）；組字區空且無窗時直接直通（`handled = 0`）。
+4. **已進入的預測列（`pred_sel`）**：
+   - 無修飾鍵 `'1'`–`'9'` 選取預測列第 1–9 項（超出列長吃掉不動，與主鍵列相同）。
+   - 其餘 `KEYPAD` 鍵（`'0'`、`.`、`+`、`-`、`*`、`/`、`=` 或 `MOD_SHIFT`）退出預測列（`pred_sel = None`）：若此時組字區為空（送出後的零單位預測列），清掉預測列並回 `handled = 1`（確保 Windows IMM32 在 `may_eat(window=true)` 宣稱吃鍵後不吞鍵）；若組字區非空則先補算欠著的列再往下走（`MOD_SHIFT` 到本節第 5 步保留被動預測列，無修飾鍵 `'0'` 與符號鍵照下方規則插入）。
+5. **`MOD_SHIFT` 守衛**（緊接在取出被動預測列 `old` 與檢查 `Tab` 之後、`drun`/`run` 之前）：
+   - 若 `KEYPAD` 仍帶修飾鍵（到此只剩 `MOD_SHIFT`）：候選窗開著或組字區非空時呼叫 `nothing(old)` 保留被動預測列並回 `handled = 1`（不結算 `drun`、不結束 `run`）；否則（空組字、無窗）回直通（`handled = 0`）並丟棄取出的過期 `old`。
+6. **開著的數字串 `drun` 或英文段 `run`（無修飾鍵）**：
+   - **`drun` 開著**：先呼叫 `digit_end(true)` 把已顯示數字結算成單位（僅顯示未完成注音尾段的 `drun_is_s1()` 不轉成 `'2'`），再算 `p = full_ascii(ch)`（`fw()`）或 `ch`。若 `!syls.is_empty() || !sent.is_empty()`，呼叫 `insert_punct(p)` 清掉未完成尾段並於底線游標處插入 `_punct_<p>`（把 `sent` 接在 `commit` 前頭，保留 128／31 單位溢位送出）；否則（`syls` 空且 `sent` 空，即純 `drun_is_s1()` 狀態）清掉未完成音節與前文，回 `handled = 1` 並直接送出 `p`（組字區清空）。
+   - **英文段 `run` 開著**：若鍵為 `0`–`9`、`.`、`/`、`-` 且 `!fw()`，推入英文段 `run_push`（標 `pred_dirty = true`，滿段且游標在組字中間時重算）；若為 `+`、`*`、`=` 或 `fw()`，先 `end_run()` 結算為 token，再以 `insert_punct(p)` 插入 `_punct_<p>` 並把 `sent` 接在 `commit` 前頭。
+7. **反引號前導模式（`key_scheme == 1`、`backtick_leader`）**：吃掉不動（`nothing(old)`、`handled = 1`），維持前導開啟（零 IMM32 吞鍵）。
+8. **候選窗開著與其餘狀態（無修飾鍵）**：
+   - **候選窗開著**：`'1'`–`'9'` 選取該頁／可見列第 1–9 項（與主鍵列 `1`–`9` 完全相同，超出範圍吃掉）；`'0'` 與符號鍵（`.`、`+`、`-`、`*`、`/`、`=`）在習慣 1 開啟的窗（`cands.ms == true`，不論直排或橫排）吃掉不動（`mark_noop`、`handled = 1`），在習慣 0／2 開啟的窗（`!cands.ms`）關窗並落到下方字面插入。
+   - **沒有開窗（含習慣 0／2 關窗落下來）**：令 `p = full_ascii(ch)`（習慣 2 開著全形時）或半形 `ch`：
+     - 組字區有已完成單位（`!syls.is_empty()`）：`insert_punct(p)` 清掉未完成音節，將字面標點單位 `_punct_<p>` 插入組字底線內的游標處（適用習慣 0／2 的 128 單位上限與習慣 1 的 31 單位前段送出）。
+     - 僅有未完成音節（`pend` 或 `pend_prev` 非空、`syls` 空）：丟掉所有未完成音節與前文，直接送出 `p`（`commit = p`、`handled = 1`、組字區清空）。
+     - 組字區全空：清前文並直通（`handled = 0`、`commit` 空）。
+- **驗證**：`core/tests/engine_keypad.rs`（涵蓋標準／倚天／雙拼／漢語拼音、按鍵習慣 0／1／2 與全形狀態、空區與規則 1 直通、候選窗與預測列（含空組字預測列與 `Shift+Keypad` 保留被動列）、底線內與句中插入、未完成注音丟棄送出、`drun`／`drun_is_s1()`／`run`／`backtick_leader`、`set_ascii(1)`，以及雙拼／漢語拼音原子依序送出）。
 
 ### 4.2 規則表之外的狀態
 
@@ -613,18 +642,18 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 - 英數狀態每個 App（`client.bundleIdentifier`）各自一個布林，存在殼的記憶體裡（輸入法程序重開就回到中文；新 App 預設中文）。殼在 `activate`、組字擁有者改變、切換、設定關閉時把這個 App 的狀態交給核心（`set_ascii`）。
 - **一個控制器只動它自己這個 App**：`Session` 另存 `knownBundle`，最近一次讀到的非空 bundle ID（`activate`、換 owner、切換這三處讀到非空就更新，讀到 nil 或空字串不覆蓋；設定關著時也照樣記）。英數狀態用的 App 鍵在讀到 nil 或空字串時改用 `knownBundle`；`knownBundle` 也是 nil（從來沒讀到過）才用共用的 `""`。這個後備只用在英數狀態的鍵：`applyProfile` 的 bundle、`bundle` 欄位與瀏覽器首音節規則、學習閘門與前文、選單的暫停學習與「這個 App 用聊天設定」，nil 一律照舊。
 - **組字區是空的、英數模式**：按鍵直通給 App（`handle` 回 false，不經核心），包括標點與空白。例外是帶 Option 的鍵（下一條），以及「中英文之間自動加空格」開著時，漢字後面的第一個英數字由殼補一個空白送出（`docs/spec/english-mixed.md` §9「英數狀態」；終端機與有 Vim 模式的編輯器除外）。
-- **英數模式下帶 Option 的鍵**（Option 或 Option+Shift，沒有 Command、Control、Caps Lock，鍵是 `KeyMap` 的字元鍵，也就是規則 1o 的那些鍵）：Option 沒有效果，出的是那個鍵不帶 Option 的字元，照蘋果注音的半形英文模式（實測 Option 加 `; , . / a` 出 `; , . / a`，再加 Shift 出 `: < > ? A`，直接送出、之後的 Return 照常換行；其他鍵照同一個規律，沒有量）。字元用 `event.characters(byApplyingModifiers:)` 取，修飾鍵只給事件的 Shift（照目前鍵盤配置、保留 Shift、去掉 Option；美式配置下 Option+Shift+; 是 `:`）；不用 `event.charactersIgnoringModifiers`：實測（虛擬機、HID 層的按鍵事件）Option 與 Shift 同時按著時它連 Shift 也沒有套用（Option+Shift+; 是 `;`）。取到的不是一個 ASCII `0x21`–`0x7E` 的字元時照原本的規則。組字區空：殼自己用 `insertText` 送出那個字元並吃掉這一鍵（`handle` 回 true），不經核心。組字區有字、核心的 ASCII 狀態可用（§9.3：標準排列、可省略韻母關；殼的 `asciiOn`）：和下一條一樣送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`。組字區有字、ASCII 狀態不可用（`asciiOn` 為 false；只有設定或 App 在組字中途改變時才到得了）：殼吃掉這一鍵，不出字、組字區不變（沒有量過，蘋果注音沒有對應的狀態）。帶 Option 的其他鍵（方向鍵、Backspace、空白、Enter 等）與再加 Command、Control、Caps Lock 的組合照舊。
-- **組字區有字、英數模式**：殼照常把鍵送進核心，但可印字元的鍵（`event.characters` 是一個 ASCII `0x21`–`0x7E` 的字元，沒有 Control、Option、Command、Caps Lock；帶 Option 的見上一條）送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`；字元照目前鍵盤配置從 `event.characters` 取（Shift＋`1` 是 `!`），不是鍵帽。空白鍵、Enter、Backspace、Esc、方向鍵照組字區的規則。核心的 ASCII 狀態不可用時（`asciiOn` 為 false：倚天排列、可省略韻母）不送 ASCII 字元。中英混打關不關不影響這一條。
-- **切到英數時組字區有字**：核心的 ASCII 狀態可用時（標準排列、可省略韻母關，不看中英混打）組字區留著，不送出；之後打的英文留在同一個組字區，再單按 Shift 回中文繼續打，按 Enter 才整串送出。未完成音節在中英混打開著時變成英文段的開頭，關著時丟掉（§9.3）。ASCII 狀態不可用時（倚天排列、可省略韻母開著），殼先送出組字區再進英數模式，用 `reset` 模式 2（§7.2）：未完成音節丟掉、不送進文件，只有未完成音節時什麼都不送。
+- **英數模式下帶 Option 的鍵**（Option 或 Option+Shift，沒有 Command、Control、Caps Lock，鍵是 `KeyMap` 的字元鍵，也就是規則 1o 的那些鍵）：Option 沒有效果，出的是那個鍵不帶 Option 的字元，照蘋果注音的半形英文模式（實測 Option 加 `; , . / a` 出 `; , . / a`，再加 Shift 出 `: < > ? A`，直接送出、之後的 Return 照常換行；其他鍵照同一個規律，沒有量）。字元用 `event.characters(byApplyingModifiers:)` 取，修飾鍵只給事件的 Shift（照目前鍵盤配置、保留 Shift、去掉 Option；美式配置下 Option+Shift+; 是 `:`）；不用 `event.charactersIgnoringModifiers`：實測（虛擬機、HID 層的按鍵事件）Option 與 Shift 同時按著時它連 Shift 也沒有套用（Option+Shift+; 是 `;`）。取到的不是一個 ASCII `0x21`–`0x7E` 的字元時照原本的規則。組字區空：殼自己用 `insertText` 送出那個字元並吃掉這一鍵（`handle` 回 true），不經核心。組字區有字、核心的 ASCII 狀態可用（§9.3：標準排列且可省略韻母關，或小鶴雙拼；殼的 `asciiOn`）：和下一條一樣送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`。組字區有字、ASCII 狀態不可用（`asciiOn` 為 false；只有設定或 App 在組字中途改變時才到得了）：殼吃掉這一鍵，不出字、組字區不變（沒有量過，蘋果注音沒有對應的狀態）。帶 Option 的其他鍵（方向鍵、Backspace、空白、Enter 等）與再加 Command、Control、Caps Lock 的組合照舊。
+- **組字區有字、英數模式**：殼照常把鍵送進核心，但可印字元的鍵（`event.characters` 是一個 ASCII `0x21`–`0x7E` 的字元，沒有 Control、Option、Command、Caps Lock；帶 Option 的見上一條）送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`；字元照目前鍵盤配置從 `event.characters` 取（Shift＋`1` 是 `!`），不是鍵帽。空白鍵、Enter、Backspace、Esc、方向鍵照組字區的規則。核心的 ASCII 狀態不可用時（`asciiOn` 為 false：倚天排列、漢語拼音或標準可省略韻母）不送 ASCII 字元。中英混打關不關不影響這一條。
+- **切到英數時組字區有字**：核心的 ASCII 狀態可用時（標準排列且可省略韻母關，或小鶴雙拼 `Layout::Flypy`，不看中英混打）組字區留著，不送出；之後打的英文留在同一個組字區，再單按 Shift 回中文繼續打（標準排列按 Enter 整串送出；小鶴雙拼於回中文後以 `Space` 確認並送出混打組字，`Enter` 僅在英數狀態仍開著且無未完成鍵時送出已確認組字，否則送出原始鍵）。標準排列下未完成音節在中英混打開著時變成英文段的開頭，關著時丟掉（§9.3）；小鶴雙拼先確認已解碼中文前綴，尾端未完成按鍵於中英混打開著時移入英文段、關著時丟掉。ASCII 狀態不可用時（倚天排列、漢語拼音、標準可省略韻母開著），殼先送出組字區再進英數模式，用 `reset` 模式 2（§7.2）：未完成音節丟掉、不送進文件，只有未完成音節時什麼都不送。
 - 回中文：再單按 Shift。Caps Lock 燈亮時單按 Shift 不切換；英數模式不改變 Caps Lock 鍵的行為（規則 1 直通）。安全輸入（密碼欄）時殼不送鍵給核心，英數模式不改變這一點。
 - 驗證：`ShiftToggleSessionTests`（`testTapSwitchesAndShowsTheHintAtTheInsertionPoint`、`testEnglishWithNothingComposedPassesEveryKeyThrough`、`testComposedTextIsKeptAndTheNextCharactersAreEnglish`、`testShiftOneIsTheCharacterTheKeyboardMadeNotTheKeycap`、`testEachAppRemembersItsOwnState`、`testANilBundleReadToggleUsesTheKnownApp`、`testAnEmptyBundleReadToggleUsesTheKnownApp`、`testSessionsActivatedWithTheToggleOffStillKnowTheirApp`、`testAClientThatNeverReadABundleIDSharesTheEmptyEntry`、`testWithoutAShadowTheCompositionIsSentFirst`、`testWithMixingOffTheCompositionIsKept`、`testWithMixingOffTheUnfinishedSyllableIsDropped`、`testTheCompositionSentFirstLeavesOutTheUnfinishedSyllable`、`testOptionInEnglishWithMixingOffSendsTheCharacterToTheCore`、`testSettingOffStopsTheTapAndClearsEveryApp`、`testAsciiKeysAreNotSentWithoutAShadow`、`testARightShiftTapSwitchesToo`、`testOptionInEnglishWithNothingComposedTypesTheKeyWithoutOption`、`testOptionInEnglishWithACompositionSendsTheCharacterToTheCore`、`testOptionInEnglishWithoutAShadowIsEatenAndChangesNothing`、`testOptionInChineseComposesTheFullWidthCharacter`）。
 
 ### 9.3 核心的 ASCII 狀態（`set_ascii`）
 
 - `shanjie_engine_set_ascii(on)`（預設 0）是殼依 App 交給核心的狀態；`reset`、送出都不清它。回傳快照（`commit` 可能非空，例如結束英文段時組字區到第 128 個單位整個送出）。組字區是空的時只記下狀態。
-- **何時可用**：標準排列、可省略韻母關（核心的 `ascii_on()`），不看中英混打（`set_english`）。倚天排列或可省略韻母開著時 `set_ascii(1)` 只記下狀態，組字區不動，ASCII 字元分支也不適用。中英混打關著時，ASCII 狀態之外和中英混打綁在一起的行為照舊不生效（核心的 `shadow_on()`：回退、數字層、Shift＋字母開英文段、混合詞的邊、英文 token 的 Backspace 重開、token 後的空白鍵打空白，`docs/spec/english-mixed.md`）：英文 token 照中英混打關著的規則編輯，Backspace 一次刪掉整個 token。
-- **`set_ascii(1)`**，照順序：(1) 候選窗或預測列開著 → 關掉，不選；(2) 數字串開著 → 照數字層的邊界規則結束（緩衝吐成 token）；(3) 有未完成音節 → 中英混打開著時，它的按鍵紀錄（照打的每個鍵，含被覆寫掉的）成為英文段的開頭（和 Shift＋字母開段相同，打 ㄏ 再切英數，段是 `c`）；中英混打關著時沒有按鍵紀錄，未完成音節丟掉（和 Esc 清掉的相同），這次呼叫回傳的快照上就已經沒有注音符號；(4) 沒有英文段 → 下一個字元進來時在游標處開一段（空段不存在）。
-- **ASCII 狀態下的鍵**：規則 1o 不套用（帶 Option 的鍵照規則 1 直通；殼在英數模式下先把它們轉成不帶 Option 的字元，§9.2）。緊接在規則 1 之後、在已進入的預測列、Tab 進預測列、數字串、英文段、候選窗之前，而且 ASCII 狀態可用：`kind` 是 char、`ch` 是 `0x21`–`0x7E`、沒有修飾位元 → 先關掉候選窗或預測列（不選，所以 `1` 永遠是字元，不是選字）。
+- **何時可用**：標準排列且可省略韻母關，或小鶴雙拼（`Layout::Flypy`，不看 `abbreviation`）（核心的 `ascii_on()`），皆不看中英混打（`set_english`）。倚天排列、漢語拼音或標準排列下可省略韻母開著時 `set_ascii(1)` 只記下狀態，組字區不動，ASCII 字元分支也不適用。中英混打關著時，標準排列 ASCII 狀態之外和中英混打綁在一起的行為照舊不生效（核心的 `shadow_on()`：回退、數字層、Shift＋字母開英文段、混合詞的邊、英文 token 的 Backspace 重開、token 後的空白鍵打空白，`docs/spec/english-mixed.md`）：英文 token 照中英混打關著的規則編輯，Backspace 一次刪掉整個 token；小鶴雙拼則於 `set_ascii(1)` 仍可在組字區內維持英數段（`Backspace` 於 `ascii` 開著時仍可逐鍵重開最後的英文 token）。
+- **`set_ascii(1)`**，照順序：(1) 候選窗或預測列開著 → 關掉，不選；(2) 數字串開著 → 照數字層的邊界規則結束（緩衝吐成 token）；(3) 標準排列有未完成音節 → 中英混打開著時，它的按鍵紀錄（照打的每個鍵，含被覆寫掉的）成為英文段的開頭（和 Shift＋字母開段相同，打 ㄏ 再切英數，段是 `c`）；中英混打關著時沒有按鍵紀錄，未完成音節丟掉（和 Esc 清掉的相同），這次呼叫回傳的快照上就已經沒有注音符號；小鶴雙拼若有未完成緩衝 → 先確認已解碼前綴進 `confirmed`，剩餘未成字尾鍵於中英混打開著時移入英文段（`en_run_ascii = true`）、關著時丟掉；(4) 沒有英文段 → 下一個字元進來時在游標處開一段（空段不存在）。
+- **ASCII 狀態下的鍵**：規則 1o 不套用（帶 Option 的鍵照規則 1 直通；殼在英數模式下先把它們轉成不帶 Option 的字元，§9.2）。緊接在規則 1 之後、在已進入的預測列、Tab 進預測列、數字串、英文段、候選窗之前，而且 ASCII 狀態可用：`kind` 是 char、`ch` 是 `0x21`–`0x7E`、沒有修飾位元 → 先關掉候選窗或預測列（不選，所以 `1` 永遠是字元，不是選字）。（`kind` 是 `KEYPAD`（16）時見 §4.1.3 第 3 步：組字區非空且無修飾鍵時 `0`–`9`、`.`、`/`、`-`（未開全形）進英文段，`+`、`*`、`=` 或開全形則先結算英文段再插半／全形標點單位；組字區空時直通；`Shift+Keypad` 有窗或組字中吃掉、空區直通。）
   - 字元是英文段收的（`[A-Za-z0-9,.;/-]`）→ 原樣接進英文段（沒有段就開一段；不轉小寫、不走聲調鍵、不回退、不切分；段長上限 32，第 33 個先結束前一段）。
   - 其他可印字元（`! ? @ ' ( :` 等）→ 先把開著的英文段結束成 token（不插空白），再以這個字元本身當一個半形標點單位（讀音 `_punct_` 加字元；Backspace 整個刪掉；它不是英文 token，所以每個英文 token 都守英文段的字元集不變量）。
   - 一個字元的英文段是數字（`3`）或 `.`、`/`、`-` 時，結束成的是數字 token。

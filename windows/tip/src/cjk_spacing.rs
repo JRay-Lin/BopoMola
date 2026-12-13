@@ -99,6 +99,12 @@ pub fn strict_ascii_alnum(vk: u32, mods: Mods) -> Option<char> {
         }
         return char::from_u32(vk);
     }
+    if (0x60..=0x69).contains(&vk) {
+        if mods.shift {
+            return None;
+        }
+        return char::from_u32(vk - 0x60 + u32::from(b'0'));
+    }
     if (0x41..=0x5A).contains(&vk) {
         let ch = if mods.shift { vk } else { vk + 0x20 };
         return char::from_u32(ch);
@@ -110,10 +116,14 @@ fn is_oem_printable_vk(vk: u32) -> bool {
     matches!(vk, 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE)
 }
 
+fn is_keypad_op_vk(vk: u32) -> bool {
+    matches!(vk, 0x6A | 0x6B | 0x6D | 0x6E | 0x6F)
+}
+
 /// Updates `LastCharKind` when a key passes directly through to the application (`!composing`).
-/// - Strict `A-Za-z0-9` (no Ctrl/Alt/Win/Caps) -> `Ascii`
-/// - Space, `Shift+digit`, OEM punctuation (no Ctrl/Alt/Win) -> `Other` (prevents double spacing after space/punct)
-/// - Navigation, deletion, Enter, Tab, Ctrl/Alt/Win combos, Caps Lock letters -> `Unknown`
+/// - Strict `A-Za-z0-9` (main row or numpad `0-9`, no Ctrl/Alt/Win/Caps) -> `Ascii`
+/// - Space, `Shift+digit`, OEM punctuation, numpad operators (`* + - . /`, no Ctrl/Alt/Win) -> `Other` (prevents double spacing after space/punct)
+/// - Navigation, deletion, Enter, Tab, Ctrl/Alt/Win combos, Caps Lock letters, Shift+Numpad -> `Unknown`
 pub fn passthrough_next_kind(vk: u32, mods: Mods) -> LastCharKind {
     if mods.ctrl || mods.alt || mods.win {
         return LastCharKind::Unknown;
@@ -121,7 +131,7 @@ pub fn passthrough_next_kind(vk: u32, mods: Mods) -> LastCharKind {
     if strict_ascii_alnum(vk, mods).is_some() {
         return LastCharKind::Ascii;
     }
-    if vk == 0x20 || ((0x30..=0x39).contains(&vk) && mods.shift) || is_oem_printable_vk(vk) {
+    if vk == 0x20 || ((0x30..=0x39).contains(&vk) && mods.shift) || is_oem_printable_vk(vk) || (is_keypad_op_vk(vk) && !mods.shift) {
         return LastCharKind::Other;
     }
     LastCharKind::Unknown
@@ -237,6 +247,25 @@ mod tests {
         assert_eq!(strict_ascii_alnum(0x41, Mods { alt: true, ..plain() }), None);
         assert_eq!(strict_ascii_alnum(0x41, Mods { win: true, ..plain() }), None);
         assert_eq!(strict_ascii_alnum(0x20, plain()), None);
+
+        // Keypad digits 0..=9 (NUMPAD-1).
+        for d in 0u32..=9 {
+            let vk = 0x60 + d;
+            assert_eq!(strict_ascii_alnum(vk, plain()), char::from_u32(u32::from(b'0') + d), "vk {vk:#x}");
+            for m in [
+                Mods { shift: true, ..plain() },
+                Mods { caps: true, ..plain() },
+                Mods { ctrl: true, ..plain() },
+                Mods { alt: true, ..plain() },
+                Mods { win: true, ..plain() },
+            ] {
+                assert_eq!(strict_ascii_alnum(vk, m), None, "mod keypad vk {vk:#x}");
+            }
+        }
+        // Keypad operators never count as alnum.
+        for vk in [0x6A, 0x6B, 0x6D, 0x6E, 0x6F] {
+            assert_eq!(strict_ascii_alnum(vk, plain()), None, "op vk {vk:#x}");
+        }
     }
 
     #[test]
@@ -246,6 +275,15 @@ mod tests {
         assert_eq!(passthrough_next_kind(0x20, plain()), LastCharKind::Other);
         assert_eq!(passthrough_next_kind(0x32, Mods { shift: true, ..plain() }), LastCharKind::Other);
         assert_eq!(passthrough_next_kind(0xBC, plain()), LastCharKind::Other);
+        // Keypad digits -> Ascii; keypad operators -> Other; Shift+Numpad digit -> Unknown.
+        assert_eq!(passthrough_next_kind(0x61, plain()), LastCharKind::Ascii);
+        assert_eq!(passthrough_next_kind(0x61, Mods { shift: true, ..plain() }), LastCharKind::Unknown);
+        assert_eq!(passthrough_next_kind(0x61, Mods { ctrl: true, ..plain() }), LastCharKind::Unknown);
+        for vk in [0x6A, 0x6B, 0x6D, 0x6E, 0x6F] {
+            assert_eq!(passthrough_next_kind(vk, plain()), LastCharKind::Other, "op vk {vk:#x}");
+            assert_eq!(passthrough_next_kind(vk, Mods { shift: true, ..plain() }), LastCharKind::Unknown, "shift op vk {vk:#x}");
+            assert_eq!(passthrough_next_kind(vk, Mods { ctrl: true, ..plain() }), LastCharKind::Unknown, "ctrl op vk {vk:#x}");
+        }
         // Navigation, deletion, Enter, Tab, Ctrl+V invalidate to Unknown.
         for vk in [0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x21, 0x22, 0x08, 0x2E, 0x0D, 0x09] {
             assert_eq!(passthrough_next_kind(vk, plain()), LastCharKind::Unknown, "vk {vk:#x}");

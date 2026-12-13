@@ -10,6 +10,7 @@ pub const KIND_LEFT: u32 = 7;
 pub const KIND_RIGHT: u32 = 8;
 pub const KIND_UP: u32 = 9;
 pub const KIND_DOWN: u32 = 10;
+pub const KIND_KEYPAD: u32 = 16;
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_CONTROL: u32 = 2;
 pub const MOD_CAPS: u32 = 16;
@@ -50,6 +51,26 @@ const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
 const KIND_PAGE_UP: u32 = 14;
 const KIND_PAGE_DOWN: u32 = 15;
+
+/// Right-hand numeric keypad keysyms -> ASCII character (`NUMPAD-1`; `KP_Enter` stays in `SPECIAL`).
+const KEYPAD: [(u32, char); 16] = [
+    (0xffb0, '0'), // KP_0
+    (0xffb1, '1'), // KP_1
+    (0xffb2, '2'), // KP_2
+    (0xffb3, '3'), // KP_3
+    (0xffb4, '4'), // KP_4
+    (0xffb5, '5'), // KP_5
+    (0xffb6, '6'), // KP_6
+    (0xffb7, '7'), // KP_7
+    (0xffb8, '8'), // KP_8
+    (0xffb9, '9'), // KP_9
+    (0xffae, '.'), // KP_Decimal
+    (0xffab, '+'), // KP_Add
+    (0xffad, '-'), // KP_Subtract
+    (0xffaa, '*'), // KP_Multiply
+    (0xffaf, '/'), // KP_Divide
+    (0xffbd, '='), // KP_Equal
+];
 
 /// evdev key code -> US keycap without Shift (linux/input-event-codes.h). Space is a special key, not here.
 fn keycap(code: u32) -> Option<char> {
@@ -92,6 +113,9 @@ pub fn map_key(keyval: u32, keycode: u32, state: u32, window_open: bool) -> Opti
     if window_open && (keyval == XK_PAGE_UP || keyval == XK_PAGE_DOWN) && modifiers == 0 {
         let kind = if keyval == XK_PAGE_UP { KIND_PAGE_UP } else { KIND_PAGE_DOWN };
         return Some(Key { kind, ch: 0, modifiers });
+    }
+    if let Some(&(_, c)) = KEYPAD.iter().find(|&&(k, _)| k == keyval) {
+        return Some(Key { kind: KIND_KEYPAD, ch: u32::from(c), modifiers });
     }
     let c = keycap(keycode)?;
     Some(Key { kind: KIND_CHAR, ch: u32::from(c), modifiers })
@@ -206,5 +230,22 @@ mod tests {
         assert!(map_key(XK_PAGE_DOWN, 109, 0, false).is_none());
         assert!(map_key(XK_PAGE_DOWN, 109, 0, true).map(|k| k.kind) == Some(KIND_PAGE_DOWN));
         assert!(map_key(XK_PAGE_UP, 104, IBUS_SHIFT_MASK, true).is_none());
+    }
+
+    #[test]
+    fn keypad_keysyms_map_to_kind_keypad_in_chinese_and_english_modes() {
+        for &(keysym, expected) in &KEYPAD {
+            assert_eq!(ch(keysym, 82, 0), Some((KIND_KEYPAD, expected, 0)), "keysym {keysym:#x}");
+            assert_eq!(
+                map_key_english(keysym, 82, 0, false).map(|k| (k.kind, char::from_u32(k.ch).unwrap_or('?'), k.modifiers)),
+                Some((KIND_KEYPAD, expected, 0)),
+                "english keysym {keysym:#x}"
+            );
+            assert_eq!(ch(keysym, 82, IBUS_SHIFT_MASK), Some((KIND_KEYPAD, expected, MOD_SHIFT)));
+            assert!(map_key(keysym, 82, IBUS_MOD1_MASK, false).is_none());
+            assert!(map_key(keysym, 82, IBUS_RELEASE_MASK, false).is_none());
+        }
+        // KP_Enter stays KIND_ENTER (3), not KIND_KEYPAD.
+        assert_eq!(map_key(0xff8d, 96, 0, false).map(|k| k.kind), Some(3));
     }
 }

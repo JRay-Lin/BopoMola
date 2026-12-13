@@ -353,7 +353,7 @@ final class VerticalShellTests: XCTestCase {
             }),
         ]
         for s in scenarios {
-            let reference = observe(vertical: s.vertical, setup: s.setup, key: UInt16(Keys.keypad0))
+            let reference = observe(vertical: s.vertical, setup: s.setup, key: UInt16(kVK_F1))
             XCTAssertFalse(reference.handled, s.name)
             for (key, flags) in s.keys {
                 let got = observe(vertical: s.vertical, setup: s.setup, key: key, flags: flags)
