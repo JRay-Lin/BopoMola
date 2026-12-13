@@ -1101,3 +1101,36 @@ fn punct_layout_1_leaves_the_other_keys() {
     let before = typ(&mut e, NIHAO);
     assert!(e.set_punct_layout(1).unwrap() == Some(before));
 }
+
+/// docs/spec/lexicon-and-packs.md §2.9 (single-char base reading refill): 觜 under ㄗ keeps its base score (-7.90389321) without MANUAL_BONUS.
+/// Because ㄗ has >64 single-character entries and 觜 ranks near the tail after UNSEEN_OVERLAY_PENALTY, shanjie-eval's 64-beam --dump does not
+/// show it, whereas the engine's uncapped candidate window does while 資 remains the first choice.
+#[test]
+fn single_char_base_refill_zi_appears_in_uncapped_candidate_window() {
+    use core::lm::Profile;
+    let zi_key = vec!["ㄗ".to_string()];
+    assert!(lex().entries(&zi_key).iter().any(|(w, _)| *w == "觜"), "lexicon has 觜 under ㄗ");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let key_z = Layout::Standard.key_of_symbol('ㄗ').expect("Standard key for ㄗ");
+    for profile in [Profile::Chat, Profile::Formal] {
+        let mut e = Engine::new_with_packs(&root.join("data/lexicon"), Layout::Standard, None).unwrap();
+        e.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        e.set_profile(profile).unwrap();
+        e.set_prediction(false).unwrap();
+        k(&mut e, plain(key_z));
+        let pre = kk(&mut e, KeyKind::Space);
+        assert_eq!(pre.preedit, "資", "{profile:?}: 資 stays the first choice for ㄗ");
+        let first_page = kk(&mut e, KeyKind::Down);
+        let total = first_page.total as usize;
+        assert!(total > 64, "{profile:?}: ㄗ has more than BEAM_S1 (64) single-char candidates (got {total})");
+        let mut all = first_page.candidates.clone();
+        let pages = (total + 8) / 9;
+        for _ in 1..pages {
+            let page = kk(&mut e, KeyKind::Space);
+            all.extend(page.candidates);
+        }
+        assert_eq!(all.len(), total, "{profile:?}: collected every candidate page");
+        assert_eq!(all.first().map(String::as_str), Some("資"), "{profile:?}: first candidate is 資");
+        assert!(all.iter().any(|c| c == "觜"), "{profile:?}: 觜 appears in the uncapped ㄗ candidate window");
+    }
+}
