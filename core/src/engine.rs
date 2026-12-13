@@ -602,6 +602,13 @@ fn chewing_down_row(mark: char) -> Option<Vec<String>> {
         .map(|r| r.chars().skip(1).map(String::from).collect())
 }
 
+fn truncate_previous_ascii_word(run: &mut String) {
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+    let word_end = run.trim_end_matches(separator).len();
+    let start = run[..word_end].rfind(separator).map_or(0, |i| i + 1);
+    run.truncate(start);
+}
+
 /// The full-width form of a printable ASCII character under the full-width state (docs/spec/keys-and-composition.md §4.1.2): U+3000 for the space; the
 /// full-width letters, digits and symbols (U+FF01..U+FF5E) for the rest, except the nine marks libchewing writes as its own symbol.
 fn full_ascii(c: char) -> char {
@@ -7698,6 +7705,50 @@ impl Engine {
         }
     }
 
+    fn flypy_delete_previous_word(&mut self) -> Result<Output, EngineError> {
+        self.clear_pred();
+        if !self.flypy.en_run.is_empty() {
+            truncate_previous_ascii_word(&mut self.flypy.en_run);
+            if !self.flypy.en_run.is_empty() {
+                self.pred_dirty = true;
+                return self.handled();
+            }
+            self.flypy.en_run_ascii = false;
+        } else if !self.flypy.raw_buf.is_empty() {
+            let raw_len = self.flypy.raw_buf.len();
+            let keep = if let Some((_, end)) = self.flypy.promoted_mixed.as_ref() {
+                // The promoted mixed word is shown as one unit, optionally followed by raw keys.
+                if *end < raw_len { *end } else { 0 }
+            } else if !self.flypy.trailing_raw.is_empty() {
+                raw_len - self.flypy.trailing_raw.len()
+            } else {
+                self.flypy.decoded.last().map_or(0, |word| raw_len.saturating_sub(2 * word.span_len))
+            };
+            self.flypy.raw_buf.truncate(keep);
+        } else {
+            while self.flypy.confirmed.last().is_some_and(|last| last.is_ascii_symbol && last.word == " ") {
+                self.flypy.confirmed.pop();
+            }
+            if let Some(last) = self.flypy.confirmed.last_mut().filter(|word| word.decoded_parts.len() > 1) {
+                // Starting an English run can confirm several decoded words together.
+                let removed = last.decoded_parts.pop().unwrap();
+                last.raw.truncate(last.raw.len().saturating_sub(2 * removed.span_len));
+                last.word = last.decoded_parts.iter().map(|part| part.word.as_str()).collect();
+                last.reading.clear();
+                last.displaced = None;
+                last.displaced_new.clear();
+            } else {
+                self.flypy.confirmed.pop();
+            }
+        }
+        if self.flypy.is_empty() {
+            self.clear_all();
+        } else {
+            self.refresh_flypy()?;
+        }
+        self.handled()
+    }
+
     fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<char> {
         if ctrl_bs {
             return Some('、');
@@ -7799,6 +7850,9 @@ impl Engine {
             }
         }
 
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.flypy.is_empty() {
+            return self.flypy_delete_previous_word();
+        }
         let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
         // Rule 1: pass through unsupported modifier combinations.
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
@@ -9474,7 +9528,7 @@ impl Engine {
             }
         }
         // Rule 1w: keep the App from independently deleting the marked text while the engine still owns it.
-        if self.key_scheme == 0 && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.composition_empty() {
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.composition_empty() {
             return self.delete_previous_word();
         }
         // 1: pass through, no state change.
@@ -10626,16 +10680,13 @@ impl Engine {
         self.cands = None;
         self.clear_pred();
         self.up_run = None;
-        self.pred_dirty = true;
         if !self.run.is_empty() {
-            let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
-            let word_end = self.run.trim_end_matches(separator).len();
-            let start = self.run[..word_end].rfind(separator).map_or(0, |i| i + 1);
-            self.run.truncate(start);
+            truncate_previous_ascii_word(&mut self.run);
             self.run_ascii &= !self.run.is_empty();
             self.run_rev &= !self.run.is_empty();
             self.revert_point = None;
             self.run_closed()?;
+            self.pred_dirty = !self.run.is_empty();
         } else if let Some(mut run) = self.drun.take() {
             self.d_reuse.clear();
             self.clear_pend();
@@ -10646,6 +10697,7 @@ impl Engine {
                 if !run.buf.is_empty() || !run.emitted.is_empty() {
                     self.d_shown = run.emitted.len() + run.m;
                     self.drun = Some(run);
+                    self.pred_dirty = true;
                 }
             } else if !run.emitted.is_empty() {
                 let end = self.cursor;

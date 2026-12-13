@@ -49,7 +49,7 @@
 - `kind`：1 CHAR、2 SPACE、3 ENTER、4 BACKSPACE、5 DELETE、6 ESC、7 LEFT、8 RIGHT、9 UP、10 DOWN、11 HOME、12 END、13 TAB、14 PAGE_UP、15 PAGE_DOWN、16 KEYPAD。不在 1–16（即 `0` 或 `≥ 17`）回 2 並設 `*out = NULL`。14、15 只有殼在直排候選窗開著且沒有修飾鍵時才送（規則見 `docs/spec/keys-and-composition.md`）；16 為右方數字鍵盤字元鍵（規則見 `docs/spec/keys-and-composition.md` §4.1.3）。
 - `ch`：`kind` 是 CHAR 時為 Unicode scalar（不按 Shift 的鍵帽字元；單按 Shift 的英數狀態下是鍵盤配置產生的字元），不是合法 scalar（代理碼位或超過 U+10FFFF）回 2 並設 `*out = NULL`；`kind` 是 KEYPAD（16）時必須是 `'0'`–`'9'`、`'.'`、`'+'`、`'-'`、`'*'`、`'/'`、`'='` 之一，其餘任何值（含 `0`、`'\0'`、英文字母、代理碼位或超過 `U+10FFFF`）回 2 並設 `*out = NULL`；其他 `kind`（`2`–`15`）時忽略。
 - `modifiers`：bit0 Shift、bit1 Control、bit2 Option、bit3 Command、bit4 Caps Lock。bit5 以上的未定義位元不擋，照原樣交給引擎。
-- `BACKSPACE` 只帶 Option 時，在按鍵習慣 0 的標準或倚天排列中，由引擎消耗按鍵並編輯非空的組字區，`commit` 為空。組字區空時直通。見 `docs/spec/keys-and-composition.md` §4.1 規則 1w。
+- `BACKSPACE` 只帶 Option 時，在按鍵習慣 0 下，由引擎消耗按鍵並編輯非空的組字區，`commit` 為空。組字區空，或候選窗仍鎖存按鍵習慣 1 時，按鍵直通。見 `docs/spec/keys-and-composition.md` §4.1 規則 1w。
 
 ### 3.2 `ShanjieOutput`
 

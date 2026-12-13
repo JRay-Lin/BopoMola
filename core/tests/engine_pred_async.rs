@@ -200,6 +200,29 @@ fn done_state(p: &mut Pair) {
     p.left("我想");
     p.syls(&["ㄋㄧˇ", "ㄏㄠˇ"]);
 }
+
+#[test]
+fn option_backspace_clears_prediction_without_planning_a_new_job() {
+    let mut p = Pair::new(Timing::Raw);
+    p.left("我想");
+    p.syls(&["ㄋㄧˇ", "ㄏㄠˇ", "ㄋㄧˇ", "ㄏㄠˇ"]);
+    assert!(p.a.pred_pending());
+    let old = p.a.take_pred_job().unwrap().run();
+    let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
+
+    let (sync, asynchronous) = p.key("delete the completed word", delete);
+    assert_eq!(sync.preedit, "你好");
+    assert!(sync.handled && sync.commit.is_empty() && sync.candidates.is_empty());
+    assert!(asynchronous.candidates.is_empty() && !p.a.pred_pending());
+    assert!(p.a.take_pred_job().is_none());
+    assert!(p.a.apply_pred_job(old).unwrap().is_none());
+
+    p.key("move to the start", k(KeyKind::Home));
+    let (sync, _) = p.key("delete at the start", delete);
+    assert!(sync.handled && sync.candidates.is_empty());
+    assert_eq!(sync.preedit, "你好");
+    assert!(p.a.take_pred_job().is_none());
+}
 /// Left text 我想, ㄋㄧˇ typed and ㄏ pending (`with_row` of core/tests/engine_predict.rs).
 fn pending_state(p: &mut Pair) {
     p.left("我想");

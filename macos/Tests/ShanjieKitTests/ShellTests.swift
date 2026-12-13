@@ -74,6 +74,23 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.text, "ㄅ")
     }
 
+    func testOptionDeleteClearsMarkedTextInDoublePinyinAndHanyuPinyin() {
+        let delete = UInt16(kVK_Delete)
+        for (layout, word, marked, next) in [("flypy", "nihk", "你好", "h"), ("pinyin", "women", "women", "w")] {
+            let c = Controller(makeShell(store: MemoryLayoutStore(layout), english: MemoryEnglishStore(false)))
+            c.session.activate()
+            c.type(word)
+            XCTAssertEqual(c.client.marked, marked, layout)
+            XCTAssertTrue(c.press(delete, flags: .option), layout)
+            XCTAssertEqual(c.client.marked, "", layout)
+            XCTAssertEqual(c.client.text, "", layout)
+            XCTAssertFalse(c.panel.visible, layout)
+            XCTAssertFalse(c.press(delete, flags: .option), layout)
+            c.type(next)
+            XCTAssertEqual(c.client.marked, next, layout)
+        }
+    }
+
     func testCandidatesShowThenNumberSelects() throws {
         let c = Controller(makeShell())
         c.session.activate()

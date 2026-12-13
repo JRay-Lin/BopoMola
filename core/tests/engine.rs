@@ -170,6 +170,19 @@ fn option_backspace_still_passes_through_in_other_key_schemes() {
     }
 }
 
+#[test]
+fn option_backspace_respects_a_window_opened_under_microsoft_key_scheme() {
+    let mut e = std();
+    e.set_key_scheme(1).unwrap();
+    e.set_candidate_vertical(true).unwrap();
+    typ(&mut e, NIHAO);
+    let opened = kk(&mut e, KeyKind::Down);
+    assert!(opened.selected.is_some());
+    e.set_key_scheme(0).unwrap();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert!(k(&mut e, delete) == Output { handled: false, ..opened });
+}
+
 // ---------- row 2 (s3d: punctuation stays in the composition) ----------
 const PUNCT_TABLE: [(char, char); 13] = [
     (',', '，'), ('.', '。'), ('/', '？'), ('1', '！'), (';', '：'), ('[', '『'), (']', '』'), ('9', '（'), ('0', '）'),

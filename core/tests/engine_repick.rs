@@ -569,6 +569,24 @@ fn apple_case_2_backspace_keeps_the_rest_of_a_decoded_word() {
     }
 }
 
+#[test]
+fn option_backspace_keeps_the_split_word_and_rekeys_the_pick_to_its_right() {
+    let mut e = engine();
+    shown(&mut e, "ㄊㄚ ㄕˋ ㄐㄧㄝˋ ㄊㄚ", "");
+    assert_eq!(repick(&mut e, 4, "她").preedit, "他世界她");
+    e.key(k(KeyKind::Home)).unwrap();
+    e.key(k(KeyKind::Right)).unwrap();
+    e.key(k(KeyKind::Right)).unwrap();
+    let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
+    let o = e.key(delete).unwrap();
+    assert_eq!(o.preedit, "他界她");
+    assert_eq!(o.cursor_utf16, 1);
+    assert!(o.candidates.is_empty() && o.commit.is_empty());
+    assert_eq!(commit(&mut e), "他界她");
+    let contexts: Vec<_> = records(&e).into_iter().filter(|(_, reading, word)| reading == "ㄊㄚ" && word == "她").collect();
+    assert_eq!(contexts, vec![("他界".to_string(), "ㄊㄚ".to_string(), "她".to_string())]);
+}
+
 /// docs/spec/keys-and-composition.md §6.5, Apple Zhuyin (measured with a screenshot tool 2026-10-17): 他世界, Backspace shows 他世, and the next syllable ㄏㄣˇ gives
 /// 他是很 (the pieces the deletion split off are free again). The same engine must show what a fresh one shows for
 /// ㄊㄚ ㄕˋ ㄏㄣˇ typed without any deletion, and not 他世很 (the pieces kept fixed).
