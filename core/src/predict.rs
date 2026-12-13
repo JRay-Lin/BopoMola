@@ -1385,13 +1385,6 @@ impl Index {
         best
     }
 
-    /// Total core + layer entries in the bucket of `prefix` (`0` when absent).
-    fn bucket_len(&self, prefix: &[char]) -> usize {
-        let a = self.core.by_prefix.get(prefix).map_or(0, |v| v.len());
-        let b = self.layer.as_ref().and_then(|l| l.by_prefix.get(prefix)).map_or(0, Vec::len);
-        a + b
-    }
-
     /// The entries of the bucket of `prefix`, in index order.
     fn bucket<'i>(&'i self, prefix: &[char]) -> Option<Merge<'i>> {
         let a = self.core.by_prefix.get(prefix);
@@ -2051,18 +2044,20 @@ pub(crate) fn predict_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, bool, Vec<String>)> {
-    if limit == 0 || units.is_empty() || idx.bucket_len(units[0].chars.as_slice()) == 0 {
+    if limit == 0 || units.is_empty() {
         return Vec::new();
     }
     let cfg = cfg.into();
-    let pctx = lm.pred_ctx(v);
+    let pctx = std::cell::OnceCell::new();
+    let get_pctx = || pctx.get_or_init(|| lm.pred_ctx(v));
     let pre_filter = |Hit(e, _): Hit, max_tier: usize| -> bool {
         if max_tier > 0 {
             return true;
         }
-        e.wid != u32::MAX && pctx.find_succ(lm, e.wid).is_some()
+        e.wid != u32::MAX && get_pctx().find_succ(lm, e.wid).is_some()
     };
     let classify = |Hit(e, _): Hit, max_tier: usize| {
+        let pctx = get_pctx();
         let wid = (e.wid != u32::MAX).then_some(e.wid);
         let found = wid.and_then(|w| pctx.find_succ(lm, w));
         let tier = usize::from(found.is_none());
@@ -2434,16 +2429,17 @@ pub(crate) fn predict_english_capped(
         });
         return known_row(rows, limit);
     }
-    if limit == 0 || idx.bucket_len(units[0].chars.as_slice()) == 0 {
+    if limit == 0 {
         return Vec::new();
     }
-    let pctx = lm.pred_ctx(v);
+    let pctx = std::cell::OnceCell::new();
     let classify = |h: Hit, max_tier: usize| {
         let (e, word) = (h.0, idx.hword(h));
         let wid = (e.wid != u32::MAX).then_some(e.wid);
         if f.contains(word) {
             Some((0, cfg.lam * f.p_w_given_e(word, lm.unigram_back(cfg, wid, e.lp)).log10() + (1.0 - cfg.lam) * e.lp))
         } else {
+            let pctx = pctx.get_or_init(|| lm.pred_ctx(v));
             let found = wid.and_then(|w| pctx.find_succ(lm, w));
             let tier = 1 + usize::from(found.is_none());
             if tier > max_tier {
@@ -2679,5 +2675,53 @@ mod tests {
         let dw2 = idx.digit_words_shared(&set);
         assert!(!idx.core.words.is_poisoned(), "digit_words_shared_with must call clear_poison()");
         assert_eq!(dw2.rows().len(), 1);
+    }
+
+    #[test]
+    fn predict_lazy_pred_ctx_skips_when_no_candidate_needs_lm() {
+        let lm = lm();
+        let base = "ㄅㄚ-ㄇㄚ 八媽 -3\nㄅㄚ-ㄅㄚ 八八 -3.5\nㄇㄚ 媽 -3\n";
+        let core = Arc::new(Lexicon::parse(base).unwrap());
+        let cap = CappedLexicon::with_packs(core, "", "", &lm, None).unwrap();
+        let idx = cap.predict_index(&lm);
+        let et = crate::english_next::EnglishTable::parse("E\tapi\t10\nW\tapi\t媽\t5\n").unwrap();
+        let fol = et.get("api").unwrap();
+        let dw = idx.digit_words_shared(&et.all_words());
+
+        let u_empty = [Unit { chars: vec!['ㄆ'], done: false, tone: None }];
+        let u_ba = [Unit { chars: vec!['ㄅ', 'ㄚ'], done: false, tone: None }];
+        let u_ba_incompat = [
+            Unit { chars: vec!['ㄅ', 'ㄚ'], done: true, tone: None },
+            Unit { chars: vec!['ㄆ'], done: false, tone: None },
+        ];
+        let u_ma = [Unit { chars: vec!['ㄇ', 'ㄚ'], done: true, tone: None }];
+
+        // 1. Empty bucket: never calls `lm.pred_ctx`.
+        let _ = crate::lm::take_pred_ctx_calls_for_test();
+        assert!(predict_capped(&idx, &lm, 0.5, "<s>", &u_empty, Mode::P, 10, None).is_empty());
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 0);
+
+        // 2. Non-empty bucket (`ㄅㄚ` has 2-char words) excluded by `max_chars = Some(1)`: 0 `pred_ctx` calls.
+        assert!(predict_capped(&idx, &lm, 0.5, "<s>", &u_ba, Mode::P, 10, Some(1)).is_empty());
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 0);
+
+        // 3. Non-empty bucket (`ㄅㄚ`) where no entry matches the 2nd unit (`ㄆ`): 0 `pred_ctx` calls.
+        assert!(predict_capped(&idx, &lm, 0.5, "<s>", &u_ba_incompat, Mode::P, 10, None).is_empty());
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 0);
+
+        // 4. `predict_english_capped`: non-empty bucket excluded by `max_chars` -> 0 `pred_ctx` calls.
+        assert!(predict_english_capped(&idx, &lm, fol, &dw, 0.5, "<s>", &u_ba, Mode::P, 10, Some(1)).is_empty());
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 0);
+
+        // 5. `predict_english_capped`: compatible entry (`媽`) is in `fol` -> scored via `fol`, 0 `pred_ctx` calls.
+        let eng_rows = predict_english_capped(&idx, &lm, fol, &dw, 0.5, "<s>", &u_ma, Mode::P, 10, None);
+        assert_eq!(eng_rows.len(), 1);
+        assert_eq!(eng_rows[0].0, "媽");
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 0);
+
+        // 6. Non-empty bucket with compatible entries (`ㄅㄚ`): initializes `pred_ctx` exactly once.
+        let rows = predict_capped(&idx, &lm, 0.5, "<s>", &u_ba, Mode::P, 10, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 1);
     }
 }

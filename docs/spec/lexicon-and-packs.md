@@ -81,7 +81,7 @@
 
 - 字串出現在封頂文字第 2 欄的詞（疊加層、名單層、詞包的詞，不論那個詞是新增的還是和基底同詞），在它所有的讀音下分數取 `min(分數, log10(次數 / N))`；通語沒看過的（次數 0）扣 `UNSEEN_OVERLAY_PENALTY`（1.0）。
 - 唯一的例外是動漫詞包（`PACK_OOV`）：標籤 `acg-oov` 的列（強制詞）不封頂、不扣罰分，解碼時當成通語不認得的詞；標籤 `acg`、通語沒看過的詞保留詞包給的分數（不扣 1.0）；其餘 `acg` 的詞照一般疊加層封頂。經典台詞與資訊詞包沒有例外：看過的詞封頂在語料頻率，沒看過的扣 1.0。例外只看層記著的旗標（`ROW_EXEMPT`：該詞有動漫詞包的列；`ROW_FORCED`：其中有標籤 `acg-oov` 的列），所以其他詞包不會被當成例外；層的每一列的詞都是疊加層詞（`ROW_PACK`：詞包的列，與 `--extra-overlay` 的列區分，後者不算常談的 k）。
-- 封頂也分兩部分：主詞庫的封頂結果（`lm::CappedCore`，連同它的疊加層詞位元 `overlay_bits`，供層裡複製來的條目判斷）每個模型算一次、引擎之間共用，疊加層詞來自 `overlay-add.tsv` 與 `names-add.tsv`（`engine::stream_capping_word_bits` 逐行讀成主詞庫 `by_word` 上的位元，文字不留；資料夾裡有 `predidx-core.sjpi` 時整份封頂結果改從該檔經 `TempMapped` 驗證後由 `BlockFile`＋`BlockCache` 隨需讀取，不讀這兩個檔，`docs/spec/prediction-index-binary.md` §5）；層的讀音照同一段程式另外封頂（`CappedLexicon::layered`），層記得每一列的詞是不是動漫詞包的、是不是強制詞（`Lexicon::with_layer_parts`），引擎不留詞包文字。評測 CLI 與測試把文字交給 `CappedLexicon::with_packs`／`with_packs_ceil`，結果相同。
+- 封頂也分兩部分：主詞庫的封頂結果（`lm::CappedCore`，連同它的疊加層詞位元 `overlay_bits`，供層裡複製來的條目判斷）每個模型算一次、引擎之間共用，疊加層詞來自 `overlay-add.tsv` 與 `names-add.tsv`（`engine::stream_capping_word_bits` 逐行讀成主詞庫 `by_word` 上的位元，文字不留；資料夾裡有 `predidx-core.sjpi` 時整份封頂結果改從該檔經 `TempMapped` 驗證後由 `BlockFile`＋`BlockCache` 隨需讀取，不以這兩個檔重算封頂（但仍串流讀取以建防拆詞遮罩），`docs/spec/prediction-index-binary.md` §5）；層的讀音照同一段程式另外封頂（`CappedLexicon::layered`），層記得每一列的詞是不是動漫詞包的、是不是強制詞（`Lexicon::with_layer_parts`），引擎不留詞包文字。評測 CLI 與測試把文字交給 `CappedLexicon::with_packs`／`with_packs_ceil`，結果相同。
 - 第三聲常談列（`colloq`）屬於主詞庫，封頂照一般規則（它們的詞在主詞庫的封頂裡封頂，`CappedCore` 的讀音範圍加上常談範圍）。評測用的 `--unseen-ceiling K`（`with_packs_ceil(Some(K))`）在主詞庫部分與層部分都照套（`ceil_bits`），帶詞包時的結果和整份文字建的相同。
 - 完整的算法（`model_id`、強制詞的前後文、分級分數）見 `docs/spec/decoder.md`。
 - 異體排序表在封頂之後再套一次，同樣見 `docs/spec/decoder.md`。

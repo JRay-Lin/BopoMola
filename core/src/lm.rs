@@ -1548,6 +1548,8 @@ impl Lm {
     /// read directly without polluting `BlockCache`, plus `classes.pc[cv, ..]` ~4 KiB) so scanning
     /// a large prediction bucket avoids per-candidate `BlockCache` locks and `cnt` misses.
     pub(crate) fn pred_ctx(&self, v: &str) -> PredCtx {
+        #[cfg(test)]
+        PRED_CTX_CALLS.with(|c| c.set(c.get() + 1));
         const MAX_SUCC_MAT: usize = 262_144; // 1 MiB per Vec (< macOS 2 MiB Malloc Large)
         let ctx = self.ctx_of(self.word_id(v));
         let deg = ctx.hi - ctx.lo;
@@ -1802,6 +1804,16 @@ impl<'s, 'a, 'w, I: Iterator<Item = &'w str>> Iterator for StartupWordIds<'s, 'a
         }
         Some(u32::MAX)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRED_CTX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_pred_ctx_calls_for_test() -> usize {
+    PRED_CTX_CALLS.with(|c| c.replace(0))
 }
 
 /// Transient per-query prediction context returned by `Lm::pred_ctx` (dropped at the end of `predict_capped`).
