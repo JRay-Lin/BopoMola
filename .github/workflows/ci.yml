@@ -380,6 +380,10 @@ jobs:
       - name: Socket E2E (bopomola-engine --socket)
         run: python3 linux/engine/e2e/socket_e2e.py target/release/bopomola-engine
 
+      # LINUX-W2-CLEAR-FCITX §4: clear_learning() against real PR_SET_DUMPABLE=0 --socket and --ibus-worker engines.
+      - name: Clear learning against real engines
+        run: dbus-run-session -- env BOPOMOLA_TEST_ENGINE="$PWD/target/release/bopomola-engine" BOPOMOLA_DATA="$PWD" cargo test --release --locked -p bopomola-settings-file --test clear_engine -- --ignored --nocapture
+
       # LINUX-C5 §2.3 item 2 without fcitx5: the client starts the absent engine, reaps it, and types through it.
       - name: Client against the real engine
         env:
