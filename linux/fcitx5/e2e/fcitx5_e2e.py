@@ -288,19 +288,27 @@ def config_checks():
         check(f"SetConfig->GetConfig ({uri}) 1->2 restores KeyScheme=2",
               val2.get("KeyScheme") == "Chewing" and ok_2, repr((val2, conf_2)))
 
-        # External edit to KeyScheme=1 while cached last_sent_ is 2: partial SetConfig {KeyScheme: Chewing} must still write 2.
+        # Restore Rerank=True and wait for it to reach disk before the external KeyScheme edit:
+        # because `KeyScheme=2` was already renamed to disk above, `Rerank=True` runs in a strictly
+        # subsequent batch on the single serial writer thread, proving the prior `KeyScheme=2` batch
+        # has finished `fsync(dir_fd)` and cleared `in_flight[0]` while `last_sent_.key_scheme` stays 2.
+        set_fcitx_config(uri, {"Rerank": "True"})
+        ok_rr, conf_rr = wait_conf(lambda d: d.get("Rerank") == "1" and d.get("KeyScheme") == "2")
+        check(f"barrier SetConfig ({uri}) restores Rerank=1 after KeyScheme=2", ok_rr, repr(conf_rr))
+
+        # External atomic edit to KeyScheme=1 while cached last_sent_ is 2 and in_flight[0] is None:
+        # partial SetConfig {KeyScheme: Chewing} must still refresh from disk and write KeyScheme=2.
         with open(SETTINGS_CONF, "r", encoding="utf-8") as f:
             cur_text = f.read()
-        with open(SETTINGS_CONF, "w", encoding="utf-8") as f:
+        ext_tmp = SETTINGS_CONF + ".ext"
+        with open(ext_tmp, "w", encoding="utf-8") as f:
             f.write(cur_text.replace("KeyScheme=2", "KeyScheme=1"))
+        os.chmod(ext_tmp, 0o600)
+        os.replace(ext_tmp, SETTINGS_CONF)
         set_fcitx_config(uri, {"KeyScheme": "Chewing"})
         ok_ext, conf_ext = wait_conf(lambda d: d.get("KeyScheme") == "2")
         check(f"partial SetConfig ({uri}) after external edit still writes KeyScheme=2",
               ok_ext, repr(conf_ext))
-
-        # Restore Rerank=True for next URI / typing tests.
-        set_fcitx_config(uri, {"Rerank": "True"})
-        wait_conf(lambda d: d.get("Rerank") == "1")
 
     # Restore Prediction=True so subsequent typing E2E runs with Linux defaults.
     set_fcitx_config(uris[0], {"Prediction": "True"})
