@@ -1,19 +1,25 @@
 #!/usr/bin/make -f
-# bopomola-engine (LINUX-C9a §2.1, docs/spec/linux.md §9). packaging/linux/build.sh copies this folder to the root of a build copy made
-# from `git archive` plus the vendored crates, writes debian/changelog (the package version) and fills @DATA_ABI@ in debian/control.
-# Every debhelper step that would guess a build system is overridden: the repository's Makefile (whose first target is a `cargo build`
-# without --offline) is never run, and neither is `cargo test` (the tests run in ci.yml). The build runs with no network.
+# BopoMola Linux binary packages (LINUX-C9a2; docs/spec/linux.md §9): bopomola-engine, bopomola-settings and bopomola-fcitx5.
+# packaging/linux/build.sh copies this folder to the root of a build copy made from `git archive` plus the vendored crates,
+# writes debian/changelog (the package version) and fills @DATA_ABI@ in debian/control.
+# Every debhelper step that would guess a build system is overridden: the repository's Makefile is never run, and neither is
+# `cargo test` (the tests run in ci.yml). The build runs with no network.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all,-pie
+include /usr/share/dpkg/buildflags.mk
 
 VERSION := $(shell dpkg-parsechangelog -SVersion)
+DEB_HOST_MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 ENGINE := /usr/libexec/bopomola/bopomola-engine
-CARGO_CONFIG := --config 'source.crates-io.replace-with="vendored-sources"' --config 'source.vendored-sources.directory="vendor"'
-# The engine prints this for --version and the component and the package carry it (§2.2 item 7).
+SETTINGS := /usr/libexec/bopomola/bopomola-settings
+CARGO_CONFIG := --config 'source.crates-io.replace-with="vendored-sources"' --config 'source.vendored-sources.directory="$(CURDIR)/vendor"'
+# The engine and settings binaries print this for --version and the metadata files carry it (§2.2 item 7).
 export BOPOMOLA_VERSION := $(VERSION)
-# The supervisor executes the worker from this compile-time path (LINUX-C2S section 2.4); it must equal the component's <exec>.
+# Both the IBus supervisor and the fcitx5 client execute the engine from this compile-time path.
 export BOPOMOLA_ENGINE_PATH := $(ENGINE)
 # No build path in the binary (§2.2 item 8); vendored sources sit under the build copy too.
 export RUSTFLAGS := --remap-path-prefix=$(CURDIR)=/build
-# No symbol table in the engine (§2.3 item 2): rustc strips at link time, as the rpm does; dh_strip below then finds it stripped.
+# No symbol table in Rust binaries (§2.3 item 2): rustc strips at link time; dh_strip below strips libbopomola.so.
 export CARGO_PROFILE_RELEASE_STRIP := symbols
 
 %:
@@ -29,18 +35,57 @@ override_dh_clean:
 
 override_dh_auto_build:
 	cargo build --release --locked --offline -p bopomola-engine $(CARGO_CONFIG)
-	# The crates linked into the engine with their licences and notice texts (no local workspace crates).
-	bash packaging/linux/vendored-licenses.sh debian/vendored-crates.txt
-	test -s debian/vendored-crates.txt
+	cargo build --release --locked --offline -p bopomola-fcitx5-client $(CARGO_CONFIG)
+	# Stage a self-contained virtual workspace for bopomola-settings so Cargo hashes workspace-relative package IDs
+	# rather than absolute paths to ../settings-file and ../../core (required for path-independent reproducible builds).
+	rm -rf debian/settings-ws
+	mkdir -p debian/settings-ws/windows debian/settings-ws/linux
+	cp -a core data debian/settings-ws/
+	cp -a windows/proto debian/settings-ws/windows/
+	cp -a linux/settings-file linux/settings debian/settings-ws/linux/
+	cp linux/settings/Cargo.lock debian/settings-ws/Cargo.lock
+	printf '[workspace]\nmembers = ["linux/settings"]\nresolver = "2"\n' > debian/settings-ws/Cargo.toml
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)/debian/settings-ws=/build --remap-path-prefix=$(CURDIR)=/build" \
+	  cargo build --release --locked --offline --manifest-path debian/settings-ws/Cargo.toml -p bopomola-settings $(CARGO_CONFIG)
+	cmake -S linux/fcitx5 -B debian/fcitx5-build \
+	  -DCMAKE_BUILD_TYPE=None \
+	  -DCMAKE_SKIP_RPATH=ON \
+	  -DBOPOMOLA_CLIENT_LIB="$(CURDIR)/target/release/libbopomola_fcitx5_client.a" \
+	  -DCMAKE_CXX_FLAGS="$(CXXFLAGS) $(CPPFLAGS) -DNDEBUG -ffile-prefix-map=$(CURDIR)=/build" \
+	  -DCMAKE_MODULE_LINKER_FLAGS="$(LDFLAGS)"
+	cmake --build debian/fcitx5-build --parallel
+	# Per-package vendored crate lists and notice texts (distinct per binary package).
+	bash packaging/linux/vendored-licenses.sh --package bopomola-engine debian/vendored-crates-engine.txt
+	test -s debian/vendored-crates-engine.txt && grep -q '^zbus ' debian/vendored-crates-engine.txt
+	bash packaging/linux/vendored-licenses.sh --manifest-path linux/settings/Cargo.toml debian/vendored-crates-settings.txt
+	test -s debian/vendored-crates-settings.txt && grep -q '^libadwaita ' debian/vendored-crates-settings.txt
+	bash packaging/linux/vendored-licenses.sh --package bopomola-fcitx5-client debian/vendored-crates-fcitx5.txt
+	test -s debian/vendored-crates-fcitx5.txt && grep -q '^libc ' debian/vendored-crates-fcitx5.txt
+	! grep -q '^libadwaita ' debian/vendored-crates-fcitx5.txt
 	sed -e 's|@ENGINE@|$(ENGINE)|' -e 's|<version>0.0.0</version>|<version>$(VERSION)</version>|' \
 	  linux/engine/data/bopomola.xml.in > debian/bopomola.xml
 	grep -qF '<version>$(VERSION)</version>' debian/bopomola.xml
 	! grep -q '@[A-Za-z_]*@' debian/bopomola.xml
+	sed 's|^Version=0\.0\.0$$|Version=$(VERSION)|' linux/fcitx5/data/bopomola-addon.conf > debian/bopomola-addon.conf
+	grep -qxF 'Version=$(VERSION)' debian/bopomola-addon.conf
+	! grep -q '@[A-Za-z_]*@' debian/bopomola-addon.conf
 
 override_dh_auto_install:
 	install -Dm0755 target/release/bopomola-engine debian/bopomola-engine$(ENGINE)
 	install -Dm0644 debian/bopomola.xml debian/bopomola-engine/usr/share/ibus/component/bopomola.xml
-	install -Dm0644 debian/vendored-crates.txt debian/bopomola-engine/usr/share/doc/bopomola-engine/vendored-crates.txt
+	install -Dm0644 debian/vendored-crates-engine.txt debian/bopomola-engine/usr/share/doc/bopomola-engine/vendored-crates.txt
+	install -Dm0755 debian/settings-ws/target/release/bopomola-settings debian/bopomola-settings$(SETTINGS)
+	install -Dm0644 linux/settings/data/dev.bopomola.Settings.desktop debian/bopomola-settings/usr/share/applications/dev.bopomola.Settings.desktop
+	install -Dm0644 linux/settings/data/ibus-setup-bopomola.desktop debian/bopomola-settings/usr/share/applications/ibus-setup-bopomola.desktop
+	install -Dm0644 debian/vendored-crates-settings.txt debian/bopomola-settings/usr/share/doc/bopomola-settings/vendored-crates.txt
+	install -Dm0644 debian/fcitx5-build/libbopomola.so debian/bopomola-fcitx5/usr/lib/$(DEB_HOST_MULTIARCH)/fcitx5/libbopomola.so
+	install -Dm0644 debian/bopomola-addon.conf debian/bopomola-fcitx5/usr/share/fcitx5/addon/bopomola.conf
+	install -Dm0644 linux/fcitx5/data/bopomola-im.conf debian/bopomola-fcitx5/usr/share/fcitx5/inputmethod/bopomola.conf
+	install -Dm0644 debian/vendored-crates-fcitx5.txt debian/bopomola-fcitx5/usr/share/doc/bopomola-fcitx5/vendored-crates.txt
+
+# Private fcitx5 module: never generate shlibs or ldconfig triggers.
+override_dh_makeshlibs:
+	@:
 
 # Stripped, and no -dbgsym package (§2.2 item 9: debug symbols are not produced for upload).
 override_dh_strip:

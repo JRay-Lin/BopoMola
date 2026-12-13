@@ -1,0 +1,1 @@
+Depends: bopomola-engine (= @VERSION@), libadwaita-1-0 (>= *), libc6 (>= *), libcairo2 (>= *), libgcc-s1 (>= *), libgdk-pixbuf-2.0-0 (>= *), libglib2.0-0 (>= *), libgtk-4-1 (>= *), libpango-1.0-0 (>= *)

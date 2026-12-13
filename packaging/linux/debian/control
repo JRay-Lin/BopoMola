@@ -2,7 +2,7 @@ Source: bopomola
 Section: utils
 Priority: optional
 Maintainer: BopoMola maintainers <noreply@bopomola.dev>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), pkg-config, libgtk-4-dev, libadwaita-1-dev, cmake, g++, libfcitx5core-dev, libfcitx5config-dev, libfcitx5utils-dev
 Standards-Version: 4.6.2
 Homepage: https://bopomola.dev
 Rules-Requires-Root: no
@@ -10,8 +10,24 @@ Rules-Requires-Root: no
 Package: bopomola-engine
 Architecture: any
 Depends: bopomola-data-abi-@DATA_ABI@, ${shlibs:Depends}, ${misc:Depends}
-Recommends: ibus
+Recommends: ibus, bopomola-settings
 Description: BopoMola Zhuyin input method engine for IBus
  The resident engine of the BopoMola Zhuyin (Bopomofo) input method for
  Traditional Chinese, with its IBus component. The language models and the
  lexicon it loads are in the bopomola-data package.
+
+Package: bopomola-settings
+Architecture: any
+Depends: bopomola-engine (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: Settings application for the BopoMola Zhuyin input method
+ The GTK4 and libadwaita settings application for configuring the BopoMola
+ Zhuyin (Bopomofo) input method, including keyboard layout, punctuation,
+ prediction, packs, fuzzy input and learning memory management.
+
+Package: bopomola-fcitx5
+Architecture: any
+Depends: bopomola-engine (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Recommends: fcitx5
+Description: Fcitx5 addon for the BopoMola Zhuyin input method
+ The Fcitx5 input method addon for BopoMola Zhuyin (Bopomofo), connecting
+ Fcitx5 to the resident bopomola-engine process over a private user socket.

@@ -8,7 +8,12 @@ project(bopomola-fcitx5 VERSION 0.0.0 LANGUAGES CXX)
 find_package(Fcitx5Core REQUIRED)
 find_package(Threads REQUIRED)
 
-set(CMAKE_CXX_STANDARD 17)
+# fcitx5 >= 5.1.12 headers require C++20 (std::span, std::ranges); older distros (Ubuntu 22.04 5.0.14, Debian 12 5.0.21) use C++17.
+if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL "5.1.12")
+  set(CMAKE_CXX_STANDARD 20)
+else()
+  set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
@@ -28,6 +33,7 @@ set_target_properties(bopomola PROPERTIES PREFIX "lib" OUTPUT_NAME "bopomola")
 # (exports.map).
 target_link_libraries(bopomola PRIVATE Fcitx5::Core "${BOPOMOLA_CLIENT_LIB}" Threads::Threads ${CMAKE_DL_LIBS} m)
 target_link_options(bopomola PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,--no-undefined" "-Wl,--gc-sections"
+                    "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,noexecstack"
                     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 set_property(TARGET bopomola APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 

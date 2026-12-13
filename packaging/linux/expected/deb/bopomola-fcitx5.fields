@@ -1,0 +1,2 @@
+Depends: bopomola-engine (= @VERSION@), libc6 (>= *), libfcitx5config6 (>= *), libfcitx5core7 (>= *), libfcitx5utils2 (>= *), libgcc-s1 (>= *), libstdc++6 (>= *)
+Recommends: fcitx5
