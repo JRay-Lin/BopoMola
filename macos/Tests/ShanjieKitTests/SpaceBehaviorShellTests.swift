@@ -128,6 +128,23 @@ final class SpaceBehaviorShellTests: XCTestCase {
         XCTAssertEqual(LeftContext.han("你好 ", truncated: false), nil, "the default han reading: a trailing space ends the Han tail")
     }
 
+    /// Double Pinyin and Hanyu Pinyin do not use the preference: a stored commit mode there reads the text as it is.
+    func testAStoredCommitModeDoesNotTrimInDoublePinyinOrHanyuPinyin() {
+        for layout in [InputMode.flypy, .pinyin] {
+            let shell = makeShell(MemoryHalfPunctStore(spaceBehavior: "commit"))
+            SettingsModel(shell: shell).selectLayout(layout)
+            let c = Controller(shell)
+            c.session.activate()
+            c.client.before = "T "
+            XCTAssertEqual(c.readLeft().text, "T ", "\(layout): the space stays context")
+        }
+        let shell = makeShell(MemoryHalfPunctStore(spaceBehavior: "commit"))
+        let c = Controller(shell)
+        c.session.activate()
+        c.client.before = "T "
+        XCTAssertEqual(c.readLeft().text, "T", "standard layout: commit mode trims")
+    }
+
     func testAfterACommitWithASpaceTheNextCompositionStillSeesTheText() {
         let c = Controller(makeShell(MemoryHalfPunctStore(spaceBehavior: "commit")))
         c.session.activate()

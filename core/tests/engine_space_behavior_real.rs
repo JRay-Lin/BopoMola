@@ -25,6 +25,8 @@ fn key_of(tok: &str) -> Key {
         "S-_" => Key { kind: KeyKind::Space, ch: '\0', modifiers: MOD_SHIFT },
         "Esc" => Key::new(KeyKind::Esc),
         "Tab" => Key::new(KeyKind::Tab),
+        "Left" => Key::new(KeyKind::Left),
+        t if t.len() == 1 && t.chars().all(|c| c.is_ascii_uppercase()) => Key::ch(t.to_ascii_lowercase().chars().next().unwrap(), MOD_SHIFT),
         t => Key::ch(t.chars().next().unwrap(), 0),
     }
 }
@@ -44,6 +46,19 @@ fn the_entered_row_keeps_its_space() {
         assert!(want.last().unwrap().4 > 0, "the original rules open the window");
         for b in [1, 2] {
             assert!(trace(&mut app(scheme, b), "s u 3 Tab _") == want, "scheme {scheme}, preference {b}");
+        }
+    }
+}
+
+/// The same with an English run open (Shift+letters): the Space that leaves the row ends the run under the original rules.
+#[test]
+fn the_entered_row_keeps_its_space_with_an_english_run_open() {
+    for scheme in [0, 2] {
+        let mut e = app(scheme, 0);
+        let want = trace(&mut e, "s u 3 H i Tab _");
+        assert!(!e.syllables().iter().any(|r| r == "_punct_ "), "the original rules end the run without a space");
+        for b in [1, 2] {
+            assert!(trace(&mut app(scheme, b), "s u 3 H i Tab _") == want, "scheme {scheme}, preference {b}");
         }
     }
 }
@@ -79,6 +94,15 @@ fn automatic_english_types_the_space_and_esc_takes_both_back() {
     let t = trace(&mut c, "s p e e c h _");
     assert!(t.last().unwrap().1 == "speech " && c.syllables() == ["_punct_speech", "_punct_ "]);
     assert!(trace(&mut c, "Esc") == undone, "Esc takes the token and its space back to the syllable");
+
+    // Commit mode away from the end inserts the space unit as compose mode does, and Esc takes both back the same way.
+    let mut o = auto(0);
+    trace(&mut o, "s u 3 Left s p e e c h _");
+    let undone = trace(&mut o, "Esc");
+    let mut m = auto(1);
+    trace(&mut m, "s u 3 Left s p e e c h _");
+    assert!(m.syllables().len() == 3 && m.syllables()[1] == "_punct_ ");
+    assert!(trace(&mut m, "Esc") == undone, "commit mode in the middle: Esc takes the token and its space back");
 
     let mut s = auto(1);
     let t = trace(&mut s, "s p e e c h _");

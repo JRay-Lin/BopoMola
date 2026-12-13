@@ -9701,7 +9701,11 @@ impl Engine {
         }
         // docs/spec/english-mixed.md §4.1: an open English run sees the key before anything else.
         if !self.run.is_empty() {
-            return self.run_key(k);
+            // docs/spec/keys-and-composition.md §4.1.4: the Space that left the entered row ends the run under the original rules too.
+            self.space_hold = row_space;
+            let r = self.run_key(k);
+            self.space_hold = false;
+            return r;
         }
         if self.backtick_leader {
             debug_assert!(self.key_scheme == 1 && self.cands.is_none() && !self.ascii);
@@ -10014,12 +10018,13 @@ impl Engine {
             KeyKind::Enter => return self.commit_enter(m), // 19, 19a
             KeyKind::Esc => {
                 // docs/spec/english-mixed.md §16.6: right after the token the comparison made at Space, Esc is the syllable those keys are today.
-                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| english_of(&self.syls[*i]) == Some(e.as_str())) {
+                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.syls.get(*i).and_then(|r| english_of(r)) == Some(e.as_str())) {
                     if self.cursor == i + 1 {
                         return self.auto_undo(i, e, syl);
                     }
-                    // docs/spec/keys-and-composition.md §4.1.4: compose mode put a space unit after the token in the same press; Esc takes both back.
-                    if self.cursor == i + 2 && self.space_behavior == 2 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
+                    // docs/spec/keys-and-composition.md §4.1.4: the preference put a space unit after the token in the same press (compose mode, or commit
+                    // mode away from the end); Esc takes both back.
+                    if self.cursor == i + 2 && self.space_behavior != 0 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
                         self.cursor = i + 1;
                         self.remove_syllable(i + 1)?;
                         return self.auto_undo(i, e, syl);
