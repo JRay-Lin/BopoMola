@@ -3499,21 +3499,36 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
 
 // ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
 
-/// The test engine with the shipped small model loaded and the semantic correction `rerank` (on in the App by default).
-fn model_engine(rerank: bool) -> Engine {
+/// The test engine with the shipped small model loaded, the semantic correction `rerank` (on in the App by default) and the background mode `async_on`
+/// (on in the macOS shell, §12.2).
+fn model_engine(rerank: bool, async_on: bool) -> Engine {
     let mut e = engine();
     e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
     e.set_rerank(rerank).unwrap();
+    e.set_pred_async(async_on);
     e
 }
 
+/// The output once the key's job (if any) is taken, run and applied, its row put in as `Engine::key` puts one (§12.1).
+fn settle(e: &mut Engine, mut o: Output) -> Output {
+    if let Some(job) = e.take_pred_job() {
+        if let Some(done) = e.apply_pred_job(job.run()).unwrap() {
+            (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+        }
+    }
+    o
+}
+
 #[test]
-fn the_small_model_orders_the_row_when_the_correction_is_on() {
+fn the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on() {
     let (_, plain) = build("我想喝一杯", &[], "ㄋ");
-    let (_, off) = build_in(model_engine(false), "我想喝一杯", &[], "ㄋ");
-    let (_, on) = build_in(model_engine(true), "我想喝一杯", &[], "ㄋ");
-    let (plain, off, on) = (row(&plain), row(&off), row(&on));
-    assert_eq!(off, plain, "correction off: the row of step 7, model loaded or not");
+    let plain = row(&plain);
+    let (_, sync_on) = build_in(model_engine(true, false), "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&sync_on), plain, "the synchronous mode never runs the model on the row");
+    let (mut e, o) = build_in(model_engine(false, true), "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "correction off: the row of step 7");
+    let (mut e, o) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
+    let on = row(&settle(&mut e, o));
     let sorted = |v: &[String]| {
         let mut v = v.to_vec();
         v.sort();
@@ -3528,21 +3543,28 @@ fn the_small_model_orders_the_row_when_the_correction_is_on() {
             assert!(at(drink) < at(other), "{drink} before {other}: {on:?}");
         }
     }
+    // A key that reads an owed row computes it itself (§12.4) in the same order as the applied job.
+    let (mut e, _) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
+    drop(e.take_pred_job());
+    let entered = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(row(&entered), on, "the caught-up row is the applied job's row");
 }
 
 #[test]
 fn a_learned_item_stays_in_front_of_the_model_order() {
-    let mut e = model_engine(true);
+    let mut e = model_engine(true, true);
     e.set_learning(true);
     e.set_left_context("我想喝一杯");
-    let base = row(&typ(&mut e, &[], "ㄋ"));
+    let o = typ(&mut e, &[], "ㄋ");
+    let base = row(&settle(&mut e, o));
     let pick = base.last().unwrap().clone();
     assert_ne!(base[0], pick, "precondition: {base:?}");
     enter_on(&mut e, &pick);
     e.key(kind(KeyKind::Enter)).unwrap();
     assert_eq!(e.key(kind(KeyKind::Enter)).unwrap().commit, pick);
     e.set_left_context("我想喝一杯");
-    let again = row(&typ(&mut e, &[], "ㄋ"));
+    let o = typ(&mut e, &[], "ㄋ");
+    let again = row(&settle(&mut e, o));
     let mut want = vec![pick.clone()];
     want.extend(base.iter().filter(|w| **w != pick).cloned());
     assert_eq!(again, want, "the learned item first, the others in the model's order");

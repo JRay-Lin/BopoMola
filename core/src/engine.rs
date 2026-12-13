@@ -392,6 +392,20 @@ enum PGroup {
     Mid,
 }
 
+/// docs/spec/prediction.md §3.3 step 8: the items no record weighs keep their places behind the learned ones and are ordered among themselves by the
+/// small model's log10 P per character (`scores`, made by the job; stable: equal values keep the order of step 7). A row with an English item
+/// (§3.5), fewer than two unlearned items, or an item the job did not score is left as step 7 made it.
+fn order_pred_by_model(all: &mut Vec<Pred>, scores: &HashMap<(usize, String), f64>) {
+    let learned = all.iter().take_while(|p| p.weight > 0.0).count();
+    if all.len() - learned < 2 || all.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
+        return;
+    }
+    let Some(v) = all[learned..].iter().map(|p| scores.get(&(p.start, p.word.clone())).copied()).collect::<Option<Vec<f64>>>() else { return };
+    let mut tail: Vec<(f64, Pred)> = v.into_iter().zip(all.drain(learned..)).collect();
+    tail.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.extend(tail.into_iter().map(|(_, p)| p));
+}
+
 /// What a query calls: the general `predict_capped` (with the history word), the digit context's `predict_digits_capped` (with its history word), or
 /// `predict_english_capped` for the English token `word` (its follower list is found again in the job's table) and the history word.
 enum PCall {
@@ -409,6 +423,8 @@ struct PQuery {
     key: String,
     /// The text the start's span shows now: an item that spells it is no prediction (docs/spec/prediction.md §3.3 step 1). Empty for a cut.
     shown: String,
+    /// The left context and the display before the start: what the small model reads in front of an item (docs/spec/prediction.md §3.3 step 8).
+    before: String,
     /// Whether a record of the learner can match this start (`PREDICT_SCAN` instead of `PREDICT_MAX`); decides whether items are weighed.
     gate: bool,
     call: PCall,
@@ -421,6 +437,8 @@ struct PQuery {
 /// The queries of one plan, in the order `recompute_pred` runs them: long starts, the cursor start, positions inside words.
 struct PredPlan {
     qs: Vec<PQuery>,
+    /// docs/spec/prediction.md §3.3 step 8: the small model and the rerank pool when the plan decided the row is ordered by it; `None` otherwise.
+    model: Option<(Arc<TinyLm>, Option<&'static crate::tinylm::rowpool::Pool>)>,
 }
 
 /// One entry a `predict_*_capped` call returned. `score` and `is_succ` mean something for a general query only: the cuts of the abbreviation composer
@@ -443,6 +461,8 @@ pub struct PredJob {
     etable: Option<Arc<EnglishTable>>,
     ecache: Option<Arc<EnWords>>,
     plan: Arc<PredPlan>,
+    /// The engine's current `pred_gen`: a job that is already stale skips the small model (docs/spec/prediction.md §12.3).
+    live: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The output of `PredJob::run`, for `Engine::apply_pred_job`. Holds input text, so no `Debug`.
@@ -450,6 +470,9 @@ pub struct PredResult {
     generation: u64,
     plan: Arc<PredPlan>,
     hits: Vec<Vec<PHit>>,
+    /// docs/spec/prediction.md §3.3 step 8: the small model's log10 P per character of every hit, by (start, word); `None` when the plan did not
+    /// ask for it, the job was stale before scoring, or the model returned an error.
+    model: Option<HashMap<(usize, String), f64>>,
     /// Measurement only: the time of each query's `predict_*_capped` call, for the probe's records.
     #[cfg(feature = "pred-probe")]
     nanos: Vec<u64>,
@@ -486,7 +509,45 @@ impl PredJob {
             nanos.push(started.elapsed().as_nanos() as u64);
             hits.push(h);
         }
-        PredResult { generation: self.generation, plan: self.plan.clone(), hits, #[cfg(feature = "pred-probe")] nanos }
+        let model = self.score_hits(&hits);
+        PredResult { generation: self.generation, plan: self.plan.clone(), hits, model, #[cfg(feature = "pred-probe")] nanos }
+    }
+
+    /// docs/spec/prediction.md §3.3 step 8, on this thread: every distinct word of each start scored once under that start's text, through the
+    /// rerank jobs' shared-prefix path (`TinyLm::ll_shared`, keyed with `key_for_len` for the start's longest word) in the rerank pool. Skipped when
+    /// the engine has planned a newer row since (the result would be dropped anyway), so typing fast spends no inference on stale rows.
+    fn score_hits(&self, hits: &[Vec<PHit>]) -> Option<HashMap<(usize, String), f64>> {
+        let (tl, pool) = self.plan.model.as_ref()?;
+        if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation {
+            return None;
+        }
+        let mut by_start: Vec<(usize, &str, Vec<&str>)> = Vec::new();
+        for (q, h) in self.plan.qs.iter().zip(hits) {
+            let i = match by_start.iter().position(|(st, ..)| *st == q.start) {
+                Some(i) => i,
+                None => {
+                    by_start.push((q.start, q.before.as_str(), Vec::new()));
+                    by_start.len() - 1
+                }
+            };
+            // Only the first `PREDICT_MAX` hits can be unlearned items of the row (step 2 keeps a later hit only for its weight), and learned items are
+            // not reordered, so the rest need no score.
+            for w in h.iter().take(PREDICT_MAX).map(|x| x.word.as_str()).filter(|w| !w.is_empty()) {
+                if !by_start[i].2.contains(&w) {
+                    by_start[i].2.push(w);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for (st, before, words) in by_start.into_iter().filter(|(.., w)| !w.is_empty()) {
+            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+            let key = tl.key_for_len(before, n);
+            let ll = crate::tinylm::rowpool::scope(*pool, || tl.ll_shared(&words, &key)).ok()?;
+            for (w, v) in words.into_iter().zip(ll) {
+                out.insert((st, w.to_string()), v / w.chars().count().max(1) as f64);
+            }
+        }
+        Some(out)
     }
 
     /// Test hook (the FFI panic test): every query's context key and shown text, so an injected panic payload carries input text.
@@ -1453,6 +1514,8 @@ pub struct Engine {
     pred_async: bool,
     /// docs/spec/prediction.md §12.3: renewed (from the process-wide counter, like `generation`) whenever something the row reads changes or the row is cleared, planned or applied.
     pred_gen: u64,
+    /// `pred_gen` shared with the jobs in flight, so a stale job skips the small model (`PredJob::score_hits`).
+    pred_live: Arc<std::sync::atomic::AtomicU64>,
     /// docs/spec/prediction.md §12.3: a job was planned for the current `pred_gen` and the row has not been applied, caught up or cleared since. While set, `pred` is empty and `pred_sel` is `None`.
     pred_owed: bool,
     /// The job of the last plan, until `take_pred_job` or the next change.
@@ -2813,6 +2876,7 @@ impl Engine {
             pred_dirty: false,
             pred_async: false,
             pred_gen: next_generation(),
+            pred_live: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pred_owed: false,
             pred_job: None,
             pred_catch_ups: 0,
@@ -3256,6 +3320,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
         self.finish_pred(r);
         self.handled().map(Some)
     }
@@ -3356,6 +3421,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn read_learner(&self) -> Option<&Learner> {
@@ -5752,6 +5818,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// docs/spec/macos-shell.md §8.6.4: the output value of a prediction row, 2 when the setting is vertical and
@@ -5942,7 +6009,8 @@ impl Engine {
                 Some(word) => PCall::English(word, v),
                 None => PCall::General(v),
             };
-            Some(PQuery { group, start: s, key, shown, gate, call, units, mode, limit, max_chars })
+            let before = format!("{}{before}", self.left);
+            Some(PQuery { group, start: s, key, shown, before, gate, call, units, mode, limit, max_chars })
         };
         // Path starts are strictly increasing (every token is at least one position wide), so no start repeats.
         let mut qs: Vec<PQuery> = long_starts.into_iter().filter_map(|s| query(s, PGroup::Long)).collect();
@@ -5975,7 +6043,8 @@ impl Engine {
                                     r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
                                 }));
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
-                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), gate, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
+                        let before = format!("{}{before}", self.left);
+                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
                     }
                 }
             }
@@ -5987,7 +6056,18 @@ impl Engine {
         if qs.is_empty() {
             return None;
         }
-        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs }) })
+        // docs/spec/prediction.md §3.3 step 8: the small model orders the row only in the background mode (§12; it must not run on the thread that
+        // handles keys), with the correction on, no query in an English word's context, and every start's text empty or ending in Han (after English or
+        // a digit the model has no Han context to go on).
+        let model = self
+            .tinylm
+            .clone()
+            .filter(|_| self.pred_async && self.jobs_on())
+            .filter(|_| !qs.iter().any(|q| matches!(q.call, PCall::English(..))))
+            .filter(|_| qs.iter().all(|q| q.before.chars().last().is_none_or(is_han)))
+            .map(|tl| (tl, self.rerank_pool));
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
+        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
     }
 
     /// docs/spec/prediction.md §12.1, the apply: steps 2 to 7 of docs/spec/prediction.md §3.3 on what the queries returned, which set `self.pred`.
@@ -6058,48 +6138,12 @@ impl Engine {
         let mut words = HashSet::new();
         all.retain(|p| words.insert(p.word.clone())); // step 7
         all.truncate(PREDICT_MAX);
-        // An English word's context (docs/spec/english-mixed.md §13) has its own order: step 8 leaves such a row as it is.
-        if !r.plan.qs.iter().any(|q| matches!(q.call, PCall::English(..))) {
-            self.order_pred_by_model(&mut all);
+        if let Some(m) = &r.model {
+            order_pred_by_model(&mut all, m);
         }
         self.pred = all;
     }
 
-    /// docs/spec/prediction.md §3.3 step 8: with the semantic correction on (`jobs_on`), the items no record weighs keep their places
-    /// behind the learned ones and are ordered among themselves by the small model's log10 P per character of the word, given the left
-    /// context and the display before the item's start (stable: equal values keep the order of step 7). Items with one start share the text
-    /// before them, so each start is one shared-prefix call (`TinyLm::ll_shared`, keyed with `key_for_len` for the start's longest word),
-    /// run in the rerank pool. A row holding an English item (§3.5), or a model error, leaves the row as step 7 made it.
-    fn order_pred_by_model(&self, all: &mut Vec<Pred>) {
-        let Some(tl) = self.tinylm.as_ref().filter(|_| self.jobs_on()) else { return };
-        let learned = all.iter().take_while(|p| p.weight > 0.0).count();
-        if all.len() - learned < 2 || all.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
-            return;
-        }
-        let shown: Vec<char> = self.shown().0.chars().collect();
-        let mut ll = vec![0.0; all.len() - learned];
-        let mut starts: Vec<usize> = all[learned..].iter().map(|p| p.start).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        // The text before a start must end in Han (or be empty): after English or a digit the model has no Han context to go on.
-        let before_of = |st: usize| -> String { self.left.chars().chain(shown.iter().take(st).copied()).collect() };
-        if starts.iter().any(|&st| before_of(st).chars().last().is_some_and(|c| !is_han(c))) {
-            return;
-        }
-        for st in starts {
-            let idx: Vec<usize> = (0..all.len() - learned).filter(|&i| all[learned + i].start == st).collect();
-            let n = idx.iter().map(|&i| all[learned + i].word.chars().count()).max().unwrap_or(1);
-            let key = tl.key_for_len(&before_of(st), n);
-            let cands: Vec<&str> = idx.iter().map(|&i| all[learned + i].word.as_str()).collect();
-            let Ok(v) = crate::tinylm::rowpool::scope(self.rerank_pool, || tl.ll_shared(&cands, &key)) else { return };
-            for (&i, x) in idx.iter().zip(v) {
-                ll[i] = x / all[learned + i].word.chars().count().max(1) as f64;
-            }
-        }
-        let mut tail: Vec<(f64, Pred)> = ll.into_iter().zip(all.drain(learned..)).collect();
-        tail.sort_by(|a, b| b.0.total_cmp(&a.0));
-        all.extend(tail.into_iter().map(|(_, p)| p));
-    }
 
     /// Weight of `word` for `reading` under context `key` (sentence-start key: `next` is the syllable after the word, `None` for a
     /// predicted word, which ends at the cursor) at the exact or last-character level; the global level

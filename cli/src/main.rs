@@ -2098,6 +2098,8 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     eprintln!("digits: source={}", e.digits_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
+    let pred_tiny_async = tinylm.is_some();
+    e.set_pred_async(pred_tiny_async);
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
         e.reset(ResetMode::Discard);
@@ -2107,7 +2109,16 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             let keys = cli::replay::keys_of(syl).ok_or_else(|| format!("row {}: a token has no key", r_idx + 1))?;
             for k in keys {
                 k_idx += 1;
-                let o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                let mut o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                // With --tinylm the row is the background mode's (docs/spec/prediction.md §3.3 step 8 runs only there): its job is taken, run and
+                // applied at once, and the row it brings is the key's row.
+                if pred_tiny_async {
+                    if let Some(job) = e.take_pred_job() {
+                        if let Some(done) = e.apply_pred_job(job.run()).map_err(|_| "engine error on apply_pred_job".to_string())? {
+                            (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+                        }
+                    }
+                }
                 if o.selected.is_some() {
                     return Err(format!("row {}: key {} opened a candidate window", r_idx + 1, k_idx));
                 }
