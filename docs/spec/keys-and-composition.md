@@ -132,7 +132,7 @@
 
 1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）；符號選單開著時（`key_scheme == 2`、`cands.sym != 0`）緊接在後處理，只收無修飾鍵視窗鍵（含 `CHAR` 與 `KEYPAD` `'1'`–`'9'`），其餘鍵（含數字鍵盤 `'0'`、運算子與修飾鍵）一律吃掉不動（§4.1.2、§4.1.3）。
 2. 預測列已進入時的 ⌘⌫（規則 0）；候選窗開著時的 ⌘⌫（遺忘選取的詞，見 `docs/spec/learning.md`；規則 0a）。這兩條在規則 1 之前，否則 ⌘ 會被直通。
-3. 規則 1o（Option 加主鍵區的鍵：全形字元），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
+3. 規則 1o（Option 加主鍵區的鍵：全形字元）、規則 1w（Option+Backspace 刪詞），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
 4. 單按 Shift 切換的英數狀態（§9.3；`KEYPAD` 見 §4.1.3 第 3 步）。
 5. 已進入的預測列（規則 1a–1e；`KEYPAD` 見 §4.1.3 第 4 步）。
 6. 數字串、英文段（`docs/spec/english-mixed.md`；緊接在取出被動預測列 `old` 與檢查 `Tab` 之後先執行 `Shift+Keypad` 守衛，再處理無修飾鍵 `KEYPAD` 的 `drun`/`run`，見 §4.1.3 第 5–6 步）。
@@ -149,7 +149,8 @@
 |---|---|---|---|
 | 0 | 預測列已進入 | ⌘⌫ | 遺忘選取的那一項（不動任何固定詞）：丟掉同一個（詞、讀音）的待學記錄，照候選窗 ⌘⌫ 的規則改寫學習檔（學習暫停時也可以），重算預測列；仍是已進入，選取移到那個詞的新位置（不在列中是 0）。未進入時照規則 1 直通 |
 | 0a | 候選窗開啟 | ⌘⌫ | 遺忘反白的詞，窗保持開著（細節見 §6.6 與 `docs/spec/learning.md`）；反白在預測項目時照規則 0 的遺忘 |
-| 1 | 任何 | 帶 Option、Command、Caps Lock，或帶 Control（習慣 0 下不含修飾鍵恰為 Control 的 `Ctrl+\`；習慣 1 下不含規則 1m 的 6 鍵 `Ctrl+,`、`Ctrl+.`、`Ctrl+;`、`Ctrl+'`、`Ctrl+[`、`Ctrl+]`，而 `Ctrl+\` 屬本條直通；習慣 0 開了「用 Ctrl 打全形標點」時也不含規則 1m 的鍵，`Ctrl+\` 仍照規則 2，見 §4.1.1；`Ctrl+Shift+\` 兩習慣皆屬本條） | 不處理（直通，`handled` 0、`commit` 空），**不改任何狀態**：一段組字中間插入任意個本條的鍵，之後的輸出和沒按過時逐欄位相同。規則 1o 的鍵（Option、Option+Shift 加主鍵區的鍵，不在 ASCII 狀態）與規則 1m 的 11 鍵（按鍵習慣 1，或習慣 0、2 開了「用 Ctrl 打全形標點」時；6 個 `Ctrl+<symbol>` 與 5 個 `Ctrl+Shift+<symbol>`，見 §4.1.1）除外 |
+| 1 | 任何 | 帶 Option、Command、Caps Lock，或帶 Control（習慣 0 下不含修飾鍵恰為 Control 的 `Ctrl+\`；習慣 1 下不含規則 1m 的 6 鍵 `Ctrl+,`、`Ctrl+.`、`Ctrl+;`、`Ctrl+'`、`Ctrl+[`、`Ctrl+]`，而 `Ctrl+\` 屬本條直通；習慣 0 開了「用 Ctrl 打全形標點」時也不含規則 1m 的鍵，`Ctrl+\` 仍照規則 2，見 §4.1.1；`Ctrl+Shift+\` 兩習慣皆屬本條） | 不處理（直通，`handled` 0、`commit` 空），**不改任何狀態**：一段組字中間插入任意個本條的鍵，之後的輸出和沒按過時逐欄位相同。規則 1o 的鍵（Option、Option+Shift 加主鍵區的鍵，不在 ASCII 狀態）與規則 1m 的 11 鍵（按鍵習慣 1，或習慣 0、2 開了「用 Ctrl 打全形標點」時；6 個 `Ctrl+<symbol>` 與 5 個 `Ctrl+Shift+<symbol>`，見 §4.1.1）、規則 1w 的組字中 Option+Backspace 除外 |
+| 1w | 按鍵習慣 0，標準或倚天排列，組字區有內容 | Option+Backspace（Mac 鍵盤上的 Option+Delete） | 關閉候選窗與預測選取，刪除游標左側的詞或未完成音節，不送出文字。游標在詞中時只刪左側部分，在組字起點時吃掉按鍵並保留組字。組字區空時直通 App。細節見 §6.5 |
 | 1o | 不在 ASCII 狀態（§9.3） | Option 或 Option+Shift（沒有 Command、Control、Caps Lock）加 §8.1 Option 表的鍵：`` ` ``、`1`–`0`、`-`、`=`、`[`、`]`、`\`、`;`、`'`、`,`、`.`、`/`、a–z | 規則 1 的例外，照蘋果注音（§8.1）。**插入**（沒有未完成音節、候選窗關著、預測列沒有進入、沒有英文段與數字串；組字區空或有字都算）：把 §8.1 Option 表的字元照規則 2 當一個標點單位插入游標處（不送出），預測列照規則 2 處理，Enter 才送出。**吃掉**（有未完成音節，含只有聲母與可省略韻母的多個單位；候選窗開著；預測列已進入；英文段或數字串開著）：`handled` 1、`commit` 空，其他輸出欄位與上一個輸出相同，**不改任何狀態**，保證同規則 1：一段按鍵中間插入任意個被吃掉的鍵，之後的輸出和沒按過時逐欄位相同（顯示中的預測列、待歸鍵、短詞與自動回退的標記、前文、待學記錄都留著）。未完成音節的吃掉與兩種插入是實測；候選窗、預測列、英文段、數字串的吃掉沒有量過。ASCII 狀態下不套用，這些鍵照規則 1 直通 |
 | 1a | 預測列已進入 | 1–9（無修飾鍵） | 選預測列的第 n 個（超過個數就吃掉、不動作） |
 | 1b | 預測列已進入 | ←→、Tab（無 Shift） | 移動選取（Tab 往後），到兩端停住。設定是直排時 ↓ 同 →、↑ 同 ←，也在兩端停住；橫排時 ↑↓ 不是預測列的鍵，照規則 1e |
@@ -430,9 +431,11 @@
 - 放開的詞與新音節都是自由的，不再被固定，之後打的音節可以再改寫它們（例：「她是」＋ ㄐㄧˋ ㄓㄜˇ →「她是記者」，與蘋果注音相同）。例外是 §5.3：放開後的自由段超過 W 時同一鍵再固定。
 - 驗證：`insert_after_repick_merges_with_the_frozen_neighbour`、`insert_that_does_not_merge_keeps_the_frozen_word`、`insert_with_a_frozen_word_on_each_side`、`insert_inside_a_frozen_word_keeps_both_halves`、`apple_case_1_typing_on_after_a_repick_rewrites_the_neighbour`、`apple_case_4_typing_on_after_a_repick_gives_the_new_word`。
 
-### 6.5 刪除音節（`remove_syllable`）
+### 6.5 刪除音節與詞（`remove_syllable`、規則 1w）
 
 - 刪除前，畫面路徑上含該音節的詞（解碼出來的、凍結的、手動改選的都算）若有兩個以上音節，其餘音節就地變成單字凍結詞（有單字條目才保留，其餘交給解碼），標成「刪除拆出」；手動改選的那個詞本身照一般規則移除（待學紀錄跟著消失，拆出的單字是凍結詞、不學）。再刪那個音節，右邊的固定詞平移。標點、英文 token、空白單位只佔一個音節，不受影響。
+- Option+Backspace 先刪游標處整個未完成的注音單位。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
+- 驗證規則 1w：`core/tests/engine.rs` 的 `option_backspace_deletes_the_previous_word_in_both_zhuyin_layouts` 與 `option_backspace_still_passes_through_in_other_key_schemes`，以及 `macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testOptionDeleteClearsMarkedTextAndTheNextSyllableStartsFresh`。
 - 沒有「放開紀錄」：刪字不會把舊字放回（「她世界」Backspace →「她世」）。
 - 「刪除拆出」的單字在新打一個音節（`insert_token` 的音節）時、在解碼之前全部放開，照未固定的段落重新解碼（「他世界」Backspace →「他世」，再打 ㄏㄣˇ →「他是很」，與蘋果注音相同）。在那之前畫面照舊保留；Backspace、Delete、方向鍵、改選、送出都不放開。改選與預測選取凍結的詞、手動改選的詞不受影響。
 - 驗證：`backspace_after_a_merge_fixes_the_word_again`、`deleting_inside_a_frozen_word_keeps_the_rest`、`backspace_in_a_merged_or_frozen_word_like_apple`、`apple_case_2_backspace_keeps_the_rest_of_a_decoded_word`、`section_15_a_new_syllable_frees_the_pieces_a_backspace_split_off`、`section_15_arrow_keys_do_not_free_the_pieces_but_the_next_syllable_does`、`section_15_a_repick_freeze_is_not_released_by_a_new_syllable`（`core/tests/engine_repick.rs`）。
@@ -515,7 +518,7 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 | a–z | 全形小寫 ａ–ｚ（U+FF41–FF5A） | 全形大寫 Ａ–Ｚ（U+FF21–FF3A） |
 
 - Option 表照蘋果注音在虛擬機（macOS 26.6.2）用 HID 層的按鍵事件實測（2026-11-20）：上表字母以外的 42 格全量過，字母量了 a、u 兩個鍵，其他字母照同一個規律，沒有量。蘋果注音的 Option+Shift+B／L／H／E 另有功能（符號視窗、尋找輸入碼、半形標點、說明），善解不做，這幾個鍵照字母出全形大寫。組字區空時字元進組字區、不直接送出（接著的 Return 被吃掉、送出那個字元）；組字區有完整的字時插在游標處（ㄘㄜˋ 之後按 Option+; 再按 Return 得到「測；」）；最後是未完成音節時沒有作用（只有 ㄘ 時按了再按 Return，送出的是 ㄘ；「測」後接 ㄘ 時得到「測ㄘ」）。蘋果注音的半形英文模式下 Option 沒有效果，見 §9.2。程式裡是 `OPTION_KEYS`、`OPTION_PLAIN`、`OPTION_SHIFT`（各 21 個）與 `option_char`。非美式鍵盤配置照實體鍵位（§2.2），沒有量。
-- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、Backspace、空白、Enter、Tab 照規則 1 直通）。
+- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、空白、Enter、Tab 照規則 1 直通；Option+Backspace 見規則 1w）。
 - Shift 表只認修飾鍵恰為 Shift；單按表只認沒有修飾鍵。倚天排列的 `'`、`=` 是注音鍵，照舊。程式裡是 `SHIFT_PUNCT`（13 個）與 `PLAIN_PUNCT`（6 個）；標點排列 1 和它們不同的格另放在 `SHIFT_PUNCT_1`（8 個）與 `PLAIN_PUNCT_1`（2 個），查不到的鍵用排列 0 的表。
 - **標點排列**（`shanjie_engine_set_punct_layout`，殼的偏好鍵 `punctLayout`）：0 是上面的表（蘋果注音，預設；殼的值 `apple`，沒有值或不認得的值也是），1 是小麥注音的排列（殼的值 `mcbopomofo`），2 是新酷音的排列（只在按鍵習慣 2 讀，習慣 0、1 下等於 0；見下面的排列 2）；其他值回 2、狀態不變。回傳碼與快照同 `set_candidate_vertical`（畫面上的東西不變，快照等於呼叫前的輸出），下一個鍵就照新值。排列 1 只有下面 10 格和排列 0 不同，其餘的鍵照排列 0：
 

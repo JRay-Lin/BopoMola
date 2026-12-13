@@ -107,7 +107,7 @@ fn row1_passthrough_keys_leave_no_trace() {
         Key::ch('a', MOD_COMMAND),
         // Option with a key of the main block is rule 1o (`engine_option.rs`); with another modifier, or another key, it is still rule 1.
         Key::ch('s', MOD_OPTION | MOD_COMMAND),
-        Key { kind: KeyKind::Backspace, ch: '\0', modifiers: MOD_OPTION },
+        Key { kind: KeyKind::Backspace, ch: '\0', modifiers: MOD_OPTION | MOD_SHIFT },
         Key::ch('s', MOD_CAPSLOCK),
         Key::ch('a', MOD_CONTROL),
         Key::ch('\\', MOD_CONTROL | MOD_SHIFT),
@@ -126,6 +126,47 @@ fn row1_passthrough_keys_leave_no_trace() {
     }
     for key in [plain('3'), Key::new(KeyKind::Left), Key::new(KeyKind::Enter)] {
         assert!(k(&mut a, key) == k(&mut b, key));
+    }
+}
+
+#[test]
+fn option_backspace_deletes_the_previous_word_in_both_zhuyin_layouts() {
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    for (layout, nihao, ni) in [(Layout::Standard, NIHAO, "su"), (Layout::Eten, "ne3hz3", "ne")] {
+        let mut e = eng(layout);
+        assert!(k(&mut e, delete) == blank(false));
+        assert_eq!(typ(&mut e, nihao).preedit, "你好");
+        k(&mut e, Key::ch(',', MOD_SHIFT));
+        typ(&mut e, nihao);
+        assert!(kk(&mut e, KeyKind::Space).selected.is_some());
+        let deleted = k(&mut e, delete);
+        assert!(deleted.handled && deleted.commit.is_empty() && deleted.selected.is_none());
+        assert_eq!(deleted.preedit, "你好，");
+
+        assert_eq!(typ(&mut e, ni).preedit, "你好，ㄋㄧ");
+        assert_eq!(k(&mut e, delete).preedit, "你好，", "the whole unfinished syllable is removed first");
+        assert_eq!(kk(&mut e, KeyKind::Enter).commit, "你好，");
+
+        typ(&mut e, nihao);
+        kk(&mut e, KeyKind::Left);
+        let deleted = k(&mut e, delete);
+        assert_eq!(deleted.preedit, "好", "the part to the right of the cursor stays");
+        assert_eq!(deleted.cursor_utf16, 0);
+        let at_start = k(&mut e, delete);
+        assert!(at_start.handled && at_start.commit.is_empty());
+        assert_eq!(at_start.preedit, "好", "the App cannot delete through the composition at its start");
+    }
+}
+
+#[test]
+fn option_backspace_still_passes_through_in_other_key_schemes() {
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    for scheme in [1, 2] {
+        let mut e = std();
+        e.set_key_scheme(scheme).unwrap();
+        let before = typ(&mut e, NIHAO);
+        let after = k(&mut e, delete);
+        assert!(after == Output { handled: false, ..before });
     }
 }
 

@@ -6623,28 +6623,28 @@ impl Engine {
             } else if !self.syls.is_empty() {
                 // 6. Decoded segment from `path` (LM) or `unigram_spans` (no LM)
                 let target = if self.cursor == 0 { 0 } else { (self.cursor - 1).min(self.syls.len() - 1) };
-                let found = if self.lm.is_some() {
-                    let mut pos = 0;
-                    let mut hit = None;
-                    for pw in &self.path {
-                        let end = pos + pw.syllables;
-                        if pos <= target && target < end {
-                            hit = Some((pos, end));
-                            break;
-                        }
-                        pos = end;
-                    }
-                    hit
-                } else {
-                    self.unigram_spans.iter().copied().find(|&(s, e)| s <= target && target < e)
-                };
-                found.map_or((0, 0), |(s, e)| span_utf16(s, e))
+                self.decoded_span_at(target).map_or((0, 0), |(s, e)| span_utf16(s, e))
             } else {
                 (0, 0)
             }
         };
         debug_assert!(res.0 + res.1 <= total_utf16);
         res
+    }
+
+    fn decoded_span_at(&self, target: usize) -> Option<(usize, usize)> {
+        if self.lm.is_none() {
+            return self.unigram_spans.iter().copied().find(|&(start, end)| start <= target && target < end);
+        }
+        let mut start = 0;
+        for word in &self.path {
+            let end = start + word.syllables;
+            if target < end {
+                return Some((start, end));
+            }
+            start = end;
+        }
+        None
     }
 
     fn view(&self, handled: bool, commit: String) -> Output {
@@ -9473,6 +9473,10 @@ impl Engine {
                 return self.insert_punct(p);
             }
         }
+        // Rule 1w: keep the App from independently deleting the marked text while the engine still owns it.
+        if self.key_scheme == 0 && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.composition_empty() {
+            return self.delete_previous_word();
+        }
         // 1: pass through, no state change.
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs && !menu_ctrl) {
             return self.passthrough(String::new());
@@ -10595,7 +10599,7 @@ impl Engine {
                 self.fixed.push(f);
                 continue;
             }
-            for p in self.pieces(f.start, f.end, &f.word, None) {
+            for p in self.pieces(f.start, f.end, &f.word) {
                 starts.push(p.start);
                 self.fixed.push(p);
             }
@@ -10605,50 +10609,105 @@ impl Engine {
     }
 
     /// The single-character frozen words of `word` over `[start, end)` (one character per syllable, and the character an
-    /// entry for its syllable), leaving out syllable `skip`; the rest of the word is left to the decoder.
-    fn pieces(&self, start: usize, end: usize, word: &str, skip: Option<usize>) -> Vec<Fixed> {
+    /// entry for its syllable); the rest of the word is left to the decoder.
+    fn pieces(&self, start: usize, end: usize, word: &str) -> Vec<Fixed> {
         let Some(st) = &self.lm else { return Vec::new() };
         if word.chars().count() != end - start {
             return Vec::new();
         }
         (start..end)
             .zip(word.chars())
-            .filter(|&(i, ch)| Some(i) != skip && st.capped.best_lp_delta(&self.syls[i..=i], &ch.to_string()).is_some())
+            .filter(|&(i, ch)| st.capped.best_lp_delta(&self.syls[i..=i], &ch.to_string()).is_some())
             .map(|(i, ch)| Fixed::frozen(i, i + 1, ch.to_string()))
             .collect()
     }
 
+    fn delete_previous_word(&mut self) -> Result<Output, EngineError> {
+        self.cands = None;
+        self.clear_pred();
+        self.up_run = None;
+        self.pred_dirty = true;
+        if !self.run.is_empty() {
+            let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+            let word_end = self.run.trim_end_matches(separator).len();
+            let start = self.run[..word_end].rfind(separator).map_or(0, |i| i + 1);
+            self.run.truncate(start);
+            self.run_ascii &= !self.run.is_empty();
+            self.run_rev &= !self.run.is_empty();
+            self.revert_point = None;
+            self.run_closed()?;
+        } else if let Some(mut run) = self.drun.take() {
+            self.d_reuse.clear();
+            self.clear_pend();
+            self.d_shown = 0;
+            if run.m < run.buf.len() {
+                // Drop the unfinished Zhuyin tail and keep any digits visible before it.
+                run.buf.truncate(run.m);
+                if !run.buf.is_empty() || !run.emitted.is_empty() {
+                    self.d_shown = run.emitted.len() + run.m;
+                    self.drun = Some(run);
+                }
+            } else if !run.emitted.is_empty() {
+                let end = self.cursor;
+                // A long digit run may have already sent its oldest tokens to the App.
+                self.cursor = end.saturating_sub(run.emitted.len());
+                if self.cursor < end {
+                    self.remove_syllables(self.cursor, end)?;
+                }
+            }
+        } else if !self.pending().is_empty() {
+            self.clear_pend();
+        } else if self.cursor > 0 {
+            let end = self.cursor;
+            let start = self.syls[..end].iter().rposition(|reading| !is_space_unit(reading)).map_or(0, |target| {
+                self.decoded_span_at(target).map_or(target, |(start, _)| start)
+            });
+            self.cursor = start;
+            self.remove_syllables(start, end)?;
+        }
+        self.handled()
+    }
+
     fn remove_syllable(&mut self, i: usize) -> Result<(), EngineError> {
-        // docs/spec/keys-and-composition.md §6.5: the displayed word that holds syllable `i` (decoded, frozen or user-chosen) keeps its
-        // other syllables as single-character frozen words. A user-chosen word itself is removed below, with its pending learn.
+        self.remove_syllables(i, i + 1)
+    }
+
+    fn remove_syllables(&mut self, start: usize, end: usize) -> Result<(), EngineError> {
+        // §6.5: freeze the surviving pieces of a split word, and discard the pending learn for the original word.
+        let mut survivors = Vec::new();
         if self.path.iter().map(|p| p.syllables).sum::<usize>() == self.syls.len() {
             let mut p = 0;
             for w in &self.path {
                 let q = p + w.syllables;
-                if p <= i && i < q && q - p > 1 {
-                    let mut pieces = self.pieces(p, q, &w.word, Some(i));
-                    pieces.iter_mut().for_each(|f| f.split_off = true);
-                    self.fixed.retain(|f| !(f.frozen && f.start == p && f.end == q));
-                    self.fixed.extend(pieces);
-                    self.fixed.sort_by_key(|f| f.start);
-                    break;
+                if p < end && start < q && (p < start || end < q) {
+                    survivors.extend(self.pieces(p, q, &w.word).into_iter().filter(|f| f.start < start || f.start >= end));
                 }
                 p = q;
             }
         }
-        self.syls.remove(i);
+        self.syls.drain(start..end);
+        let removed = end - start;
         self.fixed.retain_mut(|f| {
-            if f.end <= i {
+            if f.end <= start {
                 true
-            } else if f.start > i {
-                f.start -= 1;
-                f.end -= 1;
+            } else if f.start >= end {
+                f.start -= removed;
+                f.end -= removed;
                 f.key = None; // the user changed the text before it (docs/spec/learning.md §4.3)
                 true
             } else {
                 false
             }
         });
+        for mut piece in survivors {
+            piece.split_off = true;
+            if piece.start >= end {
+                piece.start -= removed;
+                piece.end -= removed;
+            }
+            self.fixed.push(piece);
+        }
+        self.fixed.sort_by_key(|f| f.start);
         self.refresh()
     }
 

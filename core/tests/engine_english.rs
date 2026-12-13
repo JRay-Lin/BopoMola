@@ -2882,6 +2882,30 @@ fn reset_commit_finished_drops_the_unfinished_syllable() {
     assert!(both(ResetMode::Commit).commit.ends_with("Ok"));
 }
 
+#[test]
+fn option_backspace_preserves_the_earlier_part_of_an_open_english_run() {
+    let mut e = eng();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    let o = run(&mut e, "S-a / b c");
+    assert_eq!(o.preedit, "A/bc");
+    let o = e.key(delete).unwrap();
+    assert!(o.handled && o.commit.is_empty());
+    assert_eq!(o.preedit, "A/");
+    assert_eq!(fields(&o), (0, 2));
+    assert_eq!(run(&mut e, "d Enter").commit, "A/d");
+}
+
+#[test]
+fn option_backspace_removes_trailing_spaces_with_the_preceding_word() {
+    let mut e = eng();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert_eq!(run(&mut e, "s u 3 c l 3 S-o k _ _ _").preedit, "你好Ok  ");
+    let o = e.key(delete).unwrap();
+    assert!(o.handled && o.commit.is_empty());
+    assert_eq!(o.preedit, "你好");
+    assert_eq!(run(&mut e, "Enter").commit, "你好");
+}
+
 // ---------- Issue #367: single Space in ASCII mode settles run and inserts half-width space ----------
 
 #[test]
