@@ -29,9 +29,12 @@ this account's XDG_DATA_HOME (bopomola/ 0700 and engine.lock 0600, owned by this
 Prints one PASS/FAIL/SKIP line per check, exits 1 on any failure. Typed text appears only in this test's own output (fixed public
 strings), never from the engine. Signals go only to the worker PIDs this test read from the supervisor's children.
 """
+import fcntl
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -570,10 +573,257 @@ def c2_steps(c, version):
         check("attributes: the underline only on IBus %d.%d.%d" % version, c.attr_types == {1}, repr(c.attr_types))
 
 
+def busy_check():
+    """Subprocess check: a worker whose ibus.sock.lock is busy still serves IBus normally."""
+    c = Client("bopomola-e2e-busy")
+    if not c.wait_ready(90):
+        check("worker with Fail::Busy loads and handles keys", False, "never handled a key within 90 s")
+        return 1
+    got = hk4g4_commit(c)
+    check("worker with Fail::Busy commits 測試", got == "測試", repr(got))
+    return 0 if failures == 0 else 1
+
+
+def ibus_ctrl_socket_steps(c):
+    """LINUX-W2-CLEAR-FCITX §4: verify ibus.sock permissions, NotReady, ClearLearning, silent drop of
+    non-control messages, ~2 s idle timeout, clean/bus-join-fail unlink, and Fail::Busy fallback."""
+    root = os.environ["BOPOMOLA_DATA"]
+    with open(os.path.join(root, "windows", "proto", "src", "lib.rs"), encoding="utf-8") as f:
+        proto = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
+
+    T_HELLO, T_KEY, T_GET_CONFIG, T_CLEAR_LEARNING = 1, 2, 6, 10
+    T_WELCOME, T_NOT_READY, T_CLEARED = 0x81, 0x83, 0x8A
+
+    def frame(ty, seq, body=b""):
+        return struct.pack("<IHHQ", 16 + len(body), proto, ty, seq) + body
+
+    def hello(seq=1):
+        return frame(T_HELLO, seq, struct.pack("<QIII", 0, os.getpid(), 0, 0))
+
+    def recv_exact(s, n):
+        buf = b""
+        while len(buf) < n:
+            part = s.recv(n - len(buf))
+            if not part:
+                raise EOFError
+            buf += part
+        return buf
+
+    def read_msg(s):
+        head = recv_exact(s, 16)
+        n, _p, ty, seq = struct.unpack("<IHHQ", head)
+        return ty, seq, recv_exact(s, n - 16)
+
+    def closed_without_answer(s, within=2.0):
+        s.settimeout(within)
+        try:
+            return s.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            return True
+        except socket.timeout:
+            return False
+
+    def connect_ctrl(path):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(path)
+        return s
+
+    ctrl_sock = os.path.join(os.environ["XDG_RUNTIME_DIR"], "bopomola", "ibus.sock")
+    check("ibus.sock exists with mode 0700", os.path.exists(ctrl_sock) and mode(ctrl_sock) == 0o700,
+          repr((os.path.exists(ctrl_sock), oct(mode(ctrl_sock)) if os.path.exists(ctrl_sock) else None)))
+
+    # Key and GetConfig on ibus.sock are silently dropped after Hello.
+    for label, payload in [
+        ("Key", frame(T_KEY, 2, struct.pack("<QIIIBI", 1, 1, ord("h"), 0, 1, 0))),
+        ("GetConfig", frame(T_GET_CONFIG, 2)),
+    ]:
+        s = connect_ctrl(ctrl_sock)
+        try:
+            s.sendall(hello())
+            ty, seq, _ = read_msg(s)
+            s.sendall(payload)
+            check(f"ibus.sock silently drops {label}", ty == T_WELCOME and seq == 1 and closed_without_answer(s),
+                  repr((hex(ty), seq)))
+        finally:
+            s.close()
+
+    # Hello followed by silence closes at ~2 s deadline.
+    s = connect_ctrl(ctrl_sock)
+    try:
+        t0 = time.time()
+        s.sendall(hello())
+        ty, seq, _ = read_msg(s)
+        closed = closed_without_answer(s, 4.0)
+        took = time.time() - t0
+        check("ibus.sock closes idle connection after ~2 s", ty == T_WELCOME and seq == 1 and closed and 1.5 <= took <= 3.5,
+              f"{hex(ty)} closed={closed} took={took:.2f}s")
+    finally:
+        s.close()
+
+    # ClearLearning clears in-memory learning and removes learning.tsv, then immediately closes the connection.
+    def top_preedit(keys):
+        c.press("Escape")
+        c.commits.clear()
+        c.type(keys)
+        got = c.preedit
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    orig_diannao = top_preedit(DIANNAO)
+    shown, _cur, committed, picked = c.pick_other(DIANNAO)
+    if picked is not None and committed == picked:
+        # Pick once more if needed so the learned candidate ranks first in memory.
+        if top_preedit(DIANNAO) != picked:
+            c.pick_other(DIANNAO)
+    learned_before = top_preedit(DIANNAO)
+    has_file_before = os.path.exists(LEARN_FILE)
+
+    s = connect_ctrl(ctrl_sock)
+    try:
+        s.sendall(hello())
+        ty_w, seq_w, _ = read_msg(s)
+        s.sendall(frame(T_CLEAR_LEARNING, 2))
+        ty_c, seq_c, body_c = read_msg(s)
+        closed = closed_without_answer(s, 1.0)
+        check("ibus.sock ClearLearning returns Cleared{ok: true}, removes learning.tsv, and closes immediately",
+              has_file_before and ty_w == T_WELCOME and seq_w == 1 and ty_c == T_CLEARED and seq_c == 2
+              and body_c == b"\x01" and closed and not os.path.exists(LEARN_FILE),
+              repr((has_file_before, hex(ty_w), hex(ty_c), body_c, closed, os.path.exists(LEARN_FILE))))
+    finally:
+        s.close()
+
+    after_clear = top_preedit(DIANNAO)
+    check("ibus.sock ClearLearning clears in-memory learned choice",
+          bool(orig_diannao) and learned_before == picked and after_clear == orig_diannao,
+          repr((orig_diannao, picked, learned_before, after_clear)))
+
+    # Standalone worker tests: umask(0o022) -> 0700 + NotReady + normal-exit unlink; bus-join return 4 unlink; Fail::Busy.
+    engine_bin = os.environ.get("ENGINE")
+    tmp_root = os.environ["T"]
+    if not engine_bin:
+        check("ENGINE exported by e2e.sh for ibus.sock lifecycle tests", False)
+        return
+
+    # 1. umask(0o022), NotReady before load, and normal exit unlinks ibus.sock.
+    run_nr = os.path.join(tmp_root, "run-nr")
+    data_nr = os.path.join(tmp_root, "data-nr")
+    cfg_nr = os.path.join(tmp_root, "cfg-nr")
+    for d in (run_nr, data_nr, cfg_nr):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    nr_bus = os.path.join(tmp_root, "nr-ibus.sock")
+    nr_addr = f"unix:path={nr_bus}"
+    nr_daemon = subprocess.Popen(
+        ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", f"--address={nr_addr}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    nr_worker = None
+    try:
+        deadline = time.time() + 10
+        while not os.path.exists(nr_bus) and time.time() < deadline:
+            time.sleep(0.05)
+        w_env = dict(
+            os.environ,
+            IBUS_ADDRESS=nr_addr,
+            XDG_RUNTIME_DIR=run_nr,
+            XDG_DATA_HOME=data_nr,
+            XDG_CONFIG_HOME=cfg_nr,
+            BOPOMOLA_TEST_LOAD_DELAY_MS="3000",
+        )
+        nr_worker = subprocess.Popen(
+            [engine_bin, "--ibus-worker"],
+            env=w_env,
+            preexec_fn=lambda: os.umask(0o022),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        nr_sock = os.path.join(run_nr, "bopomola", "ibus.sock")
+        deadline = time.time() + 5
+        while not os.path.exists(nr_sock) and time.time() < deadline:
+            time.sleep(0.05)
+        check("ibus.sock created 0700 even under parent umask(0o022)",
+              os.path.exists(nr_sock) and mode(nr_sock) == 0o700,
+              repr((os.path.exists(nr_sock), oct(mode(nr_sock)) if os.path.exists(nr_sock) else None)))
+        if os.path.exists(nr_sock):
+            s = connect_ctrl(nr_sock)
+            try:
+                s.sendall(hello())
+                ty, seq, _ = read_msg(s)
+                check("ibus.sock returns NotReady before model load",
+                      ty == T_NOT_READY and seq == 1 and closed_without_answer(s),
+                      repr((hex(ty), seq)))
+            finally:
+                s.close()
+        nr_daemon.terminate()
+        nr_daemon.wait(timeout=5)
+        rc_w = nr_worker.wait(timeout=10)
+        check("clean worker exit unlinks ibus.sock", rc_w == 0 and not os.path.exists(nr_sock),
+              repr((rc_w, os.path.exists(nr_sock))))
+    finally:
+        for p in (nr_worker, nr_daemon):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    # 2. Bus-join failure (return 4) unlinks ibus.sock via RAII guard.
+    run_bf = os.path.join(tmp_root, "run-bf")
+    os.makedirs(run_bf, mode=0o700, exist_ok=True)
+    os.chmod(run_bf, 0o700)
+    bf_env = dict(os.environ, IBUS_ADDRESS=f"unix:path={tmp_root}/missing-ibus.sock", XDG_RUNTIME_DIR=run_bf)
+    bf = subprocess.run([engine_bin, "--ibus-worker"], env=bf_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    bf_lock = os.path.join(run_bf, "bopomola", "ibus.sock.lock")
+    bf_sock = os.path.join(run_bf, "bopomola", "ibus.sock")
+    check("bus-join failure (exit 4) binds and unlinks ibus.sock via RAII guard",
+          bf.returncode == 4 and os.path.exists(bf_lock) and not os.path.exists(bf_sock),
+          repr((bf.returncode, os.path.exists(bf_lock), os.path.exists(bf_sock))))
+
+    # 3. Second worker hitting Fail::Busy on ibus.sock.lock logs and still serves IBus normally.
+    run_busy = os.path.join(tmp_root, "run-busy")
+    busy_bdir = os.path.join(run_busy, "bopomola")
+    os.makedirs(busy_bdir, mode=0o700, exist_ok=True)
+    os.chmod(run_busy, 0o700)
+    os.chmod(busy_bdir, 0o700)
+    lock_fd = os.open(os.path.join(busy_bdir, "ibus.sock.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    busy_bus = os.path.join(tmp_root, "busy-ibus.sock")
+    busy_addr = f"unix:path={busy_bus}"
+    busy_err = os.path.join(tmp_root, "busy.err")
+    busy_daemon = None
+    try:
+        with open(busy_err, "wb") as errf:
+            busy_daemon = subprocess.Popen(
+                ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", "--verbose", f"--address={busy_addr}"],
+                env=dict(os.environ, IBUS_ADDRESS=busy_addr, XDG_RUNTIME_DIR=run_busy),
+                stdout=subprocess.DEVNULL, stderr=errf,
+            )
+        deadline = time.time() + 10
+        while not os.path.exists(busy_bus) and time.time() < deadline:
+            time.sleep(0.05)
+        rc_b = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--busy-check"],
+            env=dict(os.environ, IBUS_ADDRESS=busy_addr, XDG_RUNTIME_DIR=run_busy),
+            timeout=120,
+        ).returncode
+        busy_daemon.terminate()
+        busy_daemon.wait(timeout=5)
+        err_text = open(busy_err, "rb").read()
+        check("Fail::Busy worker logs busy message and continues serving IBus",
+              rc_b == 0 and b"another engine serves the socket" in err_text,
+              repr((rc_b, b"another engine serves the socket" in err_text)))
+    finally:
+        if busy_daemon is not None and busy_daemon.poll() is None:
+            busy_daemon.kill()
+            busy_daemon.wait()
+        os.close(lock_fd)
+
+
 def main():
     IBus.init()
     if "--second" in sys.argv:
         return second_engine()
+    if "--busy-check" in sys.argv:
+        return busy_check()
     if "--installed" in sys.argv:
         return installed()
     version = ibus_version()
@@ -863,6 +1113,7 @@ def main():
           period[:3] == ["。", "．", "〉"] and "…" in period, repr(period))
 
     c2_steps(c, version)
+    ibus_ctrl_socket_steps(c)
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.
     killed_at = time.time()

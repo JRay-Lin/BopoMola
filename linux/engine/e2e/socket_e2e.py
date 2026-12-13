@@ -33,7 +33,7 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
 T_GET_DIAG, T_CLEAR_LEARNING, T_MENU_ACTION, T_SET_APP = 9, 10, 12, 13
-T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88
+T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x8A
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
@@ -331,7 +331,7 @@ def malformed(e):
     s = fresh()
     s.sendall(frame(99, 1))
     cases.append(("unknown type first", closed_without_answer(s)))
-    for name, data in [("second Hello", hello(2)), ("unknown type", frame(99, 2)), ("ClearLearning", frame(T_CLEAR_LEARNING, 2)),
+    for name, data in [("second Hello", hello(2)), ("unknown type", frame(99, 2)),
                        ("MenuAction", frame(T_MENU_ACTION, 2, b"\x03")), ("GetDiag", frame(T_GET_DIAG, 2)),
                        ("left context over 256", key(2, 1, KIND_CHAR, ord("h"), left="字" * 257))]:
         s = fresh()
@@ -421,6 +421,7 @@ def main():
         t.s.close()
 
         revision3_flags(e, data)
+        clear_learning_checks(e, data)
         full_width_isolation(e)
         parity_w2_checks()
 
@@ -510,6 +511,50 @@ def revision3_flags(e, data):
             t.s.close()
         finally:
             le.stop()
+
+
+def clear_learning_checks(e, data):
+    """LINUX-W2-CLEAR-FCITX: ClearLearning clears store-holding engine (ok: true, removes learning.tsv)
+    and returns ok: false in memory-only mode."""
+    learn = os.path.join(data, "bopomola", "learning", "learning.tsv")
+    s = e.session()
+    try:
+        s.sendall(frame(T_CLEAR_LEARNING, 2))
+        ty, seq, body = read_msg(s)
+        if LINUX:
+            check("ClearLearning on store-holding engine returns Cleared{ok: true} and removes learning.tsv",
+                  ty == T_CLEARED and seq == 2 and body == b"\x01" and not os.path.exists(learn),
+                  repr((hex(ty), seq, body, os.path.exists(learn))))
+        else:
+            check("ClearLearning in memory-only mode (macOS) returns Cleared{ok: false}",
+                  ty == T_CLEARED and seq == 2 and body == b"\x00",
+                  repr((hex(ty), seq, body)))
+            skip("ClearLearning removes learning.tsv", "the learning store opens on Linux only")
+    finally:
+        s.close()
+
+    if LINUX:
+        # Second --socket engine sharing `data` while `e` holds engine.lock enters memory-only mode.
+        mem = Engine("mem-clear", data)
+        try:
+            sm = mem.wait_ready()
+            if not sm:
+                check("memory-only engine becomes ready within 90 s", False)
+                return
+            try:
+                sm.sendall(frame(T_GET_CONFIG, 2))
+                ty_c, seq_c, body_c = read_msg(sm)
+                # learning_status_flags is at byte offset 26 in ClientConfig (bit 0 = LEARNING_STATUS_UNAVAILABLE).
+                unavailable = ty_c == T_CONFIG and seq_c == 2 and len(body_c) >= 38 and (body_c[26] & 1) != 0
+                sm.sendall(frame(T_CLEAR_LEARNING, 3))
+                ty_r, seq_r, body_r = read_msg(sm)
+                check("ClearLearning on memory-only engine returns Cleared{ok: false}",
+                      unavailable and ty_r == T_CLEARED and seq_r == 3 and body_r == b"\x00",
+                      repr((unavailable, hex(ty_r), seq_r, body_r)))
+            finally:
+                sm.close()
+        finally:
+            mem.stop()
 
 
 def full_width_isolation(e):

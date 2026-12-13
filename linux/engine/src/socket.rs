@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const DIR_NAME: &str = "bopomola";
 pub const SOCK_NAME: &str = "engine.sock";
 pub const BIND_LOCK_NAME: &str = "engine.sock.lock";
+pub const IBUS_SOCK_NAME: &str = "ibus.sock";
+pub const IBUS_BIND_LOCK_NAME: &str = "ibus.sock.lock";
 /// `sizeof(sun_path) - 1`: the longest pathname a `sockaddr_un` holds with its NUL.
 pub const SUN_PATH_MAX: usize = 107;
 /// Connections open at once; the 17th is closed at accept.
@@ -140,15 +142,21 @@ impl Fail {
     }
 }
 
-/// `$XDG_RUNTIME_DIR/bopomola/engine.sock` for this value of `XDG_RUNTIME_DIR`: absolute, and the whole path within
+/// `$XDG_RUNTIME_DIR/bopomola/<sock_name>` for this value of `XDG_RUNTIME_DIR`: absolute, and the whole path within
 /// [`SUN_PATH_MAX`] bytes. Never a fallback to `/tmp`.
-pub fn socket_path(xdg_runtime_dir: Option<&OsStr>) -> Result<PathBuf, Fail> {
+pub fn socket_path_named(xdg_runtime_dir: Option<&OsStr>, sock_name: &str) -> Result<PathBuf, Fail> {
     let d = xdg_runtime_dir.filter(|v| v.as_bytes().first() == Some(&b'/')).ok_or(Fail::RuntimeDir)?;
-    let p = Path::new(d).join(DIR_NAME).join(SOCK_NAME);
+    let p = Path::new(d).join(DIR_NAME).join(sock_name);
     if p.as_os_str().len() > SUN_PATH_MAX || p.as_os_str().as_bytes().contains(&0) {
         return Err(Fail::RuntimeDir);
     }
     Ok(p)
+}
+
+/// `$XDG_RUNTIME_DIR/bopomola/engine.sock` for this value of `XDG_RUNTIME_DIR`: absolute, and the whole path within
+/// [`SUN_PATH_MAX`] bytes. Never a fallback to `/tmp`.
+pub fn socket_path(xdg_runtime_dir: Option<&OsStr>) -> Result<PathBuf, Fail> {
+    socket_path_named(xdg_runtime_dir, SOCK_NAME)
 }
 
 /// A folder this process may keep a socket in: a directory owned by the effective uid with no group or other bits (`exact`: mode
@@ -188,10 +196,10 @@ fn sub_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Fail> {
     }
 }
 
-/// `engine.sock.lock` under `dir`, opened like the learning lock and taken with `flock(LOCK_EX | LOCK_NB)`: only its holder may
+/// `<lock_name>` under `dir`, opened like the learning lock and taken with `flock(LOCK_EX | LOCK_NB)`: only its holder may
 /// remove a stale socket and bind.
-fn take_bind_lock(dir: &OwnedFd) -> Result<OwnedFd, Fail> {
-    let n = cstr(BIND_LOCK_NAME.as_bytes()).map_err(|_| Fail::Unsafe)?;
+fn take_bind_lock(dir: &OwnedFd, lock_name: &str) -> Result<OwnedFd, Fail> {
+    let n = cstr(lock_name.as_bytes()).map_err(|_| Fail::Unsafe)?;
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: open directory descriptor, NUL-terminated name, the mode as the variadic argument.
     let lock = owned(unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), flags, 0o600 as libc::c_uint) }).map_err(|_| Fail::Unsafe)?;
@@ -206,10 +214,10 @@ fn take_bind_lock(dir: &OwnedFd) -> Result<OwnedFd, Fail> {
     Ok(lock)
 }
 
-/// Removes a stale socket under the lock, binds `dir/engine.sock`, and checks what was bound.
-fn bind_in(dir: &OwnedFd, path: PathBuf, open_to_all: bool) -> Result<Bound, Fail> {
-    let lock = take_bind_lock(dir)?;
-    let n = cstr(SOCK_NAME.as_bytes()).map_err(|_| Fail::Unsafe)?;
+/// Removes a stale socket under the lock, binds `dir/<sock_name>`, and checks what was bound.
+fn bind_in(dir: &OwnedFd, path: PathBuf, sock_name: &str, lock_name: &str, open_to_all: bool) -> Result<Bound, Fail> {
+    let lock = take_bind_lock(dir, lock_name)?;
+    let n = cstr(sock_name.as_bytes()).map_err(|_| Fail::Unsafe)?;
     // SAFETY: open directory descriptor, NUL-terminated name; ENOENT is the usual answer.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), n.as_ptr(), 0) } != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
         return Err(Fail::Unsafe);
@@ -217,26 +225,40 @@ fn bind_in(dir: &OwnedFd, path: PathBuf, open_to_all: bool) -> Result<Bound, Fai
     // A pathname socket only: the path is absolute, so it never starts with the NUL of an abstract name.
     debug_assert!(path.as_os_str().as_bytes().first() == Some(&b'/'));
     let listener = UnixListener::bind(&path).map_err(|_| Fail::Unsafe)?;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let md = std::fs::symlink_metadata(&path).map_err(|_| Fail::Unsafe)?;
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let cleanup = || {
+        // SAFETY: open directory descriptor, NUL-terminated name of the socket just bound under our lock.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), n.as_ptr(), 0) };
+    };
+    let Ok(md) = std::fs::symlink_metadata(&path) else {
+        cleanup();
+        return Err(Fail::Unsafe);
+    };
     // Under umask 077 the socket is 0700 (not required to be exactly 0600): no group or other bit at all.
     if !md.file_type().is_socket() || md.uid() != euid() || md.mode() & 0o077 != 0 {
+        cleanup();
         return Err(Fail::Unsafe);
     }
-    if open_to_all {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).map_err(|_| Fail::Unsafe)?;
+    if open_to_all && std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).is_err() {
+        cleanup();
+        return Err(Fail::Unsafe);
     }
     Ok(Bound { listener, dev_ino: (md.dev(), md.ino()), path, _lock: lock })
 }
 
-/// Binds the engine's socket for this `XDG_RUNTIME_DIR` (§2.1 items 3-4).
-pub fn bind(xdg_runtime_dir: Option<&OsStr>) -> Result<Bound, Fail> {
-    #[cfg(feature = "dev")]
-    if let Some(d) = std::env::var_os("BOPOMOLA_TEST_SOCKET_DIR") {
-        return bind_for_test(Path::new(&d));
+fn refuse_root_or_setuid() -> bool {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    euid() == 0 || euid() != uid
+}
+
+/// Binds a named engine socket (`sock_name`, guarded by `lock_name`) under `$XDG_RUNTIME_DIR/bopomola`.
+/// Refuses root or set-uid processes before touching the filesystem.
+pub fn bind_named(xdg_runtime_dir: Option<&OsStr>, sock_name: &str, lock_name: &str) -> Result<Bound, Fail> {
+    if refuse_root_or_setuid() {
+        return Err(Fail::Unsafe);
     }
-    let path = socket_path(xdg_runtime_dir)?;
+    let path = socket_path_named(xdg_runtime_dir, sock_name)?;
     let runtime = path.parent().and_then(Path::parent).ok_or(Fail::RuntimeDir)?;
     let c = cstr(runtime.as_os_str().as_bytes()).map_err(|_| Fail::RuntimeDir)?;
     // SAFETY: NUL-terminated path.
@@ -246,7 +268,19 @@ pub fn bind(xdg_runtime_dir: Option<&OsStr>) -> Result<Bound, Fail> {
         _ => return Err(Fail::RuntimeDir),
     }
     let dir = sub_dir(&rt, DIR_NAME)?;
-    bind_in(&dir, path, false)
+    bind_in(&dir, path, sock_name, lock_name, false)
+}
+
+/// Binds the engine's socket for this `XDG_RUNTIME_DIR` (§2.1 items 3-4).
+pub fn bind(xdg_runtime_dir: Option<&OsStr>) -> Result<Bound, Fail> {
+    #[cfg(feature = "dev")]
+    if let Some(d) = std::env::var_os("BOPOMOLA_TEST_SOCKET_DIR") {
+        if refuse_root_or_setuid() {
+            return Err(Fail::Unsafe);
+        }
+        return bind_for_test(Path::new(&d));
+    }
+    bind_named(xdg_runtime_dir, SOCK_NAME, BIND_LOCK_NAME)
 }
 
 /// Development builds only (§3, the other-uid test): the socket in the given folder (which may be 0777), opened to everyone so
@@ -260,7 +294,7 @@ fn bind_for_test(d: &Path) -> Result<Bound, Fail> {
     if path.as_os_str().len() > SUN_PATH_MAX {
         return Err(Fail::RuntimeDir);
     }
-    bind_in(&dir, path, true)
+    bind_in(&dir, path, SOCK_NAME, BIND_LOCK_NAME, true)
 }
 
 impl Bound {
@@ -489,6 +523,21 @@ mod tests {
         assert!(b.still_ours());
         assert_eq!(std::fs::symlink_metadata(&b.path).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(bind(Some(d.as_os_str())).err(), Some(Fail::Busy));
+        // Named socket (`ibus.sock`) coexists independently with `engine.sock`.
+        let ib = bind_named(Some(d.as_os_str()), IBUS_SOCK_NAME, IBUS_BIND_LOCK_NAME).expect("binds ibus.sock");
+        assert!(ib.still_ours());
+        assert_eq!(bind_named(Some(d.as_os_str()), IBUS_SOCK_NAME, IBUS_BIND_LOCK_NAME).err(), Some(Fail::Busy));
+        ib.unlink_if_ours();
+        assert!(!ib.path.exists());
+        drop(ib);
+        // Under a permissive umask (0o022), bind fails Unsafe and unlinks the non-compliant socket rather than leaving it behind.
+        // SAFETY: umask cannot fail; restored unconditionally right after.
+        let prev_mask = unsafe { libc::umask(0o022) };
+        let res = bind_named(Some(d.as_os_str()), IBUS_SOCK_NAME, IBUS_BIND_LOCK_NAME);
+        // SAFETY: restoring previous umask.
+        unsafe { libc::umask(prev_mask) };
+        assert_eq!(res.err(), Some(Fail::Unsafe));
+        assert!(!d.join(DIR_NAME).join(IBUS_SOCK_NAME).exists(), "non-compliant socket must be unlinked on bind failure");
         // Replaced behind its back: no longer ours.
         std::fs::remove_file(&b.path).unwrap();
         std::fs::write(&b.path, b"x").unwrap();

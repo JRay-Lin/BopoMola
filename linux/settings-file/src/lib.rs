@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::path::Path;
 
 #[cfg(unix)]
+pub mod clear;
+#[cfg(unix)]
 pub mod shuangpin;
 #[cfg(unix)]
 mod write;

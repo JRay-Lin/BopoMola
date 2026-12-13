@@ -37,6 +37,9 @@ const ERR_IMPORT_SIZE: &str = "檔案必須在 64 KB 以內，而且不能是空
 const ERR_IMPORT_INVALID: &str = "這個檔案不是可用的雙拼方案。";
 const ERR_IMPORT_STORE: &str = "無法存取方案檔，請再試一次。";
 const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒有全部刪除。";
+const MSG_CLEAR_OK: &str = "已清除選字記憶。";
+const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
+const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
 /// The rows of settings the Linux engine does not use yet show this and are greyed (the value is kept).
 const NEXT_VERSION: &str = "下一版提供";
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
@@ -154,6 +157,8 @@ struct Ctx {
     syncing: Cell<bool>,
     /// True while a Double Pinyin import dialog, background import, or reset is in progress.
     import_busy: Cell<bool>,
+    /// True while the clear-learning confirmation dialog or background clear is in progress.
+    clear_busy: Cell<bool>,
     /// Whether the Double Pinyin `ComboRow` currently offers the `"自訂"` item.
     shuangpin_has_custom: Cell<bool>,
     /// Whether a sanitized custom scheme display name is currently available to show.
@@ -161,6 +166,9 @@ struct Ctx {
     /// Strong reference to the active `FileChooserNative` until its response handler completes.
     #[allow(deprecated)]
     chooser: RefCell<Option<gtk::FileChooserNative>>,
+    /// Strong reference to the active clear-learning `MessageDialog` until its response handler completes.
+    #[allow(deprecated)]
+    clear_dialog: RefCell<Option<gtk::MessageDialog>>,
     refresh: RefCell<Vec<Refresh>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
 }
@@ -315,9 +323,11 @@ fn build(app: &adw::Application) {
         win: win.clone(),
         syncing: Cell::new(false),
         import_busy: Cell::new(false),
+        clear_busy: Cell::new(false),
         shuangpin_has_custom: Cell::new(false),
         shuangpin_has_name: Cell::new(false),
         chooser: RefCell::new(None),
+        clear_dialog: RefCell::new(None),
         refresh: RefCell::new(Vec::new()),
         monitor: RefCell::new(None),
     });
@@ -588,14 +598,68 @@ fn build(app: &adw::Application) {
     let g = group(&p, "外觀");
     cx.combo(&g, "候選窗方向", &["橫排", "直排"], ws::VAL_CANDIDATE_VERTICAL, |s| u8::from(s.candidate_vertical));
 
-    // 選字記憶: clearing comes with the next PR (LINUX-C7 §2.4); the button is shown greyed.
+    // 選字記憶: online IPC (`ibus.sock` / `engine.sock`) or hardened offline clear (LINUX-W2-CLEAR-FCITX §3.1).
     let p = page(&win, "選字記憶", "user-trash-symbolic");
     let g = group(&p, "選字記憶");
     let r = Ctx::row("清除選字記憶…");
     let b = gtk::Button::with_label("清除");
     b.set_valign(gtk::Align::Center);
     r.add_suffix(&b);
-    not_yet(&r);
+    {
+        let me = cx.clone();
+        let clear_btn = b.clone();
+        b.connect_clicked(move |_| {
+            if me.clear_busy.get() {
+                return;
+            }
+            me.clear_busy.set(true);
+            clear_btn.set_sensitive(false);
+            #[allow(deprecated)]
+            let dlg = gtk::MessageDialog::new(
+                Some(&me.win),
+                gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+                gtk::MessageType::Warning,
+                gtk::ButtonsType::None,
+                "要清除選字記憶嗎？",
+            );
+            dlg.set_modal(true);
+            dlg.set_secondary_text(Some("這會刪除你在善解裡改選過的字詞、預測列選取與學到的新詞。"));
+            #[allow(deprecated)]
+            dlg.add_button("取消", gtk::ResponseType::Cancel);
+            #[allow(deprecated)]
+            let confirm_btn = dlg.add_button("清除", gtk::ResponseType::Accept);
+            confirm_btn.add_css_class("destructive-action");
+            #[allow(deprecated)]
+            dlg.set_default_response(gtk::ResponseType::Cancel);
+            me.clear_dialog.replace(Some(dlg.clone()));
+            let me_resp = me.clone();
+            let btn_resp = clear_btn.clone();
+            #[allow(deprecated)]
+            dlg.connect_response(move |d, resp| {
+                me_resp.clear_dialog.replace(None);
+                d.destroy();
+                if resp != gtk::ResponseType::Accept {
+                    me_resp.clear_busy.set(false);
+                    btn_resp.set_sensitive(true);
+                    return;
+                }
+                let me_bg = me_resp.clone();
+                let btn_bg = btn_resp.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let res = gio::spawn_blocking(sf::clear::clear_learning).await;
+                    me_bg.clear_busy.set(false);
+                    btn_bg.set_sensitive(true);
+                    let msg = match res {
+                        Ok(Ok(())) => MSG_CLEAR_OK,
+                        Ok(Err(sf::clear::ClearError::Busy)) => MSG_CLEAR_BUSY,
+                        _ => MSG_CLEAR_FAIL,
+                    };
+                    me_bg.win.add_toast(adw::Toast::new(msg));
+                });
+            });
+            dlg.present();
+        });
+    }
     g.add(&r);
 
     // 診斷: only the engine's switch (no Linux diagnostics viewer).

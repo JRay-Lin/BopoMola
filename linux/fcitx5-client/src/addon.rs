@@ -13,10 +13,13 @@ use crate::poll::{self, Asked, Poller, TickKind, WriteOutcome};
 use crate::privacy::{self, Gate};
 use crate::shift_tap::{self, ShiftEnv, ShiftSide, ShiftTap};
 use crate::{keys, sys};
+use bopomola_settings_file as sf;
+use shanjie_win_proto::settings as ws;
 use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Out, ServerMsg};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::thread::ThreadId;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 /// Let the key go on to fcitx5 and the app.
@@ -315,6 +318,207 @@ impl poll::Port for PollPort<'_> {
     fn record(&mut self, _event: u32, _a: u64, _b: u64) {}
 }
 
+/// The four quick settings exposed in fcitx5's Configuration page (LINUX-W2-CLEAR-FCITX §3.2).
+/// Matches `BopomolaQuickSettings` in `include/bopomola_client.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickSettings {
+    /// `0` Mac / `1` Microsoft / `2` Chewing.
+    pub key_scheme: u32,
+    /// `0` off / `1` on.
+    pub prediction: u32,
+    /// `0` off / `1` on.
+    pub rerank: u32,
+    /// `0` horizontal / `1` vertical.
+    pub candidate_vertical: u32,
+}
+
+const QUICK_KEYS: [&str; 4] = [ws::VAL_KEY_SCHEME, ws::VAL_PREDICTION, ws::VAL_RERANK, ws::VAL_CANDIDATE_VERTICAL];
+
+impl QuickSettings {
+    pub fn valid(&self) -> bool {
+        self.key_scheme <= 2 && self.prediction <= 1 && self.rerank <= 1 && self.candidate_vertical <= 1
+    }
+
+    pub fn from_settings(s: &ws::Settings) -> Self {
+        Self {
+            key_scheme: u32::from(s.key_scheme),
+            prediction: u32::from(s.prediction),
+            rerank: u32::from(s.rerank),
+            candidate_vertical: u32::from(s.candidate_vertical),
+        }
+    }
+
+    fn as_array(&self) -> [u32; 4] {
+        [self.key_scheme, self.prediction, self.rerank, self.candidate_vertical]
+    }
+
+    fn overlay(&mut self, slots: &[Option<u32>; 4]) {
+        if let Some(v) = slots[0] {
+            self.key_scheme = v;
+        }
+        if let Some(v) = slots[1] {
+            self.prediction = v;
+        }
+        if let Some(v) = slots[2] {
+            self.rerank = v;
+        }
+        if let Some(v) = slots[3] {
+            self.candidate_vertical = v;
+        }
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    pending: [Option<u32>; 4],
+    in_flight: [Option<u32>; 4],
+    shutdown: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WriterTestHooks {
+    on_before_write: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_after_write_before_clear: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_after_read_before_overlay: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_in_flight_cleared: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(test)]
+impl WriterTestHooks {
+    fn run(slot: &Mutex<Option<Box<dyn Fn() + Send + Sync>>>) {
+        if let Some(f) = slot.lock().unwrap().as_ref() {
+            f();
+        }
+    }
+}
+
+/// O(1) coalescing background settings writer bound strictly to `Client`'s lifetime (`Drop` shuts down and `join`s).
+struct SettingsWriter {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    test_xdg: Option<PathBuf>,
+    #[cfg(test)]
+    hooks: Arc<WriterTestHooks>,
+}
+
+impl SettingsWriter {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(WriterState::default()), Condvar::new())),
+            handle: None,
+            #[cfg(test)]
+            test_xdg: None,
+            #[cfg(test)]
+            hooks: Arc::new(WriterTestHooks::default()),
+        }
+    }
+
+    fn settings_path(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref xdg) = self.test_xdg {
+            return Some(xdg.join(sf::DIR_NAME).join(sf::FILE_NAME));
+        }
+        sf::path()
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.handle.is_some() {
+            return true;
+        }
+        let shared = Arc::clone(&self.shared);
+        #[cfg(test)]
+        let test_xdg = self.test_xdg.clone();
+        #[cfg(test)]
+        let hooks = Arc::clone(&self.hooks);
+        match std::thread::Builder::new().name("bopomola-cfg".into()).spawn(move || {
+            writer_loop(
+                shared,
+                #[cfg(test)]
+                test_xdg,
+                #[cfg(test)]
+                hooks,
+            );
+        }) {
+            Ok(h) => {
+                self.handle = Some(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let (lock, cv) = &*self.shared;
+            {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.shutdown = true;
+            }
+            cv.notify_one();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn writer_loop(
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    #[cfg(test)] test_xdg: Option<PathBuf>,
+    #[cfg(test)] hooks: Arc<WriterTestHooks>,
+) {
+    let (lock, cv) = &*shared;
+    loop {
+        let batch = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while g.pending.iter().all(Option::is_none) && !g.shutdown {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.pending.iter().all(Option::is_none) && g.shutdown {
+                break;
+            }
+            let taken = g.pending;
+            g.pending = [None; 4];
+            g.in_flight = taken;
+            taken
+        };
+
+        let mut changes: Vec<(&str, u32)> = Vec::with_capacity(4);
+        for (i, val) in batch.iter().enumerate() {
+            if let Some(v) = *val {
+                changes.push((QUICK_KEYS[i], v));
+            }
+        }
+        if !changes.is_empty() {
+            #[cfg(test)]
+            WriterTestHooks::run(&hooks.on_before_write);
+
+            #[cfg(not(test))]
+            let _ = sf::write(&changes);
+
+            #[cfg(test)]
+            if let Some(ref xdg) = test_xdg {
+                let _ = sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &changes);
+            } else {
+                let _ = sf::write(&changes);
+            }
+
+            #[cfg(test)]
+            WriterTestHooks::run(&hooks.on_after_write_before_clear);
+        }
+
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.in_flight = [None; 4];
+            #[cfg(test)]
+            WriterTestHooks::run(&hooks.on_in_flight_cleared);
+        }
+    }
+}
+
 /// The addon's client: one per fcitx5 process (one engine instance), used only from the thread that made it.
 pub struct Client {
     thread: ThreadId,
@@ -331,6 +535,8 @@ pub struct Client {
     shift_down: (bool, bool),
     /// The latest `ClientConfig` seen (kept across reconnects for the Shift toggle).
     config: ClientConfig,
+    /// Background settings writer; joined in `Drop` before `dlclose`.
+    writer: SettingsWriter,
 }
 
 impl Client {
@@ -352,7 +558,62 @@ impl Client {
             shift_down: (false, false),
             // Linux keeps ShiftToggle off by default until Welcome delivers the engine's settings (docs/spec/linux.md §4.1).
             config: ClientConfig { shift_toggle: false, ..ClientConfig::default() },
+            writer: SettingsWriter::new(),
         }
+    }
+
+    /// Reads the four quick settings from `settings.conf` while holding the worker `Mutex` across `read_hardened`, `parse`,
+    /// and overlaying `in_flight` then `pending`. The worker never holds this `Mutex` during `write`/`fsync`, so this call
+    /// never blocks on `fsync`, while mathematically preventing the stale-read TOCTOU race against `in_flight` clearing.
+    pub fn settings_read(&mut self) -> QuickSettings {
+        let (lock, _cv) = &*self.writer.shared;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed = self
+            .writer
+            .settings_path()
+            .and_then(|p| sf::read_hardened(&p).ok())
+            .map(|(text, _)| sf::parse(&text))
+            .unwrap_or_else(|| sf::parse(""));
+        let mut out = QuickSettings::from_settings(&parsed);
+        #[cfg(test)]
+        WriterTestHooks::run(&self.writer.hooks.on_after_read_before_overlay);
+        out.overlay(&g.in_flight);
+        out.overlay(&g.pending);
+        out
+    }
+
+    /// Validates `next`, extracts only `next != prev` diffs, and enqueues them into the O(1) coalescing background writer.
+    pub fn settings_apply_async(&mut self, prev: QuickSettings, next: QuickSettings) -> bool {
+        if !next.valid() {
+            return false;
+        }
+        let p = prev.as_array();
+        let n = next.as_array();
+        let mut diffs = [None; 4];
+        let mut any = false;
+        for i in 0..4 {
+            if n[i] != p[i] {
+                diffs[i] = Some(n[i]);
+                any = true;
+            }
+        }
+        if !any {
+            return true;
+        }
+        if !self.writer.ensure_started() {
+            return false;
+        }
+        let (lock, cv) = &*self.writer.shared;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..4 {
+                if let Some(v) = diffs[i] {
+                    g.pending[i] = Some(v);
+                }
+            }
+        }
+        cv.notify_one();
+        true
     }
 
     /// Called from the thread that made this client.
@@ -882,5 +1143,160 @@ mod tests {
         assert_eq!(f_down, PASS);
         assert_eq!(f_up, PASS);
         assert!(!x.ascii);
+    }
+
+    fn temp_xdg(tag: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!("bpm-fcitx-cfg-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    fn client_with_xdg(xdg: &PathBuf) -> Client {
+        let mut c = Client::new(None, PathBuf::from("/nonexistent"), false);
+        c.writer.test_xdg = Some(xdg.clone());
+        c
+    }
+
+    #[test]
+    fn settings_apply_rejects_out_of_range_and_reads_pending_immediately() {
+        let xdg = temp_xdg("range");
+        let mut c = client_with_xdg(&xdg);
+        let def = c.settings_read();
+        assert_eq!(def, QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 });
+
+        for bad in [
+            QuickSettings { key_scheme: 3, ..def },
+            QuickSettings { prediction: 2, ..def },
+            QuickSettings { rerank: 2, ..def },
+            QuickSettings { candidate_vertical: 2, ..def },
+        ] {
+            assert!(!c.settings_apply_async(def, bad));
+        }
+        assert!(!xdg.join("bopomola/settings.conf").exists(), "out-of-range values must not create settings.conf");
+
+        // Enqueue a change and immediately read back before worker necessarily flushes: must see new value at once.
+        let next = QuickSettings { key_scheme: 1, prediction: 0, rerank: 1, candidate_vertical: 0 };
+        assert!(c.settings_apply_async(def, next));
+        assert_eq!(c.settings_read(), next);
+        drop(c);
+
+        // After Drop::join(), disk holds the exact written values.
+        let text = std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap();
+        let parsed = sf::parse(&text);
+        assert_eq!(QuickSettings::from_settings(&parsed), next);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn settings_read_holds_worker_mutex_against_in_flight_clear_race() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        // Deterministic interleaving proof (LINUX-W2-CLEAR-FCITX §4 item 3):
+        // 1) Disk starts at V0 (KeyScheme=0). apply_async enqueues V1 (KeyScheme=1).
+        //    Worker moves V1 into `in_flight` and pauses BEFORE disk rename.
+        // 2) Main thread calls `settings_read()`, reads stale V0 from disk, and pauses in
+        //    `on_after_read_before_overlay` (holding worker Mutex).
+        // 3) Hook releases worker to complete disk rename to V1 and reach `lock.lock()` before clearing `in_flight`.
+        //    Assert `in_flight_cleared` remains `false` while main holds Mutex.
+        // 4) Hook returns; `settings_read()` overlays `in_flight` and must return V1 (never stale V0).
+        // 5) After `settings_read()` releases Mutex, worker acquires it and sets `in_flight_cleared = true`.
+        let xdg = temp_xdg("race");
+        sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &[(ws::VAL_KEY_SCHEME, 0)]).unwrap();
+
+        let mut c = client_with_xdg(&xdg);
+        let (tx_before_write, rx_before_write) = mpsc::channel::<()>();
+        let (tx_allow_write, rx_allow_write) = mpsc::channel::<()>();
+        let (tx_after_rename, rx_after_rename) = mpsc::channel::<()>();
+        let (tx_cleared, rx_cleared) = mpsc::channel::<()>();
+        let in_flight_cleared = Arc::new(AtomicBool::new(false));
+
+        let rx_allow_write = Mutex::new(rx_allow_write);
+        let tx_before_write = Mutex::new(tx_before_write);
+        let tx_after_rename = Mutex::new(tx_after_rename);
+        let tx_cleared = Mutex::new(tx_cleared);
+        let tx_allow_write = Mutex::new(tx_allow_write);
+        let rx_after_rename = Mutex::new(rx_after_rename);
+
+        *c.writer.hooks.on_before_write.lock().unwrap() = Some(Box::new(move || {
+            let _ = tx_before_write.lock().unwrap().send(());
+            let _ = rx_allow_write.lock().unwrap().recv();
+        }));
+        *c.writer.hooks.on_after_write_before_clear.lock().unwrap() = Some(Box::new(move || {
+            let _ = tx_after_rename.lock().unwrap().send(());
+        }));
+        let cleared_flag = Arc::clone(&in_flight_cleared);
+        *c.writer.hooks.on_in_flight_cleared.lock().unwrap() = Some(Box::new(move || {
+            cleared_flag.store(true, Ordering::Release);
+            let _ = tx_cleared.lock().unwrap().send(());
+        }));
+        let cleared_check = Arc::clone(&in_flight_cleared);
+        *c.writer.hooks.on_after_read_before_overlay.lock().unwrap() = Some(Box::new(move || {
+            // Release worker to finish atomic rename to V1 and attempt to lock Mutex to clear `in_flight`.
+            let _ = tx_allow_write.lock().unwrap().send(());
+            rx_after_rename.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("worker finished rename");
+            // Give worker time to hit `lock.lock()`; because we hold Mutex, it MUST NOT clear `in_flight` yet.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !cleared_check.load(Ordering::Acquire),
+                "worker cleared in_flight while settings_read was between read_hardened and overlay (missing Mutex)"
+            );
+        }));
+
+        let v0 = QuickSettings { key_scheme: 0, prediction: 1, rerank: 1, candidate_vertical: 1 };
+        let v1 = QuickSettings { key_scheme: 1, ..v0 };
+        assert!(c.settings_apply_async(v0, v1));
+        rx_before_write.recv_timeout(Duration::from_secs(5)).expect("worker paused before rename");
+
+        // Disk is still V0, in_flight is V1.
+        let disk_before = sf::parse(&std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap());
+        assert_eq!(disk_before.key_scheme, 0);
+
+        let read_res = c.settings_read();
+        assert_eq!(read_res, v1, "settings_read must return V1, never stale V0");
+
+        // Now that settings_read released Mutex, worker must acquire it and finish clearing `in_flight`.
+        rx_cleared.recv_timeout(Duration::from_secs(5)).expect("worker cleared in_flight after read released Mutex");
+        assert!(in_flight_cleared.load(Ordering::Acquire));
+
+        drop(c);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn settings_1000_alternating_writes_then_immediate_drop_finishes_cleanly() {
+        let xdg = temp_xdg("burst");
+        let mut c = client_with_xdg(&xdg);
+        let mut prev = c.settings_read();
+        let mut final_val = prev;
+        for i in 0..1000u32 {
+            let next = QuickSettings {
+                key_scheme: i % 3,
+                prediction: (i / 2) % 2,
+                rerank: (i / 3) % 2,
+                candidate_vertical: (i / 5) % 2,
+            };
+            assert!(c.settings_apply_async(prev, next));
+            prev = next;
+            final_val = next;
+        }
+        // Immediate drop must join the background worker cleanly and leave final state with zero `.tmp` files.
+        drop(c);
+
+        let bdir = xdg.join("bopomola");
+        let text = std::fs::read_to_string(bdir.join("settings.conf")).unwrap();
+        assert_eq!(QuickSettings::from_settings(&sf::parse(&text)), final_val);
+        let tmps: Vec<_> = std::fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files: {tmps:?}");
+        std::fs::remove_dir_all(&xdg).unwrap();
     }
 }

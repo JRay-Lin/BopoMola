@@ -11,6 +11,10 @@
 
 #include "bopomola_client.h"
 
+#include <fcitx-config/configuration.h>
+#include <fcitx-config/enum.h>
+#include <fcitx-config/option.h>
+#include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/event.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
@@ -30,7 +34,74 @@
 #include <utility>
 #include <vector>
 
+namespace fcitx {
+
+FCITX_CONFIG_ENUM(BopomolaKeyScheme, Mac, Microsoft, Chewing)
+
+struct BopomolaKeySchemeAnnotation : public NoAnnotation {
+    void dumpDescription(RawConfig &config) const {
+        config.setValueByPath("Enum/0", "Mac");
+        config.setValueByPath("Enum/1", "Microsoft");
+        config.setValueByPath("Enum/2", "Chewing");
+        config.setValueByPath("EnumI18n/0", "Mac");
+        config.setValueByPath("EnumI18n/1", "微軟注音");
+        config.setValueByPath("EnumI18n/2", "新酷音");
+    }
+};
+
+using BopomolaKeySchemeOption = OptionWithAnnotation<BopomolaKeyScheme, BopomolaKeySchemeAnnotation>;
+
+FCITX_CONFIGURATION(
+    BopomolaConfig,
+    BopomolaKeySchemeOption keyScheme{this, "KeyScheme", "按鍵習慣", BopomolaKeyScheme::Chewing};
+    Option<bool> prediction{this, "Prediction", "即時預測", true};
+    Option<bool> rerank{this, "Rerank", "語意校正", true};
+    Option<bool> candidateVertical{this, "CandidateVertical", "直排候選窗", true};
+    ExternalOption openSettings{this, "OpenSettings", "開啟善解設定",
+                                "/usr/libexec/bopomola/bopomola-settings"};);
+
+} // namespace fcitx
+
 namespace {
+
+fcitx::BopomolaKeyScheme keySchemeFromU32(uint32_t v) {
+    switch (v) {
+    case 0:
+        return fcitx::BopomolaKeyScheme::Mac;
+    case 1:
+        return fcitx::BopomolaKeyScheme::Microsoft;
+    default:
+        return fcitx::BopomolaKeyScheme::Chewing;
+    }
+}
+
+uint32_t keySchemeToU32(fcitx::BopomolaKeyScheme s) {
+    switch (s) {
+    case fcitx::BopomolaKeyScheme::Mac:
+        return 0;
+    case fcitx::BopomolaKeyScheme::Microsoft:
+        return 1;
+    case fcitx::BopomolaKeyScheme::Chewing:
+        return 2;
+    }
+    return 2;
+}
+
+void syncConfigFromQuick(fcitx::BopomolaConfig &cfg, const BopomolaQuickSettings &s) {
+    cfg.keyScheme.setValue(keySchemeFromU32(s.key_scheme));
+    cfg.prediction.setValue(s.prediction != 0);
+    cfg.rerank.setValue(s.rerank != 0);
+    cfg.candidateVertical.setValue(s.candidate_vertical != 0);
+}
+
+BopomolaQuickSettings quickFromConfig(const fcitx::BopomolaConfig &cfg) {
+    BopomolaQuickSettings out{};
+    out.key_scheme = keySchemeToU32(*cfg.keyScheme);
+    out.prediction = *cfg.prediction ? 1u : 0u;
+    out.rerank = *cfg.rerank ? 1u : 0u;
+    out.candidate_vertical = *cfg.candidateVertical ? 1u : 0u;
+    return out;
+}
 
 // poll.rs TICK_MS and the reap timer of LINUX-C5 §2.2 item 4.
 constexpr uint64_t kPollUs = 30 * 1000;
@@ -124,6 +195,18 @@ public:
     }
 
     std::string subMode(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override { return mode(ic); }
+
+    const fcitx::Configuration *getConfig() const override { return readConfig(); }
+
+    void setConfig(const fcitx::RawConfig &raw) override { applyConfig(raw); }
+
+    const fcitx::Configuration *getConfigForInputMethod(const fcitx::InputMethodEntry &) const override {
+        return readConfig();
+    }
+
+    void setConfigForInputMethod(const fcitx::InputMethodEntry &, const fcitx::RawConfig &raw) override {
+        applyConfig(raw);
+    }
 
     // A mouse click on candidate `index` (CandidateWord::select).
     void pick(fcitx::InputContext *ic, uint32_t index) {
@@ -287,8 +370,34 @@ private:
         }
     }
 
+    const fcitx::Configuration *readConfig() const {
+        if (bopomola_settings_read(client_.get(), &last_sent_)) {
+            has_last_sent_ = true;
+            syncConfigFromQuick(config_, last_sent_);
+        }
+        return &config_;
+    }
+
+    void applyConfig(const fcitx::RawConfig &raw) {
+        if (!has_last_sent_) {
+            if (!bopomola_settings_read(client_.get(), &last_sent_)) {
+                return;
+            }
+            has_last_sent_ = true;
+        }
+        syncConfigFromQuick(config_, last_sent_);
+        config_.load(raw, true);
+        BopomolaQuickSettings next = quickFromConfig(config_);
+        if (bopomola_settings_apply_async(client_.get(), &last_sent_, &next)) {
+            last_sent_ = next;
+        }
+    }
+
     fcitx::Instance *instance_;
     std::unique_ptr<BopomolaClient, ClientDeleter> client_;
+    mutable fcitx::BopomolaConfig config_;
+    mutable BopomolaQuickSettings last_sent_{2, 1, 1, 1};
+    mutable bool has_last_sent_ = false;
     std::unique_ptr<fcitx::EventSourceTime> reapTimer_;
     std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>> watchers_;
     // Last: destroyed first, so every context's handle is freed while the client is still alive.
