@@ -4548,7 +4548,7 @@ mod tests {
         let (rc, e0) = call(sh, 0, ptr::null(), 0);
         assert!(rc == 0 && !e0.is_null() && types_nihao(e0), "mask 0, no packs_dir");
         unsafe { shanjie_engine_free(e0) };
-        // The medical, legal and astro bits (32, 64, 128) are known: with no file of theirs in the packs folder the engine is built and types.
+        // The medical, legal and astro bits (32, 64, 128) are known and accepted with the shipped packs folder.
         let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64 | 128);
         assert!(rc == 0 && types_nihao(e2), "the medical, legal and astro bits are accepted");
         unsafe { shanjie_engine_free(e2) };

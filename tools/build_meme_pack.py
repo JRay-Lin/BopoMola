@@ -1395,7 +1395,7 @@ def domain_main(a):
               "check-readings.txt": "".join(f"{w}\t{r}\n" for w, r in checks),
               "reading-check.tsv": reading_check_text(info["reading"], info["paths"], fixed, reading_tables()[1]),
               "words.txt": "".join(check_items(info, content, lambda w: cls_all.get(w, "unclassified"), spec["seed"])),
-              "words-all.txt": "".join(f"|{w}|{' '.join(info['reading'][w])}\n" for w in info["order"] if not info["check"][w]) + "".join(f"|{w}|{r}\n" for r, w in info["boost"]),
+              "words-all.txt": "".join(f"|{w}|{' '.join(info['reading'][w])}\n" for w in info["order"] if not info["check"][w] and w not in info["cands"]) + "".join(f"|{w}|{r}\n" for r, w in info["boost"]),
               **({"examples.txt": "".join(f"|{w}|{r}\n" for w, r in examples)} if tag in EXAMPLES else {}),
               "report.txt": json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n"}
     for n, t in report.items():
@@ -1429,14 +1429,14 @@ def main():
     ap.add_argument("--extra-readings", help="只有 --pack meme、最後一段：另外的讀音 `詞<TAB>讀音`，預設 data/packs/meme-extra-readings.tsv；檔不存在就沒有")
     ap.add_argument("--exclude", help="字串<TAB>…（只讀第一欄）；beauty 預設 data/packs/beauty-exclude.tsv（不存在就是空集合），meme 預設沒有")
     ap.add_argument("--exclude-private", help="同 --exclude；beauty.json 只記它的 SHA-256 與筆數，不記路徑與內容")
-    # 只有 --pack medical|legal（§10）：兩棵樹的計數檔、中文維基計數檔、手寫清單、分類檔、大陸寫法清單、法規名稱清單
-    ap.add_argument("--counts-all", nargs="+", default=[], help="只有 medical|legal：整棵樹的計數檔（--emit-x 一個，最後一段兩個：候選、X）")
-    ap.add_argument("--counts-domain", nargs="+", default=[], help="只有 medical|legal：領域樹的計數檔，個數同 --counts-all")
-    ap.add_argument("--wiki-counts", nargs="+", default=[], help="只有 medical|legal：tools/it_wiki_counts.py 的輸出（--emit-x 一個：候選；最後一段兩個：候選、X）")
-    ap.add_argument("--cand-source", help="只有 medical|legal（--emit-x 與最後一段給同一份）：候選詞來源，一行一個字串（照 --cand 的清理與切分）；在候選裡的字串照候選詞收（TFDA-ALL）")
-    ap.add_argument("--manual", help="只有 medical|legal：手寫清單，預設 data/packs/<pack>-manual.tsv（不存在就沒有）")
-    ap.add_argument("--classes", help="只有 medical|legal、最後一段：分類檔 `字串<TAB>類別`")
-    ap.add_argument("--mainland", help="只有 medical|legal：大陸寫法清單（一行一個字串，只讀第一欄）")
+    # 只有 --pack medical|legal|astro（§10–§12）：兩棵樹的計數檔、中文維基計數檔、手寫清單、分類檔、大陸寫法清單、法規名稱清單
+    ap.add_argument("--counts-all", nargs="+", default=[], help="只有 medical|legal|astro：整棵樹的計數檔（--emit-x 一個，最後一段兩個：候選、X）")
+    ap.add_argument("--counts-domain", nargs="+", default=[], help="只有 medical|legal|astro：領域樹的計數檔，個數同 --counts-all")
+    ap.add_argument("--wiki-counts", nargs="+", default=[], help="只有 medical|legal|astro：tools/it_wiki_counts.py 的輸出（--emit-x 一個：候選；最後一段兩個：候選、X）")
+    ap.add_argument("--cand-source", help="只有 medical|legal|astro（--emit-x 與最後一段給同一份）：候選詞來源，一行一個字串（照 --cand 的清理與切分）；在候選裡的字串照候選詞收（TFDA-ALL）")
+    ap.add_argument("--manual", help="只有 medical|legal|astro：手寫清單，預設 data/packs/<pack>-manual.tsv（不存在就沒有）")
+    ap.add_argument("--classes", help="只有 medical|legal|astro、最後一段：分類檔 `字串<TAB>類別`")
+    ap.add_argument("--mainland", help="只有 medical|legal|astro：大陸寫法清單（一行一個字串，只讀第一欄）")
     ap.add_argument("--legal-names", help="只有 --pack medical：法規名稱清單（歸法律詞包，從候選剔除）")
     ap.add_argument("--downloads", help="只有 medical|legal|astro、最後一段：JSON，下載的資料檔的網址、大小、SHA-256、抓取日期（抓取腳本寫的），原樣記進 <pack>.json 的 downloads")
     ap.add_argument("--protect-sentences", help="只有啟用 auto_protect 的領域詞包（astro）、最後一段：語境測試句檔（|句子|讀音），供會意重排自動保護探測器使用")
