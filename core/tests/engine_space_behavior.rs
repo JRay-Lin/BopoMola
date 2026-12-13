@@ -111,7 +111,7 @@ fn an_unfinished_syllable_and_an_open_window_keep_their_space() {
             let mut on = eng(scheme, Some(b));
             let mut off = eng(scheme, Some(0));
             for e in [&mut on, &mut off] {
-                typ(e, "su3c");
+                typ(e, "su3ai");
             }
             assert!(k(&mut on, SPACE) == k(&mut off, SPACE), "{b} {scheme:?}: Space closes the syllable (rule 10)");
             let mut on = eng(scheme, Some(b));
@@ -305,5 +305,44 @@ fn spaces_across_the_cap_are_neither_lost_nor_doubled() {
         }
         sent.push_str(&e.reset(ResetMode::Commit).commit);
         assert!(sent == format!("你{}", " ".repeat(140)), "{scheme:?}");
+    }
+}
+
+/// §4.1.3: Space that turns an unfinished syllable's keys into English (the revert (c) of english-mixed.md §3.4; with raw preedit on this is
+/// how a typed English word usually ends) types the space in the same press under 1 and 2; one the keys close into Chinese is still tone 1.
+#[test]
+fn space_that_turns_keys_into_english_also_types_the_space() {
+    for raw in [false, true] {
+        let mut a = eng(None, None);
+        a.set_english_raw_preedit(raw).unwrap();
+        let o = typ(&mut a, "hello ");
+        assert!(o.preedit == "hello" && o.commit.is_empty(), "original: the first Space only makes the token");
+        assert!(typ(&mut a, " ").preedit == "hello ");
+
+        let mut c = eng(None, Some(2));
+        c.set_english_raw_preedit(raw).unwrap();
+        let o = typ(&mut c, "su3hello ");
+        assert!(o.preedit == "你hello " && o.commit.is_empty() && c.pending_units().is_empty());
+        assert!(typ(&mut c, " ").preedit == "你hello  ", "the next Space is an ordinary space unit");
+
+        let mut s = eng(None, Some(1));
+        s.set_english_raw_preedit(raw).unwrap();
+        let o = typ(&mut s, "su3hello ");
+        assert!(o.commit == "你hello " && o.preedit.is_empty());
+
+        // A syllable the Space closes into Chinese is tone 1 and nothing more, in every mode.
+        for b in [None, Some(1), Some(2)] {
+            let mut z = eng(None, b);
+            z.set_english_raw_preedit(raw).unwrap();
+            let o = typ(&mut z, "ai ");
+            assert!(o.preedit == "摸" && o.commit.is_empty());
+        }
+        // Behind the cursor (not at the end) commit mode types the unit instead of committing.
+        let mut m = eng(None, Some(1));
+        m.set_english_raw_preedit(raw).unwrap();
+        typ(&mut m, "su3");
+        k(&mut m, Key::new(KeyKind::Left));
+        let o = typ(&mut m, "hello ");
+        assert!(o.commit.is_empty() && o.preedit == "hello 你");
     }
 }

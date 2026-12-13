@@ -53,6 +53,25 @@ impl Engine {
         Some(self.insert_token(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None))
     }
 
+    /// Space (tone 1) on an unfinished syllable with the preference set. A syllable the keys close into stays as the original rules leave it: tone 1, no
+    /// space. Keys the close turns into English instead (a revert, docs/spec/english-mixed.md §3.4, or the automatic English of §16) are a word
+    /// the user ended with Space, so the space unit follows (or, commit mode at the end, the commit and the space) in the same press, as on a run.
+    pub(super) fn finish_syllable_then_pref_space(&mut self, old: Vec<Pred>) -> Result<Output, EngineError> {
+        let n = self.syls.len();
+        let o = self.finish_syllable(0, old, true)?;
+        let closed = o.commit.is_empty() && self.pend.iter().all(Option::is_none) && self.cands.is_none();
+        let english = if !self.run.is_empty() {
+            true
+        } else {
+            self.syls.len() > n && self.cursor > 0 && english_of(&self.syls[self.cursor - 1]).is_some()
+        };
+        if !(closed && english) {
+            return Ok(o);
+        }
+        let r = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() };
+        r.unwrap_or(Ok(o))
+    }
+
     /// Space on an open English run (Chinese mode, docs/spec/english-mixed.md §4.1, or the ASCII state, §9.3): `None` under the original rules.
     /// Commit mode at the end sends what is shown with the run as typed (no token, no decode again), then the space; otherwise the run ends as a
     /// token and a space unit follows, in one press (the original rules in Chinese mode take two).

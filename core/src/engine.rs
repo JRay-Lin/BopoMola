@@ -8371,6 +8371,9 @@ impl Engine {
                 self.pred_dirty = true;
             } else if let Some(t) = tone {
                 if self.pend_prev.is_empty() {
+                    if t == 0 && plain && self.space_behavior != 0 {
+                        return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.3
+                    }
                     return self.finish_syllable(t, old, true);
                 }
                 self.nothing(old); // two or more units: tone and space do nothing (docs/spec/prediction.md §6)
