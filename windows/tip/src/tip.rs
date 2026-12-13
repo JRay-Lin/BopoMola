@@ -3626,6 +3626,13 @@ impl TextService_Impl {
             timing::diag(timing::EV_KD_UNMAPPED);
             return Ok(false);
         };
+        if !composing_now && raw_k.kind == keys::KIND_KEYPAD {
+            if idle_due && shift_toggle_on {
+                self.show_idle_mode_hint(&ctx, ascii_mode);
+            }
+            self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+            return Ok(false);
+        }
         let k = if ascii_mode && composing_now && self.ascii_on_cfg() {
             keys::translate_ascii_composing(raw_k)
         } else {

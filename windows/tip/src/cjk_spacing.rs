@@ -281,6 +281,7 @@ mod tests {
         assert_eq!(passthrough_next_kind(0x61, Mods { ctrl: true, ..plain() }), LastCharKind::Unknown);
         for vk in [0x6A, 0x6B, 0x6D, 0x6E, 0x6F] {
             assert_eq!(passthrough_next_kind(vk, plain()), LastCharKind::Other, "op vk {vk:#x}");
+            assert_eq!(passthrough_next_kind(vk, Mods { shift: true, ..plain() }), LastCharKind::Unknown, "shift op vk {vk:#x}");
             assert_eq!(passthrough_next_kind(vk, Mods { ctrl: true, ..plain() }), LastCharKind::Unknown, "ctrl op vk {vk:#x}");
         }
         // Navigation, deletion, Enter, Tab, Ctrl+V invalidate to Unknown.
