@@ -191,6 +191,13 @@ impl EngineBox {
     pub fn loaded_packs_mask(&self) -> u8 {
         self.loaded_packs_mask
     }
+
+    #[cfg(test)]
+    pub(crate) fn into_raw(mut self) -> *mut ShanjieEngine {
+        let p = self.ptr;
+        self.ptr = ptr::null_mut();
+        p
+    }
 }
 
 impl Drop for EngineBox {
@@ -1369,6 +1376,15 @@ pub(crate) fn load_with_settings_with_payload(dir: &Path, settings: &Settings, p
         }
     }
     Some(e)
+}
+
+/// Extracts a `SharedHandle` from a loaded raw engine handle (test helper for sharing immutable model/lexicon tables across `Direct` instances).
+#[cfg(test)]
+pub(crate) fn share_raw(e: *mut ShanjieEngine) -> Option<SharedHandle> {
+    let mut sh: *mut ShanjieShared = ptr::null_mut();
+    // SAFETY: `e` is a live loaded engine handle; `sh` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_share(e, &mut sh) };
+    (rc == 0 && !sh.is_null()).then_some(SharedHandle(sh))
 }
 
 /// Compatibility wrapper used by existing tests (`scheme`, `rerank`, `prediction = false`, default W6 packs `ACG | IT | MEME | BEAUTY = 29`).
