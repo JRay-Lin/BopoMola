@@ -335,6 +335,25 @@ fn ascii_mode_standard_and_flypy_and_pinyin_atomic_commit() {
     let pick = fl.key(Key::keypad('1', 0)).unwrap();
     assert!(pick.handled && pick.commit == first && pick.preedit.is_empty());
 
+    // Flypy English run (`Shift+V`) + keypad '2' extends run; keypad '+' commits atomically.
+    let fv = fl.key(Key::ch('v', MOD_SHIFT)).unwrap();
+    assert!(fv.handled && fv.preedit == "V");
+    let fv2 = fl.key(Key::keypad('2', 0)).unwrap();
+    assert!(fv2.handled && fv2.preedit == "V2" && fv2.commit.is_empty());
+    let fvp = fl.key(Key::keypad('+', 0)).unwrap();
+    assert!(fvp.handled && fvp.preedit.is_empty() && fvp.commit == "V2+", "got {:?}", fvp.commit);
+
+    // Flypy `set_ascii(true)` while composing: keypad '1' extends run, '+' appends symbol, Enter commits.
+    type_str(&mut fl, "nihk");
+    fl.set_ascii(true).unwrap();
+    let fa1 = fl.key(Key::keypad('1', 0)).unwrap();
+    assert!(fa1.handled && fa1.preedit.ends_with('1') && fa1.commit.is_empty());
+    let fap = fl.key(Key::keypad('+', 0)).unwrap();
+    assert!(fap.handled && fap.preedit.ends_with("1+") && fap.commit.is_empty());
+    let fa_done = fl.key(Key::new(KeyKind::Enter)).unwrap();
+    assert!(fa_done.handled && fa_done.commit.ends_with("1+") && fa_done.preedit.is_empty());
+    fl.set_ascii(false).unwrap();
+
     // Pinyin: keypad 1-9 picks candidate; keypad 0/./+ commits best Chinese + literal atomically;
     // empty-candidate-list + keypad '1' commits atomically; set_ascii(true) + keypad '1' commits raw + '1' with handled == true.
     let mut py = eng(Layout::Pinyin);

@@ -418,6 +418,7 @@ mod win_impl {
         api: *const MsiApi,
         self_pid: u32,
         progress: ProgressState,
+        files_in_use: progress::FilesInUseLatch,
         callbacks: UiCallbacks,
     }
 
@@ -437,6 +438,7 @@ mod win_impl {
                 api: api as *const MsiApi,
                 self_pid,
                 progress: ProgressState::new(),
+                files_in_use: progress::FilesInUseLatch::new(),
                 callbacks,
             });
             let ctx_ptr = Box::into_raw(ctx);
@@ -566,12 +568,12 @@ mod win_impl {
                         ctx.callbacks.self_exe_name,
                         ctx.callbacks.self_window_title,
                     );
-                    if others.is_empty() {
-                        // Self-only (e.g., shanjie-maintain.exe): silently ignore without prompting (S6).
-                        IDIGNORE
-                    } else {
-                        (ctx.callbacks.on_files_in_use)(&others)
-                    }
+                    ctx.files_in_use.handle(
+                        ctx.callbacks.quiet,
+                        &others,
+                        IDIGNORE,
+                        |apps| (ctx.callbacks.on_files_in_use)(apps),
+                    )
                 }
                 INSTALLMESSAGE_FATALEXIT | INSTALLMESSAGE_ERROR => {
                     // Suppress internal dialogs; final numeric return code drives our R2-safe error page (S6).

@@ -131,7 +131,7 @@ pub fn passthrough_next_kind(vk: u32, mods: Mods) -> LastCharKind {
     if strict_ascii_alnum(vk, mods).is_some() {
         return LastCharKind::Ascii;
     }
-    if vk == 0x20 || ((0x30..=0x39).contains(&vk) && mods.shift) || is_oem_printable_vk(vk) || is_keypad_op_vk(vk) {
+    if vk == 0x20 || ((0x30..=0x39).contains(&vk) && mods.shift) || is_oem_printable_vk(vk) || (is_keypad_op_vk(vk) && !mods.shift) {
         return LastCharKind::Other;
     }
     LastCharKind::Unknown

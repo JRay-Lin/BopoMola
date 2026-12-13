@@ -19,6 +19,21 @@ pub fn load() -> (Settings, Option<crate::reload::Stamp>) {
     }
 }
 
+/// Reads `shuangpin-custom.dat` only when `s.shuangpin_scheme == 2` (LINUX-W2-PARITY §3.3).
+/// Returns `None` without touching disk for built-in schemes (`0`/`1`), and fails closed (`None`) on any read error.
+#[cfg(unix)]
+pub fn load_shuangpin_custom(s: &Settings) -> Option<Vec<u8>> {
+    load_shuangpin_custom_with(s, || bopomola_settings_file::shuangpin::read_custom_scheme().ok().flatten())
+}
+
+#[cfg(unix)]
+fn load_shuangpin_custom_with(s: &Settings, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if s.shuangpin_scheme != 2 {
+        return None;
+    }
+    read()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +82,44 @@ mod tests {
         assert_eq!(parse("KeyScheme=+1\n").key_scheme, 1);
         assert_eq!(parse("KeyScheme=1\r\nCandidateVertical=0\r\n").key_scheme, 1);
         assert!(!parse("KeyScheme=1\r\nCandidateVertical=0\r\n").candidate_vertical);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_shuangpin_custom_skips_disk_unless_scheme_is_custom_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Built-in schemes 0 and 1 must never invoke the disk reader.
+        for scheme in [0u8, 1] {
+            let s = Settings { shuangpin_scheme: scheme, ..Settings::default() };
+            assert_eq!(load_shuangpin_custom_with(&s, || panic!("disk read for scheme {scheme}")), None);
+        }
+        // Scheme 2 reads from the verified directory and fails closed on missing/symlink/unsafe files.
+        let s2 = Settings { shuangpin_scheme: 2, ..Settings::default() };
+        let d = std::env::temp_dir().join(format!("bopomola-cfg-sp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let b = d.join("bopomola");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let read_in = || bopomola_settings_file::shuangpin::read_custom_scheme_with(Some(d.as_os_str()), None, uid).ok().flatten();
+        // Missing file -> None (fail-closed).
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        // Valid file -> Some(bytes).
+        let dat = b.join(bopomola_settings_file::shuangpin::CUSTOM_FILE_NAME);
+        let payload = b"{\"format\":\"shanjie.shuangpin.v1\"}";
+        std::fs::write(&dat, payload).unwrap();
+        std::fs::set_permissions(&dat, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in).as_deref(), Some(payload.as_slice()));
+        // Group-writable file -> None (fail-closed).
+        std::fs::set_permissions(&dat, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        // Symlink -> None (fail-closed).
+        let target = d.join("real.dat");
+        std::fs::write(&target, payload).unwrap();
+        std::fs::remove_file(&dat).unwrap();
+        std::os::unix::fs::symlink(&target, &dat).unwrap();
+        assert_eq!(load_shuangpin_custom_with(&s2, read_in), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

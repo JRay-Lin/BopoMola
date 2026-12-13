@@ -126,6 +126,15 @@ fn now_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Reads the Double Pinyin payload outside `SHARED` (LINUX-W2-PARITY §3.3): custom scheme bytes when `ShuangpinScheme == 2`
+/// and the hardened reader succeeds, otherwise the built-in scheme (`Builtin(0)` Microsoft fail-closed on missing/refused file).
+pub(crate) fn shuangpin_payload(s: &shanjie_win_proto::settings::Settings) -> engine::ShuangpinPayload {
+    match config::load_shuangpin_custom(s) {
+        Some(bytes) => engine::ShuangpinPayload::Custom(bytes),
+        None => engine::ShuangpinPayload::builtin_of(s),
+    }
+}
+
 /// Loads, sets the rerank threads, opens learning under the lock, installs, and starts the settings watcher (LINUX-C2S §2.2 item 5,
 /// §2.3; LINUX-MT-2). Also the `--socket` entry's loading thread (LINUX-C4 §2.1 item 1). `s` and `stamp` come from `config::load()`
 /// read by the caller: on IBus, `run` reads them before any engine object can exist (LINUX-C8: `SCHEME2` is set from them first).
@@ -137,14 +146,15 @@ pub(crate) fn load_and_install(
     restarted: Option<bool>,
 ) {
     let dir = data_root();
+    let payload = shuangpin_payload(&s);
     // LINUX-MT-2 (docs/spec/linux.md §2): on 4 or more CPUs the engine that gets installed (the one warm-up returns, which may be a
     // reloaded one) runs its small-model products on 4 threads; the value is read back and printed, which the E2E checks. A rebuild
     // on a settings reload gets the same count (the Reloader below).
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     let prepared = startup::prepare(
         cpus,
-        || engine::load_with_settings(&dir, &s),
-        |e| engine::warmed_with_settings(&dir, &s, e),
+        || engine::load_with_settings_with_payload(&dir, &s, &payload),
+        |e| engine::warmed_with_settings_with_payload(&dir, &s, e, &payload),
         |e| {
             // SAFETY: `e` is the live engine warm-up returned, used by this thread alone until it is installed below. A non-zero
             // code (the pool's threads could not start) leaves it at 1, which the read-back shows.

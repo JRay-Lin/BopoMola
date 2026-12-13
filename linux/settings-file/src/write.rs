@@ -86,22 +86,23 @@ pub fn write_with(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32, changes: 
         return Err(WriteError::Invalid);
     }
     let dir = config_dir(xdg, home, uid)?;
-    let current = read_current(&dir, uid)?;
-    let next = apply(&current, changes);
-    if next.len() as u64 > FILE_MAX || lines(&next).any(|l| l.len() > LINE_MAX) {
-        return Err(WriteError::TooLarge);
-    }
-    if next == current {
-        return Ok(());
-    }
-    replace(&dir, next.as_bytes())
+    write_in_dir(&dir, uid, changes)
 }
 
-fn cstr(name: &str) -> CString {
+/// Opens the verified `bopomola` config directory read-only without calling `mkdirat` (LINUX-W2-PARITY §3.1).
+/// Returns `Ok(None)` when `XDG_CONFIG_HOME`, `.config`, or `bopomola` does not exist.
+pub fn open_config_dir_ro() -> Result<Option<OwnedFd>, WriteError> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    open_config_dir_ro_with(xdg.as_deref(), home.as_deref(), unsafe { libc::geteuid() })
+}
+
+pub(crate) fn cstr(name: &str) -> CString {
     CString::new(name).expect("fixed names hold no NUL")
 }
 
-fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     if fd < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -110,11 +111,22 @@ fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     }
 }
 
-fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+pub(crate) fn fstat(fd: RawFd) -> io::Result<libc::stat> {
     // SAFETY: an all-zero `stat` is a valid value for the out parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is an open descriptor owned by the caller; `st` is a valid out pointer.
     if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(crate) fn fstatat_nofollow(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: an all-zero `stat` is a valid value for the out parameter.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open directory descriptor; `name` is NUL-terminated; `st` is a valid out pointer.
+    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
         Ok(st)
     } else {
         Err(io::Error::last_os_error())
@@ -127,6 +139,14 @@ fn open_dir(path: &CStr) -> io::Result<OwnedFd> {
     owned(unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
 }
 
+/// Opens an existing child directory without creating it (`O_NOFOLLOW` when `nofollow`).
+fn open_sub_dir_ro(dir: &OwnedFd, name: &str, nofollow: bool) -> io::Result<OwnedFd> {
+    let n = cstr(name);
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    // SAFETY: `dir` is an open directory descriptor, `n` NUL-terminated.
+    owned(unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), flags) })
+}
+
 /// `mkdirat(dir, name, 0700)` (an existing entry is fine), then `openat` it as a directory (`O_NOFOLLOW` when `nofollow`).
 fn sub_dir(dir: &OwnedFd, name: &str, nofollow: bool) -> io::Result<OwnedFd> {
     let n = cstr(name);
@@ -137,13 +157,61 @@ fn sub_dir(dir: &OwnedFd, name: &str, nofollow: bool) -> io::Result<OwnedFd> {
             return Err(e);
         }
     }
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
-    // SAFETY: as above.
-    owned(unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), flags) })
+    open_sub_dir_ro(dir, name, nofollow)
 }
 
-/// The checked `bopomola` folder descriptor (§2.3 item 2).
-fn config_dir(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32) -> Result<OwnedFd, WriteError> {
+fn verify_bopomola_dir(dir: &OwnedFd, uid: u32) -> Result<(), WriteError> {
+    let st = fstat(dir.as_raw_fd()).map_err(|_| WriteError::Io)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_uid != uid || st.st_mode & 0o022 != 0 {
+        return Err(WriteError::UnsafeFolder);
+    }
+    Ok(())
+}
+
+/// Read-only path to the verified `bopomola` folder descriptor without any `mkdirat` (LINUX-W2-PARITY §3.1).
+pub(crate) fn open_config_dir_ro_with(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32) -> Result<Option<OwnedFd>, WriteError> {
+    if running_as_root() {
+        return Err(WriteError::Root);
+    }
+    let absolute = |v: &&OsStr| v.as_bytes().first() == Some(&b'/');
+    let cpath = |v: &OsStr| CString::new(v.as_bytes()).map_err(|_| WriteError::NoFolder);
+    let parent = match (xdg.filter(absolute), home.filter(absolute)) {
+        (Some(x), _) => match open_dir(&cpath(x)?) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(_) => return Err(WriteError::UnsafeFolder),
+        },
+        (None, Some(h)) => {
+            let home_fd = match open_dir(&cpath(h)?) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Err(WriteError::NoFolder),
+                Err(_) => return Err(WriteError::UnsafeFolder),
+            };
+            let st = fstat(home_fd.as_raw_fd()).map_err(|_| WriteError::Io)?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_uid != uid {
+                return Err(WriteError::UnsafeFolder);
+            }
+            match open_sub_dir_ro(&home_fd, CONFIG_SUBDIR, false) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => return Err(WriteError::UnsafeFolder),
+                Err(_) => return Err(WriteError::Io),
+            }
+        }
+        (None, None) => return Err(WriteError::NoFolder),
+    };
+    let dir = match open_sub_dir_ro(&parent, DIR_NAME, true) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => return Err(WriteError::UnsafeFolder),
+        Err(_) => return Err(WriteError::Io),
+    };
+    verify_bopomola_dir(&dir, uid)?;
+    Ok(Some(dir))
+}
+
+/// The checked `bopomola` folder descriptor (§2.3 item 2), creating `bopomola` (and `.config` under `$HOME`) when needed.
+pub(crate) fn config_dir(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32) -> Result<OwnedFd, WriteError> {
     let absolute = |v: &&OsStr| v.as_bytes().first() == Some(&b'/');
     let cpath = |v: &OsStr| CString::new(v.as_bytes()).map_err(|_| WriteError::NoFolder);
     let parent = match (xdg.filter(absolute), home.filter(absolute)) {
@@ -152,7 +220,7 @@ fn config_dir(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32) -> Result<Own
         (None, Some(h)) => {
             let home = open_dir(&cpath(h)?).map_err(|_| WriteError::NoFolder)?;
             let st = fstat(home.as_raw_fd()).map_err(|_| WriteError::Io)?;
-            if st.st_uid != uid {
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_uid != uid {
                 return Err(WriteError::UnsafeFolder);
             }
             // `.config` may be the user's own symlink (dotfile managers); the engine's path-based reader follows it too.
@@ -164,15 +232,18 @@ fn config_dir(xdg: Option<&OsStr>, home: Option<&OsStr>, uid: u32) -> Result<Own
         Some(libc::ELOOP) | Some(libc::ENOTDIR) => WriteError::UnsafeFolder,
         _ => WriteError::Io,
     })?;
-    let st = fstat(dir.as_raw_fd()).map_err(|_| WriteError::Io)?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_uid != uid || st.st_mode & 0o022 != 0 {
-        return Err(WriteError::UnsafeFolder);
-    }
+    verify_bopomola_dir(&dir, uid)?;
     Ok(dir)
 }
 
-/// The current text (`""` when there is no file); content the reader refuses is moved aside to `settings.conf.invalid`.
-fn read_current(dir: &OwnedFd, uid: u32) -> Result<String, WriteError> {
+pub(crate) enum CurrentSettings {
+    Missing,
+    Valid(String),
+    InvalidContent,
+}
+
+/// Inspects `settings.conf` inside `dir` without modifying anything on disk (no `.invalid` rename yet).
+pub(crate) fn read_current_inspect(dir: &OwnedFd, uid: u32) -> Result<CurrentSettings, WriteError> {
     let name = cstr(FILE_NAME);
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: open directory descriptor, NUL-terminated name.
@@ -180,7 +251,7 @@ fn read_current(dir: &OwnedFd, uid: u32) -> Result<String, WriteError> {
         Ok(fd) => fd,
         Err(e) => {
             return match e.raw_os_error() {
-                Some(libc::ENOENT) => Ok(String::new()),
+                Some(libc::ENOENT) => Ok(CurrentSettings::Missing),
                 // ELOOP: a symlink (O_NOFOLLOW); ENXIO: a socket.
                 Some(libc::ELOOP) | Some(libc::ENXIO) => Err(WriteError::NotOurs),
                 _ => Err(WriteError::Io),
@@ -188,18 +259,97 @@ fn read_current(dir: &OwnedFd, uid: u32) -> Result<String, WriteError> {
         }
     };
     match read_open(&std::fs::File::from(fd), uid) {
-        Ok((text, _)) => Ok(text),
+        Ok((text, _)) => Ok(CurrentSettings::Valid(text)),
         Err(Refused::NotOurs) => Err(WriteError::NotOurs),
-        Err(Refused::TooLarge) | Err(Refused::NotText) => {
-            let to = cstr(INVALID_NAME);
-            // SAFETY: open directory descriptor, NUL-terminated names.
-            if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), dir.as_raw_fd(), to.as_ptr()) } != 0 {
-                return Err(WriteError::Io);
-            }
-            Ok(String::new())
-        }
+        Err(Refused::TooLarge) | Err(Refused::NotText) => Ok(CurrentSettings::InvalidContent),
         Err(Refused::Unreadable) => Err(WriteError::Io),
     }
+}
+
+/// Validated `settings.conf` update ready to commit atomically inside the same `dir_fd`.
+pub(crate) struct PreparedSettings {
+    move_invalid: bool,
+    unchanged: bool,
+    next: String,
+}
+
+/// Read-only preflight of `settings.conf` inside `dir`: inspects the file, computes changes via `make_changes` on the
+/// current valid text (`""` when missing or invalid), applies them in memory, and validates size/line bounds without
+/// touching disk.
+pub(crate) fn preflight_settings<F>(dir: &OwnedFd, uid: u32, make_changes: F) -> Result<PreparedSettings, WriteError>
+where
+    F: FnOnce(&str) -> Vec<(&'static str, u32)>,
+{
+    let state = read_current_inspect(dir, uid)?;
+    let (current, move_invalid) = match state {
+        CurrentSettings::Missing => (String::new(), false),
+        CurrentSettings::Valid(text) => (text, false),
+        CurrentSettings::InvalidContent => (String::new(), true),
+    };
+    let changes = make_changes(&current);
+    if changes.iter().any(|&(n, v)| !valid(n, v)) {
+        return Err(WriteError::Invalid);
+    }
+    let next = apply(&current, &changes);
+    if next.len() as u64 > FILE_MAX || lines(&next).any(|l| l.len() > LINE_MAX) {
+        return Err(WriteError::TooLarge);
+    }
+    let unchanged = !move_invalid && next == current;
+    Ok(PreparedSettings { move_invalid, unchanged, next })
+}
+
+/// Commits a preflighted `settings.conf` update inside the same `dir_fd` (moving an invalid file aside first if needed).
+pub(crate) fn commit_settings(dir: &OwnedFd, prep: &PreparedSettings) -> Result<(), WriteError> {
+    if prep.unchanged {
+        return Ok(());
+    }
+    if prep.move_invalid {
+        let name = cstr(FILE_NAME);
+        let to = cstr(INVALID_NAME);
+        // SAFETY: open directory descriptor, NUL-terminated names.
+        if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), dir.as_raw_fd(), to.as_ptr()) } != 0 {
+            return Err(WriteError::Io);
+        }
+    }
+    replace_file(dir, FILE_NAME, ".settings.conf", prep.next.as_bytes())
+}
+
+/// Applies `changes` to `settings.conf` inside an already verified `dir_fd`.
+pub(crate) fn write_in_dir(dir: &OwnedFd, uid: u32, changes: &[(&str, u32)]) -> Result<(), WriteError> {
+    if changes.iter().any(|&(n, v)| !valid(n, v)) {
+        return Err(WriteError::Invalid);
+    }
+    let state = read_current_inspect(dir, uid)?;
+    let (current, move_invalid) = match state {
+        CurrentSettings::Missing => (String::new(), false),
+        CurrentSettings::Valid(text) => (text, false),
+        CurrentSettings::InvalidContent => (String::new(), true),
+    };
+    let next = apply(&current, changes);
+    if next.len() as u64 > FILE_MAX || lines(&next).any(|l| l.len() > LINE_MAX) {
+        return Err(WriteError::TooLarge);
+    }
+    let prep = PreparedSettings { move_invalid, unchanged: !move_invalid && next == current, next };
+    commit_settings(dir, &prep)
+}
+
+/// Applies `changes` to `settings.conf` inside `dir_fd` ONLY if `settings.conf` already exists (missing file stays missing).
+pub(crate) fn write_in_dir_if_exists(dir: &OwnedFd, uid: u32, changes: &[(&str, u32)]) -> Result<(), WriteError> {
+    if changes.iter().any(|&(n, v)| !valid(n, v)) {
+        return Err(WriteError::Invalid);
+    }
+    let state = read_current_inspect(dir, uid)?;
+    let (current, move_invalid) = match state {
+        CurrentSettings::Missing => return Ok(()),
+        CurrentSettings::Valid(text) => (text, false),
+        CurrentSettings::InvalidContent => (String::new(), true),
+    };
+    let next = apply(&current, changes);
+    if next.len() as u64 > FILE_MAX || lines(&next).any(|l| l.len() > LINE_MAX) {
+        return Err(WriteError::TooLarge);
+    }
+    let prep = PreparedSettings { move_invalid, unchanged: !move_invalid && next == current, next };
+    commit_settings(dir, &prep)
 }
 
 fn random64() -> io::Result<u64> {
@@ -211,13 +361,13 @@ fn random64() -> io::Result<u64> {
     Ok(u64::from_ne_bytes(b))
 }
 
-/// Temporary file, `fsync`, `renameat` over `settings.conf`, `fsync` of the folder (§2.3 item 3).
-fn replace(dir: &OwnedFd, bytes: &[u8]) -> Result<(), WriteError> {
-    let tmp = cstr(&format!(".settings.conf.{}.{}.tmp", std::process::id(), random64().map_err(|_| WriteError::Io)?));
+/// Temporary file (`<tmp_prefix>.<pid>.<rand64>.tmp`), `fsync`, `renameat` over `target`, `fsync` of the folder (§2.3 item 3).
+pub(crate) fn replace_file(dir: &OwnedFd, target: &str, tmp_prefix: &str, bytes: &[u8]) -> Result<(), WriteError> {
+    let tmp = cstr(&format!("{tmp_prefix}.{}.{}.tmp", std::process::id(), random64().map_err(|_| WriteError::Io)?));
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: open directory descriptor, NUL-terminated name; the mode is the variadic third argument.
     let fd = owned(unsafe { libc::openat(dir.as_raw_fd(), tmp.as_ptr(), flags, 0o600 as libc::c_uint) }).map_err(|_| WriteError::Io)?;
-    let name = cstr(FILE_NAME);
+    let name = cstr(target);
     let done = (|| -> io::Result<()> {
         let mut f = std::fs::File::from(fd);
         f.write_all(bytes)?;
@@ -379,8 +529,8 @@ mod tests {
         // Owner check, simulated: the folder check passes for `uid` only when the folder is ours, so the file check is
         // reached through a folder owned by the test's uid and a file checked against another uid.
         let dir = config_dir(Some(x.as_os_str()), None, euid()).unwrap();
-        assert_eq!(read_current(&dir, euid() + 1), Err(WriteError::NotOurs));
-        assert_eq!(read_current(&dir, euid()).as_deref(), Ok("KeyScheme=0\n"));
+        assert_eq!(read_current_inspect(&dir, euid() + 1).err(), Some(WriteError::NotOurs));
+        assert!(matches!(read_current_inspect(&dir, euid()), Ok(CurrentSettings::Valid(ref t)) if t == "KeyScheme=0\n"));
         std::fs::remove_file(&f).unwrap();
         std::fs::create_dir(&f).unwrap();
         assert_eq!(put(&x, &[("KeyScheme", 1)]), Err(WriteError::NotOurs));
@@ -465,6 +615,53 @@ mod tests {
             assert_eq!(put(&x, &[c]), Err(WriteError::Invalid), "{c:?}");
         }
         assert!(!x.join("bopomola").exists(), "refused before anything is created");
+        std::fs::remove_dir_all(&x).unwrap();
+    }
+
+    #[test]
+    fn open_config_dir_ro_never_creates_and_enforces_checks() {
+        let x = scratch();
+        // Missing XDG_CONFIG_HOME -> Ok(None), nothing created.
+        let gone = x.join("gone");
+        assert!(open_config_dir_ro_with(Some(gone.as_os_str()), None, euid()).unwrap().is_none());
+        assert!(!gone.exists());
+        // Existing XDG_CONFIG_HOME but missing bopomola -> Ok(None), nothing created.
+        assert!(open_config_dir_ro_with(Some(x.as_os_str()), None, euid()).unwrap().is_none());
+        assert!(!x.join("bopomola").exists());
+        // HOME fallback: missing .config -> Ok(None), nothing created.
+        assert!(open_config_dir_ro_with(None, Some(x.as_os_str()), euid()).unwrap().is_none());
+        assert!(!x.join(".config").exists());
+        // HOME fallback: .config exists, missing bopomola -> Ok(None), nothing created.
+        std::fs::create_dir(x.join(".config")).unwrap();
+        assert!(open_config_dir_ro_with(Some(OsStr::new("rel")), Some(x.as_os_str()), euid()).unwrap().is_none());
+        assert!(!x.join(".config/bopomola").exists());
+        // Neither usable (unset or relative) -> Err(NoFolder).
+        assert_eq!(open_config_dir_ro_with(None, None, euid()).err(), Some(WriteError::NoFolder));
+        assert_eq!(open_config_dir_ro_with(Some(OsStr::new("rel")), Some(OsStr::new("rel")), euid()).err(), Some(WriteError::NoFolder));
+        // XDG_CONFIG_HOME is a regular file -> Err(UnsafeFolder).
+        let reg = x.join("not-a-dir");
+        std::fs::write(&reg, "x").unwrap();
+        assert_eq!(open_config_dir_ro_with(Some(reg.as_os_str()), None, euid()).err(), Some(WriteError::UnsafeFolder));
+        // bopomola is a symlink -> Err(UnsafeFolder).
+        let real = x.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, x.join("bopomola")).unwrap();
+        assert_eq!(open_config_dir_ro_with(Some(x.as_os_str()), None, euid()).err(), Some(WriteError::UnsafeFolder));
+        std::fs::remove_file(x.join("bopomola")).unwrap();
+        // bopomola owned by another uid or group/other writable -> Err(UnsafeFolder).
+        let b = x.join("bopomola");
+        std::fs::create_dir(&b).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(open_config_dir_ro_with(Some(x.as_os_str()), None, euid() + 1).err(), Some(WriteError::UnsafeFolder));
+        for bad_mode in [0o770, 0o702, 0o777] {
+            std::fs::set_permissions(&b, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert_eq!(open_config_dir_ro_with(Some(x.as_os_str()), None, euid()).err(), Some(WriteError::UnsafeFolder), "{bad_mode:o}");
+        }
+        // Safe 0755 and 0700 succeed.
+        for ok_mode in [0o755, 0o700] {
+            std::fs::set_permissions(&b, std::fs::Permissions::from_mode(ok_mode)).unwrap();
+            assert!(open_config_dir_ro_with(Some(x.as_os_str()), None, euid()).unwrap().is_some(), "{ok_mode:o}");
+        }
         std::fs::remove_dir_all(&x).unwrap();
     }
 
