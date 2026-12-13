@@ -143,7 +143,15 @@ fn no_model_or_switch_off_makes_no_job_and_keys_are_unchanged() {
     let mut jobs = 0;
     for syl in &syls {
         for key in keys_of(Layout::Standard, syl) {
-            assert!(plain.key(key).unwrap() == with.key(key).unwrap(), "a loaded model changed a key's output");
+            // docs/spec/prediction.md §3.3 step 8: the model orders a passive prediction row, so that row is compared as a set; everything else
+            // the key shows is the n-gram's until a job is applied.
+            let row_as_set = |mut o: Output| {
+                if o.selected.is_none() {
+                    o.candidates.sort();
+                }
+                o
+            };
+            assert!(row_as_set(plain.key(key).unwrap()) == row_as_set(with.key(key).unwrap()), "a loaded model changed a key's output");
             assert!(plain.take_rerank_job().is_none(), "a job without a model");
             jobs += with.take_rerank_job().is_some() as usize;
         }

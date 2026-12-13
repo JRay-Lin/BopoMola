@@ -2037,6 +2037,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 /// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
+    let mut tinylm = None::<PathBuf>;
     let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -2055,6 +2056,8 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App (§3.3 step 8).
+            "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
             _ => return Err("unknown argument".into()),
         }
     }
@@ -2082,7 +2085,10 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lmidx_bin(lmidx_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
+    if tinylm.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--tinylm: file not found".into());
+    }
+    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
         Err(why) => format!("{err}: {}", fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
         Ok(_) => err,
     })?;

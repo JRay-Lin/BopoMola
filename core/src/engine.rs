@@ -6058,7 +6058,47 @@ impl Engine {
         let mut words = HashSet::new();
         all.retain(|p| words.insert(p.word.clone())); // step 7
         all.truncate(PREDICT_MAX);
+        // An English word's context (docs/spec/english-mixed.md §13) has its own order: step 8 leaves such a row as it is.
+        if !r.plan.qs.iter().any(|q| matches!(q.call, PCall::English(..))) {
+            self.order_pred_by_model(&mut all);
+        }
         self.pred = all;
+    }
+
+    /// docs/spec/prediction.md §3.3 step 8: with the semantic correction on (`jobs_on`), the items no record weighs keep their places
+    /// behind the learned ones and are ordered among themselves by the small model's log10 P per character of the word, given the left
+    /// context and the display before the item's start (stable: equal values keep the order of step 7). Items with one start share the text
+    /// before them, so each start is one shared-prefix call (`TinyLm::ll_shared`, keyed with `key_for_len` for the start's longest word),
+    /// run in the rerank pool. A row holding an English item (§3.5), or a model error, leaves the row as step 7 made it.
+    fn order_pred_by_model(&self, all: &mut Vec<Pred>) {
+        let Some(tl) = self.tinylm.as_ref().filter(|_| self.jobs_on()) else { return };
+        let learned = all.iter().take_while(|p| p.weight > 0.0).count();
+        if all.len() - learned < 2 || all.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
+            return;
+        }
+        let shown: Vec<char> = self.shown().0.chars().collect();
+        let mut ll = vec![0.0; all.len() - learned];
+        let mut starts: Vec<usize> = all[learned..].iter().map(|p| p.start).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        // The text before a start must end in Han (or be empty): after English or a digit the model has no Han context to go on.
+        let before_of = |st: usize| -> String { self.left.chars().chain(shown.iter().take(st).copied()).collect() };
+        if starts.iter().any(|&st| before_of(st).chars().last().is_some_and(|c| !is_han(c))) {
+            return;
+        }
+        for st in starts {
+            let idx: Vec<usize> = (0..all.len() - learned).filter(|&i| all[learned + i].start == st).collect();
+            let n = idx.iter().map(|&i| all[learned + i].word.chars().count()).max().unwrap_or(1);
+            let key = tl.key_for_len(&before_of(st), n);
+            let cands: Vec<&str> = idx.iter().map(|&i| all[learned + i].word.as_str()).collect();
+            let Ok(v) = crate::tinylm::rowpool::scope(self.rerank_pool, || tl.ll_shared(&cands, &key)) else { return };
+            for (&i, x) in idx.iter().zip(v) {
+                ll[i] = x / all[learned + i].word.chars().count().max(1) as f64;
+            }
+        }
+        let mut tail: Vec<(f64, Pred)> = ll.into_iter().zip(all.drain(learned..)).collect();
+        tail.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.extend(tail.into_iter().map(|(_, p)| p));
     }
 
     /// Weight of `word` for `reading` under context `key` (sentence-start key: `next` is the syllable after the word, `None` for a

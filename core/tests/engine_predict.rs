@@ -3496,3 +3496,54 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
     assert!(o.preedit == "eke" && o.selected.is_some(), "premise: Down lists the row over the raw keys");
     assert!((o.active_span_utf16_start, o.active_span_utf16_len) == (0, 3), "{:?}", (o.active_span_utf16_start, o.active_span_utf16_len));
 }
+
+// ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
+
+/// The test engine with the shipped small model loaded and the semantic correction `rerank` (on in the App by default).
+fn model_engine(rerank: bool) -> Engine {
+    let mut e = engine();
+    e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
+    e.set_rerank(rerank).unwrap();
+    e
+}
+
+#[test]
+fn the_small_model_orders_the_row_when_the_correction_is_on() {
+    let (_, plain) = build("我想喝一杯", &[], "ㄋ");
+    let (_, off) = build_in(model_engine(false), "我想喝一杯", &[], "ㄋ");
+    let (_, on) = build_in(model_engine(true), "我想喝一杯", &[], "ㄋ");
+    let (plain, off, on) = (row(&plain), row(&off), row(&on));
+    assert_eq!(off, plain, "correction off: the row of step 7, model loaded or not");
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(&on), sorted(&plain), "the same items; only the order changes");
+    assert_ne!(on, plain, "the model reorders this row: {plain:?}");
+    // On the 通語 SJ-LM-7-9.7M files step 7 gives [你, 那, 拿, 牛奶, 奶茶, ...]; after 一杯 the model puts the drinks in front of the function words.
+    let at = |w: &str| on.iter().position(|x| x == w).unwrap_or_else(|| panic!("{w} not in {on:?}"));
+    for drink in ["牛奶", "奶茶"] {
+        for other in ["你", "那", "拿"] {
+            assert!(at(drink) < at(other), "{drink} before {other}: {on:?}");
+        }
+    }
+}
+
+#[test]
+fn a_learned_item_stays_in_front_of_the_model_order() {
+    let mut e = model_engine(true);
+    e.set_learning(true);
+    e.set_left_context("我想喝一杯");
+    let base = row(&typ(&mut e, &[], "ㄋ"));
+    let pick = base.last().unwrap().clone();
+    assert_ne!(base[0], pick, "precondition: {base:?}");
+    enter_on(&mut e, &pick);
+    e.key(kind(KeyKind::Enter)).unwrap();
+    assert_eq!(e.key(kind(KeyKind::Enter)).unwrap().commit, pick);
+    e.set_left_context("我想喝一杯");
+    let again = row(&typ(&mut e, &[], "ㄋ"));
+    let mut want = vec![pick.clone()];
+    want.extend(base.iter().filter(|w| **w != pick).cloned());
+    assert_eq!(again, want, "the learned item first, the others in the model's order");
+}

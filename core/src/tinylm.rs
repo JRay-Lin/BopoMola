@@ -2518,6 +2518,12 @@ impl TinyLm {
         self.rerank_ll_with(Backend::DEFAULT, cands, k).map(Some)
     }
 
+    /// docs/spec/prediction.md §3.3 step 8: the LLs of any number of candidates under one key, through the rerank jobs' shared-prefix path
+    /// (`rerank_ll_with` on the default backend). Unlike `rerank_ll` it does not require two candidates or cut to `TOPK`.
+    pub fn ll_shared(&self, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
+        self.rerank_ll_with(Backend::DEFAULT, cands, k)
+    }
+
     fn rerank_ll_with(&self, be: Backend, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
         self.rerank_ll_with_hook(be, cands, k, || {})
     }
