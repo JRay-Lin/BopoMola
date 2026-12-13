@@ -483,7 +483,12 @@ fn word_ids_are_word_id_of_each_word() {
     for words in [&by_wix[..], &rev[..], &mixed[..], &[][..]] {
         let want: Vec<u32> = words.iter().map(|w| t.lm.word_id(w).unwrap_or(u32::MAX)).collect();
         assert_eq!(t.lm.word_ids(words.iter().copied()), want, "{words:?}");
+        assert_eq!(t.lm.word_ids_iter(words.iter().copied()).collect::<Vec<_>>(), want, "iter {words:?}");
     }
+    // Distinct `'s` vs `'a` lifetimes: `&'static str` and locally-owned `String` iterators both work.
+    assert_eq!(t.lm.word_ids_iter(["<s>", "馬", "不在"].into_iter()).collect::<Vec<_>>(), t.lm.word_ids(["<s>", "馬", "不在"].into_iter()));
+    let owned: Vec<String> = mixed.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(t.lm.word_ids_iter(owned.iter().map(String::as_str)).collect::<Vec<_>>(), t.lm.word_ids(owned.iter().map(String::as_str)));
     assert!(t.lm.word_ids(by_wix.iter().copied()).iter().any(|&i| i != u32::MAX), "premise: the model has some of the words");
 }
 
