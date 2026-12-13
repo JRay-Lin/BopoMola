@@ -1825,6 +1825,161 @@ pub fn read_packs_split(dir: &Path, mask: u32) -> Result<(String, usize), LoadEr
     read_packs_parts(dir, mask).map(|(text, oov_len, _)| (text, oov_len))
 }
 
+/// Shared `PACK-DUP` helpers (`read_packs_parts` and `stream_packs_into_layer`):
+/// A row's `"{reading}\t{word}"` slice from its four tab-separated fields, without parsing the score;
+/// `None` for a row dedupe leaves alone (not four fields, `colloq`, `manual`).
+fn pack_row_key(line: &str) -> Option<&str> {
+    let mut it = line.split('\t');
+    let (Some(r), Some(w), Some(_), Some(tag), None) = (it.next(), it.next(), it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    (tag != crate::tone3::COLLOQ_TAG && tag != crate::MANUAL_TAG).then_some(&line[..r.len() + 1 + w.len()])
+}
+
+#[derive(Default)]
+struct PackFx(u64);
+impl std::hash::Hasher for PackFx {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut a = [0u8; 8];
+            a[..c.len()].copy_from_slice(c);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(a)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type PackFxBuild = std::hash::BuildHasherDefault<PackFx>;
+
+fn pack_word_bit(w: &str) -> usize {
+    let x = w.bytes().take(8).fold(w.len() as u64, |x, c| x.wrapping_mul(31).wrapping_add(c as u64));
+    ((x ^ (x >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize
+}
+
+fn pack_key_shard(k: &str) -> usize {
+    use std::hash::Hasher;
+    let mut h = PackFx::default();
+    h.write(k.as_bytes());
+    (h.finish() as usize) & 3
+}
+
+/// Stream a pack file line by line through a 64 KiB buffer, matching `str::lines()` on the
+/// `read_packs_parts` partition (`strip_final_cr` = whether `joined_lf` inserts `\n` after this file).
+fn stream_pack_lines<E>(path: &Path, strip_final_cr: bool, mut on_line: impl FnMut(&str) -> Result<(), E>) -> Result<Result<(), E>, LoadError> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).map_err(|e| LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(path) })?;
+    let mut r = std::io::BufReader::with_capacity(64 * 1024, f);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = r.read_line(&mut line).map_err(|e| LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(path) })?;
+        if n == 0 {
+            return Ok(Ok(()));
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        } else if strip_final_cr && line.ends_with('\r') {
+            line.pop();
+        }
+        if let Err(e) = on_line(&line) {
+            return Ok(Err(e));
+        }
+    }
+}
+
+/// Stream enabled pack files in `dir` directly into `core.layer_builder()` with 64 KiB buffered reads
+/// and 4-shard `PACK-DUP` dedupe, avoiding >2 MiB whole-file / concatenated pack text allocations.
+fn stream_packs_into_layer(core: &Lexicon, dir: &Path, mask: u32) -> Result<Result<Lexicon, crate::Error>, LoadError> {
+    let mut files: Vec<(bool, PathBuf)> = Vec::new();
+    for oov in [true, false] {
+        for (bit, name) in PACK_FILES {
+            if mask & bit == 0 || (bit & PACK_OOV != 0) != oov {
+                continue;
+            }
+            let p = dir.join(name);
+            match std::fs::File::open(&p) {
+                Ok(_) => files.push((oov, p)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(LoadError::Read { source: LoadSource::PackDir, kind: e.kind(), file: load_file_name(&p) }),
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(Ok(core.core_view()));
+    }
+    let same_next_oov = |i: usize| files.get(i + 1).is_some_and(|f| f.0 == files[i].0);
+    let mut first: [HashMap<Box<str>, usize, PackFxBuild>; 4] = std::array::from_fn(|_| HashMap::default());
+    if files.len() > 1 {
+        for i in 1..files.len() {
+            let _ = stream_pack_lines::<std::convert::Infallible>(&files[i].1, same_next_oov(i), |l| {
+                if let Some(k) = pack_row_key(l) {
+                    let s = &mut first[pack_key_shard(k)];
+                    if !s.contains_key(k) {
+                        s.insert(Box::from(k), i);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if first.iter().any(|s| !s.is_empty()) {
+            let mut filter = vec![0u64; 1 << 10];
+            for shard in &first {
+                for k in shard.keys() {
+                    if let Some((_, w)) = k.split_once('\t') {
+                        let b = pack_word_bit(w);
+                        filter[b >> 6] |= 1 << (b & 63);
+                    }
+                }
+            }
+            let _ = stream_pack_lines::<std::convert::Infallible>(&files[0].1, same_next_oov(0), |l| {
+                let Some(w) = l.split_once('\t').and_then(|(_, rest)| rest.split_once('\t')).map(|(w, _)| w) else { return Ok(()) };
+                let b = pack_word_bit(w);
+                if filter[b >> 6] & (1 << (b & 63)) == 0 {
+                    return Ok(());
+                }
+                if let Some(k) = pack_row_key(l) {
+                    if let Some(v) = first[pack_key_shard(k)].get_mut(k) {
+                        *v = 0;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let first_empty = first.iter().all(HashMap::is_empty);
+    let mut builder = core.layer_builder();
+    for (i, (oov, path)) in files.iter().enumerate() {
+        let layer = if *oov { OverlayLayer::PackOov } else { OverlayLayer::PackOther };
+        let strip_cr = same_next_oov(i);
+        if i == 0 || first_empty {
+            if let Err(e) = stream_pack_lines(path, strip_cr, |line| builder.feed(line, layer))? {
+                return Ok(Err(e));
+            }
+        } else {
+            let mut dropped_here: HashSet<Box<str>, PackFxBuild> = HashSet::default();
+            if let Err(e) = stream_pack_lines(path, strip_cr, |line| {
+                if let Some(k) = pack_row_key(line) {
+                    if first[pack_key_shard(k)].get(k).is_some_and(|&f| f < i)
+                        && crate::overlay_row(line).is_some()
+                        && !dropped_here.contains(k)
+                    {
+                        dropped_here.insert(Box::from(k));
+                        return Ok(());
+                    }
+                }
+                builder.feed(line, layer)
+            })? {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(builder.finish())
+}
+
 /// The enabled packs' files in reading order (`PACK_OOV` first, then `PACK_FILES` order), joined, with a row dropped when its (reading, word)
 /// is a row of a pack file read earlier (PACK-DUP, docs/spec/lexicon-and-packs.md §1.1): the pack read first keeps its row, so turning on a later
 /// pack never changes an earlier pack's rows. Kept as they are, for the layer to refuse as before: a repeat inside one file (`OverlayDuplicate`),
@@ -2151,6 +2306,13 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
         extra = join_overlays(extra, &extra_rows);
     }
     // Required too (docs/spec/lexicon-and-packs.md §2.12): the rerank-protect words join the manual mask; missing or malformed is a load failure.
+    let lex = apply_rerank_protect(lex, data_dir, packs)?;
+    crate::lap!("lex_protect");
+    Ok((Arc::new(lex), extra))
+}
+
+/// Apply `rerank-protect.tsv` and each loaded pack's optional `<pack>-protect.tsv` onto `lex`.
+fn apply_rerank_protect(lex: Lexicon, data_dir: &Path, packs: Option<(&Path, u32)>) -> Result<Lexicon, LoadError> {
     let protect = read_file(data_dir.join(RERANK_PROTECT_FILE), LoadSource::DataDir)?;
     let mut lex = lex.with_protected(&protect).map_err(|detail| LoadError::Parse { source: LoadSource::DataDir, file: RERANK_PROTECT_FILE.into(), detail })?;
     // Each loaded pack's own protect table (`<pack>-protect.tsv`, docs/spec/lexicon-and-packs.md §2.12), in `PACK_FILES` order: optional like
@@ -2171,8 +2333,38 @@ fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Pa
             lex = lex.with_protected(&text).map_err(|detail| LoadError::Parse { source: LoadSource::PackDir, file, detail })?;
         }
     }
+    Ok(lex)
+}
+
+/// Engine-only lexicon load (`Engine::build`): streams enabled pack files line by line into `LayerBuilder`
+/// without allocating the concatenated `extra` text string that `Engine::build` discards.
+fn load_lexicon_engine(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>) -> Result<Arc<Lexicon>, LoadError> {
+    let loaded;
+    let core = match core {
+        Some(c) => c,
+        None => {
+            loaded = load_lexicon_core(data_dir, true)?;
+            &loaded
+        }
+    };
+    crate::lap!("lex_core");
+    let lex_res = match packs {
+        Some((dir, mask)) => stream_packs_into_layer(core, dir, mask)?,
+        None => Ok(core.core_view()),
+    };
+    crate::lap!("lex_read_packs");
+    let lex = lex_res.map_err(|e| {
+        if let (crate::Error::LayerColloqRow { row }, Some((dir, mask))) = (&e, packs) {
+            if let Some((file, k)) = pack_row_site(dir, mask, *row) {
+                return LoadError::Parse { source: LoadSource::PackDir, file: file.into(), detail: format!("{e} (row {k} of this pack file)") };
+            }
+        }
+        LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(data_dir), detail: e.to_string() }
+    })?;
+    crate::lap!("lex_layer");
+    let lex = apply_rerank_protect(lex, data_dir, packs)?;
     crate::lap!("lex_protect");
-    Ok((Arc::new(lex), extra))
+    Ok(Arc::new(lex))
 }
 
 /// The rerank-protect list in the data directory (docs/spec/lexicon-and-packs.md §2.12): words the rerank may not take out of the n-gram's
@@ -2435,8 +2627,8 @@ impl Engine {
             return Err(EngineError::LoadFailed);
         }
         let packs = packs.filter(|&(_, m)| m != 0);
-        // The packs' text is not kept: the layer of `lex` knows what the cap and the colloquial word set need of its rows.
-        let (lex, _) = load_lexicon_over(shared.map(|s| &*s.lex_core), data_dir, packs, None, true).map_err(|_| EngineError::LoadFailed)?;
+        // The packs' text is never concatenated in memory: `load_lexicon_engine` streams enabled packs line by line into the layer.
+        let lex = load_lexicon_engine(shared.map(|s| &*s.lex_core), data_dir, packs).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
         crate::lap!("with_lexicon");
         // Required like the other data files, and every row must name an entry of the lexicon (docs/spec/decoder.md §2.4); `load_lm` reads it again to resolve it against the capped lexicon.
@@ -2462,7 +2654,7 @@ impl Engine {
         // Optional (docs/spec/english-mixed.md §16.5): a missing or malformed table leaves the comparison off and says nothing.
         e.auto_table = match shared {
             Some(s) => s.auto_table.clone(),
-            None => std::fs::read_to_string(data_dir.join("english.tsv")).ok().and_then(|t| AutoTable::parse(&t)).map(Arc::new),
+            None => AutoTable::load(&data_dir.join("english.tsv")).map(Arc::new),
         };
         // Optional (docs/spec/english-mixed.md §5.7): a missing table, or one with a row that breaks a rule, loads nothing and says nothing.
         if let Ok(t) = std::fs::read_to_string(data_dir.join("mixed-words.tsv")) {
@@ -11377,6 +11569,80 @@ mod map_reads_tests {
         let err_dotdot = LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(&dotdot), detail: "bad".into() };
         let s_dotdot = err_dotdot.to_string();
         assert!(s_dotdot.contains("<dir>") && !s_dotdot.contains(parent_marker) && !s_dotdot.contains(std::path::MAIN_SEPARATOR), "{s_dotdot}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stream_packs_into_layer_matches_read_packs_parts_on_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("shanjie-streampack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Lexicon::parse("ㄅㄚ 八 -3.0\nㄇㄚ 媽 -3.0\n").unwrap();
+        let compare = |pdir: &Path, mask: u32| {
+            let (text, oov_len) = read_packs_split(pdir, mask).unwrap();
+            let (oov, rest) = text.split_at(oov_len);
+            let rest = rest.strip_prefix('\n').filter(|_| !oov.is_empty() && !oov.ends_with('\n')).unwrap_or(rest);
+            let r_ref = core.with_layer_parts(&[(oov, OverlayLayer::PackOov), (rest, OverlayLayer::PackOther)]);
+            let r_str = stream_packs_into_layer(&core, pdir, mask).unwrap();
+            match (r_ref, r_str) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.layer_stats(), b.layer_stats(), "mask={mask}");
+                    for (r, w) in [("ㄅㄚ-ㄇㄚ", "八媽"), ("ㄅㄚ-ㄅㄚ", "八八"), ("ㄇㄚ-ㄇㄚ", "媽媽"), ("ㄅㄚ-ㄇㄚ", "媽八")] {
+                        let key: Vec<String> = r.split('-').map(String::from).collect();
+                        assert_eq!(a.entries(&key), b.entries(&key), "entries {r} mask={mask}");
+                        assert_eq!(a.is_overlay_only(w), b.is_overlay_only(w), "overlay_only {w} mask={mask}");
+                    }
+                }
+                (Err(ea), Err(eb)) => assert_eq!(ea.to_string(), eb.to_string(), "err mask={mask}"),
+                (a, b) => panic!("mismatch mask={mask}: ref={} stream={}", a.is_ok(), b.is_ok()),
+            }
+        };
+
+        // 1) Multi-pack PACK-DUP across PACK_OOV (acg) and PackOther (it, meme) + joined_lf trailing CR across partitions.
+        let p1 = dir.join("case1");
+        std::fs::create_dir_all(&p1).unwrap();
+        // acg ends with bare '\r' and is the last PackOov file (different partition from it) -> kept as '\r' in both paths.
+        std::fs::write(p1.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg-oov\nㄅㄚ-ㄅㄚ\t八八\t-4.5\tacg\n").unwrap();
+        // it duplicates (ㄅㄚ-ㄇㄚ, 八媽) from acg (dropped!) and ends with bare '\r' before meme (same PackOther partition -> stripped!).
+        std::fs::write(p1.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-1.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\r").unwrap();
+        std::fs::write(p1.join("meme-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-2.0\tmeme\nㄅㄚ-ㄇㄚ\t媽八\t-5.0\tmeme\n").unwrap();
+        compare(&p1, PACK_ACG | PACK_IT | PACK_MEME);
+        compare(&p1, PACK_IT | PACK_MEME);
+
+        // 2) Same-partition trailing CR followed by an empty file (joined_lf strips CR).
+        let p2 = dir.join("case2");
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p2.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\r").unwrap();
+        std::fs::write(p2.join("meme-add.tsv"), "").unwrap();
+        compare(&p2, PACK_IT | PACK_MEME);
+
+        // 3) Different-partition trailing CR (PackOov -> PackOther) is NOT stripped -> BadOverlayRow in both.
+        let p3 = dir.join("case3");
+        std::fs::create_dir_all(&p3).unwrap();
+        std::fs::write(p3.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\r").unwrap();
+        std::fs::write(p3.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.5\tit\n").unwrap();
+        compare(&p3, PACK_ACG | PACK_IT);
+
+        // 4) Intra-file OverlayDuplicate still rejected even when the key was also in an earlier pack.
+        let p4 = dir.join("case4");
+        std::fs::create_dir_all(&p4).unwrap();
+        std::fs::write(p4.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\n").unwrap();
+        std::fs::write(p4.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-3.0\tit\nㄅㄚ-ㄇㄚ\t八媽\t-2.0\tit\n").unwrap();
+        compare(&p4, PACK_ACG | PACK_IT);
+
+        // 5) OverlayDuplicate precedes BadOverlayRow.
+        let p5 = dir.join("case5");
+        std::fs::create_dir_all(&p5).unwrap();
+        std::fs::write(p5.join("it-add.tsv"), "ㄇㄚ-ㄇㄚ\t媽媽\t-3.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-2.0\tit\nbad row\n").unwrap();
+        compare(&p5, PACK_IT);
+
+        // 6) LayerColloqRow rejected with identical 1-based row number and pack_row_site attribution.
+        let p6 = dir.join("case6");
+        std::fs::create_dir_all(&p6).unwrap();
+        std::fs::write(p6.join("acg-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-4.0\tacg\n").unwrap();
+        std::fs::write(p6.join("it-add.tsv"), "ㄅㄚ-ㄇㄚ\t八媽\t-3.0\tit\nㄇㄚ-ㄇㄚ\t媽媽\t-3.0\tcolloq\n").unwrap();
+        compare(&p6, PACK_ACG | PACK_IT);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

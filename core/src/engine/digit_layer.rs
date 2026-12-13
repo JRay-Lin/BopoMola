@@ -263,7 +263,7 @@ impl Engine {
         crate::lap!("digit_idx");
         let legal = st.capped.legal(&st.lm);
         crate::lap!("digit_legal");
-        let words = idx.digit_words_shared(&table.all_words());
+        let words = idx.digit_words_shared_sharded(&table.all_words_sharded());
         crate::lap!("digit_words");
         let sums = DigitSums::build(&table, idx, &words);
         crate::lap!("digit_sums");

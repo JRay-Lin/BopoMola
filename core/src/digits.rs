@@ -571,6 +571,56 @@ impl DigitTable {
     pub fn all_words(&self) -> HashSet<&str> {
         self.rows(SEC_W).chain(self.rows(SEC_P_INNER)).map(|r| r.0).collect()
     }
+
+    /// `all_words` partitioned across 8 shards so the transient set stays well below macOS's 2 MiB `Malloc Large` threshold.
+    pub(crate) fn all_words_sharded(&self) -> ShardedWords<'_> {
+        let mut out = ShardedWords::new();
+        for (w, _) in self.rows(SEC_W).chain(self.rows(SEC_P_INNER)) {
+            out.insert(w);
+        }
+        out
+    }
+}
+
+/// A set of borrowed `&str` partitioned across 8 `HashSet` shards to avoid >2 MiB single-table allocations.
+pub(crate) struct ShardedWords<'a> {
+    shards: [HashSet<&'a str>; 8],
+    len: usize,
+}
+
+impl<'a> ShardedWords<'a> {
+    pub(crate) fn new() -> ShardedWords<'a> {
+        ShardedWords { shards: std::array::from_fn(|_| HashSet::new()), len: 0 }
+    }
+
+    #[inline]
+    fn shard_of(w: &str) -> usize {
+        let h = w.bytes().fold(0x811c_9dc5u32, |a, b| (a ^ b as u32).wrapping_mul(0x0100_0193));
+        (h as usize) & 7
+    }
+
+    pub(crate) fn insert(&mut self, w: &'a str) -> bool {
+        if self.shards[Self::shard_of(w)].insert(w) {
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, w: &str) -> bool {
+        self.shards[Self::shard_of(w)].contains(w)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.shards.iter().flat_map(|s| s.iter().copied())
+    }
 }
 
 /// A row of the count table whose word the lexicon has no entry of.

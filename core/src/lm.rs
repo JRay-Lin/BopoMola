@@ -20,6 +20,36 @@ const UNSEEN_OVERLAY_PENALTY: f64 = 1.0;
 /// is the chat beta. Chat takes the beta the side file records.
 pub const FORMAL_KN_BETA: f64 = 0.75;
 
+/// Streaming iterator for `Lm::word_ids_iter` with distinct `'s` (`&Lm`) and `'a` (`&str`) lifetimes.
+pub(crate) struct WordIds<'s, 'a, I> {
+    lm: &'s Lm,
+    words: I,
+    j: usize,
+    top: &'a [u8],
+}
+
+impl<'s, 'a, I: Iterator<Item = &'a str>> Iterator for WordIds<'s, 'a, I> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let w = self.words.next()?;
+        let wb = w.as_bytes();
+        if wb < self.top || w == "<s>" || w == "</s>" {
+            return Some(self.lm.word_id(w).unwrap_or(u32::MAX));
+        }
+        self.top = wb;
+        let raw: &[u8] = &self.lm.raw;
+        while self.j < self.lm.v && &raw[self.lm.voff.get(self.j) as usize + 2..self.lm.voff.get(self.j + 1) as usize] < wb {
+            self.j += 1;
+        }
+        if self.j < self.lm.v && &raw[self.lm.voff.get(self.j) as usize + 2..self.lm.voff.get(self.j + 1) as usize] == wb {
+            Some(self.j as u32)
+        } else {
+            Some(u32::MAX)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Chat,
@@ -1110,23 +1140,13 @@ impl Lm {
     /// words by number) cost one walk of the vocabulary together: the ids from 2 on are strictly ascending by bytes (`parse` checks it), so a
     /// word at or above every word before it has its id at or after where the walk stands. A word below an earlier one, or a sentence
     /// marker, is looked up by `word_id` itself.
+    #[cfg(test)]
     pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
-        let raw: &[u8] = &self.raw;
-        let word = |j: usize| &raw[self.voff.get(j) as usize + 2..self.voff.get(j + 1) as usize];
-        let (mut j, mut top) = (2usize, &b""[..]);
-        words
-            .map(|w| {
-                let wb = w.as_bytes();
-                if wb < top || w == "<s>" || w == "</s>" {
-                    return self.word_id(w).unwrap_or(u32::MAX);
-                }
-                top = wb;
-                while j < self.v && word(j) < wb {
-                    j += 1;
-                }
-                if j < self.v && word(j) == wb { j as u32 } else { u32::MAX }
-            })
-            .collect()
+        self.word_ids_iter(words).collect()
+    }
+
+    pub(crate) fn word_ids_iter<'s, 'a, I: Iterator<Item = &'a str>>(&'s self, words: I) -> WordIds<'s, 'a, I> {
+        WordIds { lm: self, words, j: 2, top: b"" }
     }
 
     fn ctx_of(&self, id: Option<u32>) -> Ctx {
