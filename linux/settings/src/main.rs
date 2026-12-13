@@ -9,8 +9,8 @@
 //! way to turn that off in 1.1), so every one is escaped ([`esc`]).
 //!
 //! Inputs: no command-line argument is parsed (`run_with_args` with the program name only; no `HANDLES_OPEN`), no application
-//! action is exported, and no environment variable is read here (the settings file's path is `XDG_CONFIG_HOME` / `HOME`, read
-//! by the shared crate). Never as root or set-uid.
+//! action is exported, and no environment variable is read directly here (`XDG_CONFIG_HOME` / `HOME` for settings and
+//! `XDG_RUNTIME_DIR` / `XDG_DATA_HOME` for clearing learned memory are read by `bopomola-settings-file`). Never as root or set-uid.
 
 use adw::prelude::*;
 use bopomola_settings_file as sf;

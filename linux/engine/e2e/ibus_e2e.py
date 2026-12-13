@@ -671,13 +671,15 @@ def ibus_ctrl_socket_steps(c):
         c.commits.clear()
         return got
 
-    orig_diannao = top_preedit(DIANNAO)
-    shown, _cur, committed, picked = c.pick_other(DIANNAO)
+    orig_hk4g4 = top_preedit(HK4G4)
+    shown, _cur, committed, picked = c.pick_other(HK4G4)
     if picked is not None and committed == picked:
-        # Pick once more if needed so the learned candidate ranks first in memory.
-        if top_preedit(DIANNAO) != picked:
-            c.pick_other(DIANNAO)
-    learned_before = top_preedit(DIANNAO)
+        # Pick again if needed so the learned candidate ranks first in memory.
+        for _ in range(4):
+            if top_preedit(HK4G4) == picked:
+                break
+            c.pick_other(HK4G4)
+    learned_before = top_preedit(HK4G4)
     has_file_before = os.path.exists(LEARN_FILE)
 
     s = connect_ctrl(ctrl_sock)
@@ -694,10 +696,10 @@ def ibus_ctrl_socket_steps(c):
     finally:
         s.close()
 
-    after_clear = top_preedit(DIANNAO)
+    after_clear = top_preedit(HK4G4)
     check("ibus.sock ClearLearning clears in-memory learned choice",
-          bool(orig_diannao) and learned_before == picked and after_clear == orig_diannao,
-          repr((orig_diannao, picked, learned_before, after_clear)))
+          bool(orig_hk4g4) and picked is not None and learned_before == picked and after_clear == orig_hk4g4,
+          repr((orig_hk4g4, picked, learned_before, after_clear, shown[:5])))
 
     # Standalone worker tests: umask(0o022) -> 0700 + NotReady + normal-exit unlink; bus-join return 4 unlink; Fail::Busy.
     engine_bin = os.environ.get("ENGINE")
@@ -755,11 +757,47 @@ def ibus_ctrl_socket_steps(c):
                       repr((hex(ty), seq)))
             finally:
                 s.close()
+        # Wait until nr_worker has joined nr_daemon's bus so terminating nr_daemon hits the clean EOF exit (rc == 0)
+        # rather than racing with zbus::Builder::build() (which exits 4).
+        bus_joined = False
+        nr_conn = None
+        try:
+            nr_conn = Gio.DBusConnection.new_for_address_sync(
+                nr_addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
+            join_deadline = time.time() + 5
+            while time.time() < join_deadline:
+                owned = nr_conn.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "NameHasOwner",
+                    GLib.Variant("(s)", ("org.freedesktop.IBus.Bopomola",)),
+                    GLib.VariantType("(b)"),
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                ).unpack()[0]
+                if owned:
+                    bus_joined = True
+                    break
+                time.sleep(0.05)
+        except Exception:
+            bus_joined = False
+        finally:
+            if nr_conn is not None:
+                try:
+                    nr_conn.close_sync(None)
+                except Exception:
+                    pass
         nr_daemon.terminate()
         nr_daemon.wait(timeout=5)
         rc_w = nr_worker.wait(timeout=10)
-        check("clean worker exit unlinks ibus.sock", rc_w == 0 and not os.path.exists(nr_sock),
-              repr((rc_w, os.path.exists(nr_sock))))
+        check("clean worker exit unlinks ibus.sock", bus_joined and rc_w == 0 and not os.path.exists(nr_sock),
+              repr((bus_joined, rc_w, os.path.exists(nr_sock))))
     finally:
         for p in (nr_worker, nr_daemon):
             if p is not None and p.poll() is None:

@@ -427,12 +427,16 @@ pub fn run(restarted: bool) -> i32 {
         socket::IBUS_BIND_LOCK_NAME,
     ) {
         Ok(bound) => match bound.listener.try_clone() {
-            Ok(listener) => {
-                let _ = std::thread::Builder::new().spawn(move || {
-                    crate::guard::run((), || ctrl_accept_loop(listener));
-                });
-                Some(UnlinkGuard(bound))
-            }
+            Ok(listener) => match std::thread::Builder::new().spawn(move || {
+                crate::guard::run((), || ctrl_accept_loop(listener));
+            }) {
+                Ok(_) => Some(UnlinkGuard(bound)),
+                Err(_) => {
+                    bound.unlink_if_ours();
+                    eprintln!("bopomola-engine: cannot use the socket");
+                    None
+                }
+            },
             Err(_) => {
                 bound.unlink_if_ours();
                 eprintln!("bopomola-engine: cannot use the socket");

@@ -256,7 +256,7 @@
 
 - `bopomola-settings`：一支 `gtk4-rs`＋`libadwaita` 的程式（gtk4-rs 0.11、libadwaita-rs 0.9，特性只開 `v4_6`、`v1_1`；這兩版的 -sys 套件本身只要求 GTK ≥ 4.0、libadwaita ≥ 1.0、GLib ≥ 2.56），一份建置同時對上 Ubuntu 22.04（GTK 4.6、libadwaita 1.1）、Debian 12（libadwaita 1.2.2）與現行版本。應用程式 ID `dev.bopomola.Settings`；已開著時再啟動只把那個視窗叫到前面。
 - **IBus**：component 的引擎描述加 `<setup>/usr/libexec/bopomola/bopomola-settings</setup>`（`linux/engine/data/bopomola.xml.in`）；`ibus-setup` 與 GNOME「設定 → 鍵盤 → 輸入來源」那一列的設定鈕（`ibus-setup-bopomola.desktop`）都執行它。另有一般的應用程式啟動項 `dev.bopomola.Settings.desktop`。兩個 desktop 檔在 `linux/settings/data/`。最後的安裝路徑由打包定（LINUX-C9a2），改時三處一起改（`linux/settings` 的測試核對三處相同）。
-- **輸入**：desktop 檔的 `Exec` 是不含空白的絕對路徑、不帶參數、不用 `%` 欄位碼，不設 `DBusActivatable`；程式不解析命令列參數（只把程式名交給 `GApplication`，沒有 `HANDLES_OPEN`），不公開任何 `app.*` 動作，自己的程式碼只讀 `XDG_CONFIG_HOME`、`HOME`（設定檔的位置，§4.1），不讀 gnome-control-center 帶的 `IBUS_ENGINE_NAME`。外部程式一律不執行。
+- **輸入**：desktop 檔的 `Exec` 是不含空白的絕對路徑、不帶參數、不用 `%` 欄位碼，不設 `DBusActivatable`；程式不解析命令列參數（只把程式名交給 `GApplication`，沒有 `HANDLES_OPEN`），不公開任何 `app.*` 動作，自己的程式碼只讀 `XDG_CONFIG_HOME`、`HOME`（設定檔的位置，§4.1）與 `XDG_RUNTIME_DIR`、`XDG_DATA_HOME`（清除選字記憶，§7.4、§10.2），不讀 gnome-control-center 帶的 `IBUS_ENGINE_NAME`。外部程式一律不執行。
 - **不以 root 執行**：`geteuid() == 0` 或 `geteuid() != getuid()` 時印一行固定英文並結束，不讀也不寫；寫入函式本身也同樣拒絕。
 
 ### 10.2 分頁
