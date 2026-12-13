@@ -129,7 +129,7 @@
 ### 5.4 共用部分的 handle
 
 - 用途：切換詞包時建新引擎不再重讀模型檔，也不再重建常開的詞庫。`shanjie_engine_share` 在引擎自己的執行緒取出可共用的部分（只複製參照，不讀檔，微秒級）；`shanjie_engine_new_shared` 在任何執行緒用它建新引擎；`shanjie_shared_free` 釋放。做法和重排工作相同：取出在引擎的執行緒、使用在任何執行緒、handle 不借用引擎。
-- 內容（`engine::Shared`）：n-gram 模型（內含的通語 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn` 與兩張連文表 `trigram*.sjt3` 皆為唯讀 mmap）、會意的小模型（其 `tinylm.sjtl` 為唯讀 mmap）、常談的表（其 `.sjlm` 為唯讀 mmap）、數字表、英文後接詞表（後四樣來源引擎有載入才有），讀音表，常開的詞庫（主詞庫：基底、疊加層、變調層、名單層，不含詞包列與重排保護詞）、它封頂後的結果（連同預測索引與數字合法表的主詞庫部分，建好之後才有），以及資料目錄的路徑。全部是建好後不變的資料，所以來源引擎釋放之後仍可使用；`Send + Sync` 來自欄位的型別，沒有新增 `unsafe impl`：上述唯讀映射檔皆經同一個 `mmap::Mapped`（它的 `unsafe impl Send + Sync` 只讀不寫）進到模型、常談表與小模型裡；會意在 Apple 平台的可清除記憶體狀態全在 `Mutex` 裡（只有整數），`Send + Sync` 來自欄位型別。會意模型檔在小模型活著的期間一直映射著（handle 與用它建的引擎都算），所以那段時間檔案不可原地改寫或截斷（`docs/spec/models.md` §2.2）。
+- 內容（`engine::Shared`）：n-gram 模型（內含的通語 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn` 與兩張連文表 `trigram*.sjt3` 皆為唯讀 mmap）、會意的小模型（其 `tinylm.sjtl` 為唯讀 mmap）、常談的表（其 `.sjlm` 為唯讀 mmap）、數字表、英文後接詞表（後四樣來源引擎有載入才有），讀音表，常開的詞庫（主詞庫：基底、疊加層、變調層、名單層，不含詞包列與重排保護詞）、它封頂後的結果（連同預測索引與數字合法表的主詞庫部分，建好之後才有），以及資料目錄的路徑。模型權重與各表皆建好後不變，來源引擎釋放之後仍可使用；`Send + Sync` 來自欄位的型別，沒有新增 `unsafe impl`：上述唯讀映射檔皆經同一個 `mmap::Mapped`（它的 `unsafe impl Send + Sync` 只讀不寫）進到模型、常談表與小模型裡；會意在全平台持有跨呼叫重用的推論工作記憶體 `Mutex<Option<Scratch>>`（純 `Vec<f32>`，不實作 `Debug`，詳見 `docs/spec/semantic-rerank.md` §2.4 與 `docs/spec/privacy.md` §5.2），在 Apple 平台另於 `Mutex` 內維護可清除記憶體狀態（只有整數），`Send + Sync` 皆來自欄位型別。會意模型檔在小模型活著的期間一直映射著（handle 與用它建的引擎都算），所以那段時間檔案不可原地改寫或截斷（`docs/spec/models.md` §2.2）。
 - 讀音表只在來源引擎與新引擎的詞包列都沒有單音節讀音的列時沿用（讀音表只讀單音節讀音下的單字詞，鍵是音節編號，詞包的音節編號接在基底之後）；否則照 `load_lm` 從詞庫與檔案重建。出貨的五個詞包都沒有單音節的列（`core/tests/engine_share.rs` 斷言）。
 - `new_shared` 的結果等同 `new_packs`（資料目錄是來源引擎的）之後接 `load_lm`、`load_tinylm`、`load_colloquial`，輸出逐鍵相同（`core/tests/engine_share.rs`）。它建的只有詞包那一層（`docs/spec/lexicon-and-packs.md` §1.5）：詞包層、層的封頂、預測索引與數字合法表的層部分、數字後接詞裡被層改掉的詞；常談的 k 直接讀引擎自己帶層的詞庫；中英混合詞表、降權表與重排保護詞對疊好的詞庫重做。
   - 讀的檔：啟用的詞包檔（整檔讀進一份暫時的文字，引擎交出之前釋放；層記著封頂與常談 k 要的資料，不留詞包文字）、`demote.tsv`、`variant-order.tsv`、`rerank-protect.tsv`、`mixed-words.tsv`、`word-boost.tsv`（選用，`docs/spec/decoder.md` §4.8：每次都重讀；位元組和來源引擎讀到的相同時沿用它檢查過的表，不同時重新檢查格式並逐行讀 `mcbpmf-data.txt`、`overlay-add.tsv`、`names-add.tsv` 重新檢查；檔案不見就沒有這一項，有一列不成立回 3）、遮罩內而且詞包檔在的每個詞包的加分表 `<詞包>-boost.tsv`（選用，同一節：每次呼叫都依這次的遮罩重讀，逐行讀 `mcbpmf-data.txt` 與 `overlay-add.tsv` 檢查，和 `word-boost.tsv` 的表合成一張；遮罩外的詞包與缺了 `-add.tsv` 的詞包不讀；缺檔就沒有這一張，有一列不成立、層不是 `base` 或和另一張表重複回 3；共用部分只存 `word-boost.tsv` 的表，所以來源引擎開著醫學、新引擎沒開時，新引擎沒有醫學的加分列）、遮罩內而且詞包檔在的每個詞包的保護表 `<詞包>-protect.tsv`（選用，`docs/spec/lexicon-and-packs.md` §2.12：缺檔就是這個詞包不保護任何詞，有一列不成立回 3）與 `std-exempt.tsv`（讀音表沿用時也讀一次並解析）。
@@ -140,7 +140,7 @@
 - 新引擎的狀態和 `new_packs` ＋ 三個 `load_*` 都成功之後相同：設定都是核心預設值，選字記憶沒有開檔；殼照現在把每一個設定重送一遍。輸出（解碼、候選、預測）和同一個遮罩從檔案建的引擎逐鍵相同（`core/tests/engine_share.rs`）。
 - 所有權：`share` 交出的每個 handle 由呼叫端恰好 `shanjie_shared_free` 一次。同一個 handle 可以給好幾次 `new_shared` 用，一次一個呼叫。`shared_free` 只能在用它的每一個 `new_shared` 都返回之後呼叫。
 - 未定義行為（不做執行期檢查，和 §5.3 同一種寫法）：`new_shared` 還在進行時釋放它用的 handle、同一個 handle 釋放兩次、釋放之後再拿去 `new_shared`、釋放不是 `shanjie_engine_share` 交出的指標。
-- 裡面沒有使用者輸入：沒有前文、組字、選字記憶、候選文字；只有模型、表與資料目錄的路徑。路徑不寫進任何紀錄。
+- 裡面沒有使用者原文、前文、組字、選字記憶或候選文字；只有模型、表與資料目錄的路徑（內含 `Arc<TinyLm>` 持有 `docs/spec/privacy.md` §5.2 所列的可重用 `f32` 推論緩衝區 `Scratch`）。路徑不寫進任何紀錄。
 - Rust API 同名：`Engine::share()`、`Engine::new_shared()`。評測 CLI 與重播不用它們。
 
 ### 5.5 預測列工作
