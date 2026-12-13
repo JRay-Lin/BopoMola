@@ -245,6 +245,7 @@ fn ibus_worker_clear_removes_learning_file_and_unlinks_socket_on_exit() {
     let ibus_addr = format!("unix:path={}", ibus_sock.display());
     let daemon = Command::new("ibus-daemon")
         .args(["--single", "--panel=disable", "--config=disable", "--cache=none", &format!("--address={ibus_addr}")])
+        .env("IBUS_ADDRESS", &ibus_addr)
         .env("HOME", &env.root)
         .env("XDG_RUNTIME_DIR", &env.run)
         .env("XDG_DATA_HOME", &env.data)

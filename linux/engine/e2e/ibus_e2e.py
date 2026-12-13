@@ -719,6 +719,7 @@ def ibus_ctrl_socket_steps(c):
     nr_addr = f"unix:path={nr_bus}"
     nr_daemon = subprocess.Popen(
         ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", f"--address={nr_addr}"],
+        env=dict(os.environ, IBUS_ADDRESS=nr_addr, XDG_RUNTIME_DIR=run_nr),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     nr_worker = None
@@ -726,6 +727,7 @@ def ibus_ctrl_socket_steps(c):
         deadline = time.time() + 10
         while not os.path.exists(nr_bus) and time.time() < deadline:
             time.sleep(0.05)
+        check("nr_daemon created isolated bus socket", os.path.exists(nr_bus), nr_bus)
         w_env = dict(
             os.environ,
             IBUS_ADDRESS=nr_addr,
@@ -757,6 +759,8 @@ def ibus_ctrl_socket_steps(c):
                       repr((hex(ty), seq)))
             finally:
                 s.close()
+        else:
+            check("ibus.sock returns NotReady before model load", False, "ibus.sock missing")
         # Wait until nr_worker has joined nr_daemon's bus so terminating nr_daemon hits the clean EOF exit (rc == 0)
         # rather than racing with zbus::Builder::build() (which exits 4).
         bus_joined = False
