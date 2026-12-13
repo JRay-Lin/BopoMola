@@ -569,6 +569,7 @@ enum SeenIter<'a> {
     },
     V2 {
         raw: &'a MappedBytes,
+        v: usize,
         edges_off: usize,
         cnt_ov_idx_off: usize,
         cnt_ov_val_off: usize,
@@ -609,7 +610,7 @@ impl Iterator for SeenIter<'_> {
                     return Some((w, k));
                 }
             },
-            SeenIter::V2 { raw, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len } => {
+            SeenIter::V2 { raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len } => {
                 if *pos == *len {
                     if *rem == 0 {
                         return None;
@@ -627,7 +628,7 @@ impl Iterator for SeenIter<'_> {
                 let packed = u32::from_le_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]);
                 let w = packed & 0x00FF_FFFF;
                 let c_low = (packed >> 24) as u8;
-                if c_low == 0 {
+                if (w as usize) >= *v || c_low == 0 {
                     io_panic();
                 }
                 let cur_edge = *edge_idx;
@@ -677,6 +678,7 @@ impl PlainCtx<'_> {
                 };
                 SeenIter::V2 {
                     raw: &lm.raw,
+                    v: lm.v,
                     edges_off: *edges_off + 4 * self.lo,
                     cnt_ov_idx_off: *cnt_ov_idx_off,
                     cnt_ov_val_off: *cnt_ov_val_off,
@@ -2252,7 +2254,7 @@ impl Lm {
                             let packed = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                             let w = packed & 0x00FF_FFFF;
                             let c_low = (packed >> 24) as u8;
-                            if c_low == 0 {
+                            if (w as usize) >= self.v || c_low == 0 {
                                 io_panic();
                             }
                             let k = if c_low < 255 {
@@ -10458,6 +10460,25 @@ pub(crate) mod tests {
             &|lm| { let _ = lm.pred_ctx("<s>"); },
         );
         run_corrupt(
+            "edge_wid_oob_seen",
+            &|b| {
+                let bad = (words.len() as u32) | (1u32 << 24);
+                b[edges_off..edges_off + 4].copy_from_slice(&bad.to_le_bytes());
+            },
+            &|lm| {
+                let ctx = lm.ctx_of(Some(0));
+                let _ = lm.plain_ctx(ctx).seen().collect::<Vec<_>>();
+            },
+        );
+        run_corrupt(
+            "edge_wid_oob_pred_ctx",
+            &|b| {
+                let bad = (words.len() as u32) | (1u32 << 24);
+                b[edges_off..edges_off + 4].copy_from_slice(&bad.to_le_bytes());
+            },
+            &|lm| { let _ = lm.pred_ctx("<s>"); },
+        );
+        run_corrupt(
             "hi_back_nan",
             &|b| b[hi_back_off..hi_back_off + 8].copy_from_slice(&f64::NAN.to_le_bytes()),
             &|lm| { let _ = lm.ctx_of(Some(0)); },
@@ -10480,6 +10501,8 @@ pub(crate) mod tests {
         let p2 = std::path::PathBuf::from(std::env::var_os("SHANJIE_V2_LM").expect("SHANJIE_V2_LM not set"));
         let lm1 = Lm::load_opts(&p1, false, false, &[]).expect("load V1");
         let lm2 = Lm::load_opts(&p2, false, false, &[]).expect("load V2");
+        assert!(matches!(lm1.layout, LmLayout::V1 { .. }), "SHANJIE_V1_LM must be SJLM0001");
+        assert!(matches!(lm2.layout, LmLayout::V2 { .. }), "SHANJIE_V2_LM must be SJLM0002");
 
         assert_eq!(lm1.identity(), lm2.identity());
         assert_eq!((lm1.v, lm1.c, lm1.e), (lm2.v, lm2.c, lm2.e));
