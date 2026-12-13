@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>更新紀錄：每一版的變化與已知問題｜善解輸入法</title>
-<meta name="description" content="善解輸入法每一版對使用者的變化（v1.2.0、v1.1.0、v1.0.0…）、已合併還沒發版的改動，以及目前的已知問題。">
+<meta name="description" content="善解輸入法每一版對使用者的變化（v1.2.1、v1.2.0、v1.1.0…）、已合併還沒發版的改動，以及目前的已知問題。">
 <meta property="og:title" content="更新紀錄：每一版的變化與已知問題｜善解輸入法">
-<meta property="og:description" content="善解輸入法每一版對使用者的變化（v1.2.0、v1.1.0、v1.0.0…）、已合併還沒發版的改動，以及目前的已知問題。">
+<meta property="og:description" content="善解輸入法每一版對使用者的變化（v1.2.1、v1.2.0、v1.1.0…）、已合併還沒發版的改動，以及目前的已知問題。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/updates">
 <meta property="og:site_name" content="善解輸入法">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」支援 macOS 與 Windows（注音、雙拼、漢語拼音）">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="更新紀錄：每一版的變化與已知問題｜善解輸入法">
-<meta name="twitter:description" content="善解輸入法每一版對使用者的變化（v1.2.0、v1.1.0、v1.0.0…）、已合併還沒發版的改動，以及目前的已知問題。">
+<meta name="twitter:description" content="善解輸入法每一版對使用者的變化（v1.2.1、v1.2.0、v1.1.0…）、已合併還沒發版的改動，以及目前的已知問題。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=4">
 <link rel="canonical" href="https://bopomola.dev/updates">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -50,10 +50,10 @@
 
 <h2 id="unreleased">已合併、還沒發版</h2>
 <p class="sub">已經進了主線，隨下一版出貨；現在的 App 還沒有。</p>
-<p class="note">目前沒有；剛發佈 <a href="#v1.2.0">v1.2.0</a>。</p>
+<p class="note">目前沒有；剛發佈 <a href="#v1.2.1">v1.2.1</a>。</p>
 
 <h2 id="known-issues">目前的已知問題</h2>
-<p class="sub">v1.2.0 仍有的問題；修好的會從這裡移到對應的版本。</p>
+<p class="sub">v1.2.1 仍有的問題；修好的會從這裡移到對應的版本。</p>
 <ul>
 <li>Windows ARM64 上，在 32 位元（x86）程式裡快速打字時偶爾會掉一個鍵（<a href="https://github.com/Nanako0129/BopoMola/issues/402">issue #402</a>），調查中。</li>
 <li>Google 文件裡，組字區空著或只有一個字時，「英／中」的提示（macOS）可能出現在視窗左上角（Chrome 157 還沒量過）；Chrome 156 以前，只有一個字時按 Tab、↓ 叫出的候選列也一樣。</li>
@@ -62,6 +62,16 @@
 <p class="note">遇到問題先看<a href="/faq">常見問題</a>。</p>
 
 <h2>發佈的版本</h2>
+
+<article id="v1.2.1">
+  <h3>v1.2.1 <time datetime="2026-12-13">2026-12-13</time></h3>
+  <p>修正中英混打下直接打出的英文串（由注音自動退回英文、未先切英文模式或按大寫，例如「所以nvi」）沒有顯示英文補全預測列、只顯示「空白：英文斷開」的問題；macOS 與 Windows 同步修正。</p>
+  <ul>
+    <li>中英混打直接打英文顯示英文補全預測列（macOS 與 Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/407">#407</a>）：開著中英混打、在組字區內直接打 2 個以上純英文字母並自動退回英文時，只要英文字表有對應補全，現在會直接顯示英文補全預測列（例如「所以nvi」列出 <code>NVIDIA</code> 等補全），按 <kbd>Tab</kbd> 就能選取，不再只顯示「空白：英文斷開」。原本按大寫或切英文模式打英文、含數字或符號的字串與純中文解碼行為皆不變。</li>
+    <li>正確率、效能與模型：模型檔、詞庫與詞包與 v1.2.0 相同；開發集 dev302、打字測驗與錯字回報逐鍵重播與選字結果與 v1.2.0 逐位元組相同，沿用 v1.2.0 的跨版本基準與保留集數字（見<a href="/benchmark">基準測試</a>）。</li>
+    <li>更新後如果某個 App 打不出字：請把那個 App 完全結束（macOS 按 ⌘Q，Windows 關閉整個程式）再打開。</li>
+  </ul>
+</article>
 
 <article id="v1.2.0">
   <h3>v1.2.0 <time datetime="2026-12-13">2026-12-13</time></h3>

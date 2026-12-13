@@ -165,6 +165,7 @@ brew install --cask nanako0129/tap/bopomola
 | [輕羽注音](https://github.com/tavricccc/featherkey) | Windows 注音輸入法，輸入核心、詞庫與模型來自善解；使用上的問題請回報到該專案 |
 | [唯音輸入法（vChewing）](https://github.com/vChewing/vChewing-macOS) | 該輸入法並不同捆善解資料，但可載入以其原廠辭典建置格式專門建置的善解詞庫（詳見下一節）。 |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | 開源注音輸入法，模型、詞庫與程式獨立於善解訓練與實作；神經重排模型的架構與尺寸、二進位檔頭的命名方式、簡繁防護測試例句等設計參考善解公開的規格，技術對照見 [bopomola.dev/project-key](https://bopomola.dev/project-key) |
+| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；善解 v1.2.0 已內建繁體漢語拼音，原作者已封存並引導使用者改用官方版本 |
 
 ---
 
