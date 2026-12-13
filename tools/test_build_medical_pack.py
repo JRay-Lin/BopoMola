@@ -1168,8 +1168,8 @@ class DomainPipeline(unittest.TestCase):
             self.assertIn("--protect-sentences", str(e.exception))
             self.stages(tag="astro", classes=os.path.join(t, "astro-classes.tsv"),
                         wiki={"塔羅": 80}, wiki2={"踏落": 5},
-                        call={"星盤": (12, 4), "解盤": (12, 4), "他包一般": (20, 5)},
-                        cdom={"星盤": (6, 3), "解盤": (6, 3), "他包一般": (10, 3)},
+                        call={"星盤": (12, 4), "解盤": (12, 4), "他包一般": (20, 5), "心超": (12, 4), "法詞": (12, 4)},
+                        cdom={"星盤": (6, 3), "解盤": (6, 3), "他包一般": (10, 3), "心超": (6, 3), "法詞": (6, 3)},
                         c2dom=c2dom)
             self.final("--protect-sentences", sents)
         self.assertEqual(seen_prober[-1], ("astro", sents))
@@ -1183,6 +1183,7 @@ class DomainPipeline(unittest.TestCase):
         self.assertNotIn("候選異體", words_all)                      # cand words excluded from words-all.txt
         self.assertEqual(words_all, {"星盤", "塔羅", "解盤", "共詞", "紫炁"})
         m = json.loads(get(os.path.join(self.out, "astro.json")))
+        self.assertEqual((m["stages"]["below_threshold"], m["stages"]["dropped_boost_listed"]), (0, 2))
         self.assertEqual((m["stages"]["dedupe_packs"], m["stages"]["pin_pack_dup"]), (2, 1))
         self.assertEqual(m["protect_sentences"], {"file": "sentences.txt", "sha256": B.sha256_file(sents), "rows": 1})
         self.assertEqual((m["protect_rows"], m["protect_pin_rows"], m["protect_auto_rows"]), (3, 2, 1))

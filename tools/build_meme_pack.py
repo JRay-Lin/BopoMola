@@ -20,19 +20,19 @@
   unreadable、excluded_by_collisions_file、same_reading、x_not_fewer、x_other_pack、rule_c；收進的詞數加這份表的列數不等於清單筆數就在寫完報告後以非 0 結束（不寫 data/packs）。
   meme-sources.tsv 在 sources 後多一欄 class；meme.json 的 allow 記清單檔名、SHA-256、筆數與各類別收進的詞數；
   words-all.txt（報告）：收進的詞（讀音是 CHECK 的除外），`|詞|讀音`，照 meme-add.tsv 的順序、每詞取第一列（變調列不另列）；之後接另外的讀音各一列（--extra-readings）。
-`--pack medical|legal`（醫學與藥品詞包、法律與法規詞包，docs/spec/lexicon-and-packs.md §10、§11）：預設關的詞包，另有自己的一套規則（`domain_main`，下面各段的差別）：
+`--pack medical|legal|astro`（醫學與藥品詞包、法律與法規詞包、命理與占星詞包，docs/spec/lexicon-and-packs.md §10、§11、§12）：預設關的詞包，另有自己的一套規則（`domain_main`，下面各段的差別）：
   兩棵樹的計數（--counts-all 整棵樹、--counts-domain 領域樹，各一個檔頭同美妝）加中文維基計數（--wiki-counts，tools/it_wiki_counts.py 的輸出）；用量門檻三條任一條過（整棵樹討論區 ≥ 3 且文章 ≥ 10、
   領域樹討論區 ≥ 2 且文章 ≥ 5、來源在 DOMAIN[tag]["wiki_src"] 的字串維基次數 ≥ 50）；讓不讓第一名比領域樹文章數、兩邊都 0 時比維基次數；基底與 overlay-add.tsv 已有的字串不收成列，
   聊天第一名不是它而且勝過 X 的（讀音, 詞）收進 <pack>-boost.tsv；指定詞（手寫清單 <pack>-manual.tsv 第四欄 pin）跳過門檻與讓不讓第一名，聊天或書面第一名不是它就收加分列；
   衝突偵測「開」帶詞包、加分表與保護表。
-  其他詞包逐包寫死（OTHER_PACKS）：medical＝acg,quotes,it,meme,beauty；legal＝再加 medical；解碼用的詞包 DOMAIN[tag]["decode"]。
-  輸出 <pack>-add.tsv、<pack>-boost.tsv、<pack>-protect.tsv（收進的指定詞，詞包開著時重排不得換掉）、<pack>-sources.tsv、<pack>.json；報告（build/<pack>-pack/）<pack>-x.tsv（每個勝出的列的 X 與兩邊的數字，(c) 的例外讀它）、reading-check.tsv（走破音字路的詞與每個破音字的候選）、
-  words.txt（依四類比例抽 60）、words-all.txt、examples.txt（只有 medical）。解碼表叫 <pack>-x-decode.tsv（<pack>-x.tsv 是報告）。
+  其他詞包逐包寫死（OTHER_PACKS）：medical＝acg,quotes,it,meme,beauty；legal＝再加 medical；astro＝再加 legal；解碼用的詞包 DOMAIN[tag]["decode"]。
+  輸出 <pack>-add.tsv、<pack>-boost.tsv、<pack>-protect.tsv（收進的指定詞，以及啟用 auto_protect 時由重排探測收進的保護列，詞包開著時重排不得換掉）、<pack>-sources.tsv、<pack>.json；報告（build/<pack>-pack/）<pack>-x.tsv（每個勝出的列的 X 與兩邊的數字，(c) 的例外讀它）、reading-check.tsv（走破音字路的詞與每個破音字的候選）、
+  words.txt（依四類比例抽 60）、words-all.txt（非 `cand` 詞列加加分表）、examples.txt（medical 與 astro）。解碼表叫 <pack>-x-decode.tsv（<pack>-x.tsv 是報告）。
   1. python3 tools/build_meme_pack.py --pack medical --cand A.tsv B.tsv --mainland M.tsv --legal-names L.tsv --emit-candidates
   2. ... --emit-x --counts-all CA1 --counts-domain CD1 --wiki-counts W1
   3. ... --counts-all CA1 CA2 --counts-domain CD1 CD2 --wiki-counts W1 W2 --classes CLASSES.tsv [--exclude E.tsv] [--exclude-private P.tsv]
   `--manual`（預設 <pack>-manual.tsv）、`--collisions`、`--readings`（預設 <pack>-readings.tsv）、`--work`、`--out` 同其他詞包。分類檔 `字串<TAB>類別`；任一類是 0 或詞包少於 100 個詞就以非 0 結束、不寫 data/packs。
-  `--packs medical|legal` 的真解碼要評測 CLI 有這兩個位元；單元測試用假解碼器。
+  `--packs medical|legal|astro` 的真解碼要評測 CLI 有這幾個位元；單元測試用假解碼器。
 全程不連網。迷因詞包的輸出以 CC BY-SA 4.0 釋出；美妝詞包是 CC0（LICENSES/data.md）。同一份輸入建兩次，輸出逐位元組相同。
 
 候選檔（--cand，可多個，一個檔一個來源）：UTF-8 文字，一行一個，`字串<TAB>來源`；來源欄可省（用檔名去掉副檔名），`#` 開頭與空行略過。
@@ -1251,7 +1251,7 @@ def check_items(info, content, class_of, seed, n=CHECK_N):
 
 
 def example_rows(tag, info):
-    """examples.txt（只有醫學）：第一批指定詞，讀音照建置用的（新詞用它的讀音，加分表的詞用詞庫的讀音，兩者都沒有的詞庫詞用它每個讀音）。"""
+    """examples.txt（medical 與 astro）：第一批指定詞，讀音照建置用的（新詞用它的讀音，加分表的詞用詞庫的讀音，兩者都沒有的詞庫詞用它每個讀音）。"""
     boost = collections.defaultdict(list)
     for r, w in info["boost"]:
         boost[w].append(r)
