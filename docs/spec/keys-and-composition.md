@@ -435,11 +435,12 @@
 ### 6.5 刪除音節與詞（`remove_syllable`、規則 1w）
 
 - 刪除前，畫面路徑上含該音節的詞（解碼出來的、凍結的、手動改選的都算）若有兩個以上音節，其餘音節就地變成單字凍結詞（有單字條目才保留，其餘交給解碼），標成「刪除拆出」；手動改選的那個詞本身照一般規則移除（待學紀錄跟著消失，拆出的單字是凍結詞、不學）。再刪那個音節，右邊的固定詞平移。標點、英文 token、空白單位只佔一個音節，不受影響。
-- Option+Backspace 先刪游標處整個未完成的注音單位。開啟「可省略韻母」且有多個未完成單位時，只刪最後一個（例如 ㄋㄧㄏㄠ → ㄋㄧ）。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
-- 刪除已完成詞、整個未完成注音或在組字起點按 Option+Backspace 時清空預測列，撤銷已排的工作，且不建立新的預測工作。只在刪除後仍有開啟的英文段或數字串時重算。
+- Option+Backspace 先刪游標處整個未完成的注音單位。開啟「可省略韻母」且有多個未完成單位時，只刪最後一個（例如 ㄋㄧㄏㄠㄇㄚ → ㄋㄧㄏㄠ，可按 Tab 進入重算後的預測列選字）。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
+- 刪除已完成詞、整個未完成注音或在組字起點按 Option+Backspace 時清空預測列，撤銷已排的工作，且不建立新的預測工作。只在刪除後仍有開啟的英文段、數字串或未完成的縮寫單位時重算。
 - 驗證規則 1w：`core/tests/engine.rs` 的 `option_backspace_*`、`engine_pred_async.rs` 的 `option_backspace_clears_prediction_without_planning_a_new_job`、`option_backspace_keeps_earlier_abbreviation_units`、`engine_repick.rs` 的 `option_backspace_keeps_the_split_word_and_rekeys_the_pick_to_its_right`。
 - 混打驗證：`engine_english.rs` 的 `option_backspace_preserves_the_earlier_part_of_an_open_english_run`、`option_backspace_removes_trailing_spaces_with_the_preceding_word`，以及 `engine_digits.rs` 的 `option_backspace_removes_the_zhuyin_tail_before_the_open_digit_run`。
-- 雙拼與漢語拼音驗證：`engine_flypy.rs` 的 `option_backspace_deletes_a_flypy_word_or_unfinished_tail`、`pinyin_compose.rs` 的 `option_backspace_deletes_pinyin_spelling_and_picked_words`，以及 macOS `ShellTests.swift` 的三個 `testOptionDelete*`（含右側數字鍵盤在詞中插入、刪除後再輸入）。
+- 雙拼與漢語拼音驗證：`engine_flypy.rs` 的 `option_backspace_deletes_a_flypy_word_or_unfinished_tail`、`pinyin_compose.rs` 的 `option_backspace_deletes_pinyin_spelling_and_picked_words`。
+- macOS 驗證：`ShellTests.swift` 的三個 `testOptionDelete*`（含右側數字鍵盤在詞中插入、刪除後再輸入），以及 `AbbreviationShellTests.swift` 的 `testOptionDeleteKeepsAbbreviationCandidatesSelectable`。
 - 沒有「放開紀錄」：刪字不會把舊字放回（「她世界」Backspace →「她世」）。
 - 「刪除拆出」的單字在新打一個音節（`insert_token` 的音節）時、在解碼之前全部放開，照未固定的段落重新解碼（「他世界」Backspace →「他世」，再打 ㄏㄣˇ →「他是很」，與蘋果注音相同）。在那之前畫面照舊保留；Backspace、Delete、方向鍵、改選、送出都不放開。改選與預測選取凍結的詞、手動改選的詞不受影響。
 - 驗證：`backspace_after_a_merge_fixes_the_word_again`、`deleting_inside_a_frozen_word_keeps_the_rest`、`backspace_in_a_merged_or_frozen_word_like_apple`、`apple_case_2_backspace_keeps_the_rest_of_a_decoded_word`、`section_15_a_new_syllable_frees_the_pieces_a_backspace_split_off`、`section_15_arrow_keys_do_not_free_the_pieces_but_the_next_syllable_does`、`section_15_a_repick_freeze_is_not_released_by_a_new_syllable`（`core/tests/engine_repick.rs`）。
@@ -522,7 +523,7 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 | a–z | 全形小寫 ａ–ｚ（U+FF41–FF5A） | 全形大寫 Ａ–Ｚ（U+FF21–FF3A） |
 
 - Option 表照蘋果注音在虛擬機（macOS 26.6.2）用 HID 層的按鍵事件實測（2026-11-20）：上表字母以外的 42 格全量過，字母量了 a、u 兩個鍵，其他字母照同一個規律，沒有量。蘋果注音的 Option+Shift+B／L／H／E 另有功能（符號視窗、尋找輸入碼、半形標點、說明），善解不做，這幾個鍵照字母出全形大寫。組字區空時字元進組字區、不直接送出（接著的 Return 被吃掉、送出那個字元）；組字區有完整的字時插在游標處（ㄘㄜˋ 之後按 Option+; 再按 Return 得到「測；」）；最後是未完成音節時沒有作用（只有 ㄘ 時按了再按 Return，送出的是 ㄘ；「測」後接 ㄘ 時得到「測ㄘ」）。蘋果注音的半形英文模式下 Option 沒有效果，見 §9.2。程式裡是 `OPTION_KEYS`、`OPTION_PLAIN`、`OPTION_SHIFT`（各 21 個）與 `option_char`。非美式鍵盤配置照實體鍵位（§2.2），沒有量。
-- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、空白、Enter、Tab 照規則 1 直通；Option+Backspace 見規則 1w）。
+- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、空白、Enter、Tab，以及 Option+Shift+Backspace 照規則 1 直通；Option+Backspace 見規則 1w）。
 - Shift 表只認修飾鍵恰為 Shift；單按表只認沒有修飾鍵。倚天排列的 `'`、`=` 是注音鍵，照舊。程式裡是 `SHIFT_PUNCT`（13 個）與 `PLAIN_PUNCT`（6 個）；標點排列 1 和它們不同的格另放在 `SHIFT_PUNCT_1`（8 個）與 `PLAIN_PUNCT_1`（2 個），查不到的鍵用排列 0 的表。
 - **標點排列**（`shanjie_engine_set_punct_layout`，殼的偏好鍵 `punctLayout`）：0 是上面的表（蘋果注音，預設；殼的值 `apple`，沒有值或不認得的值也是），1 是小麥注音的排列（殼的值 `mcbopomofo`），2 是新酷音的排列（只在按鍵習慣 2 讀，習慣 0、1 下等於 0；見下面的排列 2）；其他值回 2、狀態不變。回傳碼與快照同 `set_candidate_vertical`（畫面上的東西不變，快照等於呼叫前的輸出），下一個鍵就照新值。排列 1 只有下面 10 格和排列 0 不同，其餘的鍵照排列 0：
 

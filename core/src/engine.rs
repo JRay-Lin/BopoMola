@@ -10711,6 +10711,7 @@ impl Engine {
             // Abbreviation mode can have several unfinished units. Keep all but the last one.
             self.pend = previous;
             self.pend_tone = None;
+            self.pred_dirty = true; // Multiple remaining units can only be converted through the row.
         } else if !self.pending().is_empty() {
             self.clear_pend();
         } else if self.cursor > 0 {

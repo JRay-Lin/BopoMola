@@ -206,18 +206,39 @@ fn option_backspace_keeps_earlier_abbreviation_units() {
     let mut e = engine(true);
     e.set_prediction(true).unwrap();
     e.set_abbreviation(true).unwrap();
-    for key in pend_keys("ㄋㄧㄏㄠ") {
+    for key in pend_keys("ㄋㄧㄏㄠㄇㄚ") {
         e.key(key).unwrap();
     }
-    assert_eq!(e.pending_units(), ["ㄋㄧ", "ㄏㄠ"]);
+    assert_eq!(e.pending_units(), ["ㄋㄧ", "ㄏㄠ", "ㄇㄚ"]);
     let old = e.take_pred_job().unwrap().run();
     let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
     let out = e.key(delete).unwrap();
-    assert_eq!(out.preedit, "ㄋㄧ");
+    assert_eq!(out.preedit, "ㄋㄧㄏㄠ");
     assert!(out.handled && out.commit.is_empty() && out.candidates.is_empty());
-    assert!(!e.pred_pending() && e.take_pred_job().is_none());
     assert!(e.apply_pred_job(old).unwrap().is_none());
+    let job = e.take_pred_job().expect("remaining units need a new prediction row");
+    let row = e.apply_pred_job(job.run()).unwrap().unwrap();
+    assert!(row.candidates.iter().any(|word| word == "你好"));
+    let selected = e.key(k(KeyKind::Tab)).unwrap();
+    assert_eq!(selected.selected, Some(0));
+    assert_eq!(selected.candidates, row.candidates);
+
+    let out = e.key(delete).unwrap();
+    assert_eq!(out.preedit, "ㄋㄧ");
+    assert!(out.handled && out.commit.is_empty() && out.selected.is_none());
+    assert!(e.pred_pending());
     assert_eq!(e.key(digit(3)).unwrap().preedit, "你");
+
+    // With synchronous predictions, the retained spelling can be converted immediately.
+    let mut e = engine(false);
+    e.set_prediction(true).unwrap();
+    e.set_abbreviation(true).unwrap();
+    for key in pend_keys("ㄋㄧㄏㄠㄇㄚ") {
+        e.key(key).unwrap();
+    }
+    assert_eq!(e.key(delete).unwrap().candidates, row.candidates);
+    assert_eq!(e.key(k(KeyKind::Tab)).unwrap().selected, Some(0));
+    assert_eq!(e.key(k(KeyKind::Enter)).unwrap().preedit, row.candidates[0]);
 }
 
 #[test]
