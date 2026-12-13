@@ -25,11 +25,14 @@ use bopomola_engine::shift_keys::{Seen, ShiftKeys};
 use bopomola_engine::shift_tap::side_allowed;
 use bopomola_engine::watchdog::{self, Busy};
 use bopomola_engine::startup::{self, Prepared};
-use bopomola_engine::{config, ibus_types as t, keys};
+use bopomola_engine::{config, ibus_types as t, keys, socket};
 use shanjie_core::ffi as core_ffi;
-use shanjie_win_proto::{Key, Out, PollResult};
+use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, Key, Out, PollResult, ServerMsg};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zbus::object_server::SignalEmitter;
@@ -126,6 +129,15 @@ fn now_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Reads the Double Pinyin payload outside `SHARED` (LINUX-W2-PARITY §3.3): custom scheme bytes when `ShuangpinScheme == 2`
+/// and the hardened reader succeeds, otherwise the built-in scheme (`Builtin(0)` Microsoft fail-closed on missing/refused file).
+pub(crate) fn shuangpin_payload(s: &shanjie_win_proto::settings::Settings) -> engine::ShuangpinPayload {
+    match config::load_shuangpin_custom(s) {
+        Some(bytes) => engine::ShuangpinPayload::Custom(bytes),
+        None => engine::ShuangpinPayload::builtin_of(s),
+    }
+}
+
 /// Loads, sets the rerank threads, opens learning under the lock, installs, and starts the settings watcher (LINUX-C2S §2.2 item 5,
 /// §2.3; LINUX-MT-2). Also the `--socket` entry's loading thread (LINUX-C4 §2.1 item 1). `s` and `stamp` come from `config::load()`
 /// read by the caller: on IBus, `run` reads them before any engine object can exist (LINUX-C8: `SCHEME2` is set from them first).
@@ -137,14 +149,15 @@ pub(crate) fn load_and_install(
     restarted: Option<bool>,
 ) {
     let dir = data_root();
+    let payload = shuangpin_payload(&s);
     // LINUX-MT-2 (docs/spec/linux.md §2): on 4 or more CPUs the engine that gets installed (the one warm-up returns, which may be a
     // reloaded one) runs its small-model products on 4 threads; the value is read back and printed, which the E2E checks. A rebuild
     // on a settings reload gets the same count (the Reloader below).
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     let prepared = startup::prepare(
         cpus,
-        || engine::load_with_settings(&dir, &s),
-        |e| engine::warmed_with_settings(&dir, &s, e),
+        || engine::load_with_settings_with_payload(&dir, &s, &payload),
+        |e| engine::warmed_with_settings_with_payload(&dir, &s, e, &payload),
         |e| {
             // SAFETY: `e` is the live engine warm-up returned, used by this thread alone until it is installed below. A non-zero
             // code (the pool's threads could not start) leaves it at 1, which the read-back shows.
@@ -308,8 +321,91 @@ fn reselect_after_restart(conn: &zbus::blocking::Connection, joined: Instant) {
     );
 }
 
+/// Live control-socket connections (`ibus.sock`, capped at `socket::MAX_CONNS`).
+static CTRL_LIVE: AtomicU32 = AtomicU32::new(0);
+/// Whole-connection deadline for `ibus.sock` (`Hello` + `ClearLearning`).
+const CTRL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Removes `ibus.sock` on every return path of `ibus::run` (including bus-join `return 4`) while the bind lock is still held.
+struct UnlinkGuard(socket::Bound);
+
+impl Drop for UnlinkGuard {
+    fn drop(&mut self) {
+        self.0.unlink_if_ours();
+    }
+}
+
+fn ctrl_send(s: &mut UnixStream, seq: u64, m: &ServerMsg) -> bool {
+    proto::encode_server(seq, m).is_some_and(|f| s.write_all(&f).is_ok())
+}
+
+/// One control connection on `ibus.sock`: fixed `accepted + 2s` deadline, accepts only `Hello` (`Welcome` or `NotReady`)
+/// followed by a single `ClearLearning` (`Cleared { ok }`), then immediately closes. Everything else drops silently.
+fn ctrl_serve(mut s: UnixStream, accepted: Instant) {
+    if s.set_write_timeout(Some(socket::WRITE)).is_err() {
+        return;
+    }
+    let deadline = accepted + CTRL_DEADLINE;
+    let Ok(first) = socket::read_frame(&mut s, Some(deadline), Some(deadline)) else { return };
+    let mut session = HostSession::default();
+    let seq = match session.accept(&first) {
+        Accept::Msg(seq, ClientMsg::Hello { .. }) => seq,
+        Accept::VersionMismatch(seq) => {
+            let _ = ctrl_send(&mut s, seq, &ServerMsg::Refuse { reason: proto::REFUSE_PROTO });
+            return;
+        }
+        _ => return,
+    };
+    if !engine::ready() {
+        let _ = ctrl_send(&mut s, seq, &ServerMsg::NotReady);
+        return;
+    }
+    if !ctrl_send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
+        return;
+    }
+    let Ok(second) = socket::read_frame(&mut s, Some(deadline), Some(deadline)) else { return };
+    if let Accept::Msg(seq, ClientMsg::ClearLearning) = session.accept(&second) {
+        let _ = ctrl_send(&mut s, seq, &ServerMsg::Cleared { ok: engine::clear_learning() });
+    }
+}
+
+/// Accept loop for `ibus.sock`: enforces same-uid (`SO_PEERCRED`) and non-sandboxed peer (`Sandbox::No`) before allocating a slot.
+fn ctrl_accept_loop(listener: UnixListener) {
+    for stream in listener.incoming() {
+        let s = match stream {
+            Ok(s) => s,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        let accepted = Instant::now();
+        let fd = s.as_raw_fd();
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        match socket::peer(fd) {
+            Some(p) if p.uid == me && socket::sandbox(fd, p.pid) == socket::Sandbox::No => {}
+            _ => continue,
+        }
+        if CTRL_LIVE.fetch_add(1, Ordering::AcqRel) >= socket::MAX_CONNS {
+            CTRL_LIVE.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let spawned = std::thread::Builder::new().spawn(move || {
+            crate::guard::run((), || ctrl_serve(s, accepted));
+            CTRL_LIVE.fetch_sub(1, Ordering::AcqRel);
+        });
+        if spawned.is_err() {
+            CTRL_LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// The worker's whole life; `restarted`: started again by the supervisor after an abnormal exit.
 pub fn run(restarted: bool) -> i32 {
+    // Set restrictive umask on the main thread before spawning any thread so `ibus.sock` is created 0700 (no group/other bits).
+    // SAFETY: umask has no preconditions and cannot fail.
+    unsafe { libc::umask(0o077) };
     let Some(addr) = ibus_address() else {
         eprintln!("bopomola-engine: no IBUS_ADDRESS");
         return 3;
@@ -323,8 +419,43 @@ pub fn run(restarted: bool) -> i32 {
     // is set before any engine object exists.
     let (s, stamp) = config::load();
     SCHEME2.store(s.key_scheme == 2, Ordering::Release);
+    // Synchronously bind `ibus.sock` before spawning model loading; RAII guard unlinks it on every exit path (including bus-join return 4).
+    // Any bind failure (RuntimeDir, Unsafe, Busy) logs a fixed line and lets the IBus input method continue serving normally.
+    let _ctrl_guard = match socket::bind_named(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        socket::IBUS_SOCK_NAME,
+        socket::IBUS_BIND_LOCK_NAME,
+    ) {
+        Ok(bound) => match bound.listener.try_clone() {
+            Ok(listener) => match std::thread::Builder::new().spawn(move || {
+                crate::guard::run((), || ctrl_accept_loop(listener));
+            }) {
+                Ok(_) => Some(UnlinkGuard(bound)),
+                Err(_) => {
+                    bound.unlink_if_ours();
+                    eprintln!("bopomola-engine: cannot use the socket");
+                    None
+                }
+            },
+            Err(_) => {
+                bound.unlink_if_ours();
+                eprintln!("bopomola-engine: cannot use the socket");
+                None
+            }
+        },
+        Err(f) => {
+            eprintln!("{}", f.message());
+            None
+        }
+    };
     // Models load off the bus thread: until `engine::ready()`, keys pass through to the app (the host's NotReady).
-    std::thread::spawn(move || load_and_install(s, stamp, Some(restarted)));
+    std::thread::spawn(move || {
+        #[cfg(feature = "dev")]
+        if let Some(ms) = std::env::var("BOPOMOLA_TEST_LOAD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_millis(ms.min(60_000)));
+        }
+        load_and_install(s, stamp, Some(restarted));
+    });
     let conn = zbus::blocking::connection::Builder::address(addr.as_str())
         .and_then(|b| b.serve_at(FACTORY_PATH, Factory))
         .and_then(|b| b.name(BUS_NAME))

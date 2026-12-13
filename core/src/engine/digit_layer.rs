@@ -32,6 +32,9 @@ pub(super) struct Late {
     pub before: Vec<char>,
     /// The run's context.
     pub ctx: String,
+    /// True when `before` is empty, `keys` has a single digit-row key, and the following syllable later typed that exact same key again
+    /// (docs/spec/english-mixed.md §7.4, issue #382): eligible for same-syllable duplicate absorption at the closing key.
+    pub dup: bool,
 }
 
 /// One rejoin test the engine made at a closing key, for the golden test of the inputs (test and tool hook): what it handed to `Scorer::late_decision` and got back.
@@ -263,7 +266,7 @@ impl Engine {
         crate::lap!("digit_idx");
         let legal = st.capped.legal(&st.lm);
         crate::lap!("digit_legal");
-        let words = idx.digit_words_shared(&table.all_words());
+        let words = idx.digit_words_shared_sharded(&table.all_words_sharded());
         crate::lap!("digit_words");
         let sums = DigitSums::build(&table, idx, &words);
         crate::lap!("digit_sums");
@@ -358,7 +361,7 @@ impl Engine {
 
     /// `digit_flush`, or (`by_screen`, docs/spec/english-mixed.md §7.5) the run ends as the screen shows it: the first `m` keys become tokens and the tail
     /// stays the unfinished syllable (`pend`); with no tail that is the same as flushing everything.
-    fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
+    pub(super) fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
         self.last_digits = None; // docs/spec/english-mixed.md §7.7: the other reading of a syllable that closed goes with a setting that ends the feature
         let Some(run) = self.drun.take() else { return Ok((String::new(), false)) };
         let m = if by_screen { run.m.min(run.buf.len()) } else { run.buf.len() };
@@ -543,7 +546,11 @@ impl Engine {
         let commit = self.emit_tokens(&run.buf)?;
         self.d_shown = run.emitted.len() + run.buf.len();
         self.clear_pend();
-        let mut o = self.dispatch(k)?;
+        // docs/spec/keys-and-composition.md §4.1.4: the run's own Space, so the Space preference does not take it.
+        self.space_hold = true;
+        let o = self.dispatch(k);
+        self.space_hold = false;
+        let mut o = o?;
         o.commit.insert_str(0, &commit);
         Ok(o)
     }
@@ -597,17 +604,26 @@ impl Engine {
         }
         if n > 0 {
             let cut = emit.len() - n;
-            self.late = Some(Late { keys: emit[cut..].to_vec(), before: run.emitted.iter().chain(&emit[..cut]).copied().collect(), ctx: run.ctx.clone() });
+            self.late = Some(Late { keys: emit[cut..].to_vec(), before: run.emitted.iter().chain(&emit[..cut]).copied().collect(), ctx: run.ctx.clone(), dup: false });
         }
     }
 
-    /// A symbol key goes into column `col` of the syllable behind the late tokens (rule 9, before it is put in): a late key of that column, and the ones before
-    /// it, are digits for good (they move to `before`); the others stay late. Without a hit nothing changes.
-    pub(super) fn late_keep(&mut self, col: usize) {
+    /// A symbol key `ch` goes into column `col` of the syllable behind the late tokens (rule 9, before it is put in):
+    /// - If `before` is empty and there is a single late key equal to `ch` (same exact keycap), keep it marked `dup = true` for the
+    ///   same-syllable duplicate check at the closing key (docs/spec/english-mixed.md §7.4, issue #382). If another key later overwrites
+    ///   that same column with a different keycap, drop it into `before` as a digit for good.
+    /// - Otherwise, a late key of column `col`, and the ones before it, are digits for good (they move to `before`); the others stay late.
+    pub(super) fn late_keep(&mut self, col: usize, ch: char) {
         if let Some(mut l) = self.late_in.take() {
+            if l.before.is_empty() && l.keys.len() == 1 && l.keys[0] == ch {
+                l.dup = true;
+                self.late = Some(l);
+                return;
+            }
             if let Some(i) = l.keys.iter().rposition(|&k| Layout::Standard.symbol_of(k).map(|x| x.0) == Some(col)) {
                 let gone: Vec<char> = l.keys.drain(..=i).collect();
                 l.before.extend(gone);
+                l.dup = false;
             }
             if !l.keys.is_empty() {
                 self.late = Some(l);
@@ -618,6 +634,8 @@ impl Engine {
     /// At the closing key (`tone` 0 is Space) of the syllable typed behind late tokens (docs/spec/english-mixed.md §7.4): if the tokens are still right before the cursor
     /// (not sent in a `MAX_SYLLABLES` commit, no `pend_prev`), `Scorer::late_decision` says whether the last `take` of them rejoin the syllable; then
     /// those tokens go and their keys are put back in the columns, and the caller makes the syllable as it makes any.
+    /// When `l.dup` is set (single stray duplicate digit key), `Scorer::late_dup_decision` decides whether to absorb that single token when the
+    /// completed syllable matches the syllable immediately before the token.
     pub(super) fn late_merge(&mut self, l: Late, tone: usize) -> Result<bool, EngineError> {
         let k = l.keys.len();
         if !(self.english_reversal_guard && self.digits_active()) || !self.pend_prev.is_empty() || self.cursor < k {
@@ -629,6 +647,23 @@ impl Engine {
         let Some(env) = self.digit_env() else { return Ok(false) };
         let closing = if tone == 0 { ' ' } else { TONE_KEYS_STANDARD[tone - 1] };
         let pend_keys: Vec<char> = self.pend.iter().flatten().filter_map(|&s| Layout::Standard.key_of_symbol(s)).collect();
+        if l.dup {
+            if !l.before.is_empty() || k != 1 || self.cursor < 2 {
+                return Ok(false);
+            }
+            let mut cur_syl: String = self.pend.iter().flatten().collect();
+            cur_syl.push_str(TONE_MARKS[tone]);
+            if self.syls[self.cursor - 2] != cur_syl {
+                return Ok(false);
+            }
+            let (wins, _, _) = env.scorer().late_dup_decision(&l.ctx, l.keys[0], &pend_keys, closing, crate::digits::RHO_DUP);
+            if !wins {
+                return Ok(false);
+            }
+            self.cursor -= 1;
+            self.remove_syllable(self.cursor)?;
+            return Ok(true);
+        }
         let (rho, rho_sym) = self.reorder;
         let result = env.scorer().late_decision(&l.ctx, &l.before, &l.keys, &pend_keys, closing, rho, rho_sym);
         if let Some(t) = &mut self.ltrace {

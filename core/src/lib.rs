@@ -1,6 +1,23 @@
 //! S0 core: port of reference/proto/ime.py (lexicon, to_syllables, beam decode, learners).
 //! R2 (docs/spec/privacy.md): errors carry a kind and a length only, never input text.
 
+mod block_cache;
+#[cfg(feature = "block-cache-probe")]
+#[doc(hidden)]
+pub mod block_cache_probe {
+    pub fn purge_all() {
+        crate::block_cache::purge_all();
+    }
+    pub fn resident_bytes() -> usize {
+        crate::block_cache::resident_bytes()
+    }
+    pub fn cap_bytes() -> usize {
+        crate::block_cache::cap_bytes()
+    }
+    pub fn stats() -> (u64, u64) {
+        crate::block_cache::stats()
+    }
+}
 pub mod colloquial;
 pub mod digits;
 pub mod engine;
@@ -1138,63 +1155,121 @@ impl Lexicon {
     /// layer alone and nobody keeps the text. Every row of `text` is a pack row.
     pub fn with_layer_exempt(&self, text: &str, exempt: usize) -> Result<Lexicon, Error> {
         // `line` is a slice of `text`, so its address gives its offset.
-        let rows: Vec<(&str, OverlayLayer)> = text.lines().map(|l| (l, if (l.as_ptr() as usize - text.as_ptr() as usize) < exempt { OverlayLayer::PackOov } else { OverlayLayer::PackOther })).collect();
-        self.with_layer_rows(&rows)
+        let mut b = LayerBuilder::new(self);
+        for l in text.lines() {
+            let kind = if (l.as_ptr() as usize - text.as_ptr() as usize) < exempt { OverlayLayer::PackOov } else { OverlayLayer::PackOther };
+            b.feed(l, kind)?;
+        }
+        b.finish()
     }
 
     /// The layer of the texts of `parts`, in this order, each with the kind of its rows (`PackOov`, `PackOther`, and `Extra` for the evaluation
     /// CLI's `--extra-overlay` rows, which are overlay words to the cap but not pack rows).
     pub(crate) fn with_layer_parts(&self, parts: &[(&str, OverlayLayer)]) -> Result<Lexicon, Error> {
-        let rows: Vec<(&str, OverlayLayer)> = parts.iter().flat_map(|&(t, k)| t.lines().map(move |l| (l, k))).collect();
-        self.with_layer_rows(&rows)
+        let mut b = LayerBuilder::new(self);
+        for &(t, k) in parts {
+            for l in t.lines() {
+                b.feed(l, k)?;
+            }
+        }
+        b.finish()
     }
 
-    fn with_layer_rows(&self, input: &[(&str, OverlayLayer)]) -> Result<Lexicon, Error> {
-        let core = &self.core;
-        if input.is_empty() {
-            return Ok(self.core_view());
+    /// Streaming builder for a layer over `self` (used by `engine` to feed pack files line by line without holding concatenated pack text).
+    pub(crate) fn layer_builder(&self) -> LayerBuilder<'_> {
+        LayerBuilder::new(self)
+    }
+}
+
+/// Incremental builder for a lexicon layer (`Lexicon::with_layer_exempt`, `with_layer_parts`, and the engine's streaming pack loader).
+/// Preserves exact `OverlayDuplicate`-before-`BadOverlayRow` precedence, immediate `LayerColloqRow { row }` (1-based), and 0-row `core_view()`.
+pub(crate) struct LayerBuilder<'a> {
+    lex: &'a Lexicon,
+    at: usize,
+    layer: Option<Layer>,
+    rows: Vec<(u32, u32, Ent)>,
+    keys: Vec<u32>,
+    row_flags: Vec<u8>,
+    bad_row: Option<Error>,
+    manual: Option<ManualSet>,
+    new_names: Vec<String>,
+}
+
+impl<'a> LayerBuilder<'a> {
+    fn new(lex: &'a Lexicon) -> LayerBuilder<'a> {
+        LayerBuilder { lex, at: 0, layer: None, rows: Vec::new(), keys: Vec::new(), row_flags: Vec::new(), bad_row: None, manual: None, new_names: Vec::new() }
+    }
+
+    pub(crate) fn feed(&mut self, line: &str, kind: OverlayLayer) -> Result<(), Error> {
+        let at = self.at;
+        self.at += 1;
+        if self.bad_row.is_some() {
+            return Ok(());
         }
-        let (n, cw) = (core.n_ents(), core.pool_len() as u32);
-        let mut l = Layer { syl_ids: HashMap::new(), syl_names: Vec::new(), key_pool: Vec::new(), readings: Vec::new(), over: Vec::new(), over_bits: vec![0; core.n_readings().div_ceil(64)], ents: Vec::new(), src: Vec::new(), words: String::new(), by_word: Vec::new(), overlay_bits: Vec::new(), pack_bits: Vec::new(), hit: HashMap::new(), flags: Vec::new(), single: false, over_words: vec![0; core.n_words().div_ceil(64)], filter: vec![0; FILTER_BITS / 64] };
-        // The rows, in file order: (key offset, key length) into `keys`, and the entry (its string in the layer's pool).
-        let (mut rows, mut keys): (Vec<(u32, u32, Ent)>, Vec<u32>) = (Vec::new(), Vec::new());
-        let (mut bad_row, mut manual, mut new_names) = (None, core.manual.clone(), Vec::new());
-        // Per row: the cap's bits of the row itself; folded per word below.
-        let mut row_flags: Vec<u8> = Vec::new();
-        for (at, &(line, kind)) in input.iter().enumerate() {
-            let Some((r, w, score, tag)) = overlay_row(line) else {
-                bad_row = Some(Error::BadOverlayRow { line_len: line.chars().count() });
-                break;
+        let core = &self.lex.core;
+        let cw = core.pool_len() as u32;
+        let l = self.layer.get_or_insert_with(|| Layer {
+            syl_ids: HashMap::new(),
+            syl_names: Vec::new(),
+            key_pool: Vec::new(),
+            readings: Vec::new(),
+            over: Vec::new(),
+            over_bits: vec![0; core.n_readings().div_ceil(64)],
+            ents: Vec::new(),
+            src: Vec::new(),
+            words: String::new(),
+            by_word: Vec::new(),
+            overlay_bits: Vec::new(),
+            pack_bits: Vec::new(),
+            hit: HashMap::new(),
+            flags: Vec::new(),
+            single: false,
+            over_words: vec![0; core.n_words().div_ceil(64)],
+            filter: vec![0; FILTER_BITS / 64],
+        });
+        let Some((r, w, score, tag)) = overlay_row(line) else {
+            self.bad_row = Some(Error::BadOverlayRow { line_len: line.chars().count() });
+            return Ok(());
+        };
+        // A colloquial row (docs/spec/lexicon-and-packs.md §1.5) belongs to the core: the layer does not hold them.
+        if tag == tone3::COLLOQ_TAG {
+            return Err(Error::LayerColloqRow { row: at + 1 });
+        }
+        let key_off = self.keys.len() as u32;
+        for syl in r.split('-') {
+            let id = match core.syl_ids.get(syl).or_else(|| l.syl_ids.get(syl)) {
+                Some(&i) => i,
+                None => {
+                    let i = (core.syl_names.len() + self.new_names.len()) as u32;
+                    l.syl_ids.insert(syl.to_string(), i);
+                    self.new_names.push(syl.to_string());
+                    i
+                }
             };
-            // A colloquial row (docs/spec/lexicon-and-packs.md §1.5) belongs to the core: the layer does not hold them.
-            if tag == tone3::COLLOQ_TAG {
-                return Err(Error::LayerColloqRow { row: at + 1 });
-            }
-            let key_off = keys.len() as u32;
-            for syl in r.split('-') {
-                let id = match core.syl_ids.get(syl).or_else(|| l.syl_ids.get(syl)) {
-                    Some(&i) => i,
-                    None => {
-                        let i = (core.syl_names.len() + new_names.len()) as u32;
-                        l.syl_ids.insert(syl.to_string(), i);
-                        new_names.push(syl.to_string());
-                        i
-                    }
-                };
-                keys.push(id);
-            }
-            rows.push((key_off, keys.len() as u32 - key_off, Ent { off: cw + l.words.len() as u32, len: w.len() as u32, score }));
-            row_flags.push(match kind {
-                OverlayLayer::PackOov => ROW_PACK | ROW_EXEMPT | if tag == lm::PACK_OOV_TAG { ROW_FORCED } else { 0 },
-                OverlayLayer::PackOther => ROW_PACK,
-                _ => 0,
-            });
-            l.single |= keys.len() as u32 - key_off == 1;
-            l.words.push_str(w);
-            if tag == MANUAL_TAG {
-                manual.push(w, r);
-            }
+            self.keys.push(id);
         }
+        self.rows.push((key_off, self.keys.len() as u32 - key_off, Ent { off: cw + l.words.len() as u32, len: w.len() as u32, score }));
+        self.row_flags.push(match kind {
+            OverlayLayer::PackOov => ROW_PACK | ROW_EXEMPT | if tag == lm::PACK_OOV_TAG { ROW_FORCED } else { 0 },
+            OverlayLayer::PackOther => ROW_PACK,
+            _ => 0,
+        });
+        l.single |= self.keys.len() as u32 - key_off == 1;
+        l.words.push_str(w);
+        if tag == MANUAL_TAG {
+            self.manual.get_or_insert_with(|| core.manual.clone()).push(w, r);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Lexicon, Error> {
+        let Some(mut l) = self.layer else {
+            return Ok(self.lex.core_view());
+        };
+        let core = &self.lex.core;
+        let (n, cw) = (core.n_ents(), core.pool_len() as u32);
+        let (rows, keys, row_flags, bad_row, new_names) = (self.rows, self.keys, self.row_flags, self.bad_row, self.new_names);
+        let manual = self.manual.unwrap_or_else(|| core.manual.clone());
         let key = |i: u32| {
             let r = &rows[i as usize];
             &keys[r.0 as usize..(r.0 + r.1) as usize]
@@ -1402,14 +1477,16 @@ impl Lexicon {
         Ok(Lexicon {
             id: NEXT_LEXICON_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             max_len,
-            core: self.core.clone(),
+            core: self.lex.core.clone(),
             layer: Some(l),
             manual: Arc::new(manual),
             tol: OnceLock::new(),
             toneless: OnceLock::new(),
         })
     }
+}
 
+impl Lexicon {
     /// How many entries the layer holds (0 without one), and of them how many are copies of core entries.
     pub fn layer_stats(&self) -> (usize, usize, usize, usize) {
         self.layer.as_ref().map_or((0, 0, 0, 0), |l| (l.ents.len(), l.src.iter().filter(|&&s| s != u32::MAX).count(), l.over.len(), l.readings.len()))

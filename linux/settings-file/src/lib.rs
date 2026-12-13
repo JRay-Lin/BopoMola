@@ -13,9 +13,13 @@ use std::path::PathBuf;
 use std::path::Path;
 
 #[cfg(unix)]
+pub mod clear;
+#[cfg(unix)]
+pub mod shuangpin;
+#[cfg(unix)]
 mod write;
 #[cfg(unix)]
-pub use write::{refuse_ids, running_as_root, write, write_with, WriteError};
+pub use write::{open_config_dir_ro, refuse_ids, running_as_root, write, write_with, WriteError};
 
 /// The largest file read; a larger one is refused whole, never truncated (every value fits in a few hundred bytes).
 pub const FILE_MAX: u64 = 64 * 1024;
@@ -62,7 +66,8 @@ pub fn entry(line: &str) -> Option<(&str, u32)> {
 }
 
 /// Settings from the file's text, as the file says (unknown names ignored, a repeated name takes its last value, out of range
-/// falls back to the default). The engine applies its own run-time overrides on top (linux/engine `config::parse`).
+/// falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false)
+/// already applied. Both `bopomola-engine` and `bopomola-settings` use this directly.
 pub fn parse(text: &str) -> Settings {
     let mut vals: HashMap<&str, u32> = HashMap::new();
     for (name, n) in lines(text).filter_map(entry) {
@@ -90,6 +95,8 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_HALF_PUNCT, 1),
     (ws::VAL_HALF_PUNCT_MASK, ws::HALF_PUNCT_ALL_MASK),
     (ws::VAL_PROFILE_MODE, 2),
+    (ws::VAL_SHUANGPIN_SCHEME, 2),
+    (ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX),
     (ws::VAL_PREDICTION, 1),
     (ws::VAL_BROWSER_FIRST_SYLLABLE, 1),
     (ws::VAL_ABBREVIATION, 1),
@@ -97,6 +104,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_ENGLISH_REVERSAL_GUARD, 1),
     (ws::VAL_ENGLISH_KEY_ORDER, 1),
     (ws::VAL_ENGLISH_OVERWRITE, 1),
+    (ws::VAL_ENGLISH_RAW_PREEDIT, 1),
     (ws::VAL_SHIFT_TOGGLE, 1),
     (ws::VAL_SHIFT_SIDE, 2),
     (ws::VAL_CJK_SPACING, 1),
@@ -108,6 +116,8 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_PACK_IT, 1),
     (ws::VAL_PACK_MEME, 1),
     (ws::VAL_PACK_BEAUTY, 1),
+    (ws::VAL_PACK_MEDICAL, 1),
+    (ws::VAL_PACK_LEGAL, 1),
     (ws::VAL_FUZZY_FLAGS, ws::FUZZY_ALL_MASK),
     (ws::VAL_TONE3_SANDHI, 1),
     (ws::VAL_CANDIDATE_VERTICAL, 1),
@@ -294,6 +304,11 @@ mod tests {
         assert!(valid("PunctLayout", 0) && valid("PunctLayout", 1) && valid("PunctLayout", 2) && !valid("PunctLayout", 3));
         assert!(valid("ShiftToggle", 0) && valid("ShiftToggle", 1) && !valid("ShiftToggle", 2));
         assert!(valid("Layout", 3) && !valid("Layout", 4));
+        assert!(valid(ws::VAL_PACK_MEDICAL, 0) && valid(ws::VAL_PACK_MEDICAL, 1) && !valid(ws::VAL_PACK_MEDICAL, 2));
+        assert!(valid(ws::VAL_PACK_LEGAL, 0) && valid(ws::VAL_PACK_LEGAL, 1) && !valid(ws::VAL_PACK_LEGAL, 2));
+        assert!(valid(ws::VAL_ENGLISH_RAW_PREEDIT, 0) && valid(ws::VAL_ENGLISH_RAW_PREEDIT, 1) && !valid(ws::VAL_ENGLISH_RAW_PREEDIT, 2));
+        assert!(valid(ws::VAL_SHUANGPIN_SCHEME, 0) && valid(ws::VAL_SHUANGPIN_SCHEME, 1) && valid(ws::VAL_SHUANGPIN_SCHEME, 2) && !valid(ws::VAL_SHUANGPIN_SCHEME, 3));
+        assert!(valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 1) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert!(valid("FuzzyFlags", 63) && !valid("FuzzyFlags", 64));
         assert!(valid("HalfPunctMask", ws::HALF_PUNCT_ALL_MASK) && !valid("HalfPunctMask", ws::HALF_PUNCT_ALL_MASK + 1));
         for bad in ["", "keyscheme", "Bogus", "KeyScheme\n", "Key\nScheme", "KeyScheme=1", "UpdateAutoCheck"] {

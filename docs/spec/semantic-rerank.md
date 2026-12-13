@@ -46,7 +46,7 @@
 
 ### 2.2 讀檔檢查
 
-- `TinyLm::load` 與 `load_paired` 只接受一般檔案，用唯讀 mmap 映射整個檔（`core/src/mmap.rs` 的消耗型型別狀態 `StagedMapped::open_bounded`，n-gram 模型與伴生表經不設上限的 `StagedMapped::open` 也用它）：開檔一次（Unix 用 `O_NONBLOCK`，所以 FIFO 不會卡住；不加 `O_NOFOLLOW`，開發 checkout 的模型檔是連結），再檢查同一個 handle（一般檔案；Windows 另要 `FILE_TYPE_DISK`），長度先以 64 位元判斷：0 byte、超過 `MAX_FILE`（64 MiB）或超過 `isize::MAX` 都拒絕（32 位元平台不會把長度截斷），Windows 照檢查過的長度映射。不是一般檔案或映射失敗回 `Io`，空檔與超過上限回 `Format`。檔頭、詞表、權重與縮放檢查（及 `load_paired` 的 `file_sha` 計算）全在 `&StagedMapped` 上完成後立刻呼叫 `seal()` 釋放驗證掃描的頁表項並回傳只含 `{ ptr, len }` 的 `Mapped`。模型活著的期間映射一直在，int8 矩陣直接從映射讀，所以檔案在載入期間不可原地改寫或截斷（`docs/spec/models.md` §2.2；安裝與更新都是整包換名或先停常駐程序）。`TinyLm::parse(&[u8])` 複製一份位元組給模型。
+- `TinyLm::load` 與 `load_paired` 只接受一般檔案，用持久唯讀 mmap 映射整個檔（`core/src/mmap.rs` 的消耗型型別狀態 `StagedMapped::open_bounded`，與 `lexicon-core.sjlx` 同走持久映射；n-gram 模型、伴生表、常談與 `predidx-core.sjpi` 則改用 `TempMapped` 載入期暫時映射驗證後解除映射並轉為 `BlockFile`＋共用 4 KiB `BlockCache`，見 `docs/spec/decoder.md` §3.5）：開檔一次（Unix 用 `O_NONBLOCK`，所以 FIFO 不會卡住；不加 `O_NOFOLLOW`，開發 checkout 的模型檔是連結），再檢查同一個 handle（一般檔案；Windows 另要 `FILE_TYPE_DISK`），長度先以 64 位元判斷：0 byte、超過 `MAX_FILE`（64 MiB）或超過 `isize::MAX` 都拒絕（32 位元平台不會把長度截斷），Windows 照檢查過的長度映射。不是一般檔案或映射失敗回 `Io`，空檔與超過上限回 `Format`。檔頭、詞表、權重與縮放檢查（及 `load_paired` 的 `file_sha` 計算）全在 `&StagedMapped` 上完成後立刻呼叫 `seal()` 釋放驗證掃描的頁表項並回傳只含 `{ ptr, len }` 的 `Mapped`。模型活著的期間映射一直在，int8 矩陣直接從映射讀，所以檔案在載入期間不可原地改寫或截斷（`docs/spec/models.md` §2.2；安裝與更新都是整包換名或先停常駐程序）。`TinyLm::parse(&[u8])` 複製一份位元組給模型。
 - 檔頭上限（讓前向計算的配置有上界）：V ≤ 65,536、ctx ≤ 1,024、d ≤ 2,048、n_layer ≤ 64；另要求權重型別 ≤ 1、n_layer 與 n_head 不為 0、d 能被 n_head 整除、ctx ≥ 2、V ≥ 3。檔案應有的長度以 64 位元、每一步檢查溢位地算，再和檔長比（32 位元平台上不會繞回一個小數字而讓短檔通過）。
 - 字表碼位必須是合法 Unicode 純量值且不重複；f32 權重必須是有限值；int8 矩陣每列的縮放必須有限且乘上 128 仍有限（int8 最小值是 -128；只看 127 時，接近 `f32::MAX / 127` 的縮放會把 -128 還原成 -inf），所以任何 int8 值還原後都有限。一維向量、位置嵌入與所有縮放都以 `from_le_bytes` 複製到堆積（約 0.5 MiB），不把檔案位元組轉型成 `&[f32]`（不必對齊）。
 - 每一個矩陣乘法前，三個矩陣的長度前提用 `assert!` 檢查（release 也檢查；用 `checked_mul`，乘積溢位也擋）：Accelerate 的呼叫用原始指標，可攜路徑的向量版用未對齊的載入與儲存，都靠這個前提。int8 的 `b` 另外檢查縮放的個數（每個存放的列一個：轉置時 n、否則 k）。
@@ -241,7 +241,7 @@ k（前文鍵）怎麼來見 5.2。k 對版本 1 到 4 的模型：`SENTINEL`（
 
 - 條件：該次按鍵是沒有（Shift 以外）修飾鍵的字元鍵且目前不在組字；學習閘門（安全輸入、黑名單 App、取不到 bundle ID）擋住時不讀、傳 NULL；有標記文字（組字中）時不讀；選取範圍不可讀時不讀。
 - 範圍：插入點之前最多 `LeftContext.maxUTF16`（256）個 UTF-16 單位。App 回傳比要求長時只取最後 256 個單位並當作被截過。
-- 處理（`LeftContext.raw`）：被截過時先去掉開頭可能被切斷的第一個 grapheme；從最後一個換行（Swift `Character.isNewline`：`\n`、`\r\n`、U+2028、U+2029、VT、FF、NEL）或 NUL 之後開始（NUL 當換行，不刪除，刪除會把 `中\0文` 接成「中文」）；以 grapheme 計數，留最後 `maxGraphemes`（64）個；不濾標點、空白、英文、emoji。
+- 處理（`LeftContext.raw`）：被截過時先去掉開頭可能被切斷的第一個 grapheme；從最後一個換行（Swift `Character.isNewline`：`\n`、`\r\n`、U+2028、U+2029、VT、FF、NEL）或 NUL 之後開始（NUL 當換行，不刪除，刪除會把 `中\0文` 接成「中文」）；以 grapheme 計數，留最後 `maxGraphemes`（64）個；不濾標點、空白、英文、emoji（例外：空白鍵設成「句尾送出並加空格」時先去掉結尾空白，`docs/spec/learning.md` §2.2）。
 - **終端機類 App**（bundle ID 在 `LeftContext.terminals`：Terminal、iTerm2、Warp、kitty、WezTerm、Alacritty、Hyper、Ghostty、Orca）只傳結尾 ≤ 2 個漢字（`LeftContext.han`），因為終端機的一行裝著指令與輸出。Orca（Electron＋xterm.js，`com.stablyai.orca`）交給輸入法的是 xterm.js 隱藏輸入框累積的舊字、不是終端機那一行（虛擬機實測），照終端機處理後只剩結尾的漢字：殘留的漢字仍可能被當成前文，英文字母不會。編輯器內建的終端機面板與編輯區是同一個 bundle ID，分不出來，不在其內。
 - 只在記憶體：不寫檔、不寫偏好、不記 log。`cjk-spacing` 用的前一個字元從同一次讀取取。
 

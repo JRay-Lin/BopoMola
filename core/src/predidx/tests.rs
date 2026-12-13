@@ -95,7 +95,7 @@ fn toy(name: &str) -> Toy {
 
 impl Toy {
     fn load(&self, image: Vec<u8>) -> R<CappedCore> {
-        load(Arc::new(Image::Owned(image.into_boxed_slice())), self.base.clone(), &self.lm, Some(&no_demote()))
+        load(Arc::new(Image::Owned(image)), self.base.clone(), &self.lm, Some(&no_demote()))
     }
     /// The image changed by `f` at the byte level, its hash recomputed: the error loading it gives.
     fn raw(&self, f: impl FnOnce(&mut Vec<u8>)) -> Option<PredidxError> {
@@ -243,6 +243,7 @@ fn the_small_index_round_trips_and_a_mapped_file_reads_like_the_built_one() {
 
     // No file: capped from the two overlay files, the index built on first use; without one of them that is a failure of its own (no kind).
     // A dangling link of the file's name is a file that cannot be opened.
+    drop((mapped, capped));
     std::fs::remove_file(&path).unwrap();
     let capped = load(&t.base).unwrap();
     assert!(capped.source() == "text" && capped.index().is_none());
@@ -304,7 +305,7 @@ fn container_hash_and_binding_cases() {
     rehash(&mut b);
     t.capped.same_as(&t.load(b).unwrap()).unwrap();
     // The same fields against what another run loaded.
-    let image = || Arc::new(Image::Owned(t.image.clone().into_boxed_slice()));
+    let image = || Arc::new(Image::Owned(t.image.clone()));
     let text = Arc::new(crate::engine::load_lexicon_core_text(&t.dir, true).unwrap());
     assert_eq!(load(image(), text.clone(), &t.lm, None).err(), Some(E::LexiconNotMapped), "a lexicon built from the text");
     let other_dir = write_dir("container-other", &format!("{BASE}ㄆㄚ 怕 -3\n"));
@@ -459,7 +460,7 @@ fn a_core_of_64_entries_has_no_spare_overlay_bit() {
     assert_eq!(base.core_ents(), 64, "premise");
     let capped = capped_of(&base, &dir, &lm);
     let built = capped.index_core(base.clone(), &lm);
-    let load_parts = |p: &Parts| load(Arc::new(Image::Owned(p.image(&Bind::of(&base, &lm)).into_boxed_slice())), base.clone(), &lm, None).err();
+    let load_parts = |p: &Parts| load(Arc::new(Image::Owned(p.image(&Bind::of(&base, &lm)))), base.clone(), &lm, None).err();
     let mut p = Parts::of(&built, &capped);
     assert_eq!((p.bits.len(), load_parts(&p)), (1, None));
     p.bits[0] ^= 1 << 63;
@@ -483,7 +484,12 @@ fn word_ids_are_word_id_of_each_word() {
     for words in [&by_wix[..], &rev[..], &mixed[..], &[][..]] {
         let want: Vec<u32> = words.iter().map(|w| t.lm.word_id(w).unwrap_or(u32::MAX)).collect();
         assert_eq!(t.lm.word_ids(words.iter().copied()), want, "{words:?}");
+        assert_eq!(t.lm.word_ids_iter(words.iter().copied()).collect::<Vec<_>>(), want, "iter {words:?}");
     }
+    // Distinct `'s` vs `'a` lifetimes: `&'static str` and locally-owned `String` iterators both work.
+    assert_eq!(t.lm.word_ids_iter(["<s>", "馬", "不在"].into_iter()).collect::<Vec<_>>(), t.lm.word_ids(["<s>", "馬", "不在"].into_iter()));
+    let owned: Vec<String> = mixed.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(t.lm.word_ids_iter(owned.iter().map(String::as_str)).collect::<Vec<_>>(), t.lm.word_ids(owned.iter().map(String::as_str)));
     assert!(t.lm.word_ids(by_wix.iter().copied()).iter().any(|&i| i != u32::MAX), "premise: the model has some of the words");
 }
 
@@ -686,7 +692,7 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     let bad = p.image(&Bind::of(&base, &lm));
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let _ = tx.send(load(Arc::new(Image::Owned(bad.into_boxed_slice())), base, &lm, None).err());
+        let _ = tx.send(load(Arc::new(Image::Owned(bad)), base, &lm, None).err());
     });
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("an answer within 5 s"), Some(PredidxError::EntWords));
     worker.join().unwrap();
