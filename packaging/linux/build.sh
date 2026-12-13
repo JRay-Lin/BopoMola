@@ -385,8 +385,14 @@ elf_checks() {  # elf_checks <fmt> <kind:elf|elf-so> <file>
     grep -Eq '^__stack_chk_fail(@.*)?$' <<< "$undef" || fail "$f: missing __stack_chk_fail in dynamic undefined symbols"
     if [ "$fmt" = deb ]; then
       # Mixed Rust staticlib + C++ triggers Fortify false positives (Rust std calls libc directly) and lacks GNU Property
-      # BTI/CET notes; keep RELRO, BIND_NOW, and stack-protector strictly enforced (never --nobindnow).
-      hardening-check --nopie --nofortify --nocfprotection "$f" || fail "$f: hardening-check failed"
+      # BTI/CET/PAC notes; keep RELRO, BIND_NOW, and stack-protector strictly enforced (never --nobindnow).
+      local hc_args=(--nopie --nofortify --nocfprotection)
+      local hc_help
+      hc_help="$(hardening-check --help 2>&1 || true)"
+      if grep -qF -- '--nobranchprotection' <<< "$hc_help"; then
+        hc_args+=(--nobranchprotection)
+      fi
+      hardening-check "${hc_args[@]}" "$f" || fail "$f: hardening-check failed"
     fi
   else
     fail "$f: unknown ELF kind '$kind'"

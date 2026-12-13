@@ -92,7 +92,11 @@ cp -a windows/proto settings-ws/windows/
 cp -a linux/settings-file linux/settings settings-ws/linux/
 cp linux/settings/Cargo.lock settings-ws/Cargo.lock
 printf '[workspace]\nmembers = ["linux/settings"]\nresolver = "2"\n' > settings-ws/Cargo.toml
-RUSTFLAGS="--remap-path-prefix=$PWD/settings-ws=/build --remap-path-prefix=$PWD=/build" \
+# Link with the toolchain's bundled rust-lld on every arch (x86_64 default in rustc) so --gc-sections runs before --as-needed
+# and drops unused transitive GTK/Cairo/Pango/libm DT_NEEDED entries identically on aarch64 and x86_64.
+gcc_ld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin/gcc-ld"
+test -x "$gcc_ld/ld.lld"
+RUSTFLAGS="--remap-path-prefix=$PWD/settings-ws=/build --remap-path-prefix=$PWD=/build -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld" \
   cargo build --release --locked --offline --manifest-path settings-ws/Cargo.toml -p bopomola-settings "${CARGO_CONFIG[@]}"
 
 cmake -S linux/fcitx5 -B fcitx5-build \

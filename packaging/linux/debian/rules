@@ -31,6 +31,7 @@ override_dh_auto_clean override_dh_auto_configure override_dh_auto_test override
 # dh_clean deletes *.orig and other backup patterns anywhere in the tree, and vendored crates ship Cargo.toml.orig files that their
 # .cargo-checksum.json lists: the offline build then fails ("failed to calculate checksum of: vendor/libc/Cargo.toml.orig").
 override_dh_clean:
+	rm -rf debian/settings-ws debian/fcitx5-build debian/vendored-crates-*.txt debian/bopomola.xml debian/bopomola-addon.conf
 	dh_clean -Xvendor/
 
 override_dh_auto_build:
@@ -45,8 +46,13 @@ override_dh_auto_build:
 	cp -a linux/settings-file linux/settings debian/settings-ws/linux/
 	cp linux/settings/Cargo.lock debian/settings-ws/Cargo.lock
 	printf '[workspace]\nmembers = ["linux/settings"]\nresolver = "2"\n' > debian/settings-ws/Cargo.toml
-	RUSTFLAGS="--remap-path-prefix=$(CURDIR)/debian/settings-ws=/build --remap-path-prefix=$(CURDIR)=/build" \
+	# Link with the toolchain's bundled rust-lld on every arch (x86_64 default in rustc) so --gc-sections runs before
+	# --as-needed and drops unused transitive GTK/Cairo/Pango/libm DT_NEEDED entries identically on aarch64 and x86_64.
+	gcc_ld="$$(rustc --print sysroot)/lib/rustlib/$$(rustc -vV | awk '/^host:/ {print $$2}')/bin/gcc-ld" && \
+	test -x "$$gcc_ld/ld.lld" && \
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)/debian/settings-ws=/build --remap-path-prefix=$(CURDIR)=/build -C link-arg=-B$$gcc_ld -C link-arg=-fuse-ld=lld" \
 	  cargo build --release --locked --offline --manifest-path debian/settings-ws/Cargo.toml -p bopomola-settings $(CARGO_CONFIG)
+	rm -rf debian/fcitx5-build
 	cmake -S linux/fcitx5 -B debian/fcitx5-build \
 	  -DCMAKE_BUILD_TYPE=None \
 	  -DCMAKE_SKIP_RPATH=ON \

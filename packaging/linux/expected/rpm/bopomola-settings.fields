@@ -1,15 +1,11 @@
 requires: bopomola-engine = @EVR@
 requires: libadwaita-1.so.0
 requires: libc.so.6
-requires: libcairo.so.2
 requires: libgcc_s.so.1
-requires: libgdk_pixbuf-2.0.so.0
 requires: libgio-2.0.so.0
 requires: libglib-2.0.so.0
 requires: libgobject-2.0.so.0
 requires: libgtk-4.so.1
-requires: libm.so.6
-requires: libpango-1.0.so.0
 provides: application()
 provides: application(dev.bopomola.Settings.desktop)
 provides: application(ibus-setup-bopomola.desktop)

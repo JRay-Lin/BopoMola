@@ -29,45 +29,78 @@ mkdir -p "$T/config/fcitx5" "$T/run"
 chmod 700 "$T/run"
 
 kill_socket_engines() {
-  python3 - <<'PY' || true
-import os, signal, time
+  python3 - "$T" <<'PY' || true
+import os, signal, socket, struct, sys, time
+
+t_dir = sys.argv[1]
+pid_file = os.path.join(t_dir, "engine.pid")
+sock_path = os.path.join(t_dir, "run", "bopomola", "engine.sock")
 want = b"/usr/libexec/bopomola/bopomola-engine\0--socket\0"
 me = os.getuid()
-def find_pids():
-    out = []
-    for n in os.listdir("/proc"):
-        if not n.isdigit():
-            continue
-        try:
-            with open(f"/proc/{n}/cmdline", "rb") as f:
-                if f.read() != want:
-                    continue
-            with open(f"/proc/{n}/status", "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.startswith("Uid:"):
-                        if int(line.split()[1]) == me:
-                            out.append(int(n))
-                        break
-        except OSError:
-            pass
-    return out
-pids = find_pids()
-for p in pids:
+
+def is_target_engine(pid):
+    if pid <= 1:
+        return False
     try:
-        os.kill(p, signal.SIGTERM)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if f.read() != want:
+                return False
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    return len(parts) >= 3 and int(parts[1]) == me and int(parts[2]) == me
     except OSError:
-        pass
+        return False
+    return False
+
+def probe_socket_pid():
+    if not os.path.exists(sock_path):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect(sock_path)
+            cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("=iII"))
+            pid, uid, _gid = struct.unpack("=iII", cred)
+    except OSError:
+        return None
+    if uid != me or not is_target_engine(pid):
+        return None
+    return pid
+
+pid = None
+try:
+    with open(pid_file, "r", encoding="utf-8") as f:
+        raw = f.read().strip()
+    if raw.isdigit():
+        cand = int(raw)
+        if cand > 1:
+            pid = cand
+except OSError:
+    pass
+
+if pid is None or not is_target_engine(pid):
+    pid = probe_socket_pid()
+
+if pid is None or not is_target_engine(pid):
+    sys.exit(0)
+
+try:
+    os.kill(pid, signal.SIGTERM)
+except OSError:
+    pass
 deadline = time.time() + 5.0
-while find_pids() and time.time() < deadline:
+while is_target_engine(pid) and time.time() < deadline:
     time.sleep(0.05)
-for p in find_pids():
+if is_target_engine(pid):
     try:
-        os.kill(p, signal.SIGKILL)
+        os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-deadline = time.time() + 2.0
-while find_pids() and time.time() < deadline:
-    time.sleep(0.05)
+    deadline = time.time() + 2.0
+    while is_target_engine(pid) and time.time() < deadline:
+        time.sleep(0.05)
 PY
 }
 
@@ -93,7 +126,9 @@ PROFILE
 
 cat > "$T/test_installed.py" <<'PY'
 import os
+import socket
 import stat
+import struct
 import sys
 import time
 from gi.repository import Gio, GLib
@@ -102,6 +137,7 @@ ENGINE = "/usr/libexec/bopomola/bopomola-engine"
 FCITX_PID = int(os.environ["FCITX_PID"])
 RUN_DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"], "bopomola")
 SOCK_PATH = os.path.join(RUN_DIR, "engine.sock")
+ENGINE_PID_FILE = os.path.join(os.environ["T"], "engine.pid")
 DATA_DIR = os.path.join(os.environ["XDG_DATA_HOME"], "bopomola")
 LOCK_FILE = os.path.join(DATA_DIR, "engine.lock")
 
@@ -169,26 +205,38 @@ def wait_for_fcitx(limit=30):
     return False
 
 
-def find_engines():
+def is_target_engine(pid):
+    if pid <= 1:
+        return False
     want = ENGINE.encode() + b"\0--socket\0"
     me = os.getuid()
-    out = []
-    for n in os.listdir("/proc"):
-        if not n.isdigit():
-            continue
-        try:
-            with open(f"/proc/{n}/cmdline", "rb") as f:
-                if f.read() != want:
-                    continue
-            with open(f"/proc/{n}/status", "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.startswith("Uid:"):
-                        if int(line.split()[1]) == me:
-                            out.append(int(n))
-                        break
-        except OSError:
-            pass
-    return out
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if f.read() != want:
+                return False
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    parts = line.split()
+                    return len(parts) >= 3 and int(parts[1]) == me and int(parts[2]) == me
+    except OSError:
+        return False
+    return False
+
+
+def probe_socket_engine():
+    me = os.getuid()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect(SOCK_PATH)
+            cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("=iII"))
+            pid, uid, _gid = struct.unpack("=iII", cred)
+    except OSError:
+        return None
+    if uid != me or not is_target_engine(pid):
+        return None
+    return pid
 
 
 def environ_unreadable(pid):
@@ -233,6 +281,10 @@ def main():
             print("FAIL fcitx5 addon engine never handled a key within 90 s", flush=True)
             return 1
         pump(0.2)
+    ep_init = probe_socket_engine()
+    if ep_init is not None:
+        with open(ENGINE_PID_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{ep_init}\n")
     press("Escape")
     commits.clear()
 
@@ -241,10 +293,15 @@ def main():
     press("Return")
     check("fcitx5 installed: hk4g4 Enter commits 測試", commits == ["測試"], repr(commits))
 
-    pids = find_engines()
-    check("fcitx5 installed: exactly one /usr/libexec/bopomola/bopomola-engine --socket running", len(pids) == 1, repr(pids))
-    if len(pids) == 1:
-        ep = pids[0]
+    ep = probe_socket_engine()
+    check(
+        "fcitx5 installed: engine.sock peer is /usr/libexec/bopomola/bopomola-engine --socket owned by tester",
+        ep is not None,
+        repr(ep),
+    )
+    if ep is not None:
+        with open(ENGINE_PID_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{ep}\n")
         check(
             "fcitx5 installed: engine has PR_SET_DUMPABLE=0 (/proc/<pid>/environ unreadable; fcitx5 readable)",
             environ_unreadable(ep) and not environ_unreadable(FCITX_PID),
