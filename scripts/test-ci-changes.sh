@@ -87,7 +87,11 @@ check "true true true true false false false true" cli/src/main.rs
 check "true true true true false false false true" eval/golden/digits-score.txt
 # eval/* (e.g. reported typos): core + win (rowstats) + python; skips macOS, linux, win_msi.
 check "true true false true false false false true" eval/dev/user-reported.txt
-# tools/*: core (cli/tests invokes build_probe.py) + python; skips macOS, windows, linux.
+# Pure Python benchmark/KPI scripts (never invoked by Rust tests): python only; skips core, macOS, windows, linux.
+check "true false false false false false false true" tools/bench.py
+check "true false false false false false false true" tools/test_bench.py eval/bench/results/v1.json docs/releases/v1.md
+check "true false false false false false false true" tools/kpi.py tools/test_kpi.py
+# Other tools/*: core (cli/tests invokes build_probe.py) + python; skips macOS, windows, linux.
 check "true true false false false false false true" tools/build_probe.py
 check "true true true false false false false true" macos/Sources/ShanjieKit/Shell.swift tools/build_probe.py
 # data/*: everything except C++-only linux-fcitx5-old.

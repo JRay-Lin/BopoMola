@@ -57,6 +57,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     cli/*) run=true; core=true; mac_app=true; win=true; python=true ;;
     eval/golden/*) run=true; core=true; mac_app=true; win=true; python=true ;;
     eval/*) run=true; core=true; win=true; python=true ;;
+    tools/bench.py | tools/test_bench.py | tools/kpi.py | tools/test_kpi.py) run=true; python=true ;;
     tools/*) run=true; core=true; python=true ;;
     data/*) run=true; core=true; mac_app=true; win=true; win_msi=true; linux=true; python=true ;;
     *) set_all ;;

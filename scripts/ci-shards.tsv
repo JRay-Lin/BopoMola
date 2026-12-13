@@ -1,11 +1,24 @@
-# Which core/tests/*.rs file runs in which CI shard: platform (macos, windows, debug), shard, core/<test file>, tab-separated.
-# Read and checked by scripts/ci-shard.sh. Only files that leave a platform's last shard (macos `rest`, windows and debug `2`)
-# are listed: every other file, a new one included, runs in the last shard. The split only balances time (the seconds are
-# one main run of 2026-11-22); any split runs every file once.
-# macos share, about 465 s; rest about 490 s; the cli package's job about 560 s.
+# Which core/tests/*.rs file runs in which CI shard: platform (macos, pr, windows, debug), shard, core/<test file>, tab-separated.
+# Read and checked by scripts/ci-shard.sh. Only files that leave a platform's last shard (macos/pr `rest`, windows and debug `2`)
+# are listed: every other file, a new one included, runs in the last shard. The split only balances time (the seconds are measured
+# from main macos-26 run 49122985210 and PR ubuntu-24.04 run 49126857126 on 2026-12-13); any split runs every file once.
+# macos (main push, 3 shards to stay within GitHub's 5-macOS-runner limit):
+# share ~1220 s (after parallel assert_same); rest ~1360 s; cli ~940 s.
 macos	share	core/engine_share
 macos	share	core/engine_auto_english
 macos	share	core/engine_cap
+macos	share	core/engine_digits
+macos	share	core/engine_mixed
+macos	share	core/engine_pool_recur
+macos	share	core/engine_fuzzy
+macos	share	core/engine_pack
+macos	share	core/engine_lm
+# pr (pull_request on ubuntu-24.04, 4 shards):
+# share ~760 s (after parallel assert_same); pack ~725 s; rest ~935 s; cli ~1350 s.
+pr	share	core/engine_share
+pr	share	core/engine_auto_english
+pr	pack	core/pack_layer
+pr	pack	core/engine_cap
 # windows 1, about 512 s; 2 about 512 s.
 windows	1	core/engine_cap
 windows	1	core/engine_share

@@ -101,8 +101,9 @@ jobs:
 
   core:
     needs: changes
-    # On PRs, runs only when core=true (scripts/ci-changes.sh); a push to main runs whenever run=true.
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.core == 'true')
+    # Runs on pushes to main (macos-26, 3 shards so main stays within GitHub's 5-macOS-runner cap alongside swift and shell).
+    # Pull requests run `core-pr` below on ubuntu-24.04 in 4 shards.
+    if: needs.changes.outputs.run == 'true' && github.event_name != 'pull_request'
     # docs/spec/release-and-ci.md §3.1: the release tests of the core and cli packages (the shipping profile, with the per-key p95 assertions and
     # the f64 goldens made on macOS) on three runners. `cli` runs the cli package; `share` the core package's unit and doc tests, its test files
     # that scripts/ci-shards.tsv gives it and the example's build; `rest` every other core/tests file. Together they run what
@@ -114,15 +115,10 @@ jobs:
       matrix:
         # The names scripts/ci-shard.sh knows for `macos`; the first step fails when the two differ.
         shard: [cli, share, rest]
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'macos-26' }}
-    # A hung FFI child process should not hold the runner for the 6-hour default. As one job the release tests took 23-33 min
-    # (2026-11-21) and 40-50 min with the larger re-ranker (會意 SJ-SR-10-31M, 2026-11-22); a shard is about a third of that plus
-    # the build (the measured times: docs/spec/release-and-ci.md §4). After PR #372 moved PR `core` to ubuntu-24.04 (without Accelerate),
-    # `core (share)` took 35m13s on a fast runner (PR #376 run 48698398795) but hit the 45-min limit twice on slower ubuntu-24.04 SKUs
-    # (PR #356 attempts 1-2: 45m06s and 45m15s, +25-32% slower across untouched math/share tests). Raised 45 -> 75 on 2026-12-11.
-    timeout-minutes: 75
+    runs-on: macos-26
+    timeout-minutes: 45
     # The per-key p95 assertions of the replay tests use 25 ms on this shared runner instead of 16 ms (core/tests/common/key_budget.rs:
-    # after #218 the replay measured 16.05 and 16.22 ms here, 3.83 ms on the MacBook Air M1). Only this job sets it; the latency gate keeps 16 ms.
+    # after #218 the replay measured 16.05 and 16.22 ms here, 3.83 ms on the MacBook Air M1). Only this job and `core-pr` set it; the latency gate keeps 16 ms.
     env:
       SHANJIE_KEY_BUDGET_MS: "25"
     steps:
@@ -179,6 +175,66 @@ jobs:
         run: |
           set -euo pipefail
           targets=$(scripts/ci-shard.sh macos rest)
+          read -ra t <<< "$targets"
+          set -x
+          cargo test -p core --release --locked "${t[@]}"
+
+  core-pr:
+    needs: changes
+    # PR-only release test matrix on ubuntu-24.04 (4 shards instead of 3): separates `pack_layer` + `engine_cap` into `pack` so no
+    # single portable-path shard runs 35-45 min on slower ubuntu-24.04 SKUs, while `main` pushes keep 3 macOS shards in `core`.
+    if: needs.changes.outputs.run == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.core == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The names scripts/ci-shard.sh knows for `pr`; the first step fails when the two differ.
+        shard: [cli, share, pack, rest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SHANJIE_KEY_BUDGET_MS: "25"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Shard names
+        run: scripts/ci-shard.sh pr --check-matrix
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Fetch the language model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
+      - name: Tests (release, cli package)
+        if: matrix.shard == 'cli'
+        run: cargo test -p cli --release --locked
+
+      - name: Example builds (release)
+        if: matrix.shard == 'share'
+        run: |
+          cargo build -p core --release --locked --examples
+          test -f target/release/examples/pack_switch_bench
+
+      - name: Tests (release, core unit tests, this shard's test files, doc tests)
+        if: matrix.shard == 'share'
+        run: |
+          set -euo pipefail
+          targets=$(scripts/ci-shard.sh pr share)
+          read -ra t <<< "$targets"
+          set -x
+          cargo test -p core --release --locked --lib --bins "${t[@]}"
+          cargo test -p core --release --locked --doc
+
+      - name: Tests (release, this shard's core test files)
+        if: matrix.shard == 'pack' || matrix.shard == 'rest'
+        run: |
+          set -euo pipefail
+          targets=$(scripts/ci-shard.sh pr "${{ matrix.shard }}")
           read -ra t <<< "$targets"
           set -x
           cargo test -p core --release --locked "${t[@]}"
