@@ -1254,8 +1254,10 @@ type Shadow = (char, u8);
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
 /// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `classes.sjc`, `kn.sjkn` and the two trigram tables `trigram*.sjt3`
 /// inside it are read-only memory maps), the small model, the colloquial table (its `.sjlm` is a read-only memory map),
-/// the reading table, the digit table and the English follower table, all `Arc`s, plus the data folder. It owns no user input and borrows
-/// nothing from the engine, so it outlives it, and it never changes after it is made.
+/// the reading table, the digit table and the English follower table, all `Arc`s, plus the data folder. It owns no raw user text,
+/// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
+/// tables never change after creation; `TinyLm` holds only internal inference scratch buffers (`Mutex<Option<Scratch>>`,
+/// docs/spec/privacy.md §5.2) and Apple purgeable-slab state.
 pub struct Shared {
     data_dir: PathBuf,
     /// The always-on lexicon (no pack layer, no rerank-protect rows) and its capped entries (with the core's part of the prediction index and
@@ -10294,8 +10296,8 @@ mod measure_hook_tests {
 }
 
 /// The fields of `Shared`, listed with their types: it holds the loaded model and tables and the data folder, never the left context, a composition,
-/// the learner or the choice memory, nor anything built from user input. The pattern names every field, so adding one stops compiling here until
-/// the list (and docs/spec/privacy.md) is read again.
+/// the learner or the choice memory, nor raw user text (`Arc<TinyLm>` holds the reusable `f32` inference scratch buffer documented in
+/// docs/spec/privacy.md §5.2). The pattern names every field, so adding one stops compiling here until the list (and docs/spec/privacy.md) is read again.
 #[cfg(test)]
 mod shared_fields {
     use super::*;
