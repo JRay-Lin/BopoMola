@@ -1746,7 +1746,7 @@ pub fn load_lexicon(data_dir: &Path) -> Result<Arc<Lexicon>, EngineError> {
 
 /// Pack bits of `Engine::new_with_packs` and `shanjie_engine_new_packs` (docs/spec/lexicon-and-packs.md §4.1, §4.2; `PACK_QUOTES`:
 /// docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2; `PACK_IT`: docs/spec/lexicon-and-packs.md §4.1; `PACK_MEME`: docs/spec/lexicon-and-packs.md §9;
-/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`: docs/spec/lexicon-and-packs.md §4.1).
+/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`, `PACK_ASTRO`: docs/spec/lexicon-and-packs.md §4.1).
 pub const PACK_ACG: u32 = 1;
 pub const PACK_QUOTES: u32 = 2;
 pub const PACK_IT: u32 = 4;
@@ -1754,13 +1754,14 @@ pub const PACK_MEME: u32 = 8;
 pub const PACK_BEAUTY: u32 = 16;
 pub const PACK_MEDICAL: u32 = 32;
 pub const PACK_LEGAL: u32 = 64;
-pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL;
+pub const PACK_ASTRO: u32 = 128;
+pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO;
 /// The packs whose rows `CappedLexicon::with_packs` reads (docs/spec/decoder.md §2.5): rows tagged `lm::PACK_OOV_TAG` are
 /// unknown to the model, scored by the pack alone, not capped; the other rows are capped as overlay words, except that a word the model
-/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack and a pack added later are capped like any overlay.
+/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack, the astrology pack and a pack added later are capped like any overlay.
 pub const PACK_OOV: u32 = PACK_ACG;
 /// A pack's overlay file inside the packs directory, in the order the packs are appended.
-pub const PACK_FILES: [(u32, &str); 7] = [
+pub const PACK_FILES: [(u32, &str); 8] = [
     (PACK_ACG, "acg-add.tsv"),
     (PACK_QUOTES, "quotes-add.tsv"),
     (PACK_IT, "it-add.tsv"),
@@ -1768,6 +1769,7 @@ pub const PACK_FILES: [(u32, &str); 7] = [
     (PACK_BEAUTY, "beauty-add.tsv"),
     (PACK_MEDICAL, "medical-add.tsv"),
     (PACK_LEGAL, "legal-add.tsv"),
+    (PACK_ASTRO, "astro-add.tsv"),
 ];
 
 /// Which input slot a [`LoadError`] came from (pathless, so CLI callers can format the exact path without guessing by basename).

@@ -652,7 +652,7 @@ fn no_shipping_pack_has_a_word_of_the_core_or_a_one_syllable_row_or_a_colloquial
     let colloq: HashSet<String> = core.colloq_rows().into_iter().map(|r| r.1).collect();
     assert!(colloq.len() > 5, "premise: the core has colloquial rows ({})", colloq.len());
     for (_, f) in PACK_FILES {
-        // The legal pack file is not in the tree yet (it comes with the legal pack PR): skipped only while the file is absent.
+        // Optional pack files not yet in the tree: skipped only while the file is absent.
         if !root().join("data/packs").join(f).exists() && f == "legal-add.tsv" {
             continue;
         }

@@ -1127,5 +1127,102 @@ class DomainPipeline(unittest.TestCase):
         self.assertEqual(json.loads(get(os.path.join(self.out, "legal.json")))["classes"], {"法規名稱與簡稱": 1, "術語": 1, "程序用語": 1, "口語": 1})
 
 
+class AstroPack(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §12: DOMAIN['astro'], allow_pin_dup (PACK-DUP), auto_protect (including base_over n-gram winners)."""
+
+    def test_allow_pin_dup_only_exempts_manual_pins_from_other_packs(self):
+        cands = {"共詞": {"manual"}, "他包": {"wiki"}}
+        packwords = frozenset({"共詞", "他包"})
+        new, _, _, _, st, _, _ = T.prepare_domain(
+            "astro", cands, {"共詞": (0, 0), "他包": (20, 5)}, {"共詞": (0, 0), "他包": (10, 3)}, {},
+            {}, frozenset(), packwords, frozenset({"共詞"}),
+            readings=lambda ws: {w: ["ㄍㄨㄥˋ", "ㄘˊ"] for w in ws},
+            pin_dup_ok=frozenset({"共詞"}),
+        )
+        self.assertEqual(sorted(new), ["共詞"])
+        self.assertEqual((st["dedupe_packs"], st["pin_pack_dup"]), (1, 1))
+        # medical has allow_pin_dup unset: even a pin in packwords is deduped.
+        new_m, _, _, _, st_m, _, _ = T.prepare_domain(
+            "medical", cands, {}, {}, {}, {}, frozenset(), packwords, frozenset({"共詞"}),
+            readings=lambda ws: {w: ["ㄍㄨㄥˋ", "ㄘˊ"] for w in ws},
+            pin_dup_ok=frozenset({"共詞"}),
+        )
+        self.assertEqual(new_m, {})
+        self.assertEqual(st_m["dedupe_packs"], 2)
+        self.assertNotIn("pin_pack_dup", st_m)
+
+    def test_auto_protect_includes_base_over_ngram_winners_and_dedupes_with_pins(self):
+        # 化權 is already in base_over AND already wins n-gram in both chat and formal (x == w and f == w),
+        # so it is absent from BOTH astro-add.tsv (order) and astro-boost.tsv (boost), yet must enter protect_pool
+        # and astro-protect.tsv when rerank_probe reports TinyLM alters it.
+        cands = {"紫炁": {"manual"}, "化權": {"wiki"}, "星盤": {"wiki"}, "塔羅": {"wiki"}, "解盤": {"wiki"}}
+        call = {"化權": (20, 5), "星盤": (20, 5), "塔羅": (20, 5), "解盤": (20, 5)}
+        cdom = {"化權": (10, 3), "星盤": (10, 3), "塔羅": (10, 3), "解盤": (10, 3)}
+        base_over = {"化權": frozenset({"ㄏㄨㄚˋ ㄑㄩㄢˊ"})}
+        x_table = [
+            ("星盤", "ㄒㄧㄥ ㄆㄢˊ", "新盤", "新盤"),
+            ("塔羅", "ㄊㄚˇ ㄌㄨㄛˊ", "踏落", "踏落"),
+            ("紫炁", "ㄗˇ ㄑㄧˋ", "紫氣", "紫氣"),
+            ("解盤", "ㄐㄧㄝˇ ㄆㄢˊ", "解判", "解判"),
+            ("化權", "ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權", "化權"),
+        ]
+        c2dom = {"新盤": (0, 0), "踏落": (0, 0), "紫氣": (0, 0), "解判": (0, 0), "化權": (10, 3)}
+        classes = {"紫炁": "東方術數", "化權": "東方術數", "星盤": "西洋占星", "塔羅": "塔羅占卜", "解盤": "口語"}
+        rd_map = {"紫炁": ["ㄗˇ", "ㄑㄧˋ"], "星盤": ["ㄒㄧㄥ", "ㄆㄢˊ"], "塔羅": ["ㄊㄚˇ", "ㄌㄨㄛˊ"], "解盤": ["ㄐㄧㄝˇ", "ㄆㄢˊ"]}
+        seen_pools = []
+
+        def fake_probe(add_text, boost_t, protect_pool):
+            seen_pools.append(frozenset(protect_pool))
+            # Both 紫炁 (already a pin) and 化權 (base_over n-gram winner) and 星盤 (general pack word) altered by rerank:
+            return {
+                ("ㄗˇ ㄑㄧˋ", "紫炁"): "auto-rerank; chat/standard: X=紫氣",
+                ("ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權"): "auto-rerank-ctx; chat/standard: X=化全",
+                ("ㄒㄧㄥ ㄆㄢˊ", "星盤"): "auto-rerank; formal/standard: X=新盤",
+            }
+
+        def fake_decode(pairs, prof, d=None):
+            return [w if d else {"星盤": "新盤", "塔羅": "踏落", "紫炁": "紫氣", "解盤": "解判"}.get(w, w) for w, _ in pairs]
+
+        with mock.patch.object(T, "reading_tables", lambda: (frozenset(), {})):
+            files, manifest, col, *_ = T.build_domain(
+                "astro", cands, call, cdom, {}, x_table, c2dom, fake_decode, base_over, frozenset(), frozenset(), classes,
+                readings=lambda ws: {w: (rd_map[w], False) for w in ws}, sc={2: -4.0},
+                pins=frozenset({"紫炁"}), rerank_probe=fake_probe,
+            )
+        self.assertEqual(col, {})
+        self.assertIn(("ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權"), seen_pools[0])
+        self.assertNotIn("化權", files["astro-add.tsv"])
+        self.assertNotIn("化權", files["astro-boost.tsv"])
+        prot_lines = [l for l in files["astro-protect.tsv"].splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(prot_lines), 3)
+        # Pin note takes precedence over auto-rerank note for 紫炁 (no duplicate row)
+        self.assertIn("紫炁\tㄗˇ ㄑㄧˋ\tpin; X=紫氣", prot_lines)
+        self.assertIn("化權\tㄏㄨㄚˋ ㄑㄩㄢˊ\tauto-rerank-ctx; chat/standard: X=化全", prot_lines)
+        self.assertIn("星盤\tㄒㄧㄥ ㄆㄢˊ\tauto-rerank; formal/standard: X=新盤", prot_lines)
+        self.assertEqual((manifest["protect_rows"], manifest["protect_pin_rows"], manifest["protect_auto_rows"]), (3, 1, 2))
+        # Determinism: identical call produces byte-identical astro-protect.tsv
+        with mock.patch.object(T, "reading_tables", lambda: (frozenset(), {})):
+            files2, *_ = T.build_domain(
+                "astro", cands, call, cdom, {}, x_table, c2dom, fake_decode, base_over, frozenset(), frozenset(), classes,
+                readings=lambda ws: {w: (rd_map[w], False) for w in ws}, sc={2: -4.0},
+                pins=frozenset({"紫炁"}), rerank_probe=fake_probe,
+            )
+        self.assertEqual(files, files2)
+
+    def test_astro_refuses_legal_names_and_non_auto_protect_packs_refuse_protect_sentences(self):
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.tsv")
+            put(cand, "星盤\twiki\n")
+            with self.assertRaises(SystemExit) as e:
+                with mock.patch.object(sys, "argv", ["p", "--pack", "astro", "--cand", cand, "--legal-names", cand, "--emit-candidates", "--work", d]):
+                    T.main()
+            self.assertIn("--legal-names", str(e.exception))
+            for tag in ("medical", "legal", "meme", "beauty"):
+                with self.assertRaises(SystemExit) as e:
+                    with mock.patch.object(sys, "argv", ["p", "--pack", tag, "--cand", cand, "--protect-sentences", cand, "--emit-candidates", "--work", d]):
+                        T.main()
+                self.assertIn("--protect-sentences", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

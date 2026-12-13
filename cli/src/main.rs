@@ -1,6 +1,6 @@
 use cli::common::{dev_rows, dev_rows_raw, fmt_load_error, format_rowstats, levenshtein, load_accept, load_forms, load_forms_v2, load_lenient, read_rows, read_rows_raw, root, three_field_rows};
 use core::colloquial::{self, Colloquial};
-use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_detailed, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
+use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_detailed, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
 use core::eval::*;
 use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
@@ -162,7 +162,7 @@ fn load_judge(accept: Option<&str>, raw: Option<&[String]>) -> Result<JudgeV2, S
     Ok(JudgeV2 { forms, accept, tag: format!("+jv2:{a}:{b}:{c}") })
 }
 
-/// `--packs acg|quotes|it|meme|beauty|medical|legal` or a comma list of them: sets the pack bits; anything else is refused.
+/// `--packs acg|quotes|it|meme|beauty|medical|legal|astro` or a comma list of them: sets the pack bits; anything else is refused.
 fn pack_flag(v: &str) -> Result<u32, String> {
     v.split(',').try_fold(0, |bits, name| match name {
         "acg" => Ok(bits | PACK_ACG),
@@ -172,21 +172,23 @@ fn pack_flag(v: &str) -> Result<u32, String> {
         "beauty" => Ok(bits | PACK_BEAUTY),
         "medical" => Ok(bits | PACK_MEDICAL),
         "legal" => Ok(bits | PACK_LEGAL),
-        _ => Err("--packs takes acg, quotes, it, meme, beauty, medical, legal or a comma list of them".to_string()),
+        "astro" => Ok(bits | PACK_ASTRO),
+        _ => Err("--packs takes acg, quotes, it, meme, beauty, medical, legal, astro or a comma list of them".to_string()),
     })
 }
 
-/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty`, `+medical`, `+legal` in that order; nothing with no pack (the existing golden lines are untouched).
+/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty`, `+medical`, `+legal`, `+astro` in that order; nothing with no pack (the existing golden lines are untouched).
 fn pack_tag(packs: u32) -> String {
     format!(
-        "{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}",
         if packs & PACK_ACG != 0 { "+acg" } else { "" },
         if packs & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs & PACK_IT != 0 { "+it" } else { "" },
         if packs & PACK_MEME != 0 { "+meme" } else { "" },
         if packs & PACK_BEAUTY != 0 { "+beauty" } else { "" },
         if packs & PACK_MEDICAL != 0 { "+medical" } else { "" },
-        if packs & PACK_LEGAL != 0 { "+legal" } else { "" }
+        if packs & PACK_LEGAL != 0 { "+legal" } else { "" },
+        if packs & PACK_ASTRO != 0 { "+astro" } else { "" }
     )
 }
 
@@ -2856,8 +2858,8 @@ mod tests {
         assert_eq!(pack_flag("it"), Ok(PACK_IT));
         assert_eq!(pack_flag("meme"), Ok(PACK_MEME));
         assert_eq!(pack_flag("beauty"), Ok(PACK_BEAUTY));
-        assert_eq!((pack_flag("medical"), pack_flag("legal")), (Ok(PACK_MEDICAL), Ok(PACK_LEGAL)));
-        assert_eq!(pack_flag("acg,it,meme,beauty,medical,legal"), Ok(127 - PACK_QUOTES));
+        assert_eq!((pack_flag("medical"), pack_flag("legal"), pack_flag("astro")), (Ok(PACK_MEDICAL), Ok(PACK_LEGAL), Ok(PACK_ASTRO)));
+        assert_eq!(pack_flag("acg,it,meme,beauty,medical,legal,astro"), Ok(255 - PACK_QUOTES));
         assert_eq!(pack_flag("acg,it,meme,beauty"), Ok(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY));
         assert_eq!(pack_flag("acg,it"), Ok(PACK_ACG | PACK_IT));
         assert_eq!(pack_flag("it,quotes,acg"), Ok(PACK_ACG | PACK_QUOTES | PACK_IT));
@@ -2865,8 +2867,8 @@ mod tests {
         assert_eq!((pack_tag(0), pack_tag(PACK_QUOTES), pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT)), (String::new(), "+quotes".to_string(), "+acg+quotes+it".to_string()));
         assert_eq!(pack_tag(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+it+meme+beauty");
         assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+quotes+it+meme+beauty");
-        assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL), "+acg+quotes+it+meme+beauty+medical+legal");
-        assert_eq!((pack_tag(PACK_MEDICAL), pack_tag(PACK_LEGAL)), ("+medical".to_string(), "+legal".to_string()));
+        assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO), "+acg+quotes+it+meme+beauty+medical+legal+astro");
+        assert_eq!((pack_tag(PACK_MEDICAL), pack_tag(PACK_LEGAL), pack_tag(PACK_ASTRO)), ("+medical".to_string(), "+legal".to_string(), "+astro".to_string()));
         let dir = std::env::temp_dir().join(format!("shanjie-packs-flag-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("acg-add.tsv"), "").unwrap();
@@ -2884,6 +2886,8 @@ mod tests {
         assert!(e.contains("--packs medical") && e.contains("medical-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
         let e = packs_dir_checked(PACK_LEGAL, d()).unwrap_err();
         assert!(e.contains("--packs legal") && e.contains("legal-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
+        let e = packs_dir_checked(PACK_ASTRO, d()).unwrap_err();
+        assert!(e.contains("--packs astro") && e.contains("astro-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -136,9 +136,10 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 #define SHANJIE_PACK_BEAUTY 16u // bit4: the beauty and skincare pack, docs/spec/lexicon-and-packs.md §4.1, §8
 #define SHANJIE_PACK_MEDICAL 32u // bit5: the medical and drug-name pack, docs/spec/lexicon-and-packs.md §4.1
 #define SHANJIE_PACK_LEGAL 64u   // bit6: the law and regulation pack, docs/spec/lexicon-and-packs.md §4.1
+#define SHANJIE_PACK_ASTRO 128u  // bit7: the astrology and divination pack, docs/spec/lexicon-and-packs.md §4.1, §12
 // acg-pack (docs/spec/lexicon-and-packs.md §4.1, §4.2): word packs. packs is a bit mask (SHANJIE_PACK_ACG = ACG, packs_dir/acg-add.tsv;
-//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; SHANJIE_PACK_MEDICAL = medical, packs_dir/medical-add.tsv; SHANJIE_PACK_LEGAL = legal, packs_dir/legal-add.tsv; the files are read
-//   in that order (ACG, quotes, IT, meme, beauty, medical, legal), the bits combine; a pack's optional <pack>-protect.tsv is read with it, only when that pack's -add.tsv is there, docs/spec/lexicon-and-packs.md §2.12, and a broken one makes new_packs return 3);
+//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; SHANJIE_PACK_MEDICAL = medical, packs_dir/medical-add.tsv; SHANJIE_PACK_LEGAL = legal, packs_dir/legal-add.tsv; SHANJIE_PACK_ASTRO = astrology and divination, packs_dir/astro-add.tsv; the files are read
+//   in that order (ACG, quotes, IT, meme, beauty, medical, legal, astro), the bits combine; a pack's optional <pack>-protect.tsv is read with it, only when that pack's -add.tsv is there, docs/spec/lexicon-and-packs.md §2.12, and a broken one makes new_packs return 3);
 //   the rows are a layer over the always-on lexicon (docs/spec/lexicon-and-packs.md §1.5), made when the engine is created, so the set
 //   is fixed for the engine's life: the shell turns a pack on or off by creating another engine (shanjie_engine_new_shared below builds
 //   one from the first one's loaded parts and its always-on lexicon: only the layer is built), like a layout
@@ -147,9 +148,9 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 //   A pack may also have a word-boost table, packs_dir/<pack>-boost.tsv (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §4.4): read
 //   at engine creation only when the pack is loaded (its bit in the mask and its -add.tsv present), merged with data_dir/word-boost.tsv; a missing table contributes nothing, a table
 //   that breaks a rule of word-boost.tsv (or is a pack table with a layer other than base, or repeats a (reading, word) of another table) is 3.
-//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
+//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
 //   be read or parsed. The anime pack's words keep the pack file's score (not capped) and are unknown to the LM when decoding (pack-oov);
-//   the quote pack's, the IT+AI pack's, the meme pack's, the beauty pack's, the medical pack's and the legal pack's words are capped at their corpus frequency like the overlay.
+//   the quote pack's, the IT+AI pack's, the meme pack's, the beauty pack's, the medical pack's, the legal pack's and the astrology pack's words are capped at their corpus frequency like the overlay.
 int32_t shanjie_engine_new_packs(const char *data_dir, uint32_t layout, const char *packs_dir, uint32_t packs, ShanjieEngine **out);
 void    shanjie_engine_free(ShanjieEngine *engine);
 int32_t shanjie_engine_key(ShanjieEngine *engine, ShanjieKey key, ShanjieOutput **out);

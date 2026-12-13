@@ -4540,17 +4540,17 @@ mod tests {
         assert!(call(sh, 0, ptr::null(), 1) == (1, ptr::null_mut()), "packs_dir NULL with a mask");
         assert!(unsafe { shanjie_engine_new_shared(sh, 0, pk.as_ptr(), 1, ptr::null_mut()) } == 1, "out NULL");
         assert!(call(sh, 4, pk.as_ptr(), 1) == (2, ptr::null_mut()), "layout 4");
-        assert!(call(sh, 0, pk.as_ptr(), 128) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the legal pack's 64)");
-        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 128) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
+        assert!(call(sh, 0, pk.as_ptr(), 256) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the astro pack's 128)");
+        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 256) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
         let bad_utf8 = CString::new(vec![0xffu8, 0xfe]).unwrap();
         assert!(call(sh, 0, bad_utf8.as_ptr(), 1) == (2, ptr::null_mut()), "packs_dir not UTF-8");
         // Mask 0 ignores packs_dir, even NULL.
         let (rc, e0) = call(sh, 0, ptr::null(), 0);
         assert!(rc == 0 && !e0.is_null() && types_nihao(e0), "mask 0, no packs_dir");
         unsafe { shanjie_engine_free(e0) };
-        // The medical and legal bits (32, 64) are known: with no file of theirs in the packs folder the engine is built and types.
-        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64);
-        assert!(rc == 0 && types_nihao(e2), "the medical and legal bits are accepted");
+        // The medical, legal and astro bits (32, 64, 128) are known: with no file of theirs in the packs folder the engine is built and types.
+        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64 | 128);
+        assert!(rc == 0 && types_nihao(e2), "the medical, legal and astro bits are accepted");
         unsafe { shanjie_engine_free(e2) };
         // A pack file that exists but is broken is 3; a missing one contributes nothing.
         let bad_packs = std::env::temp_dir().join(format!("shanjie-ffi-share-{}-badpack", std::process::id()));

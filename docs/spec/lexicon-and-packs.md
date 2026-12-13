@@ -358,13 +358,14 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 | 美妝與保養詞 | 16（`SHANJIE_PACK_BEAUTY`／`PACK_BEAUTY`） | `beauty-add.tsv` | `beauty` |
 | 醫學與藥品詞 | 32（`SHANJIE_PACK_MEDICAL`／`PACK_MEDICAL`） | `medical-add.tsv` | `medical` |
 | 法律與法規詞 | 64（`SHANJIE_PACK_LEGAL`／`PACK_LEGAL`） | `legal-add.tsv` | `legal` |
+| 命理與占星詞 | 128（`SHANJIE_PACK_ASTRO`／`PACK_ASTRO`） | `astro-add.tsv` | `astro` |
 
 - `shanjie_engine_new_packs(data_dir, layout, packs_dir, packs, out)`：`packs` 是位元遮罩，遮罩 0 忽略 `packs_dir`（可為 NULL），等於 `shanjie_engine_new`。回傳碼：1 = `packs_dir` 是 NULL 而遮罩非 0（或其他空指標）、2 = 遮罩有未知的位元或路徑不是 UTF-8、3 = 詞包檔存在卻讀不了或解析失敗（也包括基底、疊加層、名單層、變調層載入失敗）。
 - 詞包列是疊在共用主詞庫上的一層（§1.5），在引擎建立時決定，所以一個引擎的詞包組合是固定的；殼在背景建另一個引擎（現行引擎繼續處理按鍵；新引擎沿用它已載入的模型、表與主詞庫，只建新的一層，`docs/spec/macos-shell.md` §2.1、`docs/spec/c-abi.md` §5.4），建好、組字區空了才換掉舊的。遮罩內缺檔的詞包什麼都不貢獻。
 - 關掉的詞包不讀檔（含它的加分表 `<詞包>-boost.tsv`）：選字結果、候選清單與預測和沒有那個詞包檔的引擎逐位元組相同。
-- 遮罩有 128 以上的位元回 2；遮罩 0–31 的行為與沒有醫學、法律兩個位元之前相同。Windows 常駐程序與 iOS 殼只傳 0–31 的遮罩，不受影響。醫學與法律位元的 App 開關與打包見 §4.2、§4.4。
-- 評測 CLI：`--packs acg|quotes|it|meme|beauty|medical|legal` 或逗號串列，`--packs-dir DIR`（預設 `data/packs`）。要求的詞包檔不存在時 CLI 報錯並印路徑（引擎不報錯，這是 CLI 與引擎的差別）；單用 `--packs-dir` 沒有 `--packs` 是錯誤；兩個檢查都在讀模型之前。摘要行在載入詞包時依序多 `+acg`、`+quotes`、`+it`、`+meme`、`+beauty`、`+medical`、`+legal` 標記，沒有詞包時一字不變；載入了詞包加分表時，加分表標記 `+pb:<詞包>:<sha8>` 接在 `+wb…` 之後（`docs/spec/decoder.md` §4.8）。`PACKS=acg,it,meme,beauty`（`PACKS_DIR` 預設 `data/packs`）讓 `core/tests/engine_predict.rs` 的延遲測試載入出貨的遮罩，並斷言詞庫列數等於基底加所列詞包。
-- 驗證：`core/tests/engine_pack.rs`（`the_pack_switch_changes_the_result_and_off_is_identical_to_no_pack_file`、`the_it_pack_has_its_own_bit_and_file`、`the_meme_pack_has_its_own_bit_and_file`、`an_unknown_pack_bit_is_refused`、`the_medical_and_legal_packs_have_their_own_bits_and_files`、`the_quote_bit_reads_quotes_add_tsv_only`、`the_names_layer_is_capped_on_the_engine_path`、`an_anime_pack_word_keeps_its_score_on_the_engine_path`）；`cli/tests/golden.rs` 的 `packs_options_fail_loudly`、`unreadable_pack_file_names_the_path_and_kind`、`unparsable_pack_is_a_parse_error`。
+- 遮罩有 256 以上的位元回 2；遮罩 0–127 的行為與沒有命理與占星位元之前相同。醫學、法律位元的 App 開關與打包見 §4.2、§4.4（命理與占星詞包的殼層開關與打包尚未接上，目前僅核心、C ABI 與 CLI 支援）。
+- 評測 CLI：`--packs acg|quotes|it|meme|beauty|medical|legal|astro` 或逗號串列，`--packs-dir DIR`（預設 `data/packs`）。要求的詞包檔不存在時 CLI 報錯並印路徑（引擎不報錯，這是 CLI 與引擎的差別）；單用 `--packs-dir` 沒有 `--packs` 是錯誤；兩個檢查都在讀模型之前。摘要行在載入詞包時依序多 `+acg`、`+quotes`、`+it`、`+meme`、`+beauty`、`+medical`、`+legal`、`+astro` 標記，沒有詞包時一字不變；載入了詞包加分表時，加分表標記 `+pb:<詞包>:<sha8>` 接在 `+wb…` 之後（`docs/spec/decoder.md` §4.8）。`PACKS=acg,it,meme,beauty`（`PACKS_DIR` 預設 `data/packs`）讓 `core/tests/engine_predict.rs` 的延遲測試載入出貨的遮罩，並斷言詞庫列數等於基底加所列詞包。
+- 驗證：`core/tests/engine_pack.rs`（`the_pack_switch_changes_the_result_and_off_is_identical_to_no_pack_file`、`the_it_pack_has_its_own_bit_and_file`、`the_meme_pack_has_its_own_bit_and_file`、`an_unknown_pack_bit_is_refused`、`the_medical_and_legal_packs_have_their_own_bits_and_files`、`the_astro_pack_has_its_own_bit_and_file`、`the_quote_bit_reads_quotes_add_tsv_only`、`the_names_layer_is_capped_on_the_engine_path`、`an_anime_pack_word_keeps_its_score_on_the_engine_path`）；`cli/tests/golden.rs` 的 `packs_options_fail_loudly`、`unreadable_pack_file_names_the_path_and_kind`、`unparsable_pack_is_a_parse_error`。
 
 ### 4.2 App 的開關與預設
 
@@ -408,7 +409,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 各詞包的建置工具共用 `tools/build_acg_pack.py` 與 `tools/build_overlay.py` 的函式（`import`），不各寫一份：
 
 - **字串**：只收 2–10 個漢字（`HAN`）；含英文、數字、符號的不收；數量列在報告。
-- **去重**：詞包的字串不得出現在基底、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`（`lexicon_words()`）任何讀音下；資訊與經典台詞詞包另外不得出現在先建的詞包（動漫；經典台詞也含資訊）；迷因、美妝、醫學、法律詞包另外不得出現在「其他詞包」的詞裡，這個組合逐包寫死在 `tools/build_meme_pack.py` 的 `OTHER_PACKS`（迷因＝動漫、經典台詞、資訊、美妝；美妝＝動漫、經典台詞、資訊、迷因；醫學＝動漫、經典台詞、資訊、迷因、美妝；法律＝再加醫學），不讀 `data/packs` 裡的萬用字元，所以預設關的詞包的檔存不存在，不改預設開的詞包的輸出。醫學與法律詞包對基底與 `overlay-add.tsv` 已有的字串不收成列，改走詞包加分表（§10.2 第 5 點）。原因：封頂依字串封頂所有讀音，收進來會改到既有詞的分數；同一個（讀音, 詞）重複還會讓核心載入失敗。
+- **去重**：詞包的字串不得出現在基底、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`（`lexicon_words()`）任何讀音下；資訊與經典台詞詞包另外不得出現在先建的詞包（動漫；經典台詞也含資訊）；迷因、美妝、醫學、法律、命理與占星詞包另外不得出現在「其他詞包」的詞裡，這個組合逐包寫死在 `tools/build_meme_pack.py` 的 `OTHER_PACKS`（迷因＝動漫、經典台詞、資訊、美妝；美妝＝動漫、經典台詞、資訊、迷因；醫學＝動漫、經典台詞、資訊、迷因、美妝；法律＝再加醫學；命理與占星＝再加法律；唯有命理與占星詞包在 `allow_pin_dup` 下允許手寫指定詞 `pin` 與他包共存，同開時依 §1.1 由讀檔在前的詞包生效），不讀 `data/packs` 裡的萬用字元，所以預設關的詞包的檔存不存在，不改預設開的詞包的輸出。醫學、法律與命理占星詞包對基底與 `overlay-add.tsv` 已有的字串不收成列，改走詞包加分表（§10.2 第 5 點）。原因：封頂依字串封頂所有讀音，收進來會改到既有詞的分數；同一個（讀音, 詞）重複還會讓核心載入失敗。
 - **讀音**：`tools/readings.py`（規則依序：`reading_overrides.tsv` 的人工確認 → 「一」「不」打本調 → 多字詞取萌典第一讀音（必須是詞庫裡這個詞的讀音之一）→ 單字取小麥破音字表的主要讀音 → 詞庫只有一個讀音或第一名明顯較高（差 ≥ 0.5）取第一名 → 其他取詞庫第一名並標 `CHECK`；萌典只用來選讀音，不散布內容）。讀不出的（`UNREADABLE`）丟掉，`CHECK` 的保留並記在 sources 檔與報告。環境變數 `SHANJIE_MOEDICT`、`SHANJIE_HETERO` 指向萌典與小麥破音字表；沒設時需要它們的測試跳過並印 NOTE。
 - **分數與變調列**：同字數的 `length_scores`（資訊詞包另加 3，動漫詞包另有分級，見各節）；含「一」「不」的詞照 `overlay_rows` 附變調列；同讀音的詞包列依 `ordered` 的先後各減 k × `TIE`（1e-6），因為解碼器遇到同分時的先後與檔案順序無關，要讓排序成立只能靠分數。
 - **同音衝突**（`detect_collisions`）：對每個詞包詞 w 的每個讀音（含變調列的讀音），聊天與書面各解碼兩次（不開／開這個詞包），只在**開了之後第一名有改變**時才算：
@@ -582,7 +583,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - 公開的地方只寫代號，網站、通路、媒體的名稱與網域不進 repo；`beauty-sources.tsv` 的來源欄只記類別代號，沒有一列能對到單一網站。品牌的中文名是詞，照 §8.2 的規則收不收。
 - 所有來源只取字串；收不收只看 §8.2 的規則（論壇 A 的用量、現在打不對、讓不讓第一名）。
 - 詞包檔是 CC0（名稱清單與用量判定）；沒有 CC BY-SA 的來源，所以署名檔不列它。
-- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§12）。
+- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§13）。
 
 ### 8.2 建置規則
 
@@ -638,7 +639,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - **現在就打得對的詞也收**：聊天與書面的第一名都已經是這個詞的，照樣收成詞條。詞包只加詞條，不壓制任何字串：關掉詞包時，逐字拼得出來的詞照樣由較短的詞條組出來。
 - 候選來自六類來源，`meme-sources.tsv` 的來源欄記代號：`mined`（從語料挖出）、`fandom`（Fandom 的迷因 Wiki 頁面標題）、`pttpedia`（Fandom 上 PTT 鄉民百科的分類標題）、`muse`（模型建議）、`discord`（社群的公開用語）、`siteA`（迷因網站 A：沒有開放授權的迷因詞條網站，只當候選字串，不取定義）；審定清單的指定詞另記來源代號 `pin`（§9.2）。
 - 詞包檔以 CC BY-SA 4.0 散布：標題來自 Fandom 上的迷因 Wiki 與 PTT 鄉民百科（CC BY-SA 3.0，依「或更新版本」改用 4.0）與中文維基（CC BY-SA 4.0），App 的署名檔 `LICENSES/CC-BY-SA-4.0-attribution.txt` 有 `packs/meme-add.tsv` 一段，`LICENSES/data.md` 有一列（審定清單是建置輸入，列在同一列）。沒有開放授權的來源（迷因網站 A、模型建議）只當候選字串，公開處只寫代號與類型；論壇只寫「論壇 A」。
-- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§12）；`meme.json` 的 `candidate_files` 只記候選檔的檔名與雜湊，`allow` 記清單的檔名、SHA-256、筆數與各類別收進的詞數。
+- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§13）；`meme.json` 的 `candidate_files` 只記候選檔的檔名與雜湊，`allow` 記清單的檔名、SHA-256、筆數與各類別收進的詞數。
 
 ### 9.2 建置規則
 
@@ -704,7 +705,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 | `manual` | `data/packs/medical-manual.tsv` | CC0 | 候選；第四欄 `pin` 是指定詞 |
 
 - 公開的地方論壇只寫「論壇 A」與類型，不寫討論區名稱；模型的名稱不寫，來源欄只記 `model`。只收詞（字串）與讀音，不收定義、說明或內文。
-- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§12）。
+- 挖詞、計數、分類的腳本與候選檔不隨 repo 散布（§13）。
 
 ### 10.2 建置規則
 
@@ -752,7 +753,19 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - **剔除清單**：`legal-exclude.tsv` 只收人工審標成片段與大陸寫法的字串（現在 1,057 個片段、11 個大陸寫法）。分類審查標成其他類別（一般詞組、人名等）的字串不進剔除清單，和其他候選一樣照用量門檻、讓不讓第一名與衝突偵測決定收不收；`medical-exclude.tsv` 另收的一般詞組、人名等類別不適用於法律詞包，重建時不照醫學詞包補剔。
 - 候選的長度是 2–10 個漢字；條文子字串的計次與包含關係的去除、法律專屬度的剔除在候選檔之前做，不在工具裡。
 
-## 12. 已知限制
+## 12. 命理與占星詞包
+
+`data/packs/astro-add.tsv`、`astro-boost.tsv`、`astro-protect.tsv`、`astro-sources.tsv`、`astro.json`；`python3 tools/build_meme_pack.py --pack astro`。詞包預設關（位元 128，`PACK_ASTRO`／`SHANJIE_PACK_ASTRO`）。建置規則照 §10.2，把領域樹換成命理與占星領域討論區、`medical` 換成 `astro`；差別與新增機制：
+
+- **來源代號**：`wiki`（中文維基 2026-10-01 離線 SQL dump 中國占星、二十八宿、紫微斗數、八字、易經、六十四卦、風水、奇門遁甲、西洋占星、塔羅牌、生命靈數、人類圖、盧恩字母等 33 個根分類與重新導向標題，排除人物／傳記／宗教儀軌／神明／廟宇子分類，CC BY-SA 4.0）、`A`（論壇 A 的 16 個命理與占星專業討論區，經鄰字多樣性與領域專屬度 `dom >= 5` 且 `dom/all >= 0.30` 篩出，只取字串與計數，不含原文）、`manual`（`data/packs/astro-manual.tsv`，CC0，公有領域古籍與現代占卜手寫詞表，第四欄支援 `pin` 指定詞與 `cand` 候選詞）。
+- **用量門檻第 3 條**（維基次數 ≥ 50）只對來源含 `wiki` 的字串（`DOMAIN["astro"]["wiki_src"]`）；大陸寫法的例外來源是 `manual`。拒絕 `--legal-names`。
+- **其他詞包與 `pin` 跨詞包共存**：`OTHER_PACKS["astro"]` 為動漫、經典台詞、資訊、迷因、美妝、醫學、法律；`astro-boost.tsv` 跳過 `word-boost.tsv`、`medical-boost.tsv` 與 `legal-boost.tsv` 已有的（讀音, 詞）。一般候選維持與其他詞包嚴格互斥；當 `DOMAIN["astro"]["allow_pin_dup"]` 為真且詞在 `astro-manual.tsv` 標記為 `pin`（非 `cand`，如 `凱龍`、`殺破狼`、`莉莉絲`）時，允許於 `prepare_domain` 略過 `dedupe_packs`（筆數記進 `astro.json` 的 `stages.pin_pack_dup`），使單開命理詞包、關閉動漫詞包時仍可打出該詞，兩包同開時依 §1.1 由讀檔在前的詞包靜默生效、零載入失敗。衝突偵測同樣跑兩組：`acg,it,meme,beauty,medical,legal` 與預設詞包 `acg,it,meme,beauty`（`decode_alt`），兩組「開」皆再加 `astro`。
+- **會意重排自動保護（`auto_protect` → `astro-protect.tsv`）**：建置支援選用旗標 `--protect-sentences FILE`（僅限 `auto_protect` 領域詞包，對應 `eval/dev/astro/sentences.txt`）。在 `(c)` 迴圈收斂出最終 `order` 與 `boost` 後，收集完整領域候選保護池 `protect_pool`＝最終 `order`（非 `cand`）之（讀音, 詞）∪ 最終 `boost` 之（讀音, 詞）∪ 通過領域門檻或 `pin` 且未剔除之 `base_over` 詞的詞庫讀音對（不含 `cand`，涵蓋 `overlay-add.tsv` 既有但易遭會意改壞的詞如 `化權`、`化科`、`偏印`、`偏財`、`空亡`）。以最終 `astro-add.tsv`＋`astro-boost.tsv`（空保護表）配出貨 `bigram.sjlm`、`tinylm.sjtl` 與 `colloquial.sjlm`（`--packs acg,it,meme,beauty,astro`）逐項比對 n-gram 與 `standard`/`aggressive` 重排（聊天帶常談＋書面），凡 n-gram 命中而重排換字者（含單詞與 `--protect-sentences` 語境句音節區間）皆自動納入保護，與 `pin` 列取聯集（同鍵以 `pin` 備註優先）寫入 `astro-protect.tsv`；`astro.json` 另記 `protect_rows`、`protect_pin_rows`、`protect_auto_rows` 與 `protect_sentences`（檔名、SHA-256、列數）。
+- **類別與檢查集**：四個大類為 `東方術數`（含紫微斗數、八字、易經風水、星宿七政）、`西洋占星`（含星盤宮位、行星相位）、`塔羅占卜`（含塔羅牌、現代占卜）、`口語`（含實務用語），任一類為 0 或總詞數 `< 100` 即停。抽樣種子 `20261213`；`EXAMPLES["astro"]` 為 `紫炁`、`羅喉`、`計都`、`軫宿`、`斗宿`（出貨設定聊天 5/5 命中；書面 4/5 第一名、5/5 `oracle@64`，其中 `紫炁` 屬 `overlay-add.tsv` 既有詞走加分表 `WORD_BOOST = 2.0`，在書面 `β = 0.75` 下居 `紫氣` 之後第二名，與醫學詞包加分表行為一致）；雙寫法異體（`羅睺`、`七煞`、`大阿爾克納`、`小阿爾克納`、`馬雅曆`）以 `cand` 保留於候選窗中。`words-all.txt`（不含 `cand`，2,068 列）於聊天與書面 `oracle@64` 皆為 100%（2,068/2,068），`add` 列聊天 top-1 95.33%（1,920/2,014）、3 字以上詞聊天 99.93%（1,446/1,447）與書面 99.65%（1,442/1,447）；567 個 2 字詞中與 `bigram.sjlm` 高頻日常雙字詞同音者（聊天 93 個、書面 190 個）維持 `BONUS = 3.0` 退居候選窗，確保公開 18 格 0 改壞。
+- **讀音與字形檢核**：943 個破音字路詞彙全數經兩組獨立盲核（不見工具讀音）與教育部《重編國語辭典修訂本》確認，寫入 `data/packs/astro-readings.tsv`（954 列，覆寫工具 137 筆，`reading-check.tsv` 0 筆 `pending`）。`astro-add.tsv` 與 `astro-boost.tsv` 全體 823 個不重複漢字經 macOS CoreText 字體回退鏈檢核為 0 個缺失字形（0 豆腐方框）。
+- **目前規模**：2,016 詞（2,050 列；東方術數 1,562、口語 281、塔羅占卜 160、西洋占星 66；來源 `A` 1,938、`wiki` 195、`manual` 135），加分表 54 列，保護表 207 列（`pin` 19 列＋自動保護 188 列），剔除清單 `astro-exclude.tsv` 15,011 筆，同音衝突處置 `astro-collisions.tsv` 12 筆（`unresolved_collision_readings` 為 0）。
+
+## 13. 已知限制
 
 - 重建 `build_acg_pack.py`、`build_it_pack.py`、`build_quote_pack.py` 的輸出時，這三支不讀 `meme-add.tsv`：迷因詞包建置時已對它們現在的輸出去重，所以現在的檔沒有交集，但重建之後可能出現同一個詞串在兩個檔裡：同一個（讀音, 詞）重複時，核心載入照 §1.1 留讀檔在前的詞包的列，迷因那一列在兩包同開時不生效；詞串相同、讀音不同時兩列都留，封頂的旗標照 §1.4 依詞合併，要另外檢查。兩種情況都要另外處理和迷因詞包的去重。
 

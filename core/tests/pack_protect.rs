@@ -28,7 +28,7 @@ fn packs(tag: &str, medical: &[(&str, &[u8])]) -> Dir {
     let d = std::env::temp_dir().join(format!("shanjie-pack-protect-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    for (_, f) in PACK_FILES.iter().filter(|(b, _)| b & (PACK_MEDICAL | PACK_LEGAL) == 0) {
+    for (_, f) in PACK_FILES.iter().filter(|(b, _)| b & (PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO) == 0) {
         let from = root().join("data/packs").join(f);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&from, d.join(f)).unwrap();
@@ -197,4 +197,16 @@ fn the_engine_keeps_the_protected_pack_word_and_share_follows_its_own_mask() {
             "{profile:?}: shared, built without the medical bit, equals the engine without it"
         );
     }
+}
+
+/// docs/spec/lexicon-and-packs.md §2.12, §12: `PACK_ASTRO` loads `astro-protect.tsv` only while bit 7 is set
+/// and `astro-add.tsv` is present, and protects both pack words and base/overlay words listed in it.
+#[test]
+fn the_astro_pack_protect_table_loads_only_with_pack_astro() {
+    let d = packs("astro-on", &[("astro-add.tsv", HOMOPHONE_ROW.as_bytes()), ("astro-protect.tsv", HOMOPHONE_PROTECT.as_bytes())]);
+    let (lex_on, _) = load_lexicon_packs(&lexicon_dir(), Some((&d.0, PACK_ASTRO))).unwrap();
+    let (lex_off, _) = load_lexicon_packs(&lexicon_dir(), Some((&d.0, DEFAULT))).unwrap();
+    let syl = vec!["ㄅㄧㄢˋ".to_string(), "ㄌㄧˋ".to_string(), "ㄉㄧㄢˋ".to_string()];
+    assert_eq!(manual_mask(&syl, &["弁利電", "便利店"], lex_on.manual()), [false, true], "astro-protect.tsv masks with PACK_ASTRO");
+    assert_eq!(manual_mask(&syl, &["弁利電", "便利店"], lex_off.manual()), [false, false], "astro-protect.tsv unread without PACK_ASTRO");
 }
