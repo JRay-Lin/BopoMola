@@ -299,12 +299,51 @@ final class ShellTests: XCTestCase {
         let c = Controller(makeShell())
         c.session.activate()
         c.type("su3")
-        XCTAssertFalse(c.press(Keys.keypad0))
+        let f1 = UInt16(kVK_F1)
+        XCTAssertFalse(c.press(f1))
         XCTAssertEqual(c.client.text, "你")
         XCTAssertEqual(c.client.marked, "")
         let calls = c.client.calls
-        XCTAssertFalse(c.press(Keys.keypad0), "empty composition: pass through")
+        XCTAssertFalse(c.press(f1), "empty composition: pass through")
         XCTAssertEqual(c.client.calls, calls)
+    }
+
+    func testNumpadEmptyComposingCandidateAndUnfinished() {
+        let c = Controller(makeShell())
+        c.session.activate()
+        let kp1 = UInt16(kVK_ANSI_Keypad1)
+        let kp2 = UInt16(kVK_ANSI_Keypad2)
+        let kp3 = UInt16(kVK_ANSI_Keypad3)
+        // Empty composition passes through.
+        XCTAssertFalse(c.press(kp1))
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertEqual(c.client.marked, "")
+        // Composing: keypad digits stay inside the underline in exact order.
+        c.type("hk4g4")
+        XCTAssertEqual(c.client.marked, "測試")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertTrue(c.press(kp3))
+        XCTAssertEqual(c.client.marked, "測試123")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "測試123")
+        XCTAssertEqual(c.client.marked, "")
+        // Candidate window open: keypad 2 picks candidate #2.
+        c.type("g4")
+        XCTAssertTrue(c.press(UInt16(kVK_DownArrow)))
+        XCTAssertTrue(c.panel.visible && c.panel.items.count >= 2)
+        let second = c.panel.items[1]
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertFalse(c.panel.visible)
+        XCTAssertEqual(c.client.marked, second)
+        XCTAssertTrue(c.press(Keys.esc))
+        // Unfinished Zhuyin alone: drops unfinished syllable and commits digit.
+        c.type("hk")
+        XCTAssertEqual(c.client.marked, "ㄘㄜ")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertEqual(c.client.text, "測試1231")
     }
 
     func testNilEventAndFlagsChanged() {

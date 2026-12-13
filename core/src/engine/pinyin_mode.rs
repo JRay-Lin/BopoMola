@@ -358,6 +358,7 @@ impl Engine {
     fn pinyin_composing_key(&mut self, st: &mut PinyinState, k: Key) -> (bool, String) {
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
         // While a candidate window is open, keep the key scheme it opened with through the window-closing key (shanjie.h).
         let ms = if st.cands.is_empty() { self.key_scheme == 1 } else { st.cand_ms };
         let eaten = (true, String::new());
@@ -410,6 +411,33 @@ impl Engine {
             self.pinyin_learn_commit(st);
             self.pinyin_done(st);
             return (false, text);
+        }
+        // NUMPAD-1: in ASCII state, unmodified keypad key commits raw letters + char atomically (`handled = true`
+        // so Windows IMM32 never drops a claimed key).
+        if self.ascii && is_keypad && m == 0 {
+            let mut text = Self::pinyin_raw_text(st);
+            text.push(k.ch);
+            self.pinyin_learn_commit(st);
+            self.pinyin_done(st);
+            return (true, text);
+        }
+        // NUMPAD-1: outside ASCII state, unmodified keypad `1`-`9` picks candidate on current page when candidates
+        // exist (or commits best Chinese + literal char when candidate list is empty); other keypad chars commit
+        // best Chinese + literal char atomically.
+        if is_keypad && m == 0 {
+            if ('1'..='9').contains(&k.ch) && !st.cands.is_empty() {
+                let i = st.sel / PAGE_SIZE * PAGE_SIZE + (k.ch as usize - '1' as usize);
+                return self.pinyin_pick(st, i).unwrap_or(eaten);
+            }
+            let p = if self.fw() { super::full_ascii(k.ch) } else { k.ch };
+            let mut text = Self::pinyin_best_text(st);
+            text.push(p);
+            self.pinyin_learn_commit(st);
+            self.pinyin_done(st);
+            return (true, text);
+        }
+        if is_keypad {
+            return eaten;
         }
 
         // Precedence while composing (BOTH key_scheme == 0 and key_scheme == 1):

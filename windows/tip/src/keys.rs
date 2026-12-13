@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub const KIND_CHAR: u32 = 1;
+pub const KIND_KEYPAD: u32 = 16;
 
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_CONTROL: u32 = 2;
@@ -54,6 +55,25 @@ const OEM: [(u32, char); 11] = [
     (0xBE, '.'),  // VK_OEM_PERIOD
 ];
 
+/// Right-hand numeric keypad character keys (`VK_NUMPAD0..9`, `*`, `+`, `-`, `.`, `/`; `NUMPAD-1`).
+const KEYPAD: [(u32, char); 15] = [
+    (0x60, '0'), // VK_NUMPAD0
+    (0x61, '1'), // VK_NUMPAD1
+    (0x62, '2'), // VK_NUMPAD2
+    (0x63, '3'), // VK_NUMPAD3
+    (0x64, '4'), // VK_NUMPAD4
+    (0x65, '5'), // VK_NUMPAD5
+    (0x66, '6'), // VK_NUMPAD6
+    (0x67, '7'), // VK_NUMPAD7
+    (0x68, '8'), // VK_NUMPAD8
+    (0x69, '9'), // VK_NUMPAD9
+    (0x6A, '*'), // VK_MULTIPLY
+    (0x6B, '+'), // VK_ADD
+    (0x6D, '-'), // VK_SUBTRACT
+    (0x6E, '.'), // VK_DECIMAL
+    (0x6F, '/'), // VK_DIVIDE
+];
+
 const VK_PRIOR: u32 = 0x21;
 const VK_NEXT: u32 = 0x22;
 /// `PAGE_UP` and `PAGE_DOWN` of shanjie.h.
@@ -74,6 +94,8 @@ pub fn map_key(vk: u32, m: Mods, page_keys_open: bool) -> Option<Key> {
         (kind, 0)
     } else if (vk == VK_PRIOR || vk == VK_NEXT) && page_keys_open && modifiers == 0 {
         (if vk == VK_PRIOR { KIND_PAGE_UP } else { KIND_PAGE_DOWN }, 0)
+    } else if let Some(&(_, c)) = KEYPAD.iter().find(|(v, _)| *v == vk) {
+        (KIND_KEYPAD, c as u32)
     } else if let Some(&(_, c)) = OEM.iter().find(|(v, _)| *v == vk) {
         (KIND_CHAR, c as u32)
     } else if (0x30..=0x39).contains(&vk) {
@@ -307,6 +329,9 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
     if let Some(&(_, base)) = OEM.iter().find(|(v, _)| *v == vk) {
         return if m.shift { shift_ascii_char(base) } else { Some(base) };
     }
+    if let Some(&(_, c)) = KEYPAD.iter().find(|(v, _)| *v == vk) {
+        return if m.shift { None } else { Some(c) };
+    }
     if vk == 0x20 {
         return Some(' ');
     }
@@ -348,9 +373,25 @@ mod tests {
     #[test]
     fn unlisted_keys_are_not_sent() {
         for window in [false, true] {
-            for vk in [0x10, 0x11, 0x12, 0x14, 0x70, 0x60, 0x6B, 0xE5, 0x00] {
+            for vk in [0x10, 0x11, 0x12, 0x14, 0x70, 0x71, 0x90, 0xE5, 0x00] {
                 assert!(map_key(vk, plain(), window).is_none(), "vk {vk:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn keypad_keys_map_to_kind_keypad_and_pass_through_when_empty() {
+        let cfg = ClientConfig::default();
+        for &(vk, expected) in &KEYPAD {
+            let k = map_key(vk, plain(), false).expect("keypad mapped");
+            assert!(k.kind == KIND_KEYPAD && k.ch == expected as u32 && k.modifiers == 0, "vk {vk:#x}");
+            assert!(!may_eat(&cfg, false, false, k), "empty keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, k), "composing keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, k), "window keypad may be eaten: vk {vk:#x}");
+            let shifted = map_key(vk, Mods { shift: true, ..plain() }, false).expect("shifted keypad");
+            assert!(shifted.kind == KIND_KEYPAD && shifted.modifiers == MOD_SHIFT);
+            assert!(map_key(vk, Mods { alt: true, ..plain() }, false).is_none());
+            assert!(map_key(vk, Mods { win: true, ..plain() }, false).is_none());
         }
     }
 
@@ -787,7 +828,15 @@ mod tests {
             }
         }
 
-        // Non-printable special, navigation, modifier, numpad, and function keys must return None.
+        // Keypad keys (unmodified only; Shift+Numpad acts as navigation on Windows).
+        for &(vk, expected) in &KEYPAD {
+            assert_eq!(passthrough_ascii(vk, plain()), Some(expected), "plain keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, caps), Some(expected), "CapsLock keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, shift), None, "Shift keypad {vk:#x}");
+            assert_eq!(passthrough_ascii(vk, Mods { ctrl: true, ..plain() }), None, "Ctrl keypad {vk:#x}");
+        }
+
+        // Non-printable special, navigation, modifier, and function keys must return None.
         let non_printable = [
             0x0D, // VK_RETURN
             0x1B, // VK_ESCAPE
@@ -798,8 +847,8 @@ mod tests {
             0x24, 0x23, // Home, End
             0x21, 0x22, // PageUp, PageDown
             0x10, 0x11, 0x12, 0x14, // Shift, Ctrl, Alt, CapsLock
-            0x60, 0x6B, // Numpad0, Add
             0x70, 0x7B, // F1, F12
+            0x90, // VK_NUMLOCK
             0xE5, 0x00, // VK_PROCESSKEY, 0
         ];
         for vk in non_printable {

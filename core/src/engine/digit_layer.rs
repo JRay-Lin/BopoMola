@@ -358,7 +358,7 @@ impl Engine {
 
     /// `digit_flush`, or (`by_screen`, docs/spec/english-mixed.md §7.5) the run ends as the screen shows it: the first `m` keys become tokens and the tail
     /// stays the unfinished syllable (`pend`); with no tail that is the same as flushing everything.
-    fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
+    pub(super) fn digit_end(&mut self, by_screen: bool) -> Result<(String, bool), EngineError> {
         self.last_digits = None; // docs/spec/english-mixed.md §7.7: the other reading of a syllable that closed goes with a setting that ends the feature
         let Some(run) = self.drun.take() else { return Ok((String::new(), false)) };
         let m = if by_screen { run.m.min(run.buf.len()) } else { run.buf.len() };
