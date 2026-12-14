@@ -761,7 +761,7 @@ pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
 pub(crate) fn chewing_lists(s: &Settings) -> bool {
     s.key_scheme >= 2
         && (s.punct_layout == 2
-            || (s.punct_layout >= 3 && !matches!(s.layout, 2 | 3)))
+            || (s.punct_layout >= 3 && !matches!(s.layout.min(3), 2 | 3)))
 }
 
 /// Whether any W3-active English engine setter changed (`English`, `EnglishReversalGuard`, `EnglishKeyOrder`, `EnglishOverwrite`, `EnglishRawPreedit`).

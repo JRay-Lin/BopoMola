@@ -3410,4 +3410,16 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
     opt_e.set_ctrl_punct(true).unwrap();
     assert_eq!(opt_e.key(Key::ch('6', MOD_OPTION | MOD_SHIFT)).unwrap().commit, "＾");
     assert_eq!(opt_e.key(Key::ch(',', MOD_CONTROL)).unwrap().commit, "，");
+
+    // Switching key_scheme 0 -> 1 while a candidate window is open preserves latched !ms -> layout 3.
+    let mut latched = flypy();
+    latched.set_key_scheme(0).unwrap();
+    latched.set_punct_layout(3).unwrap();
+    typ(&mut latched, "nihk");
+    latched.set_key_scheme(1).unwrap();
+    assert_eq!(latched.key(shift(',')).unwrap().commit, "你好《");
+    latched.set_key_scheme(0).unwrap();
+    typ(&mut latched, "nihk");
+    latched.set_key_scheme(1).unwrap();
+    assert_eq!(latched.key(plain('`')).unwrap().commit, "你好·");
 }

@@ -7749,7 +7749,7 @@ impl Engine {
             if let Some(c) = self.half_punct_of(ch, MOD_SHIFT, true) {
                 return Some(Cow::Owned(c.to_string()));
             }
-            if self.pinyin_punct_layout() {
+            if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
                 return SHIFT_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
             }
             return self
@@ -7766,7 +7766,7 @@ impl Engine {
                     if let Some(c) = self.half_punct_of(ch, 0, true) {
                         return Some(Cow::Owned(c.to_string()));
                     }
-                    if self.pinyin_punct_layout() {
+                    if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
                         return PLAIN_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
                     }
                     return self

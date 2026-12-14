@@ -184,6 +184,8 @@ fn key_scheme_crossing_2_needs_a_rebuild_and_0_1_does_not() {
     check(engine::affects_rebuild(&zh_0, &zh_3), "PunctLayout 0 <-> 3 under key_scheme=2 on Zhuyin rebuilds");
     check(!engine::affects_rebuild(&two, &zh_3), "PunctLayout 2 <-> 3 under key_scheme=2 on Zhuyin stays in place");
     check(!engine::chewing_lists(&flypy_3) && !engine::chewing_lists(&mac_3), "Flypy/Pinyin or key_scheme=0 with punct=3 never uses Chewing lists");
+    let clamped_pinyin_3 = with_layout(2, 4, 3);
+    check(!engine::chewing_lists(&clamped_pinyin_3), "out-of-range layout clamps to 3 (Pinyin) and never uses Chewing lists");
 }
 
 #[test]
