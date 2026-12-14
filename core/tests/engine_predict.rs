@@ -3574,7 +3574,7 @@ fn the_small_model_reads_the_whole_left_text() {
     assert!(tl.left_len().is_some(), "premise: the shipped model declares a left length");
     let n = plain.iter().map(|w| w.chars().count()).max().unwrap();
     let words: Vec<&str> = plain.iter().map(String::as_str).collect();
-    let ll = tl.ll_shared(&words, &tl.key_for_len(left, n)).unwrap();
+    let ll = tl.ll_pred(&words, &tl.key_for_len(left, n)).expect("the row scratch is free").unwrap();
     let mut want: Vec<(f64, &String)> = ll.iter().zip(&plain).map(|(v, w)| (v / w.chars().count() as f64, w)).collect();
     want.sort_by(|a, b| b.0.total_cmp(&a.0));
     assert_eq!(on, want.into_iter().map(|(_, w)| w.clone()).collect::<Vec<_>>());

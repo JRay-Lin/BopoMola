@@ -2110,9 +2110,11 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             for k in keys {
                 k_idx += 1;
                 let mut o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
-                // With --tinylm the row is the background mode's (docs/spec/prediction.md §3.3 step 8 runs only there): its job is taken, run and
-                // applied at once, and the row it brings is the key's row.
+                // With --tinylm the row is the background mode's (docs/spec/prediction.md §3.3 step 8 runs only there): the key's rerank job is dropped
+                // unapplied, as this dump always left it (so the items are those without --tinylm; dropped, it is no longer pending), then the row's
+                // job is taken, run and applied, and the row it brings is the key's row: the order a row gets once the rerank is done.
                 if pred_tiny_async {
+                    drop(e.take_rerank_job());
                     if let Some(job) = e.take_pred_job() {
                         if let Some(done) = e.apply_pred_job(job.run()).map_err(|_| "engine error on apply_pred_job".to_string())? {
                             (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);

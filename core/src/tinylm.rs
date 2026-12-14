@@ -1961,6 +1961,33 @@ impl Scratch {
     }
 }
 
+/// docs/spec/prediction.md §3.3 step 8: one rerank job counted in its model's `rerank_pending` from the moment it is made until it has run (`release`),
+/// or until it is dropped unrun (replaced, discarded, or a panic unwinding it), so the prediction row gives the rerank the model first.
+pub struct RerankPending {
+    model: std::sync::Arc<TinyLm>,
+    held: std::sync::atomic::AtomicBool,
+}
+
+impl RerankPending {
+    pub fn new(model: &std::sync::Arc<TinyLm>) -> Self {
+        model.rerank_pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self { model: model.clone(), held: std::sync::atomic::AtomicBool::new(true) }
+    }
+
+    /// The job has run: no longer counted. Once; later calls and the drop do nothing.
+    pub fn release(&self) {
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.model.rerank_pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for RerankPending {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 enum ScratchLoan<'a> {
     Locked(std::sync::MutexGuard<'a, Option<Scratch>>),
     Temp(Scratch),
@@ -2019,6 +2046,10 @@ pub struct TinyLm {
     /// `docs/spec/privacy.md` §5.2). Lazily created on the first scored forward pass;
     /// dropped with the model.
     scratch: std::sync::Mutex<Option<Scratch>>,
+    /// docs/spec/prediction.md §3.3 step 8: the prediction row's own scratch (`ll_pred`), made on first use; never lent to a rerank job.
+    pred_scratch: std::sync::Mutex<Option<Scratch>>,
+    /// docs/spec/prediction.md §3.3 step 8: how many rerank jobs (of every engine sharing this model) are planned, waiting or running (`RerankPending`).
+    rerank_pending: std::sync::atomic::AtomicUsize,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -2336,6 +2367,8 @@ impl TinyLm {
             #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
             inject_sme_error: std::sync::atomic::AtomicU8::new(0),
             scratch: std::sync::Mutex::new(None),
+            pred_scratch: std::sync::Mutex::new(None),
+            rerank_pending: std::sync::atomic::AtomicUsize::new(0),
             raw: raw.seal(),
         })
     }
@@ -2518,12 +2551,32 @@ impl TinyLm {
         self.rerank_ll_with(Backend::DEFAULT, cands, k).map(Some)
     }
 
-    /// docs/spec/prediction.md §3.3 step 8: the LLs of any number of candidates under one key, through the rerank jobs' shared-prefix path
-    /// (`rerank_ll_with` on the default backend). Unlike `rerank_ll` it does not require two candidates or cut to `TOPK`; like it, versions 1 to 4
-    /// read the key's `SENTINEL` as the empty k.
-    pub fn ll_shared(&self, cands: &[&str], key: &str) -> Result<Vec<f64>, TinyLmError> {
+    /// docs/spec/prediction.md §3.3 step 8: the LLs of any number of candidates under one key, through the rerank jobs' shared-prefix path on the
+    /// default backend, but in the prediction row's own scratch (`pred_scratch`, made on first use), so a rerank job never misses its scratch because of
+    /// the row. Unlike `rerank_ll` it does not require two candidates or cut to `TOPK`; like it, versions 1 to 4 read the key's `SENTINEL` as the
+    /// empty k. `None` when the row's scratch is in use (another row job of an engine sharing this model): the row keeps step 7's order.
+    pub fn ll_pred(&self, cands: &[&str], key: &str) -> Option<Result<Vec<f64>, TinyLmError>> {
         let k = if key == SENTINEL && self.left_len.is_none() { "" } else { key };
-        self.rerank_ll_with(Backend::DEFAULT, cands, k)
+        let seqs = match cands.iter().map(|c| self.sequence(k, c)).collect::<Result<Vec<_>, _>>() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        if seqs.iter().all(|(q, st)| q.len() <= *st) {
+            return Some(Ok(vec![0.0; seqs.len()]));
+        }
+        let mut g = match self.pred_scratch.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let scratch = g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
+        Some(self.shared_prefix_ll(Backend::DEFAULT, &seqs, scratch, || {}))
+    }
+
+    /// docs/spec/prediction.md §3.3 step 8: whether a rerank job of any engine sharing this model is planned, waiting or running
+    /// (`RerankPending`); the prediction row then leaves the model alone.
+    pub fn rerank_pending(&self) -> bool {
+        self.rerank_pending.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     fn rerank_ll_with(&self, be: Backend, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
@@ -2562,9 +2615,14 @@ impl TinyLm {
             return Ok(vec![0.0; seqs.len()]);
         }
         let mut loan = self.borrow_scratch();
-        let scratch = loan.as_mut();
+        self.shared_prefix_ll(be, &seqs, loan.as_mut(), between_passes)
+    }
 
-        let groups = group_by_effective_prefix(&seqs);
+    /// The body of `rerank_ll_with_hook` on a scratch the caller holds (the rerank jobs' shared one, or the prediction row's own, `ll_pred`).
+    fn shared_prefix_ll(
+        &self, be: Backend, seqs: &[(Vec<u32>, usize)], scratch: &mut Scratch, between_passes: impl FnOnce(),
+    ) -> Result<Vec<f64>, TinyLmError> {
+        let groups = group_by_effective_prefix(seqs);
         // §3.2 (rev 6.5): on Apple Accelerate, small models (`d < APPLE_PREFIX_KV_MIN_D`) can cross
         // Accelerate's small-matrix micro-kernel boundary when prefix/suffix row counts shrink;
         // on all backends, skip the prefix-KV split when fewer than `MIN_SAVED_PREFIX_ROWS` prefix
@@ -3992,7 +4050,7 @@ mod tests {
         assert_eq!(m.alpha_tau_delta(Profile::Chat), (0.7, 2.0, 0.0), "a version 1 file");
         assert_eq!(chosen, pick(&ng[..TOPK], &ll, 0.7, 2.0, 0.0));
         assert_eq!(m.rerank(&ng, &cands, SENTINEL, chat, &[], &Default::default()).unwrap().1.unwrap(), with(""), "SENTINEL is the empty k");
-        assert_eq!(m.ll_shared(&cands[..TOPK], SENTINEL).unwrap(), with(""), "ll_shared: SENTINEL is the empty k too");
+        assert_eq!(m.ll_pred(&cands[..TOPK], SENTINEL).unwrap().unwrap(), with(""), "ll_pred: SENTINEL is the empty k too");
         assert_eq!(m.rerank(&ng[..1], &cands[..1], key, chat, &[], &Default::default()).unwrap(), (0, None));
         // params the header check would refuse are refused here too, even when fewer than two candidates would run nothing
         for bad in [(f64::NAN, 2.0, 0.0), (f64::INFINITY, 2.0, 0.0), (0.7, f64::NAN, 0.0), (0.7, 2.0, -0.25), (0.7, 2.0, f64::NAN), (0.7, 2.0, MAX_DELTA + 1.0)] {

@@ -696,3 +696,209 @@ fn a_rerank_from_a_path_with_no_row_to_a_path_with_a_row_agrees_in_every_order()
     let lexicon = found.expect("premise: some character c makes the toy rerank take c床 over 起床 (a row-less first path)");
     rerank_case(&|a| tiny_engine(&lexicon, &model, a), &syls, "", true, true);
 }
+
+// ---------- the small model's order with the rerank first (docs/spec/prediction.md §3.3 step 8) ----------
+
+/// One engine loaded from the files with the shipped small model; every engine below is made from its parts (`Engine::new_shared`), so they all share one
+/// `Arc<TinyLm>` as the App's engines do.
+fn app_shared() -> &'static core::engine::Shared {
+    static S: OnceLock<core::engine::Shared> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut e = Engine::new_with_packs(&root().join("data/lexicon"), Layout::Standard, None).unwrap();
+        e.load_lm(&real_lm_path()).unwrap();
+        e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
+        e.share().unwrap()
+    })
+}
+
+/// The engines below share one model, whose count of pending rerank jobs is process-wide: these tests run one at a time.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The background mode with the model's order, as the macOS shell sets it, on the shared parts.
+fn model_app() -> Engine {
+    let mut e = Engine::new_shared(app_shared(), Layout::Standard, None).unwrap();
+    e.set_rerank(true).unwrap();
+    e.set_demote(true).unwrap();
+    e.set_prediction(true).unwrap();
+    e.set_pred_async(true);
+    e.set_pred_model(true);
+    e
+}
+
+/// A left context and the keys up to one key that plans both a rerank job and a row job the model scores on at least two starts once the rerank has
+/// run; `changes`: whether that rerank changes the display.
+struct KeyScript {
+    left: String,
+    keys: Vec<Key>,
+}
+
+fn play(e: &mut Engine, s: &KeyScript) -> Output {
+    e.set_left_context(&s.left);
+    let mut o = None;
+    for &k in &s.keys {
+        o = Some(e.key(k).unwrap());
+    }
+    o.unwrap()
+}
+
+fn find_script(changes: bool) -> KeyScript {
+    let text = std::fs::read_to_string(root().join("eval/dev/user-typing.txt")).unwrap();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        if f.len() != 3 {
+            continue;
+        }
+        let mut e = model_app();
+        e.set_left_context(f[0]);
+        let mut keys = Vec::new();
+        for syl in f[2].split(' ') {
+            for k in keys_of(Layout::Standard, syl) {
+                keys.push(k);
+                e.key(k).unwrap();
+                let (Some(r), Some(p)) = (e.take_rerank_job(), e.take_pred_job()) else { continue };
+                let rr = r.run();
+                let mut starts = 0;
+                let scored = p.run_hooked(&mut |_| starts += 1).model_scored();
+                let changed = e.apply_rerank(rr).unwrap().is_some();
+                if scored && starts >= 2 && changed == changes {
+                    return KeyScript { left: f[0].to_string(), keys };
+                }
+                if let Some(j) = e.take_pred_job() {
+                    e.apply_pred_job(j.run()).unwrap();
+                }
+            }
+        }
+    }
+    panic!("premise: a typing76 key plans a rerank job (changes the display: {changes}) and a row the model scores on two starts");
+}
+
+fn unchanged_script() -> &'static KeyScript {
+    static S: OnceLock<KeyScript> = OnceLock::new();
+    S.get_or_init(|| find_script(false))
+}
+
+/// The row of the same keys with `set_pred_model` off (step 7), the rerank applied first as it is here.
+fn step7_row(s: &KeyScript) -> Vec<String> {
+    let mut e = model_app();
+    e.set_pred_model(false);
+    play(&mut e, s);
+    if let Some(r) = e.take_rerank_job() {
+        e.apply_rerank(r.run()).unwrap();
+    }
+    let j = e.take_pred_job().expect("premise: a row job");
+    row_of(&e.apply_pred_job(j.run()).unwrap().expect("the row")).0
+}
+
+/// The row job of a key is taken and run before the same key's rerank job is taken (the macOS shell takes the row first): the rerank job was counted when
+/// the key planned it, so the row leaves the model alone and shows step 7's order.
+#[test]
+fn a_row_job_run_before_the_keys_rerank_job_leaves_the_model_alone() {
+    let _one = one_at_a_time();
+    let s = unchanged_script();
+    let mut e = model_app();
+    play(&mut e, s);
+    let p = e.take_pred_job().expect("a row job");
+    let r = p.run();
+    assert!(!r.model_scored(), "the rerank job is pending");
+    let row = row_of(&e.apply_pred_job(r).unwrap().expect("the row")).0;
+    assert_eq!(row, step7_row(s));
+    drop(e.take_rerank_job());
+}
+
+/// Planned and taken but not started: still pending. Run (without a change of the display): no longer pending, and the same row job uses the model. Dropped
+/// unrun: no longer pending either.
+#[test]
+fn a_rerank_job_is_pending_from_its_plan_until_it_has_run_or_is_dropped() {
+    let _one = one_at_a_time();
+    let s = unchanged_script();
+    let mut e = model_app();
+    play(&mut e, s);
+    let p = e.take_pred_job().expect("a row job");
+    let r = e.take_rerank_job().expect("a rerank job");
+    assert!(!p.run().model_scored(), "taken, not started");
+    assert!(e.apply_rerank(r.run()).unwrap().is_none(), "premise: the rerank keeps the display");
+    let res = p.run();
+    assert!(res.model_scored(), "the rerank has run");
+    let ordered = row_of(&e.apply_pred_job(res).unwrap().expect("the row")).0;
+    let mut a = ordered.clone();
+    let mut b = step7_row(s);
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "the same items");
+    let mut e = model_app();
+    play(&mut e, s);
+    drop(e.take_rerank_job());
+    assert!(e.take_pred_job().expect("a row job").run().model_scored(), "dropped unrun");
+}
+
+/// A rerank that changes the display: the key's row job is stale (its result is dropped) and the row planned by the apply, after the rerank has run, uses the
+/// model.
+#[test]
+fn after_a_rerank_that_changes_the_display_the_new_row_uses_the_model() {
+    let _one = one_at_a_time();
+    let s = find_script(true);
+    let mut e = model_app();
+    play(&mut e, &s);
+    let p = e.take_pred_job().expect("a row job");
+    let r = e.take_rerank_job().expect("a rerank job");
+    assert!(e.apply_rerank(r.run()).unwrap().is_some(), "premise: the rerank changes the display");
+    assert!(e.apply_pred_job(p.run()).unwrap().is_none(), "the key's row job is stale");
+    let p2 = e.take_pred_job().expect("the apply planned a row");
+    assert!(p2.run().model_scored());
+}
+
+/// A rerank job planned while the row job is between two starts (here by another engine sharing the model): the row job stops before the next start
+/// and the row keeps step 7's order.
+#[test]
+fn a_row_job_gives_up_between_starts_when_a_rerank_job_is_planned() {
+    let _one = one_at_a_time();
+    let s = unchanged_script();
+    let mut e = model_app();
+    play(&mut e, s);
+    drop(e.take_rerank_job());
+    let p = e.take_pred_job().expect("a row job");
+    let mut other = model_app();
+    let mut seen = Vec::new();
+    let r = p.run_hooked(&mut |i| {
+        seen.push(i);
+        if i == 1 {
+            play(&mut other, s); // plans a rerank job in the other engine, on the same model
+        }
+    });
+    assert_eq!(seen, [0, 1], "scored the first start, stopped at the second");
+    assert!(!r.model_scored());
+    assert_eq!(row_of(&e.apply_pred_job(r).unwrap().expect("the row")).0, step7_row(s));
+    assert!(other.take_rerank_job().is_some(), "premise: the other engine planned one");
+}
+
+/// Two engines on one model: one engine's pending rerank job holds back the other's row; with none pending, both row jobs run at the same time (each
+/// uses the model, or finds the row's scratch in use and keeps step 7's order) and give the same items.
+#[test]
+fn two_engines_sharing_the_model() {
+    let _one = one_at_a_time();
+    let s = unchanged_script();
+    let (mut a, mut b) = (model_app(), model_app());
+    play(&mut a, s);
+    play(&mut b, s);
+    drop(a.take_rerank_job());
+    let pa = a.take_pred_job().expect("a row job");
+    assert!(!pa.run().model_scored(), "the other engine's rerank job is pending");
+    drop(b.take_rerank_job());
+    let pb = b.take_pred_job().expect("a row job");
+    let (ra, rb) = std::thread::scope(|t| {
+        let ha = t.spawn(|| pa.run());
+        let hb = t.spawn(|| pb.run());
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    let (rowa, rowb) = (row_of(&a.apply_pred_job(ra).unwrap().unwrap()).0, row_of(&b.apply_pred_job(rb).unwrap().unwrap()).0);
+    let set = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(set(&rowa), set(&rowb));
+    assert_eq!(set(&rowa), set(&step7_row(s)));
+}

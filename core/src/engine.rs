@@ -212,6 +212,9 @@ pub struct RerankJob {
     /// docs/spec/semantic-rerank.md §2.4: the engine's row-split pool when the job was made (`Engine::set_rerank_pool`; `None`: one thread),
     /// copied here because the job never reads the engine again. `run` puts it in its thread's scope.
     pool: Option<&'static crate::tinylm::rowpool::Pool>,
+    /// docs/spec/prediction.md §3.3 step 8: counts this job in `model`'s pending rerank jobs from the moment it is made until it has run (or is
+    /// dropped unrun), so the prediction row leaves the model alone meanwhile. Holds no text.
+    pending: crate::tinylm::RerankPending,
 }
 
 /// One stretch's choice: index into the job's paths, and that path when it is not the first.
@@ -251,6 +254,14 @@ impl RerankJob {
     /// The small model's not-transposed products go to the job's row-split pool when it has one (docs/spec/semantic-rerank.md §2.4): the same
     /// bits as on one thread.
     pub fn run(&self) -> RerankResult {
+        // docs/spec/prediction.md §3.3 step 8: no longer pending once it has run, on every way out (a panic included).
+        struct Ran<'a>(&'a crate::tinylm::RerankPending);
+        impl Drop for Ran<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _ran = Ran(&self.pending);
         crate::tinylm::rowpool::scope(self.pool, || self.run_scoped())
     }
 
@@ -454,8 +465,8 @@ struct PQuery {
 /// The queries of one plan, in the order `recompute_pred` runs them: long starts, the cursor start, positions inside words.
 struct PredPlan {
     qs: Vec<PQuery>,
-    /// docs/spec/prediction.md §3.3 step 8: the small model and the rerank pool when the plan decided the row is ordered by it; `None` otherwise.
-    model: Option<(Arc<TinyLm>, Option<&'static crate::tinylm::rowpool::Pool>)>,
+    /// docs/spec/prediction.md §3.3 step 8: the small model when the plan decided the row is ordered by it; `None` otherwise.
+    model: Option<Arc<TinyLm>>,
 }
 
 /// One entry a `predict_*_capped` call returned. `score` and `is_succ` mean something for a general query only: the cuts of the abbreviation composer
@@ -506,6 +517,13 @@ impl PredJob {
     /// docs/spec/prediction.md §12.1: every query's `predict_*_capped`, its entries handed back as they came. Touches no engine; the prediction index was
     /// built when the job was planned, so this never builds it.
     pub fn run(&self) -> PredResult {
+        self.run_hooked(&mut |_| {})
+    }
+
+    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` before the small model may score the i-th start (in
+    /// `score_hits`, before its checks), so a test can plan a rerank job or a newer row between two starts.
+    #[doc(hidden)]
+    pub fn run_hooked(&self, before_start: &mut dyn FnMut(usize)) -> PredResult {
         let idx = self.st.capped.predict_index(&self.st.lm);
         let lm = &self.st.lm;
         let hit3 = |(word, _, reading): (String, f64, Vec<String>)| PHit { word, score: 0.0, is_succ: false, reading };
@@ -533,7 +551,7 @@ impl PredJob {
             nanos.push(started.elapsed().as_nanos() as u64);
             hits.push(h);
         }
-        let model = self.score_hits(&hits);
+        let model = self.score_hits(&hits, before_start);
         PredResult { generation: self.generation, plan: self.plan.clone(), hits, model, #[cfg(feature = "pred-probe")] nanos }
     }
 
@@ -542,8 +560,8 @@ impl PredJob {
     /// at most `PREDICT_MAX` words: its query's first ones (the abbreviation's cuts merged first, as step 3 merges them), without the text it shows.
     /// Checked before every start: once the engine has planned a newer row (the result would be dropped anyway) the rest is skipped, so typing fast
     /// spends no inference on stale rows.
-    fn score_hits(&self, hits: &[Vec<PHit>]) -> Option<HashMap<(usize, String), f64>> {
-        let (tl, pool) = self.plan.model.as_ref()?;
+    fn score_hits(&self, hits: &[Vec<PHit>], before_start: &mut dyn FnMut(usize)) -> Option<HashMap<(usize, String), f64>> {
+        let tl = self.plan.model.as_ref()?;
         let mut by_start: Vec<(usize, &str, Vec<&str>)> = Vec::new();
         let mut cuts: Vec<&PHit> = Vec::new();
         let mut cut_at: Option<(usize, &str)> = None;
@@ -580,13 +598,16 @@ impl PredJob {
             by_start.push((st, before, cuts.into_iter().take(PREDICT_MAX).map(|x| x.word.as_str()).collect()));
         }
         let mut out = HashMap::new();
-        for (st, before, words) in by_start.into_iter().filter(|(.., w)| !w.is_empty()) {
-            if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation {
+        for (i, (st, before, words)) in by_start.into_iter().filter(|(.., w)| !w.is_empty()).enumerate() {
+            before_start(i);
+            // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
                 return None;
             }
             let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
             let key = tl.key_for_len(before, n);
-            let ll = crate::tinylm::rowpool::scope(*pool, || tl.ll_shared(&words, &key)).ok()?;
+            // On this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
+            let ll = crate::tinylm::rowpool::scope(None, || tl.ll_pred(&words, &key))?.ok()?;
             for (w, v) in words.into_iter().zip(ll) {
                 out.insert((st, w.to_string()), v / w.chars().count().max(1) as f64);
             }
@@ -6420,8 +6441,7 @@ impl Engine {
             .clone()
             .filter(|_| background && self.pred_async && self.pred_model && self.jobs_on())
             .filter(|_| !qs.iter().any(|q| matches!(q.call, PCall::English(..) | PCall::Digits(..))))
-            .filter(|_| qs.iter().all(|q| q.before.chars().last().is_none_or(is_han)))
-            .map(|tl| (tl, self.rerank_pool));
+            .filter(|_| qs.iter().all(|q| q.before.chars().last().is_none_or(is_han)));
         self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
         Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
     }
@@ -7122,6 +7142,7 @@ impl Engine {
                 left,
                 stretches,
                 pool: self.rerank_pool,
+                pending: crate::tinylm::RerankPending::new(model),
             });
         }
         Ok(())
@@ -9116,6 +9137,7 @@ impl Engine {
                                     left: job_left,
                                     stretches,
                                     pool: self.rerank_pool,
+                                    pending: crate::tinylm::RerankPending::new(model),
                                 });
                             }
                         }
@@ -12059,9 +12081,11 @@ mod pool_recur_tests {
         assert_eq!(pool_lists(&cands, &ng, Vec::new, &manual, None, None).0, [false; 4]);
     }
     fn job(s: Stretch, params: (f64, f64, f64)) -> RerankJob {
+        let model = toy();
         RerankJob {
             generation: 1,
-            model: toy(),
+            pending: crate::tinylm::RerankPending::new(&model),
+            model,
             params,
             colloquial: None,
             level: RerankLevel::Standard,
@@ -12236,7 +12260,7 @@ mod pool_recur_tests {
     fn a_job_holds_no_recurrence_set() {
         fn job_fields(j: RerankJob) {
             // `pool` is a reference to the process's thread pool (docs/spec/semantic-rerank.md §2.4): it holds no text of any kind.
-            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches, pool } = j;
+            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches, pool, pending } = j;
             let _: (
                 u64,
                 Arc<TinyLm>,
@@ -12248,6 +12272,8 @@ mod pool_recur_tests {
                 Vec<Stretch>,
                 Option<&'static crate::tinylm::rowpool::Pool>,
             ) = (generation, model, params, colloquial, level, eps_sinit, left, stretches, pool);
+            // `pending` counts the job in its model; it holds the model and a flag, no text.
+            let _: crate::tinylm::RerankPending = pending;
         }
         fn stretch_fields(s: Stretch) {
             let Stretch { at, paths, ng, bonus, order, masked, broken_curated, b, layer, gap } = s;
