@@ -103,6 +103,7 @@ flowchart LR
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換（預設關）。組字與候選仍顯示繁體，送出時才轉成簡體 |
 | 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；macOS 的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
+| macOS 組字編輯 | 標準注音、倚天、雙拼與漢語拼音組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
 | 本機隱私與雙平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 與 Windows 共用同一核心引擎 |
 
 ---

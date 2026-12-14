@@ -1,5 +1,5 @@
 //! The engine's pinyin mode (docs/spec/pinyin.md) key by key, against the real lexicon and models in `data/lm/`.
-use core::engine::{Engine, Key, KeyKind, Layout, Output, ResetMode, Shared, MOD_COMMAND, MOD_CONTROL, MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE};
+use core::engine::{Engine, Key, KeyKind, Layout, Output, ResetMode, Shared, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE};
 use core::lm::Profile;
 use core::tinylm::RerankLevel;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,28 @@ fn a_word_then_the_rest() {
     let o = e.pick(i).unwrap().expect("a click on the page");
     assert_eq!(o.commit, "我們");
     assert!(o.preedit.is_empty());
+}
+
+#[test]
+fn option_backspace_deletes_pinyin_spelling_and_picked_words() {
+    let mut e = engine();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert!(!e.key(delete).unwrap().handled);
+    let o = typ(&mut e, "womenmingtian");
+    assert_eq!(o.candidates[0], "我們明天");
+    let o = e.key(delete).unwrap();
+    assert!(o.handled && o.commit.is_empty());
+    assert_eq!(o.preedit, "women");
+    assert!(e.key(delete).unwrap().preedit.is_empty());
+
+    let o = typ(&mut e, "womenmingtian");
+    let index = o.candidates.iter().position(|c| c == "我們").unwrap();
+    assert_eq!(e.pick(index).unwrap().unwrap().preedit, "我們mingtian");
+    assert_eq!(e.key(delete).unwrap().preedit, "我們");
+    assert_eq!(special(&mut e, KeyKind::Backspace).preedit, "我");
+    let empty = e.key(delete).unwrap();
+    assert!(empty.handled && empty.commit.is_empty() && empty.preedit.is_empty() && empty.candidates.is_empty());
+    assert!(!e.key(delete).unwrap().handled);
 }
 
 #[test]

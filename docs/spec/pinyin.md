@@ -52,6 +52,7 @@
 | 空白鍵（無修飾鍵） | 有候選時選反白候選（若位於頁首第 0 項，macOS／Windows 殼會先等待執行中的語意重排最多 `ENTER_RERANK_WAIT_MS`）；沒有候選時，若只剩已選字（無原始字母）則送出已選字，否則吃掉（`handled` 1，不直通，避免 Windows IMM32 吃字） |
 | Enter（無修飾鍵） | 送出已選字＋原始字母（`handled` 1） |
 | Backspace（無修飾鍵） | 刪最後一個字母並重算；沒有字母時刪最後一個已選字並修剪待學段落；刪空時結束組字 |
+| Option+Backspace（按鍵習慣 0，候選窗未鎖存習慣 1） | 字母段有未解碼的尾端時先刪尾端，其餘情況依首選解碼的最後一個詞刪除對應字母。沒有解碼結果時移除最後一段未轉換字母。沒有字母時刪最後一個已選詞並修剪待學段落。刪空時結束組字，不送出 |
 | Esc | 丟掉整個組字，不送出 |
 | ←／↑、→／↓（無修飾鍵） | 反白往前／往後一個（可跨頁） |
 | 其餘標點鍵 | `key_scheme == 0` 走 `flypy_punct`（規則 1o 吃掉；`set_ctrl_punct` 開著時 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT` 照 `key_scheme == 1`）；`key_scheme == 1` 走 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT`、`, . ; /` 與 `ms_punct_of`（使 `Shift+符號` 與單按 `[ ] \` 以 `handled` 1 送出「已選字＋第一句＋標點」，單按 `` ` `` 吃掉，與 `Layout::Flypy` 及 Windows IMM32 `may_eat` 一致） |

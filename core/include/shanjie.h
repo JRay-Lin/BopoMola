@@ -114,6 +114,9 @@ typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
 // PAGE_UP / PAGE_DOWN (docs/spec/macos-shell.md §8.6.2): the shell sends them only while the last output had
 //   candidate_vertical 1 and no modifier is held. They move the vertical window by nine. With any other state of the
 //   engine (no vertical window open, or a modifier) they are not handled (handled 0), change nothing and commit nothing.
+// BACKSPACE with OPTION alone (rule 1w, docs/spec/keys-and-composition.md §4.1): under key scheme 0,
+//   edits a nonempty composition by word without committing. It passes through on an empty composition
+//   or while a candidate window opened under key scheme 1 retains that scheme.
 // KEYPAD (NUMPAD-1, docs/spec/keys-and-composition.md): right-hand numeric keypad character key (ch must be one of
 //   '0'-'9', '.', '+', '-', '*', '/', '='; any other ch returns SHANJIE_ERR_INVALID = 2 and sets *out = NULL).
 //   Empty composition passes through (handled 0); open candidate window / entered prediction row / symbol menu uses

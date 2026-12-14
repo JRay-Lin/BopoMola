@@ -248,7 +248,7 @@ fn in_the_ascii_state_the_key_is_passed_on() {
     assert_eq!(send(&mut e, "b").preedit, "ab");
 }
 
-/// Everything else with Option stays rule 1: with Command, Control or Caps Lock too, and the keys outside the rule (arrows, Backspace, Space, Enter, Tab).
+/// Everything else with Option stays rule 1, including Backspace combined with another modifier.
 /// Not handled, nothing committed, and the next key's output is the one without it, on an empty composition and behind a character.
 #[test]
 fn other_option_combinations_are_passed_on() {
@@ -260,9 +260,12 @@ fn other_option_combinations_are_passed_on() {
             keys.push(Key::ch(c, MOD_OPTION | extra));
         }
     }
-    for kind in [KeyKind::Left, KeyKind::Right, KeyKind::Up, KeyKind::Down, KeyKind::Backspace, KeyKind::Delete, KeyKind::Space, KeyKind::Enter, KeyKind::Tab] {
+    for kind in [KeyKind::Left, KeyKind::Right, KeyKind::Up, KeyKind::Down, KeyKind::Delete, KeyKind::Space, KeyKind::Enter, KeyKind::Tab] {
         keys.push(with(kind, MOD_OPTION));
         keys.push(with(kind, MOD_OPTION | MOD_SHIFT));
+    }
+    for extra in [MOD_SHIFT, MOD_COMMAND, MOD_CONTROL, MOD_CAPSLOCK] {
+        keys.push(with(KeyKind::Backspace, MOD_OPTION | extra));
     }
     for pre in ["", "s u 3", "s u"] {
         let plain = lines(&mut e, &format!("{pre} j i 3 Enter"));
