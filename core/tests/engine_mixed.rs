@@ -1636,3 +1636,381 @@ fn syllables_behind_a_mixed_word_on_the_apps_engine() {
     }
     assert_eq!(shown, "恤是");
 }
+
+// ---- Open English run Down preserves run_row completions & mixed words (CORE-ISSUE445) ----
+
+#[test]
+fn open_english_run_down_reproduces_issue445_and_active_span() {
+    let mut e = app_row_engine();
+    let row_out = run(&mut e, "S-h a p");
+    assert!(row_out.selected.is_none(), "passive row before Down: {:?}", row_out.candidates);
+    assert!(row_out.candidates.contains(&"Happy".to_string()), "{:?}", row_out.candidates);
+    let expected_row = row_out.candidates.clone();
+
+    let o = run(&mut e, "Down");
+    assert_eq!((o.english_run_utf16_start, o.english_run_utf16_len), (0, 0));
+    assert_eq!(o.selected, Some(0));
+    let all = items(&mut e, &o);
+    let mut expected = expected_row.clone();
+    expected.extend(["Hap", "hap", "HAP"].into_iter().map(String::from));
+    assert_eq!(all, expected);
+
+    // active_span_utf16_* covers "Hap" accurately while moving across both prediction and writing items.
+    run(&mut e, "Esc");
+    e.reset(ResetMode::Discard);
+    run(&mut e, "S-h a p");
+    let mut cur = run(&mut e, "Down");
+    for idx in 0..cur.total {
+        assert_eq!((cur.active_span_utf16_start, cur.active_span_utf16_len), (0, 3), "item {idx}");
+        if idx + 1 < cur.total {
+            cur = run(&mut e, "Right");
+        }
+    }
+
+    // With a Chinese prefix before the English run, active_span_utf16_start points at the English token.
+    e.reset(ResetMode::Discard);
+    let zh = type_syls(&mut e, "ㄋㄧˇ ㄏㄠˇ").preedit;
+    let prefix_u16 = zh.encode_utf16().count() as u32;
+    run(&mut e, "S-h a p");
+    let mut cur = run(&mut e, "Down");
+    assert_eq!(cur.selected, Some(0));
+    assert_eq!((cur.active_span_utf16_start, cur.active_span_utf16_len), (prefix_u16, 3));
+    for _ in 0..expected_row.len() {
+        cur = run(&mut e, "Right");
+    }
+    assert_eq!(cur.candidates[cur.selected.unwrap()], "Hap");
+    assert_eq!((cur.active_span_utf16_start, cur.active_span_utf16_len), (prefix_u16, 3));
+}
+
+#[test]
+fn open_english_run_down_completion_pick_matches_tab_and_reopens_on_bs() {
+    let setup = || {
+        let mut e = app_row_engine();
+        e.set_english_next(Some(Arc::new(
+            core::english_next::EnglishTable::parse("E\thappy\t200\nW\thappy\t說\t50\nE\thap\t200\nW\thap\t水\t50\n").unwrap(),
+        )));
+        e
+    };
+    let (mut by_down, mut by_tab) = (setup(), setup());
+    let before_records = records(&by_down);
+
+    let o_down_open = run(&mut by_down, "S-h a p Down");
+    let happy_idx = items(&mut by_down, &o_down_open).iter().position(|w| w == "Happy").unwrap();
+    let mut by_down_pick = setup();
+    let o_down = run(&mut by_down_pick, &format!("S-h a p Down {}", happy_idx + 1));
+    let o_tab = run(&mut by_tab, &format!("S-h a p Tab {}", happy_idx + 1));
+    assert_eq!(o_down.preedit, "Happy");
+    assert!(o_down == o_tab, "digit pick via Down window must match Tab row");
+    assert_eq!(units(&by_down_pick), units(&by_tab));
+    assert_eq!(records(&by_down_pick), before_records);
+
+    // Enter on index 0 and mouse pick(0) produce identical state to Tab -> Enter.
+    let (mut enter_down, mut enter_tab, mut mouse_down) = (setup(), setup(), setup());
+    let o_ed = run(&mut enter_down, "S-h a p Down Enter");
+    let o_et = run(&mut enter_tab, "S-h a p Tab Enter");
+    run(&mut mouse_down, "S-h a p Down");
+    let o_md = mouse_down.pick(0).unwrap().unwrap();
+    assert!(o_ed == o_et);
+    assert!(o_md == o_et);
+    assert_eq!(units(&enter_down), units(&enter_tab));
+    assert_eq!(units(&mouse_down), units(&enter_tab));
+    assert!(o_ed.commit.is_empty() && o_ed.candidates.is_empty());
+
+    // Subsequent Down on settled token lists writings only (never english-next.tsv).
+    assert_eq!(run(&mut by_down_pick, "Down").candidates, ["Happy", "happy", "HAPPY"]);
+    assert_eq!(run(&mut by_tab, "Down").candidates, ["Happy", "happy", "HAPPY"]);
+    // Backspace reopens the token as an English run ("Happ").
+    run(&mut by_down_pick, "Esc");
+    run(&mut by_tab, "Esc");
+    let bs_down = run(&mut by_down_pick, "BS");
+    let bs_tab = run(&mut by_tab, "BS");
+    assert!(bs_down == bs_tab);
+    assert_eq!(bs_down.preedit, "Happ");
+    assert_eq!((bs_down.english_run_utf16_start, bs_down.english_run_utf16_len), (0, 4));
+    assert!(bs_down.candidates.contains(&"Happy".to_string()));
+}
+
+#[test]
+fn open_english_run_down_mixed_word_and_writing_picks() {
+    let make = || {
+        let mut e = eng();
+        e.set_prediction(true).unwrap();
+        e.set_english_complete(false);
+        e
+    };
+    // Enter on mixed word matches Tab -> Enter and learns ^en:cp.
+    let (mut by_down, mut by_tab) = (make(), make());
+    let o_down = run(&mut by_down, "S-c S-p Down Enter");
+    let o_tab = run(&mut by_tab, "S-c S-p Tab Enter");
+    assert_eq!(o_down.preedit, "CP值");
+    assert!(o_down.commit.is_empty() && o_down.candidates.is_empty());
+    assert!(o_down == o_tab);
+    assert_eq!(units(&by_down), [token("CP"), "ㄓˊ".to_string()]);
+    assert_eq!(units(&by_down), units(&by_tab));
+    assert_eq!(run(&mut by_down, "Enter").commit, "CP值");
+    assert_eq!(en_records(&by_down), [("^en:cp".to_string(), "ㄓˊ".to_string(), "CP值".to_string(), 1.0)]);
+
+    // Digit key and mouse pick choose the second mixed word ("CP摸") and learn it.
+    let mut by_digit = make();
+    let o = run(&mut by_digit, "S-c S-p Down 2");
+    assert_eq!(o.preedit, "CP摸");
+    assert_eq!(run(&mut by_digit, "Enter").commit, "CP摸");
+    assert_eq!(en_records(&by_digit), [("^en:cp".to_string(), "ㄇㄛ".to_string(), "CP摸".to_string(), 1.0)]);
+    let row_again = run(&mut by_digit, "S-c S-p");
+    assert_eq!(row_again.candidates[0], "CP摸");
+    let down_again = run(&mut by_digit, "Down");
+    assert_eq!(down_again.candidates[0], "CP摸");
+
+    let mut by_mouse = make();
+    run(&mut by_mouse, "S-c S-p Down");
+    let o_pick = by_mouse.pick(1).unwrap().unwrap();
+    assert_eq!(o_pick.preedit, "CP摸");
+    assert_eq!(units(&by_mouse), [token("CP"), "ㄇㄛ".to_string()]);
+
+    // Choosing a case writing sets mixed.dead and does not learn.
+    let mut e = make();
+    let before = records(&e);
+    let o = run(&mut e, "S-c S-p Down");
+    let cp_idx = items(&mut e, &o).iter().position(|w| w == "cp").unwrap();
+    let mut e2 = make();
+    run(&mut e2, "S-c S-p Down");
+    for _ in 0..cp_idx {
+        run(&mut e2, "Right");
+    }
+    assert_eq!(run(&mut e2, "Enter").preedit, "cp");
+    let after = run(&mut e2, "5 6");
+    assert_ne!(after.preedit, "CP值", "mixed.dead must prevent CP值 edge");
+    assert_eq!(units(&e2), [token("CP"), "ㄓˊ".to_string()]);
+    assert_eq!(records(&e2), before);
+
+    // Choosing a writing on an English completion run sets the writing and does not learn.
+    let mut e = app_row_engine();
+    let before = records(&e);
+    let o = run(&mut e, "S-h a p Down");
+    let hap_idx = items(&mut e, &o).iter().position(|w| w == "HAP").unwrap();
+    e.reset(ResetMode::Discard);
+    run(&mut e, "S-h a p Down");
+    for _ in 0..hap_idx {
+        run(&mut e, "Right");
+    }
+    assert_eq!(run(&mut e, "Enter").preedit, "HAP");
+    assert_eq!(records(&e), before);
+}
+
+#[test]
+fn open_english_run_down_forget_all_four_item_types() {
+    let dir = std::env::temp_dir().join(format!("shanjie-issue445-forget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Highlighting English completion: Cmd-BS is strict no-op.
+    let mut e = app_row_engine();
+    e.learning_open(&dir).unwrap();
+    let o = run(&mut e, "S-h a p Down");
+    assert!(o.candidates[0] != "Hap");
+    let before_recs = records(&e);
+    let after = run(&mut e, FORGET);
+    assert!(after == o);
+    assert_eq!(records(&e), before_recs);
+    run(&mut e, "Esc");
+    e.reset(ResetMode::Discard);
+
+    // 2. Highlighting mixed word: forgets ^en: record, keeps window open with writings, moves sel to new index.
+    let baseline = run(&mut e, "S-k").candidates;
+    assert_eq!(baseline[..3], ["K線", "K歌", "K書"]);
+    run(&mut e, "Tab 2 Enter");
+    assert_eq!(en_records(&e).len(), 1, "premise: K歌 learned");
+    let o = run(&mut e, "S-k Down");
+    assert_eq!(o.candidates[0], "K歌");
+    assert_eq!(o.selected, Some(0));
+    let forgotten = run(&mut e, FORGET);
+    assert_eq!(forgotten.candidates[..3], baseline[..3]);
+    assert_eq!(forgotten.selected, Some(1), "selection moves to K歌's new count-order index");
+    let at_zero = run(&mut e, "Left");
+    assert_eq!(at_zero.selected, Some(0));
+    let full = items(&mut e, &at_zero);
+    assert!(full.starts_with(&baseline[..3]) && full.ends_with(&["K".to_string(), "k".to_string()]), "writings preserved: {full:?}");
+    assert!(en_records(&e).is_empty());
+
+    // Reopen from disk to confirm the record was deleted on disk.
+    let mut reopened = app_row_engine();
+    reopened.learning_open(&dir).unwrap();
+    assert!(en_records(&reopened).is_empty());
+    assert_eq!(run(&mut reopened, "S-k Down").candidates[..3], baseline[..3]);
+
+    // 3. Highlighting writing item: Cmd-BS is strict no-op.
+    e.reset(ResetMode::Discard);
+    let mut at_writing = run(&mut e, "S-h a p Down");
+    for _ in 1..at_writing.total {
+        at_writing = run(&mut e, "Right");
+    }
+    assert_eq!(at_writing.candidates[at_writing.selected.unwrap()], "HAP");
+    assert!(run(&mut e, FORGET) == at_writing);
+
+    // 4. Highlighting reverted-run zh item: Cmd-BS is strict no-op.
+    let mut rev = app_row_engine();
+    rev.learning_open(&dir).unwrap();
+    let mut at_zh = run(&mut rev, "o k Down");
+    for _ in 1..at_zh.total {
+        at_zh = run(&mut rev, "Right");
+    }
+    let zh_word = at_zh.candidates[at_zh.selected.unwrap()].clone();
+    assert!(!zh_word.is_ascii(), "reverted ok must end with zh item: {:?}", at_zh.candidates);
+    assert!(run(&mut rev, FORGET) == at_zh);
+
+    drop((e, reopened, rev));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_english_run_down_schemes_layouts_and_tab_matrix() {
+    // key_scheme 0, 1, 2 and candidate_forward false/true all prepend run_row and keep selected == Some(0).
+    for scheme in [0, 1, 2] {
+        for forward in [false, true] {
+            let mut e = app_row_engine();
+            e.set_key_scheme(scheme).unwrap();
+            e.set_candidate_forward(forward).unwrap();
+            let row = run(&mut e, "S-h a p").candidates;
+            let o = run(&mut e, "Down");
+            assert_eq!(o.selected, Some(0), "scheme={scheme} forward={forward}");
+            assert!(o.candidates.starts_with(&row[..row.len().min(o.candidates.len())]), "scheme={scheme} forward={forward}: {:?}", o.candidates);
+            assert_eq!(o.candidates[0], row[0], "shown_first must not override index 0");
+        }
+    }
+
+    // Vertical + vertical_expand (scheme 1): Tab expands to 3 columns, Cmd-BS preserves expanded state & reclamps.
+    let mut e = app_row_engine();
+    e.set_key_scheme(1).unwrap();
+    e.set_candidate_vertical(true).unwrap();
+    e.set_vertical_expand(true).unwrap();
+    let baseline = run(&mut e, "S-k").candidates;
+    run(&mut e, "Tab 2 Enter");
+    assert_eq!(en_records(&e).len(), 1);
+    let o = run(&mut e, "S-k Down");
+    assert!(o.vertical != 0 && o.total > 9 && o.candidates[0] == "K歌" && o.selected == Some(0));
+    let exp = run(&mut e, "Tab");
+    assert_eq!(exp.columns, 3);
+    let forgotten = run(&mut e, FORGET);
+    assert_eq!(forgotten.columns, 3, "vertical expanded state preserved on Cmd-BS");
+    assert_eq!(forgotten.candidates[..3], baseline[..3]);
+    assert_eq!(forgotten.selected, Some(1));
+    assert!(forgotten.total == o.total);
+
+    // Tab -> Down: horizontal exits entered row and opens merged candidate window; vertical moves inside entered row.
+    let mut h = app_row_engine();
+    h.set_candidate_vertical(false).unwrap();
+    let row = run(&mut h, "S-h a p").candidates;
+    assert_eq!(run(&mut h, "Tab").selected, Some(0));
+    let o = run(&mut h, "Down");
+    assert_eq!(o.english_run_utf16_len, 0);
+    assert_eq!(o.selected, Some(0));
+    let all = items(&mut h, &o);
+    let mut expected = row.clone();
+    expected.extend(["Hap", "hap", "HAP"].into_iter().map(String::from));
+    assert_eq!(all, expected);
+
+    let mut v = app_row_engine();
+    v.set_candidate_vertical(true).unwrap();
+    run(&mut v, "S-h a p Tab");
+    let o = run(&mut v, "Down");
+    assert!(o.english_run_utf16_len > 0, "vertical Tab -> Down stays inside entered row");
+    assert_eq!(o.selected, Some(1));
+}
+
+#[test]
+fn open_english_run_down_exit_backspace_and_settings() {
+    // Esc closes window keeping token; subsequent Down opens writings only (never english-next.tsv).
+    let mut e = app_row_engine();
+    e.set_english_next(Some(Arc::new(
+        core::english_next::EnglishTable::parse("E\thap\t200\nW\thap\t說\t50\n").unwrap(),
+    )));
+    run(&mut e, "S-h a p Down");
+    let esc = run(&mut e, "Esc");
+    assert!(esc.candidates.is_empty() && esc.preedit == "Hap");
+    let reopen = run(&mut e, "Down");
+    assert_eq!(reopen.candidates, ["Hap", "hap", "HAP"]);
+
+    // Backspace closes window in scheme 0/2 and scheme 1 horizontal, but is eaten in scheme 1 vertical.
+    for (scheme, vert, stays_open) in [(0, false, false), (0, true, false), (2, false, false), (1, false, false), (1, true, true)] {
+        let mut e = app_row_engine();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_candidate_vertical(vert).unwrap();
+        run(&mut e, "S-h a p Down");
+        let o = run(&mut e, "BS");
+        assert_eq!(!o.candidates.is_empty(), stays_open, "scheme={scheme} vert={vert}");
+        assert_eq!(o.preedit, "Hap");
+    }
+
+    // Settings changes: set_prediction(false), set_profile, set_english(false), set_abbreviation(true) close English-run window.
+    let cases: [(&str, fn(&mut Engine) -> Output); 4] = [
+        ("set_prediction(false)", |e| e.set_prediction(false).unwrap()),
+        ("set_profile(Formal)", |e| e.set_profile(core::lm::Profile::Formal).unwrap()),
+        ("set_english(false)", |e| e.set_english(false).unwrap()),
+        ("set_abbreviation(true)", |e| e.set_abbreviation(true).unwrap()),
+    ];
+    for (name, setter) in cases {
+        let mut e = app_row_engine();
+        run(&mut e, "S-h a p Down");
+        let o = setter(&mut e);
+        assert!(o.candidates.is_empty() && o.selected.is_none() && o.preedit == "Hap", "{name}: {} {:?}", o.preedit, o.candidates);
+    }
+
+    // set_english(false) and set_abbreviation(true) must NOT close plain Chinese or plain English-writings windows.
+    for (name, setter) in [
+        ("set_english(false)", (|e: &mut Engine| e.set_english(false).unwrap()) as fn(&mut Engine) -> Output),
+        ("set_abbreviation(true)", (|e: &mut Engine| e.set_abbreviation(true).unwrap()) as fn(&mut Engine) -> Output),
+    ] {
+        let mut e = app_row_engine();
+        type_syls(&mut e, "ㄋㄧˇ");
+        assert!(!run(&mut e, "Down").candidates.is_empty());
+        let o = setter(&mut e);
+        assert!(!o.candidates.is_empty(), "plain Chinese window stays open on {name}");
+
+        let mut e = app_row_engine();
+        run(&mut e, "S-w i n d o w s _ Down");
+        let o = setter(&mut e);
+        assert_eq!(o.candidates, ["Windows", "windows", "WINDOWS"], "plain writings window stays open on {name}");
+    }
+}
+
+#[test]
+fn open_english_run_down_limits_and_empty_row() {
+    // MAX_SYLLABLES (128, scheme 0): 127 units + open English run + Down commits whole composition without opening window.
+    let mut e = app_row_engine();
+    for _ in 0..(MAX_SYLLABLES - 1) {
+        run(&mut e, "S-,");
+    }
+    let prefix = "，".repeat(MAX_SYLLABLES - 1);
+    run(&mut e, "S-h a p");
+    let o = run(&mut e, "Down");
+    assert_eq!(o.commit, format!("{prefix}Hap"));
+    assert!(o.preedit.is_empty() && o.candidates.is_empty() && o.selected.is_none());
+
+    // MS_MAX_SYLLABLES (31, scheme 1): 31 units + reverted English run + Down commits leading prefix and opens window on trailing token.
+    // (In scheme 1, Shift+letter after units follows rule 2n/K7; direct revert opens an English run after units.)
+    let mut e = app_row_engine();
+    e.set_key_scheme(1).unwrap();
+    for _ in 0..MS_MAX_SYLLABLES {
+        run(&mut e, "s u 3");
+    }
+    let row_out = run(&mut e, "s p e e");
+    assert_eq!(row_out.english_run_utf16_len, 4, "premise: reverted English run open at 31 units");
+    let row = row_out.candidates;
+    assert!(!row.is_empty(), "premise: spee has English completions");
+    let o = run(&mut e, "Down");
+    assert!(!o.commit.is_empty(), "MS_MAX_SYLLABLES must roll out leading prefix");
+    assert!(o.preedit.ends_with("spee"), "{}", o.preedit);
+    assert_eq!(o.selected, Some(0));
+    assert!(o.candidates.starts_with(&row[..row.len().min(o.candidates.len())]), "{:?}", o.candidates);
+
+    // Empty row (prediction off, ASCII state, or no completions/mixed words) keeps original writings-only window.
+    let mut e = app_row_engine();
+    e.set_prediction(false).unwrap();
+    assert_eq!(run(&mut e, "S-h a p Down").candidates, ["Hap", "hap", "HAP"]);
+
+    let mut e = app_row_engine();
+    e.set_ascii(true).unwrap();
+    assert_eq!(run(&mut e, "h a p Down").candidates, ["hap", "Hap", "HAP"]);
+
+    let mut e = app_row_engine();
+    assert_eq!(run(&mut e, "S-z q x j z Down").candidates, ["Zqxjz", "zqxjz", "ZQXJZ"]);
+}

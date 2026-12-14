@@ -3014,3 +3014,89 @@ fn chinese_mode_mixed_english_first_space_still_breaks_without_space() {
     assert_eq!(fields(&o), (0, 0));
     assert_eq!(e.syllables(), ["_punct_English"]);
 }
+
+#[test]
+fn reverted_run_down_keeps_completions_writings_and_zh() {
+    let make = || {
+        let mut e = eng();
+        e.set_english_reversal_guard(false).unwrap();
+        assert!(e.load_auto_english(&root().join("data/lexicon/english.tsv")));
+        e.set_prediction(true).unwrap();
+        e.set_english_next(Some(Arc::new(
+            core::english_next::EnglishTable::parse("E\tla\t200\nW\tla\t說\t50\n").unwrap(),
+        )));
+        e
+    };
+    let mut e = make();
+    let row = run(&mut e, "l a").candidates;
+    assert!(!row.is_empty(), "premise: la has English completions");
+    let o = run(&mut e, "Down");
+    assert_eq!(fields(&o), (0, 0));
+    assert_eq!(o.selected, Some(0));
+    // Walk full candidate list: [completions..., "la", "La", "LA", zh]
+    let mut all = vec![o.candidates[0].clone()];
+    for _ in 1..o.total {
+        let step = run(&mut e, "Right");
+        all.push(step.candidates[step.selected.unwrap()].clone());
+    }
+    let zh_word = first_entry("ㄇㄠ");
+    let mut expected = row.clone();
+    expected.extend(["la", "La", "LA", zh_word.as_str()].into_iter().map(String::from));
+    assert_eq!(all, expected);
+
+    // 1. Choosing an English completion clears zh and leaves only its writings on subsequent Down.
+    let picked_word = row[0].clone();
+    let mut e1 = make();
+    let o1 = run(&mut e1, "l a Down Enter");
+    assert_eq!(o1.preedit, picked_word);
+    let lower = picked_word.to_ascii_lowercase();
+    let mut title = lower.clone();
+    title[..1].make_ascii_uppercase();
+    let mut writings = Vec::new();
+    for w in [picked_word.clone(), lower, title, picked_word.to_ascii_uppercase()] {
+        if !writings.contains(&w) {
+            writings.push(w);
+        }
+    }
+    assert_eq!(run(&mut e1, "Down").candidates, writings);
+
+    // 2. Choosing a case writing keeps zh on the token.
+    let mut e2 = make();
+    let o2 = run(&mut e2, "l a Down");
+    let la_upper_idx = row.len() + 2; // "LA"
+    assert!(la_upper_idx < o2.total as usize);
+    for _ in 0..la_upper_idx {
+        run(&mut e2, "Right");
+    }
+    let chosen_la = run(&mut e2, "Enter");
+    assert_eq!(chosen_la.preedit, "LA");
+    assert_eq!(run(&mut e2, "Down").candidates, ["LA", "la", "La", zh_word.as_str()]);
+
+    // 3. Choosing the last item (zh) turns the token back into the Chinese syllable fixed to zh_word.
+    let mut e3 = make();
+    let o3 = run(&mut e3, "l a Down");
+    for _ in 0..o3.total - 1 {
+        run(&mut e3, "Right");
+    }
+    let chosen_zh = run(&mut e3, "Enter");
+    assert_eq!(chosen_zh.preedit, zh_word);
+    assert_eq!(e3.syllables(), ["ㄇㄠ"]);
+
+    // 4. Esc keeps "la" + zh; re-pressing Down shows only ["la", "La", "LA", zh] (never english-next.tsv).
+    let mut e4 = make();
+    let esc = run(&mut e4, "l a Down Esc");
+    assert_eq!(esc.preedit, "la");
+    assert!(esc.candidates.is_empty());
+    assert_eq!(run(&mut e4, "Down").candidates, ["la", "La", "LA", zh_word.as_str()]);
+
+    // 5. Cmd-BS on completion and on zh item are both strict no-ops.
+    let mut e5 = make();
+    let o5 = run(&mut e5, "l a Down");
+    assert!(run(&mut e5, "Cmd-BS") == o5);
+    let mut at_zh = o5;
+    for _ in 1..at_zh.total {
+        at_zh = run(&mut e5, "Right");
+    }
+    assert_eq!(at_zh.candidates[at_zh.selected.unwrap()], zh_word);
+    assert!(run(&mut e5, "Cmd-BS") == at_zh);
+}
