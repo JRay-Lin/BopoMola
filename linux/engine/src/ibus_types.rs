@@ -19,6 +19,7 @@ pub const TYPE_HINT_MIN_VERSION: (u32, u32, u32) = (1, 5, 33);
 /// Keys of the engine properties (`IBusProperty.key`).
 pub const PROP_INPUT_MODE: &str = "InputMode";
 pub const PROP_FULL_WIDTH: &str = "FullWidth";
+pub const PROP_SIMPLIFIED_OUTPUT: &str = "SimplifiedOutput";
 /// `IBusPropType` NORMAL (clicking sends `PropertyActivate`) and TOGGLE.
 pub const PROP_TYPE_NORMAL: u32 = 0;
 pub const PROP_TYPE_TOGGLE: u32 = 1;
@@ -226,18 +227,31 @@ pub fn full_width_property(full_width: bool) -> Value<'static> {
     )
 }
 
-/// `RegisterProperties`' argument: `[InputMode, FullWidth]` under key scheme 2 (`full_width = Some(_)`), `[InputMode]` otherwise.
-pub fn engine_properties(english: bool, full_width: Option<bool>) -> Value<'static> {
+/// `UpdateProperty`'s argument for `SimplifiedOutput` (always registered): an `IBusProperty` variant.
+pub fn simplified_output_property(simplified: bool) -> Value<'static> {
+    toggle_property(
+        PROP_SIMPLIFIED_OUTPUT,
+        "簡體中文輸出",
+        "送出文字時轉成簡體中文",
+        if simplified { "簡" } else { "繁" },
+        simplified,
+    )
+}
+
+/// `RegisterProperties`' argument: `[InputMode, FullWidth, SimplifiedOutput]` under key scheme 2 (`full_width = Some(_)`),
+/// `[InputMode, SimplifiedOutput]` otherwise.
+pub fn engine_properties(english: bool, full_width: Option<bool>, simplified: bool) -> Value<'static> {
     let mut props = vec![input_mode_property(english)];
     if let Some(fw) = full_width {
         props.push(full_width_property(fw));
     }
+    props.push(simplified_output_property(simplified));
     prop_list(props)
 }
 
-/// `RegisterProperties`' argument holding only `InputMode` (scheme != 2).
+/// `RegisterProperties`' argument holding `InputMode` and `SimplifiedOutput` (scheme != 2, simplified = false).
 pub fn input_mode_list(english: bool) -> Value<'static> {
-    engine_properties(english, None)
+    engine_properties(english, None, false)
 }
 
 /// What a `PropertyActivate(name, state)` call targets under the current `scheme2` state.
@@ -245,12 +259,18 @@ pub fn input_mode_list(english: bool) -> Value<'static> {
 pub enum PropertyActivate {
     InputMode,
     FullWidth(bool),
+    SimplifiedOutput(bool),
 }
 
 pub fn property_activate(name: &str, state: u32, scheme2: bool) -> Option<PropertyActivate> {
     match name {
         PROP_INPUT_MODE => Some(PropertyActivate::InputMode),
         PROP_FULL_WIDTH if scheme2 => Some(PropertyActivate::FullWidth(state == PROP_STATE_CHECKED)),
+        PROP_SIMPLIFIED_OUTPUT => match state {
+            PROP_STATE_CHECKED => Some(PropertyActivate::SimplifiedOutput(true)),
+            PROP_STATE_UNCHECKED => Some(PropertyActivate::SimplifiedOutput(false)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -494,7 +514,7 @@ mod tests {
             let l = input_mode_list(english);
             assert_eq!(inner_sig(&l), "(sa{sv}av)");
             let Value::Array(a) = &fields(&l)[2] else { panic!("no property array") };
-            assert_eq!(a.len(), 1);
+            assert_eq!(a.len(), 2);
         }
     }
 
@@ -564,35 +584,53 @@ mod tests {
             )
         };
 
-        // Scheme 2: PropList carries both [InputMode, FullWidth] in one list.
-        for (english, fw, mode_sym, fw_sym, fw_state) in [
-            (false, false, "中", "半", PROP_STATE_UNCHECKED),
-            (true, true, "英", "全", PROP_STATE_CHECKED),
+        // Scheme 2: PropList carries [InputMode, FullWidth, SimplifiedOutput] in one list.
+        for (english, fw, simp, mode_sym, fw_sym, fw_state, simp_sym, simp_state) in [
+            (false, false, false, "中", "半", PROP_STATE_UNCHECKED, "繁", PROP_STATE_UNCHECKED),
+            (true, true, true, "英", "全", PROP_STATE_CHECKED, "簡", PROP_STATE_CHECKED),
         ] {
-            let list = engine_properties(english, Some(fw));
+            let list = engine_properties(english, Some(fw), simp);
             assert_eq!(inner_sig(&list), "(sa{sv}av)");
             let Value::Array(arr) = &fields(&list)[2] else { panic!("no property array") };
-            assert_eq!(arr.len(), 2);
+            assert_eq!(arr.len(), 3);
             let props: Vec<_> = arr.iter().map(prop_info).collect();
             assert_eq!(props[0], (PROP_INPUT_MODE.into(), PROP_TYPE_NORMAL, if english { "英文" } else { "中文" }.into(), PROP_STATE_UNCHECKED, mode_sym.into()));
             assert_eq!(props[1], (PROP_FULL_WIDTH.into(), PROP_TYPE_TOGGLE, "全形".into(), fw_state, fw_sym.into()));
+            assert_eq!(props[2], (PROP_SIMPLIFIED_OUTPUT.into(), PROP_TYPE_TOGGLE, "簡體中文輸出".into(), simp_state, simp_sym.into()));
         }
 
-        // Scheme 0/1: PropList carries [InputMode] only.
-        let list = engine_properties(false, None);
-        assert_eq!(inner_sig(&list), "(sa{sv}av)");
-        let Value::Array(arr) = &fields(&list)[2] else { panic!("no property array") };
-        assert_eq!(arr.len(), 1);
-        assert_eq!(prop_info(&arr[0]).0, PROP_INPUT_MODE);
+        // Scheme 0/1: PropList carries [InputMode, SimplifiedOutput] (SimplifiedOutput always visible).
+        for (simp, simp_sym, simp_state) in [(false, "繁", PROP_STATE_UNCHECKED), (true, "簡", PROP_STATE_CHECKED)] {
+            let list = engine_properties(false, None, simp);
+            assert_eq!(inner_sig(&list), "(sa{sv}av)");
+            let Value::Array(arr) = &fields(&list)[2] else { panic!("no property array") };
+            assert_eq!(arr.len(), 2);
+            assert_eq!(prop_info(&arr[0]).0, PROP_INPUT_MODE);
+            assert_eq!(
+                prop_info(&arr[1]),
+                (PROP_SIMPLIFIED_OUTPUT.into(), PROP_TYPE_TOGGLE, "簡體中文輸出".into(), simp_state, simp_sym.into())
+            );
+            let simp_prop = simplified_output_property(simp);
+            assert_eq!(inner_sig(&simp_prop), "(sa{sv}suvsvbbuvv)");
+            assert_eq!(text_of(&fields(&simp_prop)[6]), "送出文字時轉成簡體中文");
+        }
     }
 
     #[test]
-    fn property_activate_dispatches_both_properties_with_scheme2_gate() {
+    fn property_activate_dispatches_all_properties_and_validates_state() {
         assert_eq!(property_activate(PROP_INPUT_MODE, PROP_STATE_UNCHECKED, false), Some(PropertyActivate::InputMode));
         assert_eq!(property_activate(PROP_INPUT_MODE, PROP_STATE_CHECKED, true), Some(PropertyActivate::InputMode));
         assert_eq!(property_activate(PROP_FULL_WIDTH, PROP_STATE_CHECKED, true), Some(PropertyActivate::FullWidth(true)));
         assert_eq!(property_activate(PROP_FULL_WIDTH, PROP_STATE_UNCHECKED, true), Some(PropertyActivate::FullWidth(false)));
         assert_eq!(property_activate(PROP_FULL_WIDTH, PROP_STATE_CHECKED, false), None);
+        // SimplifiedOutput is active regardless of scheme2 and rejects PROP_STATE_INCONSISTENT (2) / invalid u32 (SEC-07).
+        for s2 in [false, true] {
+            assert_eq!(property_activate(PROP_SIMPLIFIED_OUTPUT, PROP_STATE_CHECKED, s2), Some(PropertyActivate::SimplifiedOutput(true)));
+            assert_eq!(property_activate(PROP_SIMPLIFIED_OUTPUT, PROP_STATE_UNCHECKED, s2), Some(PropertyActivate::SimplifiedOutput(false)));
+            assert_eq!(property_activate(PROP_SIMPLIFIED_OUTPUT, 2, s2), None);
+            assert_eq!(property_activate(PROP_SIMPLIFIED_OUTPUT, 3, s2), None);
+            assert_eq!(property_activate(PROP_SIMPLIFIED_OUTPUT, u32::MAX, s2), None);
+        }
         assert_eq!(property_activate("Unknown", PROP_STATE_UNCHECKED, true), None);
     }
 

@@ -42,6 +42,8 @@ pub const MODE: u32 = 32;
 pub const REAP: u32 = 64;
 /// FullWidth state or status-area availability changed.
 pub const FULL_WIDTH: u32 = 128;
+/// SimplifiedOutput state changed.
+pub const SIMPLIFIED: u32 = 256;
 
 /// Core `KIND_SPACE` (`shanjie.h: 2`, local copy so `linux/engine/src/keys.rs` stays untouched).
 const KIND_SPACE: u32 = 2;
@@ -458,7 +460,15 @@ pub struct QuickSettings {
     pub candidate_vertical: u32,
 }
 
-const QUICK_KEYS: [&str; 4] = [ws::VAL_KEY_SCHEME, ws::VAL_PREDICTION, ws::VAL_RERANK, ws::VAL_CANDIDATE_VERTICAL];
+const WRITER_SLOTS: usize = 5;
+const SLOT_SIMPLIFIED: usize = 4;
+const WRITER_KEYS: [&str; WRITER_SLOTS] = [
+    ws::VAL_KEY_SCHEME,
+    ws::VAL_PREDICTION,
+    ws::VAL_RERANK,
+    ws::VAL_CANDIDATE_VERTICAL,
+    ws::VAL_SIMPLIFIED_OUTPUT,
+];
 
 impl QuickSettings {
     pub fn valid(&self) -> bool {
@@ -478,7 +488,7 @@ impl QuickSettings {
         [self.key_scheme, self.prediction, self.rerank, self.candidate_vertical]
     }
 
-    fn overlay(&mut self, slots: &[Option<u32>; 4]) {
+    fn overlay(&mut self, slots: &[Option<u32>; WRITER_SLOTS]) {
         if let Some(v) = slots[0] {
             self.key_scheme = v;
         }
@@ -496,11 +506,11 @@ impl QuickSettings {
 
 #[derive(Default)]
 struct WriterState {
-    pending: [Option<u32>; 4],
-    in_flight: [Option<u32>; 4],
-    /// Tracks per-slot keys whose background `sf::write` failed so a subsequent apply retries them even if
-    /// another slot succeeds in the meantime or `prev == next`.
-    failed_slots: [bool; 4],
+    pending: [Option<u32>; WRITER_SLOTS],
+    in_flight: [Option<u32>; WRITER_SLOTS],
+    /// Tracks per-slot keys whose background `sf::write` failed so a subsequent apply retries them (0..4)
+    /// or `reconcile_simplified_writer` rolls back slot 4 (`SEC-02`).
+    failed_slots: [bool; WRITER_SLOTS],
     shutdown: bool,
 }
 
@@ -526,8 +536,8 @@ impl WriterTestHooks {
 struct SettingsWriter {
     shared: Arc<(Mutex<WriterState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    test_xdg: Option<PathBuf>,
+    /// Isolated config root for unit & integration tests (`None` in production `Client::new`).
+    xdg_override: Option<PathBuf>,
     #[cfg(test)]
     hooks: Arc<WriterTestHooks>,
 }
@@ -537,16 +547,14 @@ impl SettingsWriter {
         Self {
             shared: Arc::new((Mutex::new(WriterState::default()), Condvar::new())),
             handle: None,
-            #[cfg(test)]
-            test_xdg: None,
+            xdg_override: None,
             #[cfg(test)]
             hooks: Arc::new(WriterTestHooks::default()),
         }
     }
 
     fn settings_path(&self) -> Option<PathBuf> {
-        #[cfg(test)]
-        if let Some(ref xdg) = self.test_xdg {
+        if let Some(ref xdg) = self.xdg_override {
             return Some(xdg.join(sf::DIR_NAME).join(sf::FILE_NAME));
         }
         sf::path()
@@ -557,15 +565,13 @@ impl SettingsWriter {
             return true;
         }
         let shared = Arc::clone(&self.shared);
-        #[cfg(test)]
-        let test_xdg = self.test_xdg.clone();
+        let xdg_override = self.xdg_override.clone();
         #[cfg(test)]
         let hooks = Arc::clone(&self.hooks);
         match std::thread::Builder::new().name("bopomola-cfg".into()).spawn(move || {
             writer_loop(
                 shared,
-                #[cfg(test)]
-                test_xdg,
+                xdg_override,
                 #[cfg(test)]
                 hooks,
             );
@@ -595,7 +601,7 @@ impl Drop for SettingsWriter {
 
 fn writer_loop(
     shared: Arc<(Mutex<WriterState>, Condvar)>,
-    #[cfg(test)] test_xdg: Option<PathBuf>,
+    xdg_override: Option<PathBuf>,
     #[cfg(test)] hooks: Arc<WriterTestHooks>,
 ) {
     let (lock, cv) = &*shared;
@@ -609,15 +615,15 @@ fn writer_loop(
                 break;
             }
             let taken = g.pending;
-            g.pending = [None; 4];
+            g.pending = [None; WRITER_SLOTS];
             g.in_flight = taken;
             taken
         };
 
-        let mut changes: Vec<(&str, u32)> = Vec::with_capacity(4);
+        let mut changes: Vec<(&str, u32)> = Vec::with_capacity(WRITER_SLOTS);
         for (i, val) in batch.iter().enumerate() {
             if let Some(v) = *val {
-                changes.push((QUICK_KEYS[i], v));
+                changes.push((WRITER_KEYS[i], v));
             }
         }
         let mut write_failed = false;
@@ -625,11 +631,7 @@ fn writer_loop(
             #[cfg(test)]
             WriterTestHooks::run(&hooks.on_before_write);
 
-            #[cfg(not(test))]
-            let res = sf::write(&changes);
-
-            #[cfg(test)]
-            let res = if let Some(ref xdg) = test_xdg {
+            let res = if let Some(ref xdg) = xdg_override {
                 sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &changes)
             } else {
                 sf::write(&changes)
@@ -638,7 +640,9 @@ fn writer_loop(
             if let Err(_e) = res {
                 write_failed = true;
                 #[cfg(not(test))]
-                eprintln!("bopomola: failed to save settings");
+                if xdg_override.is_none() {
+                    eprintln!("bopomola: failed to save settings");
+                }
             }
 
             #[cfg(test)]
@@ -647,7 +651,7 @@ fn writer_loop(
 
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.in_flight = [None; 4];
+            g.in_flight = [None; WRITER_SLOTS];
             for (i, val) in batch.iter().enumerate() {
                 if val.is_some() {
                     g.failed_slots[i] = write_failed;
@@ -691,6 +695,12 @@ pub struct Client {
     last_config_gen: u64,
     /// Monotonic generation bumped on every disconnect or FullWidth disablement so stale per-`Ctx` flags read false.
     fw_gen: u64,
+    /// Effective `SimplifiedOutput` state (initialized from disk, updated optimistically on panel toggle and reconciled from engine/disk).
+    simplified_output: bool,
+    /// Bounded deadline (`now() + SCHEME2_SETTLE_MS`) while a `SimplifiedOutput` toggle settles across the engine's hot-reload window.
+    simplified_settle_until_ms: Option<u64>,
+    /// `last_config_gen` observed when the `SimplifiedOutput` toggle began, allowing early confirmation once `config_gen` advances.
+    simplified_base_gen: Option<u64>,
     /// Background settings writer; joined in `Drop` before `dlclose`.
     writer: SettingsWriter,
 }
@@ -700,6 +710,14 @@ impl Client {
     /// be owned by the user, `BOPOMOLA_DATA` passes).
     pub fn new(path: Option<PathBuf>, engine: PathBuf, dev: bool) -> Self {
         Self::new_inner(path, engine, dev, SettingsWriter::new())
+    }
+
+    /// Integration-test constructor with an isolated `XDG_CONFIG_HOME` (never mutates process environment).
+    #[doc(hidden)]
+    pub fn new_with_xdg(path: Option<PathBuf>, engine: PathBuf, dev: bool, xdg: PathBuf) -> Self {
+        let mut w = SettingsWriter::new();
+        w.xdg_override = Some(xdg);
+        Self::new_inner(path, engine, dev, w)
     }
 
     fn new_inner(path: Option<PathBuf>, engine: PathBuf, dev: bool, writer: SettingsWriter) -> Self {
@@ -726,12 +744,18 @@ impl Client {
             last_scheme_check_ms: 0,
             last_config_gen: 0,
             fw_gen: 1,
+            simplified_output: false,
+            simplified_settle_until_ms: None,
+            simplified_base_gen: None,
             writer,
         };
         let (disk, _) = c.read_disk_settings();
         c.scheme2 = disk.key_scheme == 2;
         c.layout = disk.layout;
         c.config.cjk_spacing = disk.cjk_spacing;
+        // SEC-05: seed both `simplified_output` and `config.simplified_output` from disk at startup.
+        c.simplified_output = disk.simplified_output;
+        c.config.simplified_output = disk.simplified_output;
         c
     }
 
@@ -784,24 +808,67 @@ impl Client {
         self.connected() && self.full_width_enabled() && ctx.full_width && ctx.fw_gen == self.fw_gen
     }
 
-    fn fw_state(&self, ctx: &Ctx) -> (bool, bool) {
-        (self.full_width_enabled(), self.full_width(ctx))
+    /// Current `SimplifiedOutput` state (initialized from disk, updated on panel toggles and engine/disk sync).
+    pub fn simplified_output(&self) -> bool {
+        self.simplified_output
     }
 
-    fn with_fw_flag(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> u32) -> u32 {
-        let before = self.fw_state(ctx);
+    /// Fast mutex-only rollback if background slot 4 (`SimplifiedOutput`) failed while idle (`SEC-02`).
+    /// Only reads disk in the rare failure case when disconnected (or before first `Welcome`).
+    fn reconcile_simplified_writer(&mut self) {
+        let rollback = {
+            let mut g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.failed_slots[SLOT_SIMPLIFIED]
+                || g.pending[SLOT_SIMPLIFIED].is_some()
+                || g.in_flight[SLOT_SIMPLIFIED].is_some()
+            {
+                return;
+            }
+            g.failed_slots[SLOT_SIMPLIFIED] = false;
+            if self.connected() && self.last_config_gen > 0 {
+                self.config.simplified_output
+            } else {
+                self.writer
+                    .settings_path()
+                    .and_then(|p| sf::read_hardened(&p).ok())
+                    .map(|(text, _)| sf::parse(&text))
+                    .unwrap_or_else(|| sf::parse(""))
+                    .simplified_output
+            }
+        };
+        self.simplified_settle_until_ms = None;
+        self.simplified_base_gen = None;
+        self.simplified_output = rollback;
+    }
+
+    fn status_state(&self, ctx: &Ctx) -> (bool, bool, bool) {
+        (self.full_width_enabled(), self.full_width(ctx), self.simplified_output)
+    }
+
+    fn with_status_flags(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> u32) -> u32 {
+        let before = self.status_state(ctx);
         let mut flags = f(self, ctx);
-        if self.fw_state(ctx) != before {
+        self.reconcile_simplified_writer();
+        let after = self.status_state(ctx);
+        if (after.0, after.1) != (before.0, before.1) {
             flags |= FULL_WIDTH;
+        }
+        if after.2 != before.2 {
+            flags |= SIMPLIFIED;
         }
         flags
     }
 
-    fn with_fw_flag_out(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> (u32, Option<Out>)) -> (u32, Option<Out>) {
-        let before = self.fw_state(ctx);
+    fn with_status_flags_out(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> (u32, Option<Out>)) -> (u32, Option<Out>) {
+        let before = self.status_state(ctx);
         let (mut flags, out) = f(self, ctx);
-        if self.fw_state(ctx) != before {
+        self.reconcile_simplified_writer();
+        let after = self.status_state(ctx);
+        if (after.0, after.1) != (before.0, before.1) {
             flags |= FULL_WIDTH;
+        }
+        if after.2 != before.2 {
+            flags |= SIMPLIFIED;
         }
         (flags, out)
     }
@@ -860,6 +927,22 @@ impl Client {
                 }
             }
         }
+        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active unless engine converged or advanced past `base_gen`.
+        let simplified_settled = match self.simplified_settle_until_ms {
+            None => true,
+            Some(until) => {
+                cfg.simplified_output == self.simplified_output
+                    || self.now() >= until
+                    || self.simplified_base_gen.is_some_and(|b| cfg.config_gen > b)
+            }
+        };
+        if simplified_settled {
+            self.simplified_output = cfg.simplified_output;
+            self.simplified_settle_until_ms = None;
+            self.simplified_base_gen = None;
+        } else if self.simplified_base_gen.is_none() && cfg.config_gen > 0 {
+            self.simplified_base_gen = Some(cfg.config_gen);
+        }
         // Any engine config reload (`config_gen` advance) clears `full_width` in `serve.rs`, so bump `fw_gen` in lockstep.
         if config_gen_changed || (was_enabled && !self.full_width_enabled()) {
             self.bump_fw_gen();
@@ -871,6 +954,7 @@ impl Client {
         if cfg != self.config
             || cfg.config_gen != self.last_config_gen
             || self.scheme2_settle_until_ms.is_some_and(|until| self.now() >= until)
+            || self.simplified_settle_until_ms.is_some_and(|until| self.now() >= until)
             || (self.scheme2 && !self.scheme2_confirmed && self.scheme2_settle_until_ms.is_none())
         {
             self.sync_engine_config(cfg);
@@ -973,7 +1057,8 @@ impl Client {
         }
         let needs_retry = {
             let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.failed_slots.iter().any(|&f| f)
+            // SEC-02: only check quick-settings slots 0..4 so slot 4 (SimplifiedOutput) failures never spin empty batches.
+            g.failed_slots[..4].iter().any(|&f| f)
         };
         if !any && !needs_retry {
             return true;
@@ -1195,7 +1280,24 @@ impl Client {
         if now.saturating_sub(self.last_scheme_check_ms) >= SCHEME_CHECK_GAP_MS {
             self.last_scheme_check_ms = now;
             let was_enabled = self.full_width_enabled();
-            let (disk, key_scheme_clean) = self.read_disk_settings();
+            let simplified_settling = self.simplified_settle_until_ms.is_some_and(|until| now < until);
+            let (disk, key_scheme_clean, simplified_sync) = {
+                let (lock, _cv) = &*self.writer.shared;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let parsed = self
+                    .writer
+                    .settings_path()
+                    .and_then(|p| sf::read_hardened(&p).ok())
+                    .map(|(text, _)| sf::parse(&text))
+                    .unwrap_or_else(|| sf::parse(""));
+                let key_scheme_clean = g.pending[0].is_none() && g.in_flight[0].is_none() && !g.failed_slots[0];
+                let slot4_idle = g.pending[SLOT_SIMPLIFIED].is_none() && g.in_flight[SLOT_SIMPLIFIED].is_none();
+                let sync_simp = slot4_idle && !simplified_settling;
+                if sync_simp {
+                    g.failed_slots[SLOT_SIMPLIFIED] = false;
+                }
+                (parsed, key_scheme_clean, sync_simp)
+            };
             if key_scheme_clean {
                 let was_s2 = self.scheme2;
                 self.scheme2 = disk.key_scheme == 2;
@@ -1216,14 +1318,22 @@ impl Client {
                     self.scheme2_base_gen = None;
                 }
             }
+            // SEC-05: sync external `SimplifiedOutput` edits regardless of `self.connected()` when slot 4 is idle and not settling.
+            if simplified_sync {
+                self.simplified_output = disk.simplified_output;
+                self.simplified_settle_until_ms = None;
+                self.simplified_base_gen = None;
+            }
             if !self.connected() {
                 self.layout = disk.layout;
                 self.config.cjk_spacing = disk.cjk_spacing;
+                self.config.simplified_output = disk.simplified_output;
             }
             if was_enabled && !self.full_width_enabled() {
                 self.bump_fw_gen();
             }
         }
+        self.reconcile_simplified_writer();
         let hard = self.now() + SHORT_MS;
         self.sync_app(ctx.id, program, hard);
     }
@@ -1233,7 +1343,7 @@ impl Client {
     /// the server clears its full-width state instead of leaving it desynced. Returns `FULL_WIDTH` when disconnecting cleared
     /// this context's full-width indicator (normal focus-out returns `PASS` and preserves per-context full-width).
     pub fn release(&mut self, ctx: &mut Ctx) -> u32 {
-        self.with_fw_flag(ctx, |c, x| {
+        self.with_status_flags(ctx, |c, x| {
             c.release_inner(x);
             PASS
         })
@@ -1259,7 +1369,7 @@ impl Client {
     /// The capability flags or the program changed: entering a password field mid-composition (or with a key's answer still
     /// owed, which would otherwise land in the field) drops it (`CLEAR`).
     pub fn update(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
-        self.with_fw_flag(ctx, |c, x| c.update_inner(x, caps, program))
+        self.with_status_flags(ctx, |c, x| c.update_inner(x, caps, program))
     }
 
     fn update_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
@@ -1281,7 +1391,37 @@ impl Client {
 
     /// Toggle full-width for `ctx` (invoked from the fcitx5 StatusArea `FullWidthAction::activate`).
     pub fn toggle_full_width(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
-        self.with_fw_flag(ctx, |c, x| c.toggle_full_width_inner(x, caps, program))
+        self.with_status_flags(ctx, |c, x| c.toggle_full_width_inner(x, caps, program))
+    }
+
+    /// Toggle Simplified Chinese output (invoked from the fcitx5 StatusArea `SimplifiedAction::activate`).
+    /// Persists asynchronously via slot 4 of `SettingsWriter`; fail-closed on password fields/managers (`SEC-02`).
+    pub fn toggle_simplified_output(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        self.with_status_flags(ctx, |c, x| c.toggle_simplified_output_inner(x, caps, program))
+    }
+
+    fn toggle_simplified_output_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        let flags = self.update_inner(ctx, caps, program);
+        if ctx.gate.passthrough() {
+            return flags;
+        }
+        // SEC-02: roll back any prior failed slot-4 write before flipping so a second click retries `1` instead of writing `0`.
+        self.reconcile_simplified_writer();
+        if !self.writer.ensure_started() {
+            return flags;
+        }
+        let next = !self.simplified_output;
+        let (lock, cv) = &*self.writer.shared;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending[SLOT_SIMPLIFIED] = Some(u32::from(next));
+            g.failed_slots[SLOT_SIMPLIFIED] = false;
+        }
+        cv.notify_one();
+        self.simplified_output = next;
+        self.simplified_settle_until_ms = Some(self.now().saturating_add(SCHEME2_SETTLE_MS));
+        self.simplified_base_gen = (self.last_config_gen > 0).then_some(self.last_config_gen);
+        flags | SIMPLIFIED
     }
 
     fn toggle_full_width_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
@@ -1358,7 +1498,7 @@ impl Client {
     /// One fcitx5 key event (`sym` keysym, `code` X keycode = evdev + 8, `states` fcitx5 `KeyStates`).
     #[allow(clippy::too_many_arguments)]
     pub fn key(&mut self, ctx: &mut Ctx, sym: u32, code: u32, states: u32, release: bool, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
-        self.with_fw_flag_out(ctx, |c, x| c.key_inner(x, sym, code, states, release, caps, program))
+        self.with_status_flags_out(ctx, |c, x| c.key_inner(x, sym, code, states, release, caps, program))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1589,7 +1729,7 @@ impl Client {
 
     /// A mouse click on candidate `index`. Never connects: with no connection the click does nothing.
     pub fn pick(&mut self, ctx: &mut Ctx, index: u32, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
-        self.with_fw_flag_out(ctx, |c, x| c.pick_inner(x, index, caps, program))
+        self.with_status_flags_out(ctx, |c, x| c.pick_inner(x, index, caps, program))
     }
 
     fn pick_inner(&mut self, ctx: &mut Ctx, index: u32, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
@@ -1644,7 +1784,7 @@ impl Client {
 
     /// The poll timer of a context: a rerank / prediction poll (40 ms), or the owed key's answer.
     pub fn tick(&mut self, ctx: &mut Ctx) -> (u32, Option<Out>) {
-        self.with_fw_flag_out(ctx, |c, x| c.tick_inner(x))
+        self.with_status_flags_out(ctx, |c, x| c.tick_inner(x))
     }
 
     fn tick_inner(&mut self, ctx: &mut Ctx) -> (u32, Option<Out>) {
@@ -1756,7 +1896,7 @@ impl Client {
     /// A Shift key event: only a clean lone tap of the right Shift toggles 中／英 (`ShiftToggle` on, `ShiftSide` both or right;
     /// fcitx5 keeps the left Shift for its own). Shift itself always goes on to fcitx5.
     fn shift_key(&mut self, ctx: &mut Ctx, right: bool, states: u32, release: bool) -> (u32, Option<Out>) {
-        self.with_fw_flag_out(ctx, |c, x| c.shift_key_inner(x, right, states, release))
+        self.with_status_flags_out(ctx, |c, x| c.shift_key_inner(x, right, states, release))
     }
 
     fn shift_key_inner(&mut self, ctx: &mut Ctx, right: bool, states: u32, release: bool) -> (u32, Option<Out>) {
@@ -1933,13 +2073,13 @@ mod tests {
 
     fn client_with_xdg(xdg: &PathBuf) -> Client {
         let mut w = SettingsWriter::new();
-        w.test_xdg = Some(xdg.clone());
+        w.xdg_override = Some(xdg.clone());
         Client::new_inner(None, PathBuf::from("/nonexistent"), false, w)
     }
 
     fn client_with_sock_and_xdg(sock: &std::path::Path, engine: PathBuf, dev: bool, xdg: &PathBuf) -> Client {
         let mut w = SettingsWriter::new();
-        w.test_xdg = Some(xdg.clone());
+        w.xdg_override = Some(xdg.clone());
         Client::new_inner(Some(sock.to_path_buf()), engine, dev, w)
     }
 
@@ -3919,6 +4059,197 @@ mod tests {
                 (keys::KIND_CHAR, u32::from(';'), keys::MOD_CONTROL),
             ]
         );
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    // ---- SimplifiedOutput regression tests (LINUX-PARITY-4, SEC-02 & SEC-05) ----
+
+    #[test]
+    fn simplified_slot4_failure_rolls_back_immediately_and_does_not_spin_quick_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let xdg = temp_xdg("simp-fail");
+        let bdir = xdg.join("bopomola");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = xdg.join("real.conf");
+        std::fs::write(&real, "SimplifiedOutput=0\n").unwrap();
+        let conf = bdir.join("settings.conf");
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "")));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let (tx_cleared, rx_cleared) = mpsc::channel();
+        let cleared_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cc = Arc::clone(&cleared_count);
+        *c.writer.hooks.on_in_flight_cleared.lock().unwrap() = Some(Box::new(move || {
+            cc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = tx_cleared.send(());
+        }));
+
+        let mut ctx = c.new_ctx();
+        // Connect first (config_gen = 1, simplified_output = false).
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && !c.simplified_output());
+
+        // (1) Toggle -> optimistic true; background write fails on symlink settings.conf -> failed_slots[4] = true.
+        let ft = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).expect("slot 4 write finished");
+        assert_eq!(cleared_count.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // (3) settings_apply_async(prev, prev) must NOT wake the writer on failed_slots[4] (`failed_slots[..4]`).
+        let qs = c.settings_read();
+        assert!(c.settings_apply_async(qs, qs));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cleared_count.load(std::sync::atomic::Ordering::Acquire), 1, "failed_slots[4] must not spin quick settings");
+
+        // (1) Next tick / key / release while connected with unchanged config_gen rolls back immediately and emits SIMPLIFIED.
+        let (ftick, _) = c.tick(&mut ctx);
+        assert!(ftick & SIMPLIFIED != 0, "tick must emit SIMPLIFIED on failed slot 4 rollback");
+        assert!(!c.simplified_output(), "simplified_output rolled back to false");
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        // Same test for key() path: toggle again -> fails -> key() rolls back with SIMPLIFIED.
+        let ft2 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft2 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (fkey, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(fkey & SIMPLIFIED != 0 && !c.simplified_output());
+
+        // (2) Click 1 fails -> replace symlink with regular writable file -> Click 2 retries `1` (not `0`)!
+        let ft3 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft3 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Fix settings.conf before Click 2 (without calling tick/key in between).
+        std::fs::remove_file(&conf).unwrap();
+        std::fs::write(&conf, "SimplifiedOutput=0\n").unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ft4 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft4 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(c);
+        server.join().unwrap();
+
+        let persisted = sf::parse(&std::fs::read_to_string(&conf).unwrap());
+        assert!(persisted.simplified_output, "second click after failure must retry 1, not write 0");
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_settle_window_prevents_flicker_and_expiry_reconciles() {
+        use std::os::unix::net::UnixListener;
+
+        let xdg = temp_xdg("simp-settle");
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "")));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && !c.simplified_output());
+
+        // Toggle on -> settle window active; stale ClientConfig { simplified_output: false } must NOT flicker back.
+        let ft = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft & SIMPLIFIED != 0 && c.simplified_output());
+        let (f_mid, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_mid & SIMPLIFIED, 0, "stale engine config during settle window must not flicker");
+        assert!(c.simplified_output());
+
+        // Expire the 3 s settle window while engine still reports simplified_output = false: next key reconciles.
+        c.simplified_settle_until_ms = Some(0);
+        let (f_exp, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f_exp & SIMPLIFIED != 0, "settle expiry must emit SIMPLIFIED and reconcile");
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_external_edit_synced_on_connected_focus_in_and_password_rejected() {
+        use std::os::unix::net::UnixListener;
+
+        let xdg = temp_xdg("simp-focus-pw");
+        write_conf_xdg(&xdg, &[(ws::VAL_SIMPLIFIED_OUTPUT, 0)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "測"))),
+                    ClientMsg::Release { .. } => {}
+                    _ => {}
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        assert!(!c.simplified_output() && !c.config.simplified_output);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && ctx.composing());
+
+        // (6) CAP_PASSWORD mid-composition: returns CLEAR, drops composition, does NOT flip or write settings.conf.
+        let f_pw = c.toggle_simplified_output(&mut ctx, CAP_PASSWORD, b"kate");
+        assert_eq!(f_pw & CLEAR, CLEAR);
+        assert_eq!(f_pw & SIMPLIFIED, 0);
+        assert!(!ctx.composing() && !c.simplified_output());
+
+        // (6) Password manager (KeePassXC): returns PASS, does NOT flip or write settings.conf.
+        let f_pm = c.toggle_simplified_output(&mut ctx, 0, b"org.keepassxc.KeePassXC");
+        assert_eq!(f_pm, PASS);
+        assert!(!c.simplified_output());
+        assert!(!sf::parse(&std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap()).simplified_output);
+
+        // (5) External edit SimplifiedOutput=1 while connected: focus_in picks it up before any key event (`SEC-05`).
+        write_conf_xdg(&xdg, &[(ws::VAL_SIMPLIFIED_OUTPUT, 1)]);
+        c.base = Instant::now() - Duration::from_secs(2);
+        c.last_scheme_check_ms = 0;
+        c.focus_in(&mut ctx, b"kate");
+        assert!(c.connected(), "focus_in keeps connection alive");
+        assert!(c.simplified_output(), "connected focus_in must sync external SimplifiedOutput=1 from disk");
+
+        // Fresh Client::new_inner initializes both simplified_output and config.simplified_output from disk (`SEC-05`).
+        let c2 = client_with_xdg(&xdg);
+        assert!(c2.simplified_output() && c2.config.simplified_output);
+
+        drop(c2);
+        drop(c);
+        server.join().unwrap();
         std::fs::remove_dir_all(&xdg).unwrap();
     }
 }

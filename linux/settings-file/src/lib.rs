@@ -111,6 +111,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_SHIFT_TOGGLE, 1),
     (ws::VAL_SHIFT_SIDE, 2),
     (ws::VAL_CJK_SPACING, 1),
+    (ws::VAL_SIMPLIFIED_OUTPUT, 1),
     (ws::VAL_DEMOTE_SENSITIVE, 1),
     (ws::VAL_RERANK, 1),
     (ws::VAL_RERANK_LEVEL, 2),
@@ -301,6 +302,12 @@ mod tests {
         assert_eq!(parse("SpaceBehavior=2\n").space_behavior, 2);
         assert_eq!(parse("SpaceBehavior=3\n").space_behavior, 0);
         assert_eq!(parse("SpaceBehavior=99\n").space_behavior, 0);
+        // SimplifiedOutput: default false; 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("").simplified_output);
+        assert!(!parse("SimplifiedOutput=0\n").simplified_output);
+        assert!(parse("SimplifiedOutput=1\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=2\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=99\n").simplified_output);
     }
 
     #[test]
@@ -338,6 +345,7 @@ mod tests {
         assert!(valid(ws::VAL_PACK_LEGAL, 0) && valid(ws::VAL_PACK_LEGAL, 1) && !valid(ws::VAL_PACK_LEGAL, 2));
         assert!(valid(ws::VAL_PACK_ASTRO, 0) && valid(ws::VAL_PACK_ASTRO, 1) && !valid(ws::VAL_PACK_ASTRO, 2));
         assert!(valid(ws::VAL_ENGLISH_RAW_PREEDIT, 0) && valid(ws::VAL_ENGLISH_RAW_PREEDIT, 1) && !valid(ws::VAL_ENGLISH_RAW_PREEDIT, 2));
+        assert!(valid(ws::VAL_SIMPLIFIED_OUTPUT, 0) && valid(ws::VAL_SIMPLIFIED_OUTPUT, 1) && !valid(ws::VAL_SIMPLIFIED_OUTPUT, 2));
         assert!(valid(ws::VAL_SHUANGPIN_SCHEME, 0) && valid(ws::VAL_SHUANGPIN_SCHEME, 1) && valid(ws::VAL_SHUANGPIN_SCHEME, 2) && !valid(ws::VAL_SHUANGPIN_SCHEME, 3));
         assert!(valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 1) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert!(valid("FuzzyFlags", 63) && !valid("FuzzyFlags", 64));

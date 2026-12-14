@@ -7,7 +7,8 @@
 use crate::config;
 use shanjie_win_proto::settings::Settings;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub const POLL: Duration = Duration::from_secs(1);
 
@@ -104,6 +105,132 @@ pub fn watch(path: &Path, initial: Option<Stamp>, mut apply: impl FnMut(Settings
     }
 }
 
+struct WriteSlot<T> {
+    pending: Option<T>,
+    #[cfg(test)]
+    closed: bool,
+}
+
+/// Non-blocking latest-value coalescing channel from D-Bus handlers to the settings reloader thread (`SEC-01`).
+pub struct WriteChannel<T> {
+    inner: Arc<(Mutex<WriteSlot<T>>, Condvar)>,
+}
+
+impl<T> Clone for WriteChannel<T> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+impl<T> WriteChannel<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(WriteSlot {
+                    pending: None,
+                    #[cfg(test)]
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Enqueues the latest request without blocking on disk I/O (O(1) latest-value coalescing) and wakes the reloader.
+    pub fn enqueue(&self, req: T) {
+        let (lock, cv) = &*self.inner;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending = Some(req);
+        }
+        cv.notify_one();
+    }
+
+    #[cfg(test)]
+    fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+        }
+        cv.notify_one();
+    }
+}
+
+impl<T> Default for WriteChannel<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Wakeable settings watcher (`SEC-01`, `SEC-03`): sleeps until monotonic `next_poll` or an enqueued write request.
+/// Write wakeups run `write_fn` -> `config::read_hardened` -> `config::parse` -> `poller.done(Some(read_stamp))` -> `apply`,
+/// never advancing `poller` on write/read errors and never accelerating or starving the [`POLL`] cadence for external edits.
+/// `notify` always runs after handling a write request so callers converge to the actual persisted state.
+pub fn watch_with_writes<V, M, E>(
+    path: &Path,
+    initial: Option<Stamp>,
+    channel: WriteChannel<(V, M)>,
+    mut write_fn: impl FnMut(V) -> Result<(), E>,
+    mut apply: impl FnMut(Settings),
+    mut notify: impl FnMut(M),
+) -> ! {
+    watch_with_writes_inner(path, initial, POLL, &channel, &mut write_fn, &mut apply, &mut notify);
+    unreachable!("watch_with_writes_inner only returns when channel is closed in tests")
+}
+
+fn watch_with_writes_inner<V, M, E>(
+    path: &Path,
+    initial: Option<Stamp>,
+    poll_interval: Duration,
+    channel: &WriteChannel<(V, M)>,
+    write_fn: &mut impl FnMut(V) -> Result<(), E>,
+    apply: &mut impl FnMut(Settings),
+    notify: &mut impl FnMut(M),
+) {
+    let mut poller = Poller::new(initial);
+    let mut next_poll = Instant::now() + poll_interval;
+    let (lock, cv) = &*channel.inner;
+    loop {
+        let req = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(req) = g.pending.take() {
+                    break Some(req);
+                }
+                #[cfg(test)]
+                if g.closed {
+                    return;
+                }
+                let wait = next_poll.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    break None;
+                }
+                let (ng, _) = cv.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
+                g = ng;
+            }
+        };
+
+        if let Some((desired, meta)) = req {
+            if write_fn(desired).is_ok() {
+                if let Ok((text, read_stamp)) = config::read_hardened(path) {
+                    let parsed = config::parse(&text);
+                    poller.done(Some(read_stamp));
+                    apply(parsed);
+                }
+            }
+            notify(meta);
+        }
+
+        if Instant::now() >= next_poll {
+            if let Some(s) = poll_once(path, &mut poller) {
+                apply(s);
+            }
+            next_poll = Instant::now() + poll_interval;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +319,231 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         assert!(poll_once(&f, &mut p).is_none());
         assert_eq!(poll_once(&f, &mut p).map(|s| s.key_scheme), Some(crate::config::parse("").key_scheme));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!("bopomola-reload-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn write_channel_enqueue_is_nonblocking_and_coalesces_under_slow_writer() {
+        use std::sync::mpsc;
+
+        let d = tmp_dir("coalesce");
+        let f = d.join("settings.conf");
+        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let notified = Arc::new(Mutex::new(Vec::new()));
+        let written_w = Arc::clone(&written);
+        let applied_w = Arc::clone(&applied);
+        let notified_w = Arc::clone(&notified);
+        let f_w = f.clone();
+
+        let h = std::thread::spawn(move || {
+            let mut first = true;
+            watch_with_writes_inner(
+                &f_w,
+                None,
+                Duration::from_secs(60),
+                &ch_w,
+                &mut |val: bool| -> Result<(), ()> {
+                    written_w.lock().unwrap().push(val);
+                    if first {
+                        first = false;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    std::fs::write(&f_w, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())
+                },
+                &mut |s| applied_w.lock().unwrap().push(s.simplified_output),
+                &mut |meta| {
+                    notified_w.lock().unwrap().push(meta);
+                    let _ = done_tx.send(meta);
+                },
+            );
+        });
+
+        // (a) Enqueue first request and wait until writer is blocked inside write_fn.
+        ch.enqueue((true, 1));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("writer entered");
+
+        // (a) & (b) Multiple toggles while writer is blocked must return immediately (<1 ms in steady state) and coalesce to latest.
+        let t0 = Instant::now();
+        ch.enqueue((false, 2));
+        ch.enqueue((true, 3));
+        ch.enqueue((false, 4));
+        let enqueue_elapsed = t0.elapsed();
+        assert!(enqueue_elapsed < Duration::from_millis(50), "enqueue blocked: {enqueue_elapsed:?}");
+
+        release_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 4);
+        ch.close();
+        h.join().unwrap();
+
+        assert_eq!(*written.lock().unwrap(), vec![true, false], "intermediate toggles 2 & 3 coalesced");
+        assert_eq!(*applied.lock().unwrap(), vec![true, false]);
+        assert_eq!(*notified.lock().unwrap(), vec![1, 4]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn write_readback_detects_concurrent_external_edit_via_two_poll_debounce() {
+        use std::sync::mpsc;
+
+        let d = tmp_dir("extedit");
+        let f = d.join("settings.conf");
+        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let (notified_tx, notified_rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let applied_w = Arc::clone(&applied);
+        let f_w = f.clone();
+
+        let h = std::thread::spawn(move || {
+            watch_with_writes_inner(
+                &f_w,
+                None,
+                Duration::from_millis(40),
+                &ch_w,
+                &mut |val: bool| -> Result<(), ()> {
+                    let tmp = f_w.with_extension("tmp");
+                    std::fs::write(&tmp, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())?;
+                    std::fs::rename(&tmp, &f_w).map_err(|_| ())
+                },
+                &mut |s| {
+                    applied_w.lock().unwrap().push((s.simplified_output, s.key_scheme, s.punct_layout, s.shift_toggle));
+                    if s.key_scheme == 1 {
+                        let _ = ext_tx.send(());
+                    }
+                },
+                &mut |meta| {
+                    let _ = notified_tx.send(meta);
+                },
+            );
+        });
+
+        ch.enqueue((true, 1));
+        assert_eq!(notified_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        // Concurrent external edit immediately after write+read_hardened: must still be detected after 2 polls.
+        let tmp = f.with_extension("ext");
+        std::fs::write(&tmp, "SimplifiedOutput=1\nKeyScheme=1\n").unwrap();
+        std::fs::rename(&tmp, &f).unwrap();
+        ext_rx.recv_timeout(Duration::from_secs(5)).expect("external edit detected by 2-poll debounce");
+
+        ch.close();
+        h.join().unwrap();
+
+        let snap = applied.lock().unwrap().clone();
+        // (f) Minimal `SimplifiedOutput=1\n` preserves Linux defaults (KeyScheme=2, PunctLayout=2, ShiftToggle=false).
+        assert_eq!(snap[0], (true, 2, 2, false));
+        assert_eq!(snap.last().copied(), Some((true, 1, 2, false)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn rapid_write_wakeups_do_not_fire_poll_once_early() {
+        use std::sync::mpsc;
+
+        let d = tmp_dir("cadence");
+        let f = d.join("settings.conf");
+        std::fs::write(&f, "KeyScheme=1\n").unwrap();
+        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let (notified_tx, notified_rx) = mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let applied_w = Arc::clone(&applied);
+        let f_w = f.clone();
+
+        // Start with initial = None while file already exists with KeyScheme=1:
+        // if write wakeups accelerated poll_once, 2 wakeups would erroneously fire 2 polls and apply KeyScheme=1 immediately.
+        let h = std::thread::spawn(move || {
+            watch_with_writes_inner(
+                &f_w,
+                None,
+                Duration::from_secs(60),
+                &ch_w,
+                &mut |_val: bool| -> Result<(), ()> { Err(()) },
+                &mut |s| applied_w.lock().unwrap().push(s.key_scheme),
+                &mut |meta| {
+                    let _ = notified_tx.send(meta);
+                },
+            );
+        });
+
+        for i in 1..=5 {
+            ch.enqueue((true, i));
+            assert_eq!(notified_rx.recv_timeout(Duration::from_secs(5)).unwrap(), i);
+        }
+        ch.close();
+        h.join().unwrap();
+
+        // Neither the failed writes nor any early poll_once may have applied anything.
+        assert!(applied.lock().unwrap().is_empty(), "poll_once fired early or failed write applied");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn failed_write_leaves_poller_and_live_state_unchanged_and_still_notifies() {
+        use std::sync::mpsc;
+
+        let d = tmp_dir("fail");
+        let f = d.join("settings.conf");
+        std::fs::write(&f, "SimplifiedOutput=0\n").unwrap();
+        let initial = Stamp::at(&f).unwrap();
+        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let (notified_tx, notified_rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let applied_w = Arc::clone(&applied);
+        let f_w = f.clone();
+
+        let h = std::thread::spawn(move || {
+            watch_with_writes_inner(
+                &f_w,
+                initial,
+                Duration::from_millis(40),
+                &ch_w,
+                &mut |_val: bool| -> Result<(), ()> { Err(()) },
+                &mut |s| {
+                    applied_w.lock().unwrap().push(s.simplified_output);
+                    if s.simplified_output {
+                        let _ = ext_tx.send(());
+                    }
+                },
+                &mut |meta| {
+                    let _ = notified_tx.send(meta);
+                },
+            );
+        });
+
+        ch.enqueue((true, 7));
+        assert_eq!(notified_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+        assert!(applied.lock().unwrap().is_empty(), "failed write must not mutate live state");
+
+        // External file change afterwards is still detected by the untouched poller.
+        let tmp = f.with_extension("ext");
+        std::fs::write(&tmp, "SimplifiedOutput=1\n").unwrap();
+        std::fs::rename(&tmp, &f).unwrap();
+        ext_rx.recv_timeout(Duration::from_secs(5)).expect("poller still detects external change");
+
+        ch.close();
+        h.join().unwrap();
+        assert_eq!(*applied.lock().unwrap(), vec![true]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

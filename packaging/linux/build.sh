@@ -237,7 +237,7 @@ data_tree() {
   cargo build --release --locked --offline -p cli --bin shanjie-eval "${cargo_config[@]}"
   local s=/w/stage
   rm -rf "$s"
-  mkdir -p "$s/data/lexicon" "$s/data/packs" "$s/data/lm" "$s/LICENSES"
+  mkdir -p "$s/data/lexicon" "$s/data/packs" "$s/data/lm" "$s/data/opencc" "$s/LICENSES"
   local kind f n=0
   while IFS=$'\t' read -r kind f; do
     case "$kind" in '' | '#'*) continue ;; esac
@@ -263,6 +263,19 @@ data_tree() {
   # Built after the models.tsv loop so data/lm/bigram.sjlm is verified against data/bigram.sjlm.sha256 first.
   target/release/shanjie-eval lmidx build --lm "$s/data/lm/bigram.sjlm" --out "$s/data/lm/bigram.sjli"
   sha256sum -c data/colloquial-attribution.tsv.sha256 >/dev/null || fail "data/lm/colloquial-attribution.tsv does not match its hash"
+  # OpenCC Traditional->Simplified tables (verified offline against data/opencc/SHA256SUMS; SEC-06).
+  local opencc_f opencc_expected opencc_list
+  for opencc_f in TSCharacters.txt TSPhrases.txt; do
+    [ -f "data/opencc/$opencc_f" ] && [ ! -L "data/opencc/$opencc_f" ] || fail "data/opencc/$opencc_f must be a regular non-symlink file"
+  done
+  [ -f data/opencc/SHA256SUMS ] && [ ! -L data/opencc/SHA256SUMS ] || fail "data/opencc/SHA256SUMS must be a regular non-symlink file"
+  opencc_expected="$(printf '%s\n' TSCharacters.txt TSPhrases.txt)"
+  opencc_list="$(awk '{print $2}' data/opencc/SHA256SUMS | LC_ALL=C sort)"
+  [ "$opencc_list" = "$opencc_expected" ] || fail "data/opencc/SHA256SUMS file list differs from expected {TSCharacters.txt, TSPhrases.txt}"
+  (cd data/opencc && sha256sum -c --strict SHA256SUMS >/dev/null) || fail "data/opencc/SHA256SUMS verification failed"
+  [ -f LICENSES/OpenCC-Apache-2.0.txt ] && [ ! -L LICENSES/OpenCC-Apache-2.0.txt ] || fail "LICENSES/OpenCC-Apache-2.0.txt must be a regular non-symlink file"
+  cp data/opencc/TSCharacters.txt data/opencc/TSPhrases.txt "$s/data/opencc/"
+  cp LICENSES/OpenCC-Apache-2.0.txt "$s/LICENSES/"
   scripts/attribution.sh > "$s/LICENSES/CC-BY-SA-4.0-attribution.txt"
   find "$s" -type d -exec chmod 0755 {} +
   find "$s" -type f -exec chmod 0644 {} +
@@ -340,6 +353,9 @@ expected() {
       echo "$d/lexicon/lexicon-core.sjlx"
       echo "$d/lexicon/predidx-core.sjpi"
       echo "$d/lm/bigram.sjli"
+      echo "$d/opencc/TSCharacters.txt"
+      echo "$d/opencc/TSPhrases.txt"
+      echo "$l/OpenCC-Apache-2.0.txt"
       while IFS=$'\t' read -r mf _; do echo "$d/lm/$mf"; done < "$REPO/data/models.tsv"
     fi
   } | LC_ALL=C sort)"

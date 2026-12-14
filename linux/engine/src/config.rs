@@ -42,8 +42,8 @@ mod tests {
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
         assert_eq!(
-            (s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior),
-            (2, 2, true, false, false, false, 0)
+            (s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior, s.simplified_output),
+            (2, 2, true, false, false, false, 0, false)
         );
         assert!(s.rerank && s.candidate_vertical);
     }
@@ -82,6 +82,12 @@ mod tests {
         assert_eq!(parse("SpaceBehavior=2\n").space_behavior, 2);
         assert_eq!(parse("SpaceBehavior=3\n").space_behavior, 0);
         assert_eq!(parse("SpaceBehavior=9\n").space_behavior, 0);
+        // SimplifiedOutput defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").simplified_output);
+        assert!(!parse("SimplifiedOutput=0\n").simplified_output);
+        assert!(parse("SimplifiedOutput=1\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=2\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=7\n").simplified_output);
     }
 
     #[test]

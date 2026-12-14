@@ -26,8 +26,10 @@ use bopomola_engine::shift_keys::{Seen, ShiftKeys};
 use bopomola_engine::shift_tap::side_allowed;
 use bopomola_engine::watchdog::{self, Busy};
 use bopomola_engine::startup::{self, Prepared};
-use bopomola_engine::{config, ibus_types as t, keys, socket};
+use bopomola_engine::{config, ibus_types as t, keys, reload, socket};
+use bopomola_settings_file as sf;
 use shanjie_core::ffi as core_ffi;
+use shanjie_win_proto::settings as ws;
 use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, Key, Out, PollResult, ServerMsg};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -48,9 +50,18 @@ const CONN: u64 = 1;
 static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
 /// Key scheme 2 is in force (read from the settings file before any engine object exists): only then is the full-width property registered.
 static SCHEME2: AtomicBool = AtomicBool::new(false);
+/// Simplified Chinese output is in force (read from the settings file before any engine object exists; updated on hot-reload).
+static SIMPLIFIED: AtomicBool = AtomicBool::new(false);
+/// Non-blocking channel from IBus `PropertyActivate("SimplifiedOutput")` to the reloader thread (`SEC-01`).
+type SimplifiedWriteReq = (bool, Option<(ObjectServer, OwnedObjectPath)>);
+static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<SimplifiedWriteReq>> = OnceLock::new();
 
 fn scheme2() -> bool {
     SCHEME2.load(Ordering::Acquire)
+}
+
+fn simplified() -> bool {
+    SIMPLIFIED.load(Ordering::Acquire)
 }
 
 /// `FocusId` (LINUX-C2S §2.1 item 4, probe P2). Stays false: with it true ibus-daemon serves every input context with one engine
@@ -150,6 +161,11 @@ pub(crate) fn load_and_install(
     restarted: Option<bool>,
 ) {
     let dir = data_root();
+    // SEC-07: pin `<data_root>` unconditionally before startup load & install; lazily load OpenCC tables strictly outside `SHARED`.
+    engine::init_data_dir(&dir);
+    if s.simplified_output {
+        engine::ensure_simplified_loaded();
+    }
     let payload = shuangpin_payload(&s);
     // LINUX-MT-2 (docs/spec/linux.md §2): on 4 or more CPUs the engine that gets installed (the one warm-up returns, which may be a
     // reloaded one) runs its small-model products on 4 threads; the value is read back and printed, which the E2E checks. A rebuild
@@ -196,17 +212,60 @@ pub(crate) fn load_and_install(
         record(rl::ready_line(JOINED.get().map_or(0, |j| j.elapsed().as_millis()), restarted));
     }
     if let Some(path) = config::path() {
-        let _ = std::thread::Builder::new().spawn(move || {
-            crate::guard::run((), || {
-                let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
-                bopomola_engine::reload::watch(&path, stamp, |next| {
-                    // LINUX-C8: the full-width property follows the key scheme the engine runs with after the reload (shown from the
-                    // next FocusIn/Enable/key on; a failed rebuild keeps the old scheme).
-                    r.apply(next);
-                    SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+        if restarted.is_some() {
+            let ch = reload::WriteChannel::new();
+            let ch_worker = ch.clone();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    crate::guard::run((), || {
+                        let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
+                        let apply_snapshot = |next: ws::Settings| {
+                            // LINUX-C8 / SEC-03: keep both `SCHEME2` and `SIMPLIFIED` synced with the live engine on every reload.
+                            r.apply(next);
+                            SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                            SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                        };
+                        reload::watch_with_writes(
+                            &path,
+                            stamp,
+                            ch_worker,
+                            |desired: bool| sf::write(&[(ws::VAL_SIMPLIFIED_OUTPUT, u32::from(desired))]),
+                            apply_snapshot,
+                            |meta: Option<(ObjectServer, OwnedObjectPath)>| {
+                                let Some((server, obj_path)) = meta else { return };
+                                let applied = simplified();
+                                zbus::block_on(async {
+                                    if let Ok(iface) = server.interface::<_, Engine>(ObjectPath::from(&obj_path)).await {
+                                        let mut g = iface.get_mut().await;
+                                        let _busy = Busy::enter();
+                                        g.registered_simplified = Some(applied);
+                                        let _ = Engine::update_property(
+                                            iface.signal_emitter(),
+                                            t::simplified_output_property(applied),
+                                        )
+                                        .await;
+                                    }
+                                });
+                            },
+                        )
+                    })
                 })
-            })
-        });
+                .is_ok()
+            {
+                let _ = SIMPLIFIED_WRITER.set(ch);
+            }
+        } else {
+            let _ = std::thread::Builder::new().spawn(move || {
+                crate::guard::run((), || {
+                    let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
+                    reload::watch(&path, stamp, |next| {
+                        r.apply(next);
+                        SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                        SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                    })
+                })
+            });
+        }
     }
 }
 
@@ -420,6 +479,7 @@ pub fn run(restarted: bool) -> i32 {
     // is set before any engine object exists.
     let (s, stamp) = config::load();
     SCHEME2.store(s.key_scheme == 2, Ordering::Release);
+    SIMPLIFIED.store(s.simplified_output, Ordering::Release);
     // Synchronously bind `ibus.sock` before spawning model loading; RAII guard unlinks it on every exit path (including bus-join return 4).
     // Any bind failure (RuntimeDir, Unsafe, Busy) logs a fixed line and lets the IBus input method continue serving normally.
     let _ctrl_guard = match socket::bind_named(
@@ -514,6 +574,7 @@ impl Factory {
             composing: false,
             full_width: false,
             registered_scheme2: None,
+            registered_simplified: None,
             shift: ShiftKeys::default(),
             last_char_kind: LastCharKind::Unknown,
             last_preedit: None,
@@ -571,6 +632,8 @@ struct Engine {
     full_width: bool,
     /// Which key-scheme property layout (`SCHEME2`) was last registered on this object; re-registered on mismatch after hot-reload.
     registered_scheme2: Option<bool>,
+    /// Which `SimplifiedOutput` state was last announced on this object; synced via `UpdateProperty` on mismatch after external hot-reload.
+    registered_simplified: Option<bool>,
     /// Which Shift keys are down, for the single-Shift tap.
     shift: ShiftKeys,
     /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
@@ -715,21 +778,29 @@ impl Engine {
         Some((a, toggled))
     }
 
-    /// Registers `[InputMode, FullWidth]` under key scheme 2 or `[InputMode]` otherwise in one `PropList`.
+    /// Registers `[InputMode, FullWidth, SimplifiedOutput]` under key scheme 2 or `[InputMode, SimplifiedOutput]` otherwise in one `PropList`.
     async fn register_engine_properties(&mut self, em: &SignalEmitter<'_>) {
         let s2 = scheme2();
+        let simp = simplified();
         if !s2 {
             self.full_width = false;
         }
         self.registered_scheme2 = Some(s2);
-        let props = t::engine_properties(self.english, s2.then_some(self.full_width));
+        self.registered_simplified = Some(simp);
+        let props = t::engine_properties(self.english, s2.then_some(self.full_width), simp);
         let _ = Engine::register_properties(em, props).await;
     }
 
-    /// Re-registers properties if a hot reload moved `KeyScheme` into or out of 2 since this object last registered them.
-    async fn sync_scheme_properties(&mut self, em: &SignalEmitter<'_>) {
-        if self.registered_scheme2 != Some(scheme2()) {
+    /// Re-registers properties if a hot reload moved `KeyScheme` into or out of 2, or pushes `UpdateProperty` if
+    /// `SimplifiedOutput` changed externally since this object last announced it.
+    async fn sync_engine_properties(&mut self, em: &SignalEmitter<'_>) {
+        let s2 = scheme2();
+        let simp = simplified();
+        if self.registered_scheme2 != Some(s2) {
             self.register_engine_properties(em).await;
+        } else if self.registered_simplified != Some(simp) {
+            self.registered_simplified = Some(simp);
+            let _ = Engine::update_property(em, t::simplified_output_property(simp)).await;
         }
     }
 
@@ -844,7 +915,7 @@ impl Engine {
         if self.gate.passthrough() {
             return false;
         }
-        self.sync_scheme_properties(&em).await;
+        self.sync_engine_properties(&em).await;
         // Single Shift (default off): only once the models and settings are installed (before `engine::ready()`,
         // `client_config()` returns Windows' default with `shift_toggle: true`). The app always gets the Shift key too.
         if engine::ready() {
@@ -1013,18 +1084,28 @@ impl Engine {
             let _ = self.answer(&em, a).await;
         }
     }
-    /// A click on `InputMode` (toggle Chinese/English) or `FullWidth` (key scheme 2 only).
+    /// A click on `InputMode` (toggle Chinese/English), `FullWidth` (key scheme 2 only), or `SimplifiedOutput` (non-blocking reloader persistence).
     async fn property_activate(&mut self, name: &str, state: u32, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
         if self.gate.passthrough() {
             return;
         }
-        self.sync_scheme_properties(&em).await;
+        self.sync_engine_properties(&em).await;
         match t::property_activate(name, state, scheme2()) {
             Some(t::PropertyActivate::InputMode) => self.toggle(&em).await,
             Some(t::PropertyActivate::FullWidth(fw)) => {
                 self.full_width = fw;
                 self.update_full_width(&em).await;
+            }
+            Some(t::PropertyActivate::SimplifiedOutput(next)) => {
+                // SEC-01: never block D-Bus under `Busy`; snap back without writing if engine not ready or reloader unavailable.
+                let Some(writer) = SIMPLIFIED_WRITER.get().filter(|_| engine::ready()) else {
+                    let cur = simplified();
+                    self.registered_simplified = Some(cur);
+                    let _ = Engine::update_property(&em, t::simplified_output_property(cur)).await;
+                    return;
+                };
+                writer.enqueue((next, Some((self.server.clone(), self.path.clone()))));
             }
             None => {}
         }
