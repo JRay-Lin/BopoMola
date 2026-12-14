@@ -149,6 +149,8 @@ enum Page {
     },
     Finish {
         op: OperationKind,
+        /// MSI returned `3010`: files are replaced on restart, so say so instead of dropping it.
+        reboot_required: bool,
     },
     Error {
         op: OperationKind,
@@ -180,7 +182,7 @@ impl Page {
             Self::NotInstalledNotice => PageKind::NotInstalled,
             Self::UninstallConfirm { .. } => PageKind::UninstallConfirm,
             Self::Progress { op, .. } => PageKind::Progress(*op),
-            Self::Finish { op } => PageKind::Finish(*op),
+            Self::Finish { op, .. } => PageKind::Finish(*op),
             Self::Error { op, .. } => PageKind::Error(*op),
         }
     }
@@ -559,7 +561,14 @@ fn page_texts(page: &Page, bundled_ver: &str) -> (String, String) {
                 op.progress_status(*is_rollback).to_owned()
             },
         ),
-        Page::Finish { op } => (op.finish_heading().to_owned(), op.finish_body().to_owned()),
+        Page::Finish { op, reboot_required } => (
+            op.finish_heading().to_owned(),
+            if *reboot_required {
+                op.finish_body_reboot().to_owned()
+            } else {
+                op.finish_body().to_owned()
+            },
+        ),
         Page::Error { display, .. } => (display.heading.to_owned(), display.summary.to_owned()),
     }
 }
@@ -1035,7 +1044,7 @@ fn rebuild_page_controls() {
             }
             created.push((ID_PROGRESS_BAR, pb));
         }
-        Page::Finish { op } => {
+        Page::Finish { op, .. } => {
             let show_lang_btn = matches!(op, OperationKind::Install | OperationKind::Upgrade) && is_medium;
             if show_lang_btn {
                 add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "打開語言設定", 124), (ID_BTN_PRIMARY, "完成", 92)]);
@@ -1522,7 +1531,7 @@ fn handle_op_done() {
     let Some((op, code)) = res else { return };
 
     if progress::is_msi_success(code) {
-        let _ = code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE;
+        let reboot_required = code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE;
         // S3: start shanjie-host.exe ONLY on install/upgrade/repair AND ONLY if plain Medium non-elevated user.
         if matches!(op, OperationKind::Install | OperationKind::Upgrade | OperationKind::Repair) {
             let facts = UI.with(|cell| cell.borrow().as_ref().map(|s| s.cfg.facts.clone()));
@@ -1532,7 +1541,7 @@ fn handle_op_done() {
         }
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
-                st.page = Page::Finish { op };
+                st.page = Page::Finish { op, reboot_required };
             }
         });
     } else if code == ERROR_INSTALL_USEREXIT_CODE {

@@ -72,6 +72,23 @@ impl OperationKind {
         }
     }
 
+    /// Finish-page body when the MSI returns `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`): a locked
+    /// `shanjie-settings.exe` or an injected `shanjie_tip.dll` is only replaced after a reboot
+    /// (Issue #439).
+    pub const fn finish_body_reboot(self) -> &'static str {
+        match self {
+            Self::Install | Self::Upgrade => {
+                "更新已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。\r\n\r\n請重新啟動電腦，完整套用這次更新；重新啟動後再開啟的程式就會使用新版。"
+            }
+            Self::Repair => {
+                "修復已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。請重新啟動電腦，完整套用這次修復。"
+            }
+            Self::Uninstall => {
+                "已從這台電腦移除善解輸入法，部分檔案會在重新啟動電腦後清除。"
+            }
+        }
+    }
+
     pub const fn error_heading(self) -> &'static str {
         match self {
             Self::Install | Self::Upgrade => "沒有裝好",
@@ -211,8 +228,13 @@ fn positive_ticks(v: i32) -> u64 {
     }
 }
 
+/// Executables that belong to 善解 itself (Issue #439): an in-place upgrade replaces them, and the
+/// injected TIP DLL needs a restart anyway, so they must never be shown as applications the user
+/// has to close. Matched case-insensitively on the basename.
+pub const OWN_PROCESS_NAMES: &[&str] = &["shanjie-settings.exe", "shanjie-host.exe", "shanjie-maintain.exe"];
+
 /// Filters `INSTALLMESSAGE_FILESINUSE` pairs `(proc_id_or_name, display_title)` to remove the
-/// current process itself (WIN-W11 S6).
+/// current process itself and every other 善解 executable (WIN-W11 S6, Issue #439).
 ///
 /// Windows Installer populates `INSTALLMESSAGE_FILESINUSE` with `(field 2k+1, field 2k+2)` pairs
 /// (odd field = PID or executable name, even field = window title or process description).
@@ -225,9 +247,11 @@ pub fn filter_files_in_use(
     self_pid: u32,
     self_exe_name: &str,
     self_window_title: &str,
+    own_pids: &[u32],
 ) -> Vec<String> {
     let self_pid_str = self_pid.to_string();
     let self_exe_lower = basename(self_exe_name).to_ascii_lowercase();
+    let own_pid_strs: Vec<String> = own_pids.iter().map(u32::to_string).collect();
     let mut out = Vec::new();
     for (first, second) in pairs {
         let f1 = first.trim();
@@ -241,6 +265,9 @@ pub fn filter_files_in_use(
             || f2 == self_pid_str
             || (!self_exe_lower.is_empty() && (f1_base == self_exe_lower || f2_base == self_exe_lower))
             || (!self_window_title.is_empty() && (f1 == self_window_title || f2 == self_window_title))
+            || OWN_PROCESS_NAMES.contains(&f1_base.as_str())
+            || OWN_PROCESS_NAMES.contains(&f2_base.as_str())
+            || own_pid_strs.iter().any(|p| p == f1 || p == f2)
         {
             continue;
         }
@@ -604,7 +631,7 @@ mod tests {
             (r"C:\Apps\Shanjie\SHANJIE-MAINTAIN.EXE".to_owned(), "善解".to_owned()),
             ("9999".to_owned(), "管理善解輸入法".to_owned()),
         ];
-        assert!(filter_files_in_use(&only_self, 4321, "shanjie-maintain.exe", "管理善解輸入法").is_empty());
+        assert!(filter_files_in_use(&only_self, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[]).is_empty());
 
         // Mixed self + Notepad yields only Notepad, with paths stripped.
         let mixed = vec![
@@ -612,7 +639,7 @@ mod tests {
             ("8888".to_owned(), "未命名 - 記事本".to_owned()),
             (r"C:\Apps\Demo\editor.exe".to_owned(), "".to_owned()),
         ];
-        let got = filter_files_in_use(&mixed, 4321, "shanjie-maintain.exe", "管理善解輸入法");
+        let got = filter_files_in_use(&mixed, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[]);
         assert_eq!(got, vec!["未命名 - 記事本".to_owned(), "editor.exe".to_owned()]);
     }
 
@@ -687,5 +714,47 @@ mod tests {
         assert!(upgrade.contains("重新開啟") && upgrade.contains("登出再登入") && !upgrade.contains("已經開著的程式切一次輸入法"));
         assert!(repair.contains("重新開啟") && repair.contains("登出再登入") && !repair.contains("切一次輸入法"));
         assert!(uninstall.contains("重新開啟"));
+    }
+
+    #[test]
+    fn files_in_use_never_prompts_for_our_own_processes() {
+        // Issue #439: settings and host are ours; their entries must be dropped, not shown.
+        let own = vec![
+            (r"C:\Program Files\Shanjie\shanjie-settings.exe".to_owned(), "善解輸入法設定".to_owned()),
+            ("1234".to_owned(), "SHANJIE-HOST.EXE".to_owned()),
+        ];
+        assert!(filter_files_in_use(&own, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[]).is_empty());
+
+        // A third-party app next to our own process still surfaces.
+        let mixed = vec![
+            (r"C:\Program Files\Shanjie\shanjie-settings.exe".to_owned(), "善解輸入法設定".to_owned()),
+            ("8888".to_owned(), "未命名 - 記事本".to_owned()),
+        ];
+        assert_eq!(
+            filter_files_in_use(&mixed, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[]),
+            vec!["未命名 - 記事本".to_owned()]
+        );
+
+        // PID-only records (the common MSI shape) are dropped through the enumerated own PIDs.
+        let pid_only = vec![
+            ("1234".to_owned(), "善解輸入法設定".to_owned()),
+            ("5678".to_owned(), "未命名 - 記事本".to_owned()),
+        ];
+        assert_eq!(
+            filter_files_in_use(&pid_only, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[1234]),
+            vec!["未命名 - 記事本".to_owned()]
+        );
+    }
+
+    #[test]
+    fn finish_body_reboot_mentions_restart_for_every_operation() {
+        for op in [
+            OperationKind::Install,
+            OperationKind::Upgrade,
+            OperationKind::Repair,
+            OperationKind::Uninstall,
+        ] {
+            assert!(op.finish_body_reboot().contains("重新啟動"), "{op:?}");
+        }
     }
 }
