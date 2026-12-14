@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle), (2, 2, true, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward), (2, 2, true, false, false));
         assert!(s.rerank && s.candidate_vertical);
     }
 
@@ -60,6 +60,12 @@ mod tests {
         let s = parse("KeyScheme=2\nPunctLayout=3\n");
         assert_eq!((s.key_scheme, s.punct_layout), (2, 3));
         assert_eq!(parse("PunctLayout=4\n").punct_layout, 2);
+        // CandidateForward defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").candidate_forward);
+        assert!(parse("CandidateForward=1\n").candidate_forward);
+        assert!(!parse("CandidateForward=0\n").candidate_forward);
+        assert!(!parse("CandidateForward=2\n").candidate_forward);
+        assert!(!parse("CandidateForward=7\n").candidate_forward);
     }
 
     #[test]

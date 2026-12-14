@@ -38,7 +38,7 @@ T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_CLEARED = 0x81, 0x8
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
                   "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-6347"))
-KIND_CHAR, KIND_SPACE, KIND_ENTER, KIND_ESC, KIND_DOWN = 1, 2, 3, 6, 10
+KIND_CHAR, KIND_SPACE, KIND_ENTER, KIND_ESC, KIND_LEFT, KIND_DOWN = 1, 2, 3, 6, 7, 10
 MOD_SHIFT = 1
 
 failures = 0
@@ -223,6 +223,15 @@ class Typist:
 
     def __init__(self, s, ctx=1, seq=10):
         self.s, self.ctx, self.seq = s, ctx, seq
+        self.last_cursor = None
+
+    def _out(self, ty, body):
+        if ty != T_OUT:
+            self.last_cursor = None
+            return None
+        # `Out.cursor_utf16` is u32 at byte offset 14 (windows/proto/src/lib.rs:501).
+        (self.last_cursor,) = struct.unpack_from("<I", body, 14)
+        return parse_out(body)
 
     def send(self, data):
         self.s.sendall(data)
@@ -237,7 +246,7 @@ class Typist:
     def key(self, kind, ch=0, learn=True, mods=0):
         self.seq += 1
         ty, body = self.call(key(self.seq, self.ctx, kind, ch, mods=mods, learn=learn))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
 
     def type(self, keys, learn=True):
         last = None
@@ -254,12 +263,12 @@ class Typist:
     def pick(self, index, learn):
         self.seq += 1
         ty, body = self.call(frame(T_PICK, self.seq, struct.pack("<QIB", self.ctx, index, 1 if learn else 0)))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
 
     def set_ascii(self, on, learn):
         self.seq += 1
         ty, body = self.call(frame(T_SET_ASCII, self.seq, struct.pack("<QBB", self.ctx, 1 if on else 0, 1 if learn else 0)))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
 
     def get_config(self):
         """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG."""
@@ -424,6 +433,7 @@ def main():
         clear_learning_checks(e, data)
         full_width_isolation(e)
         parity_w2_checks()
+        candidate_forward_checks()
 
         other_uid(data)
         sandbox(e)
@@ -442,7 +452,7 @@ def main():
         for e in engines:
             e.stop()
         err = b"".join(open(os.path.join(TMP, n), "rb").read() for n in os.listdir(TMP) if n.endswith(".err"))
-        typed = [w for w in ["測", "試", "你", "電", "誓", "散熱", "大雨", "病歷", "罪刑", "kate", "telegram", "shuangpin-custom"] if w.encode() in err]
+        typed = [w for w in ["測", "試", "你", "好", "電", "誓", "散熱", "大雨", "病歷", "罪刑", "kate", "telegram", "shuangpin-custom"] if w.encode() in err]
         check("engine stderr holds no typed text or app name", not typed, repr(typed))
         shutil.rmtree(TMP, ignore_errors=True)
     return 1 if failures else 0
@@ -742,6 +752,117 @@ def parity_w2_checks():
         t.s.close()
     finally:
         pk.stop()
+
+
+def candidate_forward_checks():
+    """LINUX-PARITY-1: real-engine E2E for CandidateForward across KeyScheme 2 (default), 0 (Mac), 1 (MS), and Layout=2."""
+    def clear_comp(t):
+        for _ in range(3):
+            o = t.key(KIND_ESC, 0, learn=False)
+            if o is not None and o[2] == "" and not o[4]:
+                break
+
+    def open_window(t, back, opener):
+        t.type(keys_of("ㄋㄧˇ ㄏㄠˇ"), learn=False)
+        for _ in range(back):
+            t.key(KIND_LEFT, 0, learn=False)
+        return t.key(opener, 0, learn=False)
+
+    def reload_conf(t, conf_path, content, extra_pred=None):
+        gen_before = t.get_config()[0]
+        write_atomic(conf_path, content)
+        return wait_until(
+            lambda: (lambda c: (c is not None and c[0] > gen_before and (extra_pred is None or extra_pred(c)), c))(t.get_config()),
+            limit=15.0,
+        )
+
+    d_cf = os.path.join(TMP, "data-cf")
+    os.makedirs(d_cf)
+    cf = Engine("cf", d_cf, settings="")
+    try:
+        s = cf.wait_ready()
+        if not s:
+            check("cf engine becomes ready within 90 s", False)
+            return
+        t = Typist(s)
+        conf_path = os.path.join(cf.config, "bopomola", "settings.conf")
+        try:
+            # 1. Cold-start default (KeyScheme=2, Layout=0, CandidateForward=0): targets left of cursor.
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 default CandidateForward=0 {opener_name} at 你｜好 targets 你",
+                      o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "你" and "好" not in o[4], repr(o))
+            o_end = open_window(t, 0, KIND_SPACE)
+            clear_comp(t)
+            check("KeyScheme=2 default CandidateForward=0 Space at 你好｜ lists multi-char candidates, not single-char 好",
+                  o_end is not None and o_end[3] == 0 and bool(o_end[4]) and len(o_end[4][0]) >= 2 and o_end[4][0] != "好",
+                  repr(o_end))
+
+            # 2. Hot-reload CandidateForward=1 under KeyScheme=2: Space & Down target 好 at 你｜好 (pick moves cursor to 2) and at 你好｜.
+            ok_on, cfg_on = reload_conf(t, conf_path, "CandidateForward=1\n")
+            check("KeyScheme=2 hot-reload CandidateForward=1 bumps config_gen", ok_on, repr(cfg_on))
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                cur_open = t.last_cursor
+                p = t.pick(1, learn=False)
+                cur_pick = t.last_cursor
+                clear_comp(t)
+                check(f"KeyScheme=2 CandidateForward=1 {opener_name} at 你｜好 targets 好 and pick moves cursor to 2",
+                      o is not None and o[3] == 0 and len(o[4]) >= 2 and o[4][0] == "好" and "你" not in o[4]
+                      and cur_open == 1 and p is not None and len(p[2]) == 2 and cur_pick == 2,
+                      repr((o, cur_open, p, cur_pick)))
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 0, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 CandidateForward=1 {opener_name} at 你好｜ targets last char 好",
+                      o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "好" and "你好" not in o[4] and "妳好" not in o[4], repr(o))
+
+            # 3. Hot-reload CandidateForward=0 under KeyScheme=2 restores left-of-cursor selection.
+            ok_off, cfg_off = reload_conf(t, conf_path, "CandidateForward=0\n")
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 hot-reload CandidateForward=0 {opener_name} at 你｜好 restores 你",
+                      ok_off and o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "你" and "好" not in o[4],
+                      repr((cfg_off, o)))
+
+            # 4. KeyScheme=0 (Mac) + CandidateForward=1: Space & Down at 你｜好 target 好 and pick moves cursor to 2.
+            ok_mac, cfg_mac = reload_conf(t, conf_path, "KeyScheme=0\nCandidateForward=1\n")
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                p = t.pick(1, learn=False)
+                cur_pick = t.last_cursor
+                clear_comp(t)
+                check(f"KeyScheme=0 CandidateForward=1 {opener_name} at 你｜好 targets 好 and pick moves cursor to 2",
+                      ok_mac and o is not None and o[3] == 0 and len(o[4]) >= 2 and o[4][0] == "好" and "你" not in o[4]
+                      and p is not None and len(p[2]) == 2 and cur_pick == 2,
+                      repr((cfg_mac, o, p, cur_pick)))
+
+            # 5. KeyScheme=1 (MS): Down targets 好 regardless of CandidateForward (0 or 1), Space still inserts half-width space.
+            ok_ms0, cfg_ms0 = reload_conf(t, conf_path, "KeyScheme=1\nCandidateForward=0\n")
+            o_ms0 = open_window(t, 1, KIND_DOWN)
+            clear_comp(t)
+            ok_ms1, cfg_ms1 = reload_conf(t, conf_path, "KeyScheme=1\nCandidateForward=1\n")
+            o_ms1 = open_window(t, 1, KIND_DOWN)
+            clear_comp(t)
+            o_ms1_sp = open_window(t, 1, KIND_SPACE)
+            clear_comp(t)
+            check("KeyScheme=1 Down targets 好 regardless of CandidateForward and Space inserts space",
+                  ok_ms0 and o_ms0 is not None and o_ms0[3] == 0 and bool(o_ms0[4]) and o_ms0[4][0] == "好"
+                  and ok_ms1 and o_ms1 is not None and o_ms1[3] == 0 and bool(o_ms1[4]) and o_ms1[4][0] == "好"
+                  and o_ms1_sp is not None and o_ms1_sp[3] < 0 and o_ms1_sp[2] == "你 好",
+                  repr((cfg_ms0, o_ms0, cfg_ms1, o_ms1, o_ms1_sp)))
+
+            # 6. Layout=2 (Shuangpin) + CandidateForward=1: unaffected (nihk -> 你好).
+            ok_sp, cfg_sp = reload_conf(t, conf_path, "KeyScheme=2\nLayout=2\nCandidateForward=1\n", extra_pred=lambda c: c[1] == 2)
+            _, got_sp = t.type_letters_commit("nihk", learn=False)
+            check("Layout=2 CandidateForward=1 is unaffected (nihk->你好)",
+                  ok_sp and got_sp == "你好", repr((cfg_sp, got_sp)))
+        finally:
+            t.s.close()
+    finally:
+        cf.stop()
 
 
 def other_uid(data):

@@ -33,6 +33,12 @@ const SHUANGPIN_ALL_LABELS: &[&str] = &["微軟雙拼", "國標雙拼", "自訂"
 const SHUANGPIN_NOTE: &str = "可匯入雙拼 JSON、INI、YAML 或善解 JSON 方案檔（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。";
 /// Note for `EnglishRawPreedit`, matching macOS `SettingsModel.englishRawPreeditNote`.
 const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的字母。Enter 或離開輸入欄位時送出畫面上的文字。";
+/// Note for `CandidateForward` (docs/spec/keys-and-composition.md §6.1).
+const CANDIDATE_FORWARD_NOTE: &str = "按空白鍵或 ↓ 選字時，從游標右邊的字開始列候選（同微軟注音按鍵習慣的 ↓）；游標在句尾時選最後一個字。例如「你｜好」會選「好」。僅適用於標準／倚天注音排列的 Mac 或新酷音按鍵習慣。";
+/// Subtitle when `CandidateForward` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
+const CANDIDATE_FORWARD_DISABLED_LAYOUT: &str = "雙拼與漢語拼音不使用此設定";
+/// Subtitle when `CandidateForward` is disabled because `KeyScheme == 1` (Microsoft Zhuyin).
+const CANDIDATE_FORWARD_DISABLED_MS: &str = "微軟注音按鍵習慣的 ↓ 已固定從游標右側選字";
 /// Fixed zh-TW status/error messages (R2: never include paths, file names, byte counts, or OS errno).
 const ERR_IMPORT_READ: &str = "無法讀取這個檔案。";
 const ERR_IMPORT_SIZE: &str = "檔案必須在 64 KB 以內，而且不能是空的。";
@@ -166,6 +172,36 @@ fn shuangpin_value_from_selection(selected: u32, has_custom: bool) -> Option<u32
     }
     let max = if has_custom { 2 } else { 1 };
     (selected <= max).then_some(selected)
+}
+
+/// Sensitivity and disabled-reason subtitle for `CandidateForward` (docs/spec/linux.md §10.2).
+/// Enabled iff `key_scheme != 1 && layout <= 1`; `layout >= 2` takes precedence over `key_scheme == 1`.
+fn candidate_forward_state(key_scheme: u8, layout: u8) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(CANDIDATE_FORWARD_DISABLED_LAYOUT))
+    } else if key_scheme == 1 {
+        (false, Some(CANDIDATE_FORWARD_DISABLED_MS))
+    } else {
+        (true, None)
+    }
+}
+
+/// Converts a GTK `ComboRow` selection index to `u8`, rejecting `gtk::INVALID_LIST_POSITION` and values `> u8::MAX`.
+fn combo_selected_u8(selected: u32) -> Option<u8> {
+    if selected == gtk::INVALID_LIST_POSITION {
+        return None;
+    }
+    u8::try_from(selected).ok()
+}
+
+fn selected_u8(row: &adw::ComboRow) -> Option<u8> {
+    combo_selected_u8(row.selected())
+}
+
+fn apply_candidate_forward_state(row: &adw::ActionRow, key_scheme: u8, layout: u8) {
+    let (sensitive, subtitle) = candidate_forward_state(key_scheme, layout);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -379,7 +415,7 @@ fn build(app: &adw::Application) {
     // 一般
     let p = page(&win, "一般", "preferences-system-symbolic");
     let g = group(&p, "鍵盤");
-    cx.combo(&g, "按鍵習慣", &["Mac", "微軟注音", "新酷音"], ws::VAL_KEY_SCHEME, |s| s.key_scheme);
+    let key_scheme_row = cx.combo(&g, "按鍵習慣", &["Mac", "微軟注音", "新酷音"], ws::VAL_KEY_SCHEME, |s| s.key_scheme);
     let layout_row = cx.combo(&g, "鍵盤排列", LAYOUT_LABELS, ws::VAL_LAYOUT, |s| s.layout);
 
     // 雙拼方案列（僅在 Layout == 2 時顯示；切換 Layout 時立即更新可見性）
@@ -597,6 +633,40 @@ fn build(app: &adw::Application) {
     // 選字
     let p = page(&win, "選字", "input-keyboard-symbolic");
     let g = group(&p, "選字");
+    let cand_fwd_row = cx.switch(&g, "從游標右側選字", ws::VAL_CANDIDATE_FORWARD, |s| s.candidate_forward);
+    info(&cand_fwd_row, CANDIDATE_FORWARD_NOTE);
+    {
+        let r = cand_fwd_row.clone();
+        cx.on_refresh(move |s| apply_candidate_forward_state(&r, s.key_scheme, s.layout));
+    }
+    {
+        let me = cx.clone();
+        let ks_row = key_scheme_row.clone();
+        let lay_row = layout_row.clone();
+        let cf_row = cand_fwd_row.clone();
+        key_scheme_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(&ks_row), selected_u8(&lay_row)) {
+                apply_candidate_forward_state(&cf_row, ks, ly);
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let ks_row = key_scheme_row.clone();
+        let lay_row = layout_row.clone();
+        let cf_row = cand_fwd_row.clone();
+        layout_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(&ks_row), selected_u8(&lay_row)) {
+                apply_candidate_forward_state(&cf_row, ks, ly);
+            }
+        });
+    }
     cx.switch(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
     cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
     let r = cx.switch(&g, "中英混打（實驗）", ws::VAL_ENGLISH, |s| s.english);
@@ -767,6 +837,7 @@ mod tests {
             (ws::VAL_SHIFT_SIDE, 3),
             (ws::VAL_RERANK_LEVEL, 3),
             (ws::VAL_CANDIDATE_VERTICAL, 2),
+            (ws::VAL_CANDIDATE_FORWARD, 2),
             (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
             (ws::VAL_PACK_MEDICAL, 2),
             (ws::VAL_PACK_LEGAL, 2),
@@ -806,6 +877,36 @@ mod tests {
         assert_eq!(shuangpin_value_from_selection(2, false), None);
         assert_eq!(shuangpin_value_from_selection(2, true), Some(2));
         assert_eq!(shuangpin_value_from_selection(3, true), None);
+    }
+
+    #[test]
+    fn candidate_forward_sensitivity_matrix() {
+        for v in 0u8..=u8::MAX {
+            assert_eq!(combo_selected_u8(u32::from(v)), Some(v));
+        }
+        assert_eq!(combo_selected_u8(256), None);
+        assert_eq!(combo_selected_u8(u32::MAX - 1), None);
+        assert_eq!(combo_selected_u8(gtk::INVALID_LIST_POSITION), None);
+
+        assert!(!CANDIDATE_FORWARD_NOTE.is_empty());
+        assert!(!CANDIDATE_FORWARD_DISABLED_LAYOUT.is_empty());
+        assert!(!CANDIDATE_FORWARD_DISABLED_MS.is_empty());
+        assert_ne!(CANDIDATE_FORWARD_NOTE, CANDIDATE_FORWARD_DISABLED_LAYOUT);
+        assert_ne!(CANDIDATE_FORWARD_NOTE, CANDIDATE_FORWARD_DISABLED_MS);
+        assert_ne!(CANDIDATE_FORWARD_DISABLED_LAYOUT, CANDIDATE_FORWARD_DISABLED_MS);
+
+        for ks in [0u8, 1, 2, 3, u8::MAX] {
+            for ly in [0u8, 1, 2, 3, 4, u8::MAX] {
+                let expected = if ly >= 2 {
+                    (false, Some(CANDIDATE_FORWARD_DISABLED_LAYOUT))
+                } else if ks == 1 {
+                    (false, Some(CANDIDATE_FORWARD_DISABLED_MS))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(candidate_forward_state(ks, ly), expected, "ks={ks} ly={ly}");
+            }
+        }
     }
 
     #[test]

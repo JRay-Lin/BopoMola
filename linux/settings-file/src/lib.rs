@@ -97,6 +97,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_PROFILE_MODE, 2),
     (ws::VAL_SHUANGPIN_SCHEME, 2),
     (ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX),
+    (ws::VAL_CANDIDATE_FORWARD, 1),
     (ws::VAL_PREDICTION, 1),
     (ws::VAL_BROWSER_FIRST_SYLLABLE, 1),
     (ws::VAL_ABBREVIATION, 1),
@@ -267,7 +268,7 @@ mod tests {
     #[test]
     fn values_are_read_and_clamped() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle), (2, 2, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.candidate_forward), (2, 2, false, false));
         let s = parse("# comment\nKeyScheme = 1\nPunctLayout=0\nShiftToggle=1\nRerank=0\nCandidateVertical=0\nRerankLevel=2\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank, s.candidate_vertical, s.rerank_level), (1, 0, true, false, false, 2));
         let s = parse("KeyScheme=7\nPunctLayout=9\nShiftToggle=5\nRerankLevel=9\nRerank=5\n");
@@ -283,6 +284,10 @@ mod tests {
         // The file's own value: the engine's overrides are the engine's.
         assert!(parse("Prediction=1\n").prediction);
         assert!(!parse("Prediction=0\n").prediction);
+        // CandidateForward: 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("CandidateForward=0\n").candidate_forward);
+        assert!(parse("CandidateForward=1\n").candidate_forward);
+        assert!(!parse("CandidateForward=2\n").candidate_forward);
     }
 
     #[test]
@@ -307,6 +312,7 @@ mod tests {
         assert!(valid("KeyScheme", 0) && valid("KeyScheme", 1) && valid("KeyScheme", 2) && !valid("KeyScheme", 3));
         assert!(valid("PunctLayout", 0) && valid("PunctLayout", 1) && valid("PunctLayout", 2) && valid("PunctLayout", 3) && !valid("PunctLayout", 4));
         assert!(valid("ShiftToggle", 0) && valid("ShiftToggle", 1) && !valid("ShiftToggle", 2));
+        assert!(valid(ws::VAL_CANDIDATE_FORWARD, 0) && valid(ws::VAL_CANDIDATE_FORWARD, 1) && !valid(ws::VAL_CANDIDATE_FORWARD, 2));
         assert!(valid("Layout", 3) && !valid("Layout", 4));
         assert!(valid(ws::VAL_PACK_MEDICAL, 0) && valid(ws::VAL_PACK_MEDICAL, 1) && !valid(ws::VAL_PACK_MEDICAL, 2));
         assert!(valid(ws::VAL_PACK_LEGAL, 0) && valid(ws::VAL_PACK_LEGAL, 1) && !valid(ws::VAL_PACK_LEGAL, 2));

@@ -67,6 +67,7 @@ cases=("yes|$IM/善解輸入法.app/Contents/MacOS/shanjie"
        "yes|$IM/shanjie.app/Contents/MacOS/shanjie"
        "yes|/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie"
        "no|$IM/善解輸入法.app/Contents/MacOS/shanjie install"
+       "no|$IM/善解輸入法.app/Contents/Helpers/善解輸入法"
        "no|/usr/bin/editor $IM/善解輸入法.app/Contents/MacOS/shanjie"
        "no|$IM/.shanjie-previous/Contents/MacOS/shanjie")
 pids=()

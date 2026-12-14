@@ -30,10 +30,11 @@ typedef struct BopomolaQuickSettings {
 #define BOPOMOLA_EAT 1u   /* the key is the engine's: filterAndAccept */
 #define BOPOMOLA_APPLY 2u /* *out is set: commit it, then show its preedit and candidates */
 #define BOPOMOLA_CLEAR 4u /* drop the shown composition without committing */
-#define BOPOMOLA_END 8u   /* the composition ends: commit the text it showed, then clear (never set together with *out) */
+#define BOPOMOLA_END 8u   /* the composition ends: commit the text it showed, then clear (before any new-connection *out; never with an owed *out) */
 #define BOPOMOLA_POLL 16u /* keep (or start) the 30 ms poll timer and call bopomola_tick */
 #define BOPOMOLA_MODE 32u /* 中/英 changed: refresh the status area */
-#define BOPOMOLA_REAP 64u /* an engine was started: call bopomola_reap every 50 ms while it returns true */
+#define BOPOMOLA_REAP 64u       /* an engine was started: call bopomola_reap every 50 ms while it returns true */
+#define BOPOMOLA_FULL_WIDTH 128u /* FullWidth state or status-area availability changed */
 
 BopomolaClient *bopomola_client_new(void);
 void bopomola_client_free(BopomolaClient *client);
@@ -48,8 +49,17 @@ uint32_t bopomola_pick(BopomolaClient *client, BopomolaCtx *ctx, uint32_t index,
 uint32_t bopomola_tick(BopomolaClient *client, BopomolaCtx *ctx, BopomolaOut **out);
 uint32_t bopomola_update(BopomolaClient *client, BopomolaCtx *ctx, uint64_t caps, const uint8_t *program, size_t program_len);
 void bopomola_focus_in(BopomolaClient *client, BopomolaCtx *ctx, const uint8_t *program, size_t program_len);
-void bopomola_release(BopomolaClient *client, BopomolaCtx *ctx);
+/* Drops this context's active composition. Returns flags (BOPOMOLA_FULL_WIDTH if disconnecting invalidated FullWidth). */
+uint32_t bopomola_release(BopomolaClient *client, BopomolaCtx *ctx);
 bool bopomola_ascii(const BopomolaCtx *ctx);
+/* True iff KeyScheme == 2 (Chewing) and Layout <= 1 (Standard/ETen): only then is FullWidth shown. */
+bool bopomola_full_width_enabled(const BopomolaClient *client);
+/* Current full-width state of this input context (always false when disconnected or FullWidth disabled). */
+bool bopomola_full_width(const BopomolaClient *client, const BopomolaCtx *ctx);
+/* Toggle full-width for this context (from fcitx5 StatusArea Action::activate).
+ * Returns flags to pass to apply() (may include BOPOMOLA_CLEAR, BOPOMOLA_REAP, BOPOMOLA_FULL_WIDTH). */
+uint32_t bopomola_toggle_full_width(BopomolaClient *client, BopomolaCtx *ctx, uint64_t caps,
+                                    const uint8_t *program, size_t program_len);
 bool bopomola_reap(BopomolaClient *client);
 bool bopomola_settings_read(BopomolaClient *client, BopomolaQuickSettings *out);
 bool bopomola_settings_apply_async(BopomolaClient *client, const BopomolaQuickSettings *prev,
