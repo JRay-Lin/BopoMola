@@ -11,6 +11,7 @@ use crate::learn::{context_key, record_key};
 use crate::lm::{PatternDecodeCache, SinitLayer};
 use crate::pattern::{PatternIndex, UnitKey, MAX_PATTERN_LEN};
 use crate::pinyin::decode::{normalize, piece_byte_spans, Frontend, PrefixWordReading};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -359,7 +360,7 @@ impl Engine {
         if is_char {
             if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
                 self.clear_left();
-                return (true, p.to_string());
+                return (true, p.into_owned());
             }
         }
 
@@ -491,10 +492,10 @@ impl Engine {
         if is_char && !self.ascii {
             let mark = self
                 .flypy_punct(k.ch, m, ms, ctrl_bs)
-                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None });
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None });
             if let Some(p) = mark {
                 let mut text = Self::pinyin_best_text(st);
-                text.push(p);
+                text.push_str(&p);
                 self.pinyin_learn_commit(st);
                 self.pinyin_done(st);
                 return (true, text);
