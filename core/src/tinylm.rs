@@ -62,6 +62,9 @@ const UNK: u32 = 1;
 const BOS: u32 = 2;
 /// Candidates per forward pass (right-padded with PAD; the causal mask keeps the padding out of the real positions).
 pub const BATCH: usize = 8;
+/// `shared_prefix_ll`'s fallback to `ll_batch` runs this many sequences or fewer as one batch: the prediction row's 9 items
+/// (`engine::PREDICT_MAX`, docs/spec/prediction.md §3.3 step 8) in one pass instead of 8 + 1.
+const ONE_PASS_MAX: usize = 9;
 /// How many n-best candidates the model reranks (S7a: the first 8).
 pub const TOPK: usize = 8;
 /// docs/spec/semantic-rerank.md §2.2: the largest `.sjtl` `load` reads. The shipped M model in int8 is about 15 MB.
@@ -2162,9 +2165,58 @@ impl Drop for RerankPending {
     }
 }
 
+/// One reusable model-owned scratch and its trim flag (SEC-3A-01): the rerank jobs' `TinyLm::scratch` and the prediction row's `TinyLm::pred_scratch`
+/// (docs/spec/prediction.md §3.3 step 8). Derefs to the mutex, so the lock calls read as on a plain `Mutex<Option<Scratch>>`.
+struct ScratchSlot {
+    cell: std::sync::Mutex<Option<Scratch>>,
+    /// SEC-3A-01: set by `trim_memory()` before `try_lock()` so an in-flight `ScratchLoan` drops
+    /// the scratch on return if `trim_memory()` observed `WouldBlock`.
+    drop_on_return: std::sync::atomic::AtomicBool,
+}
+
+impl ScratchSlot {
+    fn new() -> Self {
+        Self { cell: std::sync::Mutex::new(None), drop_on_return: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// SEC-3A-01: drop the scratch now when idle, else arm `drop_on_return` for the loan that holds it.
+    fn drop_or_arm(&self) {
+        self.drop_on_return.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.cell.try_lock() {
+            Ok(mut g) => {
+                *g = None;
+                self.drop_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut g = p.into_inner();
+                *g = None;
+                self.cell.clear_poison();
+                self.drop_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn has(&self) -> bool {
+        match self.cell.try_lock() {
+            Ok(g) => g.is_some(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+}
+
+impl std::ops::Deref for ScratchSlot {
+    type Target = std::sync::Mutex<Option<Scratch>>;
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
 enum ScratchLoan<'a> {
     Locked {
-        lm: &'a TinyLm,
+        slot: &'a ScratchSlot,
         guard: Option<std::sync::MutexGuard<'a, Option<Scratch>>>,
     },
     Temp(Scratch),
@@ -2184,16 +2236,16 @@ impl Drop for ScratchLoan<'_> {
         // SEC-3A-01: unwind-safe (zero unwrap/expect). If `trim_memory()` raced while we held the
         // lock, drop the scratch before unlocking; then recheck after unlocking with SeqCst so a
         // `trim_memory()` arriving between the first check and unlock cannot lose its trim.
-        if let ScratchLoan::Locked { lm, guard } = self {
+        if let ScratchLoan::Locked { slot, guard } = self {
             if let Some(mut g) = guard.take() {
-                if lm.drop_scratch_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if slot.drop_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     *g = None;
                     drop(g);
                     return;
                 }
                 drop(g);
-                if lm.drop_scratch_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    lm.drop_scratch_or_arm();
+                if slot.drop_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    slot.drop_or_arm();
                 }
             }
         }
@@ -2243,14 +2295,12 @@ pub struct TinyLm {
     /// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
     /// `docs/spec/privacy.md` §5.2). Lazily created on the first scored forward pass;
     /// dropped with the model or reclaimed by `TinyLm::trim_memory`.
-    scratch: std::sync::Mutex<Option<Scratch>>,
-    /// docs/spec/prediction.md §3.3 step 8: the prediction row's own scratch (`ll_pred`), made on first use; never lent to a rerank job.
-    pred_scratch: std::sync::Mutex<Option<Scratch>>,
+    scratch: ScratchSlot,
+    /// docs/spec/prediction.md §3.3 step 8: the prediction row's own scratch (`ll_pred`), made on first use; never lent to a rerank job; reclaimed by
+    /// `TinyLm::trim_memory` like `scratch`.
+    pred_scratch: ScratchSlot,
     /// docs/spec/prediction.md §3.3 step 8: how many rerank jobs (of every engine sharing this model) are planned, waiting or running (`RerankPending`).
     rerank_pending: std::sync::atomic::AtomicUsize,
-    /// SEC-3A-01: set by `trim_memory()` before `try_lock()` so an in-flight `ScratchLoan` drops
-    /// the scratch on return if `trim_memory()` observed `WouldBlock`.
-    drop_scratch_on_return: std::sync::atomic::AtomicBool,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -2567,10 +2617,9 @@ impl TinyLm {
             logits_route_a: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
             inject_sme_error: std::sync::atomic::AtomicU8::new(0),
-            scratch: std::sync::Mutex::new(None),
-            pred_scratch: std::sync::Mutex::new(None),
+            scratch: ScratchSlot::new(),
+            pred_scratch: ScratchSlot::new(),
             rerank_pending: std::sync::atomic::AtomicUsize::new(0),
-            drop_scratch_on_return: std::sync::atomic::AtomicBool::new(false),
             raw: raw.seal(),
         })
     }
@@ -2768,11 +2817,17 @@ impl TinyLm {
         }
         let mut g = match self.pred_scratch.try_lock() {
             Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let g = e.into_inner();
+                self.pred_scratch.clear_poison();
+                g
+            }
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        let scratch = g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
-        Some(self.shared_prefix_ll(Backend::DEFAULT, &seqs, scratch, || {}))
+        g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
+        // A loan on the row's slot, so a `trim_memory` that finds it in use drops it on return (SEC-3A-01).
+        let mut loan = ScratchLoan::Locked { slot: &self.pred_scratch, guard: Some(g) };
+        Some(self.shared_prefix_ll(Backend::DEFAULT, &seqs, loan.as_mut(), || {}))
     }
 
     /// docs/spec/prediction.md §3.3 step 8: whether a rerank job of any engine sharing this model is planned, waiting or running
@@ -2785,28 +2840,12 @@ impl TinyLm {
         self.rerank_ll_with_hook(be, cands, k, || {})
     }
 
-    fn drop_scratch_or_arm(&self) {
-        self.drop_scratch_on_return.store(true, std::sync::atomic::Ordering::SeqCst);
-        match self.scratch.try_lock() {
-            Ok(mut g) => {
-                *g = None;
-                self.drop_scratch_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            Err(std::sync::TryLockError::Poisoned(p)) => {
-                let mut g = p.into_inner();
-                *g = None;
-                self.scratch.clear_poison();
-                self.drop_scratch_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-    }
-
-    /// Reclaim cached inference working memory (`Scratch`) and, on Apple platforms, mark all
+    /// Reclaim cached inference working memory (the rerank jobs' `Scratch` and the prediction row's, docs/spec/prediction.md §3.3 step 8) and, on Apple platforms, mark all
     /// unpinned purgeable weight slabs `VM_PURGABLE_EMPTY` (`docs/spec/semantic-rerank.md` §2.4,
     /// `SEC-3A-01`, `SEC-3A-04`). Non-blocking and safe to call concurrently with reranks.
     pub fn trim_memory(&self) {
-        self.drop_scratch_or_arm();
+        self.scratch.drop_or_arm();
+        self.pred_scratch.drop_or_arm();
         #[cfg(target_vendor = "apple")]
         for slab in self.slabs() {
             slab.empty_if_unpinned();
@@ -2815,11 +2854,12 @@ impl TinyLm {
 
     #[cfg(test)]
     pub(crate) fn has_scratch(&self) -> bool {
-        match self.scratch.try_lock() {
-            Ok(g) => g.is_some(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_some(),
-            Err(std::sync::TryLockError::WouldBlock) => true,
-        }
+        self.scratch.has()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pred_scratch(&self) -> bool {
+        self.pred_scratch.has()
     }
 
     fn borrow_scratch(&self) -> ScratchLoan<'_> {
@@ -2827,13 +2867,13 @@ impl TinyLm {
         match self.scratch.try_lock() {
             Ok(mut g) => {
                 g.get_or_insert_with(make);
-                ScratchLoan::Locked { lm: self, guard: Some(g) }
+                ScratchLoan::Locked { slot: &self.scratch, guard: Some(g) }
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 let mut g = e.into_inner();
                 self.scratch.clear_poison();
                 g.get_or_insert_with(make);
-                ScratchLoan::Locked { lm: self, guard: Some(g) }
+                ScratchLoan::Locked { slot: &self.scratch, guard: Some(g) }
             }
             Err(std::sync::TryLockError::WouldBlock) => ScratchLoan::Temp(make()),
         }
@@ -2877,6 +2917,11 @@ impl TinyLm {
         // §3.2 Apple small-model & short-prefix gates: run single-pass `ll_batch`. The §3.1 singleton case
         // (no group with two members) is inside `short_prefix`: it saves 0 rows.
         if apple_small_model || short_prefix {
+            // Up to `ONE_PASS_MAX` sequences (the prediction row's `PREDICT_MAX`) in one batch: 9 in chunks of `BATCH` would read every weight a second
+            // time for the 9th alone. The scratch grows to fit (`ensure_len`).
+            if seqs.len() <= ONE_PASS_MAX {
+                return Ok(self.ll_batch(be, seqs, scratch));
+            }
             let mut out = Vec::with_capacity(seqs.len());
             for chunk in seqs.chunks(BATCH) {
                 out.extend(self.ll_batch(be, chunk, scratch));
@@ -2899,7 +2944,8 @@ impl TinyLm {
             r_pre += len;
         }
 
-        // Pack every non-empty candidate's full suffix (all tokens of `c`, including the final token; zero PAD).
+        // Pack every non-empty candidate's suffix but its final token (zero PAD): Pass 3 reads rows `0..suf_len - 1` only, and the final token's row
+        // feeds nothing else (causal attention), so it is not computed. A one-character candidate has no row; with none at all Pass 2 is skipped.
         struct SuffixItem {
             cand_idx: usize,
             group_idx: usize,
@@ -2915,7 +2961,7 @@ impl TinyLm {
                 let seq_len = seqs[cand_idx].0.len();
                 let suf_len = seq_len - pre_len;
                 suf_items.push(SuffixItem { cand_idx, group_idx: gi, suf_off: r_suf, suf_len });
-                r_suf += suf_len;
+                r_suf += suf_len - 1;
                 max_seq_len = max_seq_len.max(seq_len);
             }
         }
@@ -3011,7 +3057,7 @@ impl TinyLm {
         // --- Pass 2 (§3.2): Suffix forward pass using prefix K, V in `scratch.kv` ---
         let rd_suf = mul_checked(r_suf, d);
         let big_need_suf = mul_checked(12, rd_suf);
-        {
+        if r_suf > 0 {
             let x_suf = ensure_len(&mut scratch.x, rd_suf);
             let ln_suf = ensure_len(&mut scratch.ln, rd_suf);
             let proj_suf = ensure_len(&mut scratch.proj, rd_suf);
@@ -3021,7 +3067,7 @@ impl TinyLm {
             for item in &suf_items {
                 let pre_len = pre_spans[item.group_idx].1;
                 let seq = &seqs[item.cand_idx].0;
-                for rel in 0..item.suf_len {
+                for rel in 0..item.suf_len - 1 {
                     let abs_pos = pre_len + rel;
                     self.emb_row(seq[abs_pos] as usize, &mut emb_tmp);
                     let p = &self.pos[abs_pos * d..][..d];
@@ -3047,7 +3093,7 @@ impl TinyLm {
                         let (pre_off, pre_len) = pre_spans[item.group_idx];
                         let (suf_off, suf_len) = (item.suf_off, item.suf_len);
                         for hd in 0..h {
-                            for rel in 0..suf_len {
+                            for rel in 0..suf_len - 1 {
                                 let abs_ti = pre_len + rel;
                                 let q = &qkv_suf[(suf_off + rel) * 3 * d + hd * dh..][..dh];
                                 for tj in 0..pre_len {
@@ -3090,7 +3136,7 @@ impl TinyLm {
         }
 
         // --- Pass 3 (§3.3): One combined `mul_logits` for shared first-token rows + remaining suffix rows ---
-        let rem_rows_cap = r_suf - suf_items.len();
+        let rem_rows_cap = r_suf;
         let total_rows = groups.len() + rem_rows_cap;
         let rows_need = mul_checked(total_rows, d);
         let logits_in = ensure_len(&mut scratch.rows, rows_need);
@@ -7506,7 +7552,7 @@ mod tests {
         // 1) Idle trim drops Scratch immediately.
         m.trim_memory();
         assert!(!m.has_scratch(), "idle trim_memory must drop Scratch");
-        assert!(!m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!m.scratch.drop_on_return.load(std::sync::atomic::Ordering::SeqCst));
 
         // 2) Trim while a ScratchLoan is active: non-blocking, sets flag, drops on loan return.
         {
@@ -7514,12 +7560,12 @@ mod tests {
             let _ = loan.as_mut();
             m.trim_memory();
             assert!(
-                m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst),
+                m.scratch.drop_on_return.load(std::sync::atomic::Ordering::SeqCst),
                 "trim while loaned must arm drop_scratch_on_return"
             );
         }
         assert!(!m.has_scratch(), "ScratchLoan::drop must honor armed trim and leave scratch == None");
-        assert!(!m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!m.scratch.drop_on_return.load(std::sync::atomic::Ordering::SeqCst));
 
         // 3) Poison recovery in trim_memory() clears both Scratch and poison bit.
         let _ = m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap();
@@ -7542,6 +7588,22 @@ mod tests {
         let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
         assert!(!m.scratch.is_poisoned(), "borrow_scratch must call clear_poison()");
         assert_eq!(got, want, "rerank after trim & poison recovery must stay bit-exact");
+
+        // 5) docs/spec/prediction.md §3.3 step 8: the prediction row's own scratch is reclaimed the same way.
+        let pred_want = bits(&m.ll_pred(&cands, "\u{4e00}").unwrap().unwrap());
+        assert!(m.has_pred_scratch(), "premise: ll_pred populated pred_scratch");
+        m.trim_memory();
+        assert!(!m.has_pred_scratch(), "idle trim_memory must drop pred_scratch");
+        let _ = m.ll_pred(&cands, "\u{4e00}").unwrap().unwrap();
+        {
+            let g = m.pred_scratch.lock().unwrap();
+            let _loan = ScratchLoan::Locked { slot: &m.pred_scratch, guard: Some(g) };
+            m.trim_memory();
+            assert!(m.pred_scratch.drop_on_return.load(std::sync::atomic::Ordering::SeqCst), "trim while the row holds it must arm the row's slot");
+            assert!(m.ll_pred(&cands, "\u{4e00}").is_none(), "the row's slot in use: no score, no temporary scratch");
+        }
+        assert!(!m.has_pred_scratch(), "the row's loan must honor the armed trim");
+        assert_eq!(bits(&m.ll_pred(&cands, "\u{4e00}").unwrap().unwrap()), pred_want, "ll_pred after trim stays bit-exact");
     }
 
     /// SEC-3A-01 / SEC-3A-04: concurrent reranks and `trim_memory()` calls never deadlock, never

@@ -3634,4 +3634,10 @@ fn a_learned_item_stays_in_front_of_the_model_order() {
     let mut want = vec![pick.clone()];
     want.extend(base.iter().filter(|w| **w != pick).cloned());
     assert_eq!(again, want, "the learned item first, the others in the model's order");
+    // The job above ran steps 2 to 7 itself with the plan's weights and scored only the row's unlearned items; without the record scan it has no
+    // weights and scores every item it was offered: the same row.
+    let _ = e.set_scan_gate(false);
+    e.set_left_context("我想喝一杯");
+    let o = typ(&mut e, &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), want, "no weights in the job (scan_gate off): the same row");
 }

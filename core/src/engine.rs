@@ -420,6 +420,61 @@ fn order_pred_by_model(all: &mut Vec<Pred>, scores: &HashMap<(usize, String), f6
     all.extend(tail.into_iter().map(|(_, p)| p));
 }
 
+/// docs/spec/prediction.md §3.3 steps 2 to 7 on what the queries returned, each item weighed by `weight` (0 for a start whose gate is shut): the row
+/// before step 8. `finish_pred` weighs with the learner; the job (`PredJob::score_hits`) with the weights the plan copied (`PQuery::weights`), the
+/// same numbers, to score only the items that end up in the row.
+fn assemble_row(qs: &[PQuery], hits: &[Vec<PHit>], weight: &dyn Fn(&PQuery, &PHit) -> f64) -> Vec<Pred> {
+    // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
+    let weigh = |q: &PQuery, i: usize, h: &PHit| -> Option<Pred> {
+        let weight = weight(q, h);
+        (i < PREDICT_MAX || weight > 0.0).then(|| Pred { word: h.word.clone(), reading: h.reading.clone(), start: q.start, key: q.key.clone(), weight })
+    };
+    let items = |q: &PQuery, hits: &[PHit]| -> Vec<Pred> {
+        hits.iter().enumerate().filter_map(|(i, h)| weigh(q, i, h)).filter(|p| p.word != q.shown).collect()
+    };
+    let (mut long, mut cursor_items, mut mid_items) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cuts: HashMap<String, (Pred, &PHit)> = HashMap::new();
+    for (q, hits) in qs.iter().zip(hits) {
+        match q.group {
+            PGroup::Long => long.extend(items(q, hits)),
+            PGroup::Cursor => cursor_items.extend(items(q, hits)),
+            PGroup::Mid => mid_items.extend(items(q, hits)),
+            // docs/spec/prediction.md §6: the abbreviation's cuts merge, a word kept once, a successor-class hit before a plain one, then by score.
+            PGroup::Cut => {
+                for (i, h) in hits.iter().enumerate() {
+                    if let Some(p) = weigh(q, i, h).filter(|p| !p.word.is_empty()) {
+                        if cuts.get(&h.word).is_none_or(|o| cut_better(h, o.1)) {
+                            cuts.insert(h.word.clone(), (p, h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut mixed: Vec<(Pred, &PHit)> = cuts.into_values().collect();
+    mixed.sort_by(|a, b| cut_order(a.1, b.1));
+    cursor_items.extend(mixed.into_iter().map(|(p, _)| p));
+    // Step 4: L keeps the first position of a word and the largest weight of its copies.
+    let mut best: HashMap<String, f64> = HashMap::new();
+    for p in &long {
+        let w = best.entry(p.word.clone()).or_insert(0.0);
+        *w = w.max(p.weight);
+    }
+    let mut words = HashSet::new();
+    long.retain(|p| words.insert(p.word.clone()));
+    long.iter_mut().for_each(|p| p.weight = best[&p.word]);
+    // Step 5: learned items are exempt from the cap of 3 positions; the order inside head and tail is L's, and the
+    // stable sort below puts the learned ones first, so a partition gives the same row as "learned, then L[0..3]".
+    let (head, tail): (Vec<_>, Vec<_>) = long.into_iter().enumerate().partition(|(i, p)| p.weight > 0.0 || *i < PREDICT_LONG_CAP);
+    let (head, tail) = (head.into_iter().map(|x| x.1), tail.into_iter().map(|x| x.1));
+    let mut all: Vec<Pred> = head.chain(cursor_items).chain(tail).chain(mid_items).collect();
+    all.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // step 6: stable
+    let mut words = HashSet::new();
+    all.retain(|p| words.insert(p.word.clone())); // step 7
+    all.truncate(PREDICT_MAX);
+    all
+}
+
 /// docs/spec/prediction.md §6: of two cuts' hits for one word the one kept: a successor-class hit before a plain one, then the higher score.
 fn cut_better(h: &PHit, o: &PHit) -> bool {
     (h.is_succ && !o.is_succ) || (h.is_succ == o.is_succ && h.score > o.score)
@@ -456,6 +511,9 @@ struct PQuery {
     before: String,
     /// Whether a record of the learner can match this start (`PREDICT_SCAN` instead of `PREDICT_MAX`); decides whether items are weighed.
     gate: bool,
+    /// docs/spec/prediction.md §3.3 step 8: every weight `learned_weight` can give an item of this start, as (reading, word, weight), so the job can
+    /// run steps 2 to 7 itself (`assemble_row`). Empty when the gate is shut; `None` when the gate opened without the record scan (`scan_gate` off).
+    weights: Option<Vec<(Vec<String>, String, f64)>>,
     call: PCall,
     units: Vec<Unit>,
     mode: Mode,
@@ -598,14 +656,37 @@ impl PredJob {
             cuts.sort_by(|a, b| cut_order(a, b));
             by_start.push((st, before, cuts.into_iter().take(PREDICT_MAX).map(|x| x.word.as_str()).collect()));
         }
+        // Steps 2 to 7 here when every start's weights are known (`PQuery::weights`): only the unlearned items of the row that `finish_pred` will
+        // make are scored (each start keeps the key length of every word it offers, so the scores are those of scoring them all), and a row with
+        // fewer than two of them, or an English item, runs no model (step 8 would leave it).
+        let keep: Option<HashSet<(usize, String)>> = if self.plan.qs.iter().all(|q| q.weights.is_some()) {
+            let weight = |q: &PQuery, h: &PHit| {
+                q.weights.as_ref().and_then(|t| t.iter().find(|(r, w, _)| *r == h.reading && *w == h.word)).map_or(0.0, |x| x.2)
+            };
+            let row = assemble_row(&self.plan.qs, hits, &weight);
+            let learned = row.iter().take_while(|p| p.weight > 0.0).count();
+            if row.len() - learned < 2 || row.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
+                return None;
+            }
+            Some(row.into_iter().skip(learned).map(|p| (p.start, p.word)).collect())
+        } else {
+            None
+        };
         let mut out = HashMap::new();
-        for (i, (st, before, words)) in by_start.into_iter().filter(|(.., w)| !w.is_empty()).enumerate() {
+        let starts = by_start.into_iter().filter_map(|(st, before, words)| {
+            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+            let words: Vec<&str> = match &keep {
+                Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
+                None => words,
+            };
+            (!words.is_empty()).then_some((st, before, words, n))
+        });
+        for (i, (st, before, words, n)) in starts.enumerate() {
             before_start(i);
             // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
             if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
                 return None;
             }
-            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
             let key = tl.key_for_len(before, n);
             // On this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
             let ll = crate::tinylm::rowpool::scope(None, || tl.ll_pred(&words, &key))?.ok()?;
@@ -6403,6 +6484,7 @@ impl Engine {
         let disp: Vec<char> = self.display.chars().collect();
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
         let learned = self.learning_read && !self.learner.is_empty();
+        let today = self.today();
         // docs/spec/semantic-rerank.md §5.2: the text the small model reads in front of an item, as the rerank jobs take it (`left_full` for a model
         // declaring a left length, else `left`).
         let model_left = if self.tinylm.as_ref().is_some_and(|m| m.left_len().is_some()) { self.left_full.as_str() } else { self.left.as_str() };
@@ -6439,9 +6521,7 @@ impl Engine {
             let shown: String = disp[off(s)..off(n)].iter().collect();
             // A start no record can match scans 9 and weighs nothing: its row is the slice-1 one, cheaper.
             // New-word records are no context record (docs/spec/learning.md §8.3): they never open the wider scan.
-            let gate = learned
-                && (!self.scan_gate
-                    || self.learner.records().iter().any(|r| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode)));
+            let (gate, weights) = self.pred_gate(learned, &key, &units, mode, today);
             let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
             let max_chars = self.cand_len_cap.then_some(units.len());
             let call = match english {
@@ -6450,7 +6530,7 @@ impl Engine {
                 None => PCall::General(v),
             };
             let before = format!("{model_left}{before}");
-            Some(PQuery { group, start: s, key, shown, before, gate, call, units, mode, limit, max_chars })
+            Some(PQuery { group, start: s, key, shown, before, gate, weights, call, units, mode, limit, max_chars })
         };
         // Path starts are strictly increasing (every token is at least one position wide), so no start repeats.
         let mut qs: Vec<PQuery> = long_starts.into_iter().filter_map(|s| query(s, PGroup::Long)).collect();
@@ -6477,14 +6557,10 @@ impl Engine {
                         let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
                         let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
                         let max_chars = self.cand_len_cap.then_some(units.len());
-                        let gate = learned
-                            && (!self.scan_gate
-                                || self.learner.records().iter().any(|r| {
-                                    r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
-                                }));
+                        let (gate, weights) = self.pred_gate(learned, &key, &units, mode_c, today);
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
                         let before = format!("{model_left}{before}");
-                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
+                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, weights, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
                     }
                 }
             }
@@ -6509,6 +6585,38 @@ impl Engine {
         Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
     }
 
+    /// docs/spec/prediction.md §3.3 steps 2 and 8, one start's gate: whether a record of the learner can match it (as before: a record outside the
+    /// new-word and English contexts whose reading matches the units; every record when `scan_gate` is off) and, from the same scan, every weight
+    /// `learned_weight` can give one of its items: for each reading such a record has, the learner's answer under the start's key. `None` for the
+    /// weights when the gate opened without a scan (`scan_gate` off). The scan goes through all records only when one matches, which costs no more
+    /// than the shut gate's scan did.
+    fn pred_gate(&self, learned: bool, key: &str, units: &[Unit], mode: Mode, today: i64) -> (bool, Option<Vec<(Vec<String>, String, f64)>>) {
+        if !learned {
+            return (false, Some(Vec::new()));
+        }
+        if !self.scan_gate {
+            return (true, None);
+        }
+        let mut readings: Vec<&[String]> = Vec::new();
+        for r in self.learner.records() {
+            if r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(units, &r.reading, mode) && !readings.contains(&r.reading.as_slice()) {
+                readings.push(&r.reading);
+            }
+        }
+        if readings.is_empty() {
+            return (false, Some(Vec::new()));
+        }
+        let rk = record_key(key.to_string(), None);
+        let mut table = Vec::new();
+        for rd in readings {
+            let (lv, hits) = self.learner.lookup(&rk, rd, today);
+            if lv != Level::Global {
+                table.extend(hits.into_iter().map(|(w, x)| (rd.to_vec(), w.to_string(), x)));
+            }
+        }
+        (true, Some(table))
+    }
+
     /// docs/spec/prediction.md §12.1, the apply: steps 2 to 7 of docs/spec/prediction.md §3.3 on what the queries returned, which set `self.pred`.
     /// Everything that reads the learner stays here, so the job carries none of it.
     fn finish_pred(&mut self, r: PredResult) {
@@ -6522,54 +6630,8 @@ impl Engine {
             };
             self.pred_probe_push(kind, nanos, q.gate, q.group == PGroup::Cut || q.mode == Mode::PA);
         }
-        // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
-        let weigh = |q: &PQuery, i: usize, h: &PHit| -> Option<Pred> {
-            let weight = if q.gate { self.learned_weight(&q.key, None, &h.reading, &h.word, today) } else { 0.0 };
-            (i < PREDICT_MAX || weight > 0.0).then(|| Pred { word: h.word.clone(), reading: h.reading.clone(), start: q.start, key: q.key.clone(), weight })
-        };
-        let items = |q: &PQuery, hits: &[PHit]| -> Vec<Pred> {
-            hits.iter().enumerate().filter_map(|(i, h)| weigh(q, i, h)).filter(|p| p.word != q.shown).collect()
-        };
-        let (mut long, mut cursor_items, mut mid_items) = (Vec::new(), Vec::new(), Vec::new());
-        let mut cuts: HashMap<String, (Pred, &PHit)> = HashMap::new();
-        for (q, hits) in r.plan.qs.iter().zip(&r.hits) {
-            match q.group {
-                PGroup::Long => long.extend(items(q, hits)),
-                PGroup::Cursor => cursor_items.extend(items(q, hits)),
-                PGroup::Mid => mid_items.extend(items(q, hits)),
-                // docs/spec/prediction.md §6: the abbreviation's cuts merge, a word kept once, a successor-class hit before a plain one, then by score.
-                PGroup::Cut => {
-                    for (i, h) in hits.iter().enumerate() {
-                        if let Some(p) = weigh(q, i, h).filter(|p| !p.word.is_empty()) {
-                            if cuts.get(&h.word).is_none_or(|o| cut_better(h, o.1)) {
-                                cuts.insert(h.word.clone(), (p, h));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut mixed: Vec<(Pred, &PHit)> = cuts.into_values().collect();
-        mixed.sort_by(|a, b| cut_order(a.1, b.1));
-        cursor_items.extend(mixed.into_iter().map(|(p, _)| p));
-        // Step 4: L keeps the first position of a word and the largest weight of its copies.
-        let mut best: HashMap<String, f64> = HashMap::new();
-        for p in &long {
-            let w = best.entry(p.word.clone()).or_insert(0.0);
-            *w = w.max(p.weight);
-        }
-        let mut words = HashSet::new();
-        long.retain(|p| words.insert(p.word.clone()));
-        long.iter_mut().for_each(|p| p.weight = best[&p.word]);
-        // Step 5: learned items are exempt from the cap of 3 positions; the order inside head and tail is L's, and the
-        // stable sort below puts the learned ones first, so a partition gives the same row as "learned, then L[0..3]".
-        let (head, tail): (Vec<_>, Vec<_>) = long.into_iter().enumerate().partition(|(i, p)| p.weight > 0.0 || *i < PREDICT_LONG_CAP);
-        let (head, tail) = (head.into_iter().map(|x| x.1), tail.into_iter().map(|x| x.1));
-        let mut all: Vec<Pred> = head.chain(cursor_items).chain(tail).chain(mid_items).collect();
-        all.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // step 6: stable
-        let mut words = HashSet::new();
-        all.retain(|p| words.insert(p.word.clone())); // step 7
-        all.truncate(PREDICT_MAX);
+        let weight = |q: &PQuery, h: &PHit| if q.gate { self.learned_weight(&q.key, None, &h.reading, &h.word, today) } else { 0.0 };
+        let mut all = assemble_row(&r.plan.qs, &r.hits, &weight);
         if let Some(m) = &r.model {
             order_pred_by_model(&mut all, m);
         }
