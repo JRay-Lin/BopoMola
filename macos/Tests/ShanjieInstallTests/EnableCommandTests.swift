@@ -115,6 +115,15 @@ final class EnableCommandTests: XCTestCase {
         }
     }
 
+    func testReleaseBuildNeverTrustsAsLocal() {
+        XCTAssertNil(EnableCommand.isDeveloperID(validity: errSecSuccess, team: errSecCSReqFailed, identifier: nil,
+                                                 releaseBuild: true))
+        XCTAssertEqual(EnableCommand.isDeveloperID(validity: errSecSuccess, team: errSecSuccess,
+                                                   identifier: errSecSuccess, releaseBuild: true), true)
+        XCTAssertEqual(EnableCommand.isDeveloperID(validity: errSecSuccess, team: errSecCSReqFailed, identifier: nil,
+                                                   releaseBuild: false), false)
+    }
+
     func testUnlistedUpgrade() {
         var elapsed: TimeInterval = 0
         let report = EnableCommand.run(

@@ -29,11 +29,13 @@ package enum EnableCommand {
         arguments.isEmpty
     }
 
-    package static func isDeveloperID(validity: OSStatus, team: OSStatus, identifier: OSStatus?) -> Bool? {
+    package static func isDeveloperID(
+        validity: OSStatus, team: OSStatus, identifier: OSStatus?, releaseBuild: Bool = false
+    ) -> Bool? {
         guard validity == errSecSuccess else { return nil }
         switch team {
         case errSecSuccess: return identifier == errSecSuccess ? true : nil
-        case errSecCSReqFailed: return false
+        case errSecCSReqFailed: return releaseBuild ? nil : false
         default: return nil
         }
     }

@@ -52,7 +52,7 @@
   - `BUNDLE_ID`：預設開發版 ID；只能是 reverse-DNS 格式。
   - `OUT_DIR`：預設 `build`，必須是 repo 內的相對路徑；組裝前刪掉裡面兩個資料夾名稱（`善解輸入法.app`、`善解（開發版）.app`），換 ID 重建不留另一個 ID 的舊 bundle。
   - `SHANJIE_VERSION`：`MAJOR.MINOR.PATCH`；沒給就取最新的 `v*` tag，再沒有就 `0.0.0`。
-  - `SHANJIE_RELEASE_BUILD=1`：只有 release workflow 的 build 工作設；要求正式 ID，且不能與更新測試版並用。
+  - `SHANJIE_RELEASE_BUILD=1`：只有 release workflow 的 build 工作設；要求正式 ID，且不能與更新測試版並用。Swift 另帶 `-Xswiftc -DSHANJIE_RELEASE_BUILD`，啟用小指令在編譯期關掉本機簽章分支（§6.3）：ad-hoc 的這種組建執行小指令一律以 1 結束，要等 Developer ID 重簽後才能用。
   - `SHANJIE_UPDATE_TEST_FEED` 與 `SHANJIE_UPDATE_TEST_KEY`：成對才有效，本機專用（`CI` 有設就拒絕）。feed 只收 `https://` 或 `http://127.0.0.1[:埠]/`（Sparkle 拒絕 `file://`；App Transport Security 不擋連 127.0.0.1 的 http，不需要任何例外）；測試公鑰不得等於正式公鑰。
 - 資料夾名稱、`CFBundleDisplayName`、`zh-Hant`／`en` 的 `InfoPlist.strings` 與模式名稱依 §1.2 的表；`CFBundleDisplayName` 必須等於資料夾名稱（不含 `.app`）。
 - 只有正式 ID 的組建放 `Contents/Resources/container-migration.plist`，內容恰好是 `Move = [${ApplicationSupport}/shanjie]`。其他 ID 不放：沒有清單時系統不搬資料（CI 逐次斷言這個推論，§10.2），所以開發版與拋棄式組建不會帶走真正的學習資料。偏好設定不寫進清單，系統自己搬（同一個 CI 測試斷言）。新詞學習存在同一個 `learning.tsv`，跟著資料夾搬。
@@ -492,7 +492,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 - 參數只認「沒有參數」；其他（含空字串）在碰 TIS 之前以結束碼 2 結束。
 - 執行檔的真實路徑必須正好是 `<root>/<appName>/Contents/Helpers/善解輸入法`。`<root>` 只認 `/Library/Input Methods` 或 `<家目錄真實路徑>/Library/Input Methods`，家目錄取自 `getpwuid(getuid())`。正式版 `善解輸入法.app` 只配 `com.nyanako.inputmethod.shanjie`，開發版 `善解（開發版）.app` 只配 `com.nyanako.inputmethod.shanjie.dev`。路徑、名稱或 ID 不符就以結束碼 1 結束，不碰 TIS。
 - 小指令的簽章 identifier 是 `<bundle ID>.enable`（正式版 `com.nyanako.inputmethod.shanjie.enable`）：裸執行檔沒有 Info.plist，不指定時 `codesign` 會用檔名當 identifier，變成非 ASCII 的 `善解輸入法`。`build-app.sh`、`release.yml` 都以 `--identifier` 簽它，`check-app.sh` 與 `verify_sparkle` 核對 `Identifier=`。
-- 小指令以 `SecCodeCopySelf` 取得自己，先用 `SecCodeCheckValidity`（不帶 requirement）確認自身簽章有效、磁碟檔沒被置換，再檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。只有 `errSecCSReqFailed` 算本機簽章；未簽章（`errSecCSUnsigned`）、自身驗證失敗與其他錯誤一律以結束碼 1 結束，不落入本機分支。團隊簽章的小指令還必須符合 identifier `com.nyanako.inputmethod.shanjie.enable`，否則同樣以 1 結束。符合時只接受正式版，並用 `SecStaticCodeCheckValidity`（`kSecCSCheckAllArchitectures`、`kSecCSCheckNestedCode`、`kSecCSStrictValidate`，與 `codesign --verify --strict --deep` 一致）驗證宿主，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
+- 小指令以 `SecCodeCopySelf` 取得自己，先用 `SecCodeCheckValidity`（不帶 requirement）確認自身簽章有效、磁碟檔沒被置換，再檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。只有 `errSecCSReqFailed` 算本機簽章，而且以 `SHANJIE_RELEASE_BUILD` 編譯的正式出貨版連這條也拒絕（§2.1）；未簽章（`errSecCSUnsigned`）、自身驗證失敗與其他錯誤一律以結束碼 1 結束，不落入本機分支。團隊簽章的小指令還必須符合 identifier `com.nyanako.inputmethod.shanjie.enable`，否則同樣以 1 結束。符合時只接受正式版，並用 `SecStaticCodeCheckValidity`（`kSecCSCheckAllArchitectures`、`kSecCSCheckNestedCode`、`kSecCSStrictValidate`，與 `codesign --verify --strict --deep` 一致）驗證宿主，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
 - 符合 Developer ID 要求的小指令，在第一次呼叫會改 TIS 的函式之前、開始等待「允許」之前、等待期間每次重查時、以及完整流程結束之後，都重跑一次上面的路徑、名稱、ID 與宿主簽章檢查，且必須得到同一個 bundle：開頭的驗證與 `TISRegisterInputSource` 依路徑讀取 bundle 之間（例如升級緩衝的 2 秒）有空檔，宿主可能被換成同 ID 的其他 bundle。登記前不符就以結束碼 1 結束、不碰 TIS；登記後（含等待中）不符就停用這個 bundle ID 底下所有已啟用的輸入來源，不再印等待提示，以結束碼 1 結束。這只把空檔縮到兩次檢查之間，沒有完全消除。
 - 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式時，不呼叫任何會改 TIS 的函式，結束碼 0。其餘情況若一開始已列出模式，或 `Registration.listedOrEnabled` 成立（升級剛結束舊程序時模式可能短暫不在列表，但已啟用清單還有善解；全新安裝兩者都不成立，不等），每 0.25 秒重讀一次，最多 2 秒，恢復到可跳過的狀態就結束。這段緩衝避免升級換檔時短暫的「未啟用」觸發重複登記，影響 Caps Lock 切換（§8）。
 - 一開始未列出模式，或緩衝結束仍不符合跳過條件，就跑 §5.8 的完整流程。即使模式已列出、仍未接受，也依使用者明確下達的啟用指令嘗試啟用，讓系統有機會詢問「允許」。

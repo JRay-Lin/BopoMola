@@ -139,11 +139,13 @@ if [ -n "${SHANJIE_UPDATE_TEST_FEED:-}${SHANJIE_UPDATE_TEST_KEY:-}" ]; then
   ED_KEY="$SHANJIE_UPDATE_TEST_KEY"
 fi
 UPDATE_BUILD=local
+RELEASE_FLAGS=()
 case "${SHANJIE_RELEASE_BUILD:-}" in
   "") ;;
   1) [ "$ED_KEY" = "$SPARKLE_PUBLIC_KEY" ] || fail "SHANJIE_RELEASE_BUILD and the update test build exclude each other"
      [ "$BUNDLE_ID" = "$SHIPPING_ID" ] || fail "SHANJIE_RELEASE_BUILD=1 requires BUNDLE_ID=$SHIPPING_ID (docs/spec/install-and-update.md §2.1, §2.6, §6.1)"
-     UPDATE_BUILD=release ;;
+     UPDATE_BUILD=release
+     RELEASE_FLAGS=(-Xswiftc -DSHANJIE_RELEASE_BUILD) ;;
   *) fail "SHANJIE_RELEASE_BUILD must be 1 or unset" ;;
 esac
 [ "$ED_KEY" = "$SPARKLE_PUBLIC_KEY" ] || UPDATE_BUILD="test"
@@ -163,7 +165,8 @@ cargo build --release --locked -p core
 # docs/spec/models.md §2.4); scripts/check-app.sh rebuilds them with the same binary.
 cargo build --release --locked -p cli --bin shanjie-eval
 # --force-resolved-versions: Sparkle exactly as macos/Package.resolved pins it, never re-resolved.
-swift build -c release --package-path macos --force-resolved-versions ${TIMING_FLAGS[@]+"${TIMING_FLAGS[@]}"}
+swift build -c release --package-path macos --force-resolved-versions ${TIMING_FLAGS[@]+"${TIMING_FLAGS[@]}"} \
+  ${RELEASE_FLAGS[@]+"${RELEASE_FLAGS[@]}"}
 BIN_DIR="$(swift build -c release --package-path macos --force-resolved-versions --show-bin-path)"
 BIN="$BIN_DIR/Shanjie"
 [ -x "$BIN" ] || fail "the Swift build produced no executable"

@@ -6,6 +6,12 @@ import ShanjieInstall
 private let developerIDRequirement =
     #"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "2LJ882GPY8""#
 
+#if SHANJIE_RELEASE_BUILD
+private let isReleaseBuild = true
+#else
+private let isReleaseBuild = false
+#endif
+
 private func selfIsDeveloperID() -> Bool? {
     var code: SecCode?
     guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
@@ -19,7 +25,7 @@ private func selfIsDeveloperID() -> Bool? {
     }
     guard let team = check(developerIDRequirement) else { return nil }
     let identifier = team == errSecSuccess ? check(#"identifier "com.nyanako.inputmethod.shanjie.enable""#) : nil
-    return EnableCommand.isDeveloperID(validity: validity, team: team, identifier: identifier)
+    return EnableCommand.isDeveloperID(validity: validity, team: team, identifier: identifier, releaseBuild: isReleaseBuild)
 }
 
 private func hostSatisfiesRequirement(_ bundle: URL) -> Bool {
