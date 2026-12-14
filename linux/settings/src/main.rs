@@ -50,6 +50,8 @@ const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
 const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
 /// Note for `CjkSpacing` (docs/spec/english-mixed.md §9, §11; docs/spec/linux.md §10.2).
 const CJK_SPACING_NOTE: &str = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字；不讀取前文，終端機與隱私欄位不自動補空格（fcitx5 另自動排除常見程式碼編輯器）。";
+/// Note for `SimplifiedOutput` (docs/spec/linux.md §10.2).
+const SIMPLIFIED_OUTPUT_NOTE: &str = "送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。";
 /// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
 const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
 /// Note for `CtrlPunct` (docs/spec/keys-and-composition.md §4.1.1; docs/spec/linux.md §10.2).
@@ -762,6 +764,8 @@ fn build(app: &adw::Application) {
     info(&r, "fcitx5 只認右邊的 Shift，選「只有左邊」在 fcitx5 下不會觸發切換。");
     let r = cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing);
     info(&r, CJK_SPACING_NOTE);
+    let r = cx.switch(&g, "簡體中文輸出", ws::VAL_SIMPLIFIED_OUTPUT, |s| s.simplified_output);
+    info(&r, SIMPLIFIED_OUTPUT_NOTE);
     cx.switch(&g, "避免把敏感字詞排在前面", ws::VAL_DEMOTE_SENSITIVE, |s| s.demote_sensitive);
     cx.switch(&g, "語意校正", ws::VAL_RERANK, |s| s.rerank);
     cx.combo(&g, "強度", &["保守", "標準", "積極"], ws::VAL_RERANK_LEVEL, |s| s.rerank_level);
@@ -920,6 +924,7 @@ mod tests {
             (ws::VAL_CANDIDATE_FORWARD, 2),
             (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
             (ws::VAL_CJK_SPACING, 2),
+            (ws::VAL_SIMPLIFIED_OUTPUT, 2),
             (ws::VAL_PACK_MEDICAL, 2),
             (ws::VAL_PACK_LEGAL, 2),
             (ws::VAL_PACK_ASTRO, 2),
@@ -927,6 +932,7 @@ mod tests {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }
         assert!(!CJK_SPACING_NOTE.is_empty());
+        assert!(!SIMPLIFIED_OUTPUT_NOTE.is_empty());
         assert!(!CTRL_PUNCT_NOTE.is_empty());
         assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
         assert!(!SPACE_BEHAVIOR_NOTE.is_empty());

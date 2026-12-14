@@ -338,6 +338,7 @@ class KimpanelMock:
     """Minimal mock of org.kde.impanel on the private session bus for testing fcitx5 StatusArea actions."""
 
     PROP_KEY = "/Fcitx/bopomola-fullwidth"
+    SIMPLIFIED_KEY = "/Fcitx/bopomola-simplified"
 
     def __init__(self):
         self.props = {}
@@ -401,27 +402,42 @@ class KimpanelMock:
         BUS.emit_signal(None, "/org/kde/impanel", "org.kde.impanel", "PanelCreated", None)
         pump(0.15)
 
-    def trigger_full_width(self):
+    def trigger_key(self, prop_key):
         BUS.emit_signal(
             None,
             "/org/kde/impanel",
             "org.kde.impanel",
             "TriggerProperty",
-            GLib.Variant("(s)", (self.PROP_KEY,)),
+            GLib.Variant("(s)", (prop_key,)),
         )
         # kimpanel defers TriggerProperty dispatch by ~30 ms; pump generously for the round-trip and UpdateProperty.
         pump(0.2)
 
+    def trigger_full_width(self):
+        self.trigger_key(self.PROP_KEY)
+
+    def trigger_simplified(self):
+        self.trigger_key(self.SIMPLIFIED_KEY)
+
     def label(self):
         return self.props.get(self.PROP_KEY)
 
-    def wait_label(self, expected, limit=3.0):
+    def simplified_label(self):
+        return self.props.get(self.SIMPLIFIED_KEY)
+
+    def wait_prop(self, prop_key, expected, limit=3.0):
         deadline = time.time() + limit
         while time.time() < deadline:
-            if self.label() == expected:
+            if self.props.get(prop_key) == expected:
                 return True
             pump(0.05)
-        return self.label() == expected
+        return self.props.get(prop_key) == expected
+
+    def wait_label(self, expected, limit=3.0):
+        return self.wait_prop(self.PROP_KEY, expected, limit)
+
+    def wait_simplified_label(self, expected, limit=3.0):
+        return self.wait_prop(self.SIMPLIFIED_KEY, expected, limit)
 
 
 def full_width_checks(panel, c):
@@ -776,6 +792,98 @@ def space_and_ctrl_punct_checks(c):
     c.commits.clear()
 
 
+def simplified_output_checks(c, panel):
+    """LINUX-PARITY-4: verify kimpanel /Fcitx/bopomola-simplified registration, TriggerProperty persistence & hot-reload
+    commit conversion (with Traditional preedit/candidates and OpenCC TSPhrases), CAP_PASSWORD rejection, and restore."""
+
+    def hk4g4_commit():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("hk4g4")
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    c.focus_in()
+    panel.panel_created()
+    check("SimplifiedOutput: /Fcitx/bopomola-simplified registered with 繁",
+          panel.wait_simplified_label("繁"), repr(panel.props))
+
+    # TriggerProperty toggles 繁 -> 簡 and persists SimplifiedOutput=1 to settings.conf.
+    panel.trigger_simplified()
+    ok_lbl_on = panel.wait_simplified_label("簡")
+    ok_disk_on, conf_on = wait_conf(lambda d: d.get("SimplifiedOutput") == "1")
+    check("SimplifiedOutput: TriggerProperty toggles to 簡 and writes SimplifiedOutput=1",
+          ok_lbl_on and ok_disk_on, repr((ok_lbl_on, ok_disk_on, conf_on, panel.props)))
+
+    # Wait for engine hot-reload (<= 10 s slack) so hk4g4 + Return commits 测试.
+    deadline = time.time() + 10.0
+    got_on = hk4g4_commit()
+    while time.time() < deadline and got_on != "测试":
+        pump(0.25)
+        got_on = hk4g4_commit()
+    check("SimplifiedOutput=1 hot-reload: hk4g4 + Return commits 测试", got_on == "测试", repr(got_on))
+
+    # Preedit & candidate list stay Traditional under SimplifiedOutput=1.
+    c.press("Escape")
+    c.commits.clear()
+    c.cands.clear()
+    c.type("hk4g4")
+    pre_hk = c.preedit
+    c.press("Down")
+    cands_hk = list(c.cands)
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 keeps preedit and candidates Traditional",
+          pre_hk == "測試" and bool(cands_hk)
+          and any("測" in w or "試" in w for w in cands_hk)
+          and all("测" not in w and "试" not in w for w in cands_hk),
+          repr((pre_hk, cands_hk[:5])))
+
+    # OpenCC TSPhrases phrase conversion: 反覆 (z03zj4) -> 反复 while preedit stays 反覆.
+    c.press("Escape")
+    c.commits.clear()
+    c.type("z03zj4")
+    pre_ff = c.preedit
+    c.press("Return")
+    got_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 OpenCC TSPhrases converts 反覆 -> 反复 with Traditional preedit",
+          pre_ff == "反覆" and got_ff == "反复", repr((pre_ff, got_ff)))
+
+    # CAP_PASSWORD rejects TriggerProperty without changing settings.conf or flipping back to 繁.
+    c.caps(CAP_PASSWORD)
+    panel.trigger_simplified()
+    BUS.flush_sync(None)
+    alive()
+    pump(0.35)
+    conf_pw = parse_conf(SETTINGS_CONF)
+    c.caps(0)
+    check("SimplifiedOutput: CAP_PASSWORD rejects TriggerProperty without changing settings.conf",
+          (conf_pw or {}).get("SimplifiedOutput") == "1" and panel.wait_simplified_label("簡"),
+          repr((conf_pw, panel.props)))
+
+    # TriggerProperty back restores 繁 + SimplifiedOutput=0 + 測試.
+    panel.trigger_simplified()
+    ok_lbl_off = panel.wait_simplified_label("繁")
+    ok_disk_off, conf_off = wait_conf(lambda d: d.get("SimplifiedOutput") == "0")
+    deadline = time.time() + 10.0
+    got_off = hk4g4_commit()
+    while time.time() < deadline and got_off != "測試":
+        pump(0.25)
+        got_off = hk4g4_commit()
+    check("SimplifiedOutput: TriggerProperty restores 繁, SimplifiedOutput=0, and 測試 commit",
+          ok_lbl_off and ok_disk_off and got_off == "測試",
+          repr((ok_lbl_off, ok_disk_off, conf_off, got_off, panel.props)))
+    c.press("Escape")
+    c.commits.clear()
+
+
 def main():
     if not wait_for_fcitx():
         print("FAIL fcitx5 never took its bus name")
@@ -860,6 +968,7 @@ def main():
     full_width_checks(panel, c)
     cjk_spacing_checks(c)
     space_and_ctrl_punct_checks(c)
+    simplified_output_checks(c, panel)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()

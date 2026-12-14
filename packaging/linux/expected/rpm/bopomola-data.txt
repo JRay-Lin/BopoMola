@@ -4,6 +4,7 @@
 /usr/share/bopomola/data
 /usr/share/bopomola/data/lexicon
 /usr/share/bopomola/data/lm
+/usr/share/bopomola/data/opencc
 /usr/share/bopomola/data/packs
 /usr/share/licenses/bopomola-data
 /usr/share/licenses/bopomola-data/CC-BY-SA-4.0-attribution.txt

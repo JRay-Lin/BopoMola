@@ -251,6 +251,22 @@ pub extern "C" fn bopomola_toggle_full_width(
 }
 
 #[no_mangle]
+pub extern "C" fn bopomola_simplified_output(c: *const Client) -> bool {
+    with_ref(c, false, Client::simplified_output)
+}
+
+#[no_mangle]
+pub extern "C" fn bopomola_toggle_simplified_output(
+    c: *mut Client,
+    x: *mut Ctx,
+    caps: u64,
+    program: *const u8,
+    program_len: usize,
+) -> u32 {
+    with(c, PASS, |c| ctx(x).map_or(PASS, |x| c.toggle_simplified_output(x, caps, bytes(program, program_len))))
+}
+
+#[no_mangle]
 pub extern "C" fn bopomola_reap(c: *mut Client) -> bool {
     with(c, false, Client::reap)
 }
@@ -358,7 +374,7 @@ pub extern "C" fn bopomola_out_vertical(o: *const BopomolaOut) -> bool {
 /// The flag values the header names, checked against `addon` so the two never drift.
 const _: () = {
     assert!(addon::PASS == 0 && addon::EAT == 1 && addon::APPLY == 2 && addon::CLEAR == 4 && addon::END == 8);
-    assert!(addon::POLL == 16 && addon::MODE == 32 && addon::REAP == 64 && addon::FULL_WIDTH == 128);
+    assert!(addon::POLL == 16 && addon::MODE == 32 && addon::REAP == 64 && addon::FULL_WIDTH == 128 && addon::SIMPLIFIED == 256);
 };
 
 #[cfg(test)]
@@ -389,6 +405,8 @@ mod tests {
         assert!(!bopomola_full_width_enabled(std::ptr::null()));
         assert!(!bopomola_full_width(std::ptr::null(), std::ptr::null()));
         assert_eq!(bopomola_toggle_full_width(std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
+        assert!(!bopomola_simplified_output(std::ptr::null()));
+        assert_eq!(bopomola_toggle_simplified_output(std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
         assert_eq!(bopomola_release(std::ptr::null_mut(), std::ptr::null_mut()), PASS);
     }
 
@@ -408,12 +426,16 @@ mod tests {
                 && !bopomola_full_width_enabled(cp as *const Client)
                 && !bopomola_full_width(cp as *const Client, xp as *const Ctx)
                 && bopomola_toggle_full_width(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
+                && !bopomola_simplified_output(cp as *const Client)
+                && bopomola_toggle_simplified_output(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
         });
         assert!(r.join().unwrap());
         assert!(!bopomola_full_width(c, std::ptr::null()));
         assert!(!bopomola_full_width(std::ptr::null(), x));
         assert_eq!(bopomola_toggle_full_width(c, std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
         assert_eq!(bopomola_toggle_full_width(std::ptr::null_mut(), x, 0, std::ptr::null(), 0), PASS);
+        assert_eq!(bopomola_toggle_simplified_output(c, std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
+        assert_eq!(bopomola_toggle_simplified_output(std::ptr::null_mut(), x, 0, std::ptr::null(), 0), PASS);
         let mut qs = addon::QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
         assert!(!bopomola_settings_read(std::ptr::null_mut(), &mut qs));
         assert!(!bopomola_settings_read(c, std::ptr::null_mut()));

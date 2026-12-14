@@ -944,3 +944,67 @@ fn ctrl_punct_and_space_behavior_forwarding() {
     );
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn simplified_output_config_sync_toggle_persistence_and_password_gate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tmp("simplified");
+    let xdg = d.join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { config_gen: 1, simplified_output: true, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                send(&mut s, seq, &ServerMsg::Out(Out { config_gen: 1, commit: w("测试"), ..out_with("") }));
+            }
+        }
+    });
+
+    let mut c = Client::new_with_xdg(Some(sock.clone()), PathBuf::from("/nonexistent/bopomola-engine"), false, xdg.clone());
+    assert!(!c.simplified_output(), "starts false with empty isolated XDG");
+    let mut x = c.new_ctx();
+
+    // Connecting and receiving Welcome { simplified_output: true } syncs simplified_output and emits SIMPLIFIED.
+    let (f1, o1) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(f1 & addon::SIMPLIFIED != 0, "Welcome sync must emit BOPOMOLA_SIMPLIFIED");
+    assert!(c.simplified_output());
+    assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "测试");
+
+    // CAP_PASSWORD and password manager reject toggle without mutating state or creating settings.conf.
+    let conf_path = xdg.join("bopomola/settings.conf");
+    assert_eq!(c.toggle_simplified_output(&mut x, addon::CAP_PASSWORD, b"kate"), addon::PASS);
+    assert_eq!(c.toggle_simplified_output(&mut x, 0, b"KeePassXC"), addon::PASS);
+    assert!(c.simplified_output());
+    assert!(!conf_path.exists(), "password rejection must never create settings.conf");
+
+    // Toggle off -> emits SIMPLIFIED and persists SimplifiedOutput=0 to isolated settings.conf.
+    let f_off = c.toggle_simplified_output(&mut x, 0, b"kate");
+    assert!(f_off & addon::SIMPLIFIED != 0 && !c.simplified_output());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(t) = std::fs::read_to_string(&conf_path) {
+            if t.contains("SimplifiedOutput=0") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(std::fs::read_to_string(&conf_path).unwrap().contains("SimplifiedOutput=0"));
+
+    // Toggle on -> emits SIMPLIFIED and persists SimplifiedOutput=1 to isolated settings.conf.
+    let f_on = c.toggle_simplified_output(&mut x, 0, b"kate");
+    assert!(f_on & addon::SIMPLIFIED != 0 && c.simplified_output());
+    drop(c);
+    server.join().unwrap();
+    assert!(std::fs::read_to_string(&conf_path).unwrap().contains("SimplifiedOutput=1"));
+    std::fs::remove_dir_all(&d).unwrap();
+}

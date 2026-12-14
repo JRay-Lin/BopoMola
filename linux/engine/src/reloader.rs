@@ -33,6 +33,10 @@ impl Reloader {
 
     /// Applies a freshly read snapshot; true when anything active changed.
     pub fn apply(&mut self, next: Settings) -> bool {
+        // SEC-07: lazily load bundled OpenCC tables strictly outside `SHARED` before `reload_plan::apply`.
+        if next.simplified_output {
+            engine::ensure_simplified_loaded();
+        }
         let dir = &self.dir;
         let shared = &self.shared;
         let last_rebuild = &mut self.last_rebuild;
@@ -80,5 +84,10 @@ impl Reloader {
     /// The key scheme the live engine runs with (a failed rebuild keeps the old one).
     pub fn key_scheme(&self) -> u8 {
         self.current.key_scheme
+    }
+
+    /// Whether Simplified Chinese output is enabled on the live engine.
+    pub fn simplified_output(&self) -> bool {
+        self.current.simplified_output
     }
 }
