@@ -49,7 +49,8 @@ uint32_t bopomola_pick(BopomolaClient *client, BopomolaCtx *ctx, uint32_t index,
 uint32_t bopomola_tick(BopomolaClient *client, BopomolaCtx *ctx, BopomolaOut **out);
 uint32_t bopomola_update(BopomolaClient *client, BopomolaCtx *ctx, uint64_t caps, const uint8_t *program, size_t program_len);
 void bopomola_focus_in(BopomolaClient *client, BopomolaCtx *ctx, const uint8_t *program, size_t program_len);
-void bopomola_release(BopomolaClient *client, BopomolaCtx *ctx);
+/* Drops this context's active composition. Returns flags (BOPOMOLA_FULL_WIDTH if disconnecting invalidated FullWidth). */
+uint32_t bopomola_release(BopomolaClient *client, BopomolaCtx *ctx);
 bool bopomola_ascii(const BopomolaCtx *ctx);
 /* True iff KeyScheme == 2 (Chewing) and Layout <= 1 (Standard/ETen): only then is FullWidth shown. */
 bool bopomola_full_width_enabled(const BopomolaClient *client);

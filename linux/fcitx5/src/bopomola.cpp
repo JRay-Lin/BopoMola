@@ -367,8 +367,22 @@ private:
 
     // deactivate, reset, focus out: the engine drops the composition (Release, 40 ms) and the panel is cleared.
     void drop(fcitx::InputContext *ic, BopomolaState *st) {
-        bopomola_release(client_.get(), st->ctx);
+        uint32_t flags = bopomola_release(client_.get(), st->ctx);
         clearPanel(ic);
+        if (flags & BOPOMOLA_FULL_WIDTH) {
+            syncFullWidthAction(ic);
+        }
+    }
+
+    void commitShownAndClear(fcitx::InputContext *ic) {
+        auto &panel = ic->inputPanel();
+        // The engine's state for this composition is gone: the text it showed stays, as on Windows.
+        std::string shown =
+            (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit) ? panel.clientPreedit() : panel.preedit()).toString();
+        clearPanel(ic);
+        if (!shown.empty()) {
+            ic->commitString(shown);
+        }
     }
 
     void clearPanel(fcitx::InputContext *ic) {
@@ -378,14 +392,8 @@ private:
     }
 
     void apply(fcitx::InputContext *ic, BopomolaState *st, uint32_t flags, const BopomolaOut *out) {
-        auto &panel = ic->inputPanel();
         if (flags & BOPOMOLA_END) {
-            // The engine's state for this composition is gone: the text it showed stays, as on Windows.
-            std::string shown = (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit) ? panel.clientPreedit() : panel.preedit()).toString();
-            clearPanel(ic);
-            if (!shown.empty()) {
-                ic->commitString(shown);
-            }
+            commitShownAndClear(ic);
         } else if (flags & BOPOMOLA_CLEAR) {
             clearPanel(ic);
         }
@@ -516,10 +524,18 @@ private:
         syncConfigFromQuick(config_, last_sent_);
         config_.load(raw, true);
         BopomolaQuickSettings next = quickFromConfig(config_);
+        bool was_fw_enabled = bopomola_full_width_enabled(client_.get());
         if (bopomola_settings_apply_async(client_.get(), &last_sent_, &next)) {
             last_sent_ = next;
-            instance_->inputContextManager().foreach([this](fcitx::InputContext *ic) {
+            bool dropped_scheme2 = was_fw_enabled && !bopomola_full_width_enabled(client_.get());
+            instance_->inputContextManager().foreach([this, dropped_scheme2](fcitx::InputContext *ic) {
                 if (owns(ic)) {
+                    if (dropped_scheme2) {
+                        if (auto *st = ic->propertyFor(&factory_)) {
+                            commitShownAndClear(ic);
+                            bopomola_release(client_.get(), st->ctx);
+                        }
+                    }
                     syncFullWidthAction(ic);
                 }
                 return true;

@@ -216,12 +216,8 @@ pub extern "C" fn bopomola_focus_in(c: *mut Client, x: *mut Ctx, program: *const
 }
 
 #[no_mangle]
-pub extern "C" fn bopomola_release(c: *mut Client, x: *mut Ctx) {
-    with(c, (), |c| {
-        if let Some(x) = ctx(x) {
-            c.release(x);
-        }
-    })
+pub extern "C" fn bopomola_release(c: *mut Client, x: *mut Ctx) -> u32 {
+    with(c, PASS, |c| ctx(x).map_or(PASS, |x| c.release(x)))
 }
 
 #[no_mangle]
@@ -393,6 +389,7 @@ mod tests {
         assert!(!bopomola_full_width_enabled(std::ptr::null()));
         assert!(!bopomola_full_width(std::ptr::null(), std::ptr::null()));
         assert_eq!(bopomola_toggle_full_width(std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
+        assert_eq!(bopomola_release(std::ptr::null_mut(), std::ptr::null_mut()), PASS);
     }
 
     #[test]
@@ -405,6 +402,7 @@ mod tests {
             let mut qs = addon::QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
             bopomola_ctx_new(cp as *mut Client).is_null()
                 && bopomola_update(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
+                && bopomola_release(cp as *mut Client, xp as *mut Ctx) == PASS
                 && !bopomola_settings_read(cp as *mut Client, &mut qs)
                 && !bopomola_settings_apply_async(cp as *mut Client, &qs, &qs)
                 && !bopomola_full_width_enabled(cp as *const Client)

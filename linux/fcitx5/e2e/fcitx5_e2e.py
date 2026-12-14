@@ -432,6 +432,8 @@ def full_width_checks(panel, c):
     c.commits.clear()
 
     # Dual-context isolation: a second context starts at 半 and does not inherit 全.
+    # Headless fcitx5 has no X11/Wayland FocusGroup, so focus out `c` explicitly before focusing `c2`.
+    c.focus_out()
     c2 = Client("kate")
     check("FullWidth: second context starts at 半", panel.wait_label("半"), repr(panel.props))
     c2.commits.clear()
@@ -441,11 +443,22 @@ def full_width_checks(panel, c):
     c.focus_in()
     check("FullWidth: returning focus to first context keeps 全", panel.wait_label("全"), repr(panel.props))
 
-    # TriggerProperty toggles 全 -> 半 -> 全.
+    # TriggerProperty toggles 全 -> 半 -> 全 (wait for panel label before pressing Space so checks are never racy/vacuous).
     panel.trigger_full_width()
-    check("FullWidth: TriggerProperty toggles 全 -> 半", panel.wait_label("半"), repr(panel.props))
+    ok_half = panel.wait_label("半")
+    c.commits.clear()
+    c.press("Space")
+    check("FullWidth: TriggerProperty toggles 全 -> 半",
+          ok_half and "\u3000" not in "".join(c.commits),
+          repr((ok_half, panel.props, c.commits)))
     panel.trigger_full_width()
-    check("FullWidth: TriggerProperty toggles 半 -> 全", panel.wait_label("全"), repr(panel.props))
+    ok_full = panel.wait_label("全")
+    c.commits.clear()
+    handled_tp, _ = c.press("Space")
+    check("FullWidth: TriggerProperty toggles 半 -> 全",
+          ok_full and handled_tp and c.commits == ["\u3000"],
+          repr((ok_full, panel.props, handled_tp, c.commits)))
+    c.commits.clear()
 
     # CAP_PASSWORD rejects TriggerProperty toggle.
     c.caps(CAP_PASSWORD)
@@ -453,15 +466,15 @@ def full_width_checks(panel, c):
     c.caps(0)
     check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle", panel.wait_label("全"), repr(panel.props))
 
-    # Composing (h) rejects TriggerProperty toggle without disturbing preedit.
+    # Composing (h) rejects TriggerProperty toggle without disturbing preedit or committing.
     c.commits.clear()
     c.press("h")
-    had_preedit = c.preedit != ""
+    before_preedit = c.preedit
+    c.commits.clear()
     panel.trigger_full_width()
-    still_preedit = c.preedit != ""
     check("FullWidth: composing rejects TriggerProperty toggle",
-          had_preedit and still_preedit and panel.wait_label("全"),
-          repr((had_preedit, still_preedit, panel.props)))
+          before_preedit != "" and c.preedit == before_preedit and c.commits == [] and panel.wait_label("全"),
+          repr((before_preedit, c.preedit, c.commits, panel.props)))
     c.press("Escape")
     c.commits.clear()
 
@@ -481,13 +494,14 @@ def full_width_checks(panel, c):
           ok_disk2 and panel.wait_label("半"),
           repr((ok_disk2, conf2, panel.props)))
 
-    # Wait for engine hot-reload back to KeyScheme=2 by verifying Shift+Space works again, then restore 半.
+    # Wait for engine hot-reload back to KeyScheme=2 by polling Shift+Space only while unhandled;
+    # once handled, stop sending keys and wait for the panel update within the remaining deadline.
     reloaded = False
     deadline = time.time() + 15.0
     while time.time() < deadline:
         handled_r, _ = c.press("Space", shift=True)
-        if handled_r and panel.wait_label("全", limit=0.5):
-            reloaded = True
+        if handled_r:
+            reloaded = panel.wait_label("全", limit=max(0.5, deadline - time.time()))
             break
         pump(0.3)
     check("FullWidth: KeyScheme=2 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
