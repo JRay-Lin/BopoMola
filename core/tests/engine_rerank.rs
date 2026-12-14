@@ -90,7 +90,7 @@ fn expect_key(model: &Path, syls: &[String], start: &str, end: End<'_>, key: &st
     let s = shared();
     let nb = decode_segment_learned(&s.capped, syls, &s.lm, Profile::Chat.lambda(), start, end, BEAM_S1, None, true).unwrap();
     let top = &nb[..nb.len().min(TOPK)];
-    let surfaces: Vec<String> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+    let surfaces: Vec<String> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
     let ng: Vec<f64> = top.iter().map(|x| x.0).collect();
     let cands: Vec<&str> = surfaces.iter().map(String::as_str).collect();
     let tl = TinyLm::load(model).unwrap();

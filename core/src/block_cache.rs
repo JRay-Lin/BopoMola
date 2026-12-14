@@ -83,7 +83,7 @@ struct Shard {
     ref_hi: u64,
     hand: u8,
     used: u8,
-    data: Option<Box<[u8]>>,
+    data: Option<crate::mmap::AnonBuf<u8>>,
 }
 
 impl Shard {
@@ -218,7 +218,10 @@ impl Shard {
             victim
         };
 
-        let slab = self.data.get_or_insert_with(|| vec![0u8; SLOTS_PER_SHARD * BLOCK_SIZE].into_boxed_slice());
+        let slab = self.data.get_or_insert_with(|| {
+            crate::mmap::AnonBuf::try_new_zeroed(SLOTS_PER_SHARD * BLOCK_SIZE)
+                .expect("block cache shard anon mmap")
+        });
         let off = slot * BLOCK_SIZE;
         slab[off..off + BLOCK_SIZE].copy_from_slice(buf);
         self.keys[slot] = key;

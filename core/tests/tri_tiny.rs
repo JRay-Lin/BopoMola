@@ -287,7 +287,7 @@ fn fixed_word_in_the_middle_hand_values_and_total_score() {
     let next = End::Next { word: "他", lp: -2.0, delta: 0.0 };
     let a = decode_segment_learned(&f.capped, &syls("ㄓㄢˋ"), &f.lm, cfg, "<s>", next, core::BEAM_S1, None, true).unwrap();
     let b = decode_segment_learned(&f.capped, &syls("ㄓㄢˋ"), &f.lm, cfg, "他", End::Eos, core::BEAM_S1, None, true).unwrap();
-    assert_eq!((a[0].1[0].0, b[0].1[0].0), ("占", "占"));
+    assert_eq!((a[0].1[0].0.as_str(), b[0].1[0].0.as_str()), ("占", "占"));
     close(a[0].0 + b[0].0, total);
     // the premise that makes (a) and (b) tell something: the table changes these terms
     let wrong_u = f.lm.word3(cfg, Some("占"), "他", "占", -3.0);

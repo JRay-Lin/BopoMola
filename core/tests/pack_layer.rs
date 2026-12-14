@@ -33,7 +33,7 @@ fn assert_same(one: &Lexicon, two: &Lexicon, what: &str) {
         let bits = |l: &Lexicon| l.entries(&k).into_iter().map(|(w, s)| (w.to_string(), s.to_bits())).collect::<Vec<_>>();
         assert_eq!(bits(one), bits(two), "{what}: entries of {k:?}");
         for (w, _) in one.entries(&k) {
-            assert_eq!(one.word_info(w).map(|(r, s)| (r, s.to_bits())), two.word_info(w).map(|(r, s)| (r, s.to_bits())), "{what}: by_word of {w}");
+            assert_eq!(one.word_info(&w).map(|(r, s)| (r, s.to_bits())), two.word_info(&w).map(|(r, s)| (r, s.to_bits())), "{what}: by_word of {w}");
         }
     }
 }
@@ -72,12 +72,12 @@ fn a_layer_never_moves_a_variant_limit() {
     let v = VariantOrder::parse("ㄅㄚ\t巴\t八\tt\n").unwrap();
     let core = Lexicon::parse_with_variants("ㄅㄚ 八 -3\nㄅㄚ-ㄇㄚ 巴媽 -4\n", Some("ㄅㄚ\t巴\t-2\twikt\n"), Some(&v)).unwrap();
     let key = ["ㄅㄚ".to_string()];
-    assert_eq!(core.entries(&key), vec![("八", -3.0), ("巴", -3.01)], "premise: the core holds 巴 under 八");
+    assert_eq!(core.entries(&key).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("八".to_string(), -3.0), ("巴".to_string(), -3.01)], "premise: the core holds 巴 under 八");
     let layered = core.with_layer("ㄇㄚ\t巴\t-1\tacg\n").unwrap();
-    assert_eq!(layered.entries(&key), vec![("八", -3.0), ("巴", -3.01)], "another reading's row does not move the limit");
+    assert_eq!(layered.entries(&key).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("八".to_string(), -3.0), ("巴".to_string(), -3.01)], "another reading's row does not move the limit");
     assert_eq!(layered.word_info("巴").map(|x| x.1), Some(-1.0), "the layer's row wins by_word");
     let beside = core.with_layer("ㄅㄚ\t叭\t-3.005\tacg\n").unwrap();
-    assert_eq!(beside.entries(&key), vec![("八", -3.0), ("叭", -3.005), ("巴", -3.01)], "a layer row between the two spellings");
+    assert_eq!(beside.entries(&key).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("八".to_string(), -3.0), ("叭".to_string(), -3.005), ("巴".to_string(), -3.01)], "a layer row between the two spellings");
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn the_colloquial_syllable_numbers_and_the_layers_never_meet() {
     let core = Lexicon::parse_with(BASE, Some(&overlay)).unwrap();
     let layered = core.with_layer(&pack).unwrap();
     assert!(!core.has_syllable(s) && one.has_syllable(s) && layered.has_syllable(s) && layered.has_syllable(n), "premise: S is no syllable of the core, a pack row makes it one");
-    assert_eq!(core.entries_with(&[s.to_string()], true), vec![("甲", -2.0)], "premise: the colloquial row is found under S");
+    assert_eq!(core.entries_with(&[s.to_string()], true).into_iter().map(|(w, sc)| (w.into_string(), sc)).collect::<Vec<_>>(), vec![("甲".to_string(), -2.0)], "premise: the colloquial row is found under S");
     let names = |l: &Lexicon| l.syllables().to_vec();
     let (mut a, mut b) = (names(&one), names(&layered));
     a.sort();
@@ -167,8 +167,8 @@ fn the_colloquial_syllable_numbers_and_the_layers_never_meet() {
         }
     }
     // The numbers would meet here: N is the layer's first new syllable and S's colloquial number is the core's first, the same value.
-    assert_eq!(layered.entries_with(&key_n, true).iter().map(|e| e.0).collect::<Vec<_>>(), ["丙"], "no colloquial row under N");
-    assert_eq!(layered.entries_with(&key_s, true).iter().map(|e| e.0).collect::<Vec<_>>(), ["甲"], "no pack row under S alone");
+    assert_eq!(layered.entries_with(&key_n, true).into_iter().map(|e| e.0.into_string()).collect::<Vec<_>>(), ["丙"], "no colloquial row under N");
+    assert_eq!(layered.entries_with(&key_s, true).into_iter().map(|e| e.0.into_string()).collect::<Vec<_>>(), ["甲"], "no pack row under S alone");
     for syl in layered.syllables().to_vec().iter().map(String::as_str).chain(["ㄒㄧㄠ"]) {
         assert_eq!(one.sound_alts(syl, 0b1111), layered.sound_alts(syl, 0b1111), "sound alternatives of {syl}");
         assert_eq!(one.adjacent_alts(syl), layered.adjacent_alts(syl), "adjacent alternatives of {syl}");
@@ -225,8 +225,8 @@ fn keys_of(l: &Lexicon) -> Vec<Vec<String>> {
     (0..l.reading_count()).map(|r| l.reading_syllables(r).into_iter().map(String::from).collect()).collect()
 }
 
-fn bits(v: Vec<(&str, f64)>) -> Vec<(&str, u64)> {
-    v.into_iter().map(|(w, s)| (w, s.to_bits())).collect()
+fn bits<'a>(v: Vec<(core::WordBuf<'a>, f64)>) -> Vec<(String, u64)> {
+    v.into_iter().map(|(w, s)| (w.into_string(), s.to_bits())).collect()
 }
 
 /// The lexicon: syllables (ids are positions), readings, entries, each word's winning row, the manual set.
@@ -241,7 +241,7 @@ fn same_lexicon(a: &Lexicon, b: &Lexicon) -> Check {
             return Err(format!("entries of {}: {x:?} / {y:?}", k.join("-")));
         }
         n += x.len();
-        words.extend(x.iter().map(|e| e.0));
+        words.extend(x.into_iter().map(|e| e.0));
     }
     for w in &words {
         let (x, y) = (a.word_info(w).map(|(r, s)| (r, s.to_bits())), b.word_info(w).map(|(r, s)| (r, s.to_bits())));
@@ -482,14 +482,14 @@ fn check_mask(r: &Real, pdir: &Path, mask: u32) -> Vec<String> {
     note("legal tails", same_legal(&Legal::new(ca.readings(lm)), &cb.legal(lm), &a));
     let ka = Colloquial::load_from_dir(&lmdir.join("colloquial.sjlm"), &r.dir, Some(&pack_text)).unwrap();
     let kb = Colloquial::with_table_lexicon(r.colloq_table.clone(), b.clone());
-    let words: HashSet<&str> = keys_of(&a).iter().flat_map(|k| a.entries(k)).map(|e| e.0).collect();
-    note("colloquial k", words.iter().find(|w| ka.k(&[**w]) != kb.k(&[**w])).map_or(Ok(words.len()), |w| Err(format!("k of {w}: text {} layer {} one-text lexicon {} layered lexicon {}", ka.k(&[*w]), kb.k(&[*w]), a.is_overlay_only(w), b.is_overlay_only(w)))));
+    let words: HashSet<String> = keys_of(&a).iter().flat_map(|k| a.entries(k)).map(|e| e.0.into_string()).collect();
+    note("colloquial k", words.iter().find(|w| ka.k(&[w.as_str()]) != kb.k(&[w.as_str()])).map_or(Ok(words.len()), |w| Err(format!("k of {w}: text {} layer {} one-text lexicon {} layered lexicon {}", ka.k(&[w.as_str()]), kb.k(&[w.as_str()]), a.is_overlay_only(w), b.is_overlay_only(w)))));
     // The reading table of the core against the one built from the whole lexicon (the shipping packs have no one-syllable row).
     let rd_a = load_reading_decode(&a, &r.dir).unwrap();
     let mut rd = Ok(0);
     for k in keys_of(&a).iter().filter(|k| k.len() == 1) {
         for (w, _) in a.entries(k) {
-            if rd_a.logp(&a, &k[0], w).map(f64::to_bits) != r.rd_core.logp(&b, &k[0], w).map(f64::to_bits) {
+            if rd_a.logp(&a, &k[0], &w).map(f64::to_bits) != r.rd_core.logp(&b, &k[0], &w).map(f64::to_bits) {
                 rd = Err(format!("{w} {}", k[0]));
             }
         }

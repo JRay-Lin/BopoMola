@@ -326,7 +326,7 @@ fn right_fixed_word_transition_changes_left_choice() {
         let lp = s.capped.best_lp(&syls[a..b], word).unwrap();
         let top = |end| {
             let r = decode_segment(&s.capped, &syls[..a], &s.lm, scoring, "<s>", end, 64).unwrap();
-            r[0].1.iter().map(|x| x.0).collect::<String>()
+            r[0].1.iter().map(|x| x.0.as_str()).collect::<String>()
         };
         assert_eq!(top(End::Next { word, lp, delta: 0.0 }), with_t);
         assert_eq!(top(End::Eos), with_eos);
@@ -561,7 +561,7 @@ fn punctuation_is_a_sentence_boundary() {
     let (x, y) = (syls(&["ㄅㄨˋ", "ㄐㄧㄚ"]), syls(&["ㄅㄣˇ", "ㄕˋ"]));
     let top = |r: &Syls, start: &str, end: End| {
         let best = decode_segment(&s.capped, r, &s.lm, scoring, start, end, 64).unwrap();
-        best[0].1.iter().map(|w| w.0).collect::<String>()
+        best[0].1.iter().map(|w| w.0.as_str()).collect::<String>()
     };
     assert_eq!(top(&x, "<s>", End::Eos), "不佳");
     assert_eq!(top(&x, "<s>", End::Next { word: "，", lp: 0.0, delta: 0.0 }), "不加");

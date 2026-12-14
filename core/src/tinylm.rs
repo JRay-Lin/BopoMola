@@ -1705,6 +1705,24 @@ mod purgeable {
             }
         }
 
+        /// Reclaim physical pages of an unpinned purgeable slab immediately (`VM_PURGABLE_EMPTY`)
+        /// without unmapping the region or altering its accounting (`SEC-3A-04`).
+        /// Non-blocking: if another thread holds the slab lock or pins it, returns immediately.
+        pub(super) fn empty_if_unpinned(&self) {
+            let g = match self.inner.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let g = p.into_inner();
+                    self.inner.clear_poison();
+                    g
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if g.addr != 0 && g.pins == 0 {
+                let _ = control(g.addr, VM_PURGABLE_SET_STATE, VM_PURGABLE_EMPTY);
+            }
+        }
+
         #[cfg(test)]
         pub(super) fn inject(&self, f: impl FnOnce(&mut Inject)) {
             f(&mut self.lock().inject)
@@ -1726,6 +1744,29 @@ mod purgeable {
             let (kr, _) = control(g.addr, VM_PURGABLE_SET_STATE, VM_PURGABLE_EMPTY);
             let (kr2, st) = control(g.addr, VM_PURGABLE_GET_STATE, 0);
             kr == KERN_SUCCESS && kr2 == KERN_SUCCESS && st & VM_PURGABLE_STATE_MASK == VM_PURGABLE_EMPTY
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_empty_now(&self) -> bool {
+            let g = self.lock();
+            if g.addr == 0 {
+                return false;
+            }
+            let (kr, st) = control(g.addr, VM_PURGABLE_GET_STATE, 0);
+            kr == KERN_SUCCESS && st & VM_PURGABLE_STATE_MASK == VM_PURGABLE_EMPTY
+        }
+
+        #[cfg(test)]
+        pub(super) fn poison_for_test(&self) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g = self.inner.lock().unwrap();
+                panic!("synthetic slab poison");
+            }));
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_poisoned_for_test(&self) -> bool {
+            self.inner.is_poisoned()
         }
     }
 
@@ -1903,38 +1944,139 @@ struct Layer {
     fc2_b: Vec<f32>,
 }
 
+/// Growable `f32` scratch buffer backed by `AnonBuf<f32>` (`mmap(MAP_PRIVATE | MAP_ANON)` / `munmap`
+/// on Unix, falling back to `Vec<f32>` only if `AnonBuf::try_new_zeroed` returns `None`).
+///
+/// Demand-paged zero initialization means reserving capacity touches zero physical pages beyond the
+/// historical high-water mark, and dropping `Scratch` on `trim_memory()` unmaps 100% of its pages
+/// from `phys_footprint` immediately without touching Apple `xzone_malloc`'s Deferred Reclaim ring.
+enum ScratchStorage {
+    Anon(crate::mmap::AnonBuf<f32>),
+    Heap(Vec<f32>),
+}
+
+impl ScratchStorage {
+    #[inline]
+    fn cap(&self) -> usize {
+        match self {
+            ScratchStorage::Anon(a) => a.len(),
+            ScratchStorage::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            ScratchStorage::Anon(a) => a.as_slice(),
+            ScratchStorage::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        match self {
+            ScratchStorage::Anon(a) => a.as_mut_slice(),
+            ScratchStorage::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+struct ScratchBuf {
+    storage: ScratchStorage,
+    len: usize,
+}
+
+impl ScratchBuf {
+    fn with_capacity(cap: Option<usize>) -> Self {
+        let storage = match cap {
+            Some(n) if n > 0 => match crate::mmap::AnonBuf::try_new_zeroed(n) {
+                Some(a) => ScratchStorage::Anon(a),
+                None => ScratchStorage::Heap(Vec::new()),
+            },
+            _ => ScratchStorage::Anon(crate::mmap::AnonBuf::try_new_zeroed(0).expect("zero-len AnonBuf")),
+        };
+        Self { storage, len: 0 }
+    }
+
+    fn grow_to(&mut self, need: usize) {
+        if need <= self.storage.cap() {
+            return;
+        }
+        let new_cap = need.max(self.storage.cap().saturating_mul(2));
+        if let Some(mut next) = crate::mmap::AnonBuf::try_new_zeroed(new_cap) {
+            if self.len > 0 {
+                next[..self.len].copy_from_slice(&self.storage.as_slice()[..self.len]);
+            }
+            self.storage = ScratchStorage::Anon(next);
+        } else {
+            let mut v = match std::mem::replace(&mut self.storage, ScratchStorage::Heap(Vec::new())) {
+                ScratchStorage::Heap(v) => v,
+                ScratchStorage::Anon(a) => a[..self.len].to_vec(),
+            };
+            v.resize(need, 0.0);
+            self.storage = ScratchStorage::Heap(v);
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, need: usize) -> &mut [f32] {
+        if need > self.storage.cap() {
+            self.grow_to(need);
+        }
+        if self.len < need {
+            self.len = need;
+        }
+        &mut self.storage.as_mut_slice()[..need]
+    }
+
+    #[cfg(test)]
+    fn resize(&mut self, new_len: usize, val: f32) {
+        if new_len > self.storage.cap() {
+            self.grow_to(new_len);
+        }
+        if new_len > self.len {
+            self.storage.as_mut_slice()[self.len..new_len].fill(val);
+        }
+        self.len = new_len;
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [f32];
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        &self.storage.as_slice()[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for ScratchBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.storage.as_mut_slice()[..self.len]
+    }
+}
+
 /// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
 /// `docs/spec/privacy.md` §5.2).
 ///
-/// Intentionally does NOT implement `Debug` (`docs/spec/c-abi.md` §7). Every buffer is pre-reserved
-/// with `try_reserve` (falling back to on-demand growth) and grown monotonically via `ensure_len`
-/// so pages beyond the historical high-water mark are never touched.
+/// Intentionally does NOT implement `Debug` (`docs/spec/c-abi.md` §7). Every buffer is backed by
+/// demand-zeroed `AnonBuf<f32>` and grown monotonically via `ensure_len` so pages beyond the
+/// historical high-water mark are never touched and `Drop` unmaps them immediately.
 struct Scratch {
-    x: Vec<f32>,
-    ln: Vec<f32>,
-    proj: Vec<f32>,
-    rows: Vec<f32>,
-    big: Vec<f32>,
-    kv: Vec<f32>,
+    x: ScratchBuf,
+    ln: ScratchBuf,
+    proj: ScratchBuf,
+    rows: ScratchBuf,
+    big: ScratchBuf,
+    kv: ScratchBuf,
 }
 
 fn mul_checked(a: usize, b: usize) -> usize {
     a.checked_mul(b).expect("tinylm scratch size overflow")
 }
 
-fn try_reserve_buf(cap: Option<usize>) -> Vec<f32> {
-    let mut buf = Vec::new();
-    if let Some(n) = cap {
-        let _ = buf.try_reserve(n);
-    }
-    buf
-}
-
-fn ensure_len(buf: &mut Vec<f32>, need: usize) -> &mut [f32] {
-    if buf.len() < need {
-        buf.resize(need, 0.0);
-    }
-    &mut buf[..need]
+fn ensure_len(buf: &mut ScratchBuf, need: usize) -> &mut [f32] {
+    buf.ensure_len(need)
 }
 
 impl Scratch {
@@ -1951,26 +2093,50 @@ impl Scratch {
             .and_then(|n| max_rows.and_then(|r| n.checked_mul(r)))
             .and_then(|nr| nr.checked_mul(d));
         Self {
-            x: try_reserve_buf(x_cap),
-            ln: try_reserve_buf(x_cap),
-            proj: try_reserve_buf(x_cap),
-            rows: try_reserve_buf(rows_cap),
-            big: try_reserve_buf(big_cap),
-            kv: try_reserve_buf(kv_cap),
+            x: ScratchBuf::with_capacity(x_cap),
+            ln: ScratchBuf::with_capacity(x_cap),
+            proj: ScratchBuf::with_capacity(x_cap),
+            rows: ScratchBuf::with_capacity(rows_cap),
+            big: ScratchBuf::with_capacity(big_cap),
+            kv: ScratchBuf::with_capacity(kv_cap),
         }
     }
 }
 
 enum ScratchLoan<'a> {
-    Locked(std::sync::MutexGuard<'a, Option<Scratch>>),
+    Locked {
+        lm: &'a TinyLm,
+        guard: Option<std::sync::MutexGuard<'a, Option<Scratch>>>,
+    },
     Temp(Scratch),
 }
 
 impl ScratchLoan<'_> {
     fn as_mut(&mut self) -> &mut Scratch {
         match self {
-            ScratchLoan::Locked(g) => g.as_mut().expect("tinylm scratch initialized on lock"),
+            ScratchLoan::Locked { guard, .. } => guard.as_mut().and_then(|g| g.as_mut()).expect("tinylm scratch initialized on lock"),
             ScratchLoan::Temp(s) => s,
+        }
+    }
+}
+
+impl Drop for ScratchLoan<'_> {
+    fn drop(&mut self) {
+        // SEC-3A-01: unwind-safe (zero unwrap/expect). If `trim_memory()` raced while we held the
+        // lock, drop the scratch before unlocking; then recheck after unlocking with SeqCst so a
+        // `trim_memory()` arriving between the first check and unlock cannot lose its trim.
+        if let ScratchLoan::Locked { lm, guard } = self {
+            if let Some(mut g) = guard.take() {
+                if lm.drop_scratch_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    *g = None;
+                    drop(g);
+                    return;
+                }
+                drop(g);
+                if lm.drop_scratch_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    lm.drop_scratch_or_arm();
+                }
+            }
         }
     }
 }
@@ -2017,8 +2183,11 @@ pub struct TinyLm {
     inject_sme_error: std::sync::atomic::AtomicU8,
     /// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
     /// `docs/spec/privacy.md` §5.2). Lazily created on the first scored forward pass;
-    /// dropped with the model.
+    /// dropped with the model or reclaimed by `TinyLm::trim_memory`.
     scratch: std::sync::Mutex<Option<Scratch>>,
+    /// SEC-3A-01: set by `trim_memory()` before `try_lock()` so an in-flight `ScratchLoan` drops
+    /// the scratch on return if `trim_memory()` observed `WouldBlock`.
+    drop_scratch_on_return: std::sync::atomic::AtomicBool,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -2336,6 +2505,7 @@ impl TinyLm {
             #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
             inject_sme_error: std::sync::atomic::AtomicU8::new(0),
             scratch: std::sync::Mutex::new(None),
+            drop_scratch_on_return: std::sync::atomic::AtomicBool::new(false),
             raw: raw.seal(),
         })
     }
@@ -2522,17 +2692,55 @@ impl TinyLm {
         self.rerank_ll_with_hook(be, cands, k, || {})
     }
 
+    fn drop_scratch_or_arm(&self) {
+        self.drop_scratch_on_return.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.scratch.try_lock() {
+            Ok(mut g) => {
+                *g = None;
+                self.drop_scratch_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut g = p.into_inner();
+                *g = None;
+                self.scratch.clear_poison();
+                self.drop_scratch_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
+    /// Reclaim cached inference working memory (`Scratch`) and, on Apple platforms, mark all
+    /// unpinned purgeable weight slabs `VM_PURGABLE_EMPTY` (`docs/spec/semantic-rerank.md` §2.4,
+    /// `SEC-3A-01`, `SEC-3A-04`). Non-blocking and safe to call concurrently with reranks.
+    pub fn trim_memory(&self) {
+        self.drop_scratch_or_arm();
+        #[cfg(target_vendor = "apple")]
+        for slab in self.slabs() {
+            slab.empty_if_unpinned();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_scratch(&self) -> bool {
+        match self.scratch.try_lock() {
+            Ok(g) => g.is_some(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
     fn borrow_scratch(&self) -> ScratchLoan<'_> {
         let make = || Scratch::new(self.layers.len(), self.d, self.ctx, self.v);
         match self.scratch.try_lock() {
             Ok(mut g) => {
                 g.get_or_insert_with(make);
-                ScratchLoan::Locked(g)
+                ScratchLoan::Locked { lm: self, guard: Some(g) }
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 let mut g = e.into_inner();
+                self.scratch.clear_poison();
                 g.get_or_insert_with(make);
-                ScratchLoan::Locked(g)
+                ScratchLoan::Locked { lm: self, guard: Some(g) }
             }
             Err(std::sync::TryLockError::WouldBlock) => ScratchLoan::Temp(make()),
         }
@@ -7131,6 +7339,150 @@ mod tests {
             let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 24, 120);
             check("d512/default", &bytes_d512, Backend::DEFAULT, true);
         }
+    }
+
+    /// SEC-3A-01: `TinyLm::trim_memory` drops `Scratch` immediately when idle, drops it on
+    /// `ScratchLoan::drop` when called while loaned (zero lost-trim race), and recovers + clears
+    /// poisoned mutexes in both `trim_memory()` and `borrow_scratch()`.
+    #[test]
+    fn trim_memory_drops_scratch_idle_and_on_loan_return_and_recovers_poison() {
+        let bytes = random_file_dims(Store::Int8, 2, 4, 64, 24, 120);
+        let m = TinyLm::parse(&bytes).unwrap();
+        let cands = ["\u{4e00}\u{4e01}", "\u{4e01}\u{4e00}"];
+        let want = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
+        assert!(m.has_scratch(), "premise: rerank populated reusable Scratch");
+
+        // 1) Idle trim drops Scratch immediately.
+        m.trim_memory();
+        assert!(!m.has_scratch(), "idle trim_memory must drop Scratch");
+        assert!(!m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2) Trim while a ScratchLoan is active: non-blocking, sets flag, drops on loan return.
+        {
+            let mut loan = m.borrow_scratch();
+            let _ = loan.as_mut();
+            m.trim_memory();
+            assert!(
+                m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst),
+                "trim while loaned must arm drop_scratch_on_return"
+            );
+        }
+        assert!(!m.has_scratch(), "ScratchLoan::drop must honor armed trim and leave scratch == None");
+        assert!(!m.drop_scratch_on_return.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 3) Poison recovery in trim_memory() clears both Scratch and poison bit.
+        let _ = m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap();
+        assert!(m.has_scratch());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.scratch.lock().unwrap();
+            panic!("synthetic scratch poison 1");
+        }));
+        assert!(m.scratch.is_poisoned());
+        m.trim_memory();
+        assert!(!m.scratch.is_poisoned(), "trim_memory must call clear_poison()");
+        assert!(!m.has_scratch(), "trim_memory must drop Scratch even after poison");
+
+        // 4) Poison recovery in borrow_scratch() clears poison bit and rerank stays bit-exact.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.scratch.lock().unwrap();
+            panic!("synthetic scratch poison 2");
+        }));
+        assert!(m.scratch.is_poisoned());
+        let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
+        assert!(!m.scratch.is_poisoned(), "borrow_scratch must call clear_poison()");
+        assert_eq!(got, want, "rerank after trim & poison recovery must stay bit-exact");
+    }
+
+    /// SEC-3A-01 / SEC-3A-04: concurrent reranks and `trim_memory()` calls never deadlock, never
+    /// panic, remain bit-exact, and on Apple satisfy `PurgeableStats::check()` after convergence.
+    #[test]
+    fn trim_memory_concurrent_with_rerank_is_race_free_and_bit_exact() {
+        use std::sync::{Arc, Barrier};
+        let bytes = random_file_dims(Store::Int8, 2, 4, 64, 24, 120);
+        let m = Arc::new(TinyLm::parse(&bytes).unwrap());
+        let cands = ["\u{4e00}\u{4e01}\u{4e02}", "\u{4e02}\u{4e01}\u{4e00}", "\u{4e01}\u{4e02}\u{4e00}"];
+        let want = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}\u{4e01}").unwrap());
+
+        let bar = Arc::new(Barrier::new(3));
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let (m, bar, want) = (Arc::clone(&m), Arc::clone(&bar), want.clone());
+            hs.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..40 {
+                    let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}\u{4e01}").unwrap());
+                    assert_eq!(got, want, "concurrent rerank with trim_memory must stay bit-exact");
+                }
+            }));
+        }
+        {
+            let (m, bar) = (Arc::clone(&m), Arc::clone(&bar));
+            hs.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..80 {
+                    m.trim_memory();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().expect("worker thread panicked");
+        }
+        // Final idle trim leaves scratch == None and (on Apple) PurgeableStats::check() valid.
+        m.trim_memory();
+        assert!(!m.has_scratch(), "final idle trim must reclaim Scratch");
+        #[cfg(target_vendor = "apple")]
+        {
+            m.purgeable_stats().check().expect("PurgeableStats::check() after concurrent trim_memory");
+            let after = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}\u{4e01}").unwrap());
+            assert_eq!(after, want);
+            m.purgeable_stats().check().expect("PurgeableStats::check() after post-trim rerank");
+        }
+    }
+
+    /// SEC-3A-04 (Apple): `PurgeableSlab::empty_if_unpinned` skips pinned slabs, empties unpinned
+    /// slabs (`VM_PURGABLE_EMPTY`), recovers poisoned mutex with `clear_poison()`, preserves
+    /// `alloc_ok`/`PurgeableStats::check()`, and rebuilds bit-exact outputs on next rerank.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_purgeable_slab_empty_if_unpinned_respects_pin_recovers_poison_and_passes_stats() {
+        let bytes = random_file_dims(Store::Int8, 1, 2, 32, 16, 64);
+        let m = TinyLm::parse(&bytes).unwrap();
+        let cands = ["\u{4e00}\u{4e01}", "\u{4e01}\u{4e00}"];
+        let want = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
+        let s0 = m.purgeable_stats();
+        s0.check().expect("premise: initial stats check");
+
+        // Pin one slab; empty_if_unpinned must NOT empty it while pinned.
+        let first_slab = m.slabs().next().expect("at least one slab");
+        {
+            let _guard = first_slab.pin(|dst| dst.fill(0.0)).expect("pin first slab");
+            first_slab.empty_if_unpinned();
+            assert!(!first_slab.is_empty_now(), "pinned slab must never be emptied");
+        }
+
+        // Poison the slab mutex; empty_if_unpinned must recover, clear poison, and empty it.
+        first_slab.poison_for_test();
+        assert!(first_slab.is_poisoned_for_test());
+        first_slab.empty_if_unpinned();
+        assert!(!first_slab.is_poisoned_for_test(), "empty_if_unpinned must call clear_poison()");
+        assert!(first_slab.is_empty_now(), "unpinned slab must transition to VM_PURGABLE_EMPTY");
+
+        // Full model trim empties all slabs while preserving alloc_ok and PurgeableStats::check().
+        m.trim_memory();
+        let s1 = m.purgeable_stats();
+        s1.check().expect("stats check right after trim_memory");
+        assert_eq!(s1.alloc_ok, s0.alloc_ok, "trim_memory must not deallocate/reallocate slab VM");
+        for slab in m.slabs() {
+            assert!(slab.is_empty_now(), "every unpinned slab should be VM_PURGABLE_EMPTY after trim");
+        }
+
+        // Subsequent rerank rebuilds slabs transparently and matches bit-for-bit.
+        let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
+        assert_eq!(got, want, "rerank after VM_PURGABLE_EMPTY rebuild must be bit-exact");
+        let s2 = m.purgeable_stats();
+        s2.check().expect("stats check after rebuild");
+        assert!(s2.empty_rebuilds >= s0.slab_count, "expected rebuilds after emptying slabs: {s2:?}");
     }
 }
 
