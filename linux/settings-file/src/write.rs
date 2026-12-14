@@ -449,6 +449,13 @@ mod tests {
         put(&x, &[("PunctLayout", 3)]).unwrap();
         let (text, _) = crate::read_hardened(&conf(&x)).unwrap();
         assert_eq!(parse(&text).punct_layout, 3);
+        // CandidateForward 1 and 0 round-trip through write_with -> read_hardened -> parse.
+        put(&x, &[("CandidateForward", 1)]).unwrap();
+        let (text, _) = crate::read_hardened(&conf(&x)).unwrap();
+        assert!(parse(&text).candidate_forward);
+        put(&x, &[("CandidateForward", 0)]).unwrap();
+        let (text, _) = crate::read_hardened(&conf(&x)).unwrap();
+        assert!(!parse(&text).candidate_forward);
         std::fs::remove_dir_all(&x).unwrap();
     }
 
@@ -614,7 +621,7 @@ mod tests {
     #[test]
     fn invalid_names_and_values_are_refused() {
         let x = scratch();
-        for c in [("KeyScheme", 3), ("PunctLayout", 4), ("Layout", 4), ("ShiftToggle", 2), ("Bogus", 0), ("Key\nScheme", 0), ("KeyScheme\n# x", 1), ("FuzzyFlags", 64)] {
+        for c in [("KeyScheme", 3), ("PunctLayout", 4), ("Layout", 4), ("ShiftToggle", 2), ("CandidateForward", 2), ("Bogus", 0), ("Key\nScheme", 0), ("KeyScheme\n# x", 1), ("FuzzyFlags", 64)] {
             assert_eq!(put(&x, &[c]), Err(WriteError::Invalid), "{c:?}");
         }
         assert!(!x.join("bopomola").exists(), "refused before anything is created");
