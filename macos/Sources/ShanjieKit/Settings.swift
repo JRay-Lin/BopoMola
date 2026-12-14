@@ -150,7 +150,7 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var legalPack = false
     /// 命理與占星詞 (docs/spec/lexicon-and-packs.md §4.2): off until chosen.
     @Published public private(set) var astroPack = false
-    /// 組字時按 Shift + Enter 只送出文字 (docs/spec/keys-and-composition.md §7.1).
+    /// Shift + Enter 只確認組字 (docs/spec/keys-and-composition.md §7.1).
     @Published public private(set) var shiftEnterCommitOnly = false
     /// 單按 Shift 切換中英 (docs/spec/keys-and-composition.md §9.1). Default false since docs/spec/english-mixed.md §10.1.
     @Published public private(set) var shiftToggle = false
