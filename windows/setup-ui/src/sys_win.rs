@@ -25,6 +25,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     INVALID_FILE_ATTRIBUTES,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+    TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, SetDefaultDllDirectories,
@@ -50,6 +54,41 @@ const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
 /// NUL-terminated UTF-16 string helper.
 pub fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+/// PIDs of 善解's own executables (Issue #439), so the `FilesInUse` prompt never asks the user
+/// about a component the installer replaces itself. `names` are compared case-insensitively with
+/// each process's image name (`PROCESSENTRY32W::szExeFile`); a failed snapshot yields no PIDs and
+/// the caller keeps the previous behaviour.
+pub fn own_process_pids(names: &[&str]) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    let mut pids = Vec::new();
+    // SAFETY: read-only ToolHelp snapshot; the `INVALID_HANDLE_VALUE` path returns before any
+    // handle is owned, and the valid handle is closed exactly once before returning.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return pids;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry);
+        while more != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if entry.th32ProcessID != 0 && names.iter().any(|n| n.eq_ignore_ascii_case(&exe)) {
+                pids.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    pids
 }
 
 /// Process security token facts checked for E1 Medium-IL host launch & language-settings launch (S3, S11).

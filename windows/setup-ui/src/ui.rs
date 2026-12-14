@@ -61,7 +61,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
     BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_MULTILINE,
     ES_READONLY, HICON, HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN, IDYES, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_ICONWARNING, MB_YESNO, MSG, SM_CXICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_DEFBUTTON3, MB_ICONWARNING, MB_YESNO,
+    MSG, SM_CXICON,
     SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY,
@@ -149,6 +150,8 @@ enum Page {
     },
     Finish {
         op: OperationKind,
+        /// MSI returned `3010`: files are replaced on restart, so say so instead of dropping it.
+        reboot_required: bool,
     },
     Error {
         op: OperationKind,
@@ -180,7 +183,7 @@ impl Page {
             Self::NotInstalledNotice => PageKind::NotInstalled,
             Self::UninstallConfirm { .. } => PageKind::UninstallConfirm,
             Self::Progress { op, .. } => PageKind::Progress(*op),
-            Self::Finish { op } => PageKind::Finish(*op),
+            Self::Finish { op, .. } => PageKind::Finish(*op),
             Self::Error { op, .. } => PageKind::Error(*op),
         }
     }
@@ -559,7 +562,14 @@ fn page_texts(page: &Page, bundled_ver: &str) -> (String, String) {
                 op.progress_status(*is_rollback).to_owned()
             },
         ),
-        Page::Finish { op } => (op.finish_heading().to_owned(), op.finish_body().to_owned()),
+        Page::Finish { op, reboot_required } => (
+            op.finish_heading().to_owned(),
+            if *reboot_required {
+                op.finish_body_reboot().to_owned()
+            } else {
+                op.finish_body().to_owned()
+            },
+        ),
         Page::Error { display, .. } => (display.heading.to_owned(), display.summary.to_owned()),
     }
 }
@@ -1035,7 +1045,7 @@ fn rebuild_page_controls() {
             }
             created.push((ID_PROGRESS_BAR, pb));
         }
-        Page::Finish { op } => {
+        Page::Finish { op, .. } => {
             let show_lang_btn = matches!(op, OperationKind::Install | OperationKind::Upgrade) && is_medium;
             if show_lang_btn {
                 add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "打開語言設定", 124), (ID_BTN_PRIMARY, "完成", 92)]);
@@ -1522,7 +1532,7 @@ fn handle_op_done() {
     let Some((op, code)) = res else { return };
 
     if progress::is_msi_success(code) {
-        let _ = code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE;
+        let reboot_required = code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE;
         // S3: start shanjie-host.exe ONLY on install/upgrade/repair AND ONLY if plain Medium non-elevated user.
         if matches!(op, OperationKind::Install | OperationKind::Upgrade | OperationKind::Repair) {
             let facts = UI.with(|cell| cell.borrow().as_ref().map(|s| s.cfg.facts.clone()));
@@ -1532,7 +1542,7 @@ fn handle_op_done() {
         }
         UI.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
-                st.page = Page::Finish { op };
+                st.page = Page::Finish { op, reboot_required };
             }
         });
     } else if code == ERROR_INSTALL_USEREXIT_CODE {
@@ -1575,7 +1585,15 @@ fn handle_files_in_use(hwnd: HWND) -> i32 {
     let msg_w = wide_nul(&msg);
     let cap_w = wide_nul("檔案正在使用中");
     // SAFETY: modal native MessageBoxW owned by the main window on the UI thread; no RefCell borrow held.
-    let ans = unsafe { MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_CANCELTRYCONTINUE | MB_ICONWARNING) };
+    // MB_DEFBUTTON3 keeps the focus off 取消, matching the .msi path's Ignore-by-default behaviour (#439 review).
+    let ans = unsafe {
+        MessageBoxW(
+            hwnd,
+            msg_w.as_ptr(),
+            cap_w.as_ptr(),
+            MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_DEFBUTTON3,
+        )
+    };
     match ans {
         IDTRYAGAIN => IDRETRY,
         IDCONTINUE => IDIGNORE,
