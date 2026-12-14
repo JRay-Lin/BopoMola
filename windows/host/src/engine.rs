@@ -123,6 +123,7 @@ fn clear_after_shuangpin_switch(g: &mut Shared) {
     g.composing = false;
     g.window = false;
     g.selected_top = false;
+    g.space_commits_ready = false;
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
@@ -275,6 +276,8 @@ pub struct Shared {
     window: bool,
     /// True when the candidate bar is open on page 0 at item 0 without grid expansion (Flypy/Pinyin awaits rerank before Space commit).
     selected_top: bool,
+    /// True when Zhuyin composition is at end-of-composition with no open window and no unfinished syllable (awaits rerank on plain Space when `space_behavior == 1`).
+    space_commits_ready: bool,
     /// The one applied snapshot of the process; stored and cleared only under this lock.
     snap: Option<Snapshot>,
     /// The number of the last snapshot: counts up for the life of the process.
@@ -326,6 +329,8 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     app_chat_state: shanjie_win_proto::APP_CHAT_HIDDEN,
     update_avail: (0, 0, 0),
     candidate_size: 0,
+    ctrl_punct: false,
+    space_behavior: 0,
 };
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -339,6 +344,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     composing: false,
     window: false,
     selected_top: false,
+    space_commits_ready: false,
     snap: None,
     snaps: 0,
     settings: None,
@@ -708,6 +714,7 @@ pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learnin
         g.live_packs_mask = packs_mask;
         // New core engine always starts at profile 0 (chat); reset tracker so next key re-applies formal if needed.
         g.profile = 0;
+        g.space_commits_ready = false;
         g.ctx_allow_learning = false;
         g.rerank_levels_mask = levels_mask;
         g.config_gen = g.config_gen.wrapping_add(1).max(1);
@@ -783,6 +790,8 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.tone3_sandhi != b.tone3_sandhi
         || a.abbreviation != b.abbreviation
         || a.punct_layout.min(3) != b.punct_layout.min(3)
+        || a.ctrl_punct != b.ctrl_punct
+        || a.space_behavior.min(2) != b.space_behavior.min(2)
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
         || affects_w3_english_setter(a, b)
         || a.affects_shuangpin(b)
@@ -822,6 +831,8 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
     let tone3 = u32::from(s.tone3_sandhi);
     let abbr = u32::from(s.abbreviation);
     let punct_layout = u32::from(s.punct_layout.min(3));
+    let ctrl_punct = u32::from(s.ctrl_punct);
+    let space_behavior = u32::from(s.space_behavior.min(2));
     let half_punct = s.effective_half_punct_mask();
     let english = u32::from(s.english);
     let rev_guard = u32::from(s.english_reversal_guard);
@@ -841,6 +852,8 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
             && snap(|o| core_ffi::shanjie_engine_set_tone3(e, tone3, o))
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
             && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, punct_layout, o))
+            && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, ctrl_punct, o))
+            && snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, space_behavior, o))
             && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, half_punct, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, english, o))
             && snap(|o| core_ffi::shanjie_engine_set_english_reversal_guard(e, rev_guard, o))
@@ -993,6 +1006,12 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
         }
         if old.punct_layout.min(3) != new.punct_layout.min(3) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(new.punct_layout.min(3)), o));
+        }
+        if old.ctrl_punct != new.ctrl_punct {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(new.ctrl_punct), o));
+        }
+        if old.space_behavior.min(2) != new.space_behavior.min(2) {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, u32::from(new.space_behavior.min(2)), o));
         }
         let old_hp = old.effective_half_punct_mask();
         let new_hp = new.effective_half_punct_mask();
@@ -1264,6 +1283,7 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
     g.profile = 0;
     g.window = false;
     g.selected_top = false;
+    g.space_commits_ready = false;
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
@@ -1678,6 +1698,13 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
     }
 }
 
+fn space_commits_ready_from(o: &CoreOut) -> bool {
+    !o.preedit.is_empty()
+        && o.candidate_selected < 0
+        && o.unfinished_span_utf16_len == 0
+        && (o.cursor as usize) == o.preedit.encode_utf16().count()
+}
+
 /// Changes the owner under `SHARED`. Unconditionally clears `ctx_allow_learning` and, whenever clearing the
 /// owner (`None`), resets core `self.ascii` to `0` and `set_learning(0)` fail-closed (W3 / W4 F4).
 fn own(g: &mut Shared, owner: Option<Owner>) {
@@ -1687,6 +1714,7 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     g.composing = false;
     g.window = false;
     g.selected_top = false;
+    g.space_commits_ready = false;
     g.snap = None;
     g.ctx_allow_learning = false;
     if owner.is_none() {
@@ -1932,7 +1960,12 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     let wait_rerank = if matches!(g.live_layout, 2 | 3) {
         k.kind == KIND_SPACE && k.modifiers == 0 && g.selected_top
     } else {
-        k.kind == KIND_ENTER && !g.window
+        !g.window
+            && (k.kind == KIND_ENTER
+                || (k.kind == KIND_SPACE
+                    && k.modifiers == 0
+                    && g.space_commits_ready
+                    && g.settings.as_ref().is_some_and(|s| s.space_behavior == 1)))
     };
     if g.owner == Some(me) && wait_rerank {
         let (g2, old) = catch_up(g, me);
@@ -1990,20 +2023,50 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
         unsafe {
             let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
         }
+        #[cfg(test)]
+        probe::LAST_LEFT_CTX_LEN.store(usize::MAX, Ordering::SeqCst);
         timing::record(timing::EV_LEFT_CTX, 0, 1);
     } else if !left_context.is_empty() {
         let mut applied = false;
+        #[cfg(test)]
+        let mut applied_len = 0usize;
+        let trim_spaces = !matches!(g.live_layout, 2 | 3) && g.settings.as_ref().is_some_and(|s| s.space_behavior == 1);
         if let Ok(utf8) = String::from_utf16(left_context) {
-            if let Ok(cstr) = CString::new(utf8) {
-                // SAFETY: `e` is live under `SHARED` and `cstr` is valid NUL-terminated UTF-8.
-                applied = unsafe { core_ffi::shanjie_engine_set_left_context(e, cstr.as_ptr()) } == 0;
+            let trimmed_len = if trim_spaces {
+                utf8.trim_end_matches(|c: char| {
+                    c.is_whitespace() && !matches!(c, '\n' | '\r' | '\x0B' | '\x0C' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+                })
+                .len()
+            } else {
+                utf8.len()
+            };
+            let mut bytes = utf8.into_bytes();
+            if trimmed_len > 0 {
+                if let Ok(cstr) = CString::new(&bytes[..trimmed_len]) {
+                    // SAFETY: `e` is live under `SHARED` and `cstr` is valid NUL-terminated UTF-8.
+                    applied = unsafe { core_ffi::shanjie_engine_set_left_context(e, cstr.as_ptr()) } == 0;
+                    #[cfg(test)]
+                    if applied {
+                        applied_len = trimmed_len;
+                    }
+                    let mut raw = cstr.into_bytes();
+                    raw.fill(0);
+                    std::hint::black_box(&raw);
+                }
             }
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
         }
         if !applied {
             // SAFETY: `e` is live under `SHARED`.
             unsafe {
                 let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
             }
+            #[cfg(test)]
+            probe::LAST_LEFT_CTX_LEN.store(usize::MAX, Ordering::SeqCst);
+        } else {
+            #[cfg(test)]
+            probe::LAST_LEFT_CTX_LEN.store(applied_len, Ordering::SeqCst);
         }
         timing::record(timing::EV_LEFT_CTX, u64::from(applied), 0);
     } else {
@@ -2050,6 +2113,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
     g.window = o.candidate_selected >= 0;
     g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+    g.space_commits_ready = space_commits_ready_from(&o);
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
     let (jobs_ok, old_b) = unsafe { take_jobs_after_engine_call(&mut g, e, me, Some(&o)) };
     let pending = rr().pending(me);
@@ -2124,10 +2188,12 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
                 g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
                 g.window = o.candidate_selected >= 0;
                 g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+                g.space_commits_ready = space_commits_ready_from(o);
             } else {
                 g.composing = false;
                 g.window = false;
                 g.selected_top = false;
+                g.space_commits_ready = false;
             }
             // SAFETY: `e` is still the live `g.eng` under `SHARED`.
             let (jobs_ok, old_eng) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
@@ -2228,6 +2294,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
                     g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
                     g.window = o.candidate_selected >= 0;
                     g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+                    g.space_commits_ready = space_commits_ready_from(o);
                     g.snap = None;
                 }
             }
@@ -2347,6 +2414,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
         g.composing = !co.preedit.is_empty() || co.candidate_selected >= 0;
         g.window = co.candidate_selected >= 0;
         g.selected_top = co.candidate_selected == 0 && co.candidate_first == 0 && co.candidate_columns == 0;
+        g.space_commits_ready = space_commits_ready_from(co);
         if !g.composing {
             g.ctx_allow_learning = false;
             // SAFETY: composition ended cleanly; ensure `self.ascii`, learning write, and left context do not linger (W3/W4/W5 F4).
@@ -2422,6 +2490,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             g.window = o.candidate_selected >= 0;
             g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+            g.space_commits_ready = space_commits_ready_from(&o);
             let ended = o.preedit.is_empty() && o.candidate_selected < 0;
             // SAFETY: `e` is still live under `SHARED`; immediately take any newly planned PredJob.
             let (pred_ok, displaced2) = unsafe { take_pred_only(&mut g, e, me, ended) };
@@ -2459,6 +2528,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             g.window = o.candidate_selected >= 0;
             g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+            g.space_commits_ready = space_commits_ready_from(&o);
             let pending = rr().pending(me);
             let pred_pending = unsafe { pred_pending_raw(e) } || pred::pending(me);
             g.snaps += 1;
@@ -2556,6 +2626,7 @@ pub mod probe {
     pub static PRED_THREAD_STARTS: AtomicU64 = AtomicU64::new(0);
     pub static GATE: Mutex<()> = Mutex::new(());
     pub static PRED_GATE: Mutex<()> = Mutex::new(());
+    pub static LAST_LEFT_CTX_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
     pub struct Running;
     impl Running {
@@ -2623,6 +2694,9 @@ pub mod probe {
     }
     pub fn window() -> bool {
         lock_wait().window
+    }
+    pub fn space_commits_ready() -> bool {
+        lock_wait().space_commits_ready
     }
     pub fn current_profile() -> u32 {
         lock_wait().profile
@@ -2904,6 +2978,13 @@ mod tests {
                     configs.push(s);
                 }
             }
+            if scheme == 0 {
+                let mut s = Settings::default();
+                s.layout = 2;
+                s.key_scheme = 0;
+                s.ctrl_punct = true;
+                configs.push(s);
+            }
         }
 
         let prep_empty = |e| {
@@ -2939,6 +3020,7 @@ mod tests {
             // SAFETY: exclusive access to `e`.
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -2983,8 +3065,8 @@ mod tests {
                         let core_takes = out.handled || !out.commit.is_empty();
                         let eat = may_eat(&cfg, composing, window, k);
                         let what = format!(
-                            "flypy scheme {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
-                            s.key_scheme, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                            "flypy scheme {}, cp={}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                            s.key_scheme, s.ctrl_punct, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
                         );
                         check(!core_takes || eat, &format!("{what}: core takes key, may_eat must be true"));
                         if mods.caps {
@@ -3065,6 +3147,13 @@ mod tests {
                     configs.push(s);
                 }
             }
+            if scheme == 0 {
+                let mut s = Settings::default();
+                s.layout = 3;
+                s.key_scheme = 0;
+                s.ctrl_punct = true;
+                configs.push(s);
+            }
         }
 
         let prep_empty = |e| {
@@ -3091,6 +3180,7 @@ mod tests {
             // SAFETY: exclusive access to `e`.
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -3131,8 +3221,8 @@ mod tests {
                         let core_takes = out.handled || !out.commit.is_empty();
                         let eat = may_eat(&cfg, composing, window, k);
                         let what = format!(
-                            "pinyin scheme {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
-                            s.key_scheme, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                            "pinyin scheme {}, cp={}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                            s.key_scheme, s.ctrl_punct, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
                         );
                         check(!core_takes || eat, &format!("{what}: core takes key, may_eat must be true"));
                         if mods.caps {

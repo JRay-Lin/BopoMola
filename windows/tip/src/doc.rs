@@ -236,7 +236,7 @@ impl Drop for SelGuard {
 /// - Performs a single fixed-buffer `GetText` (257 UTF-16 units, no loop, no `TF_TF_MOVESTART`), clamps `fetched`,
 ///   sanitizes via `leftctx::sanitize_left_context`, and zeroes the stack buffer before returning.
 /// - Any TSF failure silently degrades to empty left context.
-pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> Vec<u16> {
+pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool, trim_trailing_spaces: bool) -> Vec<u16> {
     // SAFETY: live TSF context and edit cookie `ec` of the active synchronous edit session.
     unsafe {
         let allow_e_fail = match privacy_gate::classify_context_edit(ctx) {
@@ -273,7 +273,7 @@ pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> Vec<u1
             return Vec::new();
         }
         let n = (got as usize).min(buf.len());
-        let cleaned = leftctx::sanitize_left_context(&buf[..n], is_terminal);
+        let cleaned = leftctx::sanitize_left_context(&buf[..n], is_terminal, trim_trailing_spaces);
         buf.fill(0);
         std::hint::black_box(&buf);
         cleaned

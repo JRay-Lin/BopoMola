@@ -15,6 +15,10 @@ use std::collections::BTreeMap;
 pub const VAL_KEY_SCHEME: &str = "KeyScheme";
 pub const VAL_LAYOUT: &str = "Layout";
 pub const VAL_PUNCT_LAYOUT: &str = "PunctLayout";
+pub const VAL_CTRL_PUNCT: &str = "CtrlPunct";
+pub const VAL_SPACE_BEHAVIOR: &str = "SpaceBehavior";
+/// Highest valid `SpaceBehavior` (`0` open candidates / `1` commit at end + space / `2` insert space unit).
+pub const SPACE_BEHAVIOR_MAX: u8 = 2;
 pub const VAL_HALF_PUNCT: &str = "HalfPunct";
 pub const VAL_HALF_PUNCT_MASK: &str = "HalfPunctMask";
 pub const VAL_PROFILE_MODE: &str = "ProfileMode";
@@ -147,6 +151,10 @@ pub struct Settings {
     pub layout: u8,
     /// 0 Apple / 1 McBopomofo / 3 Pinyin-Shuangpin (default 0; 2 is Linux-only Chewing).
     pub punct_layout: u8,
+    /// Whether Mac `KeyScheme == 0` enables the 11 MS Zhuyin Ctrl full-width punctuation shortcuts (default false).
+    pub ctrl_punct: bool,
+    /// Zhuyin plain Space behavior (`0` open candidates / `1` commit at end + space / `2` insert space unit, default 0).
+    pub space_behavior: u8,
     /// Half-width punctuation toggle (default false; W1 stored-only in engine).
     pub half_punct: bool,
     /// 27-bit half-width punctuation mask (default `HALF_PUNCT_DEFAULT_MASK`).
@@ -210,6 +218,8 @@ impl Default for Settings {
             key_scheme: 1,
             layout: 0,
             punct_layout: 0,
+            ctrl_punct: false,
+            space_behavior: 0,
             half_punct: false,
             half_punct_mask: HALF_PUNCT_DEFAULT_MASK,
             profile_mode: 0,
@@ -375,6 +385,8 @@ impl Settings {
             key_scheme: clamp_enum(get(VAL_KEY_SCHEME), 1, def.key_scheme),
             layout: clamp_enum(get(VAL_LAYOUT), 3, def.layout),
             punct_layout: clamp_win_punct_layout(get(VAL_PUNCT_LAYOUT), def.punct_layout),
+            ctrl_punct: clamp_bool(get(VAL_CTRL_PUNCT), def.ctrl_punct),
+            space_behavior: clamp_enum(get(VAL_SPACE_BEHAVIOR), SPACE_BEHAVIOR_MAX, def.space_behavior),
             half_punct: clamp_bool(get(VAL_HALF_PUNCT), def.half_punct),
             half_punct_mask: clamp_half_punct_mask(get(VAL_HALF_PUNCT_MASK)),
             profile_mode: clamp_enum(get(VAL_PROFILE_MODE), 2, def.profile_mode),
@@ -467,6 +479,8 @@ impl Settings {
             app_chat_state: crate::APP_CHAT_HIDDEN,
             update_avail: (0, 0, 0),
             candidate_size: self.candidate_size.min(CANDIDATE_SIZE_MAX),
+            ctrl_punct: self.ctrl_punct,
+            space_behavior: self.space_behavior.min(SPACE_BEHAVIOR_MAX),
         }
     }
 
@@ -505,6 +519,8 @@ mod tests {
         assert_eq!(s.key_scheme, 1);
         assert_eq!(s.layout, 0);
         assert_eq!(s.punct_layout, 0);
+        assert!(!s.ctrl_punct);
+        assert_eq!(s.space_behavior, 0);
         assert!(!s.half_punct);
         assert_eq!(s.half_punct_mask, 0x0060_99FF);
         assert_eq!(s.profile_mode, 0);
@@ -887,5 +903,43 @@ mod tests {
         assert_eq!(sanitize_shuangpin_custom_name(&spaced).as_deref(), Some("a".repeat(63).as_str()));
         // Unpaired surrogates never reach the sanitizer: the caller converts strictly (`String::from_utf16`).
         assert!(String::from_utf16(&[0x61, 0xD800, 0x62]).ok().and_then(|s| sanitize_shuangpin_custom_name(&s)).is_none());
+    }
+
+    #[test]
+    fn ctrl_punct_and_space_behavior_parse_clamp_and_project_to_client_config() {
+        let def = Settings::default();
+        assert!(!def.ctrl_punct);
+        assert_eq!(def.space_behavior, 0);
+        assert!(!def.to_client_config(1, 0, 0).ctrl_punct);
+        assert_eq!(def.to_client_config(1, 0, 0).space_behavior, 0);
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_CTRL_PUNCT, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.ctrl_punct, want, "ctrl_punct raw={raw}");
+            assert_eq!(s.to_client_config(1, 0, 0).ctrl_punct, want);
+            assert_eq!(s.affects_client_config(&def), want);
+        }
+
+        for raw in 0u32..=u32::from(SPACE_BEHAVIOR_MAX) {
+            let mut m = HashMap::new();
+            m.insert(VAL_SPACE_BEHAVIOR, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.space_behavior, raw as u8);
+            assert_eq!(s.to_client_config(1, 0, 0).space_behavior, raw as u8);
+            assert_eq!(s.affects_client_config(&def), raw != 0);
+        }
+
+        for bad in [3u32, 99, u32::MAX] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SPACE_BEHAVIOR, bad);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.space_behavior, 0, "bad space_behavior={bad} falls back to 0");
+        }
+
+        let mut oob = Settings::default();
+        oob.space_behavior = 9;
+        assert_eq!(oob.to_client_config(1, 0, 0).space_behavior, SPACE_BEHAVIOR_MAX);
     }
 }

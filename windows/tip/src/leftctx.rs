@@ -92,18 +92,21 @@ fn is_combining_or_selector(c: char) -> bool {
     )
 }
 
-/// Sanitizes raw UTF-16 left context read before the caret (contract §1.2, F5):
+/// Sanitizes raw UTF-16 left context read before the caret (contract §1.2, F5, WIN-PARITY-1 F2):
 /// 1. If `raw_utf16.len() > 256`, slices the trailing 256 units (`truncated = true`) and drops
 ///    the leading boundary unit/character (handling a split UTF-16 surrogate pair cleanly).
 /// 2. Decodes UTF-16 while dropping any unpaired surrogates.
 /// 3. Keeps only text strictly after the last line break (`\n`, `\r`, `\x0B`, `\x0C`, `\x85`,
 ///    `\u{2028}`, `\u{2029}`), `'\0'`, or `'\u{FFFC}'`.
-/// 4. Replaces remaining C0/C1/DEL control characters (e.g. `\t`, `\x07`) with ASCII space `' '`.
+/// 4. If `trim_trailing_spaces` (`space_behavior == 1 && layout ∈ {0, 1}`), strips trailing
+///    horizontal whitespace (`c.is_whitespace() && !is_hard_break(c)`) while keeping control
+///    barriers like `\x1B` / `\x07` intact.
 /// 5. For terminals, keeps only the trailing `<= 2` consecutive Han characters; otherwise keeps
-///    the last `<= 64` Unicode scalar values (always `<= 256` UTF-16 code units).
+///    the last `<= 64` Unicode scalar values (always `<= 256` UTF-16 code units), replacing
+///    remaining C0/C1/DEL control characters (e.g. `\t`, `\x07`) with ASCII space `' '`.
 ///
 /// Output is guaranteed to satisfy `shanjie_win_proto::line_text_ok` and `len <= LEFT_MAX_UTF16`.
-pub fn sanitize_left_context(raw_utf16: &[u16], is_terminal: bool) -> Vec<u16> {
+pub fn sanitize_left_context(raw_utf16: &[u16], is_terminal: bool, trim_trailing_spaces: bool) -> Vec<u16> {
     if raw_utf16.is_empty() {
         return Vec::new();
     }
@@ -140,7 +143,16 @@ pub fn sanitize_left_context(raw_utf16: &[u16], is_terminal: bool) -> Vec<u16> {
     }
 
     let line_start = chars.iter().rposition(|&c| is_hard_break(c)).map_or(0, |i| i + 1);
-    let line = &chars[line_start..];
+    let mut line = &chars[line_start..];
+    if trim_trailing_spaces {
+        while let Some(&last) = line.last() {
+            if last.is_whitespace() && !is_hard_break(last) {
+                line = &line[..line.len() - 1];
+            } else {
+                break;
+            }
+        }
+    }
     if line.is_empty() {
         return Vec::new();
     }
@@ -233,31 +245,31 @@ mod tests {
         assert!(!is_terminal("notepad.exe"));
 
         // Terminal keeps only the last <= 2 consecutive Han characters.
-        assert_eq!(s(&sanitize_left_context(&w("這間店的蛋糕很好吃"), true)), "好吃");
-        assert_eq!(s(&sanitize_left_context(&w("echo 你"), true)), "你");
-        assert_eq!(s(&sanitize_left_context(&w("你好 world"), true)), "");
-        assert_eq!(s(&sanitize_left_context(&w("你好\n"), true)), "");
+        assert_eq!(s(&sanitize_left_context(&w("這間店的蛋糕很好吃"), true, false)), "好吃");
+        assert_eq!(s(&sanitize_left_context(&w("echo 你"), true, false)), "你");
+        assert_eq!(s(&sanitize_left_context(&w("你好 world"), true, false)), "");
+        assert_eq!(s(&sanitize_left_context(&w("你好\n"), true, false)), "");
         // Extension B Han character (surrogate pair) counts as Han.
         let ext_b = "abc𠀀好";
-        assert_eq!(s(&sanitize_left_context(&w(ext_b), true)), "𠀀好");
+        assert_eq!(s(&sanitize_left_context(&w(ext_b), true, false)), "𠀀好");
     }
 
     #[test]
     fn sanitization_handles_line_breaks_nul_fffc_controls_and_64_char_cap() {
         // Line breaks, NUL, U+FFFC cut everything before them.
-        assert_eq!(s(&sanitize_left_context(&w("第一行\r\n第二行"), false)), "第二行");
-        assert_eq!(s(&sanitize_left_context(&w("前\0後段文字"), false)), "後段文字");
-        assert_eq!(s(&sanitize_left_context(&w("圖片\u{FFFC}之後"), false)), "之後");
-        assert_eq!(s(&sanitize_left_context(&w("a\u{2028}b\u{2029}c\x0Bd\x0Ce\u{0085}最後"), false)), "最後");
+        assert_eq!(s(&sanitize_left_context(&w("第一行\r\n第二行"), false, false)), "第二行");
+        assert_eq!(s(&sanitize_left_context(&w("前\0後段文字"), false, false)), "後段文字");
+        assert_eq!(s(&sanitize_left_context(&w("圖片\u{FFFC}之後"), false, false)), "之後");
+        assert_eq!(s(&sanitize_left_context(&w("a\u{2028}b\u{2029}c\x0Bd\x0Ce\u{0085}最後"), false, false)), "最後");
 
         // Tab, BEL, C1 controls become ASCII space and pass `proto::line_text_ok`.
-        let ctrl = sanitize_left_context(&w("甲\t乙\x07丙\x1B丁\u{009F}戊"), false);
+        let ctrl = sanitize_left_context(&w("甲\t乙\x07丙\x1B丁\u{009F}戊"), false, false);
         assert_eq!(s(&ctrl), "甲 乙 丙 丁 戊");
         assert!(line_text_ok(&ctrl));
 
         // 64 Unicode scalar cap.
         let long_80: String = "測".repeat(40) + &"試".repeat(40);
-        let got = sanitize_left_context(&w(&long_80), false);
+        let got = sanitize_left_context(&w(&long_80), false, false);
         assert_eq!(s(&got).chars().count(), 64);
         assert_eq!(s(&got), "測".repeat(24) + &"試".repeat(40));
         assert!(got.len() <= LEFT_MAX_UTF16);
@@ -273,7 +285,7 @@ mod tests {
         for _ in 0..255 {
             raw.push(u16::from(b'x'));
         }
-        let got = sanitize_left_context(&raw, false);
+        let got = sanitize_left_context(&raw, false, false);
         assert!(line_text_ok(&got));
         assert_eq!(s(&got), "x".repeat(64));
 
@@ -289,7 +301,7 @@ mod tests {
         }
         raw_pairs.push(w("終")[0]);
         assert_eq!(raw_pairs.len(), 257);
-        let got_pairs = sanitize_left_context(&raw_pairs, false);
+        let got_pairs = sanitize_left_context(&raw_pairs, false, false);
         assert!(line_text_ok(&got_pairs));
         assert_eq!(s(&got_pairs).chars().count(), 64);
         assert!(s(&got_pairs).ends_with('終'));
@@ -297,9 +309,49 @@ mod tests {
         // Interior unpaired surrogates are dropped cleanly.
         let bad = vec![w("你")[0], 0xD800, 0xDC00, w("好")[0]]; // note 0xD800 + 0xDC00 is valid pair; test isolated ones:
         let isolated = vec![w("你")[0], 0xD800, w("好")[0], 0xDFFF, w("嗎")[0]];
-        let got_iso = sanitize_left_context(&isolated, false);
+        let got_iso = sanitize_left_context(&isolated, false, false);
         assert!(line_text_ok(&got_iso));
         assert_eq!(s(&got_iso), "你好嗎");
-        assert!(line_text_ok(&sanitize_left_context(&bad, false)));
+        assert!(line_text_ok(&sanitize_left_context(&bad, false, false)));
+    }
+
+    #[test]
+    fn trim_trailing_spaces_follows_f2_order_and_preserves_barriers() {
+        // Horizontal whitespace trimmed when trim_trailing_spaces == true, untouched when false.
+        let spaced = sanitize_left_context(&w("你好 \t\u{3000}"), false, true);
+        assert_eq!(s(&spaced), "你好");
+        assert!(line_text_ok(&spaced) && spaced.len() <= LEFT_MAX_UTF16);
+        let untrimmed = sanitize_left_context(&w("你好 \t\u{3000}"), false, false);
+        assert_eq!(s(&untrimmed), "你好  \u{3000}");
+        assert!(line_text_ok(&untrimmed) && untrimmed.len() <= LEFT_MAX_UTF16);
+
+        // Hard breaks + trailing horizontal whitespace yield empty.
+        for hard in ["上行\n   ", "密碼\0   ", "圖\u{FFFC}  "] {
+            let out = sanitize_left_context(&w(hard), false, true);
+            assert_eq!(s(&out), "", "hard={hard:?}");
+            assert!(line_text_ok(&out) && out.len() <= LEFT_MAX_UTF16);
+        }
+
+        // Terminal control barriers (\x1B, \x07) are NOT whitespace and stay intact before Han extraction.
+        for barrier in ["echo 你好\x1B", "echo 你好\x07"] {
+            let out = sanitize_left_context(&w(barrier), true, true);
+            assert_eq!(s(&out), "", "terminal barrier={barrier:?}");
+            assert!(line_text_ok(&out) && out.len() <= LEFT_MAX_UTF16);
+        }
+
+        // Terminal trailing spaces: trim=true yields "你好", trim=false yields "".
+        let term_trim = sanitize_left_context(&w("echo 你好  "), true, true);
+        assert_eq!(s(&term_trim), "你好");
+        assert!(line_text_ok(&term_trim) && term_trim.len() <= LEFT_MAX_UTF16);
+        let term_no_trim = sanitize_left_context(&w("echo 你好  "), true, false);
+        assert_eq!(s(&term_no_trim), "");
+        assert!(line_text_ok(&term_no_trim) && term_no_trim.len() <= LEFT_MAX_UTF16);
+
+        // 64-scalar cap applies AFTER trimming trailing horizontal whitespace.
+        let capped = format!("{}你好   \t ", "甲".repeat(62));
+        let got_cap = sanitize_left_context(&w(&capped), false, true);
+        assert_eq!(s(&got_cap).chars().count(), 64);
+        assert_eq!(s(&got_cap), format!("{}你好", "甲".repeat(62)));
+        assert!(line_text_ok(&got_cap) && got_cap.len() <= LEFT_MAX_UTF16);
     }
 }
