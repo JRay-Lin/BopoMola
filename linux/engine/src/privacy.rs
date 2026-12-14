@@ -64,6 +64,13 @@ impl Gate {
         self.level() == Level::PasswordOrPin
     }
 
+    /// Whether `CjkSpacing` must be suppressed for this field or composition (`PrivateOnly`, `PasswordOrPin`, or sticky
+    /// `private_seen`). Leaves `classify(PURPOSE_TERMINAL, 0) == Level::Normal` unchanged; terminal exclusion is checked
+    /// separately.
+    pub fn blocks_cjk_spacing(&self) -> bool {
+        self.content != Level::Normal || self.private_seen
+    }
+
     /// A new `ContentType`. `composing`: the caller has a composition open (the core's last preedit was not empty). A level
     /// above `Normal` while composing marks that composition private even if no key reaches the core before it turns `Normal`
     /// again; with no composition open nothing is marked (focus passing through a private field does not block the next one).
@@ -217,5 +224,40 @@ mod tests {
         assert!(!g.set_content_type(PURPOSE_PASSWORD, 0, false));
         assert!(!g.set_content_type(0, 0, false));
         assert!(!g.passthrough());
+    }
+
+    #[test]
+    fn blocks_cjk_spacing_covers_private_password_and_sticky_private_but_not_terminal() {
+        let mut g = Gate::default();
+        assert!(!g.blocks_cjk_spacing());
+
+        // PURPOSE_TERMINAL (10) remains Level::Normal; terminal exclusion is checked separately.
+        assert_eq!(classify(10, 0), Level::Normal);
+        assert!(!g.set_content_type(10, 0, false));
+        assert!(!g.blocks_cjk_spacing());
+
+        // PrivateOnly blocks CjkSpacing.
+        assert!(!g.set_content_type(0, HINT_PRIVATE, false));
+        assert!(g.blocks_cjk_spacing());
+
+        // Returning to Normal with no composition open clears the block.
+        assert!(!g.set_content_type(0, 0, false));
+        assert!(!g.blocks_cjk_spacing());
+
+        // PasswordOrPin (PASSWORD, PIN, HIDDEN_TEXT) blocks CjkSpacing.
+        for (purpose, hints) in [(PURPOSE_PASSWORD, 0), (PURPOSE_PIN, 0), (0, HINT_HIDDEN_TEXT)] {
+            let mut gp = Gate::default();
+            assert!(gp.set_content_type(purpose, hints, false));
+            assert!(gp.blocks_cjk_spacing(), "({purpose}, {hints})");
+        }
+
+        // Sticky private_seen while composing keeps blocking even after returning to Normal until composition_ended().
+        let mut gs = Gate::default();
+        assert!(!gs.set_content_type(0, HINT_PRIVATE, true));
+        assert!(gs.blocks_cjk_spacing());
+        assert!(!gs.set_content_type(0, 0, true));
+        assert!(gs.blocks_cjk_spacing(), "sticky private must keep blocking CjkSpacing until composition_ended()");
+        gs.composition_ended();
+        assert!(!gs.blocks_cjk_spacing());
     }
 }

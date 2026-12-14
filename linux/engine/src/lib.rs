@@ -3,6 +3,7 @@
 //! settings watcher, the watchdog, the IBus value builders and the `--socket` transport (LINUX-C4) on Unix; the learning lock
 //! and the supervisor on Linux.
 pub mod chat_apps;
+pub mod cjk_spacing;
 pub mod config;
 pub mod keys;
 pub mod privacy;

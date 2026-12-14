@@ -48,10 +48,10 @@ const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒�
 const MSG_CLEAR_OK: &str = "已清除選字記憶。";
 const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
 const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
+/// Note for `CjkSpacing` (docs/spec/english-mixed.md §9, §11; docs/spec/linux.md §10.2).
+const CJK_SPACING_NOTE: &str = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字；不讀取前文，終端機與隱私欄位不自動補空格（fcitx5 另自動排除常見程式碼編輯器）。";
 /// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
 const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
-/// The rows of settings the Linux engine does not use yet show this and are greyed (the value is kept).
-const NEXT_VERSION: &str = "下一版提供";
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
 /// LINUX-C9a2). The test below keeps the three equal.
 #[cfg(test)]
@@ -350,12 +350,6 @@ impl Ctx {
         self.on_refresh(move |s| cb.set_active(get(s) >> bit & 1 == 1));
         row
     }
-}
-
-/// Greys a row the Linux engine does not use yet.
-fn not_yet(row: &(impl IsA<adw::ActionRow> + IsA<gtk::Widget>)) {
-    row.set_subtitle(&esc(NEXT_VERSION));
-    row.set_sensitive(false);
 }
 
 /// The second level (ⓘ): a flat button opening a popover with the note.
@@ -683,7 +677,8 @@ fn build(app: &adw::Application) {
     info(&r, "fcitx5 只認右邊的 Shift；GNOME 上中英提示顯示在頂列。");
     let r = cx.combo(&g, "用哪一側的 Shift", &["左右都可", "只有右邊", "只有左邊"], ws::VAL_SHIFT_SIDE, |s| s.shift_side);
     info(&r, "fcitx5 只認右邊的 Shift，選「只有左邊」在 fcitx5 下不會觸發切換。");
-    not_yet(&cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing));
+    let r = cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing);
+    info(&r, CJK_SPACING_NOTE);
     cx.switch(&g, "避免把敏感字詞排在前面", ws::VAL_DEMOTE_SENSITIVE, |s| s.demote_sensitive);
     cx.switch(&g, "語意校正", ws::VAL_RERANK, |s| s.rerank);
     cx.combo(&g, "強度", &["保守", "標準", "積極"], ws::VAL_RERANK_LEVEL, |s| s.rerank_level);
@@ -839,12 +834,14 @@ mod tests {
             (ws::VAL_CANDIDATE_VERTICAL, 2),
             (ws::VAL_CANDIDATE_FORWARD, 2),
             (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
+            (ws::VAL_CJK_SPACING, 2),
             (ws::VAL_PACK_MEDICAL, 2),
             (ws::VAL_PACK_LEGAL, 2),
             (ws::VAL_PACK_ASTRO, 2),
         ] {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }
+        assert!(!CJK_SPACING_NOTE.is_empty());
         assert!(sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert_eq!(LAYOUT_LABELS[2], "雙拼");
         assert_eq!(SHUANGPIN_BUILTIN_LABELS, &["微軟雙拼", "國標雙拼"]);

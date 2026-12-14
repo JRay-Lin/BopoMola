@@ -573,6 +573,155 @@ def c2_steps(c, version):
         check("attributes: the underline only on IBus %d.%d.%d" % version, c.attr_types == {1}, repr(c.attr_types))
 
 
+def cjk_spacing_steps(c):
+    """LINUX-PARITY-2: verify CjkSpacing=1 hot-reload, mixed-English & English-mode spacing,
+    SEC-3 (Return release, >20 ms tick wait, ShiftToggle=0 bare Shift_L+'A'), Space no double-space,
+    PURPOSE_TERMINAL and HINT_PRIVATE suppression, PrivateOnly -> Normal no-leak, and CjkSpacing=0 restore."""
+
+    def mixed_commit():
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def toggle_mode_prop(want_symbol):
+        n_upd = len(c.mode_updates)
+        c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+        return wait_for(lambda: len(c.mode_updates) > n_upd and f"'{want_symbol}'" in c.last_mode(), 3)
+
+    check("IBus InputPurpose.TERMINAL matches cjk_spacing.rs", int(IBus.InputPurpose.TERMINAL) == 10,
+          repr(int(IBus.InputPurpose.TERMINAL)))
+
+    # Hot-reload CjkSpacing=1 (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CjkSpacing=1\nShiftToggle=1\nShiftSide=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("CjkSpacing=1 hot-reload spaces mixed-English commit (測試 GPT)", got_mixed == "測試 GPT", repr(got_mixed))
+
+    # SEC-3: Return press+release + >20 ms tick wait + right-Shift tap + 'a' -> " a", 'b' passes, right-Shift + 測試 -> " 測試".
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")  # sends Return press AND Return release
+    first_commit = list(c.commits)
+    pump(0.05)  # > 20 ms tick wait (15 ms timer snapshots must preserve Han)
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    handled_a = c.press("a")
+    commit_a = list(c.commits)
+    c.commits.clear()
+    handled_b = c.press("b")
+    commit_b = list(c.commits)
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    commit_zh = list(c.commits)
+    check("CjkSpacing: Return release + >20 ms tick + Shift-tap + a commits ' a', b passes, next Chinese commits ' 測試'",
+          first_commit == ["測試"] and handled_a is True and commit_a == [" a"]
+          and handled_b is False and commit_b == [] and commit_zh == [" 測試"],
+          repr((first_commit, handled_a, commit_a, handled_b, commit_b, commit_zh)))
+
+    # Space in English mode sets Other -> next Chinese commit has NO double space.
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.press("a")
+    c.commits.clear()
+    handled_sp = c.press("space")
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    check("CjkSpacing: Space in English mode prevents double space before Chinese",
+          handled_sp is False and c.commits == ["測試"], repr((handled_sp, c.commits)))
+
+    # SEC-3: ShiftToggle=0 -> bare Shift_L press before 'A' must NOT wipe Han.
+    write_settings("CjkSpacing=1\nShiftToggle=0\n")
+    t0 = time.time()
+    shift_off = False
+    while time.time() - t0 < 6:
+        n_upd = len(c.mode_updates)
+        c.shift_tap("R")
+        if not wait_for(lambda: any("'InputMode'" in u for u in c.mode_updates[n_upd:]), 0.3):
+            shift_off = True
+            break
+        if "'英'" in c.last_mode():
+            toggle_mode_prop("中")
+    check("CjkSpacing: ShiftToggle=0 hot-reloaded", shift_off)
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    pump(0.05)
+    ok_en = toggle_mode_prop("英")
+    c.commits.clear()
+    c.shift_event("L", False)
+    handled_cap_a = c.press("a", shift=True)
+    commit_cap_a = list(c.commits)
+    c.shift_event("L", True)
+    ok_zh = toggle_mode_prop("中")
+    check("CjkSpacing (ShiftToggle=0): bare Shift_L + 'A' after Chinese commits ' A'",
+          ok_en and ok_zh and handled_cap_a is True and commit_cap_a == [" A"],
+          repr((ok_en, ok_zh, handled_cap_a, commit_cap_a)))
+
+    # PURPOSE_TERMINAL (10) suppresses both commit spacing and English-mode spacing.
+    c.content(int(IBus.InputPurpose.TERMINAL), 0)
+    term_mixed = mixed_commit()
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_term_a = c.press("a")
+    commit_term_a = list(c.commits)
+    toggle_mode_prop("中")
+    c.content(0, 0)
+    check("CjkSpacing: PURPOSE_TERMINAL suppresses commit and English spacing",
+          term_mixed == "測試GPT" and handled_term_a is False and commit_term_a == [],
+          repr((term_mixed, handled_term_a, commit_term_a)))
+
+    # HINT_PRIVATE suppresses spacing AND PrivateOnly -> Normal leaks nothing (SEC-2).
+    c.content(0, int(IBus.InputHints.PRIVATE))
+    priv_mixed = mixed_commit()
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_priv_a = c.press("a")
+    commit_priv_a = list(c.commits)
+    c.content(0, 0)
+    toggle_mode_prop("中")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    after_priv = list(c.commits)
+    check("CjkSpacing: HINT_PRIVATE suppresses spacing and PrivateOnly -> Normal has no leak",
+          priv_mixed == "測試GPT" and handled_priv_a is False and commit_priv_a == [] and after_priv == ["測試"],
+          repr((priv_mixed, handled_priv_a, commit_priv_a, after_priv)))
+
+    # Restore CjkSpacing=0.
+    write_settings("CjkSpacing=0\n")
+    t0 = time.time()
+    restored = mixed_commit()
+    while time.time() - t0 < 6 and restored != "測試GPT":
+        pump(0.25)
+        restored = mixed_commit()
+    check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
+    c.commits.clear()
+
+
 def busy_check():
     """Subprocess check: a worker whose ibus.sock.lock is busy still serves IBus normally."""
     c = Client("bopomola-e2e-busy")
@@ -1155,6 +1304,7 @@ def main():
           period[:3] == ["。", "．", "〉"] and "…" in period, repr(period))
 
     c2_steps(c, version)
+    cjk_spacing_steps(c)
     ibus_ctrl_socket_steps(c)
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.

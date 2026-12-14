@@ -139,6 +139,12 @@ class Client:
     def type(self, keys):
         return [self.press(k)[0] for k in keys]
 
+    def shift_tap_right(self):
+        """Lone right-Shift tap (keysym 0xFFE2, evdev KEY_RIGHTSHIFT 54 -> X keycode 62)."""
+        call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (0xFFE2, 54 + 8, 0, False, 0)), "(b)")
+        call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (0xFFE2, 54 + 8, SHIFT, True, 0)), "(b)")
+        pump(0.05)
+
     def wait_ready(self, limit=90):
         deadline = time.time() + limit
         while not self.press("h")[0]:
@@ -461,10 +467,18 @@ def full_width_checks(panel, c):
     c.commits.clear()
 
     # CAP_PASSWORD rejects TriggerProperty toggle.
+    # fcitx5 hides the IM status property while CAP_PASSWORD is active, so flush + pump before
+    # clearing CAP_PASSWORD to ensure TriggerProperty ran under CAP_PASSWORD without flipping to 半.
     c.caps(CAP_PASSWORD)
     panel.trigger_full_width()
+    BUS.flush_sync(None)
+    alive()
+    pump(0.35)
+    pw_label = panel.label()
     c.caps(0)
-    check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle", panel.wait_label("全"), repr(panel.props))
+    check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle",
+          pw_label != "半" and panel.wait_label("全"),
+          repr((pw_label, panel.props)))
 
     # Composing (h) rejects TriggerProperty toggle without disturbing preedit or committing.
     c.commits.clear()
@@ -517,6 +531,129 @@ def full_width_checks(panel, c):
               repr((handled_fw_sp, c.commits)))
         c.press("Space", shift=True)
         check("FullWidth: restored to 半 after reload check", panel.wait_label("半"), repr(panel.props))
+    c.commits.clear()
+
+
+def write_settings_conf(text):
+    os.makedirs(os.path.dirname(SETTINGS_CONF), mode=0o700, exist_ok=True)
+    tmp = SETTINGS_CONF + ".e2e"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS_CONF)
+
+
+def cjk_spacing_checks(c):
+    """LINUX-PARITY-2: verify CjkSpacing=1 hot-reload in kate (mixed commit + right-Shift 'a' -> ' a' + 'b' pass
+    + right-Shift 測試 -> ' 測試' + Space no double-space), konsole exclusion, CAP_SENSITIVE suppression & no-leak,
+    and CjkSpacing=0 restore."""
+
+    def mixed_commit(cli):
+        cli.commits.clear()
+        cli.type("hk4g4")
+        cli.press("g", shift=True)
+        cli.press("p", shift=True)
+        cli.press("t", shift=True)
+        cli.press("Return")
+        got = "".join(cli.commits)
+        cli.press("Escape")
+        cli.commits.clear()
+        return got
+
+    c.focus_in()
+    write_settings_conf(
+        "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=1\nShiftToggle=1\nShiftSide=0\n"
+    )
+    deadline = time.time() + 10.0
+    got_mixed = mixed_commit(c)
+    while time.time() < deadline and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit(c)
+    check("CjkSpacing=1 hot-reload in kate spaces mixed-English commit (測試 GPT)", got_mixed == "測試 GPT", repr(got_mixed))
+
+    # kate: 測試 + right-Shift + a -> " a" (eaten) + b (pass) + right-Shift + 測試 -> " 測試".
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    first_zh = list(c.commits)
+    c.shift_tap_right()
+    c.commits.clear()
+    handled_a, _ = c.press("a")
+    commit_a = list(c.commits)
+    c.commits.clear()
+    handled_b, _ = c.press("b")
+    commit_b = list(c.commits)
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    second_zh = list(c.commits)
+    check("CjkSpacing in kate: 測試 -> RShift -> a commits ' a' (eaten), b passes, RShift -> 測試 commits ' 測試'",
+          first_zh == ["測試"] and handled_a is True and commit_a == [" a"]
+          and handled_b is False and commit_b == [] and second_zh == [" 測試"],
+          repr((first_zh, handled_a, commit_a, handled_b, commit_b, second_zh)))
+
+    # Space in English mode prevents double space.
+    c.shift_tap_right()
+    c.commits.clear()
+    c.press("a")
+    c.commits.clear()
+    handled_sp, _ = c.press("Space")
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    check("CjkSpacing in kate: Space in English mode prevents double space",
+          handled_sp is False and c.commits == ["測試"], repr((handled_sp, c.commits)))
+    c.commits.clear()
+
+    # konsole is excluded from both commit and English-mode spacing.
+    c.focus_out()
+    k = Client("konsole")
+    konsole_mixed = mixed_commit(k)
+    k.commits.clear()
+    k.type("hk4g4")
+    k.press("Return")
+    k.shift_tap_right()
+    k.commits.clear()
+    handled_ka, _ = k.press("a")
+    commit_ka = list(k.commits)
+    k.shift_tap_right()
+    k.focus_out()
+    check("CjkSpacing: konsole suppresses commit and English spacing",
+          konsole_mixed == "測試GPT" and handled_ka is False and commit_ka == [],
+          repr((konsole_mixed, handled_ka, commit_ka)))
+
+    # CAP_SENSITIVE suppresses spacing and PrivateOnly -> Normal has no leak (SEC-2).
+    c.focus_in()
+    c.caps(CAP_SENSITIVE)
+    sens_mixed = mixed_commit(c)
+    c.shift_tap_right()
+    c.commits.clear()
+    handled_sa, _ = c.press("a")
+    commit_sa = list(c.commits)
+    c.caps(0)
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    after_sens = list(c.commits)
+    check("CjkSpacing: CAP_SENSITIVE suppresses spacing and PrivateOnly -> Normal has no leak",
+          sens_mixed == "測試GPT" and handled_sa is False and commit_sa == [] and after_sens == ["測試"],
+          repr((sens_mixed, handled_sa, commit_sa, after_sens)))
+
+    # Restore CjkSpacing=0 and ShiftToggle=0 (Linux defaults).
+    write_settings_conf(
+        "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+    )
+    deadline = time.time() + 10.0
+    restored = mixed_commit(c)
+    while time.time() < deadline and restored != "測試GPT":
+        pump(0.25)
+        restored = mixed_commit(c)
+    check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
     c.commits.clear()
 
 
@@ -602,6 +739,7 @@ def main():
     c.commits.clear()
 
     full_width_checks(panel, c)
+    cjk_spacing_checks(c)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()
