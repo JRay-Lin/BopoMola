@@ -16,12 +16,12 @@
 ### 1.2 `changes` job：要不要跑測試
 
 - 用 `git diff --no-renames --name-only` 列出變動的路徑，交給 `scripts/ci-changes.sh`，按固定順序輸出八個值：`run`（要不要跑測試）、`core`（PR 要不要跑四個 release `core-pr` job、`debug` 的核心／`cli`／rowstats 步驟、`debug-tests`、`windows` 的核心／rowstats 步驟、`windows-tests`、`rowstats`（與 `win` 同開時）及 `swift` 內的 `macOS-only core checks (PR)`）、`mac_app`（PR 要不要跑 macOS 的 `swift` 與 `shell`）、`win`（PR 要不要跑 `windows` 與 `debug` 內的八個 Windows crate 測試）、`win_msi`（PR 要不要跑 `windows-msi` 兩個架構打包 job）、`linux`（PR 要不要跑 `linux-engine` 與 `linux-settings-old`）、`linux_fcitx5_old`（PR 要不要跑 `linux-fcitx5-old` 兩個舊發行版容器 C++ 編譯檢查）、`python`（PR 要不要跑 `python`）。其餘 job 都 `needs: changes`；PR 階段依各自對應旗標過濾，且 `core-pr` 四片跑在 `ubuntu-24.04`、只有 `swift` 與 `shell` 用 `macos-26`；推到 `main` 時只要 `run=true`，全部 21 個 job（含 `core` 三片與 `swift`/`shell` 共 5 個 `macos-26` job 及 `windows-msi`）一律全跑，不看七個分面旗標（發版關卡只看 `main` 的 push run，§5.3）。
-- `changes` 先跑 `scripts/test-ci-changes.sh`（`scripts/ci-changes.sh` 每條規則的案例，含路徑字首的陷阱與空輸入），任一案例不對就整個 job 失敗；接著才算八個值。腳本沒印出的值當成 `true`（多跑不少跑）。
+- `changes` 先跑 `scripts/test-ci-changes.sh`（`scripts/ci-changes.sh` 每條規則的案例，含路徑字首的陷阱與空輸入）與 `scripts/test-sparkle-notes.sh`（抽出 `release.yml` 內的 Sparkle 發版說明過濾器，逐一驗證所有 `docs/releases/v[0-9]*.md` 與邊界案例，使只改發版說明的 PR 也能在 `ubuntu-latest` 上即時把關而不啟動平台建置），任一案例不對就整個 job 失敗；接著才算八個值。腳本沒印出的值當成 `true`（多跑不少跑）。
 - 比較範圍：PR 用 merge base（三個點）；推到 main 用兩棵樹直接比（兩個點），所以 force push 掉的 commit 也算。`--no-renames` 是為了不去取檔案內容；改名時舊路徑與新路徑都列出，結果偏向保守（多跑）。
 - checkout 用 `fetch-depth: 0` 加 `filter: blob:none`：要完整歷史，不要檔案內容。
 - `scripts/ci-changes.sh` 的規則（多個檔案變動時各旗標取聯集）：
   - `LICENSES/*` 一律八個全開（`set_all`）：會打包進 macOS App（`scripts/build-app.sh`）與 Windows 安裝程式（`scripts/windows/build-msi.ps1`）；規則排在 `*.md` 前面，所以 `LICENSES/data.md` 也會全跑。
-  - 只有下列路徑時 `run=false`（全部略過）：`docs/*`（含 `docs/spec/*`）、`site/*`（含 `site/data/*`）、`scripts/deploy-site.sh`、`*.md`、`eval/bench/results/*`、`eval/bench/kpi/*`。這些沒有任何建置或測試會讀（`eval/bench/results/` 只有 `tools/bench.py` 讀、`eval/bench/kpi/` 只有 `tools/kpi.py` 讀，CI 不跑它們；`site/data/*` 只有網站頁讀）。
+  - 只有下列路徑時 `run=false`（全部下游建置與平台測試略過，但 `changes` 本身仍會跑 `scripts/test-ci-changes.sh` 與 `scripts/test-sparkle-notes.sh`）：`docs/*`（含 `docs/spec/*` 與 `docs/releases/*`）、`site/*`（含 `site/data/*`）、`scripts/deploy-site.sh`、`*.md`、`eval/bench/results/*`、`eval/bench/kpi/*`。這些沒有任何下游平台建置或測試會讀（`eval/bench/results/` 只有 `tools/bench.py` 讀、`eval/bench/kpi/` 只有 `tools/kpi.py` 讀，CI 不跑它們；`site/data/*` 只有網站頁讀）。
   - `macos/*`：`run=true`、`mac_app=true`。只跑 `swift` 與 `shell`，不跑 Linux、Windows、Python 與 `core` 分片。
   - `linux/fcitx5/*`、`linux/fcitx5-client/include/*`：`run=true`、`linux=true`、`linux_fcitx5_old=true`（`linux/fcitx5/src/bopomola.cpp` 直接 `#include` 該標頭檔）。
   - `linux/*`（不含前兩項）：`run=true`、`linux=true`。只跑 `linux-engine` 與 `linux-settings-old`（`linux-fcitx5-old` 只編 `linux/fcitx5/` C++ 目的檔與 `linux/fcitx5-client/include/` 標頭）。
@@ -252,7 +252,7 @@
 - 每個 GitHub Release 的說明本文是 repo 裡的一個檔：`docs/releases/<tag>.md`，檔名就是 tag（`v0.6.1.md`、資料類 Release 則是 `sj-lm-7-9.7m.md` 這類）。繁體中文、手寫；標題不在檔內（App 版標題由 `release.yml` 給「善解 <版本>」，資料類 Release 建立時另給）。
 - 不用 `--generate-notes`；repo 以此檔為準：在網頁上改了說明，要同步回這個檔。
 - 推 `v*` tag 之前，說明檔先寫好、經 PR 合併到 `main`；跨版本基準測試與保留集也要先跑完、結果進 `main`（量法見 `docs/spec/evaluation.md`）。
-- 說明檔同時是 Sparkle feed 的內嵌發版說明：`sign` 在推 tag 時把它當 markdown 嵌進新的 appcast 項目（Sparkle 用純文字視圖顯示：沒有網頁視圖、遠端資源與 JavaScript），所以內容必須是能這樣顯示的 Markdown。
+- 說明檔同時是 Sparkle feed 的內嵌發版說明：`sign` 在推 tag 時會透過內嵌於 `release.yml` 的 Python 片段（`# sparkle_notes:begin` 至 `# sparkle_notes:end`，維持 `sign` 不執行 repo 程式的信任邊界）先濾除 GitHub Release 專用的「下載哪一個檔」區塊（從 `**下載哪一個檔**` 或標題至第一個頂層條列或標題之間，含下載表格與 Windows 未簽章 `[!WARNING]` 提示），並拒絕任何殘留的 Markdown 表格或 GitHub 提示框（`> [!NOTE]`／`[!WARNING]` 等）後，才以 markdown 嵌進新的 appcast 項目（Sparkle 2.10.0 的純文字視圖 `SUTextViewReleaseNotesView` 不支援 `NSTextTable`，會吃掉表格字元卻為每個儲存格補換行造成大片空白，亦會原字印出 `[!WARNING]`）。
 - 草稿標記：說明檔在 Release 建好之前可以有「〔草稿…〕」一行；建 Release 前要先用 PR 拿掉。資料類 Release 的建立指令前先跑 `! grep -q '〔草稿' docs/releases/<tag>.md`，有標記就停。這一條只寫在 `docs/releases/README.md` 的流程裡，`release.yml` 不檢查。
 
 ### 5.5 `publish`：建立 Release 與 Latest
@@ -277,6 +277,7 @@
 ## 6. 驗證
 
 - 關卡腳本：`scripts/test-check-ci-gate.sh`（CI 的 `shell` job 跑）。
+- Sparkle 內嵌發版說明過濾：`scripts/test-sparkle-notes.sh`（CI 的 `changes` job 跑，每個 PR 與 `main` push 皆執行，含只改 `docs/releases/v*.md` 的發版 PR；抽出 `release.yml` 裡 `# sparkle_notes:begin` 至 `# sparkle_notes:end` 的實作，逐一驗證 repo 內所有 `docs/releases/v[0-9]*.md` 以及表格／提示框／邊界惡意輸入皆 fail-closed）。
 - 說明檔關卡：`release.yml` 的 shell 片段沒有單獨的測試；改它時抽出來在本機跑四種情況：檔案不存在（結束碼非 0、訊息含檔名）、只有空白（非 0）、有內容（0）、`workflow_dispatch`（0，不檢查）。
 - `rg -- '--generate-notes' .github` 不得有輸出。
 - 推 tag 後核對：Release 本文等於說明檔、Latest 標在對的版本；`main` 的 `appcast.xml` 有這一版的項目；`main` 的 `windows-update.txt` 用用戶端的程式驗過、版本是這一版（步驟見 `docs/releases/README.md` 與 `docs/spec/install-and-update.md`）。

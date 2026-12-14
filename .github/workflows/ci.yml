@@ -48,6 +48,10 @@ jobs:
       # The rules of scripts/ci-changes.sh have their own cases; a wrong rule fails this job instead of running or skipping the wrong jobs.
       - name: Path rules
         run: scripts/test-ci-changes.sh
+      # Runs on every PR and push (including release-notes-only PRs where platform jobs are skipped):
+      # tests release.yml's Sparkle embedded-notes filter against every docs/releases/v[0-9]*.md and hostile inputs.
+      - name: Sparkle release notes filter
+        run: scripts/test-sparkle-notes.sh
       - id: diff
         shell: bash
         env:
