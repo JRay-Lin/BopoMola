@@ -960,7 +960,10 @@ impl Client {
                 self.scheme2 = true;
                 self.scheme2_confirmed = false;
                 self.scheme2_settle_until_ms = Some(self.now() + SCHEME2_SETTLE_MS);
-                self.scheme2_base_gen = (self.connected() && self.last_config_gen > 0).then_some(self.last_config_gen);
+                // Drop any connection opened while FullWidth was disabled so a Shift+Space sent before reload
+                // completed cannot leave server and client inverted upon re-enabling.
+                self.disconnect();
+                self.scheme2_base_gen = None;
             }
         }
         true
@@ -1147,7 +1150,9 @@ impl Client {
                 } else if !was_s2 {
                     self.scheme2_confirmed = false;
                     self.scheme2_settle_until_ms = Some(now + SCHEME2_SETTLE_MS);
-                    self.scheme2_base_gen = (self.connected() && self.last_config_gen > 0).then_some(self.last_config_gen);
+                    // Drop any connection opened while FullWidth was disabled so server full_width starts clean at 半.
+                    self.disconnect();
+                    self.scheme2_base_gen = None;
                 }
             }
             if !self.connected() {
@@ -1488,6 +1493,7 @@ impl Client {
                     self.disconnect();
                 } else {
                     self.sync_conn_config();
+                    self.ensure_config_gen_synced(o.config_gen);
                 }
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (flags, Some(o))
@@ -1540,6 +1546,9 @@ impl Client {
             return (END, None);
         }
         self.sync_conn_config();
+        if let Some(o) = &out {
+            self.ensure_config_gen_synced(o.config_gen);
+        }
         let mut flags = if ctx.poller.armed() { POLL } else { PASS };
         if let Some(o) = &out {
             ctx.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
@@ -1664,6 +1673,7 @@ impl Client {
                     self.disconnect();
                 } else {
                     self.sync_conn_config();
+                    self.ensure_config_gen_synced(o.config_gen);
                 }
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (MODE | f, Some(o))
@@ -3228,6 +3238,90 @@ mod tests {
         assert!(!c2.connected(), "stale config_gen after 0-byte GetConfig timeout must disconnect instead of inverting");
         assert!(!c2.full_width(&ctx2));
 
+        drop(c2);
+        server2.join().unwrap();
+        std::fs::remove_dir_all(&xdg2).unwrap();
+    }
+
+    #[test]
+    fn reenable_scheme2_disconnects_and_pick_zero_byte_get_config_timeout_disconnects() {
+        use std::os::unix::net::UnixListener;
+        // (a) Re-enabling KeyScheme 1 -> 2 while connected (both settings_apply_async and focus_in) drops the connection.
+        let xdg = temp_xdg("fw-reenable-disc");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+                while let Some(f) = read_sock_frame(&mut s) {
+                    let (seq, m) = proto::decode_client(&f).unwrap();
+                    if matches!(m, ClientMsg::Key { .. }) {
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "")));
+                    }
+                }
+            }
+        });
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(c.connected() && !c.scheme2);
+
+        let qs1 = QuickSettings { key_scheme: 1, prediction: 1, rerank: 1, candidate_vertical: 1 };
+        let qs2 = QuickSettings { key_scheme: 2, ..qs1 };
+        assert!(c.settings_apply_async(qs1, qs2));
+        assert!(!c.connected(), "settings_apply_async(1 -> 2) must disconnect existing connection");
+        assert!(c.scheme2 && c.scheme2_base_gen.is_none());
+        wait_writer_clean(&c);
+
+        // External 1 -> 2 via focus_in while connected must also disconnect.
+        c.base = Instant::now() - Duration::from_secs(5);
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 1)]);
+        c.last_scheme_check_ms = 0;
+        c.focus_in(&ctx, b"kate");
+        assert!(!c.scheme2);
+        let (_, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(c.connected());
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        c.last_scheme_check_ms = 0;
+        c.focus_in(&ctx, b"kate");
+        assert!(!c.connected(), "focus_in external 1 -> 2 while connected must disconnect");
+        assert!(c.scheme2 && c.scheme2_base_gen.is_none());
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+
+        // (b) Pick with config_gen jump and 0-byte GetConfig timeout disconnects and emits FULL_WIDTH.
+        let xdg2 = temp_xdg("fw-pick-getcfg-to");
+        write_conf_xdg(&xdg2, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock2 = xdg2.join("engine.sock");
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, ""))),
+                    ClientMsg::Pick { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(2, ""))),
+                    ClientMsg::GetConfig => {
+                        std::thread::sleep(Duration::from_millis(80));
+                        if let Some(frame) = proto::encode_server(seq, &ServerMsg::Config(cfg_for(2, 1, 0))) {
+                            let _ = std::io::Write::write_all(&mut s, &frame);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+        let mut ctx2 = c2.new_ctx();
+        let (f_on, _) = c2.key(&mut ctx2, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_on & FULL_WIDTH != 0 && c2.full_width(&ctx2));
+        let (f_pick, _) = c2.pick(&mut ctx2, 0, 0, b"kate");
+        assert!(f_pick & FULL_WIDTH != 0, "Pick with stale config_gen after 0-byte GetConfig timeout must emit FULL_WIDTH, got {f_pick}");
+        assert!(!c2.connected() && !c2.full_width(&ctx2));
         drop(c2);
         server2.join().unwrap();
         std::fs::remove_dir_all(&xdg2).unwrap();

@@ -495,14 +495,18 @@ def full_width_checks(panel, c):
           repr((ok_disk2, conf2, panel.props)))
 
     # Wait for engine hot-reload back to KeyScheme=2 by polling Shift+Space only while unhandled;
-    # once handled, stop sending keys and wait for the panel update within the remaining deadline.
+    # if handled_r is True (either toggled immediately or entered PendingKey via filterAndAccept),
+    # wait up to 6 s (> 5 s PendingKey lifetime) without re-sending Shift+Space and only retry if still 半.
     reloaded = False
     deadline = time.time() + 15.0
     while time.time() < deadline:
         handled_r, _ = c.press("Space", shift=True)
         if handled_r:
-            reloaded = panel.wait_label("全", limit=max(0.5, deadline - time.time()))
-            break
+            wait_lim = min(6.0, max(0.5, deadline - time.time()))
+            if panel.wait_label("全", limit=wait_lim):
+                reloaded = True
+                break
+            continue
         pump(0.3)
     check("FullWidth: KeyScheme=2 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
     if reloaded:
