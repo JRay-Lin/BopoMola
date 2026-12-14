@@ -264,7 +264,7 @@ $expectedFiles = @(
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\ESDB-Copyright.txt', 'LICENSES\Linguist-MIT.txt', 'LICENSES\Homebrew-BSD-2-Clause.txt', 'LICENSES\GoogleBooksNgram-CC-BY-3.0.txt',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
-    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt'
+    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt', 'LICENSES\NotoSerifTC-OFL-1.1.txt'
 )
 $expectedFiles = @('shanjie_tip32.dll') + $expectedFiles
 $files = @{}
@@ -408,6 +408,21 @@ if ($files.ContainsKey('LICENSES\OpenCC-Apache-2.0.txt')) {
     Write-Host "$gotLic  LICENSES\OpenCC-Apache-2.0.txt (repo $wantLic)"
     if ($gotLic -ne $wantLic) {
         Fail 'Files' 'LICENSES\OpenCC-Apache-2.0.txt differs from repository LICENSES\OpenCC-Apache-2.0.txt'
+    }
+}
+
+Section 'Noto Serif TC license'
+if ($files.ContainsKey('LICENSES\NotoSerifTC-OFL-1.1.txt')) {
+    $repoOfl = Join-Path $Repo 'LICENSES\NotoSerifTC-OFL-1.1.txt'
+    if (-not (Test-Path -LiteralPath $repoOfl -PathType Leaf)) {
+        Fail 'Files' 'missing repository LICENSES\NotoSerifTC-OFL-1.1.txt'
+    } else {
+        $wantOfl = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoOfl).Hash.ToLowerInvariant()
+        $gotOfl = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['LICENSES\NotoSerifTC-OFL-1.1.txt']).Hash.ToLowerInvariant()
+        Write-Host "$gotOfl  LICENSES\NotoSerifTC-OFL-1.1.txt (repo $wantOfl)"
+        if ($gotOfl -ne $wantOfl) {
+            Fail 'Files' 'LICENSES\NotoSerifTC-OFL-1.1.txt differs from repository LICENSES\NotoSerifTC-OFL-1.1.txt'
+        }
     }
 }
 
@@ -1353,6 +1368,26 @@ foreach ($rel in $binList) {
             $okCoreApi = ($d -match '^api-ms-win-core-') -and ($d -notmatch '^api-ms-win-crt-|^api-ms-win-net-|^api-ms-win-.*winhttp')
             if ($s1AllowedImports -notcontains $d -and -not $okCoreApi) {
                 Fail 'Binaries' "shanjie-maintain.exe imports disallowed DLL $d (violates S1 allowlist)"
+            }
+        }
+        $maintainGdi32Symbols = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $inGdi32Section = $false
+        foreach ($line in $imports) {
+            if ($line -match '(?i)^\s+(\S+\.dll)\s*$') {
+                $inGdi32Section = ($Matches[1].Trim().ToLowerInvariant() -eq 'gdi32.dll')
+                continue
+            }
+            if ($line -match '^\s*Summary\s*$') {
+                $inGdi32Section = $false
+                continue
+            }
+            if ($inGdi32Section -and $line -match '^\s+(?:[0-9A-Fa-f]+\s+)+([A-Za-z_?@][^\s]*)\s*$') {
+                $null = $maintainGdi32Symbols.Add($Matches[1])
+            }
+        }
+        foreach ($sym in @('AddFontMemResourceEx', 'RemoveFontMemResourceEx')) {
+            if (-not $maintainGdi32Symbols.Contains($sym)) {
+                Fail 'Binaries' "shanjie-maintain.exe does not import gdi32.dll!$sym"
             }
         }
     }

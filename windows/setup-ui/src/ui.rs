@@ -11,6 +11,7 @@
 use crate::cli::{self, CliAction};
 use crate::extract;
 use crate::guard;
+use crate::headings;
 use crate::msi::{MsiApi, UiCallbacks, IDCANCEL, IDIGNORE, IDRETRY};
 use crate::progress::{
     self, ErrorDisplay, OperationKind, ERROR_INSTALL_USEREXIT_CODE,
@@ -25,6 +26,7 @@ use crate::theme::{
     ROW_GAP_DIP, SEAL_SIZE_DIP, SMALL_PT, STEP_DOT_SIZE_DIP, TITLE_PT, VERTICAL_INSET_DIP,
     WINDOW_HEIGHT_DIP, WINDOW_WIDTH_DIP,
 };
+use crate::title_font::{EmbeddedTitleFont, TITLE_FONT_FACE, TITLE_FONT_FALLBACK_FACE};
 use crate::version::{self, InstallRelation, Version};
 use crate::AppMode;
 use std::cell::RefCell;
@@ -40,7 +42,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    OUT_OUTLINE_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -106,7 +108,7 @@ const ODS_NOFOCUSRECT: u32 = 0x0200;
 const STEP_FIRST: &str = "歡迎";
 const STEP_LAST: &str = "完成";
 
-const WELCOME_DETAILS_TEXT: &str = "安裝位置：C:\\Program Files\\Shanjie\\（供這台電腦的所有使用者使用，安裝與移除時會由系統請求管理員權限）。\r\n升級與修復會保留原有的設定與選字記憶；隨時可於「設定 → 應用程式 → 已安裝的應用程式」中修復或解除安裝。\r\n授權：程式 Apache-2.0；詞庫 MIT（小麥注音）；語言模型與擴充詞庫 CC BY-SA 4.0。";
+const WELCOME_DETAILS_TEXT: &str = "安裝位置：C:\\Program Files\\Shanjie\\（供這台電腦的所有使用者使用，安裝與移除時會由系統請求管理員權限）。\r\n升級與修復會保留原有的設定與選字記憶；隨時可於「設定 → 應用程式 → 已安裝的應用程式」中修復或解除安裝。\r\n授權：程式 Apache-2.0；詞庫 MIT（小麥注音）；語言模型與擴充詞庫 CC BY-SA 4.0；介面字型 SIL OFL 1.1（Noto Serif TC）。";
 
 /// Configuration handed to `ui::run`.
 pub struct UiConfig {
@@ -217,8 +219,8 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn create(dpi: u32) -> Self {
-        let make = |pt: i32, weight: i32, face: &str| -> HFONT {
+    fn create(dpi: u32, title_face: &str, title_outline_only: bool) -> Self {
+        let make = |pt: i32, weight: i32, face: &str, out_precis: u8| -> HFONT {
             let h = theme::pt_to_lf_height(pt, dpi);
             let face_w = wide_nul(face);
             // SAFETY: Win32 GDI font creation with NUL-terminated face name.
@@ -233,7 +235,7 @@ impl Fonts {
                     0,
                     0,
                     DEFAULT_CHARSET as u32,
-                    OUT_DEFAULT_PRECIS as u32,
+                    out_precis as u32,
                     CLIP_DEFAULT_PRECIS as u32,
                     CLEARTYPE_QUALITY as u32,
                     (DEFAULT_PITCH | FF_DONTCARE) as u32,
@@ -241,12 +243,21 @@ impl Fonts {
                 )
             }
         };
+        let title_precis = if title_outline_only {
+            OUT_OUTLINE_PRECIS
+        } else {
+            OUT_DEFAULT_PRECIS
+        };
+        let mut title = make(TITLE_PT, 700, title_face, title_precis);
+        if title.is_null() && title_face != TITLE_FONT_FALLBACK_FACE {
+            title = make(TITLE_PT, 700, TITLE_FONT_FALLBACK_FACE, OUT_DEFAULT_PRECIS);
+        }
         Self {
-            title: make(TITLE_PT, 700, "PMingLiU"),
-            body: make(BODY_PT, 400, "Microsoft JhengHei UI"),
-            small: make(SMALL_PT, 400, "Microsoft JhengHei UI"),
-            small_bold: make(SMALL_PT, 700, "Microsoft JhengHei UI"),
-            detail: make(DETAIL_PT, 400, "Consolas"),
+            title,
+            body: make(BODY_PT, 400, "Microsoft JhengHei UI", OUT_DEFAULT_PRECIS),
+            small: make(SMALL_PT, 400, "Microsoft JhengHei UI", OUT_DEFAULT_PRECIS),
+            small_bold: make(SMALL_PT, 700, "Microsoft JhengHei UI", OUT_DEFAULT_PRECIS),
+            detail: make(DETAIL_PT, 400, "Consolas", OUT_DEFAULT_PRECIS),
         }
     }
 
@@ -302,6 +313,9 @@ struct UiState {
     dpi: u32,
     palette: Palette,
     fonts: Fonts,
+    embedded_title_font: Option<EmbeddedTitleFont>,
+    title_face: &'static str,
+    title_outline_only: bool,
     brushes: Brushes,
     header_icon: HICON,
     page: Page,
@@ -436,7 +450,7 @@ fn compute_initial_page(cfg: &UiConfig, installed: &Option<(String, Option<Versi
                 let ver_s = ver.map(|v| v.display()).unwrap_or_else(|| cfg.bundled_version.display());
                 (
                     Page::WelcomeMaintain {
-                        heading: "管理善解輸入法".to_owned(),
+                        heading: headings::WELCOME_MAINTAIN_HEADING.to_owned(),
                         body: format!("目前已安裝善解輸入法 {ver_s}。\r\n選擇要修復或解除安裝善解輸入法。"),
                         product_code: pc.clone(),
                     },
@@ -495,7 +509,7 @@ fn compute_initial_page(cfg: &UiConfig, installed: &Option<(String, Option<Versi
                     } else {
                         (
                             Page::WelcomeMaintain {
-                                heading: "這個版本已經裝好了".to_owned(),
+                                heading: headings::SAME_INSTALLED_HEADING.to_owned(),
                                 body: format!(
                                     "這台電腦已經安裝善解輸入法 {}。\r\n你可以修復缺失或損毀的檔案，或從這台電腦解除安裝。",
                                     cfg.bundled_version.display()
@@ -534,24 +548,24 @@ impl StartOp {
 fn page_texts(page: &Page, bundled_ver: &str) -> (String, String) {
     match page {
         Page::WelcomeInstall { .. } => (
-            format!("善解輸入法 {bundled_ver}"),
+            headings::welcome_install_heading(bundled_ver),
             "開源的 Windows 注音輸入法，將安裝給這台電腦的所有使用者。".to_owned(),
         ),
         Page::WelcomeUpgrade { installed_ver, .. } => (
-            format!("更新善解輸入法 {bundled_ver}"),
+            headings::welcome_upgrade_heading(bundled_ver),
             format!("目前已安裝版本 {installed_ver}。\r\n更新過程會保留原有的設定與選字記憶。"),
         ),
         Page::WelcomeMaintain { heading, body, .. } => (heading.clone(), body.clone()),
         Page::NewerInstalled { installed_ver } => (
-            "已經裝了更新的版本".to_owned(),
+            headings::NEWER_INSTALLED_HEADING.to_owned(),
             format!("這台電腦目前已安裝善解輸入法 {installed_ver}，較這個安裝程式（{bundled_ver}）更新。\r\n不支援降級安裝；如需改回舊版，請先解除安裝現有版本。"),
         ),
         Page::NotInstalledNotice => (
-            "善解輸入法".to_owned(),
+            headings::NOT_INSTALLED_HEADING.to_owned(),
             "這台電腦目前沒有安裝善解輸入法。".to_owned(),
         ),
         Page::UninstallConfirm { .. } => (
-            "解除安裝善解輸入法".to_owned(),
+            headings::UNINSTALL_CONFIRM_HEADING.to_owned(),
             "將從這台電腦移除善解輸入法與輸入法登錄項目。請選擇要保留的個人資料：".to_owned(),
         ),
         Page::Progress { op, is_rollback, cancel_pending, .. } => (
@@ -1992,7 +2006,7 @@ fn handle_dpi_changed(hwnd: HWND, new_dpi: u32) {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.dpi = dpi;
             st.fonts.destroy();
-            st.fonts = Fonts::create(dpi);
+            st.fonts = Fonts::create(dpi, st.title_face, st.title_outline_only);
             st.destroy_header_icon();
             // SAFETY: reloads DPI-scaled app icon owned by `UiState`.
             st.header_icon = unsafe { load_header_icon(st.hinst, dpi) };
@@ -2177,7 +2191,13 @@ pub fn run(cfg: UiConfig) -> i32 {
         let y = ((sy - wh) / 2).max(0);
         SetWindowPos(hwnd, std::ptr::null_mut(), x, y, ww, wh, SWP_NOZORDER);
 
-        let fonts = Fonts::create(dpi);
+        let embedded_title_font = EmbeddedTitleFont::load();
+        let (title_face, title_outline_only) = if embedded_title_font.is_some() {
+            (TITLE_FONT_FACE, true)
+        } else {
+            (TITLE_FONT_FALLBACK_FACE, false)
+        };
+        let fonts = Fonts::create(dpi, title_face, title_outline_only);
         let brushes = Brushes::create(&pal);
         let header_icon = load_header_icon(hinst, dpi);
 
@@ -2189,6 +2209,9 @@ pub fn run(cfg: UiConfig) -> i32 {
                 dpi,
                 palette: pal,
                 fonts,
+                embedded_title_font,
+                title_face,
+                title_outline_only,
                 brushes,
                 header_icon,
                 page: initial_page,
@@ -2233,22 +2256,24 @@ pub fn run(cfg: UiConfig) -> i32 {
             DispatchMessageW(&msg);
         }
 
-        // Wait for any worker thread (if still finishing) and release GDI/icon objects cleanly.
+        // Wait for any worker thread (if still finishing) and release GDI/icon objects cleanly
+        // before removing the process-private embedded font resource.
         let leftover = UI.with(|cell| {
             cell.borrow_mut().take().map(|mut st| {
                 st.fonts.destroy();
                 st.brushes.destroy();
                 st.destroy_header_icon();
-                (st.hwnd, st.worker)
+                (st.hwnd, st.worker, st.embedded_title_font)
             })
         });
-        if let Some((live_hwnd, worker)) = leftover {
+        if let Some((live_hwnd, worker, embedded_title_font)) = leftover {
             if !live_hwnd.is_null() && IsWindow(live_hwnd) != 0 {
                 DestroyWindow(live_hwnd);
             }
             if let Some(w) = worker {
                 let _ = w.join();
             }
+            drop(embedded_title_font);
         }
         0
     }
