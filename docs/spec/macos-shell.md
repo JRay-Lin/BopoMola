@@ -16,6 +16,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 | `ShanjieKit` | library | 按鍵翻譯、輸出套用、組字擁有者、設定判斷、候選資料、候選窗的純函式與格子、設定視窗的 view model、自測。透過 `TextClient`、`CandidatePanel` 等協定和 IMK、AppKit 視窗隔開；測試一律經由真正的 C 核心，不注入假引擎 |
 | `Shanjie` | executable | `IMKInputController` 子類別、`main.swift`、`NSPanel` 候選窗、設定視窗的 SwiftUI 畫面、UserDefaults 版的各個 store、Sparkle 的接線。Swift 5 語言模式（IMK 標頭沒有 actor 標註，`IMKInputController` 的 override 不能是 main actor isolated，每個回呼用 `MainActor.assumeIsolated` 在執行期檢查主執行緒） |
 | `ShanjieInstall` | library | 輸入來源的註冊（連結 Carbon），給 `shanjie install` 與安裝程式共用；`ShanjieKit` 不碰 TIS |
+| `ShanjieEnable` | executable | 啟用小指令，打包成 `Contents/Helpers/善解輸入法`，只依賴 `ShanjieInstall`（`docs/spec/install-and-update.md` §6.3） |
 | `ShanjieInstaller`、`UpdateHost`、`ShanjieUpdater` | executable／library | 安裝程式與獨立更新程式，見 `docs/spec/install-and-update.md` |
 | `ShanjieKitTests`、`ShanjieInstallTests`、`UpdateHostTests` | test | XCTest |
 
