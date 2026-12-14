@@ -578,9 +578,10 @@ jobs:
           lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
 
           DL_START = re.compile(r"^ {0,3}(?:\*\*下載哪一個檔\*\*|#{1,6}\s+下載哪一個檔)\s*$")
-          DL_END = re.compile(r"^(?:- | {0,3}#{1,6}\s+)")
+          DL_END = re.compile(r"^ {0,3}(?:[-+*]\s+|\d+[.)]\s+|#{1,6}\s+)")
+          LIST_ITEM = re.compile(r"^( {0,3})((?:[-+*]|\d+[.)]))( +|$)")
           FENCE_OPEN = re.compile(r"^( {0,3})(`{3,}|~{3,})")
-          FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+          FENCE_CLOSE = re.compile(r"^( *)(`{3,}|~{3,})\s*$")
           CONTAINER_PREFIX = re.compile(r"^\s*(?:(?:[-+*]|\d+[.)])\s+|>\s*)*")
           TABLE_SEP = re.compile(
               r"^\s*(?:"
@@ -596,29 +597,48 @@ jobs:
               re.I,
           )
 
-          def fence_step(line, active):
+          def fence_step(line, active, list_stack):
+              lead = len(line) - len(line.lstrip(" "))
+              nonblank = line.strip() != ""
               if active is not None:
-                  ch, n, indent = active
-                  mc = FENCE_CLOSE.match(line)
-                  if mc and mc.group(1)[0] == ch and len(mc.group(1)) >= n:
-                      return None, True
-                  if indent > 0 and line.strip() != "" and (len(line) - len(line.lstrip(" "))) < indent:
+                  ch, n, container_indent = active
+                  if container_indent > 0 and nonblank and lead < container_indent:
                       active = None
                   else:
-                      return active, False
-              mo = FENCE_OPEN.match(line)
+                      mc = FENCE_CLOSE.match(line)
+                      if mc and len(mc.group(1)) <= container_indent + 3 and mc.group(2)[0] == ch and len(mc.group(2)) >= n:
+                          return None, True, list_stack
+                      return active, False, list_stack
+              if nonblank:
+                  while list_stack and lead < list_stack[-1]:
+                      list_stack.pop()
+              base = list_stack[-1] if list_stack else 0
+              body = line[base:] if line.startswith(" " * base) else line
+              if line.startswith(" " * base):
+                  while True:
+                      ml = LIST_ITEM.match(body)
+                      if not ml:
+                          break
+                      sp = ml.group(3)
+                      pad = 1 if (sp == "" or len(sp) >= 5) else len(sp)
+                      step = len(ml.group(1)) + len(ml.group(2)) + pad
+                      base += step
+                      list_stack.append(base)
+                      body = body[step:]
+              mo = FENCE_OPEN.match(body)
               if not mo:
-                  return None, False
+                  return None, False, list_stack
               tok = mo.group(2)
-              rest = line[mo.end():]
+              rest = body[mo.end():]
               if tok[0] == "`" and "`" in rest:
-                  return None, False
-              return (tok[0], len(tok), len(mo.group(1))), True
+                  return None, False, list_stack
+              cur_indent = list_stack[-1] if list_stack else 0
+              return (tok[0], len(tok), cur_indent), True, list_stack
 
           dl_starts = []
-          active = None
+          active, list_stack = None, []
           for i, line in enumerate(lines):
-              active, toggled = fence_step(line, active)
+              active, toggled, list_stack = fence_step(line, active, list_stack)
               if active is None and not toggled and DL_START.match(line):
                   dl_starts.append(i)
           if len(dl_starts) > 1:
@@ -627,9 +647,9 @@ jobs:
           if dl_starts:
               start = dl_starts[0]
               end = None
-              active = None
+              active, list_stack = None, []
               for i in range(start + 1, len(lines)):
-                  active, toggled = fence_step(lines[i], active)
+                  active, toggled, list_stack = fence_step(lines[i], active, list_stack)
                   if active is None and not toggled and DL_END.match(lines[i]):
                       end = i
                       break
@@ -645,9 +665,9 @@ jobs:
           else:
               out_lines = list(lines)
 
-          active = None
+          active, list_stack = None, []
           for lineno, line in enumerate(out_lines, 1):
-              active, toggled = fence_step(line, active)
+              active, toggled, list_stack = fence_step(line, active, list_stack)
               if active is not None or toggled:
                   continue
               if GH_ALERT.match(line):

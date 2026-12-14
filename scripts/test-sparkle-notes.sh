@@ -147,6 +147,38 @@ python3 -I -c 'import sys; open(sys.argv[1], "wb").write("\ufeff**下載哪一�
 run_accept "bom-dl" "$T/bom-dl.md"
 [ "$(cat "$OUT")" = "- 帶 BOM" ] || fail "bom-dl unexpected output: $(cat "$OUT")"
 
+# Download section followed by `*`, `+`, ordered list, or indented top-level list stops at the list item (never drops it).
+for spec in '* 修正輸入' '+ 新增項目' '1. 有序條列' '  - 縮排條列'; do
+  cat > "$T/dl-list.md" <<EOF
+發佈 9.9.9。
+
+**下載哪一個檔**
+
+| 系統 | 檔名 |
+|---|---|
+| macOS | \`a.zip\` |
+
+$spec
+
+## 其他資訊
+EOF
+  run_accept "dl-end ($spec)" "$T/dl-list.md"
+  grep -Fqx "$spec" "$OUT" || fail "dl-end ($spec): list item was dropped"
+  grep -Fqx '## 其他資訊' "$OUT" || fail "dl-end ($spec): trailing heading missing"
+done
+
+# Top-level 2-space-indented fenced code block containing column-0 pipes stays a code block (accepted).
+cat > "$T/top-indented-fence-ok.md" <<'EOF'
+發佈 9.9.9。
+
+  ~~~text
+| A | B |
+|---|---|
+  ~~~
+EOF
+run_accept "top-level indented fence with unindented pipes" "$T/top-indented-fence-ok.md"
+grep -Fq '|---|---|' "$OUT" || fail "top-indented-fence-ok: code block body missing"
+
 # 5. Synthetic refused cases (must fail closed with no output left behind).
 cat > "$T/table-outside.md" <<'EOF'
 發佈 9.9.9。
@@ -242,6 +274,100 @@ cat > "$T/table-after-list-fence-dedent.md" <<'EOF'
 | 1 | 2 |
 EOF
 run_refuse "table after unclosed list-indented fence exited by dedent" "$T/table-after-list-fence-dedent.md"
+
+cat > "$T/table-after-top-indented-fence.md" <<'EOF'
+發佈 9.9.9。
+
+  ```text
+foo
+  ```
+
+  | A | B |
+  |---|---|
+  | 1 | 2 |
+EOF
+run_refuse "table after top-level indented fence with column-0 body" "$T/table-after-top-indented-fence.md"
+
+cat > "$T/table-after-inline-list-fence.md" <<'EOF'
+發佈 9.9.9。
+
+- ```text
+  code
+  ```
+
+  | A | B |
+  |---|---|
+  | 1 | 2 |
+EOF
+run_refuse "table after inline list fence" "$T/table-after-inline-list-fence.md"
+
+cat > "$T/table-after-fence-inner-backticks.md" <<'EOF'
+發佈 9.9.9。
+
+```
+    ```
+```
+
+| A | B |
+|---|---|
+| 1 | 2 |
+EOF
+run_refuse "table after top-level fence containing 4-space-indented backticks" "$T/table-after-fence-inner-backticks.md"
+
+cat > "$T/table-after-nested-dedent-closed4.md" <<'EOF'
+發佈 9.9.9。
+
+- item
+  - nested
+  ```text
+  code
+    ```
+
+| A | B |
+|---|---|
+| 1 | 2 |
+EOF
+run_refuse "table after nested-list partial-dedent fence closed at 4 spaces" "$T/table-after-nested-dedent-closed4.md"
+
+cat > "$T/table-after-nested-dedent-unclosed.md" <<'EOF'
+發佈 9.9.9。
+
+- item
+  - nested
+  ```text
+  code
+
+| A | B |
+|---|---|
+| 1 | 2 |
+EOF
+run_refuse "table after nested-list partial-dedent unclosed fence" "$T/table-after-nested-dedent-unclosed.md"
+
+cat > "$T/table-after-empty-list-item-fence.md" <<'EOF'
+發佈 9.9.9。
+
+-
+  ```text
+  code
+
+| A | B |
+|---|---|
+| 1 | 2 |
+EOF
+run_refuse "table after empty list item fence" "$T/table-after-empty-list-item-fence.md"
+
+cat > "$T/table-after-5space-list-item-fence.md" <<'EOF'
+發佈 9.9.9。
+
+-     foo
+  ```text
+  code
+
+| A | B |
+|---|---|
+| 1 | 2 |
+EOF
+run_refuse "table after 5-space-after-marker list item fence" "$T/table-after-5space-list-item-fence.md"
 
 cat > "$T/inline-backticks-then-table.md" <<'EOF'
 發佈 9.9.9：```inline``` 不是程式碼區塊。
