@@ -89,12 +89,13 @@ pub struct ShanjiePredJob {
 pub struct ShanjieShared(Shared);
 
 // Send and Sync from the field types (an `Arc` of the model and tables, a path), never from an `unsafe impl` on
-// `ShanjieShared` or `Engine`. Beneath them, `core/src/mmap.rs` holds two Unix-only `unsafe impl Send + Sync`
-// primitives (Windows uses safe owned types): `mmap::Mapped` (persistent read-only map of `tinylm.sjtl`,
-// docs/spec/c-abi.md §5.4) and `mmap::AnonBuf<T>` (exclusively owned private `MAP_PRIVATE | MAP_ANON` slice,
-// unmapped on `Drop`, backing Unix `TinyLm::Scratch`, `BlockCache` shard buffers, and `PagedF64`/`PagedU32` tables).
-// The 8 block-cached lexicon/model/index assets (`BlockFile`) share O(1) open fds safely via `Arc<File>`, and the
-// small model's purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
+// `ShanjieShared` or `Engine`. Beneath `ShanjieShared`, `core/src/mmap.rs` holds two `unsafe impl Send + Sync`
+// primitives: `mmap::Mapped` (cross-platform: Unix `mmap` and Windows `MapViewOfFile`, persistent read-only map of
+// `tinylm.sjtl`, docs/spec/c-abi.md §5.4) and `mmap::AnonBuf<T>` (Unix-only `#[cfg(unix)]` exclusively owned
+// `MAP_PRIVATE | MAP_ANON` slice unmapped on `Drop`; non-Unix/Windows uses safe owned `Box<[T]>`, backing Unix
+// `TinyLm::Scratch`, `BlockCache` shard buffers, and `PagedF64`/`PagedU32` tables). The 8 block-cached
+// lexicon/model/index assets (`BlockFile`) share O(1) open fds safely via `Arc<File>`, and the small model's
+// purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
