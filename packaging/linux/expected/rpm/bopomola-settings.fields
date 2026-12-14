@@ -1,0 +1,13 @@
+requires: bopomola-engine = @EVR@
+requires: libadwaita-1.so.0
+requires: libc.so.6
+requires: libgcc_s.so.1
+requires: libgio-2.0.so.0
+requires: libglib-2.0.so.0
+requires: libgobject-2.0.so.0
+requires: libgtk-4.so.1
+provides: application()
+provides: application(dev.bopomola.Settings.desktop)
+provides: application(ibus-setup-bopomola.desktop)
+provides: bopomola-settings = @EVR@
+provides: bopomola-settings(@ARCH@) = @EVR@

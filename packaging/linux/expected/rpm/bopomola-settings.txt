@@ -1,0 +1,8 @@
+# Every path of bopomola-settings-*.rpm as `rpm -qpl` lists it (LINUX-C9a2 §3.3); " elf" marks ELF executables.
+/usr/libexec/bopomola
+/usr/libexec/bopomola/bopomola-settings elf
+/usr/share/applications/dev.bopomola.Settings.desktop
+/usr/share/applications/ibus-setup-bopomola.desktop
+/usr/share/licenses/bopomola-settings
+/usr/share/licenses/bopomola-settings/LICENSE
+/usr/share/licenses/bopomola-settings/vendored-crates.txt

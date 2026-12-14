@@ -70,6 +70,14 @@ final class DefaultsPredictionStore: PredictionStore {
     }
 }
 
+@MainActor
+final class DefaultsSimplifiedOutputStore: SimplifiedOutputStore {
+    var simplifiedOutput: Bool? {
+        get { UserDefaults.standard.object(forKey: "simplifiedOutput") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "simplifiedOutput") }
+    }
+}
+
 /// The diagnostic preferences of the prediction row's background mode (docs/spec/macos-shell.md §14.1, §14.4), not in the settings window; `defaults write` only.
 /// `predictionAsync`: absent means on, read when an engine is built. `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
 @MainActor
@@ -156,6 +164,11 @@ final class DefaultsHalfPunctStore: HalfPunctStore {
     var ctrlPunct: Bool? {
         get { UserDefaults.standard.object(forKey: "ctrlPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "ctrlPunct") }
+    }
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
+    var spaceBehavior: String? {
+        get { UserDefaults.standard.string(forKey: "spaceBehavior") }
+        set { UserDefaults.standard.set(newValue, forKey: "spaceBehavior") }
     }
     var halfPunct: Bool? {
         get { UserDefaults.standard.object(forKey: "halfPunct") as? Bool }
@@ -437,7 +450,8 @@ func runServer() -> Never {
         halfPunctStore: DefaultsHalfPunctStore(),
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
-        shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) })
+        shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
+        simplifiedOutputStore: DefaultsSimplifiedOutputStore())
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

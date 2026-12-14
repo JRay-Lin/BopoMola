@@ -32,21 +32,27 @@ class OtherPacks(unittest.TestCase):
 
     def test_the_groups_per_pack(self):
         with tempfile.TemporaryDirectory() as d:
-            pack_dir(d, acg=["動"], quotes=["台"], it=["資"], meme=["迷"], beauty=["妝"], medical=["醫"], legal=["法"])
+            pack_dir(d, acg=["動"], quotes=["台"], it=["資"], meme=["迷"], beauty=["妝"], medical=["醫"], legal=["法"], astro=["星"])
             self.assertEqual(REAL_PACK_WORDS(d, "meme"), {"動", "台", "資", "妝"})
             self.assertEqual(REAL_PACK_WORDS(d, "beauty"), {"動", "台", "資", "迷"})
             self.assertEqual(REAL_PACK_WORDS(d, "medical"), {"動", "台", "資", "迷", "妝"})
             self.assertEqual(REAL_PACK_WORDS(d, "legal"), {"動", "台", "資", "迷", "妝", "醫"})
+            self.assertEqual(REAL_PACK_WORDS(d, "astro"), {"動", "台", "資", "迷", "妝", "醫", "法"})
 
     def test_medical_output_does_not_depend_on_legal_add_tsv_and_a_missing_group_member_stops_the_domain_packs(self):
         with tempfile.TemporaryDirectory() as d:
             pack_dir(d, acg=["動"], quotes=["台"], it=["資"], meme=["迷"], beauty=["妝"])
             without = REAL_PACK_WORDS(d, "medical")
-            pack_dir(d, legal=["法"])
+            pack_dir(d, legal=["法"], astro=["星"])
             self.assertEqual(REAL_PACK_WORDS(d, "medical"), without)
             with self.assertRaises(SystemExit) as e:
                 REAL_PACK_WORDS(d, "legal")                       # medical-add.tsv is not there
             self.assertIn("medical-add.tsv", str(e.exception))
+            pack_dir(d, medical=["醫"])
+            os.remove(os.path.join(d, "legal-add.tsv"))
+            with self.assertRaises(SystemExit) as e:
+                REAL_PACK_WORDS(d, "astro")                       # legal-add.tsv is not there
+            self.assertIn("legal-add.tsv", str(e.exception))
             self.assertEqual(REAL_PACK_WORDS(d, "beauty"), {"動", "台", "資", "迷"})      # the older packs still skip a missing member
 
 
@@ -61,7 +67,7 @@ class ByteIdentical(unittest.TestCase):
             outs = []
             for extra in (False, True):
                 if extra:
-                    pack_dir(pipeline.packs, medical=["同音少", "只聊天對", "有人氣", "我就爛"], legal=["同音多", "已打對", "甘我屁事"])
+                    pack_dir(pipeline.packs, medical=["同音少", "只聊天對", "有人氣", "我就爛"], legal=["同音多", "已打對", "甘我屁事"], astro=["同音少", "已打對"])
                 pipeline.out = os.path.join(d, f"out{extra}")
                 out = pipeline.build_once()
                 outs.append({n: get(os.path.join(out, n)) for n in sorted(os.listdir(out))})
@@ -1125,6 +1131,159 @@ class DomainPipeline(unittest.TestCase):
         self.assertNotIn("心超", get(os.path.join(self.out, "legal-boost.tsv")))
         self.assertNotIn("examples.txt", os.listdir(self.work))
         self.assertEqual(json.loads(get(os.path.join(self.out, "legal.json")))["classes"], {"法規名稱與簡稱": 1, "術語": 1, "程序用語": 1, "口語": 1})
+
+    def test_astro_pipeline_skips_medical_and_legal_boosts_exempts_only_true_pins_and_records_protect_sentences(self):
+        t = self.tmp.name
+        med_r = " ".join(M.fake_readings(["心超"])["心超"][0])
+        leg_r = " ".join(M.fake_readings(["法詞"])["法詞"][0])
+        ast_r = " ".join(M.fake_readings(["紫炁"])["紫炁"][0])
+        put(os.path.join(self.packs, "medical-boost.tsv"), f"心超\t{med_r}\tbase\tx\n")
+        put(os.path.join(self.packs, "legal-boost.tsv"), f"法詞\t{leg_r}\tbase\tx\n")
+        put(self.cand, "星盤\tforum\n塔羅\twiki\n解盤\tforum\n心超\tforum\n法詞\tforum\n紫炁\tforum\n他包一般\tforum\n")
+        put(os.path.join(t, "astro-classes.tsv"), "星盤\t西洋占星\n塔羅\t塔羅占卜\n解盤\t口語\n心超\t口語\n法詞\t口語\n他包一般\t口語\n")
+        # 共詞 is a manual pin overlapping other packs (exempt under allow_pin_dup);
+        # 他包候選 is a manual cand overlapping other packs (NOT exempt under allow_pin_dup);
+        # 候選異體 is a non-overlapping manual cand (kept in astro-add.tsv, excluded from words-all.txt).
+        put(self.manual, "紫炁\t東方術數\t備註\tpin\n共詞\t東方術數\t備註\tpin\n他包候選\t塔羅占卜\t備註\tcand\n候選異體\t塔羅占卜\t備註\tcand\n")
+        sents = os.path.join(t, "sentences.txt")
+        put(sents, "# comment\n|星盤很好|\tㄒㄧㄥ ㄆㄢˊ ㄏㄣˇ ㄏㄠˇ\n")
+        self.BASE = {"心超": frozenset({med_r}), "法詞": frozenset({leg_r}), "紫炁": frozenset({ast_r}), "紫氣": frozenset({ast_r})}
+        self.OFF = {
+            ("chat", "星盤"): "新盤", ("chat", "塔羅"): "踏落", ("chat", "解盤"): "解判",
+            ("chat", "紫炁"): "紫氣", ("chat", "共詞"): "拼共", ("chat", "候選異體"): "拼異",
+            ("chat", "心超"): "新鈔", ("chat", "法詞"): "發詞",
+        }
+        c2dom = {"新盤": (0, 0), "踏落": (0, 0), "解判": (0, 0), "紫氣": (0, 0), "拼共": (0, 0), "拼異": (0, 0), "新鈔": (0, 0), "發詞": (0, 0)}
+        seen_prober = []
+
+        def fake_prober(tag, sentences_path=None):
+            seen_prober.append((tag, sentences_path))
+            return lambda add_t, boost_t, pool: {(" ".join(M.fake_readings(["星盤"])["星盤"][0]), "星盤"): "auto-rerank; chat/standard: X=新盤"}
+
+        with mock.patch.object(T, "pack_words", lambda tag=None: frozenset({"共詞", "他包候選", "他包一般"})), \
+             mock.patch.object(T, "domain_rerank_prober", fake_prober):
+            # Missing --protect-sentences file is refused before running stage 1/3.
+            with self.assertRaises(SystemExit) as e:
+                self.run_main(*self.args(tag="astro"), "--emit-candidates", "--protect-sentences", os.path.join(t, "missing.txt"))
+            self.assertIn("--protect-sentences", str(e.exception))
+            self.stages(tag="astro", classes=os.path.join(t, "astro-classes.tsv"),
+                        wiki={"塔羅": 80}, wiki2={"踏落": 5},
+                        call={"星盤": (12, 4), "解盤": (12, 4), "他包一般": (20, 5), "心超": (12, 4), "法詞": (12, 4)},
+                        cdom={"星盤": (6, 3), "解盤": (6, 3), "他包一般": (10, 3), "心超": (6, 3), "法詞": (6, 3)},
+                        c2dom=c2dom)
+            self.final("--protect-sentences", sents)
+        self.assertEqual(seen_prober[-1], ("astro", sents))
+        add_words = {l.split("\t")[1] for l in get(os.path.join(self.out, "astro-add.tsv")).splitlines()}
+        self.assertEqual(add_words, {"星盤", "塔羅", "解盤", "共詞", "候選異體"})
+        boost_txt = get(os.path.join(self.out, "astro-boost.tsv"))
+        self.assertIn("紫炁", boost_txt)
+        self.assertNotIn("心超", boost_txt)                         # skipped via medical-boost.tsv
+        self.assertNotIn("法詞", boost_txt)                         # skipped via legal-boost.tsv
+        words_all = {l.split("|")[1] for l in get(os.path.join(self.work, "words-all.txt")).splitlines()}
+        self.assertNotIn("候選異體", words_all)                      # cand words excluded from words-all.txt
+        self.assertEqual(words_all, {"星盤", "塔羅", "解盤", "共詞", "紫炁"})
+        m = json.loads(get(os.path.join(self.out, "astro.json")))
+        self.assertEqual((m["stages"]["below_threshold"], m["stages"]["dropped_boost_listed"]), (0, 2))
+        self.assertEqual((m["stages"]["dedupe_packs"], m["stages"]["pin_pack_dup"]), (2, 1))
+        self.assertEqual(m["protect_sentences"], {"file": "sentences.txt", "sha256": B.sha256_file(sents), "rows": 1})
+        self.assertEqual((m["protect_rows"], m["protect_pin_rows"], m["protect_auto_rows"]), (3, 2, 1))
+
+
+class AstroPack(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §12: DOMAIN['astro'], allow_pin_dup (PACK-DUP), auto_protect (including base_over n-gram winners)."""
+
+    def test_allow_pin_dup_only_exempts_manual_pins_from_other_packs(self):
+        cands = {"共詞": {"manual"}, "他包": {"wiki"}}
+        packwords = frozenset({"共詞", "他包"})
+        new, _, _, _, st, _, _ = T.prepare_domain(
+            "astro", cands, {"共詞": (0, 0), "他包": (20, 5)}, {"共詞": (0, 0), "他包": (10, 3)}, {},
+            {}, frozenset(), packwords, frozenset({"共詞"}),
+            readings=lambda ws: {w: ["ㄍㄨㄥˋ", "ㄘˊ"] for w in ws},
+            pin_dup_ok=frozenset({"共詞"}),
+        )
+        self.assertEqual(sorted(new), ["共詞"])
+        self.assertEqual((st["dedupe_packs"], st["pin_pack_dup"]), (1, 1))
+        # medical has allow_pin_dup unset: even a pin in packwords is deduped.
+        new_m, _, _, _, st_m, _, _ = T.prepare_domain(
+            "medical", cands, {}, {}, {}, {}, frozenset(), packwords, frozenset({"共詞"}),
+            readings=lambda ws: {w: ["ㄍㄨㄥˋ", "ㄘˊ"] for w in ws},
+            pin_dup_ok=frozenset({"共詞"}),
+        )
+        self.assertEqual(new_m, {})
+        self.assertEqual(st_m["dedupe_packs"], 2)
+        self.assertNotIn("pin_pack_dup", st_m)
+
+    def test_auto_protect_includes_base_over_ngram_winners_and_dedupes_with_pins(self):
+        # 化權 is already in base_over AND already wins n-gram in both chat and formal (x == w and f == w),
+        # so it is absent from BOTH astro-add.tsv (order) and astro-boost.tsv (boost), yet must enter protect_pool
+        # and astro-protect.tsv when rerank_probe reports TinyLM alters it.
+        cands = {"紫炁": {"manual"}, "化權": {"wiki"}, "星盤": {"wiki"}, "塔羅": {"wiki"}, "解盤": {"wiki"}}
+        call = {"化權": (20, 5), "星盤": (20, 5), "塔羅": (20, 5), "解盤": (20, 5)}
+        cdom = {"化權": (10, 3), "星盤": (10, 3), "塔羅": (10, 3), "解盤": (10, 3)}
+        base_over = {"化權": frozenset({"ㄏㄨㄚˋ ㄑㄩㄢˊ"})}
+        x_table = [
+            ("星盤", "ㄒㄧㄥ ㄆㄢˊ", "新盤", "新盤"),
+            ("塔羅", "ㄊㄚˇ ㄌㄨㄛˊ", "踏落", "踏落"),
+            ("紫炁", "ㄗˇ ㄑㄧˋ", "紫氣", "紫氣"),
+            ("解盤", "ㄐㄧㄝˇ ㄆㄢˊ", "解判", "解判"),
+            ("化權", "ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權", "化權"),
+        ]
+        c2dom = {"新盤": (0, 0), "踏落": (0, 0), "紫氣": (0, 0), "解判": (0, 0), "化權": (10, 3)}
+        classes = {"紫炁": "東方術數", "化權": "東方術數", "星盤": "西洋占星", "塔羅": "塔羅占卜", "解盤": "口語"}
+        rd_map = {"紫炁": ["ㄗˇ", "ㄑㄧˋ"], "星盤": ["ㄒㄧㄥ", "ㄆㄢˊ"], "塔羅": ["ㄊㄚˇ", "ㄌㄨㄛˊ"], "解盤": ["ㄐㄧㄝˇ", "ㄆㄢˊ"]}
+        seen_pools = []
+
+        def fake_probe(add_text, boost_t, protect_pool):
+            seen_pools.append(frozenset(protect_pool))
+            # Both 紫炁 (already a pin) and 化權 (base_over n-gram winner) and 星盤 (general pack word) altered by rerank:
+            return {
+                ("ㄗˇ ㄑㄧˋ", "紫炁"): "auto-rerank; chat/standard: X=紫氣",
+                ("ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權"): "auto-rerank-ctx; chat/standard: X=化全",
+                ("ㄒㄧㄥ ㄆㄢˊ", "星盤"): "auto-rerank; formal/standard: X=新盤",
+            }
+
+        def fake_decode(pairs, prof, d=None):
+            return [w if d else {"星盤": "新盤", "塔羅": "踏落", "紫炁": "紫氣", "解盤": "解判"}.get(w, w) for w, _ in pairs]
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(T, "reading_tables", lambda: (frozenset(), {})):
+            col_tsv = os.path.join(td, "no-collisions.tsv")
+            files, manifest, col, *_ = T.build_domain(
+                "astro", cands, call, cdom, {}, x_table, c2dom, fake_decode, base_over, frozenset(), frozenset(), classes,
+                readings=lambda ws: {w: (rd_map[w], False) for w in ws}, collisions_tsv=col_tsv, sc={2: -4.0},
+                pins=frozenset({"紫炁"}), rerank_probe=fake_probe,
+            )
+            self.assertEqual(col, {})
+            self.assertIn(("ㄏㄨㄚˋ ㄑㄩㄢˊ", "化權"), seen_pools[0])
+            self.assertNotIn("化權", files["astro-add.tsv"])
+            self.assertNotIn("化權", files["astro-boost.tsv"])
+            prot_lines = [l for l in files["astro-protect.tsv"].splitlines() if l and not l.startswith("#")]
+            self.assertEqual(len(prot_lines), 3)
+            # Pin note takes precedence over auto-rerank note for 紫炁 (no duplicate row)
+            self.assertIn("紫炁\tㄗˇ ㄑㄧˋ\tpin; X=紫氣", prot_lines)
+            self.assertIn("化權\tㄏㄨㄚˋ ㄑㄩㄢˊ\tauto-rerank-ctx; chat/standard: X=化全", prot_lines)
+            self.assertIn("星盤\tㄒㄧㄥ ㄆㄢˊ\tauto-rerank; formal/standard: X=新盤", prot_lines)
+            self.assertEqual((manifest["protect_rows"], manifest["protect_pin_rows"], manifest["protect_auto_rows"]), (3, 1, 2))
+            # Determinism: identical call produces byte-identical astro-protect.tsv
+            files2, *_ = T.build_domain(
+                "astro", cands, call, cdom, {}, x_table, c2dom, fake_decode, base_over, frozenset(), frozenset(), classes,
+                readings=lambda ws: {w: (rd_map[w], False) for w in ws}, collisions_tsv=col_tsv, sc={2: -4.0},
+                pins=frozenset({"紫炁"}), rerank_probe=fake_probe,
+            )
+            self.assertEqual(files, files2)
+
+    def test_astro_refuses_legal_names_and_non_auto_protect_packs_refuse_protect_sentences(self):
+        with tempfile.TemporaryDirectory() as d:
+            cand = os.path.join(d, "c.tsv")
+            put(cand, "星盤\twiki\n")
+            with self.assertRaises(SystemExit) as e:
+                with mock.patch.object(sys, "argv", ["p", "--pack", "astro", "--cand", cand, "--legal-names", cand, "--emit-candidates", "--work", d]):
+                    T.main()
+            self.assertIn("--legal-names", str(e.exception))
+            for tag in ("medical", "legal", "meme", "beauty"):
+                with self.assertRaises(SystemExit) as e:
+                    with mock.patch.object(sys, "argv", ["p", "--pack", tag, "--cand", cand, "--protect-sentences", cand, "--emit-candidates", "--work", d]):
+                        T.main()
+                self.assertIn("--protect-sentences", str(e.exception))
 
 
 if __name__ == "__main__":

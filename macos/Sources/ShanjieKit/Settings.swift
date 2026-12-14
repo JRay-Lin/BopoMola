@@ -82,6 +82,7 @@ public final class SettingsModel: ObservableObject {
 
     @Published public private(set) var layout = InputMode.standard
     @Published public private(set) var prediction = true
+    @Published public private(set) var simplifiedOutput = false
     /// 在瀏覽器裡，第一個字不顯示預測 (docs/spec/prediction.md §9.4), greyed while the prediction row is off or in Flypy/Pinyin.
     @Published public private(set) var browserFirstSyllable = false
     @Published public private(set) var browserFirstSyllableEnabled = true
@@ -172,6 +173,18 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var ctrlPunct = false
     public static let ctrlPunctTitle = "用 Ctrl 打全形標點"
     public static let ctrlPunctNote = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同 Windows 版微軟注音按鍵習慣）。開啟後，中文狀態下這些組合鍵不再交給 App，例如終端機的 Ctrl+[ 不再當 Esc。"
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4); greyed in Double Pinyin and Hanyu Pinyin, the value kept.
+    @Published public private(set) var spaceBehavior = SpaceBehavior.original
+    @Published public private(set) var spaceBehaviorEnabled = true
+    public static let spaceBehaviorTitle = "空白鍵"
+    public static func spaceBehaviorLabel(_ b: SpaceBehavior) -> String {
+        switch b {
+        case .original: "選字（原有規則）"
+        case .commit: "句尾送出並加空格"
+        case .compose: "插入空格"
+        }
+    }
+    public static let spaceBehaviorNote = "組字中按空白鍵時：「插入空格」在游標處打一個空格，留在組字區可再編輯；「句尾送出並加空格」在句尾把整句送出再加一個空格，在句中則插入空格。兩者都改用 ↓ 選字。注音打到一半時空白鍵仍是一聲，候選窗開著時照舊。雙拼與漢語拼音不適用。"
     /// The grey "資料更新至 …" line under the 動漫與遊戲詞 toggle (docs/spec/lexicon-and-packs.md §4.5): the same text as the menu's, `nil` for no line.
     public var acgDataLine: String? { shell.acgDataDate.map(MenuEntry.Text.acgDataDate) }
     @Published public private(set) var backupExcluded = false
@@ -221,6 +234,7 @@ public final class SettingsModel: ObservableObject {
     func refreshSettings() {
         layout = shell.layout
         prediction = shell.predictionOn
+        simplifiedOutput = shell.simplifiedOutputOn
         browserFirstSyllable = shell.browserFirstSyllableOn
         browserFirstSyllableEnabled = shell.browserFirstSyllableEnabled
         abbreviation = shell.abbreviationOn
@@ -263,6 +277,8 @@ public final class SettingsModel: ObservableObject {
         hasCustomShuangpin = shell.hasCustomShuangpin
         shuangpinCustomName = shell.shuangpinCustomName
         ctrlPunct = shell.ctrlPunctOn
+        spaceBehavior = shell.spaceBehavior
+        spaceBehaviorEnabled = shell.spaceBehaviorEnabled
         glassTint = shell.glassTint
         candidateVertical = shell.candidateVertical
         candidateForward = shell.candidateForward
@@ -306,6 +322,7 @@ public final class SettingsModel: ObservableObject {
     public func setPrediction(_ on: Bool) { shell.applyPrediction(on) }
     public func setAbbreviation(_ on: Bool) { shell.applyAbbreviation(on) }
     public func setSpacing(_ on: Bool) { shell.setSpacing(on) }
+    public func setSimplifiedOutput(_ on: Bool) { shell.setSimplifiedOutput(on) }
     public func setBrowserFirstSyllable(_ on: Bool) { shell.setBrowserFirstSyllable(on) }
     public func setEnglish(_ on: Bool) { shell.applyEnglish(on) }
     public func setEnglishRawPreedit(_ on: Bool) { shell.applyEnglishRawPreedit(on) }
@@ -340,6 +357,7 @@ public final class SettingsModel: ObservableObject {
     }
     public func resetHalfPunctMask() { shell.applyHalfPunctMask(CoreEngine.halfPunctDefaultMask) }
     public func setCtrlPunct(_ on: Bool) { shell.applyCtrlPunct(on) }
+    public func setSpaceBehavior(_ b: SpaceBehavior) { shell.applySpaceBehavior(b) }
     /// In Eten, `=` (bit 22, ㄦ) and `'` (bit 26, ㄘ) are Zhuyin keys; in Flypy and Pinyin, `=` (bit 22) pages candidates. Those checkboxes stay greyed while keeping their bits.
     public func isHalfPunctBitDisabled(_ bit: Int) -> Bool {
         (layout == .eten && (bit == 22 || bit == 26)) || ((layout == .flypy || layout == .pinyin) && bit == 22)

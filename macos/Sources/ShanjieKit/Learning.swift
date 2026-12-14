@@ -52,19 +52,30 @@ enum LeftContext {
 
     /// Steps 2-5: drop the first grapheme of a truncated read, start after the last line break (`Character.isNewline`) or NUL (a
     /// NUL is a break, not deleted: deleting it would join 中\0文 into 中文), keep the last `maxGraphemes` graphemes as they are
-    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left.
-    static func raw(_ text: String, truncated: Bool) -> String? {
+    /// (punctuation, spaces, English and emoji included). `nil` when nothing is left. `trimSpaces` (空白鍵's commit mode only) drops the
+    /// trailing spaces first (docs/spec/learning.md §2.2).
+    static func raw(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
         let line = truncated ? Substring(text.dropFirst()) : Substring(text)
         let start = line.lastIndex { $0.isNewline || $0 == "\0" }.map(line.index(after:)) ?? line.startIndex
-        let kept = line[start...].suffix(maxGraphemes)
+        let kept = (trimSpaces ? trimTrailingSpaces(line[start...]) : line[start...]).suffix(maxGraphemes)
         return kept.isEmpty ? nil : String(kept)
+    }
+
+    /// docs/spec/learning.md §2.2: with 空白鍵 set to commit mode, spaces at the end of the text before the cursor are not context (the space
+    /// each commit adds, or one typed by hand): `你好 ` gives `你好`. Only horizontal whitespace (half-width, U+3000, tab); a line break still
+    /// starts a new line above. The other modes read the text as it is.
+    static func trimTrailingSpaces(_ s: Substring) -> Substring {
+        var s = s
+        while let c = s.last, c.isWhitespace, !c.isNewline { s = s.dropLast() }
+        return s
     }
 
     /// The trailing ≤ 2 consecutive Han characters of `text`, `nil` when there are none; the same
     /// rule and the same ranges as `learn::context_key` in core/src/learn.rs. `truncated` drops the
-    /// first grapheme, which may be half of a surrogate pair or of a cluster.
-    static func han(_ text: String, truncated: Bool) -> String? {
-        let scalars = (truncated ? Substring(text.dropFirst()) : Substring(text)).unicodeScalars
+    /// first grapheme, which may be half of a surrogate pair or of a cluster. `trimSpaces` as in `raw`.
+    static func han(_ text: String, truncated: Bool, trimSpaces: Bool = false) -> String? {
+        let text = truncated ? Substring(text.dropFirst()) : Substring(text)
+        let scalars = (trimSpaces ? trimTrailingSpaces(text) : text).unicodeScalars
         let tail = scalars.reversed().prefix { isHan($0) }.prefix(2)
         return tail.isEmpty ? nil : String(String.UnicodeScalarView(tail.reversed()))
     }
@@ -88,6 +99,7 @@ public struct MenuEntry: Equatable, Sendable {
         case toggleBackup
         case toggleDemote
         case togglePrediction
+        case toggleSimplifiedOutput
         case toggleEnglish
         case toggleAbbreviation
         case toggleRerank
@@ -119,6 +131,7 @@ public struct MenuEntry: Equatable, Sendable {
         public static let pausedApp = "學習已暫停（此 App）"
         public static let demote = "避免把敏感字詞排在前面"
         public static let prediction = "即時預測"
+        public static let simplifiedOutput = "簡體中文輸出"
         /// The browser toggle under 即時預測 in the settings window and the line under it (docs/spec/prediction.md §9.4).
         public static let browserFirstSyllable = "在瀏覽器裡，第一個字不顯示預測"
         public static let browserFirstSyllableNote = "給 Chrome 156 以前（或同代的 Edge、Brave 等 Chromium 瀏覽器）的 Google 文件用：那些版本會把第一個字的預測列擺到視窗左上角。打開後，在這些瀏覽器裡第一個字一律不顯示預測列。Chrome 157 起不需要。"
@@ -325,7 +338,8 @@ extension Session {
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
-        return (terminal ? LeftContext.han(text, truncated: truncated) : LeftContext.raw(text, truncated: truncated), text.last)
+        let trim = shell.spaceBehaviorEnabled && shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2: commit mode in the Zhuyin layouts only
+        return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
     }
 
     /// The menu (docs/spec/macos-shell.md §7 and docs/spec/learning.md §3, §10), in order.
@@ -342,6 +356,7 @@ extension Session {
         items.append(MenuEntry(title: "倚天鍵盤", action: .layout(.eten), checked: layout == .eten))
         items.append(MenuEntry(title: T.layoutShuangpin, action: .layout(.flypy), checked: layout == .flypy))
         items.append(MenuEntry(title: "漢語拼音", action: .layout(.pinyin), checked: layout == .pinyin))
+        items.append(MenuEntry(title: T.simplifiedOutput, action: .toggleSimplifiedOutput, checked: shell.simplifiedOutputOn))
         items.append(MenuEntry(title: T.demote, action: .toggleDemote, checked: shell.demoteOn))
         items.append(MenuEntry(title: T.prediction, action: .togglePrediction, checked: shell.predictionOn))
         // Greyed while the prediction row is off or in Flypy: the units it makes are Zhuyin-only (docs/spec/prediction.md §6).
@@ -393,6 +408,8 @@ extension Session {
             applyDemote(!shell.demoteOn)
         case .togglePrediction:
             applyPrediction(!shell.predictionOn)
+        case .toggleSimplifiedOutput:
+            shell.setSimplifiedOutput(!shell.simplifiedOutputOn)
         case .toggleEnglish:
             applyEnglish(!shell.englishOn)
         case .toggleAbbreviation:

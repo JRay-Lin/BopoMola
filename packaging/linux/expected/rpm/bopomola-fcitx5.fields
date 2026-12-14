@@ -1,0 +1,11 @@
+requires: bopomola-engine = @EVR@
+requires: libFcitx5Config.so.6
+requires: libFcitx5Core.so.7
+requires: libFcitx5Utils.so.2
+requires: libc.so.6
+requires: libgcc_s.so.1
+requires: libm.so.6
+requires: libstdc++.so.6
+recommends: fcitx5
+provides: bopomola-fcitx5 = @EVR@
+provides: bopomola-fcitx5(@ARCH@) = @EVR@

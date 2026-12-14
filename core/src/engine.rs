@@ -20,6 +20,8 @@ pub use auto_english::AutoEvent;
 use crate::english_auto::{AutoTable, Params as AutoParams};
 mod digit_layer;
 mod pinyin_mode;
+mod space_behavior;
+use space_behavior::is_pref_space_unit;
 pub use pinyin_mode::{PINYIN_K, PINYIN_MAX_LETTERS, PINYIN_SENTENCES, PINYIN_WORDS};
 #[cfg(feature = "pred-probe")]
 pub mod pred_probe;
@@ -1264,9 +1266,11 @@ struct Replay {
 type Shadow = (char, u8);
 
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
-/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `classes.sjc`, `kn.sjkn` and the two trigram tables `trigram*.sjt3`
-/// inside it are read-only memory maps), the small model, the colloquial table (its `.sjlm` is a read-only memory map),
-/// the reading table, the digit table and the English follower table, all `Arc`s, plus the data folder. It owns no raw user text,
+/// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
+/// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
+/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`mmap::Mapped`) and
+/// prediction index (`BlockFile` + `BlockCache`), the reading table, the digit table and the English follower table, all `Arc`s, plus the
+/// data folder. It owns no raw user text,
 /// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
 /// tables never change after creation; `TinyLm` holds only internal inference scratch buffers (`Mutex<Option<Scratch>>`,
 /// docs/spec/privacy.md §5.2) and Apple purgeable-slab state.
@@ -1517,6 +1521,13 @@ pub struct Engine {
     /// docs/spec/keys-and-composition.md §4.1.1: under key scheme 0, rule 1m's 11 `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` keys put their full-width
     /// mark in as they do under key scheme 1 (default off; `set_ctrl_punct`). Key scheme 1 always takes them.
     ctrl_punct: bool,
+    /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (0 the rules as they are, 1 commit and a space at the end, 2 a space unit);
+    /// every key scheme, the Zhuyin layouts (`set_space_behavior`).
+    space_behavior: u8,
+    /// docs/spec/keys-and-composition.md §4.1.4: set while the digit layer sends its Space on (the original rules handle that Space).
+    space_hold: bool,
+    /// Set when `put_english` puts an English token in: tells `finish_syllable_then_pref_space` the close made English, even when the cap committed it.
+    space_english: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
@@ -1839,7 +1850,7 @@ pub fn load_lexicon(data_dir: &Path) -> Result<Arc<Lexicon>, EngineError> {
 
 /// Pack bits of `Engine::new_with_packs` and `shanjie_engine_new_packs` (docs/spec/lexicon-and-packs.md §4.1, §4.2; `PACK_QUOTES`:
 /// docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2; `PACK_IT`: docs/spec/lexicon-and-packs.md §4.1; `PACK_MEME`: docs/spec/lexicon-and-packs.md §9;
-/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`: docs/spec/lexicon-and-packs.md §4.1).
+/// `PACK_BEAUTY`: docs/spec/lexicon-and-packs.md §8; `PACK_MEDICAL`, `PACK_LEGAL`, `PACK_ASTRO`: docs/spec/lexicon-and-packs.md §4.1).
 pub const PACK_ACG: u32 = 1;
 pub const PACK_QUOTES: u32 = 2;
 pub const PACK_IT: u32 = 4;
@@ -1847,13 +1858,14 @@ pub const PACK_MEME: u32 = 8;
 pub const PACK_BEAUTY: u32 = 16;
 pub const PACK_MEDICAL: u32 = 32;
 pub const PACK_LEGAL: u32 = 64;
-pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL;
+pub const PACK_ASTRO: u32 = 128;
+pub const PACK_ALL: u32 = PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO;
 /// The packs whose rows `CappedLexicon::with_packs` reads (docs/spec/decoder.md §2.5): rows tagged `lm::PACK_OOV_TAG` are
 /// unknown to the model, scored by the pack alone, not capped; the other rows are capped as overlay words, except that a word the model
-/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack and a pack added later are capped like any overlay.
+/// never saw keeps its pack score. Only the anime pack for now; the quotes pack, the IT pack, the meme pack, the beauty pack, the medical pack, the legal pack, the astrology pack and a pack added later are capped like any overlay.
 pub const PACK_OOV: u32 = PACK_ACG;
 /// A pack's overlay file inside the packs directory, in the order the packs are appended.
-pub const PACK_FILES: [(u32, &str); 7] = [
+pub const PACK_FILES: [(u32, &str); 8] = [
     (PACK_ACG, "acg-add.tsv"),
     (PACK_QUOTES, "quotes-add.tsv"),
     (PACK_IT, "it-add.tsv"),
@@ -1861,6 +1873,7 @@ pub const PACK_FILES: [(u32, &str); 7] = [
     (PACK_BEAUTY, "beauty-add.tsv"),
     (PACK_MEDICAL, "medical-add.tsv"),
     (PACK_LEGAL, "legal-add.tsv"),
+    (PACK_ASTRO, "astro-add.tsv"),
 ];
 
 /// Which input slot a [`LoadError`] came from (pathless, so CLI callers can format the exact path without guessing by basename).
@@ -2773,16 +2786,17 @@ impl Engine {
         self.lex.core_source()
     }
 
-    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (a mapped
-    /// `predidx-core.sjpi`) or `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
+    /// Where the core part of this engine's prediction index came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or
+    /// `text` (built by `load_lm`; also before any `load_lm`). An engine built from shared parts reports its source's.
     /// The evaluation CLI, the replay and `pack_switch_bench` print it as `predidx: source=…`; the C ABI does not carry it.
     pub fn predidx_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().index_source())
     }
 
-    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read in place
-    /// from a mapped `predidx-core.sjpi`; overlay-add.tsv and names-add.tsv were not read to cap it) or `text` (capped by `load_lm` from those
-    /// two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
+    /// Where the capped scores of this engine's always-on lexicon came from (docs/spec/prediction-index-binary.md §5): `mmap` (read on demand
+    /// from file-backed `predidx-core.sjpi` via `BlockFile` + `BlockCache`; overlay-add.tsv and names-add.tsv were not read to cap it) or
+    /// `text` (capped by `load_lm` from those two files; also before any `load_lm`). An engine built from shared parts reports its source's. The replay, the evaluation CLI's
     /// `--pred-row-dump` and `pack_switch_bench` print it as `capped: source=…`; the C ABI does not carry it.
     pub fn capped_source(&self) -> &'static str {
         self.lm.as_ref().map_or("text", |st| st.capped.core().source())
@@ -2801,8 +2815,9 @@ impl Engine {
         self.predidx_error
     }
 
-    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read in place from
-    /// the model's mapped `.sjli`) or `text` (built on the heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
+    /// Where the word offsets and back-off weights of this engine's n-gram model are (docs/spec/models.md §2.4): `mmap` (read on demand from
+    /// file-backed `.sjli` via `BlockFile` + `BlockCache`; `"mmap"` label preserved for CLI/eval/test compatibility) or `text` (built on the
+    /// heap by `load_lm`; also before any `load_lm`). An engine built from shared parts
     /// reports its source's. The evaluation CLI's `--pred-row-dump`, the replay and `pack_switch_bench` print it as `lmidx: source=…`; the
     /// C ABI does not carry it.
     pub fn lmidx_source(&self) -> &'static str {
@@ -2893,6 +2908,9 @@ impl Engine {
             cand_vertical: false,
             candidate_forward: false,
             ctrl_punct: false,
+            space_behavior: 0,
+            space_hold: false,
+            space_english: false,
             key_scheme: 0,
             vertical_expand: false,
             punct_layout: 0,
@@ -4702,6 +4720,7 @@ impl Engine {
     /// The one place an English token goes in at the cursor: the unfinished syllable and the shadow go. `zh`: the Chinese syllable a
     /// revert remembers (docs/spec/english-mixed.md §3.2), the last item of the token's writings.
     fn put_english(&mut self, reading: String, word: String, zh: Option<String>) -> Result<String, EngineError> {
+        self.space_english = true;
         self.clear_pend();
         self.pred_dirty = true;
         Ok(self.insert_token(reading, Some(word), zh)?.commit)
@@ -5350,6 +5369,12 @@ impl Engine {
                 Ok(self.view(true, commit))
             }
             KeyKind::Space => {
+                // docs/spec/keys-and-composition.md §4.1.4: with the Space preference set, one press ends the run and types the space (or commits).
+                if m == 0 {
+                    if let Some(r) = self.pref_space_after_run() {
+                        return r;
+                    }
+                }
                 let commit = self.end_run()?;
                 Ok(self.view(true, commit))
             }
@@ -9559,6 +9584,12 @@ impl Engine {
         }
         // Key scheme 2, full-width state, ASCII state: Space with no run open types a full-width space unit (a run open: Space ends it, as below).
         if self.ascii && self.fw() && k.kind == KeyKind::Space && m == 0 && self.ascii_on() && self.run.is_empty() && self.cands.is_none() && self.pred_sel.is_none() && self.drun.is_none() {
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end of a composition commits it and the full-width space.
+            if !self.syls.is_empty() && self.space_commits() {
+                if let Some(r) = self.pref_space_key() {
+                    return r;
+                }
+            }
             self.clear_pred();
             self.pred_dirty = true;
             return self.insert_token(format!("{PUNCT_PREFIX}\u{3000}"), Some("\u{3000}".to_string()), None);
@@ -9574,6 +9605,10 @@ impl Engine {
             && self.pred_sel.is_none() && self.drun.is_none()
             && (!self.run.is_empty() || (self.cursor > 0 && self.is_ascii_token(self.cursor - 1)))
         {
+            // docs/spec/keys-and-composition.md §4.1.4: commit mode at the end commits; compose mode types the same space unit as below.
+            if let Some(r) = if self.run.is_empty() { self.pref_space_key() } else { self.pref_space_after_run() } {
+                return r;
+            }
             let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
             self.clear_pred();
             self.pred_dirty = true;
@@ -9641,6 +9676,8 @@ impl Engine {
                 return self.passthrough(String::new());
             }
         }
+        // docs/spec/keys-and-composition.md §4.1.4: a Space that leaves the entered row goes on under the original rules.
+        let row_space = self.pred_sel.is_some() && k.kind == KeyKind::Space;
         // docs/spec/prediction.md §4.2: the entered prediction row, between rules 1 and 2. Any other key leaves it and goes on.
         if let Some(sel) = self.pred_sel {
             let len = self.pred.len();
@@ -9728,7 +9765,11 @@ impl Engine {
         }
         // docs/spec/english-mixed.md §4.1: an open English run sees the key before anything else.
         if !self.run.is_empty() {
-            return self.run_key(k);
+            // docs/spec/keys-and-composition.md §4.1.4: the Space that left the entered row ends the run under the original rules too.
+            self.space_hold = row_space;
+            let r = self.run_key(k);
+            self.space_hold = false;
+            return r;
         }
         if self.backtick_leader {
             debug_assert!(self.key_scheme == 1 && self.cands.is_none() && !self.ascii);
@@ -9913,6 +9954,9 @@ impl Engine {
                 self.pred_dirty = true;
             } else if let Some(t) = tone {
                 if self.pend_prev.is_empty() {
+                    if t == 0 && plain && self.space_behavior != 0 && !row_space && !self.space_hold {
+                        return self.finish_syllable_then_pref_space(old); // docs/spec/keys-and-composition.md §4.1.4
+                    }
                     return self.finish_syllable(t, old, true);
                 }
                 self.nothing(old); // two or more units: tone and space do nothing (docs/spec/prediction.md §6)
@@ -9976,6 +10020,11 @@ impl Engine {
         }
         let n = self.syls.len();
         match k.kind {
+            // docs/spec/keys-and-composition.md §4.1.4: the Space preference comes before rules 15 and 16a, and its commit at the end before rule 15m
+            // (a space unit under key scheme 1 is rule 15m's own; a modified Space keeps the rules).
+            KeyKind::Space if m == 0 && !row_space && !self.space_hold && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
+                return self.pref_space_key().unwrap_or_else(|| self.handled());
+            }
             // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space.
             KeyKind::Space if self.cursor > 0 && self.breaks_with_space(self.cursor - 1) => {
                 self.pred_dirty = true; // docs/spec/english-mixed.md §8: the row behind English reaches the space unit (empty without the table, as before)
@@ -10033,8 +10082,17 @@ impl Engine {
             KeyKind::Enter => return self.commit_enter(m), // 19, 19a
             KeyKind::Esc => {
                 // docs/spec/english-mixed.md §16.6: right after the token the comparison made at Space, Esc is the syllable those keys are today.
-                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.cursor == i + 1 && english_of(&self.syls[*i]) == Some(e.as_str())) {
-                    return self.auto_undo(i, e, syl);
+                if let Some((i, e, syl)) = self.la_now.take().filter(|(i, e, _)| self.syls.get(*i).and_then(|r| english_of(r)) == Some(e.as_str())) {
+                    if self.cursor == i + 1 {
+                        return self.auto_undo(i, e, syl);
+                    }
+                    // docs/spec/keys-and-composition.md §4.1.4: the preference put a space unit after the token in the same press (compose mode, or commit
+                    // mode away from the end); Esc takes both back.
+                    if self.cursor == i + 2 && self.space_behavior != 0 && self.syls.get(i + 1).is_some_and(|r| is_pref_space_unit(r)) {
+                        self.cursor = i + 1;
+                        self.remove_syllable(i + 1)?;
+                        return self.auto_undo(i, e, syl);
+                    }
                 }
                 self.clear_all()
             }

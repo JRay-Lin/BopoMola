@@ -20,6 +20,7 @@ timing = []
 dev = []
 
 [dependencies]
+bopomola-settings-file = { path = "../settings-file" }
 shanjie-win-proto = { path = "../../windows/proto" }
 
 [target.'cfg(unix)'.dependencies]

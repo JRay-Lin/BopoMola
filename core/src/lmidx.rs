@@ -1,7 +1,8 @@
 //! The two tables a parse of the n-gram model builds, precompiled (docs/spec/models.md §2.4): `<model>.sjli` beside the model (the shipped
 //! one is `bigram.sjli`), magic `SJLI0001`, format version 1, little-endian. It holds the word-offset table (`voff`: where each word's record
 //! starts in the model file, then where the unigram counts start) and the contexts' back-off weights (`ctx_back`), so the engine's main
-//! model reads them in place from a mapping instead of building them on the heap.
+//! model validates them through a temporary mapping and then reads them on demand through `BlockFile` + `BlockCache` instead of building
+//! them on the heap.
 //!
 //! The file carries no trust and no content hash: the parse of the model walks every word and every context as it always did
 //! (`Lm::parse_staged_idx`) and compares each element of the file with the value it computes (the offsets as numbers, the weights by their
@@ -10,7 +11,7 @@
 //! evaluation tools' `--lmidx-bin`); a file that fails anything is an error, never the heap tables instead. R2: errors carry a kind only.
 
 use crate::lm::{Lm, LmIdxFrom};
-use crate::trigram::{StagedBytes, StagedMapped};
+use crate::trigram::StagedBytes;
 use crate::{le32, le64};
 use std::path::Path;
 
@@ -53,6 +54,8 @@ pub enum LmIdxError {
     BackLayout,
     /// A back-off weight is not the one computed from the model (compared by their bits).
     CtxBack,
+    /// The model format (e.g. `SJLM0002`) embeds its index tables and does not use a `.sjli` file.
+    UnsupportedModel,
 }
 
 impl std::fmt::Display for LmIdxError {
@@ -146,27 +149,27 @@ pub(crate) fn check_back(b: &[u8], v: usize, c: usize) -> R<usize> {
     Ok(want_off)
 }
 
-/// The file at `path` mapped read-only via `StagedMapped`, for a model file of `model_len` bytes (`max_len` is the cap). Nothing of it is
-/// checked here: `Lm::parse_staged_idx` checks all of it against the model and calls `seal()` afterwards.
+/// The file at `path` opened once and temporarily mapped read-only (`TempMapped`), for a model file of `model_len` bytes (`max_len` is the cap).
+/// Nothing of it is checked here: `Lm::parse_staged_idx` checks all of it against the model and calls `into_cached()` afterwards to unmap and
+/// hand the same open `File` to `BlockFile`.
 pub(crate) fn open(path: &Path, model_len: u64) -> R<StagedBytes> {
-    // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while it is mapped. The App's copy is replaced with
-    // the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given to
-    // `--lmidx-bin` is the operator's promise. Breaking it is a SIGBUS, or bytes that change after the parse compared them with the model:
-    // every read of the two tables is bounds-checked (a range past the end reads as zeros), and the model's own bytes are read through
-    // bounds-checked slices, so that is a wrong answer or a panic, never a read outside a mapping. Every element is compared with the
-    // model before `seal()` and before anything looks a word up.
-    let m = unsafe { StagedMapped::open_bounded(path, Some(max_len(model_len))) }.map_err(|e| match e {
+    // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while `TempMapped` is alive. The App's copy is replaced
+    // with the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given to
+    // `--lmidx-bin` is the operator's promise. After `into_cached()` drops `TempMapped`, every `BlockFile` read is bounds-checked and fails closed
+    // with a static pathless panic on unexpected EOF or I/O error. Every element is compared with the model before `into_cached()`.
+    unsafe { StagedBytes::open_staged(path, Some(max_len(model_len))) }.map_err(|e| match e {
         crate::trigram::MapError::Io => LmIdxError::Io,
         crate::trigram::MapError::Empty | crate::trigram::MapError::TooLarge => LmIdxError::Size,
-    })?;
-    Ok(StagedBytes::Staged(m))
+    })
 }
 
 /// The image of the index of the model at `lm_path`: the model parsed without reading any `.sjli` (one beside it, stale or not, plays no
 /// part), its two tables written out, and the image checked the way a load checks it (the model parsed once more against the image).
 pub fn build_image(lm_path: &Path) -> Result<Vec<u8>, String> {
     let fail = |e: crate::lm::LmError| format!("cannot load the model: {e}");
-    let image = Lm::load_opts(lm_path, false, false, &[]).map_err(fail)?.index_image();
+    let Some(image) = Lm::load_opts(lm_path, false, false, &[]).map_err(fail)?.index_image() else {
+        return Err(format!("cannot build model index (.{EXT}): {}", LmIdxError::UnsupportedModel));
+    };
     Lm::load_plain_indexed(lm_path, LmIdxFrom::Image(image.clone())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }

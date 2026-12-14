@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CShanjie
 import os
 
@@ -216,6 +217,17 @@ public final class MemoryPredictionStore: PredictionStore {
     }
 }
 
+@MainActor
+public protocol SimplifiedOutputStore: AnyObject {
+    var simplifiedOutput: Bool? { get set }
+}
+
+@MainActor
+public final class MemorySimplifiedOutputStore: SimplifiedOutputStore {
+    public var simplifiedOutput: Bool?
+    public init(_ simplifiedOutput: Bool? = nil) { self.simplifiedOutput = simplifiedOutput }
+}
+
 /// Where the "可省略韻母" switch is kept (docs/spec/prediction.md §6): `nil` means never chosen, which is off.
 /// Same arrangement as `PredictionStore`.
 @MainActor
@@ -300,12 +312,14 @@ public final class MemoryFuzzyStore: FuzzyStore {
 
 /// Where the "部分符號使用半形" switch and its 27-bit symbol mask are kept (docs/spec/keys-and-composition.md §8.1):
 /// `halfPunct` `nil` means never chosen (off); `halfPunctMask` `nil` means never chosen (`CoreEngine.halfPunctDefaultMask`). It also keeps
-/// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): `ctrlPunct` `nil` means never chosen (off).
+/// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1): `ctrlPunct` `nil` means never chosen (off). And 空白鍵 (§4.1.4):
+/// `spaceBehavior` is a `SpaceBehavior` raw value, `nil` or unknown means the rules as they are.
 @MainActor
 public protocol HalfPunctStore: AnyObject {
     var halfPunct: Bool? { get set }
     var halfPunctMask: UInt32? { get set }
     var ctrlPunct: Bool? { get set }
+    var spaceBehavior: String? { get set }
 }
 
 /// The in-memory HalfPunctStore.
@@ -314,10 +328,32 @@ public final class MemoryHalfPunctStore: HalfPunctStore {
     public var halfPunct: Bool?
     public var halfPunctMask: UInt32?
     public var ctrlPunct: Bool?
-    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil) {
+    public var spaceBehavior: String?
+    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, spaceBehavior: String? = nil) {
         self.halfPunct = halfPunct
         self.halfPunctMask = halfPunctMask
         self.ctrlPunct = ctrlPunct
+        self.spaceBehavior = spaceBehavior
+    }
+}
+
+/// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition. Stored by raw value; `code` is the C ABI's value.
+public enum SpaceBehavior: String, CaseIterable, Sendable {
+    /// The rules as they are (rule 15: Space opens the window).
+    case original
+    /// At the end of the composition, commit it and a space; elsewhere a space unit.
+    case commit
+    /// A space unit at the cursor; Down opens the window.
+    case compose
+
+    public init(stored: String?) { self = stored.flatMap(SpaceBehavior.init(rawValue:)) ?? .original }
+
+    var code: UInt32 {
+        switch self {
+        case .original: 0
+        case .commit: 1
+        case .compose: 2
+        }
     }
 }
 
@@ -714,6 +750,16 @@ public final class Shell {
     }
 
     private let resources: URL
+    private let simplifiedOutputStore: SimplifiedOutputStore
+    private(set) var simplifiedOutputOn: Bool
+    private lazy var simplifiedConverter: SimplifiedConverter? = {
+        do {
+            return try SimplifiedConverter(resources: resources)
+        } catch {
+            Log.shell.error("could not load Simplified Chinese output tables")
+            return nil
+        }
+    }()
     /// s3e: the converted system punctuation table, `nil` when unavailable (the core keeps its own).
     private let punctuation: String?
     /// s3f: Apple's punctuation names; empty when unavailable (candidates show without names).
@@ -835,6 +881,8 @@ public final class Shell {
     public private(set) var halfPunctOn = false
     /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, default off): sent to every engine `build()` makes and on every change.
     public private(set) var ctrlPunctOn = false
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
+    public private(set) var spaceBehavior = SpaceBehavior.original
     /// docs/spec/keys-and-composition.md §8.1: the 27-bit symbol mask kept even while `halfPunctOn` is off; unknown bits are masked off on load and write.
     public private(set) var halfPunctMask: UInt32 = CoreEngine.halfPunctDefaultMask
     var effectiveHalfPunctMask: UInt32 { halfPunctOn ? halfPunctMask : 0 }
@@ -923,6 +971,8 @@ public final class Shell {
     private(set) var lastBuiltAscii: Bool?
     /// The composition cursor (UTF-16) of the last snapshot applied: where the Shift hint anchors while composing.
     var composingCursor = 0
+    /// The composition's length (UTF-16) in the last snapshot applied: with `composingCursor`, whether the cursor is at the end (空白鍵's commit, §4.1.4).
+    var composingLength = 0
     /// docs/spec/keys-and-composition.md §9.2: the apps (bundle ID, `""` for a client with none) whose state is English. In memory only: a restart
     /// of the input method puts every app back to Chinese.
     var asciiApps: Set<String> = []
@@ -1074,6 +1124,8 @@ public final class Shell {
     /// 從游標右側選字 changes Zhuyin composition only (`standard` / `eten`); Flypy and Pinyin keep their own candidate rows,
     /// so the toggle is greyed there (the value is kept; docs/spec/keys-and-composition.md §6.1).
     var candidateForwardEnabled: Bool { mode != .flypy && mode != .pinyin }
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): Double Pinyin and Hanyu Pinyin keep Space as their choosing key, so the picker is greyed there (the value is kept).
+    var spaceBehaviorEnabled: Bool { mode != .flypy && mode != .pinyin }
     /// The adjacent-key checkbox of 模糊輸入: the core's neighbour table is the standard layout's keyboard, so bit 4 does nothing
     /// in Eten, Flypy, or Pinyin and the checkbox is greyed there (the value is kept; docs/spec/decoder.md §6.1).
     var fuzzyAdjacentEnabled: Bool { mode == .standard }
@@ -1256,11 +1308,14 @@ public final class Shell {
                 predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
                 predRunner: PredRunner = QueuePredRunner(),
                 shuangpinStore: ShuangpinStore = MemoryShuangpinStore(),
-                shuangpinFileStore: ShuangpinFileStore? = nil) {
+                shuangpinFileStore: ShuangpinFileStore? = nil,
+                simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore()) {
         self.resources = resources
         self.shuangpinStore = shuangpinStore
         self.shuangpinFileStore = shuangpinFileStore
         shuangpinScheme = shuangpinStore.shuangpinScheme.flatMap(ShuangpinScheme.init(rawValue:)) ?? .microsoft
+        self.simplifiedOutputStore = simplifiedOutputStore
+        simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
         self.predictionAsyncStore = predictionAsyncStore
         self.predRunner = predRunner
         diag = DiagLog(store: diagLogStore)
@@ -1272,6 +1327,7 @@ public final class Shell {
         self.halfPunctStore = halfPunctStore
         halfPunctOn = halfPunctStore.halfPunct ?? false
         ctrlPunctOn = halfPunctStore.ctrlPunct ?? false
+        spaceBehavior = SpaceBehavior(stored: halfPunctStore.spaceBehavior)
         halfPunctMask = (halfPunctStore.halfPunctMask ?? CoreEngine.halfPunctDefaultMask) & CoreEngine.halfPunctAllMask
         self.shiftHint = shiftHint
         self.englishNoticeStore = englishNoticeStore
@@ -1442,6 +1498,10 @@ public final class Shell {
         if let o = owner { o.applyCtrlPunct(on) } else { dropOnFailure(setCtrlPunct(on)) }
     }
 
+    func applySpaceBehavior(_ b: SpaceBehavior) {
+        if let o = owner { o.applySpaceBehavior(b) } else { dropOnFailure(setSpaceBehavior(b)) }
+    }
+
     func applyEnglishOverwrite(_ on: Bool) {
         if let o = owner { o.applyEnglishOverwrite(on) } else { dropOnFailure(setEnglishOverwrite(on)) }
     }
@@ -1549,6 +1609,18 @@ public final class Shell {
         spacingOn = on
         spacingStore.spacing = on
         changed()
+    }
+
+    func setSimplifiedOutput(_ on: Bool) {
+        if on { _ = simplifiedConverter }
+        simplifiedOutputOn = on
+        simplifiedOutputStore.simplifiedOutput = on
+        changed()
+    }
+
+    func convertCommit(_ text: String) -> String {
+        guard simplifiedOutputOn else { return text }
+        return simplifiedConverter?.convert(text) ?? text
     }
 
     /// The menu's choice (docs/spec/prediction.md §6): stored, and sent to the engine; the snapshot is for the caller to show.
@@ -1677,6 +1749,15 @@ public final class Shell {
         halfPunctStore.ctrlPunct = on
         defer { changed() }
         return engine?.setCtrlPunct(on)
+    }
+
+    /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): stored, and sent to the engine, whose next Space reads it.
+    /// Nothing shown changes, so the snapshot is not applied.
+    func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult? {
+        spaceBehavior = b
+        halfPunctStore.spaceBehavior = b.rawValue
+        defer { changed() }
+        return engine?.setSpaceBehavior(b)
     }
 
     /// The menu's choice (docs/spec/semantic-rerank.md §8.2): stored, and sent to the engine, which recomputes the composition (off: the n-gram
@@ -2088,6 +2169,10 @@ public final class Shell {
         if case .failed(let c) = e.setCtrlPunct(ctrlPunctOn) {
             Log.shell.error("shanjie_engine_set_ctrl_punct failed, code \(c)")
         }
+        // And the Space preference (§4.1.4), every time: the core's default is the rules as they are.
+        if case .failed(let c) = e.setSpaceBehavior(spaceBehavior) {
+            Log.shell.error("shanjie_engine_set_space_behavior failed, code \(c)")
+        }
         // A rebuilt engine starts with the core's default (off since S7c-2c), and load_tinylm leaves the switch alone: the shell's
         // own value is sent every time, so the core's default never decides.
         rerankSent.append(rerankOn)
@@ -2440,6 +2525,14 @@ public final class Session {
     public func handle(_ event: NSEvent?) -> Bool {
         shell.flagsHandle(event)  // docs/spec/macos-shell.md §13.1: counted before anything can return, with no engine and with the Shift toggle off too
         guard shell.engine != nil else { return false }
+        if let event, event.type == .keyDown, event.keyCode == UInt16(kVK_ANSI_G),
+           event.modifierFlags.intersection([.control, .command, .option, .shift]) == [.control, .command] {
+            if !event.isARepeat {
+                perform(.toggleSimplifiedOutput)
+                showCaretHint(shell.simplifiedOutputOn ? "簡體中文輸出：開" : "簡體中文輸出：關")
+            }
+            return true
+        }
         if let event, event.type == .flagsChanged { return handleFlags(event) }
         guard event == nil || event?.type == .keyDown else { return false }
         // docs/spec/english-mixed.md §10.3: the key is handled as usual first; the window (when armed) shows after it.
@@ -2466,7 +2559,7 @@ public final class Session {
             shell.lastTypingAt = now
             showModeHint = due && !shell.composing && shell.shiftToggleOn
         }
-        defer { if showModeHint { showShiftHint(shell.engineAscii ? "英" : "中") } }
+        defer { if showModeHint { showCaretHint(shell.engineAscii ? "英" : "中") } }
         // docs/spec/keys-and-composition.md §9.2: English state with nothing composed: keys go to the app, not through the core, except the first letter
         // or digit after a Han character when cjk-spacing is on (`asciiSpacing`, docs/spec/english-mixed.md §9).
         // Rule 1o there (docs/spec/keys-and-composition.md §9.2): Option with a key of the main block types the character the key gives without Option, as Apple
@@ -2479,8 +2572,7 @@ public final class Session {
             }
             // p is the character the shell typed, as after any commit: an app that updates its text late cannot make the next letter read a Han
             // character and get a space.
-            spacingPrev = Character(c)
-            client.insertText(String(Character(c)), replacementRange: NSRange(location: NSNotFound, length: 0))
+            insertCommit(String(c))
             return true
         }
         // The same key with a composition where the core's ASCII state is not available (`asciiOn` false; reached only when the setting or the app changed under an
@@ -2501,8 +2593,9 @@ public final class Session {
             return false
         }
         // docs/spec/keys-and-composition.md §7.3: after claim/applyProfile/syncAscii (a profile change would stale the job), right before
-        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise) reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
-        if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter) {
+        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.4)
+        // reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
+        if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter || spaceCommits(key)) {
             shell.waitForRerank(session: self)
         }
         return send(key)
@@ -2541,7 +2634,7 @@ public final class Session {
         spacingPrev = c
         let text = CJKSpacing.apply(previous: p, text: String(c))
         guard text.count > 1 else { return false }
-        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        insertCommit(text)
         return true
     }
 
@@ -2583,7 +2676,7 @@ public final class Session {
         if on { shell.asciiApps.insert(app) } else { shell.asciiApps.remove(app) }
         pushAscii(on)
         shell.lastTypingAt = shell.idleClock()  // docs/spec/english-mixed.md §11: this hint already shows the mode
-        let shown = showShiftHint(on ? "英" : "中")
+        let shown = showCaretHint(on ? "英" : "中")
         shell.diag.record(.toggle(bundle: DiagLog.clean(bundle), english: on, hintShown: shown))
     }
 
@@ -2625,9 +2718,9 @@ public final class Session {
     /// docs/spec/keys-and-composition.md §9.4: the hint above the cursor line: the marked text's rectangle while composing, the insertion point's otherwise. No
     /// rectangle, no hint (not the screen corner, not the last place). Returns whether it was shown (docs/spec/macos-shell.md §13.1).
     @discardableResult
-    private func showShiftHint(_ text: String) -> Bool {
+    private func showCaretHint(_ text: String) -> Bool {
         guard let panel = shell.shiftHint else { return false }
-        guard let rect = currentLineRect() else { return false }
+        guard let rect = shell.owner === self ? currentLineRect() : client.caretRect() else { return false }
         panel.show(text, lineRect: rect, appearance: client.appearance, glassTint: shell.glassTint,
                    level: PanelLevel.above(client: client.windowLevel))
         return true
@@ -2849,6 +2942,11 @@ public final class Session {
         if case .failed(let c)? = shell.setCtrlPunct(on) { _ = fail(c) }
     }
 
+    /// 空白鍵: nothing shown changes, so only a failure is handled.
+    func applySpaceBehavior(_ b: SpaceBehavior) {
+        if case .failed(let c)? = shell.setSpaceBehavior(b) { _ = fail(c) }
+    }
+
     func applyHalfPunctMask(_ mask: UInt32) {
         if case .failed(let c)? = shell.setHalfPunctMask(mask) { _ = fail(c) }
     }
@@ -2961,6 +3059,14 @@ public final class Session {
         }
     }
 
+    /// docs/spec/keys-and-composition.md §4.1.4: whether this key is the Space that commits under 空白鍵's commit mode: unmodified, the cursor at the
+    /// end of a composition with no unfinished syllable (Space there is the first tone, which must not wait). An open window is `waitForRerank`'s own check.
+    func spaceCommits(_ key: ShanjieKey) -> Bool {
+        guard key.kind == KeyMap.space, key.modifiers == 0, shell.spaceBehavior == .commit, shell.composing,
+              shell.composingCursor == shell.composingLength else { return false }
+        return (shell.engine?.unfinishedSpan()?.length ?? 0) == 0
+    }
+
     /// The single place a key reaches the core.
     func send(_ key: ShanjieKey) -> Bool {
 #if SHANJIE_TIMING
@@ -3013,6 +3119,13 @@ public final class Session {
         }
     }
 
+    private func insertCommit(_ text: String, addSpacing: Bool = false) {
+        let converted = shell.convertCommit(text)
+        let output = addSpacing ? CJKSpacing.apply(previous: spacingPrev, text: converted) : converted
+        spacingPrev = output.last
+        client.insertText(output, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
     /// docs/spec/macos-shell.md §4: commit first, then the preedit (single underline with a thick one over the open English run, caret at
     /// cursor_utf16), then the candidates.
     private func apply(_ o: CoreOutput, seq: Int? = nil) {
@@ -3021,13 +3134,9 @@ public final class Session {
 #endif
         let seq = seq ?? shell.predLog.seq
         shell.composingCursor = Int(o.cursorUTF16)
+        shell.composingLength = o.preedit.utf16.count
         if !o.commit.isEmpty {
-            var text = o.commit
-            if shell.spacingOn {
-                text = CJKSpacing.apply(previous: spacingPrev, text: text)
-            }
-            spacingPrev = text.last
-            client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            insertCommit(o.commit, addSpacing: shell.spacingOn)
         }
         if !o.preedit.isEmpty {
             // docs/spec/macos-shell.md §4: an unchanged composition (Tab into the prediction row) is not sent again. Chromium hands the key

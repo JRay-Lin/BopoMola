@@ -464,6 +464,15 @@ struct SettingsPageForm: View {
                     Toggle(SettingsModel.ctrlPunctTitle, isOn: Binding(get: { model.ctrlPunct }, set: { model.setCtrlPunct($0) }))
                     Text(SettingsModel.ctrlPunctNote)
                         .font(.caption).foregroundStyle(.secondary)
+                    // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
+                    Group {
+                        Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {
+                            ForEach(SpaceBehavior.allCases, id: \.self) { Text(SettingsModel.spaceBehaviorLabel($0)).tag($0) }
+                        }
+                        Text(SettingsModel.spaceBehaviorNote)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .disabled(!model.spaceBehaviorEnabled)
                 }
                 Section("聊天／書面") {
                     Picker("切換方式", selection: Binding(get: { model.profileMode }, set: { model.setProfileMode($0) })) {
@@ -563,6 +572,7 @@ struct SettingsPageForm: View {
                     Toggle(MenuEntry.Text.spacing, isOn: Binding(get: { model.spacing }, set: { model.setSpacing($0) }))
                     Text(MenuEntry.Text.spacingNote)
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle(MenuEntry.Text.simplifiedOutput, isOn: Binding(get: { model.simplifiedOutput }, set: { model.setSimplifiedOutput($0) }))
                     Toggle(MenuEntry.Text.demote, isOn: Binding(get: { model.demote }, set: { model.setDemote($0) }))
                     // Right after the toggle that greys it. Greyed while 避免把敏感字詞排在前面 is off or the small model did not load,
                     // like the menu item: the core makes no rerank job then (docs/spec/semantic-rerank.md §8.2, §8.3).

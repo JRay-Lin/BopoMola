@@ -671,6 +671,34 @@ final class RerankTests: XCTestCase {
         r.counterCheck()
     }
 
+    /// docs/spec/keys-and-composition.md §4.1.4: in 空白鍵's commit mode the Space that commits waits for the running job as Enter does and sends the reranked
+    /// text and the space; compose mode's Space types a space unit and never waits.
+    func testSpaceInCommitModeWaitsAsEnterDoes() {
+        let r = enterRig()
+        SettingsModel(shell: r.shell).setSpaceBehavior(.commit)
+        r.c.type(RerankRow.standardKeys)
+        r.runner.complete()  // the first, stale; the newest one runs
+        XCTAssertEqual(r.runner.held.count, 1, "premise: one job with the runner")
+        XCTAssertEqual(r.c.client.marked, RerankRow.ngram, "premise: nothing applied yet")
+        XCTAssertTrue(r.c.press(Keys.space))
+        XCTAssertEqual(r.runner.waited, 1)
+        XCTAssertEqual(r.c.client.text, RerankRow.reranked + " ", "the Space sent the text with the finished rerank applied, then the space")
+        let calls = r.c.client.calls.count
+        r.runner.fireLate()
+        XCTAssertEqual(r.c.client.calls.count, calls, "the callback after the wait changes nothing")
+        r.counterCheck()
+
+        let p = enterRig()
+        SettingsModel(shell: p.shell).setSpaceBehavior(.compose)
+        p.c.type(RerankRow.standardKeys)
+        XCTAssertTrue(p.c.press(Keys.space))
+        XCTAssertEqual(p.runner.waited, 0, "compose mode commits nothing, so it does not wait")
+        XCTAssertEqual(p.c.client.text, "")
+        p.c.press(Keys.esc)
+        p.runner.drain()
+        p.counterCheck()
+    }
+
     /// One running, one waiting, both done inside the limit: the stale first changes nothing, the waiting (newest) one is what is sent.
     func testEnterWaitsForTheRunningAndTheWaitingJob() {
         let r = enterRig()

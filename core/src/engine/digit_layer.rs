@@ -546,7 +546,11 @@ impl Engine {
         let commit = self.emit_tokens(&run.buf)?;
         self.d_shown = run.emitted.len() + run.buf.len();
         self.clear_pend();
-        let mut o = self.dispatch(k)?;
+        // docs/spec/keys-and-composition.md §4.1.4: the run's own Space, so the Space preference does not take it.
+        self.space_hold = true;
+        let o = self.dispatch(k);
+        self.space_hold = false;
+        let mut o = o?;
         o.commit.insert_str(0, &commit);
         Ok(o)
     }

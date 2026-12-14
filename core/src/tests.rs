@@ -1199,8 +1199,8 @@ fn loads_in_any_order_repeated_or_retried_give_the_same_engine() {
     let (dir, packs, lmd) = (data_root().join("data/lexicon"), data_root().join("data/packs"), data_root().join("data/lm"));
     let mut rows: Vec<Vec<String>> = Vec::new();
     for (_, f) in engine::PACK_FILES {
-        // The medical and legal pack files are not in the tree yet (the pack-bits PR carries no pack): skipped only while the file is absent.
-        if !packs.join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv") {
+        // Optional packs not yet in the tree: skipped only while the file is absent.
+        if !packs.join(f).exists() && matches!(f, "medical-add.tsv" | "legal-add.tsv" | "astro-add.tsv") {
             continue;
         }
         let text = std::fs::read_to_string(packs.join(f)).unwrap();

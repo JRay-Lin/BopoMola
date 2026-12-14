@@ -294,6 +294,17 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   o = 0;
   CHECK(884, shanjie_engine_set_ctrl_punct(e, 0, &o) == 0 && o != 0 && o->handled == 1);
   shanjie_output_free(o);
+  /* set_space_behavior (docs/spec/keys-and-composition.md §4.1.4): 0, 1 or 2; what Space does is core/tests/engine_space_behavior.rs's. */
+  o = 0;
+  CHECK(885, shanjie_engine_set_space_behavior(0, 1, &o) == 1 && o == 0);
+  CHECK(886, shanjie_engine_set_space_behavior(e, 1, 0) == 1);
+  o = &dummy;
+  CHECK(887, shanjie_engine_set_space_behavior(e, 3, &o) == 2 && o == 0);
+  CHECK(888, shanjie_engine_set_space_behavior(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->commit[0] == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(889, shanjie_engine_set_space_behavior(e, 0, &o) == 0 && o != 0 && o->handled == 1);
+  shanjie_output_free(o);
   /* set_punct_layout (docs/spec/keys-and-composition.md §8.1): codes like set_key_scheme; with 1 the ' key is U+3001. */
   o = 0;
   CHECK(860, shanjie_engine_set_punct_layout(0, 1, &o) == 1 && o == 0);
@@ -630,7 +641,7 @@ static int run_packs(const char *dir) {
   ShanjieEngine *e = 0;
   CHECK(701, shanjie_engine_new_packs(0, 0, 0, 0u, &e) == 1 && e == 0);
   CHECK(702, shanjie_engine_new_packs(dir, 0, 0, 1u, &e) == 1 && e == 0); /* a pack without a directory */
-  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL) << 1, &e) == 2 && e == 0); /* a bit outside the mask (128) */
+  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO) << 1, &e) == 2 && e == 0); /* a bit outside the mask (256) */
   CHECK(704, shanjie_engine_new_packs(dir, 4u, 0, 0u, &e) == 2 && e == 0);   /* layout out of range */
   CHECK(7041, shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 0 && e != 0);  /* Flypy layout */
   {
@@ -657,7 +668,7 @@ static int run_packs(const char *dir) {
   CHECK(706, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", 1u, &e) == 0 && e != 0); /* a missing pack file adds nothing */
   shanjie_engine_free(e);
   e = 0;
-  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL, &e) == 0 && e != 0); /* all seven bits, no files */
+  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO, &e) == 0 && e != 0); /* all eight bits, no files */
   shanjie_engine_free(e);
   return 0;
 }
@@ -809,7 +820,7 @@ static int run_share(const char *dir, const char *lm) {
   shanjie_engine_free(ne);
   ne = 0;
   ne = (ShanjieEngine *)&dummy;
-  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 128u, &ne) == 2 && ne == 0); /* an unknown pack bit (32 and 64 are the medical and legal packs) */
+  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 256u, &ne) == 2 && ne == 0); /* an unknown pack bit (32, 64 and 128 are the medical, legal and astro packs) */
   ne = (ShanjieEngine *)&dummy;
   CHECK(1212, shanjie_engine_new_shared(sh, 0, 0, 0, &ne) == 0 && ne != 0);
   shanjie_engine_free(src);                                              /* the handle outlives the source */
