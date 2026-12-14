@@ -16,6 +16,7 @@
 #include <fcitx-config/option.h>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/event.h>
+#include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -26,9 +27,12 @@
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/statusarea.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
+#include <fcitx/userinterfacemanager.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -153,9 +157,13 @@ public:
         : instance_(instance), client_(bopomola_client_new()),
           factory_([this](fcitx::InputContext &) { return new BopomolaState(client_.get()); }) {
         instance_->inputContextManager().registerProperty("bopomolaState", &factory_);
+        fullWidthAction_ = std::make_unique<FullWidthAction>(this);
+        fullWidthRegistered_ =
+            instance_->userInterfaceManager().registerAction("bopomola-fullwidth", fullWidthAction_.get());
         watch(fcitx::EventType::InputContextFocusIn, [this](fcitx::InputContext *ic, BopomolaState *st) {
             const std::string &prog = ic->program();
             bopomola_focus_in(client_.get(), st->ctx, bytes(prog), prog.size());
+            syncFullWidthAction(ic);
         });
         watch(fcitx::EventType::InputContextFocusOut, [this](fcitx::InputContext *ic, BopomolaState *st) { drop(ic, st); });
         // Into a password field mid-composition: dropped at once, nothing committed (§2.2 item 5).
@@ -163,6 +171,14 @@ public:
             const std::string &prog = ic->program();
             apply(ic, st, bopomola_update(client_.get(), st->ctx, caps(ic), bytes(prog), prog.size()), nullptr);
         });
+    }
+
+    ~BopomolaEngine() override {
+        if (fullWidthRegistered_ && fullWidthAction_) {
+            instance_->userInterfaceManager().unregisterAction(fullWidthAction_.get());
+            fullWidthRegistered_ = false;
+        }
+        fullWidthAction_.reset();
     }
 
     void keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &event) override {
@@ -182,16 +198,37 @@ public:
 
     void activate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
         auto *ic = event.inputContext();
+        auto *st = ic ? ic->propertyFor(&factory_) : nullptr;
+        if (!st) {
+            return;
+        }
         const std::string &prog = ic->program();
-        bopomola_focus_in(client_.get(), ic->propertyFor(&factory_)->ctx, bytes(prog), prog.size());
+        bopomola_focus_in(client_.get(), st->ctx, bytes(prog), prog.size());
+        syncFullWidthAction(ic);
     }
 
     void deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
-        drop(event.inputContext(), event.inputContext()->propertyFor(&factory_));
+        auto *ic = event.inputContext();
+        if (!ic) {
+            return;
+        }
+        if (auto *st = ic->propertyFor(&factory_)) {
+            drop(ic, st);
+        }
+        if (fullWidthAction_) {
+            ic->statusArea().removeAction(fullWidthAction_.get());
+        }
     }
 
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
-        drop(event.inputContext(), event.inputContext()->propertyFor(&factory_));
+        auto *ic = event.inputContext();
+        if (!ic) {
+            return;
+        }
+        if (auto *st = ic->propertyFor(&factory_)) {
+            drop(ic, st);
+        }
+        syncFullWidthAction(ic);
     }
 
     std::string subMode(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override { return mode(ic); }
@@ -222,6 +259,39 @@ protected:
     std::string subModeLabelImpl(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override { return mode(ic); }
 
 private:
+    class FullWidthAction final : public fcitx::Action {
+    public:
+        explicit FullWidthAction(BopomolaEngine *engine) : engine_(engine) { setCheckable(true); }
+
+        std::string shortText(fcitx::InputContext *ic) const override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return "半";
+            }
+            return engine_->isFullWidth(ic) ? "全" : "半";
+        }
+
+        std::string longText(fcitx::InputContext *) const override { return "切換全形與半形（Shift+空白）"; }
+
+        std::string icon(fcitx::InputContext *) const override { return ""; }
+
+        bool isChecked(fcitx::InputContext *ic) const override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return false;
+            }
+            return engine_->isFullWidth(ic);
+        }
+
+        void activate(fcitx::InputContext *ic) override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return;
+            }
+            engine_->toggleFullWidth(ic);
+        }
+
+    private:
+        BopomolaEngine *engine_;
+    };
+
     class Candidate final : public fcitx::CandidateWord {
     public:
         Candidate(BopomolaEngine *engine, uint32_t index, std::string text)
@@ -237,10 +307,58 @@ private:
     void watch(fcitx::EventType type, F f) {
         watchers_.emplace_back(instance_->watchEvent(type, fcitx::EventWatcherPhase::Default, [this, f](fcitx::Event &e) {
             auto *ic = static_cast<fcitx::InputContextEvent &>(e).inputContext();
-            if (instance_->inputMethodEngine(ic) == this) {
-                f(ic, ic->propertyFor(&factory_));
+            if (owns(ic)) {
+                if (auto *st = ic->propertyFor(&factory_)) {
+                    f(ic, st);
+                }
             }
         }));
+    }
+
+    bool owns(fcitx::InputContext *ic) { return ic && instance_->inputMethodEngine(ic) == this; }
+
+    bool isFullWidth(fcitx::InputContext *ic) {
+        if (!owns(ic)) {
+            return false;
+        }
+        auto *st = ic->propertyFor(&factory_);
+        if (!st) {
+            return false;
+        }
+        return bopomola_full_width(client_.get(), st->ctx);
+    }
+
+    void toggleFullWidth(fcitx::InputContext *ic) {
+        if (!owns(ic)) {
+            return;
+        }
+        auto *st = ic->propertyFor(&factory_);
+        if (!st) {
+            return;
+        }
+        const std::string &prog = ic->program();
+        uint32_t flags =
+            bopomola_toggle_full_width(client_.get(), st->ctx, caps(ic), bytes(prog), prog.size());
+        apply(ic, st, flags, nullptr);
+    }
+
+    void syncFullWidthAction(fcitx::InputContext *ic) {
+        if (!ic || !fullWidthRegistered_ || !fullWidthAction_) {
+            return;
+        }
+        if (!owns(ic) || !ic->propertyFor(&factory_)) {
+            ic->statusArea().removeAction(fullWidthAction_.get());
+            return;
+        }
+        if (bopomola_full_width_enabled(client_.get())) {
+            const auto &actions = ic->statusArea().actions(fcitx::StatusGroup::InputMethod);
+            if (std::find(actions.begin(), actions.end(), fullWidthAction_.get()) == actions.end()) {
+                ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, fullWidthAction_.get());
+            }
+            fullWidthAction_->update(ic);
+        } else {
+            ic->statusArea().removeAction(fullWidthAction_.get());
+        }
     }
 
     std::string mode(fcitx::InputContext &ic) {
@@ -280,6 +398,9 @@ private:
         if (flags & BOPOMOLA_MODE) {
             ic->updateUserInterface(fcitx::UserInterfaceComponent::StatusArea);
             instance_->showInputMethodInformation(ic);
+        }
+        if (flags & BOPOMOLA_FULL_WIDTH) {
+            syncFullWidthAction(ic);
         }
         if (flags & BOPOMOLA_REAP) {
             armReap();
@@ -397,6 +518,12 @@ private:
         BopomolaQuickSettings next = quickFromConfig(config_);
         if (bopomola_settings_apply_async(client_.get(), &last_sent_, &next)) {
             last_sent_ = next;
+            instance_->inputContextManager().foreach([this](fcitx::InputContext *ic) {
+                if (owns(ic)) {
+                    syncFullWidthAction(ic);
+                }
+                return true;
+            });
         }
     }
 
@@ -407,8 +534,11 @@ private:
     mutable bool has_last_sent_ = false;
     std::unique_ptr<fcitx::EventSourceTime> reapTimer_;
     std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>> watchers_;
-    // Last: destroyed first, so every context's handle is freed while the client is still alive.
+    // Destroyed before `client_` so every context's handle is freed while the client is still alive.
     fcitx::FactoryFor<BopomolaState> factory_;
+    bool fullWidthRegistered_ = false;
+    // Last: destroyed first (after explicit unregisterAction in ~BopomolaEngine), strictly before `factory_` and `client_`.
+    std::unique_ptr<FullWidthAction> fullWidthAction_;
 };
 
 class BopomolaFactory final : public fcitx::AddonFactory {

@@ -78,6 +78,16 @@ fn with<T>(c: *mut Client, fail: T, f: impl FnOnce(&mut Client) -> T) -> T {
     }
 }
 
+/// Read-only `f` on the client from the client's own thread, under `catch_unwind`; `fail` otherwise.
+fn with_ref<T>(c: *const Client, fail: T, f: impl FnOnce(&Client) -> T) -> T {
+    // SAFETY: the C++ side passes the pointer bopomola_client_new returned, or NULL.
+    let Some(client) = (unsafe { c.as_ref() }) else { return fail };
+    if !client.on_own_thread() {
+        return fail;
+    }
+    catch_unwind(AssertUnwindSafe(|| f(client))).unwrap_or(fail)
+}
+
 /// The bytes of a (pointer, length) the C++ side passes for this call only.
 fn bytes<'a>(p: *const u8, len: usize) -> &'a [u8] {
     if p.is_null() || len == 0 {
@@ -221,6 +231,30 @@ pub extern "C" fn bopomola_ascii(x: *const Ctx) -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn bopomola_full_width_enabled(c: *const Client) -> bool {
+    with_ref(c, false, Client::full_width_enabled)
+}
+
+#[no_mangle]
+pub extern "C" fn bopomola_full_width(c: *const Client, x: *const Ctx) -> bool {
+    with_ref(c, false, |c| {
+        // SAFETY: the C++ side passes a pointer from bopomola_ctx_new, or NULL.
+        unsafe { x.as_ref() }.is_some_and(|x| c.full_width(x))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn bopomola_toggle_full_width(
+    c: *mut Client,
+    x: *mut Ctx,
+    caps: u64,
+    program: *const u8,
+    program_len: usize,
+) -> u32 {
+    with(c, PASS, |c| ctx(x).map_or(PASS, |x| c.toggle_full_width(x, caps, bytes(program, program_len))))
+}
+
+#[no_mangle]
 pub extern "C" fn bopomola_reap(c: *mut Client) -> bool {
     with(c, false, Client::reap)
 }
@@ -328,7 +362,7 @@ pub extern "C" fn bopomola_out_vertical(o: *const BopomolaOut) -> bool {
 /// The flag values the header names, checked against `addon` so the two never drift.
 const _: () = {
     assert!(addon::PASS == 0 && addon::EAT == 1 && addon::APPLY == 2 && addon::CLEAR == 4 && addon::END == 8);
-    assert!(addon::POLL == 16 && addon::MODE == 32 && addon::REAP == 64);
+    assert!(addon::POLL == 16 && addon::MODE == 32 && addon::REAP == 64 && addon::FULL_WIDTH == 128);
 };
 
 #[cfg(test)]
@@ -356,6 +390,9 @@ mod tests {
         let (mut p, mut n) = (std::ptr::null(), 7usize);
         bopomola_out_commit(std::ptr::null(), &mut p, &mut n);
         assert_eq!(n, 0);
+        assert!(!bopomola_full_width_enabled(std::ptr::null()));
+        assert!(!bopomola_full_width(std::ptr::null(), std::ptr::null()));
+        assert_eq!(bopomola_toggle_full_width(std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
     }
 
     #[test]
@@ -370,8 +407,15 @@ mod tests {
                 && bopomola_update(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
                 && !bopomola_settings_read(cp as *mut Client, &mut qs)
                 && !bopomola_settings_apply_async(cp as *mut Client, &qs, &qs)
+                && !bopomola_full_width_enabled(cp as *const Client)
+                && !bopomola_full_width(cp as *const Client, xp as *const Ctx)
+                && bopomola_toggle_full_width(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
         });
         assert!(r.join().unwrap());
+        assert!(!bopomola_full_width(c, std::ptr::null()));
+        assert!(!bopomola_full_width(std::ptr::null(), x));
+        assert_eq!(bopomola_toggle_full_width(c, std::ptr::null_mut(), 0, std::ptr::null(), 0), PASS);
+        assert_eq!(bopomola_toggle_full_width(std::ptr::null_mut(), x, 0, std::ptr::null(), 0), PASS);
         let mut qs = addon::QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
         assert!(!bopomola_settings_read(std::ptr::null_mut(), &mut qs));
         assert!(!bopomola_settings_read(c, std::ptr::null_mut()));

@@ -94,6 +94,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
     let full = LearnAuth { write: true, read: true };
     let mut apps: HashMap<u64, AppIdentity> = HashMap::new();
     let mut full_width: HashSet<u64> = HashSet::new();
+    let (_, mut fw_gen) = crate::ibus::scheme2_state();
     loop {
         // No deadline between frames (a connection may idle), but a frame once begun must be in within a second.
         let Ok(f) = socket::read_frame(&mut s, None, None) else { return };
@@ -105,8 +106,20 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 drop(left_context);
                 let k = proto::Key { modifiers: crate::startup::sanitize_modifiers(key.modifiers), ..key };
                 let auth = LearnAuth { write: allow_learning, read: true };
-                let (a, fw) = engine::key_with_full_width(Owner { conn, ctx }, k, policy(apps.get(&ctx).copied()), &[], auth, full_width.contains(&ctx));
-                if fw {
+                let (s2, cur_gen) = crate::ibus::scheme2_state();
+                if cur_gen != fw_gen || !s2 {
+                    full_width.clear();
+                    fw_gen = cur_gen;
+                }
+                let (a, fw) = engine::key_with_full_width(
+                    Owner { conn, ctx },
+                    k,
+                    policy(apps.get(&ctx).copied()),
+                    &[],
+                    auth,
+                    s2 && full_width.contains(&ctx),
+                );
+                if s2 && fw {
                     if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
                         full_width.clear();
                     }
