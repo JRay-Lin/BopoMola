@@ -63,5 +63,10 @@ guard !home.isEmpty, let executable = executablePath(), let signed = selfIsDevel
                                     hostSatisfiesRequirement: hostSatisfiesRequirement) else {
     finish(EnableCommand.report(.invalidHost))
 }
+func hostStillTrusted() -> Bool {
+    guard signed else { return true }
+    return EnableCommand.host(executablePath: executable, home: home, selfIsDeveloperID: signed,
+                              hostSatisfiesRequirement: hostSatisfiesRequirement)?.bundleURL == host.bundleURL
+}
 finish(EnableCommand.run(host: host, macOSMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
-                         hasGraphicAccess: hasGraphicAccess(), emit: emit))
+                         hasGraphicAccess: hasGraphicAccess(), hostStillTrusted: hostStillTrusted, emit: emit))

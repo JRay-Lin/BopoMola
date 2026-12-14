@@ -135,6 +135,48 @@ final class EnableCommandTests: XCTestCase {
         XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
     }
 
+    func testHostSwappedDuringRecheckIsNeverRegistered() {
+        var disabled = 0
+        let report = EnableCommand.run(
+            readState: { .init(modeListed: true, accepted: false, legacyEnabled: false) },
+            pause: { _ in },
+            hostStillTrusted: { false },
+            disable: { disabled += 1 },
+            fullFlow: { XCTFail("Registered a host that no longer passes the check"); return .init(outcome: .done) })
+        XCTAssertEqual(report, EnableCommand.report(.invalidHost))
+        XCTAssertEqual(disabled, 0)
+    }
+
+    func testHostSwappedAfterEnablingIsDisabledAgain() {
+        for outcome in [Registration.Outcome.done, .notAccepted, .enableFailed, .modeNotListed] {
+            var checks = 0
+            var disabled = 0
+            let report = EnableCommand.run(
+                readState: { .init(modeListed: false, accepted: false, legacyEnabled: false) },
+                pause: { _ in },
+                hostStillTrusted: { checks += 1; return checks == 1 },
+                disable: { disabled += 1 },
+                fullFlow: { .init(outcome: outcome) })
+            XCTAssertEqual(checks, 2)
+            XCTAssertEqual(disabled, 1)
+            XCTAssertEqual(report, EnableCommand.report(.invalidHost))
+        }
+    }
+
+    func testUnchangedHostIsCheckedBeforeAndAfterRegistering() {
+        var checks = 0
+        var disabled = 0
+        let report = EnableCommand.run(
+            readState: { .init(modeListed: false, accepted: false, legacyEnabled: false) },
+            pause: { _ in },
+            hostStillTrusted: { checks += 1; return true },
+            disable: { disabled += 1 },
+            fullFlow: { .init(outcome: .done) })
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(disabled, 0)
+        XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: registered and enabled"]))
+    }
+
     func testOnlyDeveloperIDWithGraphicAccessOnMacOS27OrLaterPromptsAndWaits() {
         for signed in [false, true] {
             for major in [26, 27, 28] {

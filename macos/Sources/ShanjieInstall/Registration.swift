@@ -237,6 +237,12 @@ public enum Registration {
         Set(inputSources(bundleID: bundleID, includeAllInstalled: true).filter(isEnabled).compactMap(inputModeID))
     }
 
+    public static func disableAll(bundleID: String) {
+        for source in inputSources(bundleID: bundleID, includeAllInstalled: true) where isEnabled(source) {
+            _ = TISDisableInputSource(source)
+        }
+    }
+
     /// Measured 2026-10-04: before the first log out after registration, both enable calls return
     /// noErr and this process's enabled list shows the mode, but not the input method itself,
     /// which stays disabled. Accepted means both the input method (no mode ID) and its `.zhuyin`

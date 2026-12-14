@@ -3,7 +3,7 @@ import UpdateHost
 
 package enum EnableCommand {
     package struct Host {
-        let bundleURL: URL
+        package let bundleURL: URL
         let bundleID: String
         let selfIsDeveloperID: Bool
     }
@@ -64,10 +64,17 @@ package enum EnableCommand {
         state.accepted && !state.legacyEnabled ? .skipDone : .fullFlow
     }
 
-    package static func run(host: Host, macOSMajorVersion: Int, hasGraphicAccess: Bool, emit: (String) -> Void) -> Report {
+    package static func run(
+        host: Host, macOSMajorVersion: Int, hasGraphicAccess: Bool, hostStillTrusted: @escaping () -> Bool,
+        emit: (String) -> Void
+    ) -> Report {
         guard let defaults = UserDefaults(suiteName: host.bundleID) else { return report(.invalidHost) }
         let bundleID = host.bundleID
-        return run(readState: { Registration.readState(bundleID: bundleID) }) {
+        return run(
+            readState: { Registration.readState(bundleID: bundleID) },
+            hostStillTrusted: hostStillTrusted,
+            disable: { Registration.disableAll(bundleID: bundleID) }
+        ) {
             Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID, defaults: defaults) {
                 waitForAcceptance(selfIsDeveloperID: host.selfIsDeveloperID, macOSMajorVersion: macOSMajorVersion,
                                   hasGraphicAccess: hasGraphicAccess, emit: emit) {
@@ -79,6 +86,7 @@ package enum EnableCommand {
 
     static func run(
         readState: () -> Registration.State, pause: (TimeInterval) -> Void = Registration.pause,
+        hostStillTrusted: () -> Bool = { true }, disable: () -> Void = {},
         fullFlow: () -> Registration.Result
     ) -> Report {
         let initial = readState()
@@ -92,7 +100,13 @@ package enum EnableCommand {
         if decision == .skipDone {
             return report(.registration(.init(outcome: .done, skipped: true)))
         }
-        return report(.registration(fullFlow()))
+        guard hostStillTrusted() else { return report(.invalidHost) }
+        let result = fullFlow()
+        guard hostStillTrusted() else {
+            disable()
+            return report(.invalidHost)
+        }
+        return report(.registration(result))
     }
 
     static func waitForAcceptance(

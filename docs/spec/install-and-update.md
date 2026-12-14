@@ -492,6 +492,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 - 參數只認「沒有參數」；其他（含空字串）在碰 TIS 之前以結束碼 2 結束。
 - 執行檔的真實路徑必須正好是 `<root>/<appName>/Contents/Helpers/善解輸入法`。`<root>` 只認 `/Library/Input Methods` 或 `<家目錄真實路徑>/Library/Input Methods`，家目錄取自 `getpwuid(getuid())`。正式版 `善解輸入法.app` 只配 `com.nyanako.inputmethod.shanjie`，開發版 `善解（開發版）.app` 只配 `com.nyanako.inputmethod.shanjie.dev`。路徑、名稱或 ID 不符就以結束碼 1 結束，不碰 TIS。
 - 小指令以 `SecCodeCopySelf` 取得自己，檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。符合時只接受正式版，並用 `SecStaticCodeCheckValidity` 驗證宿主的所有架構與內嵌程式碼，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 或其他簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
+- 符合 Developer ID 要求的小指令，在第一次呼叫會改 TIS 的函式之前、以及完整流程（含等待）結束之後，各重跑一次上面的路徑、名稱、ID 與宿主簽章檢查，且必須得到同一個 bundle：開頭的驗證與 `TISRegisterInputSource` 依路徑讀取 bundle 之間（例如升級緩衝的 2 秒）有空檔，宿主可能被換成同 ID 的其他 bundle。登記前不符就以結束碼 1 結束、不碰 TIS；登記後不符就停用這個 bundle ID 底下所有已啟用的輸入來源，以結束碼 1 結束。這只把空檔縮到兩次檢查之間，沒有完全消除。
 - 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式時，不呼叫任何會改 TIS 的函式，結束碼 0。其餘情況若一開始已列出模式，每 0.25 秒重讀一次，最多 2 秒，恢復到可跳過的狀態就結束。這段緩衝避免升級換檔時短暫的「未啟用」觸發重複登記，影響 Caps Lock 切換（§8）。
 - 一開始未列出模式，或緩衝結束仍不符合跳過條件，就跑 §5.8 的完整流程。即使模式已列出、仍未接受，也依使用者明確下達的啟用指令嘗試啟用，讓系統有機會詢問「允許」。
 - 啟用後仍未接受時，只有小指令符合上述 Developer ID 要求、macOS 主版本至少為 27，且登入工作階段有圖形介面存取權（`SessionGetInfo` 回報 `sessionHasGraphicAccess`），才印等待提示並每 0.5 秒重查一次，最多 120 秒。期間不再呼叫會改 TIS 的函式，接受了就回 0。可隨時按 Ctrl-C 中止等待，再到系統設定手動加入。任一條件不成立就不提示等待，和逾時一樣回 3 並印出系統設定步驟。
@@ -666,7 +667,7 @@ EOF
 | `RegistrationTests` | `macos/Tests/ShanjieInstallTests/RegistrationTests.swift` | 已啟用清單的判定、`decide` 全部組合、`accepted` 需要本體與 `.zhuyin`、未列出會重讀 2 秒、`moved` 永遠走完整流程、跳過時不改任何東西（以注入的計數斷言）、`waitUntilAccepted`（5 秒內接受／一直沒接受）、完整流程後不等 |
 | `InstallerFlowTests` | `macos/Tests/ShanjieInstallTests/InstallerFlowTests.swift` | 每個結果對應的畫面、換位置後的表格每一格、系統設定監看條件、挑 `.zhuyin` 模式、複製路徑的倚天延續（等檔案到磁碟才換檔、等待有上限、沒有延續時只換檔）、`layoutOnDisk` |
 | `InstallCommandTests` | `macos/Tests/ShanjieInstallTests/InstallCommandTests.swift` | `shanjie install` 的結束碼與訊息 |
-| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、升級時重讀最多 2 秒與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
+| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、呼叫 TIS 前後重驗宿主（登記前被換掉不登記、登記後被換掉就停用）、升級時重讀最多 2 秒與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
 
 - 不呼叫 TIS：狀態用注入的；沒有 `UpdateHost` 以外的 Sparkle 呼叫在測試裡。
 - `Updater` 與 `ShanjieUpdater` 的 Sparkle 接線不在單元測試裡（app target 沒有測試），由 §10.4 的虛擬機項目驗證。
