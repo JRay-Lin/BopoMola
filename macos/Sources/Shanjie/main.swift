@@ -35,6 +35,11 @@ func install() -> Int32 {
 /// (docs/spec/macos-shell.md §7). Only the running input method creates this; tests use MemoryLayoutStore.
 @MainActor
 final class DefaultsLayoutStore: LayoutStore {
+    var shiftEnterCommitOnly: Bool? {
+        get { UserDefaults.standard.object(forKey: "shiftEnterCommitOnly") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "shiftEnterCommitOnly") }
+    }
+
     var layout: String? {
         get { UserDefaults.standard.string(forKey: "layout") }
         set { UserDefaults.standard.set(newValue, forKey: "layout") }
