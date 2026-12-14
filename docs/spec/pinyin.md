@@ -37,7 +37,7 @@
 | 按鍵 | 結果 |
 |---|---|
 | a–z（無修飾鍵） | 開始組字 |
-| `key_scheme == 0`／`2`（Mac／新酷音）標點鍵 | 沿用 `flypy_punct`：單按 `, . ; /` 出全形（`，。；／`）；`` ` [ ] \ ' `` 依 `half_punct_of` 與 `punct_layout` 輸出（`punct_layout = 3` 時全 21 個 `Shift+符號` 與 5 個單按非注音符號皆送出拼音／雙拼標點，含 `……` U+2026×2、`——` U+2014×2、`＂` U+FF02、`《`／`》`、`、`）；`Ctrl+\`、`Option`／`Option+Shift` 規則 1o 立即送出；單按 `=` 一律直通（與半形設定位元 22 反灰一致） |
+| `key_scheme == 0`／`2`（Mac／新酷音）標點鍵 | 沿用 `flypy_punct`：單按 `, . ; /` 出全形（`，。；／`）；`` ` [ ] \ ' `` 與 `Shift+符號` 先看 `half_punct_of`（命中半形遮罩則優先輸出單一 ASCII，例如半形遮罩 bit 6 開啟時 `Shift+6` 出 `^` 而非 `……`），未命中再依 `punct_layout` 輸出（`punct_layout = 3` 時全 21 個 `Shift+符號` 與 5 個單按非注音符號皆送出拼音／雙拼標點，含 `……` U+2026×2、`——` U+2014×2、`＂` U+FF02、`《`／`》`、`、`）；`Ctrl+\`、`Option`／`Option+Shift` 規則 1o 立即送出；單按 `=` 一律直通（與半形設定位元 22 反灰一致） |
 | `key_scheme == 1`（微軟）標點鍵 | 單按 `, . ; /` 出全形；`Ctrl+符號`（`MS_CTRL_PUNCT`）與 `Ctrl+Shift+符號`（`MS_CTRL_SHIFT_PUNCT`）立即送出全形（`set_ctrl_punct` 開著時 `key_scheme == 0`／`2` 也一樣，`docs/spec/keys-and-composition.md` §4.1.1）；`Shift+符號` 與單按 `` ` [ ] \ ' = `` 直通 |
 | 其他鍵（數字、空白、Enter、Backspace、方向鍵、Shift+字母、不支援修飾鍵等）與 ASCII 狀態 | 直通（`handled` 0） |
 
