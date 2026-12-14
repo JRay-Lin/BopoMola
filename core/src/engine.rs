@@ -12957,6 +12957,9 @@ mod map_reads_tests {
         assert_eq!(e_nodir.predidx_error(), None);
         assert_eq!(e_nodir.lmidx_error(), None);
 
+        // Release `BlockFile` handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+        drop(e_nodir);
+        drop(e);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
