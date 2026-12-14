@@ -467,16 +467,18 @@ def full_width_checks(panel, c):
     c.commits.clear()
 
     # CAP_PASSWORD rejects TriggerProperty toggle.
+    # fcitx5 hides the IM status property while CAP_PASSWORD is active, so flush + pump before
+    # clearing CAP_PASSWORD to ensure TriggerProperty ran under CAP_PASSWORD without flipping to 半.
     c.caps(CAP_PASSWORD)
     panel.trigger_full_width()
     BUS.flush_sync(None)
     alive()
     pump(0.35)
-    still_full_under_pw = panel.label() == "全"
+    pw_label = panel.label()
     c.caps(0)
     check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle",
-          still_full_under_pw and panel.wait_label("全"),
-          repr((still_full_under_pw, panel.props)))
+          pw_label != "半" and panel.wait_label("全"),
+          repr((pw_label, panel.props)))
 
     # Composing (h) rejects TriggerProperty toggle without disturbing preedit or committing.
     c.commits.clear()
