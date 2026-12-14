@@ -532,7 +532,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win == 'true')
     runs-on: windows-2025
-    timeout-minutes: 45
+    # Raised 45 -> 60 on 2026-12-14: full `core=true && win=true` runs took 28m53s-44m00s
+    # across recent green runs (with Windows client/host/settings/setup tests ~22-23m + core
+    # unit/doc/rowstats ~11m) and hit the 45m ceiling at the final ARM64 Windows binaries step
+    # across PR #434 (3 attempts) and PR #413.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
