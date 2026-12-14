@@ -605,3 +605,231 @@ fn a_pick_and_a_toggle_carry_the_gate_sampled_with_them() {
     assert_eq!(seen, expect);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn cjk_spacing_disabled_leaves_commits_and_english_keys_verbatim() {
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    let d = tmp("cjkoff");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, _) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        let cfg = ClientConfig { cjk_spacing: false, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                send(&mut s, seq, &ServerMsg::Out(Out { commit: w("我用GPT寫"), ..out_with("") }));
+            }
+        }
+    });
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+    let (_, o) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o.unwrap().commit).unwrap(), "我用GPT寫");
+    // Right-Shift to English -> 'a' passes through without synthetic space.
+    let _ = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+    let (fm, _) = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+    assert!(fm & addon::MODE != 0 && x.ascii());
+    let (fa, oa) = c.key(&mut x, b'a' as u32, 30 + 8, 0, false, 0, b"kate");
+    assert_eq!(fa, addon::PASS);
+    assert!(oa.is_none());
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn cjk_spacing_enabled_covers_kate_english_exclusions_privacy_and_resets() {
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const B_KEY: (u32, u32) = (b'b' as u32, 48 + 8);
+    const SPACE_KEY: (u32, u32) = (0x0020, 57 + 8);
+    const LEFT_KEY: (u32, u32) = (0xff51, 105 + 8);
+
+    let d = tmp("cjkon");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, _) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        let cfg = ClientConfig { cjk_spacing: true, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut step = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                step += 1;
+                let out = match step {
+                    // 1: mixed commit
+                    1 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 2: cross-commit after Han -> " GPT"
+                    2 => Out { commit: w("GPT"), ..out_with("") },
+                    // 3: cross-commit after Ascii -> " 中文"
+                    3 => Out { commit: w("中文"), ..out_with("") },
+                    // 4: commit after Shift-tap + 'a'(" a") + 'b'(pass) + Shift-tap -> " 測試"
+                    4 => Out { commit: w("測試"), ..out_with("") },
+                    // 5: commit after English Space -> "測試" (no double space)
+                    5 => Out { commit: w("測試"), ..out_with("") },
+                    // 6: commit after English Left arrow -> "測試" (invalidated)
+                    6 => Out { commit: w("測試"), ..out_with("") },
+                    // 7: fresh window took_over composing key (empty commit)
+                    7 => Out { took_over: true, ..out_with("ㄘ") },
+                    // 8: fresh window Enter commits "測試" -> " 測試"
+                    8 => Out { commit: w("測試"), ..out_with("") },
+                    // 9..=11: excluded apps (konsole, code, app.devsuite.ptyxis)
+                    9..=11 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 12: empty program commit -> spaced "我用 GPT 寫"
+                    12 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 13: empty program commit after English 'a' (which reset to Unknown) -> "測試" (no leading space)
+                    13 => Out { commit: w("測試"), ..out_with("") },
+                    // 14: CAP_SENSITIVE commit -> verbatim "我用GPT寫"
+                    14 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 15: Normal commit after PrivateOnly English 'a' -> "測試" (no cross-privacy leak)
+                    15 => Out { commit: w("測試"), ..out_with("") },
+                    // 16: sticky private: start composing under CAP_SENSITIVE
+                    16 => out_with("測"),
+                    // 17: sticky private: return to Normal, commit "我用GPT寫" -> verbatim
+                    17 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 18: commit "測試" before focus_in reset
+                    18 => Out { commit: w("測試"), ..out_with("") },
+                    // 19: commit "GPT" after focus_in reset -> "GPT" (no leading space)
+                    19 => Out { commit: w("GPT"), ..out_with("") },
+                    // 20: commit "測試" before release reset
+                    20 => Out { commit: w("測試"), ..out_with("") },
+                    // 21: commit "GPT" after release reset -> "GPT" (no leading space)
+                    _ => Out { commit: w("GPT"), ..out_with("") },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+    });
+
+    let shift_tap = |c: &mut Client, x: &mut addon::Ctx, caps: u64, prog: &[u8]| {
+        let _ = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, false, caps, prog);
+        let (f, _) = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, true, caps, prog);
+        assert!(f & addon::MODE != 0);
+    };
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // 1-3: Mixed-English & bidirectional cross-commit spacing in kate.
+    let (_, o1) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "我用 GPT 寫");
+    let (_, o2) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), " GPT");
+    let (_, o3) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o3.unwrap().commit).unwrap(), " 中文");
+
+    // 4: Shift-tap -> 'a' commits " a" (EAT|APPLY) -> 'b' passes -> Shift-tap -> Chinese commits " 測試".
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    assert!(x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+    let (fb, ob) = c.key(&mut x, B_KEY.0, B_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fb, addon::PASS);
+    assert!(ob.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    assert!(!x.ascii());
+    let (_, o4) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o4.unwrap().commit).unwrap(), " 測試");
+
+    // 5: Space in English mode prevents double space.
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (fa2, oa2) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa2 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa2.unwrap().commit).unwrap(), " a");
+    let (fsp, osp) = c.key(&mut x, SPACE_KEY.0, SPACE_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fsp, addon::PASS);
+    assert!(osp.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (_, o5) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o5.unwrap().commit).unwrap(), "測試");
+
+    // 6: Arrow key invalidation in English mode.
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let _ = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    let (fleft, oleft) = c.key(&mut x, LEFT_KEY.0, LEFT_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fleft, addon::PASS);
+    assert!(oleft.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (_, o6) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o6.unwrap().commit).unwrap(), "測試");
+
+    // 7-8: Fresh window English -> Chinese took_over preserves Ascii and spaces commit.
+    let mut fresh = c.new_ctx();
+    c.focus_in(&mut fresh, b"kate");
+    shift_tap(&mut c, &mut fresh, 0, b"kate");
+    let (ffa, ofa) = c.key(&mut fresh, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(ffa, addon::PASS);
+    assert!(ofa.is_none());
+    shift_tap(&mut c, &mut fresh, 0, b"kate");
+    let (_, o7) = c.key(&mut fresh, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(o7.unwrap().took_over);
+    let (_, o8) = c.key(&mut fresh, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o8.unwrap().commit).unwrap(), " 測試");
+
+    // 9-11: Excluded apps (konsole, code, Flatpak app.devsuite.ptyxis) suppress commit & ascii spacing.
+    for app in [&b"konsole"[..], &b"code"[..], &b"app.devsuite.ptyxis"[..]] {
+        let mut ex = c.new_ctx();
+        c.focus_in(&mut ex, app);
+        let (_, oe) = c.key(&mut ex, H_SYM, H_CODE, 0, false, 0, app);
+        assert_eq!(String::from_utf16(&oe.unwrap().commit).unwrap(), "我用GPT寫");
+        shift_tap(&mut c, &mut ex, 0, app);
+        let (fe, oea) = c.key(&mut ex, A_KEY.0, A_KEY.1, 0, false, 0, app);
+        assert_eq!(fe, addon::PASS);
+        assert!(oea.is_none());
+    }
+
+    // 12-13: Empty program allows commit spacing, but English passthrough resets to Unknown and does not inject.
+    let mut emp = c.new_ctx();
+    c.focus_in(&mut emp, b"");
+    let (_, o12) = c.key(&mut emp, H_SYM, H_CODE, 0, false, 0, b"");
+    assert_eq!(String::from_utf16(&o12.unwrap().commit).unwrap(), "我用 GPT 寫");
+    shift_tap(&mut c, &mut emp, 0, b"");
+    let (femp, oemp) = c.key(&mut emp, A_KEY.0, A_KEY.1, 0, false, 0, b"");
+    assert_eq!(femp, addon::PASS);
+    assert!(oemp.is_none());
+    shift_tap(&mut c, &mut emp, 0, b"");
+    let (_, o13) = c.key(&mut emp, H_SYM, H_CODE, 0, false, 0, b"");
+    assert_eq!(String::from_utf16(&o13.unwrap().commit).unwrap(), "測試");
+
+    // 14-17: CAP_SENSITIVE suppression, PrivateOnly -> Normal no-leak, and sticky private blocked.
+    let mut priv_ctx = c.new_ctx();
+    c.focus_in(&mut priv_ctx, b"kate");
+    let (_, o14) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, addon::CAP_SENSITIVE, b"kate");
+    assert_eq!(String::from_utf16(&o14.unwrap().commit).unwrap(), "我用GPT寫");
+    shift_tap(&mut c, &mut priv_ctx, addon::CAP_SENSITIVE, b"kate");
+    let (fp, op) = c.key(&mut priv_ctx, A_KEY.0, A_KEY.1, 0, false, addon::CAP_SENSITIVE, b"kate");
+    assert_eq!(fp, addon::PASS);
+    assert!(op.is_none());
+    // Return to Normal & Chinese: no leading space from private 'a'.
+    shift_tap(&mut c, &mut priv_ctx, 0, b"kate");
+    let (_, o15) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o15.unwrap().commit).unwrap(), "測試");
+    // Sticky private: compose under CAP_SENSITIVE, return to Normal, commit must stay verbatim.
+    let (_, _) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, addon::CAP_SENSITIVE, b"kate");
+    let (_, o17) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o17.unwrap().commit).unwrap(), "我用GPT寫");
+
+    // 18-21: focus_in and release reset last_char_kind.
+    let (_, o18) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o18.unwrap().commit).unwrap(), "測試");
+    c.focus_in(&mut x, b"kate");
+    let (_, o19) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o19.unwrap().commit).unwrap(), "GPT");
+    let (_, o20) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o20.unwrap().commit).unwrap(), " 測試");
+    c.release(&mut x);
+    let (_, o21) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o21.unwrap().commit).unwrap(), "GPT");
+
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}

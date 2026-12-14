@@ -8,6 +8,7 @@
 //! (500 ms for a key or a pick, 40 ms for a poll, a release or a `SetApp`). R2: nothing typed, shown or named is kept beyond
 //! the call except what the engine's answer needs on screen, and nothing reaches a log.
 
+use crate::cjk_spacing::{self, LastCharKind};
 use crate::client::{self, ClientPort, ConnState, KeyAttempt, PeekFrameStatus, ReapResult, Reply, Step};
 use crate::poll::{self, Asked, Poller, TickKind, WriteOutcome};
 use crate::privacy::{self, Gate};
@@ -193,6 +194,12 @@ pub struct Ctx {
     preedit_len: usize,
     cursor_utf16: u32,
     poller: Poller,
+    /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
+    last_char_kind: LastCharKind,
+    /// Cached 1-bit exclusion for commit spacing (initialized fail-closed `true`; zero program strings kept, SEC-1).
+    excluded_commit: bool,
+    /// Cached 1-bit exclusion for English/Rule-21 passthrough spacing (initialized fail-closed `true`, SEC-1).
+    excluded_ascii: bool,
 }
 
 impl Ctx {
@@ -231,8 +238,49 @@ impl Ctx {
         self.preedit_hash = EMPTY_PREEDIT_HASH;
         self.preedit_len = 0;
         self.cursor_utf16 = 0;
+        self.last_char_kind = LastCharKind::Unknown;
         self.gate.composition_ended();
         self.poller.ended();
+    }
+}
+
+/// Applies `CjkSpacing` to `out.commit` BEFORE `ctx.take_out` calls `gate.composition_ended()`.
+/// Returns `blocked_before_end` so Rule 21 reuses the exact pre-`composition_ended()` gate state (`SEC-2`, `SEC-4`).
+fn apply_cjk_commit(ctx: &mut Ctx, spacing_on: bool, config_synced: bool, out: &mut Out) -> bool {
+    let blocked_before_end = ctx.gate.blocks_cjk_spacing() || ctx.excluded_commit || !config_synced;
+    if out.core_error || !spacing_on || blocked_before_end {
+        ctx.last_char_kind = LastCharKind::Unknown;
+    } else if !out.commit.is_empty() {
+        out.commit = cjk_spacing::apply_commit_utf16(&out.commit, true, false, &mut ctx.last_char_kind);
+    }
+    blocked_before_end
+}
+
+/// Constructs a synthetic `Out` carrying only a single commit string (for English-mode `CjkSpacing`).
+fn synthetic_commit_out(config_gen: u64, commit: Vec<u16>) -> Out {
+    Out {
+        config_gen,
+        ran: true,
+        core_error: false,
+        took_over: false,
+        handled: true,
+        pending: false,
+        pred_pending: false,
+        commit,
+        preedit: Vec::new(),
+        cursor_utf16: 0,
+        candidate_selected: -1,
+        candidate_first: 0,
+        candidate_total: 0,
+        candidate_vertical: 0,
+        candidate_columns: 0,
+        english_run_utf16_start: 0,
+        english_run_utf16_len: 0,
+        active_span_utf16_start: 0,
+        active_span_utf16_len: 0,
+        unfinished_span_utf16_start: 0,
+        unfinished_span_utf16_len: 0,
+        candidates: Vec::new(),
     }
 }
 
@@ -683,6 +731,7 @@ impl Client {
         let (disk, _) = c.read_disk_settings();
         c.scheme2 = disk.key_scheme == 2;
         c.layout = disk.layout;
+        c.config.cjk_spacing = disk.cjk_spacing;
         c
     }
 
@@ -828,12 +877,17 @@ impl Client {
         }
     }
 
+    /// Whether `out_config_gen` matches the last synced generation without disconnecting (for `!keep` / disconnected paths).
+    fn config_gen_matches(&self, out_config_gen: u64) -> bool {
+        out_config_gen == 0 || self.last_config_gen == 0 || out_config_gen == self.last_config_gen
+    }
+
     /// Ensures `self.last_config_gen` caught up with `out_config_gen` after `sync_conn_config()`.
     /// If `finish_out`'s `GetConfig` timed out with 0 bytes (`keep == true`), `conn.core.config.config_gen`
     /// stayed stale while `serve.rs` already cleared `full_width` for the new generation; drop the socket
     /// so both sides reset cleanly instead of inverting.
     fn ensure_config_gen_synced(&mut self, out_config_gen: u64) -> bool {
-        if out_config_gen != 0 && self.last_config_gen != 0 && out_config_gen != self.last_config_gen {
+        if !self.config_gen_matches(out_config_gen) {
             self.disconnect();
             return false;
         }
@@ -991,6 +1045,10 @@ impl Client {
             preedit_len: 0,
             cursor_utf16: 0,
             poller: Poller::default(),
+            last_char_kind: LastCharKind::Unknown,
+            // SEC-1: fail-closed until `focus_in` or `update_inner` classifies `program`.
+            excluded_commit: true,
+            excluded_ascii: true,
         }
     }
 
@@ -1129,7 +1187,10 @@ impl Client {
 
     /// The context took the focus: its app is named to the engine when connected (never connects by itself), and external
     /// `settings.conf` edits (from `bopomola-settings`) are re-read at most once per second.
-    pub fn focus_in(&mut self, ctx: &Ctx, program: &[u8]) {
+    pub fn focus_in(&mut self, ctx: &mut Ctx, program: &[u8]) {
+        ctx.last_char_kind = LastCharKind::Unknown;
+        ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
+        ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
         let now = self.now();
         if now.saturating_sub(self.last_scheme_check_ms) >= SCHEME_CHECK_GAP_MS {
             self.last_scheme_check_ms = now;
@@ -1157,6 +1218,7 @@ impl Client {
             }
             if !self.connected() {
                 self.layout = disk.layout;
+                self.config.cjk_spacing = disk.cjk_spacing;
             }
             if was_enabled && !self.full_width_enabled() {
                 self.bump_fw_gen();
@@ -1201,12 +1263,18 @@ impl Client {
     }
 
     fn update_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        // SEC-1: recompute both exclusion flags from `program` before checking the reset condition.
+        ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
+        ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
         let (purpose, hints) = gate_bits(caps, program);
         let was_composing = ctx.composing || ctx.poller.in_pending_key();
         // A key whose answer is still owed already reached the core, so it counts as composing (marks the composition private).
         if ctx.gate.set_content_type(purpose, hints, was_composing) && was_composing {
             self.release_inner(ctx);
             return CLEAR;
+        }
+        if ctx.gate.blocks_cjk_spacing() || ctx.excluded_commit {
+            ctx.last_char_kind = LastCharKind::Unknown;
         }
         PASS
     }
@@ -1309,15 +1377,42 @@ impl Client {
             return (flags, None);
         }
         self.shift.interrupt();
+        let ibus_st = ibus_state(states, false);
         if ctx.ascii && !ctx.composing {
+            // SEC-2 & SEC-4: gate synthetic injection on `!self.blocked() && !pending_key`, and
+            // unconditionally reset `last_char_kind = Unknown` whenever disabled/blocked/excluded/pending.
+            let pending = ctx.poller.in_pending_key()
+                || self.conn.as_ref().is_some_and(|c| c.core.pending_key.is_some());
+            if self.blocked()
+                || pending
+                || !self.config.cjk_spacing
+                || ctx.gate.blocks_cjk_spacing()
+                || ctx.excluded_commit
+                || ctx.excluded_ascii
+            {
+                ctx.last_char_kind = LastCharKind::Unknown;
+                return (flags, None);
+            }
+            if ctx.last_char_kind == LastCharKind::Han {
+                if let Some(ch) = cjk_spacing::strict_ascii_alnum(sym, ibus_st) {
+                    let commit = cjk_spacing::spaced_ascii_utf16(ch, false, &mut ctx.last_char_kind);
+                    return (flags | EAT | APPLY, Some(synthetic_commit_out(self.last_config_gen, commit)));
+                }
+            }
+            ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
             return (flags, None);
         }
-        let Some(k) = keys::map_key(sym, code.saturating_sub(8), ibus_state(states, false), ctx.window_open) else { return (flags, None) };
+        let Some(k) = keys::map_key(sym, code.saturating_sub(8), ibus_st, ctx.window_open) else {
+            ctx.last_char_kind = LastCharKind::Unknown;
+            return (flags, None);
+        };
         // Ctrl+; with nothing composing is fcitx5's (the clipboard).
         if k.kind == keys::KIND_CHAR && k.ch == u32::from(';') && k.modifiers & keys::MOD_CONTROL != 0 && !ctx.composing && !ctx.window_open {
+            ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         }
         if self.blocked() {
+            ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         }
         let now = self.now();
@@ -1361,6 +1456,8 @@ impl Client {
             if ctx.composing {
                 ctx.end();
                 flags |= END;
+            } else {
+                ctx.last_char_kind = LastCharKind::Unknown;
             }
             return finish(flags, owed);
         }
@@ -1414,12 +1511,10 @@ impl Client {
         ctx.poller.key();
         match reply {
             Reply::Out(mut o) => {
-                if self.connected() {
+                let config_synced = if self.connected() {
                     self.sync_conn_config();
-                    if self.ensure_config_gen_synced(o.config_gen)
-                        && is_shift_space
-                        && self.shift_space_toggled(&snap, &o, version_mismatch)
-                    {
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced && is_shift_space && self.shift_space_toggled(&snap, &o, version_mismatch) {
                         if snap.preedit_len == 0 {
                             self.confirm_scheme2_from_empty_shift_space();
                         }
@@ -1428,13 +1523,37 @@ impl Client {
                             self.apply_full_width_toggle(ctx, pre_flip_fw);
                         }
                     }
-                }
+                    synced
+                } else {
+                    self.config_gen_matches(o.config_gen)
+                };
+                let spacing_on = self.config.cjk_spacing;
+                let blocked_before_end = apply_cjk_commit(ctx, spacing_on, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 if o.handled {
                     flags |= EAT;
+                } else if !spacing_on
+                    || blocked_before_end
+                    || ctx.excluded_ascii
+                    || o.core_error
+                    || !o.preedit.is_empty()
+                    || o.candidate_selected >= 0
+                {
+                    // SEC-2: Rule 21 fail-closed guard reusing `blocked_before_end` sampled before `composition_ended()`.
+                    ctx.last_char_kind = LastCharKind::Unknown;
+                } else if ctx.last_char_kind == LastCharKind::Han {
+                    if let Some(ch) = cjk_spacing::strict_ascii_alnum(sym, ibus_st) {
+                        let extra = cjk_spacing::spaced_ascii_utf16(ch, false, &mut ctx.last_char_kind);
+                        o.commit.extend_from_slice(&extra);
+                        flags |= EAT | APPLY;
+                    } else {
+                        ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
+                    }
+                } else {
+                    ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
                 }
                 if let Some(prev) = owed {
-                    // The owed key committed first.
+                    // The owed key committed first (already spaced in `reap_owed`).
                     let mut c = prev.commit;
                     c.extend_from_slice(&o.commit);
                     o.commit = c;
@@ -1454,6 +1573,8 @@ impl Client {
                 if composing {
                     ctx.end();
                     flags |= END;
+                } else {
+                    ctx.last_char_kind = LastCharKind::Unknown;
                 }
                 finish(flags, owed)
             }
@@ -1488,13 +1609,15 @@ impl Client {
         ctx.poller.key();
         let Some((conn, mut port)) = self.port(hard) else { return (flags, None) };
         match conn.core.call_msg(&mut port, ClientMsg::Pick { ctx: ctx.id, index, allow_learning }) {
-            Ok((o, keep)) => {
-                if !keep {
+            Ok((mut o, keep)) => {
+                let config_synced = if !keep {
                     self.disconnect();
+                    self.config_gen_matches(o.config_gen)
                 } else {
                     self.sync_conn_config();
-                    self.ensure_config_gen_synced(o.config_gen);
-                }
+                    self.ensure_config_gen_synced(o.config_gen)
+                };
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (flags, Some(o))
             }
@@ -1539,18 +1662,17 @@ impl Client {
         let fd = conn.fd.as_raw_fd();
         let mut p = PollPort { core: &mut conn.core, sock: Port { fd, base, hard_ms: hard, br: &mut self.br }, ctx: ctx.id, comp, out: None, gave_up: false };
         ctx.poller.session(req, &mut p);
-        let (out, gave_up) = (p.out.take(), p.gave_up);
+        let (mut out, gave_up) = (p.out.take(), p.gave_up);
         if gave_up {
             self.disconnect();
             ctx.end();
             return (END, None);
         }
         self.sync_conn_config();
-        if let Some(o) = &out {
-            self.ensure_config_gen_synced(o.config_gen);
-        }
         let mut flags = if ctx.poller.armed() { POLL } else { PASS };
-        if let Some(o) = &out {
+        if let Some(o) = out.as_mut() {
+            let config_synced = self.ensure_config_gen_synced(o.config_gen);
+            let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, o);
             ctx.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             ctx.window_open = o.candidate_selected >= 0 && !o.candidates.is_empty();
             ctx.record_out_meta(o);
@@ -1578,7 +1700,7 @@ impl Client {
             self.disconnect();
         }
         match res {
-            ReapResult::Out(o) => {
+            ReapResult::Out(mut o) => {
                 if let Some((owner_ctx, _)) = pending_ss {
                     if owner_ctx != ctx.id {
                         self.disconnect();
@@ -1587,9 +1709,10 @@ impl Client {
                         return (if was { END } else { PASS }, None);
                     }
                 }
-                if self.connected() {
+                let config_synced = if self.connected() {
                     self.sync_conn_config();
-                    if self.ensure_config_gen_synced(o.config_gen) {
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced {
                         if let Some((_, snap)) = pending_ss {
                             if self.shift_space_toggled(&snap, &o, version_mismatch) {
                                 if snap.preedit_len == 0 {
@@ -1602,8 +1725,12 @@ impl Client {
                             }
                         }
                     }
-                }
+                    synced
+                } else {
+                    self.config_gen_matches(o.config_gen)
+                };
                 ctx.poller.clear_pending_key();
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (f, Some(o))
             }
@@ -1657,7 +1784,11 @@ impl Client {
             return (PASS, None);
         }
         ctx.ascii = !ctx.ascii;
-        if !ctx.composing || self.blocked() {
+        if self.blocked() {
+            ctx.last_char_kind = LastCharKind::Unknown;
+            return (MODE, None);
+        }
+        if !ctx.composing {
             return (MODE, None);
         }
         // `key` updated the gate from this event's capability flags before calling here; sampled now, with the toggle.
@@ -1668,13 +1799,15 @@ impl Client {
             return (MODE | END, None);
         };
         match conn.core.call_msg(&mut port, ClientMsg::SetAscii { ctx: ctx.id, on: ctx.ascii, allow_learning }) {
-            Ok((o, keep)) => {
-                if !keep {
+            Ok((mut o, keep)) => {
+                let config_synced = if !keep {
                     self.disconnect();
+                    self.config_gen_matches(o.config_gen)
                 } else {
                     self.sync_conn_config();
-                    self.ensure_config_gen_synced(o.config_gen);
-                }
+                    self.ensure_config_gen_synced(o.config_gen)
+                };
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (MODE | f, Some(o))
             }
@@ -2335,7 +2468,7 @@ mod tests {
             write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, ext_scheme)]);
             c.base = Instant::now() - Duration::from_secs(2);
             c.last_scheme_check_ms = 0;
-            c.focus_in(&ctx, b"kate");
+            c.focus_in(&mut ctx, b"kate");
             assert!(!c.scheme2);
             assert!(!c.connected(), "external 2 -> {ext_scheme} must disconnect to clear serve.rs full_width");
             assert!(!c.scheme2_confirmed, "external 2 -> {ext_scheme} must clear scheme2_confirmed");
@@ -2345,7 +2478,7 @@ mod tests {
             // External edit back to 2 while disconnected: must NOT resurrect scheme2_confirmed or seed stale base_gen.
             write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
             c.last_scheme_check_ms = 0;
-            c.focus_in(&ctx, b"kate");
+            c.focus_in(&mut ctx, b"kate");
             assert!(c.scheme2);
             assert!(!c.scheme2_confirmed, "external {ext_scheme} -> 2 must require fresh settle/confirmation");
             assert!(c.scheme2_settle_until_ms.is_some());
@@ -3279,13 +3412,13 @@ mod tests {
         c.base = Instant::now() - Duration::from_secs(5);
         write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 1)]);
         c.last_scheme_check_ms = 0;
-        c.focus_in(&ctx, b"kate");
+        c.focus_in(&mut ctx, b"kate");
         assert!(!c.scheme2);
         let (_, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
         assert!(c.connected());
         write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
         c.last_scheme_check_ms = 0;
-        c.focus_in(&ctx, b"kate");
+        c.focus_in(&mut ctx, b"kate");
         assert!(!c.connected(), "focus_in external 1 -> 2 while connected must disconnect");
         assert!(c.scheme2 && c.scheme2_base_gen.is_none());
         drop(c);
@@ -3325,5 +3458,345 @@ mod tests {
         drop(c2);
         server2.join().unwrap();
         std::fs::remove_dir_all(&xdg2).unwrap();
+    }
+
+    // ---- CjkSpacing security regression tests (LINUX-PARITY-2 SEC-1, SEC-2, SEC-4, SEC-6) ----
+
+    const A_SYM: u32 = b'a' as u32;
+    const A_CODE: u32 = 30 + 8;
+    const SHIFT_R_CODE: u32 = 54 + 8;
+
+    fn cjk_cfg(config_gen: u64, cjk_spacing: bool, shift_toggle: bool) -> ClientConfig {
+        ClientConfig { config_gen, key_scheme: 1, layout: 0, cjk_spacing, shift_toggle, shift_side: 0, ..ClientConfig::default() }
+    }
+
+    #[test]
+    fn sec1_ctx_starts_fail_closed_and_update_recomputes_exclusion() {
+        let xdg = temp_xdg("cjk-sec1");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+
+        // Pre-focus_in / pre-update: Ctx MUST start fail-closed (both excluded_* == true).
+        assert!(ctx.excluded_commit && ctx.excluded_ascii);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        let mut o = out_for(1, "");
+        o.commit = "我用GPT寫".encode_utf16().collect();
+        assert!(apply_cjk_commit(&mut ctx, true, true, &mut o));
+        assert_eq!(String::from_utf16(&o.commit).unwrap(), "我用GPT寫");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        // update() with normal app clears both flags.
+        assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+        assert!(!ctx.excluded_commit && !ctx.excluded_ascii);
+        ctx.last_char_kind = LastCharKind::Han;
+
+        // Mid-session update() to excluded terminal/invalid UTF-8/control char recomputes both flags & resets last_char_kind.
+        for bad in [&b"konsole"[..], &b"app.devsuite.ptyxis"[..], &b"\xff"[..], &b"kate\n"[..]] {
+            assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+            ctx.last_char_kind = LastCharKind::Han;
+            assert_eq!(c.update(&mut ctx, 0, bad), PASS);
+            assert!(ctx.excluded_commit && ctx.excluded_ascii, "expected excluded for {bad:?}");
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        }
+
+        // focus_in() resets last_char_kind and recomputes exclusions (empty program: commit allowed, ascii excluded).
+        assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+        ctx.last_char_kind = LastCharKind::Han;
+        c.focus_in(&mut ctx, b"");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        assert!(!ctx.excluded_commit && ctx.excluded_ascii);
+
+        drop(c);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn sec2_private_to_normal_no_leak_and_rule21_guards() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("cjk-sec2");
+        write_conf_xdg(&xdg, &[(ws::VAL_CJK_SPACING, 1), (ws::VAL_SHIFT_TOGGLE, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, true));
+            let mut key_n = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { .. } = m {
+                    key_n += 1;
+                    let out = match key_n {
+                        // 1: Normal commit "測試" after PrivateOnly English 'a' -> must NOT have leading space.
+                        1 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測試".encode_utf16().collect();
+                            o
+                        }
+                        // 2: Start composing "測" under CAP_SENSITIVE.
+                        2 => out_for(1, "測"),
+                        // 3: Return to Normal, press 'a' -> Rule 21 (!handled) commits "測" verbatim and must NOT inject " a".
+                        3 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o.handled = false;
+                            o
+                        }
+                        // 4: Normal commit "測" -> sets Han.
+                        4 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 5: Rule 21 with core_error=true -> must NOT inject and must reset to Unknown.
+                        5 => {
+                            let mut o = out_for(1, "");
+                            o.core_error = true;
+                            o.handled = false;
+                            o
+                        }
+                        // 6: Normal commit "測" -> sets Han.
+                        6 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 7: Rule 21 with non-empty preedit -> must NOT inject and must reset to Unknown.
+                        7 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.handled = false;
+                            o
+                        }
+                        // 8: Normal commit "測" -> sets Han.
+                        8 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 9: Rule 21 with candidate_selected >= 0 -> must NOT inject and must reset to Unknown.
+                        9 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.candidates = vec!["測".encode_utf16().collect()];
+                            o.candidate_selected = 0;
+                            o.candidate_total = 1;
+                            o.handled = false;
+                            o
+                        }
+                        // 10: Normal commit "測" with empty program -> sets Han.
+                        10 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 11: Rule 21 with empty program -> excluded_ascii blocks injection & resets to Unknown.
+                        _ => {
+                            let mut o = out_for(1, "");
+                            o.handled = false;
+                            o
+                        }
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        // Connect first via an initial commit so Welcome sets shift_toggle=true, cjk_spacing=true.
+        // Instead, trigger English mode under CAP_SENSITIVE after Welcome:
+        // First connect via key 1? Better: toggle ascii directly after connecting, or do PrivateOnly -> Normal first!
+        ctx.ascii = true;
+        ctx.last_char_kind = LastCharKind::Han;
+        // (a) Under CAP_SENSITIVE: English 'a' must pass through and reset last_char_kind = Unknown (never Ascii).
+        let (f_priv, o_priv) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, CAP_SENSITIVE, b"kate");
+        assert_eq!(f_priv, PASS);
+        assert!(o_priv.is_none());
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        // Return to Normal + Chinese: commit "測試" must have NO leading space (zero cross-privacy leak).
+        ctx.ascii = false;
+        let (_, o1) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "測試");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+
+        // (b) Sticky private composition -> Normal -> Rule 21 (!handled) reuses blocked_before_end.
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, CAP_SENSITIVE, b"kate");
+        assert!(ctx.composing());
+        let (f3, o3) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f3 & EAT, 0, "sticky-private Rule 21 must not eat/inject");
+        assert_eq!(String::from_utf16(&o3.unwrap().commit).unwrap(), "測");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        // (c) Rule 21 with core_error, non-empty preedit, or candidate_selected >= 0 must fail closed.
+        for _ in 0..3 {
+            let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+            let (f_r21, o_r21) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"kate");
+            assert_eq!(f_r21 & EAT, 0);
+            assert!(o_r21.unwrap().commit.is_empty());
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+            ctx.end();
+        }
+
+        // (d) Empty program allows commit spacing (sets Han) but Rule 21 resets to Unknown without injecting.
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        let (f_emp, o_emp) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"");
+        assert_eq!(f_emp & EAT, 0);
+        assert!(o_emp.unwrap().commit.is_empty());
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn sec4_english_blocked_or_pending_and_unsynced_config_gen_fail_closed() {
+        use std::os::unix::net::UnixListener;
+        // (a) Blocked client or active PendingKey must suppress English-mode synthetic injection and reset to Unknown.
+        let xdg1 = temp_xdg("cjk-sec4-blk");
+        write_conf_xdg(&xdg1, &[(ws::VAL_CJK_SPACING, 1)]);
+        let mut c1 = client_with_xdg(&xdg1);
+        let mut ctx1 = c1.new_ctx();
+        c1.focus_in(&mut ctx1, b"kate");
+        ctx1.ascii = true;
+
+        // Permanent breaker blocks injection.
+        ctx1.last_char_kind = LastCharKind::Han;
+        c1.br.permanent = true;
+        let (f_b, o_b) = c1.key(&mut ctx1, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_b, PASS);
+        assert!(o_b.is_none());
+        assert_eq!(ctx1.last_char_kind, LastCharKind::Unknown);
+
+        // PendingKey in poller blocks injection.
+        c1.br.permanent = false;
+        ctx1.last_char_kind = LastCharKind::Han;
+        ctx1.poller.enter_pending_key(c1.now());
+        let (f_p, o_p) = c1.key(&mut ctx1, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_p, PASS);
+        assert!(o_p.is_none());
+        assert_eq!(ctx1.last_char_kind, LastCharKind::Unknown);
+        drop(c1);
+        std::fs::remove_dir_all(&xdg1).unwrap();
+
+        // (b) 0-byte GetConfig timeout (keep==true) AND broken-pipe GetConfig (!keep) on bumped config_gen fail closed.
+        for close_on_get_config in [false, true] {
+            let xdg2 = temp_xdg(&format!("cjk-sec4-gen-{close_on_get_config}"));
+            write_conf_xdg(&xdg2, &[(ws::VAL_CJK_SPACING, 1)]);
+            let sock2 = xdg2.join("engine.sock");
+            let l2 = UnixListener::bind(&sock2).unwrap();
+            let server2 = std::thread::spawn(move || {
+                let (mut s, _) = l2.accept().unwrap();
+                send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, false));
+                let mut key_n = 0u32;
+                while let Some(f) = read_sock_frame(&mut s) {
+                    let (seq, m) = proto::decode_client(&f).unwrap();
+                    match m {
+                        ClientMsg::Key { .. } => {
+                            key_n += 1;
+                            let mut o = out_for(if key_n == 1 { 1 } else { 2 }, "");
+                            o.commit = (if key_n == 1 { "測試" } else { "我用GPT寫" }).encode_utf16().collect();
+                            send_sock_msg(&mut s, seq, &ServerMsg::Out(o));
+                        }
+                        ClientMsg::GetConfig => {
+                            if close_on_get_config {
+                                drop(s);
+                                break;
+                            } else {
+                                std::thread::sleep(Duration::from_millis(80));
+                                if let Some(frame) = proto::encode_server(seq, &ServerMsg::Config(cjk_cfg(2, false, false))) {
+                                    let _ = std::io::Write::write_all(&mut s, &frame);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+            let mut ctx2 = c2.new_ctx();
+            c2.focus_in(&mut ctx2, b"kate");
+            let (_, o1) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "測試");
+            assert_eq!(ctx2.last_char_kind, LastCharKind::Han);
+
+            // Key 2 returns config_gen=2 with failed/timed-out GetConfig -> MUST fail closed (no spacing, Unknown).
+            let (_, o2) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "我用GPT寫");
+            assert_eq!(ctx2.last_char_kind, LastCharKind::Unknown);
+            assert!(!c2.connected());
+
+            drop(c2);
+            server2.join().unwrap();
+            std::fs::remove_dir_all(&xdg2).unwrap();
+        }
+    }
+
+    #[test]
+    fn sec6_fresh_window_english_to_chinese_took_over_spaces_commit() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("cjk-sec6-to");
+        write_conf_xdg(&xdg, &[(ws::VAL_CJK_SPACING, 1), (ws::VAL_SHIFT_TOGGLE, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, true));
+            let mut key_n = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { .. } = m {
+                    key_n += 1;
+                    let out = match key_n {
+                        // ctx1 initial connection key
+                        1 => out_for(1, ""),
+                        // ctx2 first Chinese key takes over ownership from ctx1 with empty commit
+                        2 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.took_over = true;
+                            o
+                        }
+                        // ctx2 Enter commits "測試" -> must see Ascii preserved across took_over and emit " 測試".
+                        _ => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測試".encode_utf16().collect();
+                            o
+                        }
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx1 = c.new_ctx();
+        let (_, _) = c.key(&mut ctx1, H_SYM, H_CODE, 0, false, 0, b"kate");
+
+        // Fresh window (ctx2): right-Shift to English, type 'a' (sets Ascii), right-Shift back to Chinese,
+        // first key returns took_over=true (preserves Ascii), commit "測試" -> " 測試".
+        let mut ctx2 = c.new_ctx();
+        c.focus_in(&mut ctx2, b"kate");
+        let _ = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, false, 0, b"kate");
+        let (fm1, _) = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, true, 0, b"kate");
+        assert!(fm1 & MODE != 0 && ctx2.ascii());
+        let (fa, oa) = c.key(&mut ctx2, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(fa, PASS);
+        assert!(oa.is_none());
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Ascii);
+        let _ = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, false, 0, b"kate");
+        let (fm2, _) = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, true, 0, b"kate");
+        assert!(fm2 & MODE != 0 && !ctx2.ascii());
+
+        let (_, _) = c.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Ascii, "normal took_over with empty commit must preserve Ascii");
+        let (_, oc) = c.key(&mut ctx2, 0xff0d, 28 + 8, 0, false, 0, b"kate");
+        assert_eq!(String::from_utf16(&oc.unwrap().commit).unwrap(), " 測試");
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Han);
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
     }
 }

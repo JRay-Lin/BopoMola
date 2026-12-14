@@ -30,6 +30,10 @@ mod keys;
 #[allow(dead_code)]
 #[path = "../../engine/src/privacy.rs"]
 mod privacy;
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../../engine/src/cjk_spacing.rs"]
+mod cjk_spacing;
 /// The one constant of the Windows candidate window that the shared `client` reads.
 #[cfg(unix)]
 mod cand {

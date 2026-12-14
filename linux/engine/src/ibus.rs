@@ -19,6 +19,7 @@
 use crate::engine::{self, Answer, LearnAuth};
 use crate::profile::{AppIdentity, ClientPolicy};
 use crate::rerank::Owner;
+use bopomola_engine::cjk_spacing::{self, LastCharKind};
 use bopomola_engine::privacy::Gate;
 use bopomola_engine::restartlog::{self as rl, Answered, Diag, First};
 use bopomola_engine::shift_keys::{Seen, ShiftKeys};
@@ -514,6 +515,7 @@ impl Factory {
             full_width: false,
             registered_scheme2: None,
             shift: ShiftKeys::default(),
+            last_char_kind: LastCharKind::Unknown,
             last_preedit: None,
             table_shown: false,
             passive_shown: false,
@@ -571,6 +573,8 @@ struct Engine {
     registered_scheme2: Option<bool>,
     /// Which Shift keys are down, for the single-Shift tap.
     shift: ShiftKeys,
+    /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
+    last_char_kind: LastCharKind,
     /// The last preedit sent (text, cursor, active span): an unchanged one is not sent again, so a prediction snapshot does not redraw it.
     last_preedit: Option<(Vec<u16>, u32, u32, u32)>,
     /// A lookup table is on screen; only then is a `HideLookupTable` sent after a key.
@@ -587,10 +591,26 @@ struct Engine {
 }
 
 impl Engine {
-    async fn apply(&mut self, em: &SignalEmitter<'_>, o: &Out) {
-        if !o.commit.is_empty() {
-            let _ = Engine::commit_text(em, t::text(&t::utf16(&o.commit), false)).await;
+    /// Samples `(spacing_on, blocked)` for `CjkSpacing` before `gate.composition_ended()`.
+    fn cjk_spacing_state(&self) -> (bool, bool) {
+        let spacing_on = engine::ready() && engine::client_config().cjk_spacing;
+        let blocked = self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0);
+        (spacing_on, blocked)
+    }
+
+    async fn apply(&mut self, em: &SignalEmitter<'_>, o: &Out) -> (bool, bool) {
+        let (spacing_on, blocked_before_end) = self.cjk_spacing_state();
+        if o.core_error || !spacing_on || blocked_before_end {
+            self.last_char_kind = LastCharKind::Unknown;
+            if !o.commit.is_empty() {
+                let _ = Engine::commit_text(em, t::text(&t::utf16(&o.commit), false)).await;
+            }
+        } else if !o.commit.is_empty() {
+            let commit = cjk_spacing::apply_commit_str(&t::utf16(&o.commit), true, false, &mut self.last_char_kind);
+            let _ = Engine::commit_text(em, t::text(&commit, false)).await;
         }
+        // Else (`o.commit.is_empty() && spacing_on && !blocked_before_end && !o.core_error`):
+        // preserve `self.last_char_kind` so 15 ms `tick()` snapshots and empty `toggle()` do not wipe `Han`.
         let shown = (o.preedit.clone(), o.cursor_utf16, o.active_span_utf16_start, o.active_span_utf16_len);
         if !o.commit.is_empty() || self.last_preedit.as_ref() != Some(&shown) {
             if o.preedit.is_empty() {
@@ -625,6 +645,7 @@ impl Engine {
         } else {
             self.hide_table(em).await;
         }
+        (spacing_on, blocked_before_end)
     }
 
     /// Hide the table if one is shown and forget the passive row.
@@ -651,6 +672,7 @@ impl Engine {
         self.pending = false;
         self.last_preedit = None;
         self.shift.reset();
+        self.last_char_kind = LastCharKind::Unknown;
         self.passive_shown = false;
         self.hold_until = None;
         self.table_shown = false;
@@ -721,12 +743,15 @@ impl Engine {
     async fn answer(&mut self, em: &SignalEmitter<'_>, a: Answer) -> bool {
         match a {
             Answer::Out(o) => {
-                self.apply(em, &o).await;
+                let _ = self.apply(em, &o).await;
                 self.ensure_timer();
                 o.handled
             }
             // Not loaded yet, or the engine lock is busy: the key goes to the app.
-            Answer::NotReady | Answer::Busy => false,
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
+                false
+            }
         }
     }
 
@@ -741,9 +766,16 @@ impl Engine {
         // The 15 ms timer stops by itself: the core's answer says nothing is pending any more.
         self.hold_until = None;
         let auth = self.auth();
-        if let Answer::Out(o) = engine::set_ascii_with_auth(self.owner, self.english, auth) {
-            if !o.took_over {
-                self.apply(em, &o).await;
+        match engine::set_ascii_with_auth(self.owner, self.english, auth) {
+            Answer::Out(o) => {
+                if !o.took_over {
+                    let _ = self.apply(em, &o).await;
+                } else if self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0) {
+                    self.last_char_kind = LastCharKind::Unknown;
+                }
+            }
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
             }
         }
         if !self.composing {
@@ -767,7 +799,7 @@ impl Engine {
         if let PollResult::Snapshot { snap, out } = p.what {
             self.acked = snap;
             if !out.took_over {
-                self.apply(em, &out).await;
+                let _ = self.apply(em, &out).await;
             }
         }
         if self.hold_until.is_some_and(|t| Instant::now() >= t) {
@@ -830,21 +862,75 @@ impl Engine {
                 }
             }
         }
+        // Key releases (e.g. `Return` release after a Chinese commit) and bare `Shift_L`/`Shift_R`
+        // (when `ShiftToggle=0`) pass straight through without wiping `last_char_kind`.
+        if state & keys::IBUS_RELEASE_MASK != 0
+            || (cjk_spacing::is_shift_keysym(keyval) && !cjk_spacing::has_non_shift_mod(state))
+        {
+            return false;
+        }
         let (english, composing, window_open) = (self.english, self.composing, self.window_open);
+        if english && !composing {
+            // English with nothing composed: the app gets every key except when `CjkSpacing` inserts a space
+            // before a strict ASCII alnum right after `Han` (docs/spec/english-mixed.md §9).
+            let (spacing_on, blocked) = self.cjk_spacing_state();
+            if !spacing_on || blocked {
+                self.last_char_kind = LastCharKind::Unknown;
+                return false;
+            }
+            if self.last_char_kind == LastCharKind::Han {
+                if let Some(ch) = cjk_spacing::strict_ascii_alnum(keyval, state) {
+                    let text = cjk_spacing::spaced_ascii_str(ch, false, &mut self.last_char_kind);
+                    let _ = Engine::commit_text(&em, t::text(&text, false)).await;
+                    return true;
+                }
+            }
+            self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+            return false;
+        }
         let Some((a, toggled)) = self.send_key(|| {
             if english {
-                // English with nothing composed: the app gets every key, the core never sees it (docs/spec/keys-and-composition.md §9.2).
-                if !composing {
-                    return None;
-                }
                 keys::map_key_english(keyval, keycode, state, window_open)
             } else {
                 keys::map_key(keyval, keycode, state, window_open)
             }
         }) else {
+            self.last_char_kind = LastCharKind::Unknown;
             return false;
         };
-        let handled = self.answer(&em, a).await;
+        let handled = match a {
+            Answer::Out(o) => {
+                let (spacing_on, blocked_before_end) = self.apply(&em, &o).await;
+                self.ensure_timer();
+                if o.handled {
+                    true
+                } else if !spacing_on
+                    || blocked_before_end
+                    || o.core_error
+                    || !o.preedit.is_empty()
+                    || o.candidate_selected >= 0
+                {
+                    self.last_char_kind = LastCharKind::Unknown;
+                    false
+                } else if self.last_char_kind == LastCharKind::Han {
+                    if let Some(ch) = cjk_spacing::strict_ascii_alnum(keyval, state) {
+                        let text = cjk_spacing::spaced_ascii_str(ch, false, &mut self.last_char_kind);
+                        let _ = Engine::commit_text(&em, t::text(&text, false)).await;
+                        true
+                    } else {
+                        self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+                        false
+                    }
+                } else {
+                    self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+                    false
+                }
+            }
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
+                false
+            }
+        };
         if toggled {
             self.update_full_width(&em).await;
         }
@@ -870,6 +956,7 @@ impl Engine {
     async fn focus_in(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
         note_first(self.owner.ctx, First::FocusIn);
+        self.last_char_kind = LastCharKind::Unknown;
         // A panel that started after `Enable` has not seen the properties: a focus in is the point engines announce them again.
         self.register_engine_properties(&em).await;
     }
@@ -897,6 +984,7 @@ impl Engine {
         let _busy = Busy::enter();
         note_first(self.owner.ctx, First::Enable);
         self.english = false;
+        self.last_char_kind = LastCharKind::Unknown;
         self.register_engine_properties(&em).await;
     }
     async fn disable(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
@@ -956,6 +1044,8 @@ impl Engine {
         self.content_type = v;
         if self.gate.set_content_type(v.0, v.1, self.composing) {
             self.drop_composition(&em).await;
+        } else if self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0) {
+            self.last_char_kind = LastCharKind::Unknown;
         }
     }
     /// False: ibus-daemon uses FocusIn/FocusOut and one engine object per input context (`FOCUS_ID`).
