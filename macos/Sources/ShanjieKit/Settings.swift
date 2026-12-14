@@ -150,6 +150,8 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var legalPack = false
     /// 命理與占星詞 (docs/spec/lexicon-and-packs.md §4.2): off until chosen.
     @Published public private(set) var astroPack = false
+    /// 組字時按 Shift + Enter 只送出文字 (docs/spec/keys-and-composition.md §7.1).
+    @Published public private(set) var shiftEnterCommitOnly = false
     /// 單按 Shift 切換中英 (docs/spec/keys-and-composition.md §9.1). Default false since docs/spec/english-mixed.md §10.1.
     @Published public private(set) var shiftToggle = false
     /// 用哪一側的 Shift (docs/spec/keys-and-composition.md §9.1); its control is greyed while the toggle is off (`shiftSideEnabled`).
@@ -271,6 +273,7 @@ public final class SettingsModel: ObservableObject {
         medicalPack = shell.medicalPackOn
         legalPack = shell.legalPackOn
         astroPack = shell.astroPackOn
+        shiftEnterCommitOnly = shell.shiftEnterCommitOnly
         shiftToggle = shell.shiftToggleOn
         shiftSide = shell.shiftSide
         punctLayout = shell.punctLayout
@@ -349,6 +352,7 @@ public final class SettingsModel: ObservableObject {
     public func setMedicalPack(_ on: Bool) { shell.setMedicalPack(on) }
     public func setLegalPack(_ on: Bool) { shell.setLegalPack(on) }
     public func setAstroPack(_ on: Bool) { shell.setAstroPack(on) }
+    public func setShiftEnterCommitOnly(_ on: Bool) { shell.setShiftEnterCommitOnly(on) }
     public func setShiftToggle(_ on: Bool) { shell.applyShiftToggle(on) }
     public func setShiftSide(_ side: ShiftTap.Side) { shell.setShiftSide(side) }
     public func setPunctLayout(_ layout: PunctLayout) { shell.applyPunctLayout(layout) }

@@ -169,6 +169,8 @@ public protocol LayoutStore: AnyObject {
     var layout: String? { get set }
     /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1): `apple`, `mcbopomofo`, or `pinyin` (`PunctLayout`); absent or unknown is `apple`.
     var punctLayout: String? { get set }
+    /// Consume Shift+Enter after a commit (§7.1). Absent means off.
+    var shiftEnterCommitOnly: Bool? { get set }
 }
 
 /// The in-memory LayoutStore.
@@ -176,6 +178,7 @@ public protocol LayoutStore: AnyObject {
 public final class MemoryLayoutStore: LayoutStore {
     public var layout: String?
     public var punctLayout: String?
+    public var shiftEnterCommitOnly: Bool?
     public init(_ layout: String? = nil, punctLayout: String? = nil) {
         self.layout = layout
         self.punctLayout = punctLayout
@@ -1576,6 +1579,13 @@ public final class Shell {
             if clear { self?.clearLearning() }
             done?()
         }
+    }
+
+    var shiftEnterCommitOnly: Bool { layoutStore.shiftEnterCommitOnly ?? false }
+
+    func setShiftEnterCommitOnly(_ on: Bool) {
+        layoutStore.shiftEnterCommitOnly = on
+        changed()
     }
 
     func changed() { NotificationCenter.default.post(name: Shell.didChangeSettings, object: self) }
@@ -3144,15 +3154,22 @@ public final class Session {
                 if code != 0 { Log.shell.error("shanjie_engine_set_left_context failed, code \(code)") }
             }
         }
-        switch engine.key(key) {
+        let commitOnly = key.kind == KeyMap.enter && key.modifiers == KeyMap.modifiers(.shift)
+            && shell.composing && shell.shiftEnterCommitOnly
+        // Hanyu Pinyin eats Shift+Enter without committing. Plain Enter commits its picked text and raw letters.
+        var coreKey = key
+        if commitOnly && shell.mode == .pinyin { coreKey.modifiers = 0 }
+        switch engine.key(coreKey) {
         case .ok(let o):
             // handled 0 with nothing to commit is a pure pass-through (docs/spec/keys-and-composition.md §4.1 rules 1 and 22): the
             // core's state is unchanged, so the client is not touched either. The app inserts or moves
             // the cursor by itself then, so p is unknown (docs/spec/english-mixed.md §9).
             if o.handled || !o.commit.isEmpty { apply(o, seq: predSeq) }
             if shell.predLog.enabled, let n = engine.predCatchUps() { shell.predLog.catchUps(predSeq, n) }
-            if !o.handled { spacingPrev = nil }
-            return o.handled
+            // Preserve candidate selection and suppress pass-through only when text was committed.
+            let handled = o.handled || (commitOnly && !o.commit.isEmpty)
+            if !handled { spacingPrev = nil }
+            return handled
         case .failed(let c):
             return fail(c)
         }

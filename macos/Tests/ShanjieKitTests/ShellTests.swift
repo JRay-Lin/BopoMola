@@ -54,6 +54,95 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.text, "你好ㄅ你ㄇ")
     }
 
+    func testShiftEnterCommitOnlyConsumesTheKeyWhenTextIsCommitted() throws {
+        let store = MemoryLayoutStore()
+        let shell = makeShell(store: store, english: MemoryEnglishStore(false))
+        let model = SettingsModel(shell: shell)
+        let c = Controller(shell)
+        c.session.activate()
+        XCTAssertFalse(model.shiftEnterCommitOnly)
+
+        model.setShiftEnterCommitOnly(true)
+        XCTAssertTrue(model.shiftEnterCommitOnly)
+        XCTAssertEqual(store.shiftEnterCommitOnly, true)
+        XCTAssertFalse(c.press(Keys.enter, flags: .shift), "an empty composition still passes the key on")
+
+        c.type("su3 ")
+        XCTAssertTrue(c.panel.visible)
+        let candidate = try XCTUnwrap(c.panel.items.first)
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, "", "Shift+Enter still chooses a candidate")
+        XCTAssertEqual(c.client.marked, candidate)
+
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, candidate)
+        c.type("1")
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_KeypadEnter), flags: [.shift, .numericPad]), "keypad Enter follows the same rule")
+        XCTAssertEqual(c.client.text, candidate + "ㄅ")
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertFalse(c.press(Keys.enter, flags: .shift))
+
+        model.setShiftEnterCommitOnly(false)
+        c.type("su3")
+        let marked = c.client.marked
+        XCTAssertFalse(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, candidate + "ㄅ" + marked)
+    }
+
+    func testShiftEnterCommitOnlyRestoresPreferenceAndPreservesShortcuts() {
+        let store = MemoryLayoutStore()
+        store.shiftEnterCommitOnly = true
+        let c = Controller(makeShell(store: store, english: MemoryEnglishStore(false)))
+        c.session.activate()
+        c.type("su3cl3")
+        for modifier: NSEvent.ModifierFlags in [.command, .control, .option] {
+            XCTAssertFalse(c.press(Keys.enter, flags: [.shift, modifier]))
+            XCTAssertEqual(c.client.marked, "你好")
+            XCTAssertEqual(c.client.text, "")
+        }
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, "你好")
+        XCTAssertFalse(c.press(Keys.enter, flags: .shift))
+    }
+
+    func testShiftEnterCommitOnlyPreservesRawPinyinInput() {
+        for (layout, keys) in [("flypy", "nihk"), ("pinyin", "women")] {
+            let store = MemoryLayoutStore(layout)
+            store.shiftEnterCommitOnly = true
+            let c = Controller(makeShell(store: store, english: MemoryEnglishStore(false)))
+            c.session.activate()
+            c.type(keys)
+            XCTAssertTrue(c.press(Keys.enter, flags: .shift), layout)
+            XCTAssertEqual(c.client.text, keys, layout)
+            XCTAssertEqual(c.client.marked, "", layout)
+            XCTAssertFalse(c.press(Keys.enter, flags: .shift), layout)
+        }
+    }
+
+    func testPinyinShiftEnterLeavesCompositionIntactByDefault() {
+        let c = Controller(makeShell(store: MemoryLayoutStore("pinyin")))
+        c.session.activate()
+        c.type("women")
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.marked, "women")
+        XCTAssertEqual(c.client.text, "")
+    }
+
+    func testShiftEnterCommitOnlySelectsAnEnteredPredictionBeforeCommitting() throws {
+        let store = MemoryLayoutStore()
+        store.shiftEnterCommitOnly = true
+        let c = Controller(makeShell(store: store))
+        c.session.activate()
+        c.type("s")
+        XCTAssertTrue(c.press(UInt16(kVK_Tab)))
+        let prediction = try XCTUnwrap(c.panel.items.first)
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertEqual(c.client.marked, prediction)
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(c.client.text, prediction)
+    }
+
     func testOptionDeleteClearsMarkedTextAndTheNextSyllableStartsFresh() {
         let c = Controller(makeShell(english: MemoryEnglishStore(false)))
         c.session.activate()
