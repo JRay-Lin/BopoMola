@@ -1349,9 +1349,10 @@ fn pipe_server_default_mask_29_and_quotes_hot_reload() {
     let mut all_on = quotes_on;
     all_on.pack_medical = true;
     all_on.pack_legal = true;
-    check(driver.apply(all_on), "ReloadDriver applies medical=true and legal=true");
+    all_on.pack_astro = true;
+    check(driver.apply(all_on), "ReloadDriver applies medical=true, legal=true and astro=true");
     match c.call(&ClientMsg::GetConfig) {
-        ServerMsg::Config(wire_cfg) => check(wire_cfg.loaded_packs_mask == 0x7F, "pipe GetConfig propagates loaded_packs_mask 0x7F"),
+        ServerMsg::Config(wire_cfg) => check(wire_cfg.loaded_packs_mask == 0xFF, "pipe GetConfig propagates loaded_packs_mask 0xFF"),
         _ => fail("GetConfig did not return Config"),
     }
 

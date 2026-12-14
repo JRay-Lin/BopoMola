@@ -61,7 +61,9 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// (7 packs; `ClientConfig` stays 23 fields / 38 bytes), and appends `unfinished_span_utf16_start: u32` and
 /// `unfinished_span_utf16_len: u32` after `active_span_utf16_len` in `Out` (fixed header 48 -> 56 bytes). A PROTO 11 host
 /// answers a PROTO 12 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 12;
+/// 13 (PACK-ASTRO): widens `LOADED_PACKS_MAX_MASK` from `0x7F` (7 packs) to `0xFF` (8 packs; `ClientConfig` stays 23 fields / 38 bytes).
+/// A PROTO 12 host answers a PROTO 13 `Hello` with `Refuse { 1 }`, and vice versa.
+pub const PROTO: u16 = 13;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -121,8 +123,8 @@ pub const REFUSE_CLIENT: u32 = 3;
 pub const LEARNING_STATUS_UNAVAILABLE: u8 = 1 << 0;
 pub const LEARNING_STATUS_CANNOT_SAVE: u8 = 1 << 1;
 
-/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0x7F`, up to 7 word packs).
-pub const LOADED_PACKS_MAX_MASK: u8 = 0x7F;
+/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0xFF`, up to 8 word packs).
+pub const LOADED_PACKS_MAX_MASK: u8 = 0xFF;
 
 /// Per-connection `ClientConfig.app_chat_state` values (WIN-W12 S3).
 pub const APP_CHAT_HIDDEN: u8 = 0;
@@ -228,7 +230,7 @@ pub struct ClientConfig {
     pub demote_sensitive: bool,
     /// Whether semantic reranking is enabled (`Rerank`).
     pub rerank: bool,
-    /// 7-bit mask of word packs actually loaded in the live engine (`0..=0x7F`).
+    /// 8-bit mask of word packs actually loaded in the live engine (`0..=0xFF`).
     pub loaded_packs_mask: u8,
     /// Per-connection chat/formal toggle state overlaid by the host (`0` hidden, `1` formal, `2` chat).
     pub app_chat_state: u8,
@@ -1156,16 +1158,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_12_version_and_refuse_and_pushed() {
-        assert!(PROTO == 12);
+    fn proto_13_version_and_refuse_and_pushed() {
+        assert!(PROTO == 13);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 12, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 13, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 12 client reads older Refuse { 1 }.
-        for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16] {
+        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 13 client reads older Refuse { 1 }.
+        for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16] {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1253,18 +1255,18 @@ mod tests {
             let mut sz_cfg = base;
             sz_cfg.candidate_size = sz;
             let frame = encode_server(1, &ServerMsg::Config(sz_cfg)).unwrap();
-            assert_eq!(frame.len(), HEADER_LEN + 38, "ClientConfig body length in PROTO 12 is 38 bytes");
+            assert_eq!(frame.len(), HEADER_LEN + 38, "ClientConfig body length in PROTO 13 is 38 bytes");
             assert_eq!(frame[HEADER_LEN + 37], sz, "candidate_size sits at trailing body offset 37");
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(sz_cfg))));
         }
-        // PROTO 12 widens loaded_packs_mask to 7 bits (0x00..=0x7F).
-        for mask in [0x00u8, 0x1F, 0x20, 0x40, 0x7F] {
+        // PROTO 13 widens loaded_packs_mask to 8 bits (0x00..=0xFF).
+        for mask in [0x00u8, 0x1F, 0x20, 0x40, 0x7F, 0x80, 0xFF] {
             let mut m_cfg = base;
             m_cfg.loaded_packs_mask = mask;
             let frame = encode_server(1, &ServerMsg::Config(m_cfg)).unwrap();
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(m_cfg))));
         }
-        let bad: [fn(&mut ClientConfig); 15] = [
+        let bad: [fn(&mut ClientConfig); 13] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 4,
             |c| c.punct_layout = 2,
@@ -1274,8 +1276,6 @@ mod tests {
             |c| c.rerank_levels_mask = 8,
             |c| c.learning_status_flags = 4,
             |c| c.learning_status_flags = 0x80,
-            |c| c.loaded_packs_mask = 0x80,
-            |c| c.loaded_packs_mask = 0xFF,
             |c| c.app_chat_state = 3,
             |c| c.app_chat_state = 0xFF,
             |c| c.candidate_size = 3,
@@ -1468,6 +1468,19 @@ mod tests {
     fn the_pipe_name_has_no_version() {
         let prefix = if cfg!(feature = "release-ids") { "shanjie-" } else { "shanjie-dev-" };
         assert!(pipe_name("S-1-5-21-1-2-3-1001", 1) == format!(r"\\.\pipe\{prefix}S-1-5-21-1-2-3-1001-1"));
+    }
+
+    #[test]
+    fn proto_13_accepts_all_8_pack_bits_and_refuses_proto_12_hello() {
+        assert_eq!(PROTO, 13);
+        assert_eq!(LOADED_PACKS_MAX_MASK, 0xFF);
+        let mut cfg = cfg();
+        cfg.loaded_packs_mask = 0xFF;
+        let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
+        assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
+        let mut old_hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
+        old_hello[4..6].copy_from_slice(&12u16.to_le_bytes());
+        assert!(matches!(HostSession::default().accept(&old_hello), Accept::VersionMismatch(1)));
     }
 
     struct Rng(u64);

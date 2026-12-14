@@ -134,10 +134,18 @@ enum TestData {
     static let legalBoostKeys = "ej/ 5/4"
     /// The legal pack's protect row for `legalPackRow`'s word (same arrangement as `medicalProtectRow`).
     static let legalProtectRow = "普納訴願\tㄆㄨˇ ㄋㄚˋ ㄙㄨˋ ㄩㄢˋ\tpin\n"
+    /// The astro pack's one row, a made-up word the base lexicon cannot spell (same arrangement as `legalPackRow`). Typed as `astroPackKeys`.
+    static let astroPackRow = "ㄆㄨˇ-ㄋㄚˋ-ㄗˇ-ㄨㄟ\t普納紫微\t-6.60980192\tastro\n"
+    static let astroPackKeys = "qj3s84y3jo "
+    /// The astro pack's word-boost row for 風水渙 (a base-lexicon pair that loses to 風水換 under the n-gram), written like `legalBoostRow`. Typed as `astroBoostKeys`.
+    static let astroBoostRow = "風水渙\tㄈㄥ ㄕㄨㄟˇ ㄏㄨㄢˋ\tbase\tdomain 121 vs 0; X=風水換\n"
+    static let astroBoostKeys = "z/ gjo3cj04"
+    /// The astro pack's protect row for `astroPackRow`'s word (same arrangement as `legalProtectRow`).
+    static let astroProtectRow = "普納紫微\tㄆㄨˇ ㄋㄚˋ ㄗˇ ㄨㄟ\tpin\n"
 
     /// Adds Resources/packs/acg-add.tsv (a symlink to the repo's pack) like the app bundle has it. Opt-in: tests
     /// that write their own pack file into `packs` must not get a link through which they would overwrite the repo's.
-    static func addBundledPack(to dir: URL, itPack: Bool = true, beautyPack: Bool = true, memePack: Bool = true, medicalPack: Bool = false, legalPack: Bool = false) throws {
+    static func addBundledPack(to dir: URL, itPack: Bool = true, beautyPack: Bool = true, memePack: Bool = true, medicalPack: Bool = false, legalPack: Bool = false, astroPack: Bool = false) throws {
         let packs = dir.appendingPathComponent("packs", isDirectory: true)
         try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
         // The IT+AI pack's one row (the selftest word, core/tests/engine_pack.rs): a real file, so the test does not depend on the generated data/packs/it-add.tsv.
@@ -154,6 +162,11 @@ enum TestData {
             try legalPackRow.write(to: packs.appendingPathComponent("legal-add.tsv"), atomically: true, encoding: .utf8)
             try legalBoostRow.write(to: packs.appendingPathComponent("legal-boost.tsv"), atomically: true, encoding: .utf8)
             try legalProtectRow.write(to: packs.appendingPathComponent("legal-protect.tsv"), atomically: true, encoding: .utf8)
+        }
+        if astroPack {
+            try astroPackRow.write(to: packs.appendingPathComponent("astro-add.tsv"), atomically: true, encoding: .utf8)
+            try astroBoostRow.write(to: packs.appendingPathComponent("astro-boost.tsv"), atomically: true, encoding: .utf8)
+            try astroProtectRow.write(to: packs.appendingPathComponent("astro-protect.tsv"), atomically: true, encoding: .utf8)
         }
         try FileManager.default.createSymbolicLink(at: packs.appendingPathComponent("acg-add.tsv"),
                                                    withDestinationURL: repo.appendingPathComponent("data/packs/acg-add.tsv"))
