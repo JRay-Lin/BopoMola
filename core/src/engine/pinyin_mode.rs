@@ -11,6 +11,7 @@ use crate::learn::{context_key, record_key};
 use crate::lm::{PatternDecodeCache, SinitLayer};
 use crate::pattern::{PatternIndex, UnitKey, MAX_PATTERN_LEN};
 use crate::pinyin::decode::{normalize, piece_byte_spans, Frontend, PrefixWordReading};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -60,6 +61,15 @@ impl SentenceData {
         }
         Some((self.byte_spans[pw.syllables - 1].1, pw.word.as_str(), pw.reading.as_slice()))
     }
+
+    fn last_word_bytes(&self) -> Option<(usize, usize)> {
+        let last = self.words.last()?.syllables;
+        if last == 0 {
+            return None;
+        }
+        let end: usize = self.words.iter().map(|word| word.syllables).sum();
+        Some((self.byte_spans.get(end - last)?.0, self.byte_spans.get(end - 1)?.1))
+    }
 }
 
 /// What picking a candidate does. Holds input text: no `Debug`.
@@ -104,6 +114,8 @@ struct PrefixCacheTag {
 pub(super) struct PinyinState {
     /// Text picked so far (prefix words), not yet committed.
     picked: String,
+    /// Byte offsets of picked words, including one shortened by Backspace.
+    picked_word_starts: Vec<usize>,
     /// Pinyin not yet converted: only a-z and `'`.
     letters: String,
     /// Up to `TOPK` (8) distinct non-empty whole-line sentences from the latest n-gram decode,
@@ -153,6 +165,16 @@ impl PinyinState {
         self.prefix_cache = None;
     }
 
+    /// Release decode/prefix caches (freeing backing allocations) and optionally drop the
+    /// lazily-built `Frontend` when another layout is active (`SEC-3A-03`).
+    pub(super) fn trim_caches(&mut self, drop_front: bool) {
+        self.decode_cache = PatternDecodeCache::default();
+        self.prefix_cache = None;
+        if drop_front {
+            self.front = None;
+        }
+    }
+
     /// Rebuilds the displayed candidate list (`<= PINYIN_SENTENCES` sentences from `rerank_pool`,
     /// followed by non-duplicate prefix words from `prefix_words`).
     pub(super) fn rebuild_cands(&mut self) {
@@ -182,6 +204,7 @@ impl PinyinState {
     /// Clears the composition (keeps the front end).
     pub(super) fn clear(&mut self) {
         self.picked.clear();
+        self.picked_word_starts.clear();
         self.letters.clear();
         self.rerank_pool.clear();
         self.prefix_words.clear();
@@ -347,7 +370,7 @@ impl Engine {
         if is_char {
             if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
                 self.clear_left();
-                return (true, p.to_string());
+                return (true, p.into_owned());
             }
         }
 
@@ -396,6 +419,11 @@ impl Engine {
 
         // Option (with or without Shift) on a key of rule 1o's table is eaten while composing.
         if is_char && m & !MOD_SHIFT == MOD_OPTION && option_char(k.ch, m & MOD_SHIFT != 0).is_some() {
+            return eaten;
+        }
+
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION {
+            self.pinyin_delete_previous_word(st);
             return eaten;
         }
 
@@ -474,10 +502,10 @@ impl Engine {
         if is_char && !self.ascii {
             let mark = self
                 .flypy_punct(k.ch, m, ms, ctrl_bs)
-                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None });
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None });
             if let Some(p) = mark {
                 let mut text = Self::pinyin_best_text(st);
-                text.push(p);
+                text.push_str(&p);
                 self.pinyin_learn_commit(st);
                 self.pinyin_done(st);
                 return (true, text);
@@ -517,18 +545,7 @@ impl Engine {
                     }
                 } else {
                     st.picked.pop();
-                    st.clear_cache();
-                    let kept = st.picked.chars().count();
-                    st.pending.retain(|s| s.picked_end <= kept);
-                    if st.picked.is_empty() {
-                        self.pinyin_done(st);
-                    } else {
-                        let ctx = format!("{}{}", st.base, st.picked);
-                        self.set_left_context(&ctx);
-                        self.left_fresh = false;
-                        self.invalidate();
-                        self.path.clear();
-                    }
+                    self.pinyin_after_picked_delete(st);
                 }
                 eaten
             }
@@ -548,6 +565,43 @@ impl Engine {
             }
             // Shift+Enter, Shift+Space, Delete, Home, End, Tab and the rest: eaten.
             _ => eaten,
+        }
+    }
+
+    fn pinyin_delete_previous_word(&mut self, st: &mut PinyinState) {
+        if st.letters.is_empty() {
+            st.picked.truncate(st.picked_word_starts.last().copied().unwrap_or(0));
+            self.pinyin_after_picked_delete(st);
+            return;
+        }
+
+        let letters = st.letters.trim_end_matches('\'');
+        let keep = match st.rerank_pool.first().and_then(|(_, data)| data.last_word_bytes()) {
+            Some((_, end)) if end < letters.len() => end,
+            Some((start, _)) => start,
+            None => letters.rfind('\'').unwrap_or(0),
+        };
+        st.letters.truncate(letters[..keep].trim_end_matches('\'').len());
+        if st.is_empty() {
+            self.pinyin_done(st);
+        } else {
+            self.pinyin_refresh(st);
+        }
+    }
+
+    fn pinyin_after_picked_delete(&mut self, st: &mut PinyinState) {
+        st.picked_word_starts.retain(|&start| start < st.picked.len());
+        let kept = st.picked.chars().count();
+        st.pending.retain(|s| s.picked_end <= kept);
+        if st.picked.is_empty() {
+            self.pinyin_done(st);
+        } else {
+            st.clear_cache();
+            let ctx = format!("{}{}", st.base, st.picked);
+            self.set_left_context(&ctx);
+            self.left_fresh = false;
+            self.invalidate();
+            self.path.clear();
         }
     }
 
@@ -620,6 +674,7 @@ impl Engine {
                         halves,
                     });
                 }
+                st.picked_word_starts.push(st.picked.len());
                 st.picked.push_str(&c.text);
                 st.clear_cache();
                 let rest = st.letters.get(letters..).unwrap_or("").trim_start_matches('\'').to_string();

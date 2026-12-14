@@ -167,7 +167,7 @@ public enum InputMode: String, Sendable {
 @MainActor
 public protocol LayoutStore: AnyObject {
     var layout: String? { get set }
-    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1): `apple` or `mcbopomofo` (`PunctLayout`); absent or unknown is `apple`.
+    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1): `apple`, `mcbopomofo`, or `pinyin` (`PunctLayout`); absent or unknown is `apple`.
     var punctLayout: String? { get set }
 }
 
@@ -523,11 +523,19 @@ public enum PunctLayout: String, CaseIterable, Sendable {
     case apple
     /// McBopomofo's: ten cells differ.
     case mcbopomofo
+    /// Pinyin / Shuangpin punctuation keys (`3`, active under `.flypy` / `.pinyin`).
+    case pinyin
 
     /// The stored preference: absent or unknown is `apple`.
     public init(stored: String?) { self = stored.flatMap(PunctLayout.init(rawValue:)) ?? .apple }
 
-    var code: UInt32 { self == .mcbopomofo ? 1 : 0 }
+    var code: UInt32 {
+        switch self {
+        case .apple: return 0
+        case .mcbopomofo: return 1
+        case .pinyin: return 3
+        }
+    }
 }
 
 /// 語意校正的強度 (docs/spec/semantic-rerank.md §8.2): stored by raw value; `code` is the C ABI's level, fixed per case.
@@ -1548,6 +1556,17 @@ public final class Shell {
         guard case .failed(let c)? = r else { return }
         Log.shell.error("core call failed, code \(c)")
         discardOrphan()
+    }
+
+    /// Reclaim cached working memory and rebuildable caches under OS memory pressure
+    /// (`docs/spec/c-abi.md` §4.3, §5.4, `SEC-3A-07`). Non-destructive: preserves active
+    /// composition, user context, candidate/prediction windows, learner, and pending jobs.
+    public func trimMemory() {
+        guard let engine else { return }
+        let code = engine.trimMemory()
+        if code != 0 {
+            Log.shell.error("shanjie_engine_trim_memory failed, code \(code)")
+        }
     }
 
     /// The clear with its confirmation window (docs/spec/learning.md §10), for the menu and the settings window.

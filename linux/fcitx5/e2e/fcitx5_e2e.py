@@ -48,7 +48,7 @@ KEYS = {}
 for plain, first, shifted in ROWS:
     for i, c in enumerate(plain):
         KEYS[c] = (first + i, ord(c), ord(shifted[i]))
-SPECIAL = {"Return": (28, 0xFF0D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B)}
+SPECIAL = {"Return": (28, 0xFF0D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B), "Space": (57, 0x0020)}
 
 failures = 0
 
@@ -108,6 +108,14 @@ class Client:
             # The candidates are the one a(ss) argument (label, text).
             lists = [x for x in v if isinstance(x, list) and x and isinstance(x[0], tuple) and isinstance(x[0][1], str)]
             self.cands = [t for _, t in lists[0]] if lists else []
+
+    def focus_in(self):
+        call(self.path, IC_IFACE, "FocusIn")
+        pump(0.15)
+
+    def focus_out(self):
+        call(self.path, IC_IFACE, "FocusOut")
+        pump(0.05)
 
     def caps(self, extra):
         call(self.path, IC_IFACE, "SetCapability", GLib.Variant("(t)", (BASE_CAPS | extra,)))
@@ -317,10 +325,206 @@ def config_checks():
     check("fcitx5/conf/bopomola.conf does not exist", not os.path.exists(FCITX_CONF), FCITX_CONF)
 
 
+class KimpanelMock:
+    """Minimal mock of org.kde.impanel on the private session bus for testing fcitx5 StatusArea actions."""
+
+    PROP_KEY = "/Fcitx/bopomola-fullwidth"
+
+    def __init__(self):
+        self.props = {}
+        self.raw_props = {}
+        BUS.signal_subscribe(
+            None,
+            "org.kde.kimpanel.inputmethod",
+            "RegisterProperties",
+            "/kimpanel",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_register,
+        )
+        BUS.signal_subscribe(
+            None,
+            "org.kde.kimpanel.inputmethod",
+            "UpdateProperty",
+            "/kimpanel",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_update,
+        )
+        r = BUS.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            GLib.Variant("(su)", ("org.kde.impanel", 0)),
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        if r.unpack()[0] not in (1, 4):
+            raise RuntimeError(f"RequestName org.kde.impanel failed: {r.unpack()[0]}")
+        self.panel_created()
+
+    @staticmethod
+    def _parse(entry):
+        parts = entry.split(":", 4)
+        return parts[0], (parts[1] if len(parts) > 1 else "")
+
+    def _on_register(self, _conn, _sender, _path, _iface, _member, params):
+        items = params.unpack()[0]
+        new_props = {}
+        new_raw = {}
+        for item in items:
+            key, label = self._parse(item)
+            new_props[key] = label
+            new_raw[key] = item
+        self.props = new_props
+        self.raw_props = new_raw
+
+    def _on_update(self, _conn, _sender, _path, _iface, _member, params):
+        item = params.unpack()[0]
+        key, label = self._parse(item)
+        self.props[key] = label
+        self.raw_props[key] = item
+
+    def panel_created(self):
+        BUS.emit_signal(None, "/org/kde/impanel", "org.kde.impanel", "PanelCreated", None)
+        pump(0.15)
+
+    def trigger_full_width(self):
+        BUS.emit_signal(
+            None,
+            "/org/kde/impanel",
+            "org.kde.impanel",
+            "TriggerProperty",
+            GLib.Variant("(s)", (self.PROP_KEY,)),
+        )
+        # kimpanel defers TriggerProperty dispatch by ~30 ms; pump generously for the round-trip and UpdateProperty.
+        pump(0.2)
+
+    def label(self):
+        return self.props.get(self.PROP_KEY)
+
+    def wait_label(self, expected, limit=3.0):
+        deadline = time.time() + limit
+        while time.time() < deadline:
+            if self.label() == expected:
+                return True
+            pump(0.05)
+        return self.label() == expected
+
+
+def full_width_checks(panel, c):
+    """LINUX-W2-FCITX-FULLWIDTH §3.4: verify kimpanel FullWidth status action, Shift+Space,
+    dual-context isolation, TriggerProperty toggle, Password/composing rejection, and KeyScheme hot-reload."""
+    c.focus_in()
+    panel.panel_created()
+    check("FullWidth: default KeyScheme=2 registers 半", panel.wait_label("半"), repr(panel.props))
+
+    # Shift+Space -> 全, Space commits full-width ideographic space U+3000.
+    c.commits.clear()
+    handled, _ = c.press("Space", shift=True)
+    check("FullWidth: Shift+Space toggles to 全", handled and panel.wait_label("全"), repr((handled, panel.props)))
+    c.commits.clear()
+    handled_sp, _ = c.press("Space")
+    check("FullWidth: Space commits U+3000 in full-width mode", handled_sp and c.commits == ["\u3000"], repr((handled_sp, c.commits)))
+    c.commits.clear()
+
+    # Dual-context isolation: a second context starts at 半 and does not inherit 全.
+    # Headless fcitx5 has no X11/Wayland FocusGroup, so focus out `c` explicitly before focusing `c2`.
+    c.focus_out()
+    c2 = Client("kate")
+    check("FullWidth: second context starts at 半", panel.wait_label("半"), repr(panel.props))
+    c2.commits.clear()
+    c2.press("Space")
+    check("FullWidth: second context Space does not commit U+3000", "\u3000" not in "".join(c2.commits), repr(c2.commits))
+    c2.focus_out()
+    c.focus_in()
+    check("FullWidth: returning focus to first context keeps 全", panel.wait_label("全"), repr(panel.props))
+
+    # TriggerProperty toggles 全 -> 半 -> 全 (wait for panel label before pressing Space so checks are never racy/vacuous).
+    panel.trigger_full_width()
+    ok_half = panel.wait_label("半")
+    c.commits.clear()
+    c.press("Space")
+    check("FullWidth: TriggerProperty toggles 全 -> 半",
+          ok_half and "\u3000" not in "".join(c.commits),
+          repr((ok_half, panel.props, c.commits)))
+    panel.trigger_full_width()
+    ok_full = panel.wait_label("全")
+    c.commits.clear()
+    handled_tp, _ = c.press("Space")
+    check("FullWidth: TriggerProperty toggles 半 -> 全",
+          ok_full and handled_tp and c.commits == ["\u3000"],
+          repr((ok_full, panel.props, handled_tp, c.commits)))
+    c.commits.clear()
+
+    # CAP_PASSWORD rejects TriggerProperty toggle.
+    c.caps(CAP_PASSWORD)
+    panel.trigger_full_width()
+    c.caps(0)
+    check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle", panel.wait_label("全"), repr(panel.props))
+
+    # Composing (h) rejects TriggerProperty toggle without disturbing preedit or committing.
+    c.commits.clear()
+    c.press("h")
+    before_preedit = c.preedit
+    c.commits.clear()
+    panel.trigger_full_width()
+    check("FullWidth: composing rejects TriggerProperty toggle",
+          before_preedit != "" and c.preedit == before_preedit and c.commits == [] and panel.wait_label("全"),
+          repr((before_preedit, c.preedit, c.commits, panel.props)))
+    c.press("Escape")
+    c.commits.clear()
+
+    # SetConfig KeyScheme=1 hides action; wait for engine hot-reload; SetConfig KeyScheme=2 restores at 半.
+    uri = "fcitx://config/addon/bopomola"
+    set_fcitx_config(uri, {"KeyScheme": "Microsoft"})
+    ok_disk1, conf1 = wait_conf(lambda d: d.get("KeyScheme") == "1")
+    check("FullWidth: SetConfig KeyScheme=1 hides action",
+          ok_disk1 and panel.wait_label(None),
+          repr((ok_disk1, conf1, panel.props)))
+    # Allow engine's 2-poll x 1s watcher to apply KeyScheme=1.
+    pump(2.5)
+
+    set_fcitx_config(uri, {"KeyScheme": "Chewing"})
+    ok_disk2, conf2 = wait_conf(lambda d: d.get("KeyScheme") == "2")
+    check("FullWidth: SetConfig KeyScheme=2 restores action at 半 (not stale 全)",
+          ok_disk2 and panel.wait_label("半"),
+          repr((ok_disk2, conf2, panel.props)))
+
+    # Wait for engine hot-reload back to KeyScheme=2 by polling Shift+Space only while unhandled;
+    # if handled_r is True (either toggled immediately or entered PendingKey via filterAndAccept),
+    # wait up to 6 s (> 5 s PendingKey lifetime) without re-sending Shift+Space and only retry if still 半.
+    reloaded = False
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        handled_r, _ = c.press("Space", shift=True)
+        if handled_r:
+            wait_lim = min(6.0, max(0.5, deadline - time.time()))
+            if panel.wait_label("全", limit=wait_lim):
+                reloaded = True
+                break
+            continue
+        pump(0.3)
+    check("FullWidth: KeyScheme=2 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
+    if reloaded:
+        c.commits.clear()
+        handled_fw_sp, _ = c.press("Space")
+        check("FullWidth: Space commits U+3000 after KeyScheme=2 hot-reload",
+              handled_fw_sp and c.commits == ["\u3000"],
+              repr((handled_fw_sp, c.commits)))
+        c.press("Space", shift=True)
+        check("FullWidth: restored to 半 after reload check", panel.wait_label("半"), repr(panel.props))
+    c.commits.clear()
+
+
 def main():
     if not wait_for_fcitx():
         print("FAIL fcitx5 never took its bus name")
         return 1
+    panel = KimpanelMock()
     config_checks()
     c = Client("kate")
     check("no engine before the first key", engines() == [], repr(engines()))
@@ -396,6 +600,8 @@ def main():
     c.caps(0)
     c.press("Escape")
     c.commits.clear()
+
+    full_width_checks(panel, c)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()

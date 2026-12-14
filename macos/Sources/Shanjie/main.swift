@@ -39,7 +39,7 @@ final class DefaultsLayoutStore: LayoutStore {
         get { UserDefaults.standard.string(forKey: "layout") }
         set { UserDefaults.standard.set(newValue, forKey: "layout") }
     }
-    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1), key `punctLayout`: `apple` or `mcbopomofo`; absent means `apple`.
+    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1), key `punctLayout`: `apple`, `mcbopomofo`, or `pinyin`; absent means `apple`.
     var punctLayout: String? {
         get { UserDefaults.standard.string(forKey: "punctLayout") }
         set { UserDefaults.standard.set(newValue, forKey: "punctLayout") }
@@ -473,7 +473,14 @@ func runServer() -> Never {
     App.shell?.onOpenSettings = { settings.show() }
     App.shell?.onOpenCandidateSettings = { settings.show(page: .candidates) }  // docs/spec/english-mixed.md §10.3
     updates.closeSettings = { settings.close() }
-    withExtendedLifetime((server, updater, notifier)) { app.run() }
+    // SEC-3A-07: reclaim cached working memory and rebuildable caches on macOS memory pressure
+    // warnings/critical events (only in the long-lived IMK server, never in install/--selftest).
+    let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    memoryPressure.setEventHandler {
+        MainActor.assumeIsolated { App.shell?.trimMemory() }
+    }
+    memoryPressure.resume()
+    withExtendedLifetime((server, updater, notifier, memoryPressure)) { app.run() }
     exit(0)
 }
 

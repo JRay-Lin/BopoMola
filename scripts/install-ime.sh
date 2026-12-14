@@ -34,6 +34,15 @@
 set -euo pipefail
 
 fail() { echo "error: $*" >&2; exit 1; }
+ENABLE_HELPER="Contents/Helpers/善解輸入法"
+has_enable_helper() { [ -f "$1/$ENABLE_HELPER" ] && [ ! -L "$1/$ENABLE_HELPER" ] && [ -x "$1/$ENABLE_HELPER" ]; }
+print_enable_command_for() {
+  if has_enable_helper "$1"; then
+    echo "  ~/Library/Input\\ Methods/$NAME.app/$ENABLE_HELPER" >&2
+  else
+    echo "  ~/Library/Input\\ Methods/$NAME.app/Contents/MacOS/shanjie install" >&2
+  fi
+}
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 [ -n "${HOME:-}" ] || fail "HOME is empty"
@@ -116,7 +125,7 @@ cleanup() {
     # Not "rerun the script": that would keep this version as the previous one and drop the real one.
     echo "interrupted: the new version is in place but not registered. Run:" >&2
     echo "  $LSREGISTER -f ~/Library/Input\\ Methods/$NAME.app" >&2
-    echo "  ~/Library/Input\\ Methods/$NAME.app/Contents/MacOS/shanjie install" >&2
+    print_enable_command_for "$DEST"
   fi
   [ -z "$STAGE" ] || rm -rf "$STAGE"
 }
@@ -209,12 +218,18 @@ fi
 #    list. docs/spec/install-and-update.md §5.8: `install` registers only when the system does not know the
 #    mode yet, so an update of an enabled copy changes nothing and prints "registration skipped".
 rc=0
-"$DEST/Contents/MacOS/shanjie" install || rc=$?
-if [ "$rc" -eq 3 ]; then
+if has_enable_helper "$DEST"; then
+  trap ':' INT
+  "$DEST/$ENABLE_HELPER" || rc=$?
+  trap - INT
+else
+  "$DEST/Contents/MacOS/shanjie" install || rc=$?
+fi
+if [ "$rc" -eq 3 ] || [ "$rc" -eq 130 ]; then
   # Not accepted yet is fixed in System Settings, not by running anything again; rerunning the
   # whole script would keep the version just installed as the previous one and delete the real
   # previous version.
-  echo "系統還沒接受新的輸入法：請打開「系統設定 → 鍵盤 → 輸入方式」，按「+」，選「繁體中文」裡的「${NAME}」，按「加入」。" >&2
+  echo "系統還沒接受新的輸入法：請到「系統設定 → 鍵盤」，在「輸入方式」按「編輯⋯」和「+」，選「繁體中文」裡的「${NAME}」，按「加入」。" >&2
   exit 3
 fi
 if [ "$rc" -ne 0 ]; then
@@ -234,7 +249,7 @@ if [ "$rc" -ne 0 ]; then
     echo "  mv ~/Library/Input\\ Methods/$(basename "$PREV") ~/Library/Input\\ Methods/$NAME.app" >&2
     echo "  $LSREGISTER -f ~/Library/Input\\ Methods/$NAME.app" >&2
     echo "  pkill -f '$PATTERN'" >&2
-    echo "  ~/Library/Input\\ Methods/$NAME.app/Contents/MacOS/shanjie install" >&2
+    print_enable_command_for "$PREV"
   fi
   # docs/spec/install-and-update.md §9.2: the first sandboxed run moved the data, so an older version without
   # the sandbox starts empty.
@@ -249,5 +264,5 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 echo
-echo "Next: if $NAME is not in System Settings > Keyboard > Input Sources yet, open it, press +,"
-echo "choose $NAME under 繁體中文 and press 加入. Nothing to do if it is already there."
+echo "Next: choose $NAME from the input menu in the menu bar. If it is missing there, go to System Settings > Keyboard >"
+echo "Input Sources > Edit… > +, choose $NAME under 繁體中文 and press 加入."

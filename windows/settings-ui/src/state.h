@@ -26,6 +26,8 @@ struct SettingsData {
     uint8_t key_scheme = 1;
     uint8_t layout = 0;
     uint8_t punct_layout = 0;
+    bool ctrl_punct = false;
+    uint8_t space_behavior = 0;
     bool half_punct = false;
     uint32_t half_punct_mask = 0x006099FFu;
     uint32_t half_punct_default_mask = 0x006099FFu;
@@ -173,7 +175,12 @@ inline AppState LoadInitialState() {
         auto& dst = out.settings;
         if (auto* p = s->Get("key_scheme")) dst.key_scheme = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(1), 1));
         if (auto* p = s->Get("layout")) dst.layout = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 3));
-        if (auto* p = s->Get("punct_layout")) dst.punct_layout = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 1));
+        if (auto* p = s->Get("punct_layout")) {
+            const uint32_t v = p->AsUInt32(0);
+            dst.punct_layout = static_cast<uint8_t>((v == 0u || v == 1u || v == 3u) ? v : 0u);
+        }
+        if (auto* p = s->Get("ctrl_punct")) dst.ctrl_punct = p->AsBool(false);
+        if (auto* p = s->Get("space_behavior")) dst.space_behavior = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("half_punct")) dst.half_punct = p->AsBool(false);
         if (auto* p = s->Get("half_punct_mask")) dst.half_punct_mask = p->AsUInt32(0x006099FFu);
         if (auto* p = s->Get("half_punct_default_mask")) dst.half_punct_default_mask = p->AsUInt32(0x006099FFu);

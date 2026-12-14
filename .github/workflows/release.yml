@@ -270,17 +270,25 @@ jobs:
           APP="$T/work/善解輸入法.app"
           # The layout of docs/spec/install-and-update.md §2.4, §2.5, §7.2, checked before signing and again by verify_sparkle on what
           # ships: no XPC service anywhere (the input method drives no installer service; the system has nothing to remember
-          # by path), Contents/Helpers exactly 善解更新.app, the input method's Sparkle.framework (Contents/Frameworks/Updater)
+          # by path), Contents/Helpers exactly 善解更新.app and the enable helper 善解輸入法 (a regular Mach-O executable, mode 755),
+          # the input method's Sparkle.framework (Contents/Frameworks/Updater)
           # without Autoupdate and Updater.app, the helper's own framework with both. The same assertions as
           # scripts/check-app.sh (this job runs no repository code; a change there goes here too).
           HELPER="$APP/Contents/Helpers/善解更新.app"
+          ENABLE="$APP/Contents/Helpers/善解輸入法"
           SPARKLE="$APP/Contents/Frameworks/Updater/Sparkle.framework"
           HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
           # layout <app>
           layout() {
             local S="$1/Contents/Frameworks/Updater/Sparkle.framework" HS="$1/Contents/Helpers/善解更新.app/Contents/Frameworks/Sparkle.framework"
+            local E="$1/Contents/Helpers/善解輸入法"
             [ -z "$(find "$1" -name '*.xpc')" ] || fail "the bundle contains an .xpc: $1"
-            [ "$(ls -A "$1/Contents/Helpers" 2>/dev/null)" = 善解更新.app ] || fail "Contents/Helpers is not exactly 善解更新.app: $1"
+            [ -d "$1/Contents/Helpers/善解更新.app" ] && [ -e "$E" ] \
+              && [ "$(find "$1/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 2 ] \
+              || fail "Contents/Helpers is not exactly 善解更新.app and 善解輸入法: $1"
+            [ -f "$E" ] && [ ! -L "$E" ] && [ -x "$E" ] && [ "$(stat -f '%Lp' "$E")" = 755 ] \
+              || fail "the enable helper is not a regular executable with mode 755: $E"
+            [[ "$(file -b "$E")" == Mach-O*" executable "* ]] || fail "the enable helper is not a Mach-O executable: $E"
             [ -d "$S" ] || fail "$S is missing"
             [ -z "$(find "$S" \( -name Autoupdate -o -name Updater.app \))" ] || fail "the input method's Sparkle.framework contains Autoupdate or Updater.app: $1"
             for code in "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app"; do
@@ -289,8 +297,8 @@ jobs:
           }
           layout "$APP"
           # Inside out, never --deep (docs/spec/install-and-update.md §2.4, §2.5, §7.2): the helper's Autoupdate, Updater.app and
-          # framework, the helper, the input method's framework, each with the hardened runtime, a secure timestamp and no
-          # entitlements; then the input method with the runtime, a timestamp and the four App Sandbox entitlements
+          # framework, the helper, the input method's framework, the enable helper, each with the hardened runtime, a secure
+          # timestamp and no entitlements; then the input method with the runtime, a timestamp and the four App Sandbox entitlements
           # written here from literals, not taken from the build artifact, so what ships does not
           # depend on the build job and verify() is a second check. (The ad-hoc build from `build` has no runtime: library
           # validation refuses an ad-hoc framework there; here all share the team, and verify_sparkle requires the flag on
@@ -298,6 +306,8 @@ jobs:
           for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE"; do
             codesign --force --options runtime --timestamp --sign "$IDENTITY" --keychain "$KC" "$code"
           done
+          codesign --force --options runtime --timestamp --identifier com.nyanako.inputmethod.shanjie.enable \
+            --sign "$IDENTITY" --keychain "$KC" "$ENABLE"
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
             '<plist version="1.0"><dict>' \
@@ -397,8 +407,8 @@ jobs:
           }
           # verify_sparkle <app>: the input method's Sparkle parts and 善解更新 (docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4,
           # docs/spec/install-and-update.md §2.4, §2.5, §7.2): the layout above; the helper, its framework with Autoupdate and Updater.app,
-          # and the input method's framework, each present (a missing path fails, never reads as "no entitlements") with
-          # the expected team, the hardened runtime and no entitlements; the app's team and runtime (its entitlements are
+          # the input method's framework and the enable helper, each present (a missing path fails, never reads as
+          # "no entitlements") with the expected team, the hardened runtime and no entitlements; the app's team and runtime (its entitlements are
           # verify()'s); the helper's ID and an Info.plist without SUFeedURL, SUPublicEDKey or any SUEnable* key; the input
           # method's Sparkle keys verbatim, with their types, against the values in this job's env (the installer launcher
           # off), SUEnableDownloaderService absent; and the permissions: every path o+r, directories and executables o+x,
@@ -407,9 +417,10 @@ jobs:
             V="$1"
             layout "$V"
             H="$V/Contents/Helpers/善解更新.app"
+            E="$V/Contents/Helpers/善解輸入法"
             S="$V/Contents/Frameworks/Updater/Sparkle.framework"
             HS="$H/Contents/Frameworks/Sparkle.framework"
-            for code in "$V" "$S" "$H" "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app"; do
+            for code in "$V" "$S" "$H" "$HS" "$HS/Versions/B/Autoupdate" "$HS/Versions/B/Updater.app" "$E"; do
               [ -e "$code" ] || fail "$code is missing"
               C_INFO=$(codesign -dv --verbose=2 "$code" 2>&1)
               grep -qx "TeamIdentifier=$EXPECTED_TEAM" <<<"$C_INFO" || fail "team identifier is not $EXPECTED_TEAM: $code"
@@ -419,6 +430,8 @@ jobs:
               C_ENT=$(codesign -d --entitlements - "$code" 2>/dev/null || true)
               [ -z "$C_ENT" ] || fail "$code carries entitlements"
             done
+            grep -qx 'Identifier=com.nyanako.inputmethod.shanjie.enable' <<<"$(codesign -dv --verbose=2 "$E" 2>&1)" \
+              || fail "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable: $E"
             HP="$H/Contents/Info.plist"
             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$HP")" = com.nyanako.inputmethod.shanjie.updater ] \
               || fail "the helper's bundle ID is not com.nyanako.inputmethod.shanjie.updater: $V"
@@ -556,7 +569,79 @@ jobs:
           NOTES="$GITHUB_WORKSPACE/feed/docs/releases/$GITHUB_REF_NAME.md"
           [ -s "$NOTES" ] || fail "docs/releases/$GITHUB_REF_NAME.md is missing or empty"
           cp "$T/out/$ZIP" "$T/feed/$ZIP"
-          cp "$NOTES" "$T/feed/${ZIP%.zip}.md"
+          # Filter GitHub-only download instructions out of the Sparkle embedded notes and refuse
+          # Markdown tables or GitHub alerts: Sparkle 2.10.0's SUTextViewReleaseNotesView drops
+          # NSPresentationIntentKindTableCell text while still emitting a newline per cell, leaving
+          # a blank gap, and renders `[!WARNING]` literally. scripts/test-sparkle-notes.sh extracts
+          # the Python between `# sparkle_notes:begin` and `# sparkle_notes:end` and tests it.
+          python3 -I - "$NOTES" "$T/feed/${ZIP%.zip}.md" <<'PY'
+          # sparkle_notes:begin
+          import os
+          import re
+          import sys
+
+          src, dst = sys.argv[1:3]
+          tmp = dst + ".tmp"
+          for p in (dst, tmp):
+              if os.path.lexists(p):
+                  os.unlink(p)
+
+          with open(src, encoding="utf-8-sig") as fh:
+              raw = fh.read()
+          lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+
+          DL_START = re.compile(r"^ {0,3}(?:\*\*下載哪一個檔\*\*|#{1,6}\s+下載哪一個檔)\s*$")
+          DL_END = re.compile(r"^ {0,3}(?:[-+*]\s+|\d+[.)]\s+|#{1,6}\s+)")
+          CONTAINER_PREFIX = re.compile(r"^\s*(?:(?:[-+*]|\d+[.)])\s+|>\s*)*")
+          TABLE_SEP = re.compile(
+              r"^\s*(?:"
+              r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?"
+              r"|\|\s*:?-+:?\s*\|?"
+              r"|:?-+:?\s*\|"
+              r")\s*$"
+          )
+          GH_ALERT = re.compile(
+              r"^\s*(?:(?:[-+*]|\d+[.)])\s+)*>"
+              r"(?:\s*(?:(?:[-+*]|\d+[.)])\s+|>))*"
+              r"\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$",
+              re.I,
+          )
+
+          dl_starts = [i for i, line in enumerate(lines) if DL_START.match(line)]
+          if len(dl_starts) > 1:
+              sys.exit(f"error: {src} has {len(dl_starts)} download sections; expected at most one")
+
+          if dl_starts:
+              start = dl_starts[0]
+              end = next((i for i in range(start + 1, len(lines)) if DL_END.match(lines[i])), None)
+              if end is None:
+                  sys.exit(f"error: {src} has a download section without a following changelog list or heading")
+              head = lines[:start]
+              while head and head[-1].strip() == "":
+                  head.pop()
+              tail = lines[end:]
+              while tail and tail[0].strip() == "":
+                  tail.pop(0)
+              out_lines = (head + [""] + tail) if (head and tail) else (head or tail)
+          else:
+              out_lines = list(lines)
+
+          # Reject any Markdown table delimiter or GitHub alert anywhere in the remaining text
+          # (no fence-skipping state machine, so CommonMark fence/list tricks cannot bypass it).
+          for lineno, line in enumerate(out_lines, 1):
+              if GH_ALERT.match(line):
+                  sys.exit(f"error: {src} has a GitHub alert after filtering (line {lineno}): Sparkle renders it literally")
+              if TABLE_SEP.match(CONTAINER_PREFIX.sub("", line)):
+                  sys.exit(f"error: {src} has a Markdown table after filtering (line {lineno}): Sparkle drops table cells into blank lines")
+
+          out = "\n".join(out_lines).strip("\n") + "\n"
+          if not out.strip():
+              sys.exit(f"error: {src} produced empty Sparkle release notes")
+          with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write(out)
+          os.replace(tmp, dst)
+          # sparkle_notes:end
+          PY
           if [ -f "$GITHUB_WORKSPACE/feed/appcast.xml" ]; then cp "$GITHUB_WORKSPACE/feed/appcast.xml" "$T/feed/appcast.xml"; fi
           printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$GEN" --ed-key-file - --download-url-prefix "$URL_PREFIX" \
             --embed-release-notes --maximum-versions 0 --versions "$VERSION" "$T/feed"

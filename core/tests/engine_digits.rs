@@ -964,6 +964,20 @@ fn a12_digits_then_a_tail_on_the_screen() {
 }
 
 #[test]
+fn option_backspace_removes_the_zhuyin_tail_before_the_open_digit_run() {
+    let mut e = eng();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert_eq!(run(&mut e, "1 2 3 4 5").preedit, "1234ㄓ");
+    let tail = e.key(delete).unwrap();
+    assert!(tail.handled && tail.commit.is_empty());
+    assert_eq!(tail.preedit, "1234");
+    let digits = e.key(delete).unwrap();
+    assert!(digits.handled && digits.commit.is_empty() && digits.preedit.is_empty());
+    assert!(!e.key(delete).unwrap().handled);
+    assert_eq!(run(&mut e, "2 Enter").commit, "ㄉ");
+}
+
+#[test]
 fn raw_display_shows_raw_digits_without_losing_the_phonetic_tail() {
     for boundary in ["Enter", "S-Enter", "Down", "reset"] {
         let mut e = eng();

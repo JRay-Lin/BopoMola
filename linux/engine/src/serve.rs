@@ -51,6 +51,44 @@ fn policy(identity: Option<AppIdentity>) -> ClientPolicy {
     ClientPolicy { allow_left_context: false, is_app_container: false, identity: identity.unwrap_or_default() }
 }
 
+/// Updates per-connection `full_width` after `engine::key_with_full_width` returns `(a, fw)`.
+/// Every `KeyScheme` or `Layout` hot-reload bumps `config_gen` atomically inside `SHARED`, and the core
+/// only flips `fw` from `false -> true` when the live engine runs `KeyScheme == 2 && Layout <= 1`.
+/// Keying strictly on `config_gen` (without out-of-band `ibus::SCHEME2`) eliminates any post-`SHARED`
+/// reload race: if a hot-reload advanced `Out.config_gen` after the pre-key check, clears `full_width`,
+/// realigns `fw_cfg_gen`, and computes `post_fw = fw != fw_in` relative to the post-clear `false`
+/// baseline so server and client agree across all `(fw_in, toggled)` combinations.
+#[allow(clippy::too_many_arguments)]
+fn apply_post_key_full_width(
+    full_width: &mut HashSet<u64>,
+    fw_cfg_gen: &mut u64,
+    ctx: u64,
+    fw_in: bool,
+    fw: bool,
+    layout_ok: bool,
+    out_config_gen: Option<u64>,
+    post_layout_ok: impl FnOnce() -> bool,
+) {
+    let mut post_fw_ok = layout_ok;
+    let mut post_fw = fw;
+    if let Some(out_gen) = out_config_gen {
+        if out_gen != 0 && out_gen != *fw_cfg_gen {
+            full_width.clear();
+            *fw_cfg_gen = out_gen;
+            post_fw_ok = post_layout_ok();
+            post_fw = fw != fw_in;
+        }
+    }
+    if post_fw_ok && post_fw {
+        if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
+            full_width.clear();
+        }
+        full_width.insert(ctx);
+    } else {
+        full_width.remove(&ctx);
+    }
+}
+
 fn reply(a: Answer) -> ServerMsg {
     match a {
         Answer::Out(o) => ServerMsg::Out(o),
@@ -85,7 +123,8 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
         let _ = send(&mut s, seq, &ServerMsg::NotReady);
         return;
     }
-    if !send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
+    let welcome_cfg = engine::client_config();
+    if !send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: welcome_cfg }) {
         return;
     }
     // The same uid is the whole authority (§2.1 item 7): learning may be read. Writing is the flag of the message itself: Key,
@@ -94,6 +133,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
     let full = LearnAuth { write: true, read: true };
     let mut apps: HashMap<u64, AppIdentity> = HashMap::new();
     let mut full_width: HashSet<u64> = HashSet::new();
+    let mut fw_cfg_gen = welcome_cfg.config_gen;
     loop {
         // No deadline between frames (a connection may idle), but a frame once begun must be in within a second.
         let Ok(f) = socket::read_frame(&mut s, None, None) else { return };
@@ -105,15 +145,35 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 drop(left_context);
                 let k = proto::Key { modifiers: crate::startup::sanitize_modifiers(key.modifiers), ..key };
                 let auth = LearnAuth { write: allow_learning, read: true };
-                let (a, fw) = engine::key_with_full_width(Owner { conn, ctx }, k, policy(apps.get(&ctx).copied()), &[], auth, full_width.contains(&ctx));
-                if fw {
-                    if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
-                        full_width.clear();
-                    }
-                    full_width.insert(ctx);
-                } else {
-                    full_width.remove(&ctx);
+                let cfg = engine::client_config();
+                let layout_ok = cfg.layout <= 1;
+                if cfg.config_gen != fw_cfg_gen || !layout_ok {
+                    full_width.clear();
+                    fw_cfg_gen = cfg.config_gen;
                 }
+                let fw_in = layout_ok && full_width.contains(&ctx);
+                let (a, fw) = engine::key_with_full_width(
+                    Owner { conn, ctx },
+                    k,
+                    policy(apps.get(&ctx).copied()),
+                    &[],
+                    auth,
+                    fw_in,
+                );
+                let out_cfg_gen = match &a {
+                    Answer::Out(o) => Some(o.config_gen),
+                    _ => None,
+                };
+                apply_post_key_full_width(
+                    &mut full_width,
+                    &mut fw_cfg_gen,
+                    ctx,
+                    fw_in,
+                    fw,
+                    layout_ok,
+                    out_cfg_gen,
+                    || engine::client_config().layout <= 1,
+                );
                 (seq, reply(a))
             }
             Accept::Msg(seq, ClientMsg::Pick { ctx, index, allow_learning }) => {

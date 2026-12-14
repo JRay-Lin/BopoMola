@@ -200,6 +200,69 @@ fn done_state(p: &mut Pair) {
     p.left("我想");
     p.syls(&["ㄋㄧˇ", "ㄏㄠˇ"]);
 }
+
+#[test]
+fn option_backspace_keeps_earlier_abbreviation_units() {
+    let mut e = engine(true);
+    e.set_prediction(true).unwrap();
+    e.set_abbreviation(true).unwrap();
+    for key in pend_keys("ㄋㄧㄏㄠㄇㄚ") {
+        e.key(key).unwrap();
+    }
+    assert_eq!(e.pending_units(), ["ㄋㄧ", "ㄏㄠ", "ㄇㄚ"]);
+    let old = e.take_pred_job().unwrap().run();
+    let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
+    let out = e.key(delete).unwrap();
+    assert_eq!(out.preedit, "ㄋㄧㄏㄠ");
+    assert!(out.handled && out.commit.is_empty() && out.candidates.is_empty());
+    assert!(e.apply_pred_job(old).unwrap().is_none());
+    let job = e.take_pred_job().expect("remaining units need a new prediction row");
+    let row = e.apply_pred_job(job.run()).unwrap().unwrap();
+    assert!(row.candidates.iter().any(|word| word == "你好"));
+    let selected = e.key(k(KeyKind::Tab)).unwrap();
+    assert_eq!(selected.selected, Some(0));
+    assert_eq!(selected.candidates, row.candidates);
+
+    let out = e.key(delete).unwrap();
+    assert_eq!(out.preedit, "ㄋㄧ");
+    assert!(out.handled && out.commit.is_empty() && out.selected.is_none());
+    assert!(e.pred_pending());
+    assert_eq!(e.key(digit(3)).unwrap().preedit, "你");
+
+    // With synchronous predictions, the retained spelling can be converted immediately.
+    let mut e = engine(false);
+    e.set_prediction(true).unwrap();
+    e.set_abbreviation(true).unwrap();
+    for key in pend_keys("ㄋㄧㄏㄠㄇㄚ") {
+        e.key(key).unwrap();
+    }
+    assert_eq!(e.key(delete).unwrap().candidates, row.candidates);
+    assert_eq!(e.key(k(KeyKind::Tab)).unwrap().selected, Some(0));
+    assert_eq!(e.key(k(KeyKind::Enter)).unwrap().preedit, row.candidates[0]);
+}
+
+#[test]
+fn option_backspace_clears_prediction_without_planning_a_new_job() {
+    let mut p = Pair::new(Timing::Raw);
+    p.left("我想");
+    p.syls(&["ㄋㄧˇ", "ㄏㄠˇ", "ㄋㄧˇ", "ㄏㄠˇ"]);
+    assert!(p.a.pred_pending());
+    let old = p.a.take_pred_job().unwrap().run();
+    let delete = Key { modifiers: MOD_OPTION, ..k(KeyKind::Backspace) };
+
+    let (sync, asynchronous) = p.key("delete the completed word", delete);
+    assert_eq!(sync.preedit, "你好");
+    assert!(sync.handled && sync.commit.is_empty() && sync.candidates.is_empty());
+    assert!(asynchronous.candidates.is_empty() && !p.a.pred_pending());
+    assert!(p.a.take_pred_job().is_none());
+    assert!(p.a.apply_pred_job(old).unwrap().is_none());
+
+    p.key("move to the start", k(KeyKind::Home));
+    let (sync, _) = p.key("delete at the start", delete);
+    assert!(sync.handled && sync.candidates.is_empty());
+    assert_eq!(sync.preedit, "你好");
+    assert!(p.a.take_pred_job().is_none());
+}
 /// Left text 我想, ㄋㄧˇ typed and ㄏ pending (`with_row` of core/tests/engine_predict.rs).
 fn pending_state(p: &mut Pair) {
     p.left("我想");

@@ -193,8 +193,8 @@ fn adjacent_accepts_when_on_and_refuses_when_off() {
     assert!(!list.is_empty() && list.iter().all(|c| is_han(c)), "the window lists words of the alternative reading");
     let from: Vec<String> = shared().lex.adjacent_alts(UNKNOWN).iter().map(|s| s.to_string()).collect();
     assert!(from.iter().any(|s| s == "ㄅㄧㄝ"), "ㄅㄧㄝ is one of the readings it may come from");
-    let alt: Vec<&str> = from.iter().flat_map(|s| shared().lex.entries(std::slice::from_ref(s))).map(|e| e.0).collect();
-    assert!(list.iter().all(|c| alt.contains(&c.as_str())), "every word is an entry of a reading the slip may have come from");
+    let alt: Vec<String> = from.iter().flat_map(|s| shared().lex.entries(std::slice::from_ref(s))).map(|e| e.0.into_string()).collect();
+    assert!(list.iter().all(|c| alt.iter().any(|a| a == c)), "every word is an entry of a reading the slip may have come from");
 
     let mut off = engine(Layout::Standard, 0b1111, false);
     let o = type_syls(&mut off, Layout::Standard, UNKNOWN);
@@ -294,8 +294,8 @@ fn only_the_unknown_syllable_uses_its_alternative() {
     let o = type_syls(&mut e, Layout::Standard, &format!("{UNKNOWN} ㄗ"));
     assert_eq!(e.syllables(), [UNKNOWN, "ㄗ"]);
     let last = o.preedit.chars().last().unwrap().to_string();
-    let exact: Vec<&str> = shared().lex.entries(&["ㄗ".to_string()]).iter().map(|e| e.0).collect();
-    assert!(exact.contains(&last.as_str()), "the legal syllable stays an entry of its own reading");
+    let exact: Vec<String> = shared().lex.entries(&["ㄗ".to_string()]).into_iter().map(|e| e.0.into_string()).collect();
+    assert!(exact.iter().any(|e| e == &last), "the legal syllable stays an entry of its own reading");
 
     // Whole n-best with bit 4 alone: the legal ㄒㄧㄣ beside the unknown ㄅㄩ is not read through ㄒㄧㄥ, in a word spanning both syllables
     // included (鱉星 is a lexicon word of ㄅㄧㄝ ㄒㄧㄥ): a span with an unknown syllable uses its adjacent readings only (docs/spec/decoder.md §6.2), whatever a sound pair would allow. The pair itself, on, does read a span of known syllables that way.
@@ -494,8 +494,8 @@ fn forgetting_a_new_word_keeps_the_tolerant_readings_in_step() {
     let before = window_list(&mut e, o.clone());
     assert!(before.iter().any(|w| w == "派弓"), "the taught word is listed, shown {shown}");
     // The one-syllable words found through ㄍㄨㄣ: not an entry of ㄍㄨㄥ, an entry of ㄍㄨㄣ.
-    let exact1: Vec<&str> = lex.entries(&["ㄍㄨㄥ".to_string()]).into_iter().map(|x| x.0).collect();
-    let slip = before.iter().find(|w| w.chars().count() == 1 && !exact1.contains(&w.as_str()) && lex.has(&["ㄍㄨㄣ".to_string()], w)).expect("a word through ㄍㄨㄣ").clone();
+    let exact1: Vec<String> = lex.entries(&["ㄍㄨㄥ".to_string()]).into_iter().map(|x| x.0.into_string()).collect();
+    let slip = before.iter().find(|w| w.chars().count() == 1 && !exact1.iter().any(|e| e == *w) && lex.has(&["ㄍㄨㄣ".to_string()], w)).expect("a word through ㄍㄨㄣ").clone();
     // Open the window anew on 派弓 and forget it; the same window goes on.
     press(&mut e, KeyKind::Esc);
     let o = press(&mut e, KeyKind::Space);
@@ -591,8 +591,8 @@ fn a_tolerant_pick_halves_the_new_words_it_displaces_under_their_own_reading() {
         let before = e.learner().new_word_weight(&reading, "派弓", DAY).expect("派弓 is a new word");
         e.set_left_context("加入");
         assert_eq!(type_syls(&mut e, Layout::Standard, "ㄆㄞˋ ㄍㄨㄥ").preedit, "派弓");
-        let exact1: Vec<&str> = lex.entries(&["ㄍㄨㄥ".to_string()]).into_iter().map(|x| x.0).collect();
-        let w = pick_one_syllable(&mut e, &|w| if tolerant { !exact1.contains(&w) && lex.has(&["ㄍㄨㄣ".to_string()], w) } else { w != "弓" && exact1.contains(&w) });
+        let exact1: Vec<String> = lex.entries(&["ㄍㄨㄥ".to_string()]).into_iter().map(|x| x.0.into_string()).collect();
+        let w = pick_one_syllable(&mut e, &|w| if tolerant { !exact1.iter().any(|e| e == w) && lex.has(&["ㄍㄨㄣ".to_string()], w) } else { w != "弓" && exact1.iter().any(|e| e == w) });
         assert_eq!(e.syllables().last().map(String::as_str), Some(if tolerant { "ㄍㄨㄣ" } else { "ㄍㄨㄥ" }), "picked {w}");
         press(&mut e, KeyKind::Enter);
         (before, e.learner().new_word_weight(&reading, "派弓", DAY))

@@ -54,6 +54,60 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.text, "你好ㄅ你ㄇ")
     }
 
+    func testOptionDeleteClearsMarkedTextAndTheNextSyllableStartsFresh() {
+        let c = Controller(makeShell(english: MemoryEnglishStore(false)))
+        c.session.activate()
+        let delete = UInt16(kVK_Delete)
+        XCTAssertFalse(c.press(delete, flags: .option))
+
+        c.type("su3cl3")
+        XCTAssertEqual(c.client.marked, "你好")
+        XCTAssertTrue(c.press(delete, flags: .option))
+        XCTAssertEqual(c.client.calls.last, .mark("", cursor: 0, underlined: false))
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertFalse(c.panel.visible)
+        XCTAssertFalse(c.press(delete, flags: .option))
+
+        c.type("1")
+        XCTAssertEqual(c.client.marked, "ㄅ")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "ㄅ")
+    }
+
+    func testOptionDeleteAfterKeypadInputKeepsTheSurroundingText() {
+        let c = Controller(makeShell(english: MemoryEnglishStore(false)))
+        c.session.activate()
+        c.type("su3cl3")
+        XCTAssertTrue(c.press(UInt16(kVK_LeftArrow)))
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad5)))
+        XCTAssertEqual(c.client.marked, "你5好")
+        XCTAssertTrue(c.press(UInt16(kVK_Delete), flags: .option))
+        XCTAssertEqual(c.client.marked, "你好")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad2)))
+        XCTAssertEqual(c.client.marked, "你2好")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "你2好")
+    }
+
+    func testOptionDeleteClearsMarkedTextInDoublePinyinAndHanyuPinyin() {
+        let delete = UInt16(kVK_Delete)
+        for (layout, word, marked, next) in [("flypy", "nihk", "你好", "h"), ("pinyin", "women", "women", "w")] {
+            let c = Controller(makeShell(store: MemoryLayoutStore(layout), english: MemoryEnglishStore(false)))
+            c.session.activate()
+            c.type(word)
+            XCTAssertEqual(c.client.marked, marked, layout)
+            XCTAssertTrue(c.press(delete, flags: .option), layout)
+            XCTAssertEqual(c.client.marked, "", layout)
+            XCTAssertEqual(c.client.text, "", layout)
+            XCTAssertFalse(c.panel.visible, layout)
+            XCTAssertFalse(c.press(delete, flags: .option), layout)
+            c.type(next)
+            XCTAssertEqual(c.client.marked, next, layout)
+        }
+    }
+
     func testCandidatesShowThenNumberSelects() throws {
         let c = Controller(makeShell())
         c.session.activate()
@@ -878,6 +932,48 @@ final class ShellTests: XCTestCase {
         let again = Controller(make())
         again.session.activate()
         XCTAssertEqual(sent(again, "'"), "‘", "a new shell reads the stored macOS 注音")
+    }
+
+    func testPunctLayoutPinyinWorksInFlypyPinyinAndPreservesAcrossZhuyinSwitch() {
+        let store = MemoryLayoutStore("flypy", punctLayout: "pinyin")
+        let shell = makeShell(store: store)
+        let c = Controller(shell)
+        c.session.activate()
+
+        func typed(_ key: Character, flags: NSEvent.ModifierFlags = []) -> String {
+            let before = c.client.text
+            c.type(String(key), flags: flags)
+            if !c.client.marked.isEmpty {
+                c.press(Keys.enter)
+            }
+            return String(c.client.text.dropFirst(before.count))
+        }
+
+        // Flypy with PunctLayout.pinyin
+        XCTAssertEqual(typed(",", flags: .shift), "《")
+        XCTAssertEqual(typed(".", flags: .shift), "》")
+        XCTAssertEqual(typed("6", flags: .shift), "……")
+        XCTAssertEqual(typed("-", flags: .shift), "——")
+        XCTAssertEqual(typed("'", flags: .shift), "\u{FF02}")
+        XCTAssertEqual(typed("'"), "、")
+
+        // Switch to Standard: stored preference stays "pinyin", engine falls back to macOS Zhuyin (layout 0)
+        c.session.perform(.layout(.standard))
+        XCTAssertEqual(store.punctLayout, "pinyin")
+        XCTAssertEqual(typed(",", flags: .shift), "，")
+        XCTAssertEqual(typed("'"), "‘")
+
+        // Switch to Pinyin: automatically restores PunctLayout.pinyin
+        c.session.perform(.layout(.pinyin))
+        XCTAssertEqual(store.punctLayout, "pinyin")
+        XCTAssertEqual(typed(",", flags: .shift), "《")
+        XCTAssertEqual(typed("6", flags: .shift), "……")
+        XCTAssertEqual(typed("-", flags: .shift), "——")
+        XCTAssertEqual(typed("'"), "、")
+
+        // Switch back to Flypy: still active
+        c.session.perform(.layout(.flypy))
+        XCTAssertEqual(typed(".", flags: .shift), "》")
     }
 
     private func englishController(vertical: Bool = false) -> Controller {

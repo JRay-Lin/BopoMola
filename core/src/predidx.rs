@@ -183,6 +183,21 @@ impl Image {
             Image::Cached(bf) => bf.read_array::<N>(off),
         }
     }
+
+    pub(crate) fn temp_map(&self) -> Option<crate::mmap::TempMapped> {
+        match self {
+            Image::Owned(_) => None,
+            Image::Cached(bf) => crate::mmap::TempMapped::from_block_file(bf),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn owned_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Image::Owned(b) => Some(b),
+            Image::Cached(_) => None,
+        }
+    }
 }
 
 /// What a file is bound to (docs/spec/prediction-index-binary.md §2), taken from what this run loaded. The capped core is not among it: it
@@ -343,7 +358,7 @@ fn check_bind(b: &[u8], bind: &Bind) -> R<()> {
 /// `rd_to_lex` is exactly the main readings the index lists, in the order the build numbers them (`SylTables::reading_cmp`, the one comparison
 /// the build sorts with): every index a main reading, every syllable of it with a zhuyin character, strictly ascending (so none twice), and
 /// as many as the lexicon has of that kind. O(the keys' total length); nothing allocated.
-fn check_rd_to_lex(rd: U32View<'_>, base: &Lexicon, t: &SylTables) -> R<()> {
+fn check_rd_to_lex(rd: U32View<'_>, base: &crate::LexStartupView<'_>, t: &SylTables) -> R<()> {
     use PredidxError as E;
     let n_readings = base.reading_count();
     let mut prev = None;
@@ -351,15 +366,15 @@ fn check_rd_to_lex(rd: U32View<'_>, base: &Lexicon, t: &SylTables) -> R<()> {
         if r as usize >= n_readings {
             return Err(E::RdRange);
         }
-        if !t.listed(base, r) {
+        if !t.listed_view(base, r) {
             return Err(E::RdSyllable);
         }
-        if prev.is_some_and(|p| t.reading_cmp(base, p, r) != Ordering::Less) {
+        if prev.is_some_and(|p| t.reading_cmp_view(base, p, r) != Ordering::Less) {
             return Err(E::RdOrder);
         }
         prev = Some(r);
     }
-    if rd.len() != (0..n_readings as u32).filter(|&r| t.listed(base, r)).count() {
+    if rd.len() != (0..n_readings as u32).filter(|&r| t.listed_view(base, r)).count() {
         return Err(E::RdCount);
     }
     Ok(())
@@ -370,7 +385,7 @@ fn check_rd_to_lex(rd: U32View<'_>, base: &Lexicon, t: &SylTables) -> R<()> {
 /// often (so a word has exactly the entries the build gives it, which bounds the chains `LpzCore::build` walks). The sum of the first
 /// syllables' character counts over the entries is returned for the buckets' check. O(N + W + V) but for the readings with several entries,
 /// whose words are sorted; the allocations are sized by the sections' lengths and the lexicon's word count.
-fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, sv: &crate::lm::LmStartupView<'_>, t: &SylTables) -> R<u64> {
+fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &crate::LexStartupView<'_>, sv: &crate::lm::LmStartupView<'_>, t: &SylTables) -> R<u64> {
     use crate::predict::PagedU32;
     use PredidxError as E;
     let (n_rd, n_words) = (rd.len(), base.core_word_count());
@@ -400,7 +415,7 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, sv: &crate::l
             return Err(E::EntModelId);
         }
         ends.add_assign(e.rd as usize, 1);
-        first_total += t.first_chars(base, r).ok_or(E::RdSyllable)?.len() as u64;
+        first_total += t.first_chars_view(base, r).ok_or(E::RdSyllable)?.len() as u64;
         prev = Some(e);
     }
     drop(wids);
@@ -420,7 +435,7 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, sv: &crate::l
     // Per reading, the entries' words against the lexicon's rows of it, as multisets of the words themselves: a word number is its word
     // (`word_by_wix`, read in place) and `find_wix` is the inverse of that, so this is the multiset of `find_wix` of the rows without a search
     // per row. A row whose word has no number equals no entry's word.
-    let (mut start, mut got, mut want) = (0usize, Vec::<&str>::new(), Vec::<&str>::new());
+    let (mut start, mut got, mut want) = (0usize, Vec::<crate::WordBuf<'_>>::new(), Vec::<crate::WordBuf<'_>>::new());
     for k in 0..n_rd {
         let end = ends.get(k) as usize;
         let rows = base.range(rd.at(k) as usize);
@@ -453,7 +468,7 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, sv: &crate::l
 /// entries of its key, each once, so the sum being that of the whole says every prefix of every entry's first syllable has its key and every
 /// bucket is complete: what loading and every key rely on (`LpzCore::build`'s `parent`, `LayerLpz::build`). O(the buckets' total length);
 /// one key's characters are the only allocation.
-fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base: &Lexicon, t: &SylTables, first_total: u64) -> R<()> {
+fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base: &crate::LexStartupView<'_>, t: &SylTables, first_total: u64) -> R<()> {
     use PredidxError as E;
     let k = p.len();
     if k >= MAX_KEYS {
@@ -500,7 +515,7 @@ fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base
                 return Err(E::BucketOrder);
             }
             let e = ents.get(pos as usize);
-            if !t.first_chars(base, rd.at(e.rd as usize)).is_some_and(|c| c.starts_with(&key)) {
+            if !t.first_chars_view(base, rd.at(e.rd as usize)).is_some_and(|c| c.starts_with(&key)) {
                 return Err(E::BucketMember);
             }
             last = Some(pos);
@@ -519,9 +534,9 @@ fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base
 /// takes a reading best first), and the entries' (`off`, `len`) the lexicon's own under that reading, each as often: the cap only re-sorts
 /// within a reading, so every string read through a capped entry is one the lexicon file was checked for. O(N) but for the readings the cap
 /// re-ordered, whose pairs are sorted; the two buffers are sized by a reading's entry count.
-fn check_capped(ents: &[[u8; CAPPED_ENT_BYTES]], bits: &[u8], base: &Lexicon) -> R<()> {
+fn check_capped(ents: &[[u8; CAPPED_ENT_BYTES]], bits: &[u8], base: &crate::LexStartupView<'_>) -> R<()> {
     use PredidxError as E;
-    assert!(!base.has_layer(), "the file is held against the lexicon's core view");
+    assert!(!base.lex().has_layer(), "the file is held against the lexicon's core view");
     let n = base.core_ents();
     if ents.len() != n {
         return Err(E::CappedLen);
@@ -585,22 +600,24 @@ fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&De
     let ents = EntsView::Le(section(SEG_ENTS).as_chunks::<ENT_BYTES>().0);
     let rd_to_lex = u32_view(SEG_RD_TO_LEX);
     let prefixes = PrefixesView { chars: u32_view(SEG_KEY_CHARS), tab: u32_view(SEG_KEY_TAB), pos: u32_view(SEG_BUCKETS) };
+    let lv = base.startup_view();
     let sv = lm.startup_view();
     let t = SylTables::new(base);
-    check_rd_to_lex(rd_to_lex, base, &t)?;
+    check_rd_to_lex(rd_to_lex, &lv, &t)?;
     crate::lap!("predidx_rd");
-    let first_total = check_ents(ents, rd_to_lex, base, &sv, &t)?;
+    let first_total = check_ents(ents, rd_to_lex, &lv, &sv, &t)?;
     crate::lap!("predidx_ents");
-    check_prefixes(prefixes, ents, rd_to_lex, base, &t, first_total)?;
+    check_prefixes(prefixes, ents, rd_to_lex, &lv, &t, first_total)?;
     crate::lap!("predidx_validate");
     let capped_slice = section(SEG_CAPPED_ENTS).as_chunks::<CAPPED_ENT_BYTES>().0;
     let bits_slice = section(SEG_CAP_BITS);
-    check_capped(capped_slice, bits_slice, base)?;
+    check_capped(capped_slice, bits_slice, &lv)?;
     crate::lap!("predidx_capped");
     let overlay_bits: Vec<u64> = bits_slice.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
-    let (deltas, found) = CappedCore::resolve_demote_le(base, capped_slice, demote);
-    let lpz = LpzCore::build_from_with_view(base, ents, &t.syls, rd_to_lex, prefixes, lm, &sv);
+    let (deltas, found) = CappedCore::resolve_demote_le(&lv, capped_slice, demote);
+    let lpz = LpzCore::build_from_with_view(&lv, ents, &t.syls, rd_to_lex, prefixes, lm, &sv);
     drop(sv);
+    drop(lv);
     Ok(ValidatedPredidx { segs, syls: t.syls, overlay_bits, deltas, found, lpz })
 }
 

@@ -884,7 +884,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             }
             Err(e) => return Err(e.to_string()),
         };
-        let mut surf: Vec<String> = scored.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+        let mut surf: Vec<String> = scored.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
         let t = len.apply(truth);
         // The judgment of a candidate: v1 is the lenient comparison, v2 the judge of docs/spec/evaluation.md §3.5.
         let judge = v2.as_ref().map(|j| Judge2::new(&j.forms, len, truth, syls, j.accept.as_ref().map_or(&[][..], |a| a.get(i))));
@@ -908,7 +908,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let key = key.as_str();
             // The manual mask, once, in the decoder's order with its first path as the base (the engine's `Stretch::masked`; docs/spec/decoder.md §7):
             // `manual_mask` matches the manual words against the readings that path used.
-            let used = if lex.manual().is_empty() { Vec::new() } else { lex.path_readings_with_fuzzy(syls, scored[pool[0]].1.iter().map(|w| (w.0, w.3)), &t3, fuzzy.unwrap_or(0)) };
+            let used = if lex.manual().is_empty() { Vec::new() } else { lex.path_readings_with_fuzzy(syls, scored[pool[0]].1.iter().map(|w| (w.0.as_str(), w.3)), &t3, fuzzy.unwrap_or(0)) };
             let masked0 = manual_mask(&used, &top0, lex.manual());
             // docs/spec/semantic-rerank.md §3.1.1: the pool weight and the order it gives (`lm::pool_order`, the engine's function); `view` holds the
             // pool positions in the order the rerank sees them (the pool's own when the weight does not apply).
@@ -916,7 +916,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let reordered = pool_order(&ng0, &bonus, &masked0);
             if want_mask_diff && pool_on {
                 out.mask_diff = mask_differs(&reordered, pool_order(&ng0, &bonus, &[]).is_some(), &masked0, &top0, || {
-                    lex.path_readings_with_fuzzy(syls, scored[pool[reordered.as_ref().map_or(0, |r| r.0[0])]].1.iter().map(|w| (w.0, w.3)), &t3, fuzzy.unwrap_or(0))
+                    lex.path_readings_with_fuzzy(syls, scored[pool[reordered.as_ref().map_or(0, |r| r.0[0])]].1.iter().map(|w| (w.0.as_str(), w.3)), &t3, fuzzy.unwrap_or(0))
                 }, lex.manual());
             }
             let (view, ng): (Vec<usize>, Vec<f64>) = match &reordered {
@@ -927,7 +927,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let nbest: Vec<usize> = view.iter().map(|&k| pool[k]).collect();
             let top: Vec<&str> = view.iter().map(|&k| top0[k]).collect();
             let masked: Vec<bool> = view.iter().map(|&k| masked0[k]).collect();
-            let words: Vec<Vec<&str>> = nbest.iter().map(|&p| scored[p].1.iter().map(|w| w.0).collect()).collect();
+            let words: Vec<Vec<&str>> = nbest.iter().map(|&p| scored[p].1.iter().map(|w| w.0.as_str()).collect()).collect();
             let broken = broken_curated_counts(&words, |w| capped.is_curated(w));
             let picked = match colloq_on {
                 Some(co) => {
@@ -992,7 +992,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             }
             if want_scores {
                 // The engine's col, the one `rerank_colloquial` fused (same words, same table); only where it ran with an `ll`.
-                let col: Option<Vec<f64>> = colloq_on.filter(|_| ll.is_some()).map(|co| nbest.iter().map(|&p| co.col(&scored[p].1.iter().map(|w| w.0).collect::<Vec<_>>())).collect());
+                let col: Option<Vec<f64>> = colloq_on.filter(|_| ll.is_some()).map(|co| nbest.iter().map(|&p| co.col(&scored[p].1.iter().map(|w| w.0.as_str()).collect::<Vec<_>>())).collect());
                 let oks: Vec<bool> = top.iter().map(|s| ok(s)).collect();
                 let ed: Vec<u32> = top.iter().zip(&oks).map(|(s, &ok)| if ok { 0 } else { levenshtein(s, truth) }).collect();
                 // With a sound bit, or a pool the recurrence weight reordered, the record lists the pool as the rerank saw it and says which n-best paths
@@ -1020,7 +1020,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let gold = lex.segment_words(truth).map_or("-".to_string(), |ws| ws.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(" "));
             writeln!(out.words, "{}\t0\t{gold}", i + 1).unwrap();
             for (r, (_, ws)) in scored.iter().enumerate() {
-                writeln!(out.words, "{}\t{}\t{}", i + 1, r + 1, ws.iter().map(|w| w.0).collect::<Vec<_>>().join(" ")).unwrap();
+                writeln!(out.words, "{}\t{}\t{}", i + 1, r + 1, ws.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ")).unwrap();
             }
         }
         if want_picks {
@@ -1479,21 +1479,24 @@ fn abbr_segment(n: usize, has: impl Fn(usize, usize) -> bool) -> Vec<(usize, usi
 /// index's order (-lp, word length, reading, word) with a word listed once, at its best compatible reading. `readings` is
 /// `CappedLexicon::readings`; a reading with a syllable that has no Zhuyin symbol is left out, as in the index.
 /// `toned` (`--abbr-tone` with B, IOS-W0 §2): each syllable's B rewriting is followed by its tone key (`abbr_tone_key`).
-fn abbr_b_sets<'a>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f64)>)>, toned: bool) -> HashMap<String, Vec<&'a str>> {
-    let mut sets: HashMap<String, Vec<(f64, usize, String, &str)>> = HashMap::new();
+fn abbr_b_sets<'a, W: std::borrow::Borrow<str>>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(W, f64)>)>, toned: bool) -> HashMap<String, Vec<String>> {
+    let mut sets: HashMap<String, Vec<(f64, usize, String, String)>> = HashMap::new();
     for (key, words) in readings {
         let units: Vec<String> = key.iter().map(|s| abbr_b_unit(s, toned)).collect();
         if units.iter().any(String::is_empty) {
             continue;
         }
         let list = sets.entry(units.join("-")).or_default();
-        list.extend(words.into_iter().map(|(w, lp)| (lp, w.chars().count(), key.join("-"), w)));
+        list.extend(words.into_iter().map(|(w, lp)| {
+            let ws = w.borrow();
+            (lp, ws.chars().count(), key.join("-"), ws.to_string())
+        }));
     }
     sets.into_iter()
         .map(|(k, mut v)| {
-            v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then(a.3.cmp(b.3)));
+            v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
             let mut seen = std::collections::HashSet::new();
-            (k, v.into_iter().filter(|e| seen.insert(e.3)).map(|e| e.3).collect())
+            (k, v.into_iter().filter(|e| seen.insert(e.3.clone())).map(|e| e.3).collect())
         })
         .collect()
 }
@@ -1549,8 +1552,8 @@ fn abbr_tone_a_keys(units: &[String], reading: &[String]) -> (usize, usize) {
 }
 
 /// 1-based rank of `word` in the offline set of its B units; `None` when the set does not hold it.
-fn abbr_b_rank(sets: &HashMap<String, Vec<&str>>, b_units: &[String], word: &str) -> Option<usize> {
-    sets.get(&b_units.join("-"))?.iter().position(|w| *w == word).map(|p| p + 1)
+fn abbr_b_rank(sets: &HashMap<String, Vec<String>>, b_units: &[String], word: &str) -> Option<usize> {
+    sets.get(&b_units.join("-"))?.iter().position(|w| w == word).map(|p| p + 1)
 }
 
 /// The engine `--abbr` types into: `replay::build_engine`'s (standard layout, the App's default packs, chat, English mixing and learning off)

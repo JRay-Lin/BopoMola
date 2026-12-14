@@ -795,7 +795,7 @@ impl Engine {
                 let lam = env.st.lm.scoring(self.profile).lam;
                 let entries = self.lex.entries(std::slice::from_ref(&syl));
                 let best = |score: &dyn Fn(&str, f64) -> Option<f64>| {
-                    entries.iter().filter_map(|&(w, lp)| Some((score(w, lp)?, w))).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, w)| w.to_string())
+                    entries.iter().filter_map(|(w, lp)| Some((score(w, *lp)?, w.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, w)| w.to_string())
                 };
                 let word = best(&|w, _| in_word(w)).or_else(|| best(&|w, lp| Some(env.st.lm.word(lam, &v, w, lp))))?;
                 return Some((n, syl, word));

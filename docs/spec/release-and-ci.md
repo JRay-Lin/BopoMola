@@ -16,12 +16,12 @@
 ### 1.2 `changes` job：要不要跑測試
 
 - 用 `git diff --no-renames --name-only` 列出變動的路徑，交給 `scripts/ci-changes.sh`，按固定順序輸出八個值：`run`（要不要跑測試）、`core`（PR 要不要跑四個 release `core-pr` job、`debug` 的核心／`cli`／rowstats 步驟、`debug-tests`、`windows` 的核心／rowstats 步驟、`windows-tests`、`rowstats`（與 `win` 同開時）及 `swift` 內的 `macOS-only core checks (PR)`）、`mac_app`（PR 要不要跑 macOS 的 `swift` 與 `shell`）、`win`（PR 要不要跑 `windows` 與 `debug` 內的八個 Windows crate 測試）、`win_msi`（PR 要不要跑 `windows-msi` 兩個架構打包 job）、`linux`（PR 要不要跑 `linux-engine` 與 `linux-settings-old`）、`linux_fcitx5_old`（PR 要不要跑 `linux-fcitx5-old` 兩個舊發行版容器 C++ 編譯檢查）、`python`（PR 要不要跑 `python`）。其餘 job 都 `needs: changes`；PR 階段依各自對應旗標過濾，且 `core-pr` 四片跑在 `ubuntu-24.04`、只有 `swift` 與 `shell` 用 `macos-26`；推到 `main` 時只要 `run=true`，全部 21 個 job（含 `core` 三片與 `swift`/`shell` 共 5 個 `macos-26` job 及 `windows-msi`）一律全跑，不看七個分面旗標（發版關卡只看 `main` 的 push run，§5.3）。
-- `changes` 先跑 `scripts/test-ci-changes.sh`（`scripts/ci-changes.sh` 每條規則的案例，含路徑字首的陷阱與空輸入），任一案例不對就整個 job 失敗；接著才算八個值。腳本沒印出的值當成 `true`（多跑不少跑）。
+- `changes` 先跑 `scripts/test-ci-changes.sh`（`scripts/ci-changes.sh` 每條規則的案例，含路徑字首的陷阱與空輸入）與 `scripts/test-sparkle-notes.sh`（抽出 `release.yml` 內的 Sparkle 發版說明過濾器，逐一驗證所有 `docs/releases/v[0-9]*.md` 與邊界案例，使只改發版說明的 PR 也能在 `ubuntu-latest` 上即時把關而不啟動平台建置），任一案例不對就整個 job 失敗；接著才算八個值。腳本沒印出的值當成 `true`（多跑不少跑）。
 - 比較範圍：PR 用 merge base（三個點）；推到 main 用兩棵樹直接比（兩個點），所以 force push 掉的 commit 也算。`--no-renames` 是為了不去取檔案內容；改名時舊路徑與新路徑都列出，結果偏向保守（多跑）。
 - checkout 用 `fetch-depth: 0` 加 `filter: blob:none`：要完整歷史，不要檔案內容。
 - `scripts/ci-changes.sh` 的規則（多個檔案變動時各旗標取聯集）：
   - `LICENSES/*` 一律八個全開（`set_all`）：會打包進 macOS App（`scripts/build-app.sh`）與 Windows 安裝程式（`scripts/windows/build-msi.ps1`）；規則排在 `*.md` 前面，所以 `LICENSES/data.md` 也會全跑。
-  - 只有下列路徑時 `run=false`（全部略過）：`docs/*`（含 `docs/spec/*`）、`site/*`（含 `site/data/*`）、`scripts/deploy-site.sh`、`*.md`、`eval/bench/results/*`、`eval/bench/kpi/*`。這些沒有任何建置或測試會讀（`eval/bench/results/` 只有 `tools/bench.py` 讀、`eval/bench/kpi/` 只有 `tools/kpi.py` 讀，CI 不跑它們；`site/data/*` 只有網站頁讀）。
+  - 只有下列路徑時 `run=false`（全部下游建置與平台測試略過，但 `changes` 本身仍會跑 `scripts/test-ci-changes.sh` 與 `scripts/test-sparkle-notes.sh`）：`docs/*`（含 `docs/spec/*` 與 `docs/releases/*`）、`site/*`（含 `site/data/*`）、`scripts/deploy-site.sh`、`*.md`、`eval/bench/results/*`、`eval/bench/kpi/*`。這些沒有任何下游平台建置或測試會讀（`eval/bench/results/` 只有 `tools/bench.py` 讀、`eval/bench/kpi/` 只有 `tools/kpi.py` 讀，CI 不跑它們；`site/data/*` 只有網站頁讀）。
   - `macos/*`：`run=true`、`mac_app=true`。只跑 `swift` 與 `shell`，不跑 Linux、Windows、Python 與 `core` 分片。
   - `linux/fcitx5/*`、`linux/fcitx5-client/include/*`：`run=true`、`linux=true`、`linux_fcitx5_old=true`（`linux/fcitx5/src/bopomola.cpp` 直接 `#include` 該標頭檔）。
   - `linux/*`（不含前兩項）：`run=true`、`linux=true`。只跑 `linux-engine` 與 `linux-settings-old`（`linux-fcitx5-old` 只編 `linux/fcitx5/` C++ 目的檔與 `linux/fcitx5-client/include/` 標頭）。
@@ -61,7 +61,7 @@
 | `linux-engine` | ubuntu-24.04 | 下載並核對模型；裝 ibus、gir1.2-ibus-1.0、python3-gi、dbus-bin、dbus-daemon、fcitx5、fcitx5-modules、fcitx5 開發套件、cmake、g++、bubblewrap、pkg-config、libgtk-4-dev、libadwaita-1-dev；`cargo test --locked -p bopomola-engine`、`-p bopomola-settings-file` 與 `-p bopomola-fcitx5-client`；設定程式的建置與測試（`cargo test --locked --manifest-path linux/settings/Cargo.toml`，`docs/spec/linux.md` §10）；`bopomola-engine` 的 release 建置（`dev`）；不碰桌面的 IBus 按鍵 E2E（`linux/engine/e2e/e2e.sh`，`docs/spec/linux.md` §6）；socket 入口的 E2E（`linux/engine/e2e/socket_e2e.py`）；客戶端對真引擎的測試（`--test engine`）；以 CMake 建 fcitx5 addon 並核對 `.so` 只匯出 `fcitx_addon_factory_instance`；不碰桌面的 fcitx5 E2E（`linux/fcitx5/e2e/e2e.sh`，`docs/spec/linux.md` §7.8）；PR 僅在 `linux=true` 時跑 | 45 分 |
 | `linux-fcitx5-old (ubuntu:22.04)`、`linux-fcitx5-old (debian:12)` | ubuntu-24.04 上的容器 | 容器裡裝 cmake、g++、fcitx5 開發套件，只編 fcitx5 addon 的目的檔（`bopomola_obj`，fcitx5 5.0.14 與 5.0.21；不連結、不跑 E2E，`docs/spec/linux.md` §7.7）；PR 僅在 `linux_fcitx5_old=true` 時跑 | 各 20 分 |
 | `linux-settings-old (ubuntu:22.04)`、`linux-settings-old (debian:12)` | ubuntu-24.04 上的容器 | 只建置設定程式（`cargo build --locked --manifest-path linux/settings/Cargo.toml`），確認最舊的 GTK 4 與 libadwaita（Ubuntu 22.04 的 GTK 4.6／libadwaita 1.1、Debian 12 的 libadwaita 1.2.2）編得過；容器以 root 執行，寫入端在 root 下照設計拒絕，所以不跑測試；PR 僅在 `linux=true` 時跑 | 各 30 分 |
-| `windows` | windows-2025 | 見 §3.3；`needs: changes`，PR 僅在 `win=true` 時跑（核心測試與 rowstats 步驟另要求 `core=true`） | 45 分 |
+| `windows` | windows-2025 | 見 §3.3；`needs: changes`，PR 僅在 `win=true` 時跑（核心測試與 rowstats 步驟另要求 `core=true`） | 60 分 |
 | `windows-tests (1)`、`windows-tests (2)` | windows-2025 | 下載並核對模型；`core/tests/*.rs`（release）分兩片，與 `windows` 並行（§3.3）；PR 僅在 `core=true && win=true` 時跑 | 各 45 分 |
 | `windows-msi (x64)`、`windows-msi (arm64)` | windows-2025 | 正式版身分的測試（`x64`）；分架構建 Windows 安裝程式（MSI 三份，另建 `bopomola-<版本>-<架構>-setup.exe`）並核對；見 §3.7；PR 僅在 `win_msi=true` 時跑，`main` push 只要 `run=true` 必跑 | 各 90 分 |
 | `rowstats` | ubuntu-24.04 | Linux 與 Windows 的六份 rowstats 逐位元組比對（§3.3）；`needs: [changes, debug, windows]`，PR 僅在 `core=true && win=true` 時跑 | 5 分 |
@@ -178,8 +178,8 @@
 6. 關於頁模型清單的檢查（`scripts/test-check-models.sh`）。
 7. 安裝腳本在暫存家目錄與假 App 下的檔案處理（`scripts/test-install-ime.sh`；不可能註冊任何東西）。
 8. 內附 selftest（拋棄式 ID）：執行前該 ID 的 container 不存在、執行後存在（證明在沙盒裡執行）。
-9. 正式 ID 組建的驗收檢查（`scripts/check-app.sh`）。
-10. entitlements 與 Sparkle 的 25 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
+9. 正式 ID 組建的驗收檢查（`scripts/check-app.sh`）。另外核對 `Contents/Helpers` 的兩項內容、啟用小指令的模式、簽章與 entitlements，並確認帶 `foo`、空字串或 `--help` 執行小指令時都以 2 結束；從不以零個參數執行它。
+10. entitlements、Sparkle 與啟用小指令的 32 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
 11. 安裝程式的檢查（`make installer`、`scripts/check-installer.sh`，只檢查不啟動）。
 12. Homebrew cask：`scripts/test-render-cask.sh`，再把 `scripts/render-cask.sh` 產生的 cask 放進 `Casks/` 目錄跑 `brew style`（brew 只在 `Casks/` 目錄下套 cask 規則）。
 
@@ -242,7 +242,7 @@
 - CI 不在 tag 上跑，所以 `gate` 執行 `scripts/check-ci-gate.sh "$GITHUB_SHA"`：被 tag 的那個 commit 在 `main` 上最新一次 `ci.yml` 的 push run 必須已結束且結論是 `success`。它防的是失誤，不是安全邊界（tag 的 commit 自己帶著這支腳本）。
 - 只看整個 run 的結論，不看個別 job 名稱，所以 job 怎麼拆都不影響關卡。
 - 參數：`CI_GATE_INTERVAL`（輪詢間隔，預設 30 秒）、`CI_GATE_TIMEOUT`（run 還在跑時最多等 6600 秒）、`CI_GATE_GRACE`（run 還不存在時最多等 300 秒：tag 可能比 CI 先到）；`CI_GATE_GH` 可替換 `gh`（給測試用）。
-- 等待上限 6600 秒（110 分）覆蓋 `ci.yml` 最長的路徑（changes 5 分接 windows-msi 90 分，共 95 分；swift 接 changes 也是 95 分；windows 接 rowstats 是 55 分；`core` 各片都是 changes 之後 45 分，§2）並保留 15 分給 runner 排隊緩衝；寬限與等待都從關卡開始時起算，最長等的是兩者較大的那個。`release.yml` 的 gate job 上限 120 分，蓋住等待加輪詢、API 重試與 checkout。CI 在各 job 上限內跑完、排隊不超過 15 分時，合併後馬上推 tag 不會讓關卡先逾時；超過時關卡逾時失敗，照失敗訊息在 CI 綠了之後重跑 Release run。CI 失敗照樣拒絕。
+- 等待上限 6600 秒（110 分）覆蓋 `ci.yml` 最長的路徑（changes 5 分接 windows-msi 90 分，共 95 分；swift 接 changes 也是 95 分；windows 接 rowstats 是 70 分；`core` 各片都是 changes 之後 45 分，§2）並保留 15 分給 runner 排隊緩衝；寬限與等待都從關卡開始時起算，最長等的是兩者較大的那個。`release.yml` 的 gate job 上限 120 分，蓋住等待加輪詢、API 重試與 checkout。CI 在各 job 上限內跑完、排隊不超過 15 分時，合併後馬上推 tag 不會讓關卡先逾時；超過時關卡逾時失敗，照失敗訊息在 CI 綠了之後重跑 Release run。CI 失敗照樣拒絕。
 - 失敗的情形：run 的結論不是 `success`；等待逾時；連續三次讀不到 API；commit SHA 不是 40 個十六進位字元（結束碼 2）。失敗訊息附復原做法：`main` 上 CI 綠了之後重跑這個 Release run；tag 打在錯的 commit 要在合併 commit 上重打。
 - **appcast 的 commit**：`publish` 會用 `GITHUB_TOKEN` 把 `appcast.xml` 寫回 main，這種 push 不觸發 `ci.yml`。關卡看到某個 commit 相對於它唯一的父 commit 只改了 `appcast.xml`，就改看父 commit 的 run，最多往回走 20 個；有兩個父 commit、或除了 `appcast.xml` 還改了別的檔，都不往回走。
 - 測試：`scripts/test-check-ci-gate.sh`（對假 `gh`，無網路）涵蓋 appcast-only 的 commit 用父 commit 的 run 判斷，以及同時改了 `appcast.xml` 與其他檔的 commit 不被略過；`ci.yml` 的 `shell` job 執行它。
@@ -252,7 +252,7 @@
 - 每個 GitHub Release 的說明本文是 repo 裡的一個檔：`docs/releases/<tag>.md`，檔名就是 tag（`v0.6.1.md`、資料類 Release 則是 `sj-lm-7-9.7m.md` 這類）。繁體中文、手寫；標題不在檔內（App 版標題由 `release.yml` 給「善解 <版本>」，資料類 Release 建立時另給）。
 - 不用 `--generate-notes`；repo 以此檔為準：在網頁上改了說明，要同步回這個檔。
 - 推 `v*` tag 之前，說明檔先寫好、經 PR 合併到 `main`；跨版本基準測試與保留集也要先跑完、結果進 `main`（量法見 `docs/spec/evaluation.md`）。
-- 說明檔同時是 Sparkle feed 的內嵌發版說明：`sign` 在推 tag 時把它當 markdown 嵌進新的 appcast 項目（Sparkle 用純文字視圖顯示：沒有網頁視圖、遠端資源與 JavaScript），所以內容必須是能這樣顯示的 Markdown。
+- 說明檔同時是 Sparkle feed 的內嵌發版說明：`sign` 在推 tag 時會透過內嵌於 `release.yml` 的 Python 片段（`# sparkle_notes:begin` 至 `# sparkle_notes:end`，維持 `sign` 不執行 repo 程式的信任邊界）先濾除 GitHub Release 專用的「下載哪一個檔」區塊（從 `**下載哪一個檔**` 或標題至第一個頂層條列或標題之間，含下載表格與 Windows 未簽章 `[!WARNING]` 提示），並拒絕任何殘留的 Markdown 表格或 GitHub 提示框（`> [!NOTE]`／`[!WARNING]` 等）後，才以 markdown 嵌進新的 appcast 項目（Sparkle 2.10.0 的純文字視圖 `SUTextViewReleaseNotesView` 不支援 `NSTextTable`，會吃掉表格字元卻為每個儲存格補換行造成大片空白，亦會原字印出 `[!WARNING]`）。
 - 草稿標記：說明檔在 Release 建好之前可以有「〔草稿…〕」一行；建 Release 前要先用 PR 拿掉。資料類 Release 的建立指令前先跑 `! grep -q '〔草稿' docs/releases/<tag>.md`，有標記就停。這一條只寫在 `docs/releases/README.md` 的流程裡，`release.yml` 不檢查。
 
 ### 5.5 `publish`：建立 Release 與 Latest
@@ -277,6 +277,7 @@
 ## 6. 驗證
 
 - 關卡腳本：`scripts/test-check-ci-gate.sh`（CI 的 `shell` job 跑）。
+- Sparkle 內嵌發版說明過濾：`scripts/test-sparkle-notes.sh`（CI 的 `changes` job 跑，每個 PR 與 `main` push 皆執行，含只改 `docs/releases/v*.md` 的發版 PR；抽出 `release.yml` 裡 `# sparkle_notes:begin` 至 `# sparkle_notes:end` 的實作，逐一驗證 repo 內所有 `docs/releases/v[0-9]*.md` 以及表格／提示框／邊界惡意輸入皆 fail-closed）。
 - 說明檔關卡：`release.yml` 的 shell 片段沒有單獨的測試；改它時抽出來在本機跑四種情況：檔案不存在（結束碼非 0、訊息含檔名）、只有空白（非 0）、有內容（0）、`workflow_dispatch`（0，不檢查）。
 - `rg -- '--generate-notes' .github` 不得有輸出。
 - 推 tag 後核對：Release 本文等於說明檔、Latest 標在對的版本；`main` 的 `appcast.xml` 有這一版的項目；`main` 的 `windows-update.txt` 用用戶端的程式驗過、版本是這一版（步驟見 `docs/releases/README.md` 與 `docs/spec/install-and-update.md`）。
@@ -303,9 +304,9 @@
 | `make test-swift-timing` | 同一套 Swift 測試加上 `-Xswiftc -DSHANJIE_TIMING`（計時建置，`docs/spec/semantic-rerank.md` §8.6；`TimingTests` 只在這個旗標下編譯） |
 | `make selftest-bundled` | 用 release 設定、拋棄式 ID 組出 `build/selftest/善解（開發版）.app`（沙盒、沒有移轉清單），從 bundle 自己的 `Resources/` 跑 `--selftest`（含用 `Resources/packs` 打一個詞包詞） |
 | `scripts/test-install-ime.sh` | 在暫存 HOME 用只會 `exit 1` 的假 app 跑 `install-ime.sh` 的檔案處理（`SHANJIE_INSTALL_FILES_ONLY=1`，不結束行程、不註冊）；`lsregister`、`pkill`、`pgrep` 換成只記錄呼叫的替身，每個情況都斷言沒被呼叫 |
-| `make bundle` ＋ `scripts/check-app.sh` | 不帶參數時組出開發版 `build/善解（開發版）.app`；`make bundle BUNDLE_ID=com.nyanako.inputmethod.shanjie` 組出正式版 `build/善解輸入法.app`（多一份 `container-migration.plist`）。兩者都是 ad-hoc、App 沙盒的四個 entitlements。要檢查的 ID 由 `EXPECTED_BUNDLE_ID` 給（沒給時是正式 ID）；`SKIP_RUN=1` 只做 check 2、3、不執行 bundle；`CI` 以外遇到正式 ID 時 check 6 拒絕執行 |
+| `make bundle` ＋ `scripts/check-app.sh` | 不帶參數時組出開發版 `build/善解（開發版）.app`；`make bundle BUNDLE_ID=com.nyanako.inputmethod.shanjie` 組出正式版 `build/善解輸入法.app`（多一份 `container-migration.plist`）。兩者都用 ad-hoc 簽章，輸入法本體帶 App 沙盒的四個 entitlements，`Contents/Helpers` 各帶 `善解更新.app` 與沒有 entitlements 的 `善解輸入法`。要檢查的 ID 由 `EXPECTED_BUNDLE_ID` 給（沒給時是正式 ID）；`SKIP_RUN=1` 只做 check 2、3、不執行 bundle；`CI` 以外遇到正式 ID 時 check 6 拒絕執行 |
 | `scripts/check-entitlements.sh <app>` | entitlements 經 `plutil` 正規化後必須整份等於四個鍵：`app-sandbox`、`network.client`、`files.user-selected.read-only`、mach-register `[<ID>_Connection]`（也要等於 `InputMethodConnectionName`）。`check-app.sh` check 3 呼叫它；`release.yml` 的 `verify()` 有同一套比對的副本。只讀，不執行 bundle |
-| `scripts/test-sandbox-mutations.sh [app]` | 正式 ID 組建的 24 份複本各改一處，各自要讓 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）照預期失敗或通過；複本放在暫存目錄，從不執行 |
+| `scripts/test-sandbox-mutations.sh [app]` | 正式 ID 組建的 32 份複本各改一處，各自要讓 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）照預期失敗或通過；複本放在暫存目錄，從不執行 |
 | `scripts/test-sandbox-migration.sh`（只在 CI） | 沒有清單的組建不搬資料、正式 ID 的組建把學習資料與偏好設定搬進 container、只搬一次。`CI` 不是 `true`、`HOME` 不是帳號的家目錄、或資料已經存在時拒絕，什麼都不寫、不啟動。**不要在自己的機器上跑**：成功時學習資料就在正式版的 container 裡了 |
 | `scripts/test-render-cask.sh` | `render-cask.sh`：正常參數只改 cask 範本的 `version`、`sha256` 兩行；參數格式不對、範本缺行或重複、範本不存在時一律 exit 1 且沒有輸出；用 Homebrew 的載入器確認 cask 的 `postflight_steps` 剛好有一個 `match: :full` 的 `terminate_process`，再用 `pgrep -f` 比對替身行程 |
 | Homebrew cask 樣式 | 指令照 `ci.yml` 的「Homebrew cask」步驟：用佔位值產生 cask，放在某個 `Casks/` 資料夾下跑 `brew style`（`brew` 只在路徑含 `Casks/` 時套用 cask 規則） |

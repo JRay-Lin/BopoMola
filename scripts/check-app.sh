@@ -312,8 +312,14 @@ codesign --verify --strict --deep "$APP" || fail "codesign --verify --strict --d
 # host) and which is not LSUIElement. The input method's framework (Contents/Frameworks/Updater) has no Autoupdate or
 # Updater.app, the helper's (its own Contents/Frameworks) has both. Both frameworks and the helper carry no entitlements; a
 # path that is gone fails rather than reading as "no entitlements".
-[ "$(ls -A "$APP/Contents/Helpers" 2>/dev/null)" = 善解更新.app ] || fail "Contents/Helpers is not exactly 善解更新.app"
 HELPER="$APP/Contents/Helpers/善解更新.app"
+ENABLE="$APP/Contents/Helpers/善解輸入法"
+[ -d "$HELPER" ] && [ -e "$ENABLE" ] \
+  && [ "$(find "$APP/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 2 ] \
+  || fail "Contents/Helpers is not exactly 善解更新.app and 善解輸入法"
+[ -f "$ENABLE" ] && [ ! -L "$ENABLE" ] && [ -x "$ENABLE" ] && [ "$(stat -f '%Lp' "$ENABLE")" = 755 ] \
+  || fail "the enable helper is not a regular executable with mode 755"
+[[ "$(file -b "$ENABLE")" == Mach-O*" executable "* ]] || fail "the enable helper is not a Mach-O executable"
 HPLIST="$HELPER/Contents/Info.plist"
 plutil -lint "$HPLIST" >/dev/null || fail "the helper's Info.plist does not lint"
 [ "$(pb CFBundleIdentifier "$HPLIST")" = "$ID.updater" ] || fail "the helper's bundle ID is not $ID.updater"
@@ -331,12 +337,14 @@ SPARKLE="$APP/Contents/Frameworks/Updater/Sparkle.framework"
 HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
 [ -z "$(find "$SPARKLE" \( -name Autoupdate -o -name Updater.app \))" ] \
   || fail "the input method's Sparkle.framework contains Autoupdate or Updater.app"
-for code in "$SPARKLE" "$HSPARKLE" "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HELPER"; do
+for code in "$SPARKLE" "$HSPARKLE" "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HELPER" "$ENABLE"; do
   [ -e "$code" ] || fail "$code is missing"
   codesign --verify --strict "$code" || fail "codesign --verify --strict: $code"
   ENT="$(codesign -d --entitlements - "$code" 2>/dev/null || true)"
   [ -z "$ENT" ] || fail "$code carries entitlements"
 done
+grep -qx "Identifier=$ID.enable" <<<"$(codesign -dv --verbose=2 "$ENABLE" 2>&1)" \
+  || fail "the enable helper's signing identifier is not $ID.enable"
 # Permissions (docs/spec/install-and-update.md §2.4: a zip extracted under umask 077 once gave 0700 bundles): a root-owned copy in
 # /Library must be readable and runnable by every user and changeable by nobody else. Symlinks are left out of the write
 # check: their own mode is not used.
@@ -390,6 +398,11 @@ for args in "foo" "--selftest x" "install x" "--SELFTEST" "-selftest" "Install" 
   rc=0
   if [ -z "$args" ]; then "$BIN" "" 2>/dev/null || rc=$?; else read -ra A <<<"$args"; "$BIN" "${A[@]}" 2>/dev/null || rc=$?; fi
   [ "$rc" -ne 0 ] || fail "arguments '$args' were accepted"
+done
+for arg in "foo" "" "--help"; do
+  rc=0
+  "$ENABLE" "$arg" 2>/dev/null || rc=$?
+  [ "$rc" -eq 2 ] || fail "the enable helper did not reject argument '$arg' with exit 2 (got $rc)"
 done
 
 AFTER="$(snapshot)"

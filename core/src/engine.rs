@@ -28,6 +28,7 @@ pub mod pred_probe;
 use digit_layer::{DRun, DigitAlt, DigitCache, DigitEvent, Late, LateEvent};
 use crate::tinylm::{manual_mask, Learning, RerankLevel, TinyLm, TOPK};
 use crate::{decode_beam, decode_beam_toneless, Builder, Lexicon, ManualSet, NoLearning, OverlayLayer, VariantOrder, BEAM_S1};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -67,11 +68,11 @@ enum Swap {
 /// and the score without what the lift added to it (the word's marker holds both, `DecodedWord`). The marker stays on the word.
 fn sinit_unlift<'a>(path: &Scored<'a>) -> Scored<'a> {
     let gain: f64 = path.1.iter().filter_map(|w| w.5).map(|m| m.1).sum();
-    (path.0 - gain, path.1.iter().map(|&(w, lp, delta, n, fuzzy, mark, mixed)| (w, mark.map_or(lp, |m| m.0), delta, n, fuzzy, mark, mixed)).collect())
+    (path.0 - gain, path.1.iter().map(|(w, lp, delta, n, fuzzy, mark, mixed)| (w.clone(), mark.map_or(*lp, |m| m.0), *delta, *n, *fuzzy, *mark, *mixed)).collect())
 }
 
 fn text_of(path: &[DecodedWord]) -> String {
-    path.iter().map(|w| w.0).collect()
+    path.iter().map(|w| w.0.as_str()).collect()
 }
 
 /// docs/spec/learning.md §7.3: makes sure the pool (`rerank_pool`'s indices into the unlifted n-best `best`, two paths at least) holds the best path that
@@ -102,13 +103,13 @@ fn sinit_unlift_toneless<'a>(path: &crate::lm::ScoredToneless<'a>) -> crate::lm:
         path.0 - gain,
         path.1
             .iter()
-            .map(|(w, r)| ((w.0, w.5.map_or(w.1, |m| m.0), w.2, w.3, w.4, w.5, w.6), r.clone()))
+            .map(|(w, r)| ((w.0.clone(), w.5.map_or(w.1, |m| m.0), w.2, w.3, w.4, w.5, w.6), r.clone()))
             .collect(),
     )
 }
 
 fn text_of_toneless(path: &[crate::lm::DecodedTonelessWord<'_>]) -> String {
-    path.iter().map(|(w, _)| w.0).collect()
+    path.iter().map(|(w, _)| w.0.as_str()).collect()
 }
 
 fn sinit_swap_toneless<'a>(
@@ -701,6 +702,16 @@ const SHIFT_PUNCT_2: [(char, char); 21] = [
     ('-', '—'), ('=', '＋'), ('[', '『'), (']', '』'), ('\\', '｜'), (';', '：'), ('\'', '；'), (',', '，'), ('.', '。'), ('/', '？'),
 ];
 const PLAIN_PUNCT_2: [(char, char); 5] = [('=', '＝'), ('[', '「'), (']', '」'), ('\\', '＼'), ('\'', '、')];
+/// Punctuation layout 3 (`set_punct_layout`, docs/spec/keys-and-composition.md §8.1; `Layout::Flypy` and `Layout::Pinyin` under `key_scheme != 1`):
+/// every Shift+<symbol> key (21 keys, including two-char `……` U+2026×2 and `——` U+2014×2) and the 5 plain non-comma/period/semicolon/slash marks.
+const SHIFT_PUNCT_3: [(char, &str); 21] = [
+    ('`', "～"), ('1', "！"), ('2', "＠"), ('3', "＃"), ('4', "＄"), ('5', "％"), ('6', "……"),
+    ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "——"), ('=', "＋"), ('[', "『"),
+    (']', "』"), ('\\', "｜"), (';', "："), ('\'', "＂"), (',', "《"), ('.', "》"), ('/', "？"),
+];
+const PLAIN_PUNCT_3: [(char, &str); 5] = [
+    ('`', "·"), ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
+];
 /// docs/spec/keys-and-composition.md §8.3 (layout 2): the lists `↓` opens on a punctuation mark. Each row is the key character, then the marks of its list; a mark
 /// opens the list of the first row that has it among its marks (the key character is not one of them).
 const CHEWING_DOWN_ROWS: [&str; 55] = [
@@ -726,6 +737,13 @@ fn chewing_down_row(mark: char) -> Option<Vec<String>> {
         .iter()
         .find(|r| r.chars().skip(1).any(|c| c == mark))
         .map(|r| r.chars().skip(1).map(String::from).collect())
+}
+
+fn truncate_previous_ascii_word(run: &mut String) {
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+    let word_end = run.trim_end_matches(separator).len();
+    let start = run[..word_end].rfind(separator).map_or(0, |i| i + 1);
+    run.truncate(start);
 }
 
 /// The full-width form of a printable ASCII character under the full-width state (docs/spec/keys-and-composition.md §4.1.2): U+3000 for the space; the
@@ -839,42 +857,44 @@ struct HalfPunctEntry {
     bit: u32,
     keycap: char,
     ascii: char,
-    full0: char,
-    full1: char,
-    sec: Option<char>,
+    full0: &'static str,
+    full1: &'static str,
+    full3: &'static str,
+    sec: Option<&'static str>,
+    sec3: Option<&'static str>,
 }
 
 const HALF_PUNCT_SHIFT: [HalfPunctEntry; 21] = [
-    HalfPunctEntry { bit: 0,  keycap: '`',  ascii: '~', full0: '～', full1: '～', sec: None },
-    HalfPunctEntry { bit: 1,  keycap: '1',  ascii: '!', full0: '！', full1: '！', sec: None },
-    HalfPunctEntry { bit: 2,  keycap: '2',  ascii: '@', full0: '＠', full1: '＠', sec: None },
-    HalfPunctEntry { bit: 3,  keycap: '3',  ascii: '#', full0: '＃', full1: '＃', sec: None },
-    HalfPunctEntry { bit: 4,  keycap: '4',  ascii: '$', full0: '＄', full1: '＄', sec: None },
-    HalfPunctEntry { bit: 5,  keycap: '5',  ascii: '%', full0: '％', full1: '％', sec: None },
-    HalfPunctEntry { bit: 6,  keycap: '6',  ascii: '^', full0: '＾', full1: '︿', sec: None },
-    HalfPunctEntry { bit: 7,  keycap: '7',  ascii: '&', full0: '＆', full1: '＆', sec: None },
-    HalfPunctEntry { bit: 8,  keycap: '8',  ascii: '*', full0: '＊', full1: '＊', sec: None },
-    HalfPunctEntry { bit: 9,  keycap: '9',  ascii: '(', full0: '（', full1: '（', sec: None },
-    HalfPunctEntry { bit: 10, keycap: '0',  ascii: ')', full0: '）', full1: '）', sec: None },
-    HalfPunctEntry { bit: 11, keycap: '-',  ascii: '_', full0: '＿', full1: '＿', sec: None },
-    HalfPunctEntry { bit: 12, keycap: '=',  ascii: '+', full0: '＋', full1: '＋', sec: None },
-    HalfPunctEntry { bit: 13, keycap: '[',  ascii: '{', full0: '『', full1: '『', sec: Some('｛') },
-    HalfPunctEntry { bit: 14, keycap: ']',  ascii: '}', full0: '』', full1: '』', sec: Some('｝') },
-    HalfPunctEntry { bit: 15, keycap: '\\', ascii: '|', full0: '｜', full1: '｜', sec: None },
-    HalfPunctEntry { bit: 16, keycap: ';',  ascii: ':', full0: '：', full1: '：', sec: None },
-    HalfPunctEntry { bit: 17, keycap: '\'', ascii: '"', full0: '“', full1: '；', sec: None },
-    HalfPunctEntry { bit: 18, keycap: ',',  ascii: '<', full0: '，', full1: '，', sec: Some('＜') },
-    HalfPunctEntry { bit: 19, keycap: '.',  ascii: '>', full0: '。', full1: '。', sec: Some('＞') },
-    HalfPunctEntry { bit: 20, keycap: '/',  ascii: '?', full0: '？', full1: '？', sec: None },
+    HalfPunctEntry { bit: 0,  keycap: '`',  ascii: '~', full0: "～", full1: "～", full3: "～", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 1,  keycap: '1',  ascii: '!', full0: "！", full1: "！", full3: "！", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 2,  keycap: '2',  ascii: '@', full0: "＠", full1: "＠", full3: "＠", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 3,  keycap: '3',  ascii: '#', full0: "＃", full1: "＃", full3: "＃", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 4,  keycap: '4',  ascii: '$', full0: "＄", full1: "＄", full3: "＄", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 5,  keycap: '5',  ascii: '%', full0: "％", full1: "％", full3: "％", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 6,  keycap: '6',  ascii: '^', full0: "＾", full1: "︿", full3: "……", sec: None,       sec3: Some("＾") },
+    HalfPunctEntry { bit: 7,  keycap: '7',  ascii: '&', full0: "＆", full1: "＆", full3: "＆", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 8,  keycap: '8',  ascii: '*', full0: "＊", full1: "＊", full3: "＊", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 9,  keycap: '9',  ascii: '(', full0: "（", full1: "（", full3: "（", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 10, keycap: '0',  ascii: ')', full0: "）", full1: "）", full3: "）", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 11, keycap: '-',  ascii: '_', full0: "＿", full1: "＿", full3: "——", sec: None,       sec3: Some("＿") },
+    HalfPunctEntry { bit: 12, keycap: '=',  ascii: '+', full0: "＋", full1: "＋", full3: "＋", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 13, keycap: '[',  ascii: '{', full0: "『", full1: "『", full3: "『", sec: Some("｛"), sec3: Some("｛") },
+    HalfPunctEntry { bit: 14, keycap: ']',  ascii: '}', full0: "』", full1: "』", full3: "』", sec: Some("｝"), sec3: Some("｝") },
+    HalfPunctEntry { bit: 15, keycap: '\\', ascii: '|', full0: "｜", full1: "｜", full3: "｜", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 16, keycap: ';',  ascii: ':', full0: "：", full1: "：", full3: "：", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 17, keycap: '\'', ascii: '"', full0: "“",  full1: "；", full3: "＂", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 18, keycap: ',',  ascii: '<', full0: "，", full1: "，", full3: "《", sec: Some("＜"), sec3: Some("＜") },
+    HalfPunctEntry { bit: 19, keycap: '.',  ascii: '>', full0: "。", full1: "。", full3: "》", sec: Some("＞"), sec3: Some("＞") },
+    HalfPunctEntry { bit: 20, keycap: '/',  ascii: '?', full0: "？", full1: "？", full3: "？", sec: None,       sec3: None },
 ];
 
 const HALF_PUNCT_PLAIN: [HalfPunctEntry; 6] = [
-    HalfPunctEntry { bit: 21, keycap: '`',  ascii: '`',  full0: '·', full1: '·', sec: Some('｀') },
-    HalfPunctEntry { bit: 22, keycap: '=',  ascii: '=',  full0: '＝', full1: '＝', sec: None },
-    HalfPunctEntry { bit: 23, keycap: '[',  ascii: '[',  full0: '「', full1: '「', sec: Some('［') },
-    HalfPunctEntry { bit: 24, keycap: ']',  ascii: ']',  full0: '」', full1: '」', sec: Some('］') },
-    HalfPunctEntry { bit: 25, keycap: '\\', ascii: '\\', full0: '、', full1: '＼', sec: None },
-    HalfPunctEntry { bit: 26, keycap: '\'', ascii: '\'', full0: '‘', full1: '、', sec: None },
+    HalfPunctEntry { bit: 21, keycap: '`',  ascii: '`',  full0: "·",  full1: "·",  full3: "·",  sec: Some("｀"), sec3: Some("｀") },
+    HalfPunctEntry { bit: 22, keycap: '=',  ascii: '=',  full0: "＝", full1: "＝", full3: "＝", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 23, keycap: '[',  ascii: '[',  full0: "「", full1: "「", full3: "「", sec: Some("［"), sec3: Some("［") },
+    HalfPunctEntry { bit: 24, keycap: ']',  ascii: ']',  full0: "」", full1: "」", full3: "」", sec: Some("］"), sec3: Some("］") },
+    HalfPunctEntry { bit: 25, keycap: '\\', ascii: '\\', full0: "、", full1: "＼", full3: "、", sec: None,       sec3: None },
+    HalfPunctEntry { bit: 26, keycap: '\'', ascii: '\'', full0: "‘",  full1: "、", full3: "、", sec: None,       sec3: None },
 ];
 /// Option + key and Option + Shift + key -> the character rule 1o puts into the composition (docs/spec/keys-and-composition.md §8.1), position by position
 /// the keys of `OPTION_KEYS`. Apple's Zhuyin, measured 2026-11-20 in a VM (macOS 26.6.2) with HID-level key events, every cell.
@@ -1385,7 +1405,7 @@ type Shadow = (char, u8);
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
 /// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
 /// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
-/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`mmap::Mapped`) and
+/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`BlockFile` + `BlockCache`) and
 /// prediction index (`BlockFile` + `BlockCache`), the reading table, the digit table and the English follower table, all `Arc`s, plus the
 /// data folder. It owns no raw user text,
 /// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
@@ -1649,7 +1669,8 @@ pub struct Engine {
     key_scheme: u8,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
     vertical_expand: bool,
-    /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's, 2 libchewing's (used only under key scheme 2).
+    /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's, 2 libchewing's (used only under key scheme 2),
+    /// 3 Pinyin/Shuangpin's (used only under `Layout::Flypy` / `Layout::Pinyin` with `key_scheme != 1`; falls back on Zhuyin layouts to 0 under scheme 0 and 2 under scheme 2).
     punct_layout: u8,
     /// Key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the menu `` ` `` / `Ctrl+0` / `Ctrl+1` open, read from `chewing-symbols.dat` in the data folder; `None` when the file is
     /// missing or unusable (the three keys are then eaten).
@@ -2619,21 +2640,23 @@ pub fn capping_overlay_detailed(data_dir: &Path, layer_rows: &str) -> Result<Str
 /// (line ends removed like `str::lines`) through one reused buffer: the text is never held. The pack words are not in it (`CapMask::or_packs`).
 /// A file that is missing or not UTF-8 is a load failure, as in `capping_overlay_detailed`.
 pub(crate) fn stream_capping_word_bits(lex: &Lexicon, data_dir: &Path) -> Result<crate::lm::CapMask, EngineError> {
-    let colloq: HashSet<&str> = lex.colloq_ranges().flatten().map(|p| lex.word(p)).collect();
+    let lv = lex.startup_view();
+    let colloq: HashSet<crate::WordBuf<'_>> = lv.colloq_ranges().flatten().map(|p| lv.word(p)).collect();
     let mut cap = crate::lm::CapMask::new(lex);
     for (file, curated_all) in [("overlay-add.tsv", false), (NAMES_FILE, true)] {
-        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_line(lex, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_line_view(&lv, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
     }
     Ok(cap)
 }
 
 /// Curated-only streaming over `overlay-add.tsv` (`slang`) and optionally `names-add.tsv` (`names`), for mapped `load_capped_core` and `load_curated_mask`.
 fn stream_curated_word_bits(core: &Lexicon, data_dir: &Path, names: bool) -> Result<crate::lm::CapMask, LoadError> {
+    let lv = core.startup_view();
     let mut cap = crate::lm::CapMask::new(core);
     let mut colloq: Option<HashSet<String>> = None;
     let files: &[(&str, bool)] = if names { &[("overlay-add.tsv", false), (NAMES_FILE, true)] } else { &[("overlay-add.tsv", false)] };
     for &(file, curated_all) in files {
-        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_curated_line(core, &mut colloq, line, curated_all))?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_curated_line_view(&lv, &mut colloq, line, curated_all))?;
     }
     Ok(cap)
 }
@@ -3560,6 +3583,45 @@ impl Engine {
         self.flypy_cache.clear();
     }
 
+    /// Release cached working memory and rebuildable caches without disturbing active
+    /// composition, user context, candidate/prediction windows, learner, pending async jobs,
+    /// or generation counters (`SEC-3A-03`, `docs/spec/c-abi.md` §5.4).
+    pub fn trim_memory(&mut self) {
+        crate::block_cache::purge_all();
+        if let Some(t) = &self.tinylm {
+            t.trim_memory();
+        }
+        // Replace decode caches with `Default::default()` so HashMap/Vec backing allocations are
+        // actually returned to the allocator (`SEC-3A-03`).
+        self.zhuyin_caches = Vec::new();
+        self.flypy_cache = TonelessDecodeCache::default();
+        self.pinyin.trim_caches(self.layout != Layout::Pinyin);
+        // Drop rebuildable lazy caches.
+        self.en_index = None;
+        if self.drun.is_none() {
+            self.d_reuse = Default::default();
+        }
+        if self.layout != Layout::Pinyin {
+            self.pattern_index = None;
+        }
+        if self.layout != Layout::Flypy {
+            self.shuangpin_fkb = None;
+        }
+        // When idle, shrink empty composition buffers only (NEVER `.clear()`, and NEVER touch
+        // `left*`, `recur`, `cands`, `pred`, `learner`, `store`, `generation`, `pred_gen`,
+        // `rerank_job`, `pred_job`, `last_*`, or `late`).
+        if self.composition_empty() {
+            self.syls.shrink_to_fit();
+            self.fixed.shrink_to_fit();
+            self.display.shrink_to_fit();
+            self.path.shrink_to_fit();
+            self.unigram_spans.shrink_to_fit();
+            self.run.shrink_to_fit();
+            self.forgot.shrink_to_fit();
+            self.free.shrink_to_fit();
+        }
+    }
+
     /// The composition shows nothing (the shell's "not composing", `Output::preedit` empty): no unit, no English run, no unfinished symbol and no
     /// open digit buffer (its keys can all show as digits while the other three are empty).
     fn composition_empty(&self) -> bool {
@@ -4321,10 +4383,11 @@ impl Engine {
     }
 
     /// The punctuation layout (docs/spec/keys-and-composition.md §8.1; default 0): 0 Apple Zhuyin's keys, 1 McBopomofo's (ten cells differ, `SHIFT_PUNCT_1` and
-    /// `PLAIN_PUNCT_1`), 2 libchewing's (`SHIFT_PUNCT_2`, `PLAIN_PUNCT_2` and the `↓` lists of `CHEWING_DOWN_ROWS`; read only under key scheme 2, layout 0's otherwise). Any other value changes
-    /// nothing and gives `Ok(None)` (the C ABI's 2). The next key reads it; nothing shown changes, so the snapshot equals the output before the call.
+    /// `PLAIN_PUNCT_1`), 2 libchewing's (`SHIFT_PUNCT_2`, `PLAIN_PUNCT_2` and the `↓` lists of `CHEWING_DOWN_ROWS`; read only under key scheme 2, layout 0's otherwise),
+    /// 3 Pinyin/Shuangpin's (`SHIFT_PUNCT_3`, `PLAIN_PUNCT_3`; active under `Layout::Flypy` / `Layout::Pinyin` with `key_scheme != 1`, falling back on Zhuyin layouts to 0 under key scheme 0 and 2 under key scheme 2).
+    /// Any other value changes nothing and gives `Ok(None)` (the C ABI's 2). The next key reads it; nothing shown changes, so the snapshot equals the output before the call.
     pub fn set_punct_layout(&mut self, layout: u32) -> Result<Option<Output>, EngineError> {
-        if layout > 2 {
+        if layout > 3 {
             return Ok(None);
         }
         self.setting_changed();
@@ -5760,8 +5823,8 @@ impl Engine {
                 .map(|&(r, _)| st.capped.reading_best(r))
                 .reduce(f64::max)
         };
-        let mut best: HashMap<&str, (f64, usize)> = HashMap::new();
-        let mut order: Vec<&str> = Vec::new();
+        let mut best: HashMap<crate::WordBuf<'_>, (f64, usize)> = HashMap::new();
+        let mut order: Vec<crate::WordBuf<'_>> = Vec::new();
         let mut consider = |r: usize, rpen: f64, learned_only: bool| {
             let (eps, hits) = match (learner, &ctx_key) {
                 (Some(l), Some(ck)) => {
@@ -5794,15 +5857,15 @@ impl Engine {
                     None => sc0,
                 };
                 let sc = lp - rpen;
-                match best.get_mut(w) {
+                match best.get_mut(w.as_str()) {
                     Some(b) => {
                         if sc > b.0 {
                             *b = (sc, r);
                         }
                     }
                     None => {
+                        order.push(w.clone());
                         best.insert(w, (sc, r));
-                        order.push(w);
                     }
                 }
             }
@@ -5813,10 +5876,10 @@ impl Engine {
         for &(r, rpen) in &learned_extra {
             consider(r, rpen, true);
         }
-        let mut out: Vec<(&str, f64, usize)> = order
+        let mut out: Vec<(crate::WordBuf<'_>, f64, usize)> = order
             .into_iter()
             .map(|w| {
-                let (sc, r) = best[w];
+                let (sc, r) = best[w.as_str()];
                 (w, sc, r)
             })
             .collect();
@@ -6802,28 +6865,28 @@ impl Engine {
             } else if !self.syls.is_empty() {
                 // 6. Decoded segment from `path` (LM) or `unigram_spans` (no LM)
                 let target = if self.cursor == 0 { 0 } else { (self.cursor - 1).min(self.syls.len() - 1) };
-                let found = if self.lm.is_some() {
-                    let mut pos = 0;
-                    let mut hit = None;
-                    for pw in &self.path {
-                        let end = pos + pw.syllables;
-                        if pos <= target && target < end {
-                            hit = Some((pos, end));
-                            break;
-                        }
-                        pos = end;
-                    }
-                    hit
-                } else {
-                    self.unigram_spans.iter().copied().find(|&(s, e)| s <= target && target < e)
-                };
-                found.map_or((0, 0), |(s, e)| span_utf16(s, e))
+                self.decoded_span_at(target).map_or((0, 0), |(s, e)| span_utf16(s, e))
             } else {
                 (0, 0)
             }
         };
         debug_assert!(res.0 + res.1 <= total_utf16);
         res
+    }
+
+    fn decoded_span_at(&self, target: usize) -> Option<(usize, usize)> {
+        if self.lm.is_none() {
+            return self.unigram_spans.iter().copied().find(|&(start, end)| start <= target && target < end);
+        }
+        let mut start = 0;
+        for word in &self.path {
+            let end = start + word.syllables;
+            if target < end {
+                return Some((start, end));
+            }
+            start = end;
+        }
+        None
     }
 
     fn view(&self, handled: bool, commit: String) -> Output {
@@ -7062,9 +7125,9 @@ impl Engine {
                 let in_job = pool.is_some();
                 // docs/spec/english-mixed.md §4.4: the token before a path that takes the mixed word shows the table's writing of the English part (the same
                 // bytes in another case), so the text the job and the next stretches see is the text shown; `mixed_sync` then sets the token itself.
-                let taken = best[0].1.first().filter(|w| w.6).map(|w| (w.0, w.3));
-                if let (Some((_, k)), Some(t), true) = (taken, &table, start > 0) {
-                    if let Some(w) = english_of(&self.syls[start - 1]).and_then(|e| Some(&t.get(e, &self.syls[start..start + k])?[..e.len()])) {
+                let taken = best[0].1.first().filter(|w| w.6).map(|w| (w.0.clone(), w.3));
+                if let (Some((_, k)), Some(t), true) = (&taken, &table, start > 0) {
+                    if let Some(w) = english_of(&self.syls[start - 1]).and_then(|e| Some(&t.get(e, &self.syls[start..start + *k])?[..e.len()])) {
                         if let Some(last) = path.last_mut().filter(|p: &&mut PathWord| p.is_punct && out.ends_with(p.word.as_str())) {
                             out.truncate(out.len() - last.word.len());
                             out.push_str(w);
@@ -7084,13 +7147,13 @@ impl Engine {
                     let texts: Vec<String> = top.iter().map(|(_, ws)| text_of(ws)).collect();
                     let cands: Vec<&str> = texts.iter().map(String::as_str).collect();
                     let ng: Vec<f64> = top.iter().map(|(score, _)| *score).collect();
-                    let used = || self.lex.path_readings_with_fuzzy(&self.syls[start..stop], best[0].1.iter().map(|w| (w.0, w.3)), &t3[start..stop], fuzzy);
-                    let (masked, bonus, order) = pool_lists(&cands, &ng, used, &manual, pool_recur.then_some(&self.recur), taken.map(|t| t.0));
-                    let word_paths: Vec<Vec<&str>> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+                    let used = || self.lex.path_readings_with_fuzzy(&self.syls[start..stop], best[0].1.iter().map(|w| (w.0.as_str(), w.3)), &t3[start..stop], fuzzy);
+                    let (masked, bonus, order) = pool_lists(&cands, &ng, used, &manual, pool_recur.then_some(&self.recur), taken.as_ref().map(|t| t.0.as_str()));
+                    let word_paths: Vec<Vec<&str>> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
                     let broken_curated = stretch_broken_curated(&word_paths, &order, &st.capped);
                     stretches.push(Stretch {
                         at: path.len(),
-                        paths: top.iter().map(|(_, ws)| ws.iter().map(|&(w, lp, delta, l, _, sinit, mixed)| (w.to_string(), lp, delta, l, sinit.is_some(), mixed)).collect()).collect(),
+                        paths: top.iter().map(|(_, ws)| ws.iter().map(|(w, lp, delta, l, _, sinit, mixed)| (w.to_string(), *lp, *delta, *l, sinit.is_some(), *mixed)).collect()).collect(),
                         ng,
                         bonus,
                         order,
@@ -7194,7 +7257,8 @@ impl Engine {
             return false;
         }
         let mut at = from;
-        words.iter().any(|&(w, lp, _, n, _, sinit, mixed)| {
+        words.iter().any(|(w, lp, _, n, _, sinit, mixed)| {
+            let (lp, n, sinit, mixed) = (*lp, *n, *sinit, *mixed);
             let span = self.syls.get(at..at + n);
             at += n;
             // The Han part of a mixed word (docs/spec/decoder.md §4.7) is the table's, not a taught boost: its lp is the edge's score.
@@ -7211,10 +7275,10 @@ impl Engine {
             // no learner, reranks it too). (A fuzzy-sound word never gets here: a first path with one is no rerank candidate at all,
             // `rerank_pool`.)
             // A word the capped lexicon lacks under its reading is a learned new word (docs/spec/learning.md §8.4): taught, so boosted.
-            let sandhi = |s: &[String]| self.lex.tone3_reading(s, t3.get(at - n..at).unwrap_or(&[]), w);
+            let sandhi = |s: &[String]| self.lex.tone3_reading(s, t3.get(at - n..at).unwrap_or(&[]), w.as_str());
             span.is_none_or(|s| {
                 let s = sandhi(s).unwrap_or_else(|| s.to_vec());
-                !s.iter().any(|x| !self.lex.has_syllable(x)) && st.capped.best_lp_with(&s, w, self.tone3).is_none_or(|best| lp > best)
+                !s.iter().any(|x| !self.lex.has_syllable(x)) && st.capped.best_lp_with(&s, w.as_str(), self.tone3).is_none_or(|best| lp > best)
             })
         })
     }
@@ -7860,14 +7924,14 @@ impl Engine {
                 }
                 let punct = if is_char {
                     self.flypy_punct(k.ch, m, ms, ctrl_bs)
-                        .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+                        .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None })
                 } else {
                     None
                 };
                 if let Some(p) = punct {
                     self.flypy_end_run();
                     let mut commit = self.flypy.confirmed_text();
-                    commit.push(p);
+                    commit.push_str(&p);
                     self.learn_flypy_commit();
                     self.clear_all();
                     return Ok(self.view(true, commit));
@@ -7878,28 +7942,84 @@ impl Engine {
         }
     }
 
-    fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<char> {
+    fn flypy_delete_previous_word(&mut self) -> Result<Output, EngineError> {
+        self.clear_pred();
+        if !self.flypy.en_run.is_empty() {
+            truncate_previous_ascii_word(&mut self.flypy.en_run);
+            if !self.flypy.en_run.is_empty() {
+                self.pred_dirty = true;
+                return self.handled();
+            }
+            self.flypy.en_run_ascii = false;
+        } else if !self.flypy.raw_buf.is_empty() {
+            let raw_len = self.flypy.raw_buf.len();
+            let keep = if let Some((_, end)) = self.flypy.promoted_mixed.as_ref() {
+                // The promoted mixed word is shown as one unit, optionally followed by raw keys.
+                if *end < raw_len { *end } else { 0 }
+            } else if !self.flypy.trailing_raw.is_empty() {
+                raw_len - self.flypy.trailing_raw.len()
+            } else {
+                self.flypy.decoded.last().map_or(0, |word| raw_len.saturating_sub(2 * word.span_len))
+            };
+            self.flypy.raw_buf.truncate(keep);
+        } else {
+            while self.flypy.confirmed.last().is_some_and(|last| last.is_ascii_symbol && last.word == " ") {
+                self.flypy.confirmed.pop();
+            }
+            if let Some(last) = self.flypy.confirmed.last_mut().filter(|word| word.decoded_parts.len() > 1) {
+                // Starting an English run can confirm several decoded words together.
+                let removed = last.decoded_parts.pop().unwrap();
+                last.raw.truncate(last.raw.len().saturating_sub(2 * removed.span_len));
+                last.word = last.decoded_parts.iter().map(|part| part.word.as_str()).collect();
+                last.reading.clear();
+                last.displaced = None;
+                last.displaced_new.clear();
+            } else {
+                self.flypy.confirmed.pop();
+            }
+        }
+        if self.flypy.is_empty() {
+            self.clear_all();
+        } else {
+            self.refresh_flypy()?;
+        }
+        self.handled()
+    }
+
+    fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<Cow<'static, str>> {
         if ctrl_bs {
-            return Some('、');
+            return Some(Cow::Borrowed("、"));
         }
         if m == MOD_SHIFT {
             if ms {
                 return None;
             }
+            if let Some(c) = self.half_punct_of(ch, MOD_SHIFT, true) {
+                return Some(Cow::Owned(c.to_string()));
+            }
+            if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
+                return SHIFT_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
+            }
             return self
-                .half_punct_of(ch, MOD_SHIFT, true)
-                .or_else(|| self.punct_of(&SHIFT_PUNCT_2, &SHIFT_PUNCT_1, &SHIFT_PUNCT, ch));
+                .punct_of(&SHIFT_PUNCT_2, &SHIFT_PUNCT_1, &SHIFT_PUNCT, ch)
+                .map(|c| Cow::Owned(c.to_string()));
         }
         if m == 0 {
             match ch {
-                ',' => return Some('，'),
-                '.' => return Some('。'),
-                ';' => return Some('；'),
-                '/' => return Some('／'),
+                ',' => return Some(Cow::Borrowed("，")),
+                '.' => return Some(Cow::Borrowed("。")),
+                ';' => return Some(Cow::Borrowed("；")),
+                '/' => return Some(Cow::Borrowed("／")),
                 '`' | '[' | ']' | '\\' | '\'' if !ms => {
+                    if let Some(c) = self.half_punct_of(ch, 0, true) {
+                        return Some(Cow::Owned(c.to_string()));
+                    }
+                    if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
+                        return PLAIN_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
+                    }
                     return self
-                        .half_punct_of(ch, 0, true)
-                        .or_else(|| self.punct_of(&PLAIN_PUNCT_2, &PLAIN_PUNCT_1, &PLAIN_PUNCT, ch));
+                        .punct_of(&PLAIN_PUNCT_2, &PLAIN_PUNCT_1, &PLAIN_PUNCT, ch)
+                        .map(|c| Cow::Owned(c.to_string()));
                 }
                 _ => return None,
             }
@@ -7979,6 +8099,9 @@ impl Engine {
             }
         }
 
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.flypy.is_empty() {
+            return self.flypy_delete_previous_word();
+        }
         let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
         // Rule 1: pass through unsupported modifier combinations.
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
@@ -8111,7 +8234,7 @@ impl Engine {
             if is_char {
                 if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
                     self.clear_left();
-                    return Ok(self.view(true, p.to_string()));
+                    return Ok(self.view(true, p.into_owned()));
                 }
             }
             return self.passthrough(String::new());
@@ -8280,13 +8403,13 @@ impl Engine {
         // 9. Punctuation while composing commits best shown text + punctuation mark.
         let punct = if is_char {
             self.flypy_punct(k.ch, m, ms, ctrl_bs)
-                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None })
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None })
         } else {
             None
         };
         if let Some(p) = punct {
             let mut commit = self.shown().0;
-            commit.push(p);
+            commit.push_str(&p);
             self.learn_flypy_commit();
             self.clear_all();
             return Ok(self.view(true, commit));
@@ -9063,7 +9186,7 @@ impl Engine {
                                 let top_toneless: Vec<&ScoredToneless<'_>> = pool.iter().map(|&i| &best[i]).collect();
                                 let texts: Vec<String> = top_toneless
                                     .iter()
-                                    .map(|(_, ws)| ws.iter().map(|((w, ..), _)| *w).collect())
+                                    .map(|(_, ws)| ws.iter().map(|((w, ..), _)| w.as_str()).collect())
                                     .collect();
                                 let cands_ref: Vec<&str> = texts.iter().map(String::as_str).collect();
                                 let ng: Vec<f64> = top_toneless.iter().map(|(sc, _)| *sc).collect();
@@ -9072,12 +9195,12 @@ impl Engine {
                                 let used = || {
                                     self.lex.path_readings(
                                         &best0_syls,
-                                        best[0].1.iter().map(|((w, _, _, l, ..), _)| (*w, *l)),
+                                        best[0].1.iter().map(|((w, _, _, l, ..), _)| (w.as_str(), *l)),
                                         &best0_t3,
                                     )
                                 };
                                 let pool_recur = self.pool_recur_on && self.recur_on && !self.recur.is_empty();
-                                let taken = best[0].1.first().filter(|((_, _, _, _, _, _, mixed), _)| *mixed).map(|((w, ..), _)| *w);
+                                let taken = best[0].1.first().filter(|((_, _, _, _, _, _, mixed), _)| *mixed).map(|((w, ..), _)| w.as_str());
                                 let (masked, bonus, order) = pool_lists(
                                     &cands_ref,
                                     &ng,
@@ -9088,13 +9211,13 @@ impl Engine {
                                 );
                                 self.flypy.rerank_readings = top_toneless
                                     .iter()
-                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, .., mixed), r)| ((*w).to_string(), *l, r.clone(), *mixed)).collect())
+                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, .., mixed), r)| (w.to_string(), *l, r.clone(), *mixed)).collect())
                                     .collect();
                                 let paths = top_toneless
                                     .iter()
                                     .map(|(_, ws)| {
                                         ws.iter()
-                                            .map(|&((w, lp, delta, l, _, sinit, mixed), _)| (w.to_string(), lp, delta, l, sinit.is_some(), mixed))
+                                            .map(|((w, lp, delta, l, _, sinit, mixed), _)| (w.to_string(), *lp, *delta, *l, sinit.is_some(), *mixed))
                                             .collect()
                                     })
                                     .collect();
@@ -9113,7 +9236,7 @@ impl Engine {
                                 let params = model.params(self.profile, self.rerank_level);
                                 let colloquial = self.colloquial.clone().filter(|_| colloquial::applies(self.profile, model));
                                 let b = top_toneless.iter().map(|(_, ws)| sinit_b_toneless(ws, &sinit_chars)).collect();
-                                let word_paths: Vec<Vec<&str>> = top_toneless.iter().map(|(_, ws)| ws.iter().map(|((w, ..), _)| *w).collect()).collect();
+                                let word_paths: Vec<Vec<&str>> = top_toneless.iter().map(|(_, ws)| ws.iter().map(|((w, ..), _)| w.as_str()).collect()).collect();
                                 let broken_curated = stretch_broken_curated(&word_paths, &order, &st.capped);
                                 let stretches = vec![Stretch {
                                     at: 0,
@@ -9148,7 +9271,7 @@ impl Engine {
                         ms: self.key_scheme == 1,
                         win_expand: self.vertical_expand,
                     };
-                    let zh_words: Vec<(&str, f64)> = best[0].1.iter().map(|((w, lp, ..), _)| (*w, *lp)).collect();
+                    let zh_words: Vec<(&str, f64)> = best[0].1.iter().map(|((w, lp, ..), _)| (w.as_str(), *lp)).collect();
                     let zh_lm_lp = st.lm.path_lp(&st.capped, cfg, prev, &zh_words);
                     let promo = self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, Some((prev, zh_lm_lp)), view);
                     if let Some((word, new_consumed)) = self.flypy_apply_cand_promo(promo, segs.len()) {
@@ -9653,6 +9776,10 @@ impl Engine {
                 self.clear_pred(); // as rule 2: the row goes, `insert_token` says when it is computed again
                 return self.insert_punct(p);
             }
+        }
+        // Rule 1w: keep the App from independently deleting the marked text while the engine still owns it.
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.composition_empty() {
+            return self.delete_previous_word();
         }
         // 1: pass through, no state change.
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs && !menu_ctrl) {
@@ -10440,9 +10567,20 @@ impl Engine {
         self.layout.symbol_of(ch).is_some() || self.layout.tone_of(ch).is_some()
     }
 
-    /// Key scheme 2 with punctuation layout 2: libchewing's punctuation keys and `↓` lists.
+    /// Punctuation layout 3 (docs/spec/keys-and-composition.md §8.1): Pinyin / Shuangpin punctuation keys,
+    /// active only under `Layout::Flypy` / `Layout::Pinyin` when `key_scheme != 1`.
+    fn pinyin_punct_layout(&self) -> bool {
+        self.punct_layout == 3
+            && self.key_scheme != 1
+            && matches!(self.layout, Layout::Flypy | Layout::Pinyin)
+    }
+
+    /// Key scheme 2 with punctuation layout 2, or with layout 3 on Zhuyin layouts (fallback to scheme 2's default):
+    /// libchewing's punctuation keys and `↓` lists.
     fn chewing_layout(&self) -> bool {
-        self.key_scheme == 2 && self.punct_layout == 2
+        self.key_scheme == 2
+            && (self.punct_layout == 2
+                || (self.punct_layout == 3 && !matches!(self.layout, Layout::Flypy | Layout::Pinyin)))
     }
 
     /// The full-width state in force: set, and under key scheme 2.
@@ -10526,14 +10664,21 @@ impl Engine {
     }
 
     /// Full-width base (and optional secondary mark) for an ASCII character inserted via `set_half_punct`.
-    fn half_punct_full(&self, ch: char) -> Option<(char, Option<char>)> {
+    fn half_punct_full(&self, ch: char) -> Option<(&'static str, Option<&'static str>)> {
         HALF_PUNCT_SHIFT
             .iter()
             .chain(HALF_PUNCT_PLAIN.iter())
             .find(|e| e.ascii == ch)
             .map(|e| {
-                let full = if self.punct_layout == 1 || self.chewing_layout() { e.full1 } else { e.full0 };
-                (if self.chewing_layout() && e.ascii == '_' { '—' } else { full }, e.sec)
+                if self.pinyin_punct_layout() {
+                    (e.full3, e.sec3)
+                } else if self.chewing_layout() && e.ascii == '_' {
+                    ("—", e.sec)
+                } else if self.punct_layout == 1 || self.chewing_layout() {
+                    (e.full1, e.sec)
+                } else {
+                    (e.full0, e.sec)
+                }
             })
     }
 
@@ -10809,7 +10954,7 @@ impl Engine {
                 self.fixed.push(f);
                 continue;
             }
-            for p in self.pieces(f.start, f.end, &f.word, None) {
+            for p in self.pieces(f.start, f.end, &f.word) {
                 starts.push(p.start);
                 self.fixed.push(p);
             }
@@ -10819,50 +10964,108 @@ impl Engine {
     }
 
     /// The single-character frozen words of `word` over `[start, end)` (one character per syllable, and the character an
-    /// entry for its syllable), leaving out syllable `skip`; the rest of the word is left to the decoder.
-    fn pieces(&self, start: usize, end: usize, word: &str, skip: Option<usize>) -> Vec<Fixed> {
+    /// entry for its syllable); the rest of the word is left to the decoder.
+    fn pieces(&self, start: usize, end: usize, word: &str) -> Vec<Fixed> {
         let Some(st) = &self.lm else { return Vec::new() };
         if word.chars().count() != end - start {
             return Vec::new();
         }
         (start..end)
             .zip(word.chars())
-            .filter(|&(i, ch)| Some(i) != skip && st.capped.best_lp_delta(&self.syls[i..=i], &ch.to_string()).is_some())
+            .filter(|&(i, ch)| st.capped.best_lp_delta(&self.syls[i..=i], &ch.to_string()).is_some())
             .map(|(i, ch)| Fixed::frozen(i, i + 1, ch.to_string()))
             .collect()
     }
 
+    fn delete_previous_word(&mut self) -> Result<Output, EngineError> {
+        self.cands = None;
+        self.clear_pred();
+        self.up_run = None;
+        if !self.run.is_empty() {
+            truncate_previous_ascii_word(&mut self.run);
+            self.run_ascii &= !self.run.is_empty();
+            self.run_rev &= !self.run.is_empty();
+            self.revert_point = None;
+            self.run_closed()?;
+            self.pred_dirty = !self.run.is_empty();
+        } else if let Some(mut run) = self.drun.take() {
+            self.d_reuse.clear();
+            self.clear_pend();
+            self.d_shown = 0;
+            if run.m < run.buf.len() {
+                // Drop the unfinished Zhuyin tail and keep any digits visible before it.
+                run.buf.truncate(run.m);
+                if !run.buf.is_empty() || !run.emitted.is_empty() {
+                    self.d_shown = run.emitted.len() + run.m;
+                    self.drun = Some(run);
+                    self.pred_dirty = true;
+                }
+            } else if !run.emitted.is_empty() {
+                let end = self.cursor;
+                // A long digit run may have already sent its oldest tokens to the App.
+                self.cursor = end.saturating_sub(run.emitted.len());
+                if self.cursor < end {
+                    self.remove_syllables(self.cursor, end)?;
+                }
+            }
+        } else if let Some(previous) = self.pend_prev.pop() {
+            // Abbreviation mode can have several unfinished units. Keep all but the last one.
+            self.pend = previous;
+            self.pend_tone = None;
+            self.pred_dirty = true; // Multiple remaining units can only be converted through the row.
+        } else if !self.pending().is_empty() {
+            self.clear_pend();
+        } else if self.cursor > 0 {
+            let end = self.cursor;
+            let start = self.syls[..end].iter().rposition(|reading| !is_space_unit(reading)).map_or(0, |target| {
+                self.decoded_span_at(target).map_or(target, |(start, _)| start)
+            });
+            self.cursor = start;
+            self.remove_syllables(start, end)?;
+        }
+        self.handled()
+    }
+
     fn remove_syllable(&mut self, i: usize) -> Result<(), EngineError> {
-        // docs/spec/keys-and-composition.md §6.5: the displayed word that holds syllable `i` (decoded, frozen or user-chosen) keeps its
-        // other syllables as single-character frozen words. A user-chosen word itself is removed below, with its pending learn.
+        self.remove_syllables(i, i + 1)
+    }
+
+    fn remove_syllables(&mut self, start: usize, end: usize) -> Result<(), EngineError> {
+        // §6.5: freeze the surviving pieces of a split word, and discard the pending learn for the original word.
+        let mut survivors = Vec::new();
         if self.path.iter().map(|p| p.syllables).sum::<usize>() == self.syls.len() {
             let mut p = 0;
             for w in &self.path {
                 let q = p + w.syllables;
-                if p <= i && i < q && q - p > 1 {
-                    let mut pieces = self.pieces(p, q, &w.word, Some(i));
-                    pieces.iter_mut().for_each(|f| f.split_off = true);
-                    self.fixed.retain(|f| !(f.frozen && f.start == p && f.end == q));
-                    self.fixed.extend(pieces);
-                    self.fixed.sort_by_key(|f| f.start);
-                    break;
+                if p < end && start < q && (p < start || end < q) {
+                    survivors.extend(self.pieces(p, q, &w.word).into_iter().filter(|f| f.start < start || f.start >= end));
                 }
                 p = q;
             }
         }
-        self.syls.remove(i);
+        self.syls.drain(start..end);
+        let removed = end - start;
         self.fixed.retain_mut(|f| {
-            if f.end <= i {
+            if f.end <= start {
                 true
-            } else if f.start > i {
-                f.start -= 1;
-                f.end -= 1;
+            } else if f.start >= end {
+                f.start -= removed;
+                f.end -= removed;
                 f.key = None; // the user changed the text before it (docs/spec/learning.md §4.3)
                 true
             } else {
                 false
             }
         });
+        for mut piece in survivors {
+            piece.split_off = true;
+            if piece.start >= end {
+                piece.start -= removed;
+                piece.end -= removed;
+            }
+            self.fixed.push(piece);
+        }
+        self.fixed.sort_by_key(|f| f.start);
         self.refresh()
     }
 
@@ -10943,7 +11146,16 @@ impl Engine {
             } else {
                 None
             };
-            let alts_key = half_full.map(|(f, _)| f).or_else(|| typed.chars().next());
+            let alts_key = match half_full {
+                Some((f, _)) => {
+                    let mut it = f.chars();
+                    match (it.next(), it.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                }
+                None => typed.chars().next(),
+            };
             let alts = alts_key
                 .and_then(|c| {
                     if self.key_scheme == 1 && c.is_ascii() {
@@ -10960,7 +11172,7 @@ impl Engine {
                 .unwrap_or_default();
             let full_items: Vec<String> = half_full
                 .into_iter()
-                .flat_map(|(f, sec)| std::iter::once(f.to_string()).chain(sec.map(|s| s.to_string())))
+                .flat_map(|(f, sec)| std::iter::once(f.to_string()).chain(sec.map(str::to_string)))
                 .collect();
             let mut listed = HashSet::new();
             for w in std::iter::once(typed).chain(full_items).chain(alts) {
@@ -11752,7 +11964,7 @@ mod sinit_tests {
     /// A path of one-character words `text`; `fuzzy` marks its last word as a fuzzy-sound one. `score` is its (unlifted) score.
     fn scored(text: &'static str, score: f64, fuzzy: bool) -> Scored<'static> {
         let n = text.chars().count();
-        (score, text.char_indices().enumerate().map(|(i, (at, c))| (&text[at..at + c.len_utf8()], 0.0, 0.0, 1, fuzzy && i + 1 == n, None, false)).collect())
+        (score, text.char_indices().enumerate().map(|(i, (at, c))| (crate::WordBuf::Borrowed(&text[at..at + c.len_utf8()]), 0.0, 0.0, 1, fuzzy && i + 1 == n, None, false)).collect())
     }
     fn path(text: &'static str, fuzzy: bool) -> Scored<'static> {
         scored(text, 0.0, fuzzy)
@@ -11768,7 +11980,7 @@ mod sinit_tests {
         assert_eq!(sinit_b(&path("照建議", false).1, &LEARNED), 0.5);
         assert_eq!(sinit_b(&path("趙建議", false).1, &LEARNED), 0.0);
         assert_eq!(sinit_b(&path("建議照", false).1, &LEARNED), 0.0, "only the first character counts");
-        assert_eq!(sinit_b(&[("照建", 0.0, 0.0, 2, false, None, false), ("議", 0.0, 0.0, 1, false, None, false)], &LEARNED), 0.5, "inside a two-character word");
+        assert_eq!(sinit_b(&[(crate::WordBuf::Borrowed("照建"), 0.0, 0.0, 2, false, None, false), (crate::WordBuf::Borrowed("議"), 0.0, 0.0, 1, false, None, false)], &LEARNED), 0.5, "inside a two-character word");
         assert_eq!(sinit_b(&[], &LEARNED), 0.0);
         assert_eq!(sinit_b(&path("照", false).1, &[]), 0.0);
     }
@@ -11782,7 +11994,7 @@ mod sinit_tests {
         let mut pool: Vec<usize> = (0..8).collect();
         // The lifted n-best: its best learned path carries the lifted lp 0.0 and a score 2.0 above its unlifted -7.5 (lp0 -5.0 and the gain 2.0 in the marker).
         let mut learned = scored("照9", -5.5, false);
-        learned.1[0] = ("照", 0.0, 0.0, 1, false, Some((-5.0, 2.0)), false);
+        learned.1[0] = (crate::WordBuf::Borrowed("照"), 0.0, 0.0, 1, false, Some((-5.0, 2.0)), false);
         let lifted = vec![path("趙0", false), learned.clone(), scored("照10", -9.0, false)];
         assert_eq!(sinit_swap(&mut best, &lifted, &mut pool, &LEARNED), Swap::In);
         assert_eq!(pool, [0, 1, 2, 3, 4, 5, 6, 10], "the best learned path, in the last place; the first is where it was");
@@ -12342,7 +12554,7 @@ mod pool_recur_tests {
             Lexicon::parse("ㄋㄧˇ 你 -2.0\nㄏㄠˇ 好 -2.0\nㄋㄧˇ-ㄏㄠˇ 你好 -2.0\nㄨㄛˇ 我 -2.0\nㄨㄛˇ-ㄏㄠˇ 我好 -2.0\n").unwrap(),
         );
         let mut cap = crate::lm::CapMask::new(&lex);
-        let colloq = HashSet::new();
+        let colloq: HashSet<&str> = HashSet::new();
         cap.feed_line(&lex, &colloq, "ㄋㄧˇ-ㄏㄠˇ\t你好\t-2.0\tslang", false);
         cap.feed_line(&lex, &colloq, "ㄨㄛˇ-ㄏㄠˇ\t我好\t-2.0\tslang", false);
         let core = Arc::new(crate::lm::CappedCore::with_word_masks(&lex, &cap, &lm, None));
@@ -12563,7 +12775,7 @@ mod core_size {
         let c = &*e.lex.core;
         let mut dup = 0usize;
         for r in 0..c.n_readings() {
-            let mut w: Vec<&str> = c.range(r).map(|p| c.word(p)).collect();
+            let mut w: Vec<crate::WordBuf<'_>> = c.range(r).map(|p| c.word(p)).collect();
             let n = w.len();
             w.sort_unstable();
             w.dedup();
@@ -13075,6 +13287,9 @@ mod map_reads_tests {
         assert_eq!(e_nodir.predidx_error(), None);
         assert_eq!(e_nodir.lmidx_error(), None);
 
+        // Release `BlockFile` handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+        drop(e_nodir);
+        drop(e);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -13174,5 +13389,163 @@ mod map_reads_tests {
         compare(&p6, PACK_ACG | PACK_IT);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// SEC-3A-03: `Engine::trim_memory` releases `BlockCache`, `TinyLm::Scratch`, decode caches,
+    /// and rebuildable lazy caches, and shrinks empty idle buffers — while strictly preserving
+    /// active composition, `left*`, `recur`, `cands`, `pred`, `learner`, `generation`, `pred_gen`,
+    /// pending `rerank_job`/`pred_job`, and active `drun`.
+    #[test]
+    fn trim_memory_preserves_composition_context_drun_and_pending_jobs_while_releasing_caches() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let lex_dir = root.join("data/lexicon");
+        let lm_dir = root.join("data/lm");
+        let mut e = Engine::new(&lex_dir, Layout::Standard).unwrap();
+        e.load_lm(&lm_dir.join("bigram.sjlm")).unwrap();
+        let tl_path = lm_dir.join("tinylm.sjtl");
+        if tl_path.is_file() {
+            e.load_tinylm(&tl_path).unwrap();
+            e.set_rerank(true).unwrap();
+        }
+        e.set_english(true).unwrap();
+        e.set_pred_async(true);
+
+        // 1) Set left context, populate lazy caches (pattern_index, shuangpin_fkb, en_index), and
+        //    compose a sentence so zhuyin_caches, cands, generation, pred_gen, rerank_job, pred_job are live.
+        e.set_left_context("昨天看到的反映讓人在意，");
+        let _ = e.pattern_index();
+        assert!(e.pattern_index.is_some(), "premise: pattern_index populated");
+
+        let mut last_preedit = String::new();
+        for ch in ['s', 'u', '3', 'c', 'l', '3'] {
+            last_preedit = e.key(Key::ch(ch, 0)).unwrap().preedit;
+        }
+        assert_eq!(last_preedit, "你好", "premise: composing 你好");
+        // Type one unfinished symbol to plan an async pred_job while keeping composition active.
+        let _ = e.key(Key::ch('s', 0)).unwrap();
+        let snap_display = e.display.clone();
+        let snap_syls = e.syls.clone();
+        let snap_left = e.left.clone();
+        let snap_left_full = e.left_full.clone();
+        let snap_recur_len = e.recur.len();
+        let snap_gen = e.generation;
+        let snap_pred_gen = e.pred_gen;
+        let snap_has_rerank_job = e.rerank_job.is_some();
+        let snap_has_pred_job = e.pred_job.is_some();
+        let snap_pred_owed = e.pred_owed;
+
+        // If TinyLm is present, run one rerank so its Scratch is populated before trim.
+        if let Some(t) = &e.tinylm {
+            let _ = t.rerank(&[-1.0, -2.0], &["你好", "泥好"], "", t.alpha_tau_delta(Profile::Chat), &[], &Default::default());
+            assert!(t.has_scratch(), "premise: TinyLm Scratch populated before trim");
+        }
+
+        e.trim_memory();
+
+        // Caches released:
+        assert!(e.zhuyin_caches.is_empty(), "zhuyin_caches must be cleared");
+        assert!(e.pattern_index.is_none(), "inactive Pinyin pattern_index must be dropped");
+        assert!(e.shuangpin_fkb.is_none(), "inactive Flypy shuangpin_fkb must be dropped");
+        assert!(e.en_index.is_none(), "en_index must be dropped");
+        if let Some(t) = &e.tinylm {
+            assert!(!t.has_scratch(), "TinyLm Scratch must be reclaimed by Engine::trim_memory");
+        }
+
+        // User state strictly preserved (SEC-3A-03):
+        assert_eq!(e.display, snap_display, "display preserved");
+        assert_eq!(e.syls, snap_syls, "syls preserved");
+        assert_eq!(e.left, snap_left, "left context preserved");
+        assert_eq!(e.left_full, snap_left_full, "left_full preserved");
+        assert_eq!(e.recur.len(), snap_recur_len, "recur preserved");
+        assert_eq!(e.generation, snap_gen, "generation preserved");
+        assert_eq!(e.pred_gen, snap_pred_gen, "pred_gen preserved");
+        assert_eq!(e.rerank_job.is_some(), snap_has_rerank_job, "rerank_job preserved");
+        assert_eq!(e.pred_job.is_some(), snap_has_pred_job, "pred_job preserved");
+        assert_eq!(e.pred_owed, snap_pred_owed, "pred_owed preserved");
+
+        // Deleting the unfinished symbol and pressing Enter commits intact composition.
+        let _ = e.key(Key::new(KeyKind::Backspace)).unwrap();
+        let committed = e.key(Key::new(KeyKind::Enter)).unwrap();
+        assert_eq!(committed.commit, "你好", "composition must commit cleanly after trim_memory");
+
+        // 2) Active digit run (`drun.is_some()`): `trim_memory` preserves `drun` and commits cleanly.
+        e.set_pred_async(false);
+        let _ = e.key(Key::ch('1', 0)).unwrap();
+        let _ = e.key(Key::ch('2', 0)).unwrap();
+        let _ = e.key(Key::ch('u', 0)).unwrap();
+        if e.drun.is_some() {
+            let drun_m = e.drun.as_ref().unwrap().m;
+            e.trim_memory();
+            assert!(e.drun.is_some(), "active drun must be preserved across trim_memory");
+            assert_eq!(e.drun.as_ref().unwrap().m, drun_m);
+        }
+        let _ = e.reset(ResetMode::Discard);
+
+        // 3) Idle trim shrinks empty composition buffers without clearing left context or crashing.
+        assert!(e.composition_empty());
+        e.set_left_context("保存前文");
+        e.trim_memory();
+        assert_eq!(e.left, "前文", "idle trim_memory must never clear left context");
+        assert_eq!(e.left_full, "保存前文", "idle trim_memory must never clear left_full context");
+        assert!(e.composition_empty());
+        assert_eq!(e.syls.capacity(), 0);
+        assert_eq!(e.display.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod punct_layout_3_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn tiny_lex() -> Arc<Lexicon> {
+        Arc::new(Lexicon::parse("ㄋㄧˇ 你 -1.0\n").unwrap())
+    }
+
+    #[test]
+    fn half_punct_full_handles_layout_3_and_zhuyin_fallbacks() {
+        for layout in [Layout::Flypy, Layout::Pinyin] {
+            for scheme in [0u32, 2] {
+                let mut e = Engine::with_lexicon(tiny_lex(), layout);
+                e.set_key_scheme(scheme).unwrap();
+                e.set_punct_layout(3).unwrap();
+                assert_eq!(e.half_punct_full('^'), Some(("……", Some("＾"))));
+                assert_eq!(e.half_punct_full('_'), Some(("——", Some("＿"))));
+                assert_eq!(e.half_punct_full('<'), Some(("《", Some("＜"))));
+                assert_eq!(e.half_punct_full('>'), Some(("》", Some("＞"))));
+                assert_eq!(e.half_punct_full('"'), Some(("＂", None)));
+                assert_eq!(e.half_punct_full('\\'), Some(("、", None)));
+                assert_eq!(e.half_punct_full('\''), Some(("、", None)));
+                assert_eq!(e.half_punct_full('`'), Some(("·", Some("｀"))));
+                assert_eq!(e.half_punct_full('='), Some(("＝", None)));
+            }
+        }
+
+        // Key scheme 0 + Zhuyin layout + punct_layout 3 falls back to layout 0.
+        for layout in [Layout::Standard, Layout::Eten] {
+            let mut e = Engine::with_lexicon(tiny_lex(), layout);
+            e.set_key_scheme(0).unwrap();
+            e.set_punct_layout(3).unwrap();
+            assert_eq!(e.half_punct_full('^'), Some(("＾", None)));
+            assert_eq!(e.half_punct_full('_'), Some(("＿", None)));
+            assert_eq!(e.half_punct_full('<'), Some(("，", Some("＜"))));
+            assert_eq!(e.half_punct_full('>'), Some(("。", Some("＞"))));
+            assert_eq!(e.half_punct_full('"'), Some(("“", None)));
+            assert_eq!(e.half_punct_full('\\'), Some(("、", None)));
+            assert_eq!(e.half_punct_full('\''), Some(("‘", None)));
+        }
+
+        // Key scheme 2 + Zhuyin layout + punct_layout 3 falls back to layout 2 (Chewing).
+        for layout in [Layout::Standard, Layout::Eten] {
+            let mut e = Engine::with_lexicon(tiny_lex(), layout);
+            e.set_key_scheme(2).unwrap();
+            e.set_punct_layout(3).unwrap();
+            assert!(e.chewing_layout());
+            assert_eq!(e.half_punct_full('^'), Some(("︿", None)));
+            assert_eq!(e.half_punct_full('_'), Some(("—", None)));
+            assert_eq!(e.half_punct_full('"'), Some(("；", None)));
+            assert_eq!(e.half_punct_full('\\'), Some(("＼", None)));
+            assert_eq!(e.half_punct_full('\''), Some(("、", None)));
+        }
     }
 }

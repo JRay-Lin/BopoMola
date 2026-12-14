@@ -1,5 +1,5 @@
 //! Settings (LINUX-C2S §2.3; docs/spec/linux.md §4.1): the file, its path, its line rule, its hardened reader and the Linux
-//! defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2 per LINUX-C8, `ShiftToggle` default false) are the shared
+//! defaults (`KeyScheme` 0..=2 default 2 per LINUX-C8, `PunctLayout` 0..=3 default 2, `ShiftToggle` default false) are the shared
 //! `bopomola-settings-file` crate's (one implementation for the engine and the settings program, LINUX-C7 §2.3 item 1).
 //! Startup and every hot reload (`reload`) read the file through the same reader ([`read_hardened`]) and [`parse`]; a missing,
 //! refused or empty file gives the Linux defaults at startup and keeps the current settings on a reload.
@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle), (2, 2, true, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward), (2, 2, true, false, false));
         assert!(s.rerank && s.candidate_vertical);
     }
 
@@ -52,11 +52,20 @@ mod tests {
         // Out of range falls back to the Linux default for Linux-specific values, to the shared default for the rest.
         let s = parse("KeyScheme=7\nPunctLayout=9\nShiftToggle=5\nRerankLevel=9\nRerank=5\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank_level, s.rerank), (2, 2, false, 1, true));
-        // 0 to 2 are taken as written (the shared clamp would turn 2 into the Windows default).
+        // 0 to 2 (KeyScheme) and 0 to 3 (PunctLayout) are taken as written (the shared clamp rejects 2).
         let s = parse("KeyScheme=2\nPunctLayout=1\n");
         assert_eq!((s.key_scheme, s.punct_layout), (2, 1));
         let s = parse("KeyScheme=0\nPunctLayout=2\n");
         assert_eq!((s.key_scheme, s.punct_layout), (0, 2));
+        let s = parse("KeyScheme=2\nPunctLayout=3\n");
+        assert_eq!((s.key_scheme, s.punct_layout), (2, 3));
+        assert_eq!(parse("PunctLayout=4\n").punct_layout, 2);
+        // CandidateForward defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").candidate_forward);
+        assert!(parse("CandidateForward=1\n").candidate_forward);
+        assert!(!parse("CandidateForward=0\n").candidate_forward);
+        assert!(!parse("CandidateForward=2\n").candidate_forward);
+        assert!(!parse("CandidateForward=7\n").candidate_forward);
     }
 
     #[test]

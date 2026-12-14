@@ -114,6 +114,9 @@ typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
 // PAGE_UP / PAGE_DOWN (docs/spec/macos-shell.md §8.6.2): the shell sends them only while the last output had
 //   candidate_vertical 1 and no modifier is held. They move the vertical window by nine. With any other state of the
 //   engine (no vertical window open, or a modifier) they are not handled (handled 0), change nothing and commit nothing.
+// BACKSPACE with OPTION alone (rule 1w, docs/spec/keys-and-composition.md §4.1): under key scheme 0,
+//   edits a nonempty composition by word without committing. It passes through on an empty composition
+//   or while a candidate window opened under key scheme 1 retains that scheme.
 // KEYPAD (NUMPAD-1, docs/spec/keys-and-composition.md): right-hand numeric keypad character key (ch must be one of
 //   '0'-'9', '.', '+', '-', '*', '/', '='; any other ch returns SHANJIE_ERR_INVALID = 2 and sets *out = NULL).
 //   Empty composition passes through (handled 0); open candidate window / entered prediction row / symbol menu uses
@@ -299,7 +302,7 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   (b) Shift+Space toggles the full-width state (`set_full_width`, `full_width`) when nothing is unfinished and no run, row or digit run is open, also in the ASCII state; with a window open it is eaten; with an
 //   unfinished syllable it is the Space that closes it. With the state on: Space on an empty composition sends U+3000; Shift+letter is the full-width capital (sent at once, or a unit of the composition); in the
 //   ASCII state every printable character (and Space) settles the open run and goes in as a full-width unit. (c) With `set_punct_layout(2)` the punctuation keys are libchewing's (docs/spec/keys-and-composition.md §8.1)
-//   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The small-crane (Flypy) layout keeps scheme 0's rules apart from layout 2's keys.
+//   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The Flypy and Pinyin layouts keep scheme 0's rules apart from layout 2 and 3's keys.
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // full-width (docs/spec/keys-and-composition.md §4.1.2): set_full_width 0 or 1 (2 otherwise, state unchanged), default 0, like set_candidate_vertical in its codes and its snapshot (handled 1, commit "";
 //   nothing shown changes); 1 when engine or out is NULL. The state changes keys only under key scheme 2 (above); it survives reset and commit like set_ascii. The shell, which keeps the state per owner,
@@ -316,7 +319,7 @@ int32_t shanjie_engine_set_vertical_expand(ShanjieEngine *engine, int32_t on, Sh
 //   state is unchanged and handled = 0. When a candidate window is open, turns the page according to the window's orientation,
 //   expansion state and latched key scheme, and returns handled = 1.
 int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput **out); // -1 or 1; returns a snapshot
-// punctuation layout (docs/spec/keys-and-composition.md §8.1): set_punct_layout 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
+// punctuation layout (docs/spec/keys-and-composition.md §8.1): set_punct_layout 0, 1, 2 or 3 (2 for 4+, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""; nothing shown changes); 1 when engine or out is NULL. 0 is
 //   Apple Zhuyin's punctuation keys. 1 is McBopomofo's, from its lexicon data/lexicon/mcbpmf-data.txt: ten cells differ and every other key
 //   is as with 0. ' is U+3001 (0: U+2018), SHIFT+' U+FF1B (0: U+201C), \ U+FF3C (0: U+3001), and SHIFT+2 to SHIFT+8 are U+FF20 U+FF03 U+FF04
@@ -326,8 +329,11 @@ int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput 
 //   2 is libchewing's, read only under key_scheme 2 (under 0 and 1 it is 0): Shift + the 21 symbol keys give U+FF5E, U+FF01, U+FF20, U+FF03, U+FF04, U+FF05, U+FE3F, U+FF06, U+FF0A, U+FF08, U+FF09, U+2014 (for -), U+FF0B,
 //   U+300E, U+300F, U+FF5C, U+FF1A, U+FF1B (for '), U+FF0C, U+3002, U+FF1F (for ` 1 2 3 4 5 6 7 8 9 0 - = [ ] \ ; ' , . /), and the plain keys = [ ] \ ' give U+FF1D, U+300C, U+300D, U+FF3C, U+3001 (the plain backtick opens the symbol menu).
 //   Down on a mark opens the list of libchewing's 55-row table (the first row whose marks include it), the typed mark first; a mark it has no row for, or a table installed with set_punctuation, lists as under 0.
-//   The next key reads the value. Applies under key_scheme 0 (Mac); under key_scheme 1 (MS), rule 2m outputs half-width ASCII for all symbols. Call it after every engine creation, like set_candidate_vertical (the macOS shell does).
-int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
+//   3 is Pinyin/Shuangpin's, active only under layout 2 (Flypy/Shuangpin) or 3 (Pinyin) with key_scheme != 1 (on Zhuyin layouts it falls back to 0 under key_scheme 0 and to 2 under key_scheme 2):
+//   Shift+,/. give 《/》 (U+300A/U+300B), Shift+6 gives …… (U+2026 x 2), Shift+- gives —— (U+2014 x 2), Shift+' gives ＂ (U+FF02), plain ' and \ both give 、 (U+3001; Pinyin composing ' stays syllable separator),
+//   and Shift+2..5/7/8 give ＠＃＄％＆＊; partial half-width punctuation (`set_half_punct`) still outputs a single ASCII character when a bit is set.
+//   The next key reads the value. Applies under key_scheme 0 (Mac) and 2 (Chewing); under key_scheme 1 (MS), rule 2m outputs half-width ASCII for all symbols. Call it after every engine creation, like set_candidate_vertical (the macOS shell does).
+int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, ShanjieOutput **out); // 0, 1, 2 or 3; returns a snapshot
 #define SHANJIE_HALF_PUNCT_DEFAULT_MASK 0x006099FFu // default 14 keys when enabled (bits 0..8, 11, 12, 15, 21, 22)
 #define SHANJIE_HALF_PUNCT_ALL_MASK     0x07FFFFFFu // all 27 non-Zhuyin symbol keys (bits 0..26)
 // partial half-width punctuation (docs/spec/keys-and-composition.md §8.1): set_half_punct takes a 27-bit mask of
@@ -826,7 +832,8 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   a persistent read-only memory map: the same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
 //   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
-//   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row) and its
+//   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
+//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache, never a persistent mmap) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.
@@ -887,6 +894,16 @@ int32_t shanjie_engine_set_shuangpin_scheme(ShanjieEngine *engine, uint32_t sche
 //   1 engine, data or out NULL (*out set to NULL first whenever out != NULL); 2 invalid length or scheme (state unchanged, *out NULL);
 //   4 internal error (engine reset in discard mode, *out NULL).
 int32_t shanjie_engine_set_shuangpin_custom(ShanjieEngine *engine, const uint8_t *data, size_t len, ShanjieOutput **out);
+
+// engine_trim_memory (docs/spec/c-abi.md §4.3, §5.4): releases cached working memory and rebuildable caches under memory pressure
+//   (purges the process-wide 4 KiB BlockCache, drops TinyLM's reusable Scratch buffer, marks Apple unpinned purgeable weight slabs
+//   VM_PURGABLE_EMPTY, resets decode caches and drops rebuildable lazy caches, and shrinks idle composition buffers when no composition
+//   is open). Must be called on the engine's owning thread; safe while background rerank or prediction jobs are in flight (TinyLM
+//   scratch/slab trimming uses non-blocking try_lock, while BlockCache shard purging may briefly wait on a shard mutex with all disk
+//   I/O kept outside the lock). Never disturbs an active composition, left context, candidate window, prediction row, learner, pending
+//   async jobs, or generation counters.
+//   0 ok; 1 engine is NULL; 4 internal error (does NOT reset the engine).
+int32_t shanjie_engine_trim_memory(ShanjieEngine *engine);
 
 #ifdef __cplusplus
 }

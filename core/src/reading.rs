@@ -44,10 +44,11 @@ fn is_floor(score: f64) -> bool {
 /// pairs first occur in the file, which is the order the research sums in. Keyed by (syllable id, character).
 fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<(u32, char), f64>> {
     // The single-character rows of one-syllable readings, per character; a reading's entries are best first, so the first row of a word is its score.
+    let lv = lex.startup_view();
     let mut by_char: HashMap<char, Vec<(u32, f64)>> = HashMap::new();
-    for (syl, range) in lex.single_readings() {
+    for (syl, range) in lv.single_readings() {
         for p in range {
-            let (w, score) = lex.entry(p);
+            let (w, score) = lv.entry(p);
             let mut cs = w.chars();
             if let (Some(c), None) = (cs.next(), cs.next()) {
                 let v = by_char.entry(c).or_default();
@@ -57,6 +58,7 @@ fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<
             }
         }
     }
+    drop(lv);
     by_char.retain(|_, v| v.iter().any(|&(_, s)| is_floor(s)));
     if by_char.is_empty() {
         // Nothing to count, but the whole file is still read: text that is not UTF-8 is an error here as it is anywhere else.
@@ -231,7 +233,8 @@ impl ReadingDecode {
         for (syl, range) in lex.single_readings() {
             let syl = &lex.syl_names()[syl as usize];
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let w = lex.entry(p).0;
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     pairs.push((c, syl.clone()));
                 }
@@ -267,10 +270,12 @@ impl ReadingDecode {
     /// `with_mass` with the text read line by line, as `new_from_reader`; the same masses added in the same order, so the same table bit for bit.
     pub fn with_mass_from_reader(mut self, lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
         // The single-character readings per character (syllable ids, first occurrence first).
+        let lv = lex.startup_view();
         let mut by_char: HashMap<char, Vec<u32>> = HashMap::new();
-        for (syl, range) in lex.single_readings() {
+        for (syl, range) in lv.single_readings() {
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let w = lv.entry(p).0;
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     let v = by_char.entry(c).or_default();
                     if !v.contains(&syl) {
@@ -283,9 +288,10 @@ impl ReadingDecode {
         by_char.retain(|c, v| {
             let c = c.to_string();
             v.len() >= 2
-                && v.iter().all(|&s| self.logp(lex, &lex.syl_names()[s as usize], &c) == Some(0.0))
+                && v.iter().all(|&s| self.logp_view(&lv, &lex.syl_names()[s as usize], &c) == Some(0.0))
                 && v.iter().map(|&s| body(s)).collect::<HashSet<_>>().len() >= 2
         });
+        drop(lv);
         let mut m: HashMap<(u32, char), f64> = HashMap::new();
         for (reading, word, score) in multi_rows_reader(base, |c| by_char.contains_key(&c))? {
             for (c, syl) in word.chars().zip(reading.split('-')) {
@@ -322,13 +328,14 @@ impl ReadingDecode {
     /// A syllable with an uncharged counted character, or with no counted character, is unchanged.
     pub fn with_syllable_norm(mut self, lex: &Lexicon) -> ReadingDecode {
         self.norm.clear();
+        let lv = lex.startup_view();
         let mut by_syl: HashMap<u32, Vec<(char, f64)>> = HashMap::new();
-        for (syl, range) in lex.single_readings() {
+        for (syl, range) in lv.single_readings() {
             let v = by_syl.entry(syl).or_default();
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let (w, s) = lv.entry(p);
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
-                    let s = lex.entry(p).1;
                     match v.iter_mut().find(|(x, _)| *x == c) {
                         Some(e) => e.1 = e.1.max(s),
                         None => v.push((c, s)),
@@ -345,7 +352,7 @@ impl ReadingDecode {
         let Some(no_count) = pairs.iter().max_by_key(|&(&bits, &n)| (n, bits)).map(|(&bits, _)| f64::from_bits(bits)) else { return self };
         for (syl, cs) in &by_syl {
             let name = &lex.syl_names()[*syl as usize];
-            let k = cs.iter().filter(|&&(_, s)| s > no_count).filter_map(|&(c, _)| self.logp(lex, name, &c.to_string())).fold(f64::NEG_INFINITY, f64::max);
+            let k = cs.iter().filter(|&&(_, s)| s > no_count).filter_map(|&(c, _)| self.logp_view(&lv, name, &c.to_string())).fold(f64::NEG_INFINITY, f64::max);
             if k.is_finite() && k < 0.0 {
                 self.norm.insert(*syl, k);
             }
@@ -365,16 +372,23 @@ impl ReadingDecode {
     /// `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 again for an exempt pair; last, on a syllable `with_syllable_norm`
     /// recorded a k for, `min(0, t - k)`. `None` when the
     /// lexicon has no such pair. The scores are the raw lexicon's (largest over duplicate rows), before capping, demotion and learning.
-    pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
+    fn logp_with(
+        &self,
+        lex: &Lexicon,
+        syl: &str,
+        word: &str,
+        syl_score: impl FnOnce(&str, &str) -> Option<f64>,
+        best_score: impl FnOnce(&str) -> Option<f64>,
+    ) -> Option<f64> {
         if let Some(tb) = &self.table {
-            lex.syllable_score(syl, word)?;
+            syl_score(syl, word)?;
             let mut cs = word.chars();
             return Some(match (cs.next(), cs.next(), lex.syl_id(syl)) {
                 (Some(c), None, Some(id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
                 _ => 0.0,
             });
         }
-        let (s, best) = (lex.syllable_score(syl, word)?, lex.best_word_score(word)?);
+        let (s, best) = (syl_score(syl, word)?, best_score(word)?);
         let mut t = s - best;
         if SANDHI.contains(&(syl, word)) {
             t = 0.0;
@@ -394,6 +408,14 @@ impl ReadingDecode {
             t = (t - k).min(0.0);
         }
         Some(t)
+    }
+
+    fn logp_view(&self, lv: &crate::LexStartupView<'_>, syl: &str, word: &str) -> Option<f64> {
+        self.logp_with(lv.lex(), syl, word, |s, w| lv.syllable_score(s, w), |w| lv.best_word_score(w))
+    }
+
+    pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w))
     }
 
     /// The term one single-character word adds to a path: `LAMBDA * max(logp, -CAP)`; 0 for a pair the lexicon lacks and for any word of

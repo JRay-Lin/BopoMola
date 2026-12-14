@@ -107,7 +107,7 @@ fn row1_passthrough_keys_leave_no_trace() {
         Key::ch('a', MOD_COMMAND),
         // Option with a key of the main block is rule 1o (`engine_option.rs`); with another modifier, or another key, it is still rule 1.
         Key::ch('s', MOD_OPTION | MOD_COMMAND),
-        Key { kind: KeyKind::Backspace, ch: '\0', modifiers: MOD_OPTION },
+        Key { kind: KeyKind::Backspace, ch: '\0', modifiers: MOD_OPTION | MOD_SHIFT },
         Key::ch('s', MOD_CAPSLOCK),
         Key::ch('a', MOD_CONTROL),
         Key::ch('\\', MOD_CONTROL | MOD_SHIFT),
@@ -127,6 +127,60 @@ fn row1_passthrough_keys_leave_no_trace() {
     for key in [plain('3'), Key::new(KeyKind::Left), Key::new(KeyKind::Enter)] {
         assert!(k(&mut a, key) == k(&mut b, key));
     }
+}
+
+#[test]
+fn option_backspace_deletes_the_previous_word_in_both_zhuyin_layouts() {
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    for (layout, nihao, ni) in [(Layout::Standard, NIHAO, "su"), (Layout::Eten, "ne3hz3", "ne")] {
+        let mut e = eng(layout);
+        assert!(k(&mut e, delete) == blank(false));
+        assert_eq!(typ(&mut e, nihao).preedit, "你好");
+        k(&mut e, Key::ch(',', MOD_SHIFT));
+        typ(&mut e, nihao);
+        assert!(kk(&mut e, KeyKind::Space).selected.is_some());
+        let deleted = k(&mut e, delete);
+        assert!(deleted.handled && deleted.commit.is_empty() && deleted.selected.is_none());
+        assert_eq!(deleted.preedit, "你好，");
+
+        assert_eq!(typ(&mut e, ni).preedit, "你好，ㄋㄧ");
+        assert_eq!(k(&mut e, delete).preedit, "你好，", "the whole unfinished syllable is removed first");
+        assert_eq!(kk(&mut e, KeyKind::Enter).commit, "你好，");
+
+        typ(&mut e, nihao);
+        kk(&mut e, KeyKind::Left);
+        let deleted = k(&mut e, delete);
+        assert_eq!(deleted.preedit, "好", "the part to the right of the cursor stays");
+        assert_eq!(deleted.cursor_utf16, 0);
+        let at_start = k(&mut e, delete);
+        assert!(at_start.handled && at_start.commit.is_empty());
+        assert_eq!(at_start.preedit, "好", "the App cannot delete through the composition at its start");
+    }
+}
+
+#[test]
+fn option_backspace_still_passes_through_in_other_key_schemes() {
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    for scheme in [1, 2] {
+        let mut e = std();
+        e.set_key_scheme(scheme).unwrap();
+        let before = typ(&mut e, NIHAO);
+        let after = k(&mut e, delete);
+        assert!(after == Output { handled: false, ..before });
+    }
+}
+
+#[test]
+fn option_backspace_respects_a_window_opened_under_microsoft_key_scheme() {
+    let mut e = std();
+    e.set_key_scheme(1).unwrap();
+    e.set_candidate_vertical(true).unwrap();
+    typ(&mut e, NIHAO);
+    let opened = kk(&mut e, KeyKind::Down);
+    assert!(opened.selected.is_some());
+    e.set_key_scheme(0).unwrap();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert!(k(&mut e, delete) == Output { handled: false, ..opened });
 }
 
 // ---------- row 2 (s3d: punctuation stays in the composition) ----------
@@ -1094,7 +1148,7 @@ fn punct_layout_1_leaves_the_other_keys() {
     assert!(k(&mut e, plain('\\')).preedit == "＼");
     // An unknown value: refused, the layout stays 1.
     let mut e = layout1(Layout::Standard);
-    assert!(e.set_punct_layout(3).unwrap().is_none());
+    assert!(e.set_punct_layout(4).unwrap().is_none());
     assert!(k(&mut e, plain('\'')).preedit == "、");
     // The snapshot of the call equals the output before it.
     let mut e = std();
@@ -1133,4 +1187,35 @@ fn single_char_base_refill_zi_appears_in_uncapped_candidate_window() {
         assert_eq!(all.first().map(String::as_str), Some("資"), "{profile:?}: first candidate is 資");
         assert!(all.iter().any(|c| c == "觜"), "{profile:?}: 觜 appears in the uncapped ㄗ candidate window");
     }
+}
+
+#[test]
+fn punct_layout_3_falls_back_to_layout_0_on_zhuyin_under_scheme_0() {
+    for (layout, label) in [(Layout::Standard, "std"), (Layout::Eten, "eten")] {
+        for &(ch, shift) in &[
+            (',', true), ('.', true), ('/', true), ('1', true), (';', true),
+            ('[', true), (']', true), ('9', true), ('0', true), ('`', true),
+            ('\\', true), ('\'', true), ('2', true), ('6', true), ('-', true),
+            ('[', false), (']', false), ('\\', false), ('\'', false), ('=', false), ('`', false),
+        ] {
+            for pre in ["", NIHAO] {
+                let mut l0 = eng(layout);
+                let mut l3 = eng(layout);
+                l0.set_punct_layout(0).unwrap();
+                l3.set_punct_layout(3).unwrap();
+                if !pre.is_empty() {
+                    let keys = if layout == Layout::Standard { NIHAO } else { "ne3hz3" };
+                    typ(&mut l0, keys);
+                    typ(&mut l3, keys);
+                }
+                let key = punct_key(ch, shift);
+                assert!(k(&mut l3, key) == k(&mut l0, key), "{label} ch={ch} shift={shift} pre={pre}");
+                assert!(kk(&mut l3, KeyKind::Enter) == kk(&mut l0, KeyKind::Enter));
+            }
+        }
+    }
+    // ETen ' stays Zhuyin ㄘ even with punct_layout = 3.
+    let mut eten = eng(Layout::Eten);
+    eten.set_punct_layout(3).unwrap();
+    assert_eq!(k(&mut eten, plain('\'')).preedit, "ㄘ");
 }

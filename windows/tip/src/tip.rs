@@ -1566,8 +1566,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         self.svc.active.get() && privacy.allow_learning
     }
     fn read_left_context(&mut self) -> Vec<u16> {
+        let trim_spaces = client::last_config().is_some_and(|c| c.space_behavior == 1 && matches!(c.layout, 0 | 1));
         match appinfo::process_info() {
-            Some(info) if !info.privacy_blocked => doc::read_left_context(self.ec, self.ctx, info.is_terminal),
+            Some(info) if !info.privacy_blocked => doc::read_left_context(self.ec, self.ctx, info.is_terminal, trim_spaces),
             _ => Vec::new(),
         }
     }
@@ -3671,8 +3672,9 @@ impl TextService_Impl {
                 && leftctx::should_read_for_key(k)
                 && client::allows_left_context()
             {
+                let trim_spaces = client::last_config().is_some_and(|c| c.space_behavior == 1 && matches!(c.layout, 0 | 1));
                 match appinfo::process_info() {
-                    Some(info) if !info.privacy_blocked => doc::read_left_context(ec, &ctx2, info.is_terminal),
+                    Some(info) if !info.privacy_blocked => doc::read_left_context(ec, &ctx2, info.is_terminal, trim_spaces),
                     _ => Vec::new(),
                 }
             } else {

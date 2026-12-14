@@ -187,14 +187,14 @@ fn the_rerank_comes_back_through_a_poll_and_only_to_its_owner() {
     check(sent.commit == w("我等一下再過去") && !sent.pending, "Enter sends the reranked text");
 }
 
-/// A client of an older protocol (PROTO 4..=11) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3, WIN-CAND-SIZE, WIN-RAW-PREEDIT).
+/// A client of an older protocol (PROTO 4..=14) is told so with `Refuse { 1 }`, and nothing else (WIN-W12 §1.3, WIN-CAND-SIZE, WIN-RAW-PREEDIT, PACK-ASTRO, #338, WIN-PARITY-1).
 #[test]
 fn a_proto_5_hello_is_refused_with_reason_1() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let name = server_name();
     let access = 0x0000_0001 | 0x0000_0002 | 0x0010_0000 | 0x0002_0000;
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-    for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16] {
+    for old_proto in 4u16..=14u16 {
         // SAFETY: NUL-terminated name.
         let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }.need("the test pipe opens");
         let pipe = Pipe::new(h).need("event");
@@ -539,7 +539,7 @@ fn window_keys_match_the_core() {
 }
 
 /// docs/spec/windows-tip.md §3.6, WIN-W3, WIN-W7 §1.2 / §3.1: `may_eat(&cfg, composing, window, key)` against the real core across:
-/// 1) the W7 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1, 2, 3}) × (punct_layout ∈ {0, 1}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`, and
+/// 1) the W7 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1, 2, 3}) × (punct_layout ∈ {0, 1, 3}) × (half_punct_mask ∈ {0, 0x006099FF, 0x07FFFFFF})`, and
 /// 2) the W3 matrix `(scheme ∈ {0, 1}) × (layout ∈ {0, 1, 2, 3}) × (english ∈ {false, true}) × (abbreviation ∈ {false, true})`.
 /// With an empty composition both ways: 0 misses and 0 false eats (explicitly verifying ETen S0 `5`/`6` -> `false`).
 /// With an unfinished syllable, a composition or a window open: 0 misses.
@@ -554,7 +554,7 @@ fn may_eat_matches_the_core_in_both_schemes() {
     let mut by_layout: [Vec<Settings>; 4] = Default::default();
     for scheme in [0u8, 1] {
         for layout in [0u8, 1, 2, 3] {
-            for punct_layout in [0u8, 1] {
+            for punct_layout in [0u8, 1, 3] {
                 for hp_mask in [0u32, HALF_PUNCT_DEFAULT_MASK, HALF_PUNCT_ALL_MASK] {
                     let mut s = Settings::default();
                     s.key_scheme = scheme;
@@ -575,6 +575,13 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     by_layout[layout as usize].push(s);
                 }
             }
+            if scheme == 0 {
+                let mut s = Settings::default();
+                s.key_scheme = 0;
+                s.layout = layout;
+                s.ctrl_punct = true;
+                by_layout[layout as usize].push(s);
+            }
         }
     }
     std::thread::scope(|scope| {
@@ -583,6 +590,14 @@ fn may_eat_matches_the_core_in_both_schemes() {
             scope.spawn(move || {
                 for s in configs {
                     let core = Direct::with_settings(s);
+                    let mut setter_out: *mut ShanjieOutput = ptr::null_mut();
+                    // SAFETY: `core.0` is exclusively owned by this test loop; `setter_out` is freed at once.
+                    let setter_rc = unsafe { core_ffi::shanjie_engine_set_ctrl_punct(core.0, u32::from(s.ctrl_punct), &mut setter_out) };
+                    if !setter_out.is_null() {
+                        // SAFETY: output returned by `shanjie_engine_set_ctrl_punct`.
+                        unsafe { core_ffi::shanjie_output_free(setter_out) };
+                    }
+                    check(setter_rc == 0, "shanjie_engine_set_ctrl_punct succeeds");
                     let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
                     if s.layout == 1 {
                         check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
@@ -622,8 +637,8 @@ fn may_eat_matches_the_core_in_both_schemes() {
                                 eaten += u32::from(eat);
                                 taken += u32::from(core_takes);
                                 let what = format!(
-                                    "scheme {}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
-                                    s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                                    "scheme {}, cp={}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
+                                    s.key_scheme, s.ctrl_punct, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
                                 );
                                 check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
                                 if mods.caps {
@@ -648,8 +663,8 @@ fn may_eat_matches_the_core_in_both_schemes() {
                         }
                     }
                     println!(
-                        "scheme {} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
-                        s.key_scheme, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                        "scheme {} cp={} layout {} punct {} hp {:#x} en={} abbr={}: {combos} combos, {eaten} eaten, {taken} taken, 0 disagreements",
+                        s.key_scheme, s.ctrl_punct, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
                     );
                 }
             });
