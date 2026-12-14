@@ -2864,3 +2864,363 @@ fn shuangpin_custom_scheme_survives_parking_and_promotion_and_fails_closed() {
     finished(a);
     s.end(&[a]);
 }
+
+/// WIN-PARITY-1: `space_behavior == 1` waits for in-flight rerank on end-of-composition plain Space
+/// (including after `poll` RR apply and after `pick`), and NEVER waits on 1st-tone unfinished Space,
+/// mid-sentence cursor Space, open-window Space, `space_behavior ∈ {0, 2}`, or `layout ∈ {2, 3}`.
+#[test]
+fn space_behavior_1_rerank_wait_and_gating_invariants() {
+    use crate::testkit::{DOWN, ESC, SPACE};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut sb1 = Settings::default();
+    sb1.key_scheme = 0;
+    sb1.layout = 0;
+    sb1.rerank = true;
+    sb1.prediction = false;
+    sb1.space_behavior = 1;
+    engine::apply_settings_in_place(&sb1);
+
+    // 1. End-of-composition plain Space under `GATE` increments `ENTER_WAITS` and commits shown text + ' '.
+    let a = owner(401);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(a);
+        check(probe::space_commits_ready(), "space_commits_ready true at end of sentence");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let sp = key(a, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits + 1, "space_behavior==1 end Space waits in catch_up");
+        let mut want = texts().0.clone();
+        want.push(b' ' as u16);
+        check(sp.commit == want && sp.preedit.is_empty() && !probe::space_commits_ready(), "Space commits shown text + trailing space and clears space_commits_ready");
+        drop(gate);
+    }
+    engine::release(a);
+
+    // 2. After `poll` RR apply (`snapshot`), `space_commits_ready` stays true and Space commits reranked text + ' ' without extra wait.
+    let b = owner(402);
+    type_sentence(b);
+    finished(b);
+    let (_, snap_out) = snapshot(b, 0);
+    check(snap_out.preedit == texts().1, "snapshot has reranked text");
+    check(probe::space_commits_ready(), "poll RR apply updates space_commits_ready to true");
+    let waits_before_poll_space = probe::ENTER_WAITS.load(Ordering::SeqCst);
+    let sp_after_poll = key(b, kind(SPACE));
+    check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits_before_poll_space, "finished RR needs no wait");
+    let mut want_rr = texts().1.clone();
+    want_rr.push(b' ' as u16);
+    check(sp_after_poll.commit == want_rr && sp_after_poll.preedit.is_empty(), "Space after poll RR apply commits reranked text + trailing space");
+    engine::release(b);
+
+    // 3. After `pick` (window closed, cursor at end) with rerank still in flight behind `GATE`:
+    //    `pick_with_auth` refreshes `space_commits_ready = true`, so Space waits (`ENTER_WAITS` + 1) and commits with space.
+    let c = owner(403);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(c);
+        let opened = key(c, kind(DOWN));
+        check(opened.candidate_selected >= 0 && !probe::space_commits_ready(), "open window clears space_commits_ready");
+        let picked = match engine::pick(c, 0) {
+            Answer::Out(o) => o,
+            _ => fail("pick failed"),
+        };
+        check(picked.candidate_selected == -1 && !picked.preedit.is_empty(), "pick closes window");
+        check(probe::space_commits_ready(), "pick at end of composition sets space_commits_ready=true");
+        check(probe::in_flight(c), "rerank job still in flight behind GATE after pick");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let sp_after_pick = key(c, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits + 1, "Space after pick waits for in-flight rerank");
+        check(sp_after_pick.preedit.is_empty() && sp_after_pick.commit.ends_with(&[b' ' as u16]), "Space after pick commits with trailing space");
+        drop(gate);
+    }
+    engine::release(c);
+
+    // 4. Negative cases under `space_behavior == 1` + `GATE`: NONE of these may increment `ENTER_WAITS`.
+    // (a) 1st-tone unfinished syllable Space (`v u` -> `ㄒㄧ`, `unfinished_span_utf16_len > 0`):
+    let d = owner(404);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(d);
+        let unf = type_keys(d, "v u");
+        check(unf.unfinished_span_utf16_len > 0 && !probe::space_commits_ready(), "unfinished syllable clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let tone1 = key(d, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "1st-tone Space must NOT wait");
+        check(!tone1.preedit.is_empty() && tone1.commit.is_empty(), "1st-tone Space completes syllable instead of committing");
+        drop(gate);
+    }
+    engine::release(d);
+
+    // (b) Mid-sentence cursor Space (`left` moves cursor away from end):
+    let e = owner(405);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(e);
+        let moved = key(e, parse_keys("left")[0]);
+        check((moved.cursor_utf16 as usize) < moved.preedit.len() && !probe::space_commits_ready(), "mid-sentence cursor clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let mid_sp = key(e, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "mid-sentence Space must NOT wait");
+        check(!mid_sp.preedit.is_empty() && mid_sp.commit.is_empty(), "mid-sentence Space inserts space unit without committing");
+        drop(gate);
+    }
+    engine::release(e);
+
+    // (c) Open-window Space (`down` opens window):
+    let f = owner(406);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(f);
+        let win = key(f, kind(DOWN));
+        check(win.candidate_selected >= 0 && !probe::space_commits_ready(), "open window clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let win_sp = key(f, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "open-window Space must NOT wait");
+        check(!win_sp.preedit.is_empty() || !win_sp.commit.is_empty(), "open-window Space ran");
+        let _ = key(f, kind(ESC));
+        drop(gate);
+    }
+    engine::release(f);
+
+    // (d) `space_behavior ∈ {0, 2}`: end-of-composition Space must NOT wait even though `space_commits_ready == true`.
+    for sb in [0u8, 2u8] {
+        let mut s_cfg = sb1.clone();
+        s_cfg.space_behavior = sb;
+        engine::apply_settings_in_place(&s_cfg);
+        let g = owner(407 + u64::from(sb));
+        {
+            let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            type_sentence(g);
+            check(probe::space_commits_ready(), "space_commits_ready tracks core state regardless of setting");
+            let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+            let sp = key(g, kind(SPACE));
+            check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, &format!("space_behavior={sb} Space must NOT wait"));
+            if sb == 0 {
+                check(sp.candidate_selected >= 0, "space_behavior=0 Space opens candidate window");
+            } else {
+                check(sp.candidate_selected == -1 && sp.preedit.ends_with(&[b' ' as u16]) && sp.commit.is_empty(), "space_behavior=2 Space inserts space unit");
+            }
+            drop(gate);
+        }
+        engine::release(g);
+    }
+
+    // (e) `layout ∈ {2, 3}` (Flypy / Pinyin) with `space_behavior == 1`: uses `selected_top` rule, NOT `space_commits_ready`.
+    for (layout, keys_str) in [(2u8, "n i h k"), (3u8, "n i h a o")] {
+        let mut l_cfg = sb1.clone();
+        l_cfg.layout = layout;
+        let box_l = engine::rebuild_from_shared(&shared, root, &l_cfg).need("rebuild Flypy/Pinyin");
+        engine::install_rebuilt(box_l, &l_cfg);
+        let h = owner(410 + u64::from(layout));
+        {
+            let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            let comp = type_keys(h, keys_str);
+            check(comp.candidate_selected == 0, "Flypy/Pinyin starts with candidate bar at top");
+            let moved = key(h, kind(DOWN));
+            check(moved.candidate_selected == 1 && !probe::space_commits_ready(), "Down moves selection off top");
+            let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+            let sp = key(h, kind(SPACE));
+            check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, &format!("layout={layout} with !selected_top does not wait even when space_behavior=1"));
+            check(!sp.commit.is_empty(), "Space commits selected candidate");
+            drop(gate);
+        }
+        engine::release(h);
+    }
+
+    // Restore layout 0 baseline and finish with a clean rerank job.
+    let base = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(base, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(419);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// WIN-PARITY-1: in-place hot-reload of `CtrlPunct` and `SpaceBehavior` updates both live `g.eng`
+/// and parked `g.pending_eng` without rebuilding (`eng_gen` unchanged), bumps `config_gen`, and survives `promote_pending`.
+#[test]
+fn ctrl_punct_and_space_behavior_hot_reload_and_pending_eng() {
+    use crate::testkit::{ESC, SPACE};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.ctrl_punct = false;
+    base.space_behavior = 0;
+    let gen0 = engine::apply_settings_in_place(&base);
+    let eng_gen0 = probe::eng_gen();
+
+    // 1. Hot-reload `ctrl_punct`: false -> true -> false without rebuild.
+    let mut cp_on = base.clone();
+    cp_on.ctrl_punct = true;
+    check(engine::affects_in_place_setter(&base, &cp_on), "ctrl_punct is an in-place setter");
+    check(!engine::affects_rebuild(&base, &cp_on), "ctrl_punct never triggers rebuild");
+    check(engine::affects_anything(&base, &cp_on), "ctrl_punct affects host");
+    let gen1 = engine::apply_settings_in_place(&cp_on);
+    check(gen1 > gen0 && probe::eng_gen() == eng_gen0 && engine::client_config().ctrl_punct, "ctrl_punct hot-reloads in place");
+
+    let a = owner(420);
+    let comma = key(a, parse_keys("C+,")[0]);
+    check(comma.handled && comma.preedit == w("，") && comma.commit.is_empty(), "ctrl_punct=true: Ctrl+, inserts ， into composition");
+    let bang = key(a, parse_keys("C+S+1")[0]);
+    check(bang.handled && bang.preedit == w("，！") && bang.commit.is_empty(), "ctrl_punct=true: Ctrl+Shift+1 inserts ！ into composition");
+    let _ = key(a, kind(ESC));
+    let dun = key(a, parse_keys("C+\\")[0]);
+    check(dun.handled && dun.preedit == w("、"), "ctrl_punct=true preserves Ctrl+\\ -> 、");
+    let _ = key(a, kind(ESC));
+
+    let gen2 = engine::apply_settings_in_place(&base);
+    check(gen2 > gen1 && probe::eng_gen() == eng_gen0 && !engine::client_config().ctrl_punct, "ctrl_punct=false hot-reloads in place");
+    let comma_off = key(a, parse_keys("C+,")[0]);
+    check(!comma_off.handled && comma_off.commit.is_empty() && comma_off.preedit.is_empty(), "ctrl_punct=false passes Ctrl+, through");
+    let dun_off = key(a, parse_keys("C+\\")[0]);
+    check(dun_off.handled && dun_off.preedit == w("、"), "ctrl_punct=false retains Ctrl+\\ -> 、");
+    let _ = key(a, kind(ESC));
+    engine::release(a);
+
+    // 2. Hot-reload `space_behavior`: 0 -> 1 -> 2 -> 0 without rebuild.
+    let b = owner(421);
+    let _ = type_keys(b, "s u 3");
+    let sp0 = key(b, kind(SPACE));
+    check(sp0.candidate_selected >= 0, "space_behavior=0 opens candidate window");
+    let _ = key(b, kind(ESC));
+    engine::release(b);
+
+    let mut sb1 = base.clone();
+    sb1.space_behavior = 1;
+    check(engine::affects_in_place_setter(&base, &sb1), "space_behavior is an in-place setter");
+    check(!engine::affects_rebuild(&base, &sb1), "space_behavior never triggers rebuild");
+    let gen3 = engine::apply_settings_in_place(&sb1);
+    check(gen3 > gen2 && probe::eng_gen() == eng_gen0 && engine::client_config().space_behavior == 1, "space_behavior=1 hot-reloads in place");
+    let sp1 = type_keys(b, "s u 3 space");
+    check(sp1.commit == w("你 ") && sp1.preedit.is_empty(), "space_behavior=1 commits 你 with trailing space");
+    engine::release(b);
+
+    let mut sb2 = base.clone();
+    sb2.space_behavior = 2;
+    let gen4 = engine::apply_settings_in_place(&sb2);
+    check(gen4 > gen3 && probe::eng_gen() == eng_gen0 && engine::client_config().space_behavior == 2, "space_behavior=2 hot-reloads in place");
+    let sp2 = type_keys(b, "s u 3 space");
+    check(sp2.candidate_selected == -1 && sp2.preedit == w("你 ") && sp2.commit.is_empty(), "space_behavior=2 inserts space unit into preedit");
+    engine::release(b);
+
+    // 3. Parked `pending_eng`: toggle `ctrl_punct=true` and `space_behavior=1` while rebuilt engine is parked behind composition;
+    //    after release promotes `pending_eng`, promoted engine honors both settings.
+    engine::apply_settings_in_place(&base);
+    let _mid = type_keys(b, "s u 3");
+    let mut parked_cfg = base.clone();
+    parked_cfg.pack_quotes = true;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for pending_eng");
+    let gen_before_park = probe::eng_gen();
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before_park, "rebuilt engine parked behind composition");
+
+    let mut toggled = parked_cfg.clone();
+    toggled.ctrl_punct = true;
+    toggled.space_behavior = 1;
+    engine::apply_settings_in_place(&toggled);
+    engine::release(b);
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before_park + 1, "pending_eng promoted on release");
+    check(engine::client_config().ctrl_punct && engine::client_config().space_behavior == 1, "client_config reflects toggled settings after promotion");
+
+    let c = owner(422);
+    let promoted_comma = key(c, parse_keys("C+,")[0]);
+    check(promoted_comma.handled && promoted_comma.preedit == w("，"), "promoted pending_eng honors ctrl_punct=true");
+    let _ = key(c, kind(ESC));
+    let promoted_sp = type_keys(c, "s u 3 space");
+    check(promoted_sp.commit == w("你 ") && promoted_sp.preedit.is_empty(), "promoted pending_eng honors space_behavior=1");
+    engine::release(c);
+
+    // Restore baseline with a clean rerank job.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    type_sentence(c);
+    finished(c);
+    s.end(&[c]);
+}
+
+/// WIN-PARITY-1 (F2): host `left_context` path trims trailing horizontal whitespace when
+/// `space_behavior == 1 && layout ∈ {0, 1}`, clears stale context (`NULL`) when whitespace-only,
+/// preserves Key 1's left context on Key 2+ when wire `left_context` is empty, and leaves `layout ∈ {2, 3}` untrimmed.
+#[test]
+fn host_left_context_space_behavior_1_trimming_and_key2_preservation() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let chat = ClientPolicy::chat_desktop();
+    // Pad with > left_len trailing horizontal whitespace (total <= 64 chars): untrimmed spaces push
+    // ROW108_LEFT out of TinyLM's `left_full` window (`常常看`), while trimming restores `嚐嚐看`.
+    let spaced_str = format!("{ROW108_LEFT}{} \t\u{3000}", " ".repeat(48));
+    let spaced_left = w(&spaced_str);
+    let spaces_only = w("  \t\u{3000} ");
+
+    // 1. Baseline `space_behavior == 0`: trailing whitespace is NOT trimmed by host.
+    let mut sb0 = Settings::default();
+    sb0.key_scheme = 0;
+    sb0.layout = 0;
+    sb0.rerank = true;
+    sb0.prediction = false;
+    sb0.space_behavior = 0;
+    engine::apply_settings_in_place(&sb0);
+    let a = owner(430);
+    let _ = type_composition_and_commit(a, chat, ROW108_KEYS, &spaced_left);
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == spaced_str.len(), "space_behavior=0 forwards untrimmed UTF-8 byte length");
+
+    // 2. `space_behavior == 1 && layout == 0`: trailing horizontal whitespace trimmed on Key 1 AND preserved on Key 2+ (&[]) -> `嚐嚐看`.
+    let mut sb1 = sb0.clone();
+    sb1.space_behavior = 1;
+    engine::apply_settings_in_place(&sb1);
+    let got_sb1 = type_composition_and_commit(a, chat, ROW108_KEYS, &spaced_left);
+    check(got_sb1 == w(ROW108_WITH_CTX), "space_behavior=1 trims trailing horizontal whitespace and preserves Key 1 context across Key 2+ -> 嚐嚐看");
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == ROW108_LEFT.len(), "space_behavior=1 trims trailing horizontal whitespace to ROW108_LEFT and Key 2+ did not overwrite it");
+
+    // 3. Whitespace-only `left_context` under `space_behavior == 1` trims to empty and clears stale context (`NULL`) -> `常常看`.
+    let got_spaces_only = type_composition_and_commit(a, chat, ROW108_KEYS, &spaces_only);
+    check(got_spaces_only == w(ROW108_NO_CTX), "whitespace-only left_context clears stale context (NULL) -> 常常看");
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == usize::MAX, "whitespace-only left_context called set_left_context(NULL)");
+    engine::release(a);
+
+    // 4. `layout ∈ {2, 3}` (Flypy / Pinyin) with `space_behavior == 1`: host leaves trailing horizontal whitespace untrimmed.
+    for (layout, keys_str) in [(2u8, "n i"), (3u8, "n i")] {
+        let mut l_sb1 = sb1.clone();
+        l_sb1.layout = layout;
+        let l_box = engine::rebuild_from_shared(&shared, root, &l_sb1).need("rebuild Flypy/Pinyin");
+        engine::install_rebuilt(l_box, &l_sb1);
+
+        let b = owner(431 + u64::from(layout));
+        let _ = type_composition_and_commit(b, chat, keys_str, &spaced_left);
+        check(
+            probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == spaced_str.len(),
+            &format!("layout={layout} with space_behavior=1 leaves trailing horizontal whitespace untrimmed"),
+        );
+        engine::release(b);
+    }
+
+    // Restore layout 0 baseline and end cleanly.
+    let base = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(base, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(439);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}

@@ -167,8 +167,8 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 ///   - `key_scheme == 1`: all shifted symbols pass through to the app as half-width ASCII (regardless of `half_punct_mask` / `punct_layout`);
 ///   - `key_scheme == 0`: any keycap whose bit is set in `cfg.half_punct_mask`, else `SHIFT_PUNCT`, plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo),
 ///     or all 21 `HALF_PUNCT_SHIFT` keys when `cfg.punct_layout == 3` and `cfg.layout ∈ {2, 3}` (on Zhuyin layouts `0`/`1`, `punct_layout == 3` falls back to `SHIFT_PUNCT`);
-/// - `MOD_CONTROL`: `\` in scheme 0; `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
-/// - `MOD_CONTROL | MOD_SHIFT`: `1` `/` `;` `[` `]` in scheme 1 (passes through in scheme 0).
+/// - `MOD_CONTROL`: `\` in scheme 0 (plus `,` `.` `;` `'` `[` `]` when `cfg.ctrl_punct` is true); `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
+/// - `MOD_CONTROL | MOD_SHIFT`: `1` `/` `;` `[` `]` in scheme 1 (and in scheme 0 when `cfg.ctrl_punct` is true; passes through otherwise).
 /// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!shift_en_run_on`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
@@ -226,10 +226,10 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
             if ms {
                 MS_CTRL_PUNCT.contains(&ch)
             } else {
-                ch == '\\'
+                ch == '\\' || (cfg.ctrl_punct && MS_CTRL_PUNCT.contains(&ch))
             }
         }
-        m if m == (MOD_CONTROL | MOD_SHIFT) => ms && MS_CTRL_SHIFT_PUNCT.contains(&ch),
+        m if m == (MOD_CONTROL | MOD_SHIFT) => (ms || cfg.ctrl_punct) && MS_CTRL_SHIFT_PUNCT.contains(&ch),
         _ => false,
     }
 }
@@ -259,11 +259,13 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
         app_chat_state: 0,
         update_avail: (0, 0, 0),
         candidate_size: 0,
+        ctrl_punct: true,
+        space_behavior: 0,
     }
 }
 
 /// `may_eat` with an empty composition for a thread that has no connection yet, so no `Welcome` and no config: only a key that NO valid
-/// `(key_scheme, layout, punct_layout, half_punct_mask, english, abbreviation)` eats is refused without connecting (the caller then connects
+/// `(key_scheme, layout, punct_layout, half_punct_mask, english, abbreviation, ctrl_punct)` eats is refused without connecting (the caller then connects
 /// for any other key, including `Shift+A..Z`, and decides again with the live `ClientConfig` it learns).
 pub fn may_eat_either(k: Key) -> bool {
     const MAX_0: ClientConfig = max_eat_cfg(0);
@@ -970,17 +972,59 @@ mod tests {
         for layout in [0u8, 1, 2, 3] {
             let ms_cfg = ClientConfig { key_scheme: 1, layout, ..ClientConfig::default() };
             let mac_cfg = ClientConfig { key_scheme: 0, layout, ..ClientConfig::default() };
+            let mac_cp_cfg = ClientConfig { key_scheme: 0, layout, ctrl_punct: true, ..ClientConfig::default() };
             for vk in active_vks {
                 let k = map_key(vk, cs, false).expect("active Ctrl+Shift key maps");
                 assert!(may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
                 assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} vk {vk:#x}");
+                assert!(may_eat(&mac_cp_cfg, false, false, k), "scheme 0 ctrl_punct=true layout {layout} vk {vk:#x}");
                 assert!(may_eat_either(k), "may_eat_either vk {vk:#x}");
             }
             for vk in inactive_vks {
                 let k = map_key(vk, cs, false).expect("inactive Ctrl+Shift key maps");
                 assert!(!may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} inactive vk {vk:#x}");
                 assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat(&mac_cp_cfg, false, false, k), "scheme 0 ctrl_punct=true layout {layout} inactive vk {vk:#x}");
                 assert!(!may_eat_either(k), "may_eat_either inactive vk {vk:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn may_eat_ctrl_punct_matches_both_schemes_and_layouts() {
+        let ctrl = Mods { ctrl: true, ..plain() };
+        let ctrl_punct_vks = [
+            0xBCu32, // ',' -> ，
+            0xBE,    // '.' -> 。
+            0xBA,    // ';' -> ；
+            0xDE,    // '\'' -> 、
+            0xDB,    // '[' -> 【
+            0xDD,    // ']' -> 】
+        ];
+        let backslash_vk = 0xDCu32; // '\\' -> 、 (scheme 0 rule 2)
+        let inactive_vks = [0x31u32, 0x41, 0xBF, 0xBD, 0xBB, 0xC0];
+        for layout in [0u8, 1, 2, 3] {
+            let ms_cfg = ClientConfig { key_scheme: 1, layout, ctrl_punct: false, ..ClientConfig::default() };
+            let mac_off = ClientConfig { key_scheme: 0, layout, ctrl_punct: false, ..ClientConfig::default() };
+            let mac_on = ClientConfig { key_scheme: 0, layout, ctrl_punct: true, ..ClientConfig::default() };
+            for vk in ctrl_punct_vks {
+                let k = map_key(vk, ctrl, false).expect("Ctrl+punct key maps");
+                assert!(may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
+                assert!(!may_eat(&mac_off, false, false, k), "scheme 0 off layout {layout} vk {vk:#x}");
+                assert!(may_eat(&mac_on, false, false, k), "scheme 0 on layout {layout} vk {vk:#x}");
+                assert!(may_eat_either(k), "may_eat_either vk {vk:#x}");
+            }
+            let k_bs = map_key(backslash_vk, ctrl, false).expect("Ctrl+\\ maps");
+            assert!(!may_eat(&ms_cfg, false, false, k_bs), "scheme 1 refuses Ctrl+\\");
+            assert!(may_eat(&mac_off, false, false, k_bs), "scheme 0 off keeps Ctrl+\\");
+            assert!(may_eat(&mac_on, false, false, k_bs), "scheme 0 on keeps Ctrl+\\");
+            assert!(may_eat_either(k_bs), "may_eat_either keeps Ctrl+\\");
+            for vk in inactive_vks {
+                let k = map_key(vk, ctrl, false).expect("inactive Ctrl key maps");
+                assert!(!may_eat(&ms_cfg, false, false, k));
+                assert!(!may_eat(&mac_off, false, false, k));
+                assert!(!may_eat(&mac_on, false, false, k));
+                assert!(!may_eat_either(k));
             }
         }
     }

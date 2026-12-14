@@ -510,6 +510,30 @@ void MainWindow::UpdateDynamicControls() {
             m_ctrls.punctSubtitle.Text(L"選擇全形標點符號的按鍵組合");
         }
     }
+    const bool ctrlPunctEnabled = (s.key_scheme == 0);
+    setToggleEnabled(m_ctrls.ctrlPunctToggle, ctrlPunctEnabled);
+    if (m_ctrls.ctrlPunctSubtitle) {
+        if (ctrlPunctEnabled) {
+            m_ctrls.ctrlPunctSubtitle.Text(
+                L"Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同微軟注音習慣）。開啟後中文狀態下這些組合鍵不再交給 App。");
+        } else {
+            m_ctrls.ctrlPunctSubtitle.Text(
+                L"微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點（切回 Mac 習慣時套用此設定）。");
+        }
+    }
+    const bool spaceBehEnabled = (s.layout == 0 || s.layout == 1);
+    if (m_ctrls.spaceBehaviorCombo) {
+        m_ctrls.spaceBehaviorCombo.IsEnabled(spaceBehEnabled);
+    }
+    if (m_ctrls.spaceBehaviorSubtitle) {
+        if (spaceBehEnabled) {
+            m_ctrls.spaceBehaviorSubtitle.Text(
+                L"「句尾送出並加空格」在句尾把整句送出再加空格，句中則插入空格；「插入空格」留在組字區可再編輯（兩者皆改用 ↓ 選字，注音一聲與候選窗照舊）。");
+        } else {
+            m_ctrls.spaceBehaviorSubtitle.Text(
+                L"雙拼與漢語拼音以空白鍵選字，不適用此設定（已保留設定值）。");
+        }
+    }
     if (m_ctrls.halfPunctResetBtn) {
         m_ctrls.halfPunctResetBtn.IsEnabled(s.half_punct);
     }
@@ -1031,6 +1055,54 @@ mux::UIElement MainWindow::BuildPage0General() {
             L"選擇全形標點符號的按鍵組合",
             punctCombo,
             &m_ctrls.punctSubtitle));
+    }
+    {
+        auto ctrlPunctBinding = MakeToggle(
+            247,
+            L"用 Ctrl 打全形標點",
+            s.ctrl_punct,
+            [this](bool on) {
+                if (m_syncing || m_state.settings.key_scheme == 1) {
+                    return;
+                }
+                m_state.settings.ctrl_punct = on;
+                sj_settings_write_dword("CtrlPunct", on ? 1u : 0u);
+            });
+        m_ctrls.ctrlPunctToggle = ctrlPunctBinding;
+
+        muxc::StackPanel rightPanel;
+        rightPanel.Orientation(muxc::Orientation::Horizontal);
+        rightPanel.Spacing(12.0);
+        rightPanel.Children().Append(ctrlPunctBinding.stateLabel);
+        rightPanel.Children().Append(ctrlPunctBinding.toggle);
+
+        root.Children().Append(MakeSettingCard(
+            L"用 Ctrl 打全形標點",
+            L"",
+            rightPanel,
+            &m_ctrls.ctrlPunctSubtitle));
+    }
+    {
+        auto spaceBehCombo = MakeCombo(
+            248,
+            L"空白鍵",
+            {L"選字（原有規則）", L"句尾送出並加空格", L"插入空格"},
+            s.space_behavior <= 2 ? static_cast<int>(s.space_behavior) : 0,
+            [this](int idx) {
+                if (m_syncing || m_state.settings.layout == 2 || m_state.settings.layout == 3) {
+                    return;
+                }
+                const int clamped = std::clamp(idx, 0, 2);
+                m_state.settings.space_behavior = static_cast<uint8_t>(clamped);
+                sj_settings_write_dword("SpaceBehavior", static_cast<uint32_t>(clamped));
+            });
+        m_ctrls.spaceBehaviorCombo = spaceBehCombo;
+
+        root.Children().Append(MakeSettingCard(
+            L"空白鍵",
+            L"",
+            spaceBehCombo,
+            &m_ctrls.spaceBehaviorSubtitle));
     }
 
     // Section: 半形符號
