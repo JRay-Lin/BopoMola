@@ -459,6 +459,9 @@ impl ReloadDriver {
         if self.current.diag_log != next.diag_log {
             diag::set_enabled(next.diag_log);
         }
+        if next.simplified_output {
+            engine::ensure_simplified_loaded();
+        }
         let rebuild_needed = engine::affects_rebuild(&self.current, &next);
         if rebuild_needed {
             if let Some(prev) = self.last_rebuild {
@@ -1074,5 +1077,34 @@ mod tests {
         unsafe {
             let _ = RegDeleteTreeW(hkcu.0, PCWSTR(rel_w.as_ptr()));
         }
+    }
+
+    #[test]
+    fn reload_driver_propagates_simplified_output_and_resets_on_defaults() {
+        let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::testkit::installed();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::testkit::restore_test_baseline();
+            }
+        }
+        let _restore = Restore;
+
+        let base = Settings::default();
+        let gen0 = engine::apply_settings_in_place(&base);
+        let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, base.clone());
+        let eng_gen0 = engine::probe::eng_gen();
+
+        let mut on = base.clone();
+        on.simplified_output = true;
+        assert!(driver.apply(on), "SimplifiedOutput 0 -> 1 triggers reload");
+        let gen1 = engine::config_gen();
+        assert!(gen1 > gen0 && engine::client_config().simplified_output && engine::simplified_output_enabled());
+        assert_eq!(engine::probe::eng_gen(), eng_gen0, "SimplifiedOutput must not rebuild engine");
+
+        // Simulates HKCU deletion falling back to Settings::default().
+        assert!(driver.apply(Settings::default()), "HKCU deletion fallback resets SimplifiedOutput");
+        assert!(!engine::client_config().simplified_output && !engine::simplified_output_enabled());
     }
 }

@@ -151,6 +151,7 @@ $expectedDirs.Add('DataDir',              @{ Parent = 'InstallDir';           Na
 $expectedDirs.Add('LexiconDir',           @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true })
 $expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true })
 $expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
+$expectedDirs.Add('OpenccDir',            @{ Parent = 'DataDir';              Name = 'opencc';    ExactName = $true })
 $expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
 $seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
 $winuiDirIds = [Collections.Generic.List[string]]::new()
@@ -259,10 +260,11 @@ $expectedFiles = @(
     'data\packs\legal-add.tsv', 'data\packs\legal-boost.tsv', 'data\packs\legal-protect.tsv', 'data\packs\legal-sources.tsv', 'data\packs\legal.json',
     'data\packs\astro-add.tsv', 'data\packs\astro-boost.tsv', 'data\packs\astro-protect.tsv', 'data\packs\astro-sources.tsv', 'data\packs\astro.json',
     'data\lm\bigram.sjlm', 'data\lm\bigram.sjli', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
+    'data\opencc\TSCharacters.txt', 'data\opencc\TSPhrases.txt',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\ESDB-Copyright.txt', 'LICENSES\Linguist-MIT.txt', 'LICENSES\Homebrew-BSD-2-Clause.txt', 'LICENSES\GoogleBooksNgram-CC-BY-3.0.txt',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
-    'LICENSES\CC-BY-SA-4.0-attribution.txt'
+    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt'
 )
 $expectedFiles = @('shanjie_tip32.dll') + $expectedFiles
 $files = @{}
@@ -348,6 +350,65 @@ foreach ($rel in $hashFiles.Keys) {
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
     Write-Host "$got  $rel (want $want)"
     if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, data/$($hashFiles[$rel]).sha256 says $want" }
+}
+
+# OpenCC tables match data\opencc\SHA256SUMS (both extracted MSI files and repo files) and LICENSES\OpenCC-Apache-2.0.txt matches repo byte for byte.
+Section 'OpenCC tables and license'
+$openccSumsPath = Join-Path $Repo 'data\opencc\SHA256SUMS'
+if (-not (Test-Path -LiteralPath $openccSumsPath -PathType Leaf)) {
+    Fail 'Files' 'missing repository data\opencc\SHA256SUMS'
+} else {
+    $sumLines = @([IO.File]::ReadAllLines($openccSumsPath))
+    $openccExpected = @{}
+    if ($sumLines.Count -ne 2) {
+        Fail 'Files' "data\opencc\SHA256SUMS has $($sumLines.Count) line(s), expected exactly 2"
+    }
+    foreach ($line in $sumLines) {
+        if ($line -cmatch '^([0-9a-f]{64})  (TSPhrases\.txt|TSCharacters\.txt)$') {
+            $hashHex = $Matches[1]
+            $fileName = $Matches[2]
+            if ($openccExpected.ContainsKey($fileName)) {
+                Fail 'Files' "data\opencc\SHA256SUMS lists $fileName more than once"
+            } else {
+                $openccExpected[$fileName] = $hashHex
+            }
+        } else {
+            Fail 'Files' "data\opencc\SHA256SUMS malformed line: $line"
+        }
+    }
+    foreach ($reqOpencc in 'TSPhrases.txt', 'TSCharacters.txt') {
+        if (-not $openccExpected.ContainsKey($reqOpencc)) {
+            Fail 'Files' "data\opencc\SHA256SUMS missing entry for $reqOpencc"
+            continue
+        }
+        $want = $openccExpected[$reqOpencc]
+        $repoFile = Join-Path $Repo "data\opencc\$reqOpencc"
+        if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) {
+            Fail 'Files' "missing repository data\opencc\$reqOpencc"
+        } else {
+            $repoGot = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoFile).Hash.ToLowerInvariant()
+            Write-Host "$repoGot  repo:data\opencc\$reqOpencc (want $want)"
+            if ($repoGot -ne $want) {
+                Fail 'Files' "repo data\opencc\$reqOpencc has SHA-256 $repoGot, data\opencc\SHA256SUMS says $want"
+            }
+        }
+        $rel = "data\opencc\$reqOpencc"
+        if ($files.ContainsKey($rel)) {
+            $msiGot = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
+            Write-Host "$msiGot  $rel (want $want)"
+            if ($msiGot -ne $want) {
+                Fail 'Files' "$rel has SHA-256 $msiGot, data\opencc\SHA256SUMS says $want"
+            }
+        }
+    }
+}
+if ($files.ContainsKey('LICENSES\OpenCC-Apache-2.0.txt')) {
+    $wantLic = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Repo 'LICENSES\OpenCC-Apache-2.0.txt')).Hash.ToLowerInvariant()
+    $gotLic = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['LICENSES\OpenCC-Apache-2.0.txt']).Hash.ToLowerInvariant()
+    Write-Host "$gotLic  LICENSES\OpenCC-Apache-2.0.txt (repo $wantLic)"
+    if ($gotLic -ne $wantLic) {
+        Fail 'Files' 'LICENSES\OpenCC-Apache-2.0.txt differs from repository LICENSES\OpenCC-Apache-2.0.txt'
+    }
 }
 
 # data\models.tsv equals the repository's data\models.tsv byte for byte, and every row's SHA-256 matches data\*.sha256 (WIN-W9 §1.6).
@@ -1678,7 +1739,7 @@ elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object
 
 # ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
 Section 'Component'
-$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir') + @($winuiDirIds)
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'OpenccDir', 'LicensesDir') + @($winuiDirIds)
 $allComponents = @(Nodes '//w:Component')
 foreach ($c in $allComponents) {
     $cid = Attr $c 'Id'

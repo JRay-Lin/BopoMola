@@ -261,6 +261,7 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
         candidate_size: 0,
         ctrl_punct: true,
         space_behavior: 0,
+        simplified_output: false,
     }
 }
 

@@ -19,6 +19,7 @@ use crate::pred::{self, PredJob};
 use crate::profile::{self, ClientPolicy};
 pub use crate::rerank::Owner;
 use crate::rerank::Slots;
+use crate::simplified::SimplifiedConverter;
 use crate::startup::{exit, EXIT_POISONED, EXIT_RERANK};
 use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
@@ -331,6 +332,7 @@ const DEFAULT_CLIENT_CONFIG: ClientConfig = ClientConfig {
     candidate_size: 0,
     ctrl_punct: false,
     space_behavior: 0,
+    simplified_output: false,
 };
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -377,6 +379,67 @@ const KIND_ENTER: u32 = 3;
 static READY: AtomicBool = AtomicBool::new(false);
 /// Lock-free copy of the active `key_scheme` (0 or 1).
 static KEY_SCHEME: AtomicU8 = AtomicU8::new(1);
+/// Lock-free mirror of `Shared.client_config.simplified_output` (F1, F6).
+static SIMPLIFIED_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+const MAX_CONVERTED_COMMIT_UTF16: usize = 8_192;
+
+struct SimplifiedLoader {
+    dir: OnceLock<PathBuf>,
+    conv: OnceLock<Option<SimplifiedConverter>>,
+}
+
+impl SimplifiedLoader {
+    const fn new() -> Self {
+        Self {
+            dir: OnceLock::new(),
+            conv: OnceLock::new(),
+        }
+    }
+
+    fn init_dir(&self, dir: &Path) {
+        let _ = self.dir.set(dir.to_path_buf());
+    }
+
+    fn ensure_loaded(&self) -> bool {
+        let Some(dir) = self.dir.get() else {
+            return false;
+        };
+        self.conv
+            .get_or_init(|| match SimplifiedConverter::load_from_install_dir(dir) {
+                Ok(conv) => Some(conv),
+                Err(_) => {
+                    crate::diag::record_opencc_load_failed();
+                    None
+                }
+            })
+            .is_some()
+    }
+
+    fn get(&self) -> Option<&SimplifiedConverter> {
+        self.conv.get().and_then(Option::as_ref)
+    }
+}
+
+static SIMPLIFIED: SimplifiedLoader = SimplifiedLoader::new();
+
+/// Registers `<install_dir>` once at startup for lazy OpenCC table loading (F1).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn init_data_dir(dir: &Path) {
+    SIMPLIFIED.init_dir(dir);
+}
+
+/// Loads bundled OpenCC tables strictly outside `SHARED` at most once per host lifetime (F1).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn ensure_simplified_loaded() {
+    let _ = SIMPLIFIED.ensure_loaded();
+}
+
+/// Current lock-free `SIMPLIFIED_OUTPUT` mirror (for tests).
+#[cfg(test)]
+pub fn simplified_output_enabled() -> bool {
+    SIMPLIFIED_OUTPUT.load(Ordering::Acquire)
+}
 
 /// Lock-free-from-`SHARED` config snapshot for `Welcome`, `T_GET_CONFIG`, and `T_MENU_ACTION` responses.
 /// Strict lock order: `SHARED -> CONFIG_CACHE` (never acquire `SHARED` while holding `CONFIG_CACHE`,
@@ -401,6 +464,7 @@ fn config_cache() -> &'static RwLock<ConfigCache> {
 
 /// Refreshes `CONFIG_CACHE` from `Shared` (MUST be called strictly under `SHARED`).
 fn sync_config_cache(g: &Shared) {
+    SIMPLIFIED_OUTPUT.store(g.client_config.simplified_output, Ordering::Release);
     let mut cache = config_cache().write().unwrap_or_else(|_| exit(EXIT_POISONED));
     cache.client_config = g.client_config;
     cache.profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
@@ -542,6 +606,9 @@ pub fn update_in_place_field(mutate: impl Fn(&mut Settings)) -> u64 {
     }
     if probe.prediction {
         pred::ensure_pred_thread();
+    }
+    if probe.simplified_output {
+        ensure_simplified_loaded();
     }
     let mut g = lock_wait();
     let old = g.settings.clone().unwrap_or_default();
@@ -1645,7 +1712,20 @@ pub fn empty_out(handled: bool) -> Out {
     }
 }
 
-fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool) -> Out {
+fn convert_commit_utf16(raw_commit: &str, simplified_on: bool, conv: Option<&SimplifiedConverter>) -> Vec<u16> {
+    if simplified_on && !raw_commit.is_empty() {
+        if let Some(conv) = conv {
+            let converted = conv.convert(raw_commit);
+            let u16_commit: Vec<u16> = converted.encode_utf16().collect();
+            if u16_commit.len() <= MAX_CONVERTED_COMMIT_UTF16 && shanjie_win_proto::text_ok(&u16_commit) {
+                return u16_commit;
+            }
+        }
+    }
+    raw_commit.encode_utf16().collect()
+}
+
+fn wire_with(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool, simplified_on: bool, conv: Option<&SimplifiedConverter>) -> Out {
     match out {
         Some(o) => Out {
             config_gen,
@@ -1655,7 +1735,7 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
             handled: o.handled,
             pending,
             pred_pending,
-            commit: o.commit.encode_utf16().collect(),
+            commit: convert_commit_utf16(&o.commit, simplified_on, conv),
             preedit: o.preedit.encode_utf16().collect(),
             cursor_utf16: o.cursor,
             candidate_selected: o.candidate_selected,
@@ -1696,6 +1776,12 @@ fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, p
             candidates: Vec::new(),
         },
     }
+}
+
+fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool) -> Out {
+    let simplified_on = SIMPLIFIED_OUTPUT.load(Ordering::Acquire);
+    let conv = if simplified_on { SIMPLIFIED.get() } else { None };
+    wire_with(config_gen, took_over, out, pending, pred_pending, simplified_on, conv)
 }
 
 fn space_commits_ready_from(o: &CoreOut) -> bool {
@@ -3246,5 +3332,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simplified_loader_attempts_once_and_never_retries_after_failure() {
+        let base = std::env::temp_dir().join(format!("shanjie-loader-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data").join("opencc")).expect("create temp opencc");
+        // Write invalid table so initial load fails.
+        std::fs::write(base.join("data").join("opencc").join("TSPhrases.txt"), "bad_no_tab\n").expect("write bad phrases");
+        std::fs::write(base.join("data").join("opencc").join("TSCharacters.txt"), "乾\t干\n").expect("write chars");
+
+        let loader = SimplifiedLoader::new();
+        loader.init_dir(&base);
+        check(!loader.ensure_loaded() && loader.get().is_none(), "corrupted table fails load");
+
+        // Replace with valid tables: OnceLock must NOT retry per commit / subsequent call.
+        std::fs::write(base.join("data").join("opencc").join("TSPhrases.txt"), "乾隆\t乾隆\n").expect("write valid phrases");
+        check(!loader.ensure_loaded() && loader.get().is_none(), "OnceLock never retries after initial failure");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wire_with_converts_commit_only_and_enforces_f3_fallback() {
+        let conv = SimplifiedConverter::from_tables("回覆\t回复\n乾隆\t乾隆", "乾\t干\n裡\t里\n劍\t剑")
+            .ok()
+            .expect("test converter");
+
+        let sample = || CoreOut {
+            handled: true,
+            commit: "回覆乾隆乾燥".to_owned(),
+            preedit: "回覆乾隆".to_owned(),
+            cursor: 4,
+            candidate_selected: 0,
+            candidate_first: 0,
+            candidate_total: 2,
+            candidate_vertical: 1,
+            candidate_columns: 0,
+            english_run_utf16_start: 1,
+            english_run_utf16_len: 2,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 4,
+            unfinished_span_utf16_start: 2,
+            unfinished_span_utf16_len: 2,
+            candidates: vec!["回覆".to_owned(), "回復".to_owned()],
+        };
+
+        // Disabled -> commit stays Traditional.
+        let off = wire_with(1, false, Some(sample()), false, false, false, Some(&conv));
+        check(off.commit == "回覆乾隆乾燥".encode_utf16().collect::<Vec<u16>>(), "disabled leaves commit Traditional");
+
+        // Enabled -> ONLY commit is converted; preedit, candidates, and all UTF-16 spans stay untouched.
+        let on = wire_with(1, false, Some(sample()), false, false, true, Some(&conv));
+        check(on.commit == "回复乾隆干燥".encode_utf16().collect::<Vec<u16>>(), "enabled converts commit to Simplified");
+        check(on.preedit == "回覆乾隆".encode_utf16().collect::<Vec<u16>>(), "preedit stays Traditional");
+        check(on.candidates == vec!["回覆".encode_utf16().collect::<Vec<u16>>(), "回復".encode_utf16().collect::<Vec<u16>>()], "candidates stay Traditional");
+        check(
+            (on.cursor_utf16, on.english_run_utf16_start, on.english_run_utf16_len, on.active_span_utf16_start, on.active_span_utf16_len, on.unfinished_span_utf16_start, on.unfinished_span_utf16_len)
+                == (4, 1, 2, 0, 4, 2, 2),
+            "UTF-16 span offsets stay untouched",
+        );
+
+        // Missing converter (`None`) -> falls back cleanly to unconverted commit.
+        let no_conv = wire_with(1, false, Some(sample()), false, false, true, None);
+        check(no_conv.commit == off.commit, "missing converter falls back to Traditional");
+
+        // Oversized converted commit (> 8,192 UTF-16 code units) -> falls back to unconverted commit.
+        let expand_conv = SimplifiedConverter::from_tables("乾隆\t乾隆", "乾\t干干干干")
+            .ok()
+            .expect("expanding converter");
+        let big_raw = "乾".repeat(2_049); // 2049 * 4 = 8196 > 8192 UTF-16 code units after conversion
+        let big_u16 = convert_commit_utf16(&big_raw, true, Some(&expand_conv));
+        check(big_u16 == big_raw.encode_utf16().collect::<Vec<u16>>(), "converted commit > 8192 UTF-16 units falls back to unconverted");
+
+        // `simplified_output` is NOT an in-place core setter and NEVER triggers rebuild, while `affects_anything` sees it.
+        let mut a = Settings::default();
+        let mut b = Settings::default();
+        b.simplified_output = true;
+        check(!affects_in_place_setter(&a, &b), "simplified_output is not an in-place core setter");
+        check(!affects_rebuild(&a, &b), "simplified_output never triggers rebuild");
+        check(affects_anything(&a, &b), "simplified_output change affects host");
+        a.simplified_output = true;
+        check(!affects_anything(&a, &b), "unchanged simplified_output is a no-op");
     }
 }

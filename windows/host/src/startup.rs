@@ -136,6 +136,7 @@ pub fn menu_action_precondition_ok(
         | MenuAction::SetLayoutEten
         | MenuAction::SetLayoutFlypy
         | MenuAction::SetLayoutPinyin
+        | MenuAction::ToggleSimplifiedOutput
         | MenuAction::ToggleDemoteSensitive
         | MenuAction::TogglePrediction
         | MenuAction::OpenSettings
