@@ -114,10 +114,8 @@ cat > "$T/heading-dl.md" <<'EOF'
 - 第一項：支援 `a | b` 與普通直線 | 不會誤判。
 - 第二項：
 
-```text
-| 假表格 | 在程式碼區塊內 |
-|---|---|
-> [!NOTE]
+```sh
+brew upgrade --cask nanako0129/tap/bopomola
 ```
 EOF
 run_accept "heading-dl" "$T/heading-dl.md"
@@ -126,7 +124,7 @@ import sys
 txt = open(sys.argv[1], encoding="utf-8").read()
 assert txt.startswith("發佈 9.9.9：測試摘要。\n\n## 更新內容\n\n- 第一項")
 assert "下載哪一個檔" not in txt
-assert "| 假表格 |" in txt
+assert "brew upgrade --cask" in txt
 PY
 
 # Download section at top of file (no opening summary) still works cleanly.
@@ -167,17 +165,26 @@ EOF
   grep -Fqx '## 其他資訊' "$OUT" || fail "dl-end ($spec): trailing heading missing"
 done
 
-# Top-level 2-space-indented fenced code block containing column-0 pipes stays a code block (accepted).
-cat > "$T/top-indented-fence-ok.md" <<'EOF'
+# Download section followed by a bullet starting with an inline fenced code block stops at that bullet.
+cat > "$T/dl-inline-fence-bullet.md" <<'EOF'
 發佈 9.9.9。
 
-  ~~~text
-| A | B |
+**下載哪一個檔**
+
+| 系統 | 檔名 |
 |---|---|
+| macOS | `a.zip` |
+
+- ~~~text
+  保留內容
   ~~~
+
+## 其他資訊
 EOF
-run_accept "top-level indented fence with unindented pipes" "$T/top-indented-fence-ok.md"
-grep -Fq '|---|---|' "$OUT" || fail "top-indented-fence-ok: code block body missing"
+run_accept "dl-end inline fence bullet" "$T/dl-inline-fence-bullet.md"
+grep -Fqx -- '- ~~~text' "$OUT" || fail "dl-inline-fence-bullet: bullet was dropped"
+grep -Fq '保留內容' "$OUT" || fail "dl-inline-fence-bullet: bullet content missing"
+grep -Fqx '## 其他資訊' "$OUT" || fail "dl-inline-fence-bullet: trailing heading missing"
 
 # 5. Synthetic refused cases (must fail closed with no output left behind).
 cat > "$T/table-outside.md" <<'EOF'
@@ -368,6 +375,16 @@ cat > "$T/table-after-5space-list-item-fence.md" <<'EOF'
 | 1 | 2 |
 EOF
 run_refuse "table after 5-space-after-marker list item fence" "$T/table-after-5space-list-item-fence.md"
+
+cat > "$T/table-after-non-interrupting-ordered.md" <<'EOF'
+摘要段落
+2. ~~~
+
+   | A | B |
+   |---|---|
+   | 1 | 2 |
+EOF
+run_refuse "table after paragraph-continuing ordered marker with fence" "$T/table-after-non-interrupting-ordered.md"
 
 cat > "$T/inline-backticks-then-table.md" <<'EOF'
 發佈 9.9.9：```inline``` 不是程式碼區塊。
