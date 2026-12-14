@@ -94,7 +94,7 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var englishRawPreedit = false
     @Published public private(set) var englishRawPreeditEnabled = false
     public static let englishRawPreeditTitle = "未完成音節顯示原始按鍵"
-    public static let englishRawPreeditNote = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。"
+    public static let englishRawPreeditNote = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。Enter 或離開輸入欄位時送出畫面上的文字。"
     /// The 模糊輸入 flags (docs/spec/decoder.md §6.1): bits 0-3 the four sound pairs, bit 4 the adjacent-key slips, bit 5 the one-symbol typos, as
     /// `shanjie_engine_set_fuzzy`. `fuzzyAdjacentEnabled` is false in the Eten layout, which greys the adjacent-key checkbox (the
     /// value is kept).

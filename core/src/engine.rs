@@ -1273,6 +1273,9 @@ struct Replay {
     pend: [Option<char>; 3],
     shadow: [Option<Shadow>; 3],
     typed: String,
+    /// docs/spec/english-mixed.md §16.1: the unfinished syllable's counts (`pend_dup`, `pend_rev`), as typing these keys counts them.
+    dup: u32,
+    rev: bool,
 }
 
 /// A shadow entry: the keycap and its arrival rank (see `Engine::shadow_key`).
@@ -4722,6 +4725,9 @@ impl Engine {
         let mut r = Replay::default();
         for ch in keys.chars() {
             if let Some((col, sym)) = Layout::Standard.symbol_of(ch) {
+                let later = r.pend[col + 1..].iter().any(Option::is_some);
+                r.dup += u32::from(r.shadow[col].is_some_and(|(key, _)| key == ch));
+                r.rev |= r.pend[col].is_none() && later && self.english_key_order && self.english_reversal_guard;
                 r.shadow[col] = Some(Self::shadow_entry(&r.shadow, ch));
                 r.pend[col] = Some(sym);
                 if r.typed.len() < ENGLISH_RECORD_MAX {
@@ -6632,14 +6638,18 @@ impl Engine {
         Some(f(st.capped.predict_index(&st.lm), &st.lm, st.lm.scoring(self.profile)))
     }
 
+    /// docs/spec/english-mixed.md §17: the unfinished syllable is shown as its raw keys. A full record may have dropped later keys, so it
+    /// shows (and commits) the Zhuyin instead of that truncated string.
+    fn raw_preedit_shown(&self) -> bool {
+        self.english_raw_preedit && self.shadow_on() && !self.pend_plain && !self.typed.is_empty() && self.typed.len() < ENGLISH_RECORD_MAX
+    }
+
     /// What sits at the cursor in `shown`: the open English run, the raw keys of the unfinished syllable (raw preedit), or its
     /// Zhuyin. `active_span` measures the unfinished part with this same string.
     fn unfinished(&self) -> String {
         if !self.run.is_empty() {
             self.run.clone() // docs/spec/english-mixed.md §4.1: the English run sits at the cursor
-        } else if self.english_raw_preedit && self.shadow_on() && !self.pend_plain
-            && !self.typed.is_empty() && self.typed.len() < ENGLISH_RECORD_MAX {
-            // A full record may have dropped later keys; do not display or commit that truncated string.
+        } else if self.raw_preedit_shown() {
             let mut raw = self.typed.clone();
             if let Some(tone) = self.pend_tone {
                 raw.push(TONE_KEYS_STANDARD[tone - 1]);
@@ -10120,6 +10130,20 @@ impl Engine {
                     self.pred_dirty = true;
                     return self.handled();
                 }
+                // docs/spec/english-mixed.md §17: with the raw keys shown, Backspace takes the last key shown; what is left is the Zhuyin
+                // replay of the other keys, as if only they had been typed (columns, shadow, record and the §16.1 counts).
+                if self.raw_preedit_shown() && self.pend_prev.is_empty() {
+                    let mut keys = self.typed.clone();
+                    keys.pop();
+                    if let Some(r) = self.replay(&keys).filter(|r| r.done.is_empty()) {
+                        (self.pend, self.shadow_key, self.typed, self.pend_dup, self.pend_rev) = (r.pend, r.shadow, r.typed, r.dup, r.rev);
+                        if self.pend.iter().all(Option::is_none) {
+                            self.clear_shadow(); // the syllable is gone
+                        }
+                        self.pred_dirty = true;
+                        return self.handled();
+                    }
+                }
                 // Row 11: the last symbol in display order (final, then medial, then initial), as Apple Zhuyin and
                 // McBopomofo do (measured 2026-10-06: ㄉㄨㄟ, ㄅ replaces ㄉ, then Backspace gives ㄅㄨ, then ㄅ).
                 if let Some(col) = (0..3).rev().find(|&c| self.pend[c].is_some()) {
@@ -13479,6 +13503,67 @@ mod map_reads_tests {
         assert!(e.composition_empty());
         assert_eq!(e.syls.capacity(), 0);
         assert_eq!(e.display.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod raw_backspace_tests {
+    use super::*;
+
+    fn engine(key_order: bool, guard: bool) -> Engine {
+        let lex = Lexicon::parse("ㄋㄧˇ 你 -1\nㄍㄜ 歌 -1\nㄇㄛ 摸 -1\n").unwrap();
+        let mut e = Engine::with_lexicon(Arc::new(lex), Layout::Standard);
+        e.set_english(true).unwrap();
+        e.set_english_overwrite(false).unwrap();
+        e.set_english_key_order(key_order).unwrap();
+        e.set_english_reversal_guard(guard).unwrap();
+        e.set_english_raw_preedit(true).unwrap();
+        e
+    }
+
+    fn typed(key_order: bool, guard: bool, keys: &str) -> Engine {
+        let mut e = engine(key_order, guard);
+        for c in keys.chars() {
+            e.key(Key::ch(c, 0)).unwrap();
+        }
+        e
+    }
+
+    type State = ([Option<char>; 3], [Option<Shadow>; 3], String, u32, bool, bool);
+    fn state(e: &Engine) -> State {
+        (e.pend, e.shadow_key, e.typed.clone(), e.pend_dup, e.pend_rev, e.pend_plain)
+    }
+
+    /// docs/spec/english-mixed.md §17: each Backspace on the raw keys leaves the state typing the keys before it makes: columns, shadow
+    /// with its ranks, record and the §16.1 counts (`pend_dup` from a key over its own key, `pend_rev` from a key before a filled column
+    /// with the reversal guard on).
+    #[test]
+    fn backspace_on_raw_keys_is_typing_the_keys_before_it() {
+        let mut checked = 0;
+        for (key_order, guard) in [(false, false), (true, true), (true, false)] {
+            for script in ["swift", "hello", "git", "eke", "sss", "usus", "ukus"] {
+                let mut e = typed(key_order, guard, script);
+                if !e.raw_preedit_shown() {
+                    continue; // the keys reverted to English on the way (key order without the guard)
+                }
+                checked += 1;
+                for n in (0..script.len()).rev() {
+                    e.key(Key::new(KeyKind::Backspace)).unwrap();
+                    let want = typed(key_order, guard, &script[..n]);
+                    assert!(state(&e) == state(&want), "{script:?} cut to {n}, key order {key_order}, guard {guard}");
+                    assert!(e.shown() == want.shown());
+                }
+                assert!(e.pend.iter().all(Option::is_none) && e.typed.is_empty());
+            }
+        }
+        assert!(checked >= 18, "premise: the scripts stay unfinished syllables ({checked})");
+        // The counts are really rebuilt, not reset: `sss` counts two repeats, `usus` a reversal with the guard on.
+        let mut e = typed(false, false, "ssss");
+        e.key(Key::new(KeyKind::Backspace)).unwrap();
+        assert!(e.pend_dup == 2);
+        let mut e = typed(true, true, "usuu");
+        e.key(Key::new(KeyKind::Backspace)).unwrap();
+        assert!(e.pend_rev && e.typed == "usu");
     }
 }
 

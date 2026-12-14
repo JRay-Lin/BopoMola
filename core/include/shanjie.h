@@ -460,8 +460,10 @@ int32_t shanjie_engine_set_english(ShanjieEngine *engine, uint32_t enabled, Shan
 int32_t shanjie_engine_set_english_overwrite(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 
 // Display unfinished syllables as raw keys while English mixing is active (standard layout, abbreviation off).
-// Default 0. Parsing, candidate selection and editing rules are unchanged; Enter and reset(Commit) send what is shown.
-// Esc-restored Zhuyin and a key record at its length limit retain Zhuyin display (docs/spec/english-mixed.md §17).
+// Default 0. Parsing and candidate selection are unchanged; Enter and reset(Commit) send what is shown. Backspace on the raw keys
+// takes the last key shown: the unfinished syllable becomes the Zhuyin replay of the keys left, as typing only them would make it.
+// Esc-restored Zhuyin and a key record at its length limit retain Zhuyin display, and Backspace there takes the last Zhuyin symbol
+// (rule 11) (docs/spec/english-mixed.md §17).
 // Returns a snapshot without committing or resetting composition. Codes as set_english_overwrite; invalid values leave state unchanged.
 int32_t shanjie_engine_set_english_raw_preedit(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out);
 // Read-only UTF-16 range, in the current preedit, of the unfinished Zhuyin syllable(s) as displayed: their symbols, or their
