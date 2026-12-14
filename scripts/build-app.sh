@@ -418,9 +418,10 @@ chmod -R a+rX,go-w "$APP"
 # hardened runtime: with it, library validation refuses the ad-hoc Sparkle.framework (dyld: "mapping process and mapped file
 # (non-platform) have different Team IDs", measured 2026-10-16 with --selftest), since ad-hoc code has no Team ID to match; the
 # sandbox does not need it. The shipped app gets the runtime from release.yml's Developer ID signature.
-for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE" "$ENABLE"; do
+for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE"; do
   codesign --force --sign - "$code"
 done
+codesign --force --sign - --identifier "$BUNDLE_ID.enable" "$ENABLE"
 codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --strict --deep "$APP"
 case "$UPDATE_BUILD" in

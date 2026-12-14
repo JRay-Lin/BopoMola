@@ -324,6 +324,8 @@ for code in "$SPARKLE" "$HSPARKLE" "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/
   ENT="$(codesign -d --entitlements - "$code" 2>/dev/null || true)"
   [ -z "$ENT" ] || fail "$code carries entitlements"
 done
+grep -qx "Identifier=$ID.enable" <<<"$(codesign -dv --verbose=2 "$ENABLE" 2>&1)" \
+  || fail "the enable helper's signing identifier is not $ID.enable"
 # Permissions (docs/spec/install-and-update.md §2.4: a zip extracted under umask 077 once gave 0700 bundles): a root-owned copy in
 # /Library must be readable and runnable by every user and changeable by nobody else. Symlinks are left out of the write
 # check: their own mode is not used.

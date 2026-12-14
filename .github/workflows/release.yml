@@ -303,9 +303,11 @@ jobs:
           # depend on the build job and verify() is a second check. (The ad-hoc build from `build` has no runtime: library
           # validation refuses an ad-hoc framework there; here all share the team, and verify_sparkle requires the flag on
           # each.)
-          for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE" "$ENABLE"; do
+          for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app" "$HSPARKLE" "$HELPER" "$SPARKLE"; do
             codesign --force --options runtime --timestamp --sign "$IDENTITY" --keychain "$KC" "$code"
           done
+          codesign --force --options runtime --timestamp --identifier com.nyanako.inputmethod.shanjie.enable \
+            --sign "$IDENTITY" --keychain "$KC" "$ENABLE"
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
             '<plist version="1.0"><dict>' \
@@ -428,6 +430,8 @@ jobs:
               C_ENT=$(codesign -d --entitlements - "$code" 2>/dev/null || true)
               [ -z "$C_ENT" ] || fail "$code carries entitlements"
             done
+            grep -qx 'Identifier=com.nyanako.inputmethod.shanjie.enable' <<<"$(codesign -dv --verbose=2 "$E" 2>&1)" \
+              || fail "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable: $E"
             HP="$H/Contents/Info.plist"
             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$HP")" = com.nyanako.inputmethod.shanjie.updater ] \
               || fail "the helper's bundle ID is not com.nyanako.inputmethod.shanjie.updater: $V"

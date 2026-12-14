@@ -99,7 +99,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 整個 bundle 的規則（`check-app.sh` check 3 與 `release.yml` 的 `verify_sparkle` 同一套斷言，ad-hoc 版不查 Team 與 hardened runtime）：
 
 - 沒有任何 `.xpc`（系統照路徑記住 framework 的 XPC 組合，沒有 XPC 服務就沒有這個問題；`Contents/Frameworks/Updater` 這個資料夾名稱只是沿用）。
-- `Contents/Helpers` 裡剛好兩項：`善解更新.app` 與 `善解輸入法`（§6.3）。正式版和開發版都帶同名的 `善解輸入法`，它是一支模式為 0755 的 Mach-O 執行檔。本機組建在輸入法本體之前對它做 ad-hoc 簽章。
+- `Contents/Helpers` 裡剛好兩項：`善解更新.app` 與 `善解輸入法`（§6.3）。正式版和開發版都帶同名的 `善解輸入法`，它是一支模式為 0755 的 Mach-O 執行檔，簽章 identifier 是 `<ID>.enable`（§6.3）。本機組建在輸入法本體之前對它做 ad-hoc 簽章。
 - 輸入法的 `Contents/Frameworks/Updater/Sparkle.framework`：刪掉 `XPCServices`、`Autoupdate`、`Updater.app`（輸入法只做探測，用不到；少兩個能在沙盒外被送出的程式）。
 - 善解更新自己的 `Contents/Frameworks/Sparkle.framework`：只刪 `XPCServices`，`Versions/B/Autoupdate` 與 `Versions/B/Updater.app` 都在。
 - 兩份 framework、善解更新、善解更新的 `Autoupdate` 與 `Updater.app`、啟用小指令 `善解輸入法` 都沒有 entitlements；輸入法本體帶 §2.3 的四個。對函式庫給 entitlements，`codesign` 不會寫進簽章，所以 framework 的「無 entitlements」斷言以 `Autoupdate` 代表做突變。
@@ -491,9 +491,10 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 
 - 參數只認「沒有參數」；其他（含空字串）在碰 TIS 之前以結束碼 2 結束。
 - 執行檔的真實路徑必須正好是 `<root>/<appName>/Contents/Helpers/善解輸入法`。`<root>` 只認 `/Library/Input Methods` 或 `<家目錄真實路徑>/Library/Input Methods`，家目錄取自 `getpwuid(getuid())`。正式版 `善解輸入法.app` 只配 `com.nyanako.inputmethod.shanjie`，開發版 `善解（開發版）.app` 只配 `com.nyanako.inputmethod.shanjie.dev`。路徑、名稱或 ID 不符就以結束碼 1 結束，不碰 TIS。
-- 小指令以 `SecCodeCopySelf` 取得自己，檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。符合時只接受正式版，並用 `SecStaticCodeCheckValidity` 驗證宿主的所有架構與內嵌程式碼，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 或其他簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
-- 符合 Developer ID 要求的小指令，在第一次呼叫會改 TIS 的函式之前、以及完整流程（含等待）結束之後，各重跑一次上面的路徑、名稱、ID 與宿主簽章檢查，且必須得到同一個 bundle：開頭的驗證與 `TISRegisterInputSource` 依路徑讀取 bundle 之間（例如升級緩衝的 2 秒）有空檔，宿主可能被換成同 ID 的其他 bundle。登記前不符就以結束碼 1 結束、不碰 TIS；登記後不符就停用這個 bundle ID 底下所有已啟用的輸入來源，以結束碼 1 結束。這只把空檔縮到兩次檢查之間，沒有完全消除。
-- 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式時，不呼叫任何會改 TIS 的函式，結束碼 0。其餘情況若一開始已列出模式，每 0.25 秒重讀一次，最多 2 秒，恢復到可跳過的狀態就結束。這段緩衝避免升級換檔時短暫的「未啟用」觸發重複登記，影響 Caps Lock 切換（§8）。
+- 小指令的簽章 identifier 是 `<bundle ID>.enable`（正式版 `com.nyanako.inputmethod.shanjie.enable`）：裸執行檔沒有 Info.plist，不指定時 `codesign` 會用檔名當 identifier，變成非 ASCII 的 `善解輸入法`。`build-app.sh`、`release.yml` 都以 `--identifier` 簽它，`check-app.sh` 與 `verify_sparkle` 核對 `Identifier=`。
+- 小指令以 `SecCodeCopySelf` 取得自己，先用 `SecCodeCheckValidity`（不帶 requirement）確認自身簽章有效、磁碟檔沒被置換，再檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。只有 `errSecCSReqFailed` 算本機簽章；未簽章（`errSecCSUnsigned`）、自身驗證失敗與其他錯誤一律以結束碼 1 結束，不落入本機分支。團隊簽章的小指令還必須符合 identifier `com.nyanako.inputmethod.shanjie.enable`，否則同樣以 1 結束。符合時只接受正式版，並用 `SecStaticCodeCheckValidity`（`kSecCSCheckAllArchitectures`、`kSecCSCheckNestedCode`、`kSecCSStrictValidate`，與 `codesign --verify --strict --deep` 一致）驗證宿主，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
+- 符合 Developer ID 要求的小指令，在第一次呼叫會改 TIS 的函式之前、開始等待「允許」之前、等待期間每次重查時、以及完整流程結束之後，都重跑一次上面的路徑、名稱、ID 與宿主簽章檢查，且必須得到同一個 bundle：開頭的驗證與 `TISRegisterInputSource` 依路徑讀取 bundle 之間（例如升級緩衝的 2 秒）有空檔，宿主可能被換成同 ID 的其他 bundle。登記前不符就以結束碼 1 結束、不碰 TIS；登記後（含等待中）不符就停用這個 bundle ID 底下所有已啟用的輸入來源，不再印等待提示，以結束碼 1 結束。這只把空檔縮到兩次檢查之間，沒有完全消除。
+- 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式時，不呼叫任何會改 TIS 的函式，結束碼 0。其餘情況若一開始已列出模式，或 `Registration.listedOrEnabled` 成立（升級剛結束舊程序時模式可能短暫不在列表，但已啟用清單還有善解；全新安裝兩者都不成立，不等），每 0.25 秒重讀一次，最多 2 秒，恢復到可跳過的狀態就結束。這段緩衝避免升級換檔時短暫的「未啟用」觸發重複登記，影響 Caps Lock 切換（§8）。
 - 一開始未列出模式，或緩衝結束仍不符合跳過條件，就跑 §5.8 的完整流程。即使模式已列出、仍未接受，也依使用者明確下達的啟用指令嘗試啟用，讓系統有機會詢問「允許」。
 - 啟用後仍未接受時，只有小指令符合上述 Developer ID 要求、macOS 主版本至少為 27，且登入工作階段有圖形介面存取權（`SessionGetInfo` 回報 `sessionHasGraphicAccess`），才印等待提示並每 0.5 秒重查一次，最多 120 秒。期間不再呼叫會改 TIS 的函式，接受了就回 0。可隨時按 Ctrl-C 中止等待，再到系統設定手動加入。任一條件不成立就不提示等待，和逾時一樣回 3 並印出系統設定步驟。
 - 結束碼：0 已啟用；3 系統還沒接受或模式還沒列出；1 登記、啟用失敗或 host 不合格；2 用法錯誤。
@@ -537,7 +538,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 4. 由內而外簽，不用 `--deep`：善解更新的 `Autoupdate`、`Updater.app`、framework、善解更新、輸入法的 framework、啟用小指令 `Contents/Helpers/善解輸入法`，各自 `--options runtime --timestamp`、沒有 entitlements；再簽輸入法本體（runtime、timestamp、`--entitlements` 用 workflow 裡以**字面值**寫的四個鍵，不沿用 build 產出的 entitlements，所以出貨的 entitlements 不依賴 build 工作）。
 5. 公證：`notarytool submit --wait`，判讀 JSON 的 `status` 必須是 `Accepted`（`notarytool` 對被拒絕的提交也可能回 0）；失敗時印 log 再失敗；成功後 `stapler staple`。公證蓋章之後、打包之前 `chmod -R a+rX,go-w`。`ditto -c -k --keepParent` 打成 zip 並算 `.sha256`。
 6. `verify()`（對從 zip 解出的副本）：`codesign --verify --strict --deep`；`Authority=Developer ID Application:`；`TeamIdentifier` 等於預期；hardened runtime 旗標。輸入法另外：bundle ID 是正式 ID；`InputMethodConnectionName` 等於 `<ID>_Connection`；移轉清單恰好 `Move = [${ApplicationSupport}/shanjie]`；entitlements 整份等於四個鍵（正規化後 `cmp`）。安裝程式另外：bundle ID 是 `com.nyanako.shanjie.installer`、沒有 entitlements。兩者都要 `stapler validate`，且 `spctl -a -t exec -vv` 回 `source=Notarized Developer ID`。
-7. `verify_sparkle()`：版面（§2.4）；輸入法、輸入法的 framework、善解更新、善解更新的 framework、`Autoupdate`、`Updater.app`、啟用小指令 `善解輸入法` 各自存在（路徑不在就失敗，絕不讀成「沒有 entitlements」）且 Team 與 runtime 正確、沒有 entitlements（輸入法本體除外）；善解更新的 bundle ID 與 Info.plist 規則；輸入法的 Sparkle 鍵與 `ShanjieUpdateBuild = release` 逐字比對（含型別）workflow env 裡的字面值，`SUEnableDownloaderService`、`SUEnableJavaScript` 不存在；權限斷言。
+7. `verify_sparkle()`：版面（§2.4）；輸入法、輸入法的 framework、善解更新、善解更新的 framework、`Autoupdate`、`Updater.app`、啟用小指令 `善解輸入法` 各自存在（路徑不在就失敗，絕不讀成「沒有 entitlements」）且 Team 與 runtime 正確、沒有 entitlements（輸入法本體除外）；啟用小指令的 `Identifier=com.nyanako.inputmethod.shanjie.enable`；善解更新的 bundle ID 與 Info.plist 規則；輸入法的 Sparkle 鍵與 `ShanjieUpdateBuild = release` 逐字比對（含型別）workflow env 裡的字面值，`SUEnableDownloaderService`、`SUEnableJavaScript` 不存在；權限斷言。
 8. 輸入法 zip 通過後才組安裝程式：把剛打好的 zip 複製進骨架的 `Resources/`、重新解鎖 keychain（第一次公證可能等很久，keychain 自動上鎖是 3600 秒）、簽（runtime、timestamp、不加 `--deep`，zip 只是資源）、公證蓋章、打包；從 zip 解出驗證，並 `cmp` 安裝程式內的 zip 與要發佈的附件相同。
 9. 兩次公證都在同一個 step 裡，p8 金鑰由該 step 的 `trap` 刪除；`timeout-minutes` 150。「移除簽章用的 keychain」是 `always()` 步驟。
 
@@ -667,7 +668,7 @@ EOF
 | `RegistrationTests` | `macos/Tests/ShanjieInstallTests/RegistrationTests.swift` | 已啟用清單的判定、`decide` 全部組合、`accepted` 需要本體與 `.zhuyin`、未列出會重讀 2 秒、`moved` 永遠走完整流程、跳過時不改任何東西（以注入的計數斷言）、`waitUntilAccepted`（5 秒內接受／一直沒接受）、完整流程後不等 |
 | `InstallerFlowTests` | `macos/Tests/ShanjieInstallTests/InstallerFlowTests.swift` | 每個結果對應的畫面、換位置後的表格每一格、系統設定監看條件、挑 `.zhuyin` 模式、複製路徑的倚天延續（等檔案到磁碟才換檔、等待有上限、沒有延續時只換檔）、`layoutOnDisk` |
 | `InstallCommandTests` | `macos/Tests/ShanjieInstallTests/InstallCommandTests.swift` | `shanjie install` 的結束碼與訊息 |
-| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、呼叫 TIS 前後重驗宿主（登記前被換掉不登記、登記後被換掉就停用）、升級時重讀最多 2 秒與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
+| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、自身簽章的判定（未簽章或 identifier 不符一律拒絕）、呼叫 TIS 前後與等待中重驗宿主（登記前被換掉不登記、登記後或等待中被換掉就停用）、升級時重讀最多 2 秒（含模式短暫不在列表）與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
 
 - 不呼叫 TIS：狀態用注入的；沒有 `UpdateHost` 以外的 Sparkle 呼叫在測試裡。
 - `Updater` 與 `ShanjieUpdater` 的 Sparkle 接線不在單元測試裡（app target 沒有測試），由 §10.4 的虛擬機項目驗證。
@@ -695,7 +696,7 @@ EOF
 
 ### 10.3 突變（`scripts/test-sandbox-mutations.sh`）
 
-對正式 ID 組建的複本各做一種改動、重簽 ad-hoc，對 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）：原本的先要兩者都過，否則突變什麼都證明不了；每個突變要失敗在**預期的檢查與預期的訊息**，而不是別的原因（`check 2` 要先過才測 check 3）。複本用 APFS clone（`cp -Rc`，不支援時退回 `ditto`），暫存目錄先 `touch .metadata_never_index`，不啟動任何東西，結束時刪除。共 30 種，結尾印 `sandbox mutations: all 30 as expected`：
+對正式 ID 組建的複本各做一種改動、重簽 ad-hoc，對 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）：原本的先要兩者都過，否則突變什麼都證明不了；每個突變要失敗在**預期的檢查與預期的訊息**，而不是別的原因（`check 2` 要先過才測 check 3）。複本用 APFS clone（`cp -Rc`，不支援時退回 `ditto`），暫存目錄先 `touch .metadata_never_index`，不啟動任何東西，結束時刪除。共 32 種，結尾印 `sandbox mutations: all 32 as expected`：
 
 | # | 改動 | 失敗的檢查 |
 |---|---|---|
@@ -717,6 +718,7 @@ EOF
 | 27 | 啟用小指令不見 | check 3（`Contents/Helpers` 不是剛好兩項） |
 | 28、29 | 啟用小指令換成符號連結／shell script | check 3（不是一般檔案／不是 Mach-O） |
 | 30 | 啟用小指令 `chmod 750` | check 3（模式不是 755） |
+| 31、32 | 啟用小指令重簽時不帶 `--identifier`（identifier 變成檔名）／帶輸入法本體的 ID | check 3（`Identifier=` 不是 `<ID>.enable`） |
 
 `release.yml` 的 `verify()` 有同一套比對的字面副本，不在分支上做反向測試（`sign` 只在 main 觸發）；兩處的註解互相指向，改一處要同步改另一處。
 
@@ -743,6 +745,6 @@ EOF
 - 密碼框裡的「善解更新 wants permission to update 善解輸入法.」是 Sparkle 寫死的英文，不翻譯。
 - 選「這台 Mac」時，安全輸入期間按鍵會經過善解（學習暫停、不讀前文、不記錄）；終端機開著「加密的鍵盤輸入」時，`sudo` 的密碼提示也一樣會經過善解。系統的密碼欄（`NSSecureTextField`）應該強制 ASCII、不經輸入法〔沒量〕，但不是密碼欄的地方不受這條保護。所有會讀取或留存使用者文字的功能都要經過 `learningPause`。
 - Space（換到別的桌面）時 Sparkle 的視窗叫不回來：設定視窗本來就有同樣的限制，沒有實測。
-- `ci.yml` 的 Step 8 註解仍寫「ten changed copies」，實際是 30 種突變（§10.3）。
+- `ci.yml` 的 Step 8 註解仍寫「ten changed copies」，實際是 32 種突變（§10.3）。
 - 沒有 beta 頻道與差分更新（delta）；詞庫與模型不能獨立於 App 更新。
 - 通知的授權詢問沒回答、輸入法程序就結束時，系統記成拒絕，之後不再詢問；這樣的使用者要從關於頁的「打開通知設定」或系統設定自己打開（§3.8）。

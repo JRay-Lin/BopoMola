@@ -190,5 +190,9 @@ app_fails 29 "$A" 3 "the enable helper is not a Mach-O executable"
 
 A="$(copy 30)"; chmod 750 "$A/$E"
 app_fails 30 "$A" 3 "the enable helper is not a regular executable with mode 755"
+A="$(copy 31)"; sign "$A/$E"; resign_app "$A"
+app_fails 31 "$A" 3 "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable"
+A="$(copy 32)"; sign --identifier com.nyanako.inputmethod.shanjie "$A/$E"; resign_app "$A"
+app_fails 32 "$A" 3 "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable"
 
-echo "sandbox mutations: all 30 as expected"
+echo "sandbox mutations: all 32 as expected"
