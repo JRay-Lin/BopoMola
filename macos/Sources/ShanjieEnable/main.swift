@@ -8,15 +8,18 @@ private let developerIDRequirement =
 
 private func selfIsDeveloperID() -> Bool? {
     var code: SecCode?
-    var requirement: SecRequirement?
-    guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-          SecRequirementCreateWithString(developerIDRequirement as CFString, [], &requirement) == errSecSuccess,
-          let requirement else { return nil }
-    switch SecCodeCheckValidity(code, [], requirement) {
-    case errSecSuccess: return true
-    case errSecCSReqFailed, errSecCSUnsigned: return false
-    default: return nil
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+    let validity = SecCodeCheckValidity(code, [], nil)
+    guard validity == errSecSuccess else { return nil }
+    func check(_ text: String) -> OSStatus? {
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return nil }
+        return SecCodeCheckValidity(code, [], requirement)
     }
+    guard let team = check(developerIDRequirement) else { return nil }
+    let identifier = team == errSecSuccess ? check(#"identifier "com.nyanako.inputmethod.shanjie.enable""#) : nil
+    return EnableCommand.isDeveloperID(validity: validity, team: team, identifier: identifier)
 }
 
 private func hostSatisfiesRequirement(_ bundle: URL) -> Bool {
@@ -26,7 +29,7 @@ private func hostSatisfiesRequirement(_ bundle: URL) -> Bool {
     guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
           SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
           let requirement else { return false }
-    let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
     return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
 }
 

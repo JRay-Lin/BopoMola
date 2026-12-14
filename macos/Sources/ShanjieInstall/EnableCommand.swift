@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import UpdateHost
 
 package enum EnableCommand {
@@ -26,6 +27,15 @@ package enum EnableCommand {
 
     package static func acceptsArguments(_ arguments: [String]) -> Bool {
         arguments.isEmpty
+    }
+
+    package static func isDeveloperID(validity: OSStatus, team: OSStatus, identifier: OSStatus?) -> Bool? {
+        guard validity == errSecSuccess else { return nil }
+        switch team {
+        case errSecSuccess: return identifier == errSecSuccess ? true : nil
+        case errSecCSReqFailed: return false
+        default: return nil
+        }
     }
 
     package static func host(
@@ -72,27 +82,29 @@ package enum EnableCommand {
         let bundleID = host.bundleID
         return run(
             readState: { Registration.readState(bundleID: bundleID) },
+            listedOrEnabled: { Registration.listedOrEnabled(bundleID: bundleID) },
             hostStillTrusted: hostStillTrusted,
             disable: { Registration.disableAll(bundleID: bundleID) }
-        ) {
+        ) { verifyHost in
             Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID, defaults: defaults) {
                 waitForAcceptance(selfIsDeveloperID: host.selfIsDeveloperID, macOSMajorVersion: macOSMajorVersion,
-                                  hasGraphicAccess: hasGraphicAccess, emit: emit) {
-                    waitUntilAccepted(isAccepted: { Registration.isAccepted(bundleID: bundleID) })
-                }
+                                  hasGraphicAccess: hasGraphicAccess, hostStillTrusted: verifyHost, emit: emit,
+                                  isAccepted: { Registration.isAccepted(bundleID: bundleID) })
             }
         }
     }
 
     static func run(
-        readState: () -> Registration.State, pause: (TimeInterval) -> Void = Registration.pause,
-        hostStillTrusted: () -> Bool = { true }, disable: () -> Void = {},
-        fullFlow: () -> Registration.Result
+        readState: () -> Registration.State, listedOrEnabled: () -> Bool = { false },
+        pause: (TimeInterval) -> Void = Registration.pause,
+        hostStillTrusted: @escaping () -> Bool = { true }, disable: () -> Void = {},
+        fullFlow: (_ verifyHost: () -> Bool) -> Registration.Result
     ) -> Report {
         let initial = readState()
         var decision = decide(initial)
+        let recheck = initial.modeListed || listedOrEnabled()
         var waited: TimeInterval = 0
-        while initial.modeListed, decision == .fullFlow, waited < Registration.listedRecheckLimit {
+        while recheck, decision == .fullFlow, waited < Registration.listedRecheckLimit {
             pause(Registration.listedRecheckInterval)
             waited += Registration.listedRecheckInterval
             decision = decide(readState())
@@ -101,8 +113,12 @@ package enum EnableCommand {
             return report(.registration(.init(outcome: .done, skipped: true)))
         }
         guard hostStillTrusted() else { return report(.invalidHost) }
-        let result = fullFlow()
-        guard hostStillTrusted() else {
+        var trusted = true
+        let result = fullFlow {
+            trusted = trusted && hostStillTrusted()
+            return trusted
+        }
+        guard trusted && hostStillTrusted() else {
             disable()
             return report(.invalidHost)
         }
@@ -110,15 +126,18 @@ package enum EnableCommand {
     }
 
     static func waitForAcceptance(
-        selfIsDeveloperID: Bool, macOSMajorVersion: Int, hasGraphicAccess: Bool, emit: (String) -> Void, wait: () -> Bool
+        selfIsDeveloperID: Bool, macOSMajorVersion: Int, hasGraphicAccess: Bool,
+        hostStillTrusted: () -> Bool, emit: (String) -> Void, isAccepted: () -> Bool,
+        pause: (TimeInterval) -> Void = Registration.pause,
+        uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) -> Bool {
-        guard selfIsDeveloperID, macOSMajorVersion >= 27, hasGraphicAccess else { return false }
+        guard selfIsDeveloperID, macOSMajorVersion >= 27, hasGraphicAccess, hostStillTrusted() else { return false }
         emit(waitingMessage)
-        return wait()
+        return waitUntilAccepted(hostStillTrusted: hostStillTrusted, isAccepted: isAccepted, pause: pause, uptime: uptime)
     }
 
     static func waitUntilAccepted(
-        isAccepted: () -> Bool, pause: (TimeInterval) -> Void = Registration.pause,
+        hostStillTrusted: () -> Bool, isAccepted: () -> Bool, pause: (TimeInterval) -> Void = Registration.pause,
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) -> Bool {
         let deadline = uptime() + 120
@@ -126,6 +145,7 @@ package enum EnableCommand {
             let remaining = deadline - uptime()
             guard remaining > 0 else { return false }
             pause(min(0.5, remaining))
+            guard hostStillTrusted() else { return false }
             if isAccepted() { return true }
         }
     }

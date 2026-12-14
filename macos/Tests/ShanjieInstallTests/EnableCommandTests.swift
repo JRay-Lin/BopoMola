@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import XCTest
 @testable import ShanjieInstall
 
@@ -95,13 +96,52 @@ final class EnableCommandTests: XCTestCase {
         }
     }
 
+    func testHelperSignature() {
+        let cases: [(OSStatus, OSStatus, OSStatus?, Bool?)] = [
+            (errSecSuccess, errSecSuccess, errSecSuccess, true),
+            (errSecSuccess, errSecCSReqFailed, nil, false),
+            (errSecSuccess, errSecCSUnsigned, errSecSuccess, nil),
+            (errSecSuccess, errSecSuccess, errSecCSReqFailed, nil),
+            (errSecSuccess, errSecSuccess, nil, nil),
+            (errSecCSUnsigned, errSecCSReqFailed, errSecSuccess, nil),
+            (errSecCSReqFailed, errSecSuccess, errSecSuccess, nil),
+            (errSecParam, errSecSuccess, errSecSuccess, nil),
+            (errSecSuccess, errSecParam, errSecSuccess, nil),
+            (errSecSuccess, errSecSuccess, errSecParam, nil),
+        ]
+        for (validity, team, identifier, expected) in cases {
+            XCTAssertEqual(EnableCommand.isDeveloperID(validity: validity, team: team, identifier: identifier),
+                           expected, "\(validity), \(team), \(String(describing: identifier))")
+        }
+    }
+
+    func testUnlistedUpgrade() {
+        var elapsed: TimeInterval = 0
+        let report = EnableCommand.run(
+            readState: { .init(modeListed: false, accepted: elapsed >= 2, legacyEnabled: false) },
+            listedOrEnabled: { true },
+            pause: { elapsed += $0 },
+            fullFlow: { _ in XCTFail("Upgrade recovered"); return .init(outcome: .done) })
+        XCTAssertEqual(elapsed, 2)
+        XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
+    }
+
+    func testFreshInstall() {
+        let report = EnableCommand.run(
+            readState: { .init(modeListed: false, accepted: false, legacyEnabled: false) },
+            listedOrEnabled: { false },
+            pause: { _ in XCTFail("First install should not wait") },
+            fullFlow: { _ in .init(outcome: .done) })
+        XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: registered and enabled"]))
+    }
+
     func testUpgradeRecoverySkipsFullFlowEvenOnLastRecheck() {
         for acceptedAt: TimeInterval in [0, 0.25, 2] {
             var elapsed: TimeInterval = 0
             let report = EnableCommand.run(
                 readState: { .init(modeListed: true, accepted: elapsed >= acceptedAt, legacyEnabled: false) },
                 pause: { XCTAssertEqual($0, 0.25); elapsed += $0 },
-                fullFlow: { XCTFail("Already enabled"); return .init(outcome: .done) })
+                fullFlow: { _ in XCTFail("Already enabled"); return .init(outcome: .done) })
             XCTAssertEqual(elapsed, acceptedAt)
             XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
         }
@@ -114,7 +154,7 @@ final class EnableCommandTests: XCTestCase {
             let report = EnableCommand.run(
                 readState: { .init(modeListed: listed, accepted: false, legacyEnabled: false) },
                 pause: { elapsed += $0 },
-                fullFlow: {
+                fullFlow: { _ in
                     XCTAssertEqual(elapsed, listed ? 2 : 0)
                     flows += 1
                     return .init(outcome: .notAccepted)
@@ -130,7 +170,7 @@ final class EnableCommandTests: XCTestCase {
         let report = EnableCommand.run(
             readState: { .init(modeListed: elapsed != 0.25, accepted: elapsed >= 0.5, legacyEnabled: false) },
             pause: { elapsed += $0 },
-            fullFlow: { XCTFail("Upgrade recovered"); return .init(outcome: .done) })
+            fullFlow: { _ in XCTFail("Upgrade recovered"); return .init(outcome: .done) })
         XCTAssertEqual(elapsed, 0.5)
         XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
     }
@@ -142,7 +182,7 @@ final class EnableCommandTests: XCTestCase {
             pause: { _ in },
             hostStillTrusted: { false },
             disable: { disabled += 1 },
-            fullFlow: { XCTFail("Registered a host that no longer passes the check"); return .init(outcome: .done) })
+            fullFlow: { _ in XCTFail("Registered a host that no longer passes the check"); return .init(outcome: .done) })
         XCTAssertEqual(report, EnableCommand.report(.invalidHost))
         XCTAssertEqual(disabled, 0)
     }
@@ -156,7 +196,7 @@ final class EnableCommandTests: XCTestCase {
                 pause: { _ in },
                 hostStillTrusted: { checks += 1; return checks == 1 },
                 disable: { disabled += 1 },
-                fullFlow: { .init(outcome: outcome) })
+                fullFlow: { _ in .init(outcome: outcome) })
             XCTAssertEqual(checks, 2)
             XCTAssertEqual(disabled, 1)
             XCTAssertEqual(report, EnableCommand.report(.invalidHost))
@@ -171,10 +211,53 @@ final class EnableCommandTests: XCTestCase {
             pause: { _ in },
             hostStillTrusted: { checks += 1; return true },
             disable: { disabled += 1 },
-            fullFlow: { .init(outcome: .done) })
+            fullFlow: { _ in .init(outcome: .done) })
         XCTAssertEqual(checks, 2)
         XCTAssertEqual(disabled, 0)
         XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: registered and enabled"]))
+    }
+
+    func testWaitTrust() {
+        let cases: [(failure: TimeInterval?, checks: [TimeInterval], polls: [TimeInterval])] = [
+            (0, [0], []),
+            (0.5, [0, 0.5], []),
+            (1, [0, 0.5, 1], [0.5]),
+            (1.5, [0, 0.5, 1, 1.5], [0.5, 1]),
+            (nil, [0, 0.5, 1, 1.5], [0.5, 1, 1.5]),
+        ]
+        for (failureTime, expectedChecks, expectedPolls) in cases {
+            var now: TimeInterval = 0
+            var checks: [TimeInterval] = []
+            var polls: [TimeInterval] = []
+            var messages: [String] = []
+            var disabled = 0
+            var registering = false
+            let report = EnableCommand.run(
+                readState: { .init(modeListed: false, accepted: false, legacyEnabled: false) },
+                hostStillTrusted: {
+                    guard registering else { return true }
+                    checks.append(now)
+                    return now != failureTime
+                },
+                disable: { disabled += 1 },
+                fullFlow: { hostStillTrusted in
+                    registering = true
+                    defer { registering = false }
+                    let accepted = EnableCommand.waitForAcceptance(
+                        selfIsDeveloperID: true, macOSMajorVersion: 27, hasGraphicAccess: true,
+                        hostStillTrusted: hostStillTrusted, emit: { messages.append($0) },
+                        isAccepted: { polls.append(now); return now >= 1.5 },
+                        pause: { now += $0 }, uptime: { now })
+                    return .init(outcome: accepted ? .done : .notAccepted)
+                })
+            XCTAssertEqual(now, failureTime ?? 1.5)
+            XCTAssertEqual(checks, expectedChecks)
+            XCTAssertEqual(polls, expectedPolls)
+            XCTAssertEqual(messages, failureTime == 0 ? [] : [EnableCommand.waitingMessage])
+            XCTAssertEqual(disabled, failureTime == nil ? 0 : 1)
+            XCTAssertEqual(report, failureTime == nil ? EnableCommand.report(.registration(.init(outcome: .done)))
+                                                      : EnableCommand.report(.invalidHost))
+        }
     }
 
     func testOnlyDeveloperIDWithGraphicAccessOnMacOS27OrLaterPromptsAndWaits() {
@@ -185,7 +268,8 @@ final class EnableCommandTests: XCTestCase {
                     var waits = 0
                     let accepted = EnableCommand.waitForAcceptance(
                         selfIsDeveloperID: signed, macOSMajorVersion: major, hasGraphicAccess: graphics,
-                        emit: { messages.append($0) }, wait: { waits += 1; return true })
+                        hostStillTrusted: { true }, emit: { messages.append($0) },
+                        isAccepted: { true }, pause: { _ in waits += 1 })
                     let expected = signed && major >= 27 && graphics
                     XCTAssertEqual(accepted, expected)
                     XCTAssertEqual(messages, expected ? [EnableCommand.waitingMessage] : [])
@@ -223,6 +307,7 @@ final class EnableCommandTests: XCTestCase {
         var now: TimeInterval = 0
         var checks: [TimeInterval] = []
         XCTAssertTrue(EnableCommand.waitUntilAccepted(
+            hostStillTrusted: { true },
             isAccepted: { checks.append(now); return now >= 1.5 },
             pause: { now += $0 }, uptime: { now }
         ))
@@ -233,6 +318,7 @@ final class EnableCommandTests: XCTestCase {
         var now: TimeInterval = 0
         var checks = 0
         XCTAssertFalse(EnableCommand.waitUntilAccepted(
+            hostStillTrusted: { true },
             isAccepted: { checks += 1; return false },
             pause: { now += $0 }, uptime: { now }
         ))
