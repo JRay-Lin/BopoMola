@@ -92,6 +92,8 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_KEY_SCHEME, 2),
     (ws::VAL_LAYOUT, 3),
     (ws::VAL_PUNCT_LAYOUT, 3),
+    (ws::VAL_CTRL_PUNCT, 1),
+    (ws::VAL_SPACE_BEHAVIOR, ws::SPACE_BEHAVIOR_MAX as u32),
     (ws::VAL_HALF_PUNCT, 1),
     (ws::VAL_HALF_PUNCT_MASK, ws::HALF_PUNCT_ALL_MASK),
     (ws::VAL_PROFILE_MODE, 2),
@@ -268,7 +270,7 @@ mod tests {
     #[test]
     fn values_are_read_and_clamped() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.candidate_forward), (2, 2, false, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior), (2, 2, false, false, false, 0));
         let s = parse("# comment\nKeyScheme = 1\nPunctLayout=0\nShiftToggle=1\nRerank=0\nCandidateVertical=0\nRerankLevel=2\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank, s.candidate_vertical, s.rerank_level), (1, 0, true, false, false, 2));
         let s = parse("KeyScheme=7\nPunctLayout=9\nShiftToggle=5\nRerankLevel=9\nRerank=5\n");
@@ -288,6 +290,17 @@ mod tests {
         assert!(!parse("CandidateForward=0\n").candidate_forward);
         assert!(parse("CandidateForward=1\n").candidate_forward);
         assert!(!parse("CandidateForward=2\n").candidate_forward);
+        // CtrlPunct: 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("CtrlPunct=0\n").ctrl_punct);
+        assert!(parse("CtrlPunct=1\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=2\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=99\n").ctrl_punct);
+        // SpaceBehavior: 0..=2 -> as written, >= 3 -> 0.
+        assert_eq!(parse("SpaceBehavior=0\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=1\n").space_behavior, 1);
+        assert_eq!(parse("SpaceBehavior=2\n").space_behavior, 2);
+        assert_eq!(parse("SpaceBehavior=3\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=99\n").space_behavior, 0);
     }
 
     #[test]
@@ -311,6 +324,13 @@ mod tests {
     fn valid_names_and_ranges() {
         assert!(valid("KeyScheme", 0) && valid("KeyScheme", 1) && valid("KeyScheme", 2) && !valid("KeyScheme", 3));
         assert!(valid("PunctLayout", 0) && valid("PunctLayout", 1) && valid("PunctLayout", 2) && valid("PunctLayout", 3) && !valid("PunctLayout", 4));
+        assert!(valid(ws::VAL_CTRL_PUNCT, 0) && valid(ws::VAL_CTRL_PUNCT, 1) && !valid(ws::VAL_CTRL_PUNCT, 2));
+        assert!(
+            valid(ws::VAL_SPACE_BEHAVIOR, 0)
+                && valid(ws::VAL_SPACE_BEHAVIOR, 1)
+                && valid(ws::VAL_SPACE_BEHAVIOR, 2)
+                && !valid(ws::VAL_SPACE_BEHAVIOR, 3)
+        );
         assert!(valid("ShiftToggle", 0) && valid("ShiftToggle", 1) && !valid("ShiftToggle", 2));
         assert!(valid(ws::VAL_CANDIDATE_FORWARD, 0) && valid(ws::VAL_CANDIDATE_FORWARD, 1) && !valid(ws::VAL_CANDIDATE_FORWARD, 2));
         assert!(valid("Layout", 3) && !valid("Layout", 4));

@@ -1406,8 +1406,14 @@ impl Client {
             ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         };
-        // Ctrl+; with nothing composing is fcitx5's (the clipboard).
-        if k.kind == keys::KIND_CHAR && k.ch == u32::from(';') && k.modifiers & keys::MOD_CONTROL != 0 && !ctx.composing && !ctx.window_open {
+        // Plain Ctrl+; (including with CapsLock) with nothing composing is fcitx5's clipboard;
+        // Ctrl+Shift+; (`：`) reaches the core.
+        if k.kind == keys::KIND_CHAR
+            && k.ch == u32::from(';')
+            && (k.modifiers & !keys::MOD_CAPS) == keys::MOD_CONTROL
+            && !ctx.composing
+            && !ctx.window_open
+        {
             ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         }
@@ -3797,6 +3803,122 @@ mod tests {
 
         drop(c);
         server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn ctrl_semicolon_clipboard_vs_ctrl_shift_semicolon_and_mid_composition() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        const SEMI_SYM: u32 = b';' as u32;
+        const COLON_SYM: u32 = b':' as u32;
+        const SEMI_CODE: u32 = 39 + 8;
+        const RET_SYM: u32 = 0xff0d;
+        const RET_CODE: u32 = 28 + 8;
+
+        // (a) Disconnected with a spawnable fake engine: idle plain Ctrl+; and idle CapsLock + Ctrl+;
+        //     must stay local passthrough without connecting or spawning, and reset last_char_kind.
+        let xdg_idle = temp_xdg("ctrl-semi-idle");
+        let sock_absent = xdg_idle.join("absent.sock");
+        let fake_engine = xdg_idle.join("fake-engine");
+        std::fs::write(&fake_engine, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c_idle = client_with_sock_and_xdg(&sock_absent, fake_engine, true, &xdg_idle);
+        let mut ctx_idle = c_idle.new_ctx();
+        for states in [ks::CTRL, ks::CTRL | ks::CAPS] {
+            ctx_idle.last_char_kind = LastCharKind::Han;
+            let (f, o) = c_idle.key(&mut ctx_idle, SEMI_SYM, SEMI_CODE, states, false, 0, b"kate");
+            assert_eq!(f, PASS, "idle Ctrl+; states={states:#x} must pass through locally");
+            assert!(o.is_none());
+            assert!(!c_idle.connected() && c_idle.child().is_none(), "must not connect or spawn");
+            assert_eq!(ctx_idle.last_char_kind, LastCharKind::Unknown);
+        }
+        drop(c_idle);
+        std::fs::remove_dir_all(&xdg_idle).unwrap();
+
+        // (b) Connected to a mock server: idle Ctrl+Shift+; reaches the core, idle plain / CapsLock Ctrl+;
+        //     never reaches the server, mid-composition Ctrl+; reaches the core, and CAP_PASSWORD blocks Ctrl+Shift+;.
+        let xdg = temp_xdg("ctrl-semi-fwd");
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { ctrl_punct: true, shift_toggle: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { key, .. } = m {
+                    seen.push((key.kind, key.ch, key.modifiers));
+                    let out = match seen.len() {
+                        // 1: idle Ctrl+Shift+; -> preedit "："
+                        1 => out_for(1, "："),
+                        // 2: Return -> commit "："
+                        2 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "：".encode_utf16().collect();
+                            o
+                        }
+                        // 3: 'h' -> composing "測"
+                        3 => out_for(1, "測"),
+                        // 4: mid-composition Ctrl+; -> preedit "測；"
+                        _ => out_for(1, "測；"),
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+            seen
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+
+        // Idle Ctrl+Shift+; forwards to core.
+        let (f1, o1) = c.key(&mut ctx, COLON_SYM, SEMI_CODE, ks::CTRL | ks::SHIFT, false, 0, b"kate");
+        assert_eq!(f1 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o1.unwrap().preedit).unwrap(), "：");
+        assert!(ctx.composing());
+
+        // Return commits and returns to idle.
+        let (f2, o2) = c.key(&mut ctx, RET_SYM, RET_CODE, 0, false, 0, b"kate");
+        assert_eq!(f2 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "：");
+        assert!(!ctx.composing());
+
+        // While connected and idle: plain Ctrl+; and CapsLock + Ctrl+; stay local (never sent to server).
+        for states in [ks::CTRL, ks::CTRL | ks::CAPS] {
+            ctx.last_char_kind = LastCharKind::Han;
+            let (f, o) = c.key(&mut ctx, SEMI_SYM, SEMI_CODE, states, false, 0, b"kate");
+            assert_eq!(f, PASS);
+            assert!(o.is_none());
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        }
+
+        // Under CAP_PASSWORD: even Ctrl+Shift+; must stay passthrough and never reach the server.
+        let (fpw, opw) = c.key(&mut ctx, COLON_SYM, SEMI_CODE, ks::CTRL | ks::SHIFT, false, CAP_PASSWORD, b"kate");
+        assert_eq!(fpw, PASS);
+        assert!(opw.is_none());
+
+        // Mid-composition Ctrl+; forwards to core.
+        let (f3, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(f3 & (EAT | APPLY), EAT | APPLY);
+        assert!(ctx.composing());
+        let (f4, o4) = c.key(&mut ctx, SEMI_SYM, SEMI_CODE, ks::CTRL, false, 0, b"kate");
+        assert_eq!(f4 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o4.unwrap().preedit).unwrap(), "測；");
+
+        drop(c);
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (keys::KIND_CHAR, u32::from(';'), keys::MOD_CONTROL | keys::MOD_SHIFT),
+                (3, 0, 0),
+                (keys::KIND_CHAR, u32::from('h'), 0),
+                (keys::KIND_CHAR, u32::from(';'), keys::MOD_CONTROL),
+            ]
+        );
         std::fs::remove_dir_all(&xdg).unwrap();
     }
 }

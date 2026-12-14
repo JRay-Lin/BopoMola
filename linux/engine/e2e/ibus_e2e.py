@@ -45,6 +45,7 @@ gi.require_version("IBus", "1.0")
 from gi.repository import Gio, GLib, IBus  # noqa: E402
 
 SHIFT = IBus.ModifierType.SHIFT_MASK
+CTRL = IBus.ModifierType.CONTROL_MASK
 RELEASE = IBus.ModifierType.RELEASE_MASK
 
 # US keycap -> (evdev code, unshifted keysym, shifted keysym)
@@ -156,13 +157,13 @@ class Client:
             self.attr_types.add(int(attrs.get(i).get_attr_type()))
             i += 1
 
-    def press(self, key, shift=False):
+    def press(self, key, shift=False, ctrl=False):
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = SHIFT if shift else 0
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
         handled = self.ic.process_key_event(sym, code, state)
         self.ic.process_key_event(sym, code, state | RELEASE)
         pump()
@@ -718,6 +719,97 @@ def cjk_spacing_steps(c):
         pump(0.25)
         restored = mixed_commit()
     check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
+    c.commits.clear()
+
+
+def space_and_ctrl_punct_steps(c):
+    """LINUX-PARITY-3: verify CtrlPunct=1/0 (rule-1m inserts into preedit under Zhuyin Layout=0 and commits on Return)
+    and SpaceBehavior=1/2/0 hot-reload under Linux default KeyScheme=2 + Layout=0."""
+
+    def ctrl_punct_probe(key, shift=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled = c.press(key, shift=shift, ctrl=True)
+        if not handled:
+            c.commits.clear()
+            return False, "", ""
+        pre_before = c.preedit
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return True, pre_before, got
+
+    def hk4g4_space_probe(with_return=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        n_ev = len(c.events)
+        c.type(HK4G4)
+        c.press("space")
+        committed_sp = "".join(c.commits)
+        pre_sp = c.preedit
+        cand_open = any(e[0] == "table" and e[1] and e[4] for e in c.events[n_ev:])
+        committed_ret = ""
+        if with_return:
+            c.press("Return")
+            committed_ret = "".join(c.commits)
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return committed_sp, pre_sp, cand_open, committed_ret
+
+    # CtrlPunct=1 hot-reload (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CtrlPunct=1\nSpaceBehavior=0\n")
+    t0 = time.time()
+    res_comma = ctrl_punct_probe(",")
+    while time.time() - t0 < 6 and res_comma != (True, "，", "，"):
+        pump(0.25)
+        res_comma = ctrl_punct_probe(",")
+    check("CtrlPunct=1 hot-reload: Ctrl+, inserts ， into preedit and Return commits ，",
+          res_comma == (True, "，", "，"), repr(res_comma))
+    res_semi = ctrl_punct_probe(";")
+    check("CtrlPunct=1: Ctrl+; + Return commits ；", res_semi == (True, "；", "；"), repr(res_semi))
+    res_colon = ctrl_punct_probe(";", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+; + Return commits ：", res_colon == (True, "：", "："), repr(res_colon))
+    res_excl = ctrl_punct_probe("1", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+1 + Return commits ！", res_excl == (True, "！", "！"), repr(res_excl))
+
+    # CtrlPunct=0 + SpaceBehavior=1 hot-reload: Ctrl+, passes through; hk4g4 + Space commits "測試 " with no candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=1\n")
+    t0 = time.time()
+    sb1 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb1[0] == "測試 " and sb1[1] == "" and not sb1[2]):
+        pump(0.25)
+        sb1 = hk4g4_space_probe()
+    check("SpaceBehavior=1 hot-reload: hk4g4 + Space commits '測試 ' with no candidate window",
+          sb1[0] == "測試 " and sb1[1] == "" and not sb1[2], repr(sb1))
+    res_off = ctrl_punct_probe(",")
+    check("CtrlPunct=0 restored via hot-reload: Ctrl+, passes through",
+          res_off == (False, "", ""), repr(res_off))
+
+    # SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit "測試 " (no candidate window), Return commits "測試 ".
+    write_settings("CtrlPunct=0\nSpaceBehavior=2\n")
+    t0 = time.time()
+    sb2 = hk4g4_space_probe(with_return=True)
+    while time.time() - t0 < 6 and not (sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 "):
+        pump(0.25)
+        sb2 = hk4g4_space_probe(with_return=True)
+    check("SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit '測試 ' then Return commits '測試 '",
+          sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 ", repr(sb2))
+
+    # Restore SpaceBehavior=0 (clean Linux defaults): hk4g4 + Space opens candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=0\n")
+    t0 = time.time()
+    sb0 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb0[0] == "" and sb0[2]):
+        pump(0.25)
+        sb0 = hk4g4_space_probe()
+    check("SpaceBehavior=0 restored via hot-reload: hk4g4 + Space opens candidate window",
+          sb0[0] == "" and sb0[2], repr(sb0))
+    c.press("Escape")
     c.press("Escape")
     c.commits.clear()
 
@@ -1305,6 +1397,7 @@ def main():
 
     c2_steps(c, version)
     cjk_spacing_steps(c)
+    space_and_ctrl_punct_steps(c)
     ibus_ctrl_socket_steps(c)
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.
