@@ -184,11 +184,19 @@ impl Shard {
         }
     }
 
-    fn insert_or_evict(&mut self, key: (u64, u64), h: u64, buf: &[u8; BLOCK_SIZE], valid: u16) -> usize {
+    fn insert_or_evict(&mut self, key: (u64, u64), h: u64, buf: &[u8; BLOCK_SIZE], valid: u16) -> Option<usize> {
         // Re-probe in case another thread populated this exact block while we performed disk I/O.
         if let Some(slot) = self.ht_find(key, h) {
             self.touch(slot);
-            return slot;
+            return Some(slot);
+        }
+
+        // Allocate the shard's backing buffer BEFORE mutating `used`, `hand`, or `ht` so an OOM /
+        // `mmap` failure leaves the shard untouched and lets the caller serve directly from `buf`
+        // while keeping future misses free to retry allocation.
+        if self.data.is_none() {
+            let mem = crate::mmap::AnonBuf::try_new_zeroed(SLOTS_PER_SHARD * BLOCK_SIZE)?;
+            self.data = Some(mem);
         }
 
         let slot = if (self.used as usize) < SLOTS_PER_SHARD {
@@ -218,10 +226,7 @@ impl Shard {
             victim
         };
 
-        let slab = self.data.get_or_insert_with(|| {
-            crate::mmap::AnonBuf::try_new_zeroed(SLOTS_PER_SHARD * BLOCK_SIZE)
-                .expect("block cache shard anon mmap")
-        });
+        let slab = self.data.as_mut().expect("shard slab allocated above");
         let off = slot * BLOCK_SIZE;
         slab[off..off + BLOCK_SIZE].copy_from_slice(buf);
         self.keys[slot] = key;
@@ -232,7 +237,7 @@ impl Shard {
         self.ref_lo &= !bit;
         self.ref_hi &= !bit;
         self.ht_insert(slot, h);
-        slot
+        Some(slot)
     }
 }
 
@@ -459,14 +464,20 @@ impl BlockFile {
         read_exact_pos(&self.file, block_off, &mut buf[..expected])?;
 
         let mut g = lock_shard(shard_mutex);
-        let slot = g.insert_or_evict(key, h, &buf, expected as u16);
-        let valid = g.valid_len[slot] as usize;
-        if valid != expected {
-            return Err(BlockError::Io);
+        if let Some(slot) = g.insert_or_evict(key, h, &buf, expected as u16) {
+            let valid = g.valid_len[slot] as usize;
+            if valid != expected {
+                return Err(BlockError::Io);
+            }
+            let slab = g.data.as_deref().ok_or(BlockError::Io)?;
+            let start = slot * BLOCK_SIZE;
+            Ok(f(&slab[start..start + valid]))
+        } else {
+            // Shard allocation failed (e.g. ENOMEM): serve the already-read block directly without
+            // panicking or poisoning cache state; subsequent misses will retry shard allocation.
+            drop(g);
+            Ok(f(&buf[..expected]))
         }
-        let slab = g.data.as_deref().ok_or(BlockError::Io)?;
-        let start = slot * BLOCK_SIZE;
-        Ok(f(&slab[start..start + valid]))
     }
 
     /// Reads `dst.len()` bytes starting at `off`, failing closed on overflow, out-of-bounds (including
@@ -1271,7 +1282,7 @@ mod tests {
             buf[0..8].copy_from_slice(&bidx.to_le_bytes());
             let key = (file_id, bidx);
             let h = hash_key(key.0, key.1);
-            let slot = shard.insert_or_evict(key, h, &buf, BLOCK_SIZE as u16);
+            let slot = shard.insert_or_evict(key, h, &buf, BLOCK_SIZE as u16).expect("insert_or_evict slot");
             assert_eq!(shard.ht_find(key, h), Some(slot));
 
             // Periodically verify full hash-table and slot invariants:

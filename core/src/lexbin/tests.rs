@@ -1210,6 +1210,10 @@ fn text_core_image_hash_is_none_and_predidx_rejects_with_lexicon_not_mapped() {
     assert!(text_lex.core_image_hash().is_none(), "CoreBytes::Owned must return core_image_hash() == None");
     let err = crate::predidx::open(&pi_path, text_lex, &lm, None).err();
     assert_eq!(err, Some(crate::predidx::PredidxError::LexiconNotMapped));
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(mapped_lex);
+    drop(mapped_core);
+    drop(lm);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -1457,11 +1461,15 @@ fn lookup_dirs_and_single_read_range_exact_equivalence() {
     assert_eq!(single_lex.core.word_index("七"), Err(0));
     assert_eq!(single_lex.core.word_index("十"), Err(1));
 
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(cached_lex);
+    drop(cached_core);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// Verify `Core::startup_view()` drops its transient `TempMapped` immediately (leaving 0 persistent
-/// mmap VMA).
+/// mmap VMA for this fixture's `(dev, ino)`), and that a zero-length pack word span on a cached core
+/// returns `""` without panicking.
 #[test]
 fn startup_view_leaves_zero_persistent_vma() {
     let delta = crate::tone3::neutral_delta();
@@ -1479,17 +1487,46 @@ fn startup_view_leaves_zero_persistent_vma() {
         assert_eq!(sv.word_index(&w), core.word_index(&w));
         assert!(!lex.startup_view().single_readings().is_empty());
     }
-    // After `sv` drops, no persistent mapping may remain for `lexicon-core.sjlx`.
+    // After `sv` drops, no persistent mapping may remain for this fixture's `(dev, ino)`.
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&bin).expect("stat fixture bin");
+        let dev = meta.dev();
+        let want_maj = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+        let want_min = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
+        let want_ino = meta.ino();
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
         assert!(
-            !maps.lines().any(|line| line.contains(crate::engine::LEXICON_BIN_FILE)),
-            "persistent mmap VMA found for {} after Core::startup_view() drop",
-            crate::engine::LEXICON_BIN_FILE
+            !maps.lines().any(|line| {
+                let mut cols = line.split_whitespace();
+                let dev_col = cols.nth(3);
+                let ino_col = cols.next();
+                let dev_match = dev_col.and_then(|s| s.split_once(':')).is_some_and(|(ma, mi)| {
+                    u32::from_str_radix(ma, 16) == Ok(want_maj) && u32::from_str_radix(mi, 16) == Ok(want_min)
+                });
+                let ino_match = ino_col.and_then(|s| s.parse::<u64>().ok()) == Some(want_ino);
+                dev_match && ino_match
+            }),
+            "persistent mmap VMA found for fixture dev={want_maj:x}:{want_min:x} ino={want_ino} after Core::startup_view() drop"
         );
     }
     assert!(core.is_block_cached());
 
+    // Regression: an empty-word pack row after a non-empty pack word records `off > core.pool_len()`,
+    // `len == 0` and must return `""` on both `Lexicon::str_at` and `LexStartupView::str_at`.
+    let pack = "ㄅㄚ\t中\t-1.0\t\nㄅㄚ\t\t-2.0\t\n";
+    let layered = lex.with_layer_parts(&[(pack, crate::OverlayLayer::PackOther)]).unwrap();
+    let ents = layered.entries(&["ㄅㄚ".to_string()]);
+    assert!(ents.iter().any(|(w, _)| w.as_str().is_empty()), "empty pack word must round-trip without panic");
+    let lv = layered.startup_view();
+    let r = layered.find(&layered.ids(&["ㄅㄚ".to_string()])).unwrap();
+    assert!(lv.range(r).any(|p| lv.word(p).as_str().is_empty()), "startup_view must handle zero-len layer span");
+    drop(lv);
+    drop(layered);
+
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(lex);
+    drop(core);
     std::fs::remove_dir_all(&d).unwrap();
 }

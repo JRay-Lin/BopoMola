@@ -2123,8 +2123,11 @@ impl<'a> LexStartupView<'a> {
     }
     #[inline]
     pub(crate) fn str_at(&self, off: u32, len: u32) -> WordBuf<'_> {
+        if len == 0 {
+            return WordBuf::Borrowed("");
+        }
         let cw = self.lex.core.pool_len() as u32;
-        if off < cw || len == 0 {
+        if off < cw {
             self.core.pool_str(off, len)
         } else {
             WordBuf::Borrowed(&self.lex.layer.as_ref().expect("a layer string offset").words[(off - cw) as usize..(off - cw + len) as usize])
@@ -2799,8 +2802,11 @@ impl Lexicon {
     }
     /// The string at a pool offset: the core's pool, or the layer's past its end.
     pub(crate) fn str_at(&self, off: u32, len: u32) -> WordBuf<'_> {
+        if len == 0 {
+            return WordBuf::Borrowed("");
+        }
         let cw = self.core.pool_len() as u32;
-        if off < cw || len == 0 {
+        if off < cw {
             self.core.pool_str(off, len)
         } else {
             WordBuf::Borrowed(&self.layer.as_ref().expect("a layer string offset").words[(off - cw) as usize..(off - cw + len) as usize])

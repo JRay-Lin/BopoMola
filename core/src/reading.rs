@@ -372,17 +372,23 @@ impl ReadingDecode {
     /// `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 again for an exempt pair; last, on a syllable `with_syllable_norm`
     /// recorded a k for, `min(0, t - k)`. `None` when the
     /// lexicon has no such pair. The scores are the raw lexicon's (largest over duplicate rows), before capping, demotion and learning.
-    fn logp_view(&self, lv: &crate::LexStartupView<'_>, syl: &str, word: &str) -> Option<f64> {
-        let lex = lv.lex();
+    fn logp_with(
+        &self,
+        lex: &Lexicon,
+        syl: &str,
+        word: &str,
+        syl_score: impl FnOnce(&str, &str) -> Option<f64>,
+        best_score: impl FnOnce(&str) -> Option<f64>,
+    ) -> Option<f64> {
         if let Some(tb) = &self.table {
-            lv.syllable_score(syl, word)?;
+            syl_score(syl, word)?;
             let mut cs = word.chars();
             return Some(match (cs.next(), cs.next(), lex.syl_id(syl)) {
                 (Some(c), None, Some(id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
                 _ => 0.0,
             });
         }
-        let (s, best) = (lv.syllable_score(syl, word)?, lv.best_word_score(word)?);
+        let (s, best) = (syl_score(syl, word)?, best_score(word)?);
         let mut t = s - best;
         if SANDHI.contains(&(syl, word)) {
             t = 0.0;
@@ -404,35 +410,12 @@ impl ReadingDecode {
         Some(t)
     }
 
+    fn logp_view(&self, lv: &crate::LexStartupView<'_>, syl: &str, word: &str) -> Option<f64> {
+        self.logp_with(lv.lex(), syl, word, |s, w| lv.syllable_score(s, w), |w| lv.best_word_score(w))
+    }
+
     pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
-        if let Some(tb) = &self.table {
-            lex.syllable_score(syl, word)?;
-            let mut cs = word.chars();
-            return Some(match (cs.next(), cs.next(), lex.syl_id(syl)) {
-                (Some(c), None, Some(id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
-                _ => 0.0,
-            });
-        }
-        let (s, best) = (lex.syllable_score(syl, word)?, lex.best_word_score(word)?);
-        let mut t = s - best;
-        if SANDHI.contains(&(syl, word)) {
-            t = 0.0;
-        }
-        if is_floor(s) {
-            let mc = lex.syl_id(syl).zip(word.chars().next()).and_then(|(id, c)| self.floor_mc.get(&(id, c)));
-            t = mc.copied().unwrap_or(t);
-        }
-        if !self.mass.is_empty() {
-            let id = lex.syl_id(syl).zip(word.chars().next()).filter(|_| word.chars().count() == 1);
-            t = id.and_then(|(id, c)| self.mass.get(&(id, c))).copied().unwrap_or(t);
-        }
-        if word.chars().next().is_some_and(|c| self.exempt.contains(&(syl.to_string(), c))) {
-            t = 0.0;
-        }
-        if let Some(k) = lex.syl_id(syl).and_then(|id| self.norm.get(&id)).filter(|_| word.chars().count() == 1) {
-            t = (t - k).min(0.0);
-        }
-        Some(t)
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w))
     }
 
     /// The term one single-character word adds to a path: `LAMBDA * max(logp, -CAP)`; 0 for a pair the lexicon lacks and for any word of

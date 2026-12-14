@@ -888,8 +888,10 @@ int32_t shanjie_engine_set_shuangpin_custom(ShanjieEngine *engine, const uint8_t
 // engine_trim_memory (docs/spec/c-abi.md §4.3, §5.4): releases cached working memory and rebuildable caches under memory pressure
 //   (purges the process-wide 4 KiB BlockCache, drops TinyLM's reusable Scratch buffer, marks Apple unpinned purgeable weight slabs
 //   VM_PURGABLE_EMPTY, resets decode caches and drops rebuildable lazy caches, and shrinks idle composition buffers when no composition
-//   is open). Must be called on the engine's owning thread; non-blocking and safe while background rerank or prediction jobs are in flight.
-//   Never disturbs an active composition, left context, candidate window, prediction row, learner, pending async jobs, or generation counters.
+//   is open). Must be called on the engine's owning thread; safe while background rerank or prediction jobs are in flight (TinyLM
+//   scratch/slab trimming uses non-blocking try_lock, while BlockCache shard purging may briefly wait on a shard mutex with all disk
+//   I/O kept outside the lock). Never disturbs an active composition, left context, candidate window, prediction row, learner, pending
+//   async jobs, or generation counters.
 //   0 ok; 1 engine is NULL; 4 internal error (does NOT reset the engine).
 int32_t shanjie_engine_trim_memory(ShanjieEngine *engine);
 

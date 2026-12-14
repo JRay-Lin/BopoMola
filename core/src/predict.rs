@@ -528,6 +528,41 @@ impl U32s {
     pub(crate) fn all(&self) -> U32View<'_> {
         self.view(0, self.len())
     }
+    /// One-shot startup/build view over `U32s` that temporarily maps a file-backed `predidx-core.sjpi`
+    /// (falling back to `Owned` bytes or `BlockFile`) and unmaps on `Drop` without polluting `BlockCache`.
+    pub(crate) fn startup_view(&self) -> U32StartupView<'_> {
+        let tmp = match self {
+            U32s::Mapped { image, .. } => image.temp_map(),
+            U32s::Built(_) => None,
+        };
+        U32StartupView { src: self, tmp }
+    }
+}
+
+pub(crate) struct U32StartupView<'a> {
+    src: &'a U32s,
+    tmp: Option<crate::mmap::TempMapped>,
+}
+
+impl U32StartupView<'_> {
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> u32 {
+        match (self.src, &self.tmp) {
+            (U32s::Built(v), _) => v[i],
+            (U32s::Mapped { off, .. }, Some(t)) => {
+                let at = off + i * 4;
+                u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]])
+            }
+            (U32s::Mapped { image, off, .. }, None) => {
+                if let Some(b) = image.owned_bytes() {
+                    let at = off + i * 4;
+                    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+                } else {
+                    self.src.get(i)
+                }
+            }
+        }
+    }
 }
 
 /// A run of a `U32s`: native values, little-endian bytes, or a `BlockFile` range. Values compare as numbers (never as bytes).
@@ -928,28 +963,8 @@ impl IndexLayer {
         kept.sort_by(|&a, &b| by_text(&lv.key_of(a), &lv.key_of(b)));
         let n_core = core.rd_to_lex.len();
         // Temporarily map `core.rd_to_lex` if file-backed so `gallop` never touches `BlockCache`.
-        let rd_tmp = match &core.rd_to_lex {
-            U32s::Mapped { image, .. } => image.temp_map(),
-            U32s::Built(_) => None,
-        };
-        let rd_get = |i: usize| -> usize {
-            match (&core.rd_to_lex, &rd_tmp) {
-                (U32s::Built(v), _) => v[i] as usize,
-                (U32s::Mapped { off, .. }, Some(t)) => {
-                    let at = off + i * 4;
-                    u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]) as usize
-                }
-                (U32s::Mapped { image, off, .. }, None) => {
-                    if let Some(b) = image.owned_bytes() {
-                        let at = off + i * 4;
-                        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
-                    } else {
-                        core.rd_to_lex.get(i) as usize
-                    }
-                }
-            }
-        };
-        let core_key = |i: usize| lv.reading_syl_ids(rd_get(i));
+        let rd_view = core.rd_to_lex.startup_view();
+        let core_key = |i: usize| lv.reading_syl_ids(rd_view.get(i) as usize);
         let (mut rd_to_lex, mut ents, mut ins, mut dead) = (Vec::new(), Vec::new(), Vec::new(), vec![0u64; n_core.div_ceil(64)]);
         let sv = lm.startup_view();
         let mut lo = 0;
@@ -968,7 +983,7 @@ impl IndexLayer {
                 ents.push(Ent { lp: e.score, wid: sv.word_id(&word).unwrap_or(u32::MAX), wix: lv.find_wix(&word).expect("an entry's word"), rd: rank as u32, wlen: word.chars().count() as u32 });
             }
         }
-        drop(rd_tmp);
+        drop(rd_view);
         drop(sv);
         // Equal in score, word length and reading: the word's bytes decide (the `wix` of the layer's words is not in byte order against the core's).
         ents.sort_by(|a, b| b.lp.partial_cmp(&a.lp).unwrap_or(Ordering::Equal).then(a.wlen.cmp(&b.wlen)).then(a.rd.cmp(&b.rd)).then_with(|| lv.word_by_wix(a.wix).cmp(&lv.word_by_wix(b.wix))));
@@ -1831,27 +1846,8 @@ impl LayerLpz {
             }
         };
         let sv = lm.startup_view();
-        let rd_tmp = match &core.rd_to_lex {
-            U32s::Mapped { image, .. } => image.temp_map(),
-            U32s::Built(_) => None,
-        };
-        let core_rd_get = |i: usize| -> usize {
-            match (&core.rd_to_lex, &rd_tmp) {
-                (U32s::Built(v), _) => v[i] as usize,
-                (U32s::Mapped { off, .. }, Some(t)) => {
-                    let at = off + i * 4;
-                    u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]) as usize
-                }
-                (U32s::Mapped { image, off, .. }, None) => {
-                    if let Some(b) = image.owned_bytes() {
-                        let at = off + i * 4;
-                        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
-                    } else {
-                        core.rd_to_lex.get(i) as usize
-                    }
-                }
-            }
-        };
+        let rd_view = core.rd_to_lex.startup_view();
+        let core_rd_get = |i: usize| rd_view.get(i) as usize;
         let slots = lm.class_slots();
         let mut acc: HashMap<u32, (PrefixTabHead, Vec<f64>)> = HashMap::new();
         let (mut old, mut new): (Vec<(u32, f64)>, Vec<(u32, f64)>) = (Vec::new(), Vec::new());
@@ -2424,11 +2420,14 @@ struct CompactDigitRow {
 
 /// Compact sorted-array table replacing `HashMap<String, DigitWord>` for the core / full-index word set (H2, `SEC-3A-05`).
 /// Keeps its owning `Arc<Lexicon>` so syllable names resolve safely for both core-only and pack-layered builds.
+/// Text-lexicon words exceeding the compact `u16` length/syllable bounds (or `u32` pool offsets) spill into
+/// `overflow` (sorted by word bytes; empty / 0 heap bytes on all shipped data).
 struct CompactDigitWords {
     lex: Arc<Lexicon>,
     word_arena: Box<str>,
     syl_pool: Box<[u32]>,
     entries: Box<[CompactDigitRow]>,
+    overflow: Box<[(Box<str>, DigitWord)]>,
 }
 
 impl CompactDigitWords {
@@ -2447,6 +2446,26 @@ impl CompactDigitWords {
             .map(|i| &self.entries[i])
     }
 
+    #[inline]
+    fn get_overflow(&self, w: &str) -> Option<&DigitWord> {
+        if self.overflow.is_empty() {
+            return None;
+        }
+        let wb = w.as_bytes();
+        self.overflow
+            .binary_search_by(|(ow, _)| ow.as_bytes().cmp(wb))
+            .ok()
+            .map(|i| &self.overflow[i].1)
+    }
+
+    #[inline]
+    fn get_ref(&self, w: &str) -> Option<DigitWordRef<'_>> {
+        if let Some(r) = self.get(w) {
+            return Some(DigitWordRef::Core(self, r));
+        }
+        self.get_overflow(w).map(DigitWordRef::Layer)
+    }
+
     fn reading_of(&self, r: &CompactDigitRow) -> Vec<String> {
         let names = self.lex.syl_names();
         let off = r.syl_off as usize;
@@ -2461,6 +2480,7 @@ impl CompactDigitWords {
         self.word_arena.len()
             + self.syl_pool.len() * std::mem::size_of::<u32>()
             + self.entries.len() * std::mem::size_of::<CompactDigitRow>()
+            + self.overflow.len() * std::mem::size_of::<(Box<str>, DigitWord)>()
     }
 }
 
@@ -2526,7 +2546,7 @@ impl DigitWords {
         if let Some(d) = self.layer.get(w) {
             return Some(DigitWordRef::Layer(d));
         }
-        self.core.get(w).map(|r| DigitWordRef::Core(&self.core, r))
+        self.core.get_ref(w)
     }
 
     /// The dense id (`Ent::wix`) of a word of the set that the lexicon has.
@@ -2537,7 +2557,7 @@ impl DigitWords {
     /// Every word with its best entry (score bits, word length, model id, reading), sorted by word: what a check compares two builds by.
     #[doc(hidden)]
     pub fn rows(&self) -> Vec<(String, u64, u32, Option<u32>, Vec<String>)> {
-        let mut out: Vec<_> = Vec::with_capacity(self.core.entries.len() + self.layer.len());
+        let mut out: Vec<_> = Vec::with_capacity(self.core.entries.len() + self.core.overflow.len() + self.layer.len());
         for r in self.core.entries.iter() {
             let w = self.core.word_of(r);
             if !self.layer.contains_key(w) {
@@ -2548,6 +2568,11 @@ impl DigitWords {
                     (r.wid != u32::MAX).then_some(r.wid),
                     self.core.reading_of(r),
                 ));
+            }
+        }
+        for (w, d) in self.core.overflow.iter() {
+            if !self.layer.contains_key(w.as_ref()) {
+                out.push((w.to_string(), d.lp.to_bits(), d.wlen, d.wid, d.reading.clone()));
             }
         }
         for (w, d) in &self.layer {
@@ -2569,28 +2594,10 @@ impl Index {
         let mut word_arena = String::new();
         let mut syl_pool: Vec<u32> = Vec::new();
         let mut entries: Vec<CompactDigitRow> = Vec::new();
+        let mut overflow: Vec<(Box<str>, DigitWord)> = Vec::new();
         let lv = self.lex.startup_view();
-        let rd_tmp = match &self.core.rd_to_lex {
-            U32s::Mapped { image, .. } => image.temp_map(),
-            U32s::Built(_) => None,
-        };
-        let core_rd_get = |i: usize| -> usize {
-            match (&self.core.rd_to_lex, &rd_tmp) {
-                (U32s::Built(v), _) => v[i] as usize,
-                (U32s::Mapped { off, .. }, Some(t)) => {
-                    let at = off + i * 4;
-                    u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]) as usize
-                }
-                (U32s::Mapped { image, off, .. }, None) => {
-                    if let Some(b) = image.owned_bytes() {
-                        let at = off + i * 4;
-                        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
-                    } else {
-                        self.core.rd_to_lex.get(i) as usize
-                    }
-                }
-            }
-        };
+        let rd_view = self.core.rd_to_lex.startup_view();
+        let names = self.lex.syl_names();
         for h in self.all() {
             if seen_wix.contains(&h.0.wix) {
                 continue;
@@ -2598,42 +2605,58 @@ impl Index {
             let w = lv.word_by_wix(h.0.wix);
             if words.contains(w.as_str()) {
                 seen_wix.insert(h.0.wix);
-                let word_off = u32::try_from(word_arena.len()).expect("CompactDigitWords word_arena overflow");
-                let word_len = u16::try_from(w.len()).expect("CompactDigitWords word_len overflow");
-                word_arena.push_str(&w);
-                let syl_off = u32::try_from(syl_pool.len()).expect("CompactDigitWords syl_pool overflow");
-                let mut syl_cnt = 0usize;
-                let r = if h.1 { self.layer.as_ref().unwrap().rd_to_lex[h.0.rd as usize] as usize } else { core_rd_get(h.0.rd as usize) };
-                for s in lv.reading_syl_ids(r).iter() {
-                    syl_pool.push(s);
-                    syl_cnt += 1;
+                let r = if h.1 { self.layer.as_ref().unwrap().rd_to_lex[h.0.rd as usize] as usize } else { rd_view.get(h.0.rd as usize) as usize };
+                let syl_ids = lv.reading_syl_ids(r);
+                let syl_cnt = syl_ids.len();
+                if let (Ok(word_off), Ok(word_len), Ok(syl_off), Ok(syl_len)) = (
+                    u32::try_from(word_arena.len()),
+                    u16::try_from(w.len()),
+                    u32::try_from(syl_pool.len()),
+                    u16::try_from(syl_cnt),
+                ) {
+                    word_arena.push_str(&w);
+                    syl_pool.extend(syl_ids.iter());
+                    entries.push(CompactDigitRow {
+                        lp: h.0.lp,
+                        rk: self.rk(h),
+                        word_off,
+                        syl_off,
+                        wlen: h.0.wlen,
+                        wid: h.0.wid,
+                        wix: h.0.wix,
+                        word_len,
+                        syl_len,
+                    });
+                } else {
+                    let reading: Vec<String> = syl_ids.iter().map(|s| names[s as usize].clone()).collect();
+                    overflow.push((
+                        w.as_str().into(),
+                        DigitWord {
+                            lp: h.0.lp,
+                            rk: self.rk(h),
+                            wlen: h.0.wlen,
+                            wid: (h.0.wid != u32::MAX).then_some(h.0.wid),
+                            reading,
+                            wix: h.0.wix,
+                        },
+                    ));
                 }
-                let syl_len = u16::try_from(syl_cnt).expect("CompactDigitWords syl_len overflow");
-                entries.push(CompactDigitRow {
-                    lp: h.0.lp,
-                    rk: self.rk(h),
-                    word_off,
-                    syl_off,
-                    wlen: h.0.wlen,
-                    wid: h.0.wid,
-                    wix: h.0.wix,
-                    word_len,
-                    syl_len,
-                });
             }
         }
-        drop(rd_tmp);
+        drop(rd_view);
         drop(lv);
         entries.sort_unstable_by(|a, b| {
             let wa = &word_arena[a.word_off as usize..a.word_off as usize + a.word_len as usize];
             let wb = &word_arena[b.word_off as usize..b.word_off as usize + b.word_len as usize];
             wa.as_bytes().cmp(wb.as_bytes())
         });
+        overflow.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let core = Arc::new(CompactDigitWords {
             lex: self.lex.clone(),
             word_arena: word_arena.into_boxed_str(),
             syl_pool: syl_pool.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
+            overflow: overflow.into_boxed_slice(),
         });
         DigitWords { core, layer: HashMap::new() }
     }
@@ -2681,28 +2704,10 @@ impl Index {
                     let mut word_arena = String::new();
                     let mut syl_pool: Vec<u32> = Vec::new();
                     let mut entries: Vec<CompactDigitRow> = Vec::new();
+                    let mut overflow: Vec<(Box<str>, DigitWord)> = Vec::new();
                     let clv = cpart.base.startup_view();
-                    let rd_tmp = match &cpart.rd_to_lex {
-                        U32s::Mapped { image, .. } => image.temp_map(),
-                        U32s::Built(_) => None,
-                    };
-                    let core_rd_get = |i: usize| -> usize {
-                        match (&cpart.rd_to_lex, &rd_tmp) {
-                            (U32s::Built(v), _) => v[i] as usize,
-                            (U32s::Mapped { off, .. }, Some(t)) => {
-                                let at = off + i * 4;
-                                u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]) as usize
-                            }
-                            (U32s::Mapped { image, off, .. }, None) => {
-                                if let Some(b) = image.owned_bytes() {
-                                    let at = off + i * 4;
-                                    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
-                                } else {
-                                    cpart.rd_to_lex.get(i) as usize
-                                }
-                            }
-                        }
-                    };
+                    let rd_view = cpart.rd_to_lex.startup_view();
+                    let names = cpart.base.syl_names();
                     for e in cpart.ents.iter() {
                         if seen_wix.contains(&e.wix) {
                             continue;
@@ -2710,41 +2715,58 @@ impl Index {
                         let w = clv.word_by_wix(e.wix);
                         if contains(&w) {
                             seen_wix.insert(e.wix);
-                            let word_off = u32::try_from(word_arena.len()).expect("CompactDigitWords word_arena overflow");
-                            let word_len = u16::try_from(w.len()).expect("CompactDigitWords word_len overflow");
-                            word_arena.push_str(&w);
-                            let syl_off = u32::try_from(syl_pool.len()).expect("CompactDigitWords syl_pool overflow");
-                            let mut syl_cnt = 0usize;
-                            for s in clv.reading_syl_ids(core_rd_get(e.rd as usize)).iter() {
-                                syl_pool.push(s);
-                                syl_cnt += 1;
+                            let syl_ids = clv.reading_syl_ids(rd_view.get(e.rd as usize) as usize);
+                            let syl_cnt = syl_ids.len();
+                            let rk = (e.rd as u64) << 32 | u32::MAX as u64;
+                            if let (Ok(word_off), Ok(word_len), Ok(syl_off), Ok(syl_len)) = (
+                                u32::try_from(word_arena.len()),
+                                u16::try_from(w.len()),
+                                u32::try_from(syl_pool.len()),
+                                u16::try_from(syl_cnt),
+                            ) {
+                                word_arena.push_str(&w);
+                                syl_pool.extend(syl_ids.iter());
+                                entries.push(CompactDigitRow {
+                                    lp: e.lp,
+                                    rk,
+                                    word_off,
+                                    syl_off,
+                                    wlen: e.wlen,
+                                    wid: e.wid,
+                                    wix: e.wix,
+                                    word_len,
+                                    syl_len,
+                                });
+                            } else {
+                                let reading: Vec<String> = syl_ids.iter().map(|s| names[s as usize].clone()).collect();
+                                overflow.push((
+                                    w.as_str().into(),
+                                    DigitWord {
+                                        lp: e.lp,
+                                        rk,
+                                        wlen: e.wlen,
+                                        wid: (e.wid != u32::MAX).then_some(e.wid),
+                                        reading,
+                                        wix: e.wix,
+                                    },
+                                ));
                             }
-                            let syl_len = u16::try_from(syl_cnt).expect("CompactDigitWords syl_len overflow");
-                            entries.push(CompactDigitRow {
-                                lp: e.lp,
-                                rk: (e.rd as u64) << 32 | u32::MAX as u64,
-                                word_off,
-                                syl_off,
-                                wlen: e.wlen,
-                                wid: e.wid,
-                                wix: e.wix,
-                                word_len,
-                                syl_len,
-                            });
                         }
                     }
-                    drop(rd_tmp);
+                    drop(rd_view);
                     drop(clv);
                     entries.sort_unstable_by(|a, b| {
                         let wa = &word_arena[a.word_off as usize..a.word_off as usize + a.word_len as usize];
                         let wb = &word_arena[b.word_off as usize..b.word_off as usize + b.word_len as usize];
                         wa.as_bytes().cmp(wb.as_bytes())
                     });
+                    overflow.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
                     let m = Arc::new(CompactDigitWords {
                         lex: cpart.base.clone(),
                         word_arena: word_arena.into_boxed_str(),
                         syl_pool: syl_pool.into_boxed_slice(),
                         entries: entries.into_boxed_slice(),
+                        overflow: overflow.into_boxed_slice(),
                     });
                     let mut cache = lock_words();
                     match cache.iter().find(|(k, _)| *k == key) {
@@ -2761,7 +2783,7 @@ impl Index {
         if let Some(l) = &self.layer {
             let dead = |rk: u64| l.dead[(rk >> 32) as usize / 64] >> ((rk >> 32) % 64) & 1 == 1;
             let better = |a: &DigitWord, b: &DigitWord| b.lp.partial_cmp(&a.lp).unwrap_or(Ordering::Equal).then(a.wlen.cmp(&b.wlen)).then(a.rk.cmp(&b.rk)) == Ordering::Less;
-            let better_core = |a: &CompactDigitRow, b: &DigitWord| b.lp.partial_cmp(&a.lp).unwrap_or(Ordering::Equal).then(a.wlen.cmp(&b.wlen)).then(a.rk.cmp(&b.rk)) == Ordering::Less;
+            let better_ref = |a: DigitWordRef<'_>, b: &DigitWord| b.lp.partial_cmp(&a.lp()).unwrap_or(Ordering::Equal).then(a.wlen().cmp(&b.wlen)).then(a.rk().cmp(&b.rk)) == Ordering::Less;
             // A word whose core answer sits in a replaced reading: the core's next entry of it has to be looked for.
             let mut again: HashMap<WordBuf<'_>, DigitWord> = HashMap::new();
             for &e in &l.ents {
@@ -2770,11 +2792,11 @@ impl Index {
                     continue;
                 }
                 let mine = self.digit_word(h);
-                match core.get(&w) {
-                    Some(c) if dead(c.rk) => {
+                match core.get_ref(&w) {
+                    Some(c) if dead(c.rk()) => {
                         again.insert(w, mine);
                     }
-                    Some(c) if better_core(c, &mine) => {}
+                    Some(c) if better_ref(c, &mine) => {}
                     _ => {
                         layer.insert(w.to_string(), mine);
                     }
@@ -3240,5 +3262,32 @@ mod tests {
         assert_eq!(dw_direct.rows().len(), 4);
         assert!(dw_direct.rows().iter().any(|r| r.0 == "啪" && r.4 == ["ㄆㄧㄚ"]));
         assert!(dw_direct.rows().iter().any(|r| r.0 == "啪八" && r.4 == ["ㄆㄧㄚ", "ㄅㄚ"]));
+    }
+
+    /// Regression: text-built lexicon words whose UTF-8 byte length exceeds `u16::MAX` (e.g. 16,384
+    /// 4-byte characters = 65,536 bytes) spill into `CompactDigitWords::overflow` without panicking
+    /// on either `digit_words` or `digit_words_shared`.
+    #[test]
+    fn compact_digit_words_handles_over_u16_word_via_overflow() {
+        let lm = lm();
+        let n_chars = 16_384usize;
+        let long_syls = std::iter::repeat_n("ㄅ", n_chars).collect::<Vec<_>>().join("-");
+        let long_word: String = std::iter::repeat_n('\u{20000}', n_chars).collect();
+        assert_eq!(long_word.len(), 65_536);
+        let text = format!("ㄅㄚ 八 -3\n{long_syls} {long_word} -4\n");
+        let core = Arc::new(Lexicon::parse(&text).unwrap());
+        let core_capped = Arc::new(crate::lm::CappedCore::build(&core, "", "", &lm, None, None));
+        let capped = CappedLexicon::layered(core.clone(), core_capped, &lm, None).unwrap();
+        let idx = capped.predict_index(&lm);
+
+        let want: HashSet<String> = ["八".to_string(), long_word.clone()].into_iter().collect();
+        let dw_direct = idx.digit_words(&want);
+        let dw_shared = idx.digit_words_shared(&want);
+        assert_eq!(dw_direct.rows(), dw_shared.rows());
+        assert_eq!(dw_direct.rows().len(), 2);
+        assert!(dw_direct.wix("八").is_some());
+        assert!(dw_direct.wix(&long_word).is_some());
+        assert_eq!(dw_direct.core.entries.len(), 1);
+        assert_eq!(dw_direct.core.overflow.len(), 1);
     }
 }

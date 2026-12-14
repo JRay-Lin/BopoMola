@@ -683,38 +683,33 @@ unsafe impl<T: Zeroable + Sync> Sync for AnonBuf<T> {}
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    /// Current process resident size (`ri_resident_size`) via `proc_pid_rusage(RUSAGE_INFO_V4)`.
+    /// Shared macOS `proc_pid_rusage(RUSAGE_INFO_V4)` helper (`docs/spec/privacy.md` §4).
     /// Strictly `target_os = "macos"` (not `target_vendor = "apple"`) so iOS `cargo check --lib --tests` stays clean.
     #[cfg(target_os = "macos")]
-    pub(crate) fn macos_resident_bytes() -> u64 {
+    fn macos_rusage_info_v4() -> [u64; 64] {
         const RUSAGE_INFO_V4: i32 = 4;
         extern "C" {
             fn getpid() -> i32;
             fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
         }
         // `rusage_info_v4` is 296 bytes (16-byte uuid + 35 u64s); 64 u64s = 512 bytes with 8-byte alignment.
-        // `ri_resident_size` sits at byte offset 64 (`buf[8]`).
         let mut buf = [0u64; 64];
         // SAFETY: `buf` is 8-byte aligned and larger than `sizeof(rusage_info_v4)`.
         let rc = unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, buf.as_mut_ptr()) };
         assert_eq!(rc, 0, "proc_pid_rusage(RUSAGE_INFO_V4) failed");
-        buf[8]
+        buf
     }
 
-    /// Current process physical footprint (`ri_phys_footprint`) via `proc_pid_rusage(RUSAGE_INFO_V4)`.
-    /// `ri_phys_footprint` sits at byte offset 72 (`buf[9]`, verified against `<sys/resource.h>`).
+    /// Current process resident size (`ri_resident_size`, byte offset 64 = `buf[8]`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_resident_bytes() -> u64 {
+        macos_rusage_info_v4()[8]
+    }
+
+    /// Current process physical footprint (`ri_phys_footprint`, byte offset 72 = `buf[9]`, verified against `<sys/resource.h>`).
     #[cfg(target_os = "macos")]
     pub(crate) fn macos_phys_footprint_bytes() -> u64 {
-        const RUSAGE_INFO_V4: i32 = 4;
-        extern "C" {
-            fn getpid() -> i32;
-            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
-        }
-        let mut buf = [0u64; 64];
-        // SAFETY: `buf` is 8-byte aligned and larger than `sizeof(rusage_info_v4)`.
-        let rc = unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, buf.as_mut_ptr()) };
-        assert_eq!(rc, 0, "proc_pid_rusage(RUSAGE_INFO_V4) failed");
-        buf[9]
+        macos_rusage_info_v4()[9]
     }
 
     /// Exact resident bytes (`Rss:`) for the VMA(s) overlapping `[ptr, ptr + len)` from `/proc/self/smaps`.
