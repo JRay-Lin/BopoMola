@@ -6,10 +6,12 @@
 pub mod cli;
 pub mod extract;
 pub mod guard;
+pub mod headings;
 pub mod msi;
 pub mod progress;
 pub mod sha256;
 pub mod theme;
+pub mod title_font;
 pub mod version;
 
 #[cfg(windows)]
