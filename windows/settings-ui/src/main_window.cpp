@@ -1759,6 +1759,7 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
     root.Children().Append(MakeBoolToggleCard(L"美妝與保養詞", L"收錄彩妝、保養品與成分常見詞彙", 318, s.pack_beauty, "PackBeauty"));
     root.Children().Append(MakeBoolToggleCard(L"醫學與藥品詞", L"收錄常見疾病、醫療術語與藥品名稱", 331, s.pack_medical, "PackMedical"));
     root.Children().Append(MakeBoolToggleCard(L"法律與法規詞", L"收錄臺灣現行法規名稱與常見法律用語", 332, s.pack_legal, "PackLegal"));
+    root.Children().Append(MakeBoolToggleCard(L"命理與占星詞", L"收錄紫微斗數、八字、易經、西洋占星與塔羅常用詞", 333, s.pack_astro, "PackAstro"));
 
     // Section: 模糊輸入
     root.Children().Append(MakeSectionHeader(L"模糊輸入"));

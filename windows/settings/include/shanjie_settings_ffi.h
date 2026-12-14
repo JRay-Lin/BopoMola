@@ -42,7 +42,7 @@ const char* sj_settings_app_version(void);
 //     "cjk_spacing": bool,
 //     "demote_sensitive": bool, "rerank": bool, "rerank_level": 0|1|2,
 //     "pack_acg": bool, "pack_quotes": bool, "pack_it": bool, "pack_meme": bool, "pack_beauty": bool,
-//     "pack_medical": bool, "pack_legal": bool,
+//     "pack_medical": bool, "pack_legal": bool, "pack_astro": bool,
 //     "fuzzy_flags": u32, "tone3_sandhi": bool,
 //     "candidate_vertical": bool, "candidate_size": 0|1|2,
 //     "diag_log": bool,

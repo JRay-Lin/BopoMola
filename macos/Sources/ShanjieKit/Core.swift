@@ -102,6 +102,7 @@ final class CoreEngine {
     static let packBeauty = UInt32(SHANJIE_PACK_BEAUTY)
     static let packMedical = UInt32(SHANJIE_PACK_MEDICAL)
     static let packLegal = UInt32(SHANJIE_PACK_LEGAL)
+    static let packAstro = UInt32(SHANJIE_PACK_ASTRO)
 
     /// The 27-bit half-width punctuation mask constants (`SHANJIE_HALF_PUNCT_*` in shanjie.h).
     static let halfPunctDefaultMask: UInt32 = UInt32(SHANJIE_HALF_PUNCT_DEFAULT_MASK)

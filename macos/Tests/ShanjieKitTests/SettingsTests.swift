@@ -18,7 +18,7 @@ final class SettingsTests: XCTestCase {
         var model: SettingsModel
         var controller: Controller
         var layout: MemoryLayoutStore, demote: MemoryDemoteStore, prediction: MemoryPredictionStore, abbreviation: MemoryAbbreviationStore, english: MemoryEnglishStore
-        var acg: MemoryAcgPackStore, quote: MemoryQuotePackStore, tint: MemoryGlassTintStore, beauty: MemoryBeautyPackStore, meme: MemoryMemePackStore, medical: MemoryMedicalPackStore, legal: MemoryLegalPackStore
+        var acg: MemoryAcgPackStore, quote: MemoryQuotePackStore, tint: MemoryGlassTintStore, beauty: MemoryBeautyPackStore, meme: MemoryMemePackStore, medical: MemoryMedicalPackStore, legal: MemoryLegalPackStore, astro: MemoryAstroPackStore
         var dialogs: FakeDialogs
         var shift: MemoryShiftToggleStore
     }
@@ -26,13 +26,13 @@ final class SettingsTests: XCTestCase {
     private func rig(secure: Bool = false, learning: URL? = nil, savedQuote: Bool? = nil) -> Rig {
         let shift = MemoryShiftToggleStore()
         let layout = MemoryLayoutStore(), demote = MemoryDemoteStore(), prediction = MemoryPredictionStore(), abbreviation = MemoryAbbreviationStore()
-        let acg = MemoryAcgPackStore(), quote = MemoryQuotePackStore(savedQuote), beauty = MemoryBeautyPackStore(), meme = MemoryMemePackStore(), medical = MemoryMedicalPackStore(), legal = MemoryLegalPackStore(), tint = MemoryGlassTintStore(), dialogs = FakeDialogs(), english = MemoryEnglishStore(false)  // saved off: the default is on (docs/spec/english-mixed.md §1.1, §11), the tests below start from off
+        let acg = MemoryAcgPackStore(), quote = MemoryQuotePackStore(savedQuote), beauty = MemoryBeautyPackStore(), meme = MemoryMemePackStore(), medical = MemoryMedicalPackStore(), legal = MemoryLegalPackStore(), astro = MemoryAstroPackStore(), tint = MemoryGlassTintStore(), dialogs = FakeDialogs(), english = MemoryEnglishStore(false)  // saved off: the default is on (docs/spec/english-mixed.md §1.1, §11), the tests below start from off
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: layout,
                           learningDirectory: learning, dialogs: dialogs, demoteStore: demote, predictionStore: prediction, abbreviationStore: abbreviation, englishStore: english,
-                          acgPackStore: acg, quotePackStore: quote, glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, shiftToggleStore: shift)
+                          acgPackStore: acg, quotePackStore: quote, glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro, shiftToggleStore: shift)
         XCTAssertNotNil(shell.engine)
         return Rig(shell: shell, model: SettingsModel(shell: shell), controller: Controller(shell),
-                   layout: layout, demote: demote, prediction: prediction, abbreviation: abbreviation, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, medical: medical, legal: legal, dialogs: dialogs, shift: shift)
+                   layout: layout, demote: demote, prediction: prediction, abbreviation: abbreviation, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, medical: medical, legal: legal, astro: astro, dialogs: dialogs, shift: shift)
     }
 
     private func item(_ r: Rig, _ a: MenuEntry.Action) -> MenuEntry? { r.controller.session.menu.first { $0.action == a } }
@@ -522,6 +522,44 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(r.shell.packMask, 29)
         XCTAssertNil(line())
         XCTAssertNotEqual(typed(r), "普納訴願", "off again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the same for `astroPack`: off when never set, the window switch stores the choice and takes only its own bit (128), the menu line and the typed result follow.
+    func testAstroPackSwitchFromTheWindowReachesStoreMaskAndTypedResult() throws {
+        let packs = resources.appendingPathComponent("packs")
+        try FileManager.default.createDirectory(at: packs, withIntermediateDirectories: true)
+        try TestData.astroPackRow.write(to: packs.appendingPathComponent("astro-add.tsv"), atomically: true, encoding: .utf8)
+        let typed = { (r: Rig) -> String in
+            r.controller.session.activate()
+            r.controller.type(TestData.astroPackKeys)
+            let marked = r.controller.client.marked
+            r.controller.press(Keys.esc)
+            return marked
+        }
+        let r = rig()
+        let before = r.shell.engine
+        let line = { r.controller.session.menu.packLines }
+        XCTAssertNil(r.astro.astroPack)
+        XCTAssertFalse(r.model.astroPack, "default off")
+        XCTAssertEqual(r.shell.packMask, 29, "an unset astroPack is not in the mask")
+        XCTAssertNil(line())
+        XCTAssertNotEqual(typed(r), "普納紫微", "off: the base lexicon cannot spell the word")
+        r.model.setAstroPack(true)
+        XCTAssertEqual(r.astro.astroPack, true)
+        XCTAssertTrue(r.model.astroPack)
+        XCTAssertTrue(r.shell.engine !== before, "no rebuild")
+        XCTAssertEqual(r.shell.packMask, 29 | CoreEngine.packAstro, "only its own bit is added")
+        XCTAssertEqual(line(), ["命理與占星詞"], "the menu line follows the switch")
+        XCTAssertEqual(typed(r), "普納紫微", "on: the rebuilt engine got the pack")
+        let again = r.shell.engine
+        r.model.setAstroPack(true)
+        XCTAssertTrue(r.shell.engine === again, "the same value must not rebuild")
+        r.model.setAstroPack(false)
+        XCTAssertEqual(r.astro.astroPack, false)
+        XCTAssertFalse(r.model.astroPack)
+        XCTAssertEqual(r.shell.packMask, 29)
+        XCTAssertNil(line())
+        XCTAssertNotEqual(typed(r), "普納紫微", "off again")
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the window shows the grey data-date line under the switch, also with the pack off; the menu does not.

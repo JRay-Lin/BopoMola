@@ -475,7 +475,7 @@ impl ReloadDriver {
                 self.current = next;
                 return true;
             }
-            // Rebuild failed: preserve existing live engine (never exit the host), keep all 7 old pack bits and layout,
+            // Rebuild failed: preserve existing live engine (never exit the host), keep all 8 old pack bits and layout,
             // and still apply non-rebuild settings / ClientConfig updates (the Double Pinyin scheme and generation come from `next`).
             let mut kept = next;
             kept.pack_acg = self.current.pack_acg;
@@ -485,6 +485,7 @@ impl ReloadDriver {
             kept.pack_beauty = self.current.pack_beauty;
             kept.pack_medical = self.current.pack_medical;
             kept.pack_legal = self.current.pack_legal;
+            kept.pack_astro = self.current.pack_astro;
             kept.layout = self.current.layout;
             let gen = engine::apply_settings_in_place_with_payload(&kept, payload);
             diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, engine::active_packs_mask(&kept), false);
@@ -688,9 +689,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Write 10 distinct DWORD values in a rapid burst (< 50 ms total), covering all 7 pack keys.
+        // Write 11 distinct DWORD values in a rapid burst (< 50 ms total), covering all 8 pack keys.
         let burst_start = Instant::now();
-        let writes: [(&str, u32); 10] = [
+        let writes: [(&str, u32); 11] = [
             (settings::VAL_KEY_SCHEME, 0),
             (settings::VAL_RERANK_LEVEL, 2),
             (settings::VAL_DEMOTE_SENSITIVE, 0),
@@ -701,6 +702,7 @@ mod tests {
             (settings::VAL_PACK_BEAUTY, 0),
             (settings::VAL_PACK_MEDICAL, 1),
             (settings::VAL_PACK_LEGAL, 1),
+            (settings::VAL_PACK_ASTRO, 1),
         ];
         for (name, val) in writes {
             let nw = wide_nul(name);
@@ -730,21 +732,21 @@ mod tests {
         }
 
         let got = applies.lock().unwrap();
-        assert_eq!(got.len(), 1, "10 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
+        assert_eq!(got.len(), 1, "11 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
         let last = &got[0];
         assert_eq!(last.key_scheme, 0);
         assert_eq!(last.rerank_level, 2);
         assert!(!last.demote_sensitive);
-        assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty && last.pack_medical && last.pack_legal);
+        assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty && last.pack_medical && last.pack_legal && last.pack_astro);
         assert_eq!(
             engine::active_packs_mask(last),
-            settings::PACK_QUOTES | settings::PACK_MEDICAL | settings::PACK_LEGAL
+            settings::PACK_QUOTES | settings::PACK_MEDICAL | settings::PACK_LEGAL | settings::PACK_ASTRO
         );
     }
 
-    /// WIN-W6: `ReloadDriver` detects changes to all 7 packs (`meme`, `beauty`, `quotes`, `medical`, `legal`, etc.) and preserves all 7 old pack bits on rebuild failure.
+    /// WIN-W6: `ReloadDriver` detects changes to all 8 packs (`meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, etc.) and preserves all 8 old pack bits on rebuild failure.
     #[test]
-    fn reload_driver_tracks_and_preserves_all_seven_packs_on_failure() {
+    fn reload_driver_tracks_and_preserves_all_eight_packs_on_failure() {
         let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::testkit::installed();
         crate::testkit::quiet();
@@ -752,18 +754,19 @@ mod tests {
 
         let initial = Settings::default();
         let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, initial.clone());
-        // Toggle meme, beauty, quotes, medical, legal with shared=None (simulates rebuild failure):
-        // ReloadDriver must detect pack change (`apply` returns true) and keep all 7 old pack bits.
+        // Toggle meme, beauty, quotes, medical, legal, astro with shared=None (simulates rebuild failure):
+        // ReloadDriver must detect pack change (`apply` returns true) and keep all 8 old pack bits.
         let mut next = initial.clone();
         next.pack_meme = false;
         next.pack_beauty = false;
         next.pack_quotes = true;
         next.pack_medical = true;
         next.pack_legal = true;
+        next.pack_astro = true;
         next.key_scheme = 0;
-        assert!(driver.apply(next), "toggling meme/beauty/quotes/medical/legal must trigger ReloadDriver");
-        assert!(!driver.current.pack_medical && !driver.current.pack_legal, "failed rebuild must preserve medical=false and legal=false");
-        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 7 old pack bits");
+        assert!(driver.apply(next), "toggling meme/beauty/quotes/medical/legal/astro must trigger ReloadDriver");
+        assert!(!driver.current.pack_medical && !driver.current.pack_legal && !driver.current.pack_astro, "failed rebuild must preserve medical/legal/astro=false");
+        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 8 old pack bits");
 
         crate::testkit::restore_test_baseline();
     }

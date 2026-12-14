@@ -71,6 +71,14 @@ pack	data/packs/legal-boost.tsv
 pack	data/packs/legal-protect.tsv
 pack	data/packs/legal-sources.tsv
 pack	data/packs/legal.json
+# The astrology and divination pack (docs/spec/lexicon-and-packs.md §4.4, §12), the same arrangement as the legal pack (build inputs
+# astro-manual.tsv, astro-exclude.tsv, astro-collisions.tsv and astro-readings.tsv stay out): off until chosen, always bundled, the five files
+# required and checked by check-app.sh against astro.json.
+pack	data/packs/astro-add.tsv
+pack	data/packs/astro-boost.tsv
+pack	data/packs/astro-protect.tsv
+pack	data/packs/astro-sources.tsv
+pack	data/packs/astro.json
 #
 # Licences. LICENSE is the program's (Apache-2.0); the others are the notices of the data sources.
 license	LICENSE

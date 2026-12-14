@@ -543,7 +543,7 @@ $nsiNotice = ([IO.File]::ReadAllText((Join-Path $Repo 'LICENSES\name-suggestion-
 $tailLines = @($template[($marks[0] + 1)..($chewingMarks[0] - 1)])
 $tailText = (($tailLines -join "`n").TrimEnd("`n"))
 $attribution = ($body -join "`n") + "`n" + $nsiNotice + "`n" + $tailText + "`n"
-# The Windows package ships all seven packs (including meme, medical, and legal, whose filenames and CC BY-SA 4.0 paragraphs stay intact)
+# The Windows package ships all eight packs (including meme, medical, legal, and astro, whose filenames and CC BY-SA 4.0 paragraphs stay intact)
 # and ships english.tsv (English typing is on on Windows). Assert all stay intact and unshipped items are absent.
 $memeBlock = [regex]'(?m)^packs/meme-add\.tsv: .*\n(?:  .*\n)*'
 if ($memeBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/meme-add.tsv paragraph' }
@@ -551,7 +551,9 @@ $medicalBlock = [regex]'(?m)^packs/medical-add\.tsv, packs/medical-boost\.tsv, p
 if ($medicalBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/medical-add.tsv paragraph' }
 $legalBlock = [regex]'(?m)^packs/legal-add\.tsv, packs/legal-boost\.tsv, packs/legal-sources\.tsv and packs/legal\.json: .*\n(?:  .*\n?)*'
 if ($legalBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/legal-add.tsv paragraph' }
-foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'english.tsv') {
+$astroBlock = [regex]'(?m)^packs/astro-add\.tsv, packs/astro-boost\.tsv, packs/astro-sources\.tsv and packs/astro\.json: .*\n(?:  .*\n?)*'
+if ($astroBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/astro-add.tsv paragraph' }
+foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'packs/astro-add.tsv', 'packs/astro-boost.tsv', 'packs/astro-sources.tsv', 'packs/astro.json', 'english.tsv') {
     if ($attribution -notmatch [regex]::Escape($name)) { throw "the attribution text does not name $name, which the Windows package ships" }
 }
 if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, which the Windows package does not ship' }

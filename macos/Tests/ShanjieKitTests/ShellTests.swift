@@ -1369,9 +1369,9 @@ final class ShellTests: XCTestCase {
     }
 
     private func packShell(acg: MemoryAcgPackStore, it: MemoryItPackStore, beauty: MemoryBeautyPackStore = MemoryBeautyPackStore(false), meme: MemoryMemePackStore = MemoryMemePackStore(false),
-                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore()) -> Shell {
+                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore(), astro: MemoryAstroPackStore = MemoryAstroPackStore()) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal)
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro)
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the medical pack is off until chosen (unlike the beauty and meme packs): an app that never touched any switch builds with mask 29, the pack's file
@@ -1430,6 +1430,32 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(typed(), "公證", "on: the bundled boost row puts 公證 first")
         shell.setLegalPack(false)
         XCTAssertEqual(typed(), "公正", "off again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the astro pack is off until chosen, leaves the unset preference untouched, and reads astro-boost.tsv only while on.
+    func testAstroPackIsOffUntilChosenAndLoadsItsBoostTableOnlyWhenOn() throws {
+        try TestData.addBundledPack(to: resources, itPack: false, beautyPack: false, memePack: false, astroPack: true)
+        let astro = MemoryAstroPackStore()
+        let defaultShell = packShell(acg: MemoryAcgPackStore(), it: MemoryItPackStore(), beauty: MemoryBeautyPackStore(), meme: MemoryMemePackStore(), astro: astro)
+        XCTAssertNotNil(defaultShell.engine)
+        XCTAssertFalse(defaultShell.astroPackOn)
+        XCTAssertEqual(defaultShell.packMask, 29, "ACG, IT, meme and beauty; no astro bit")
+        XCTAssertEqual(defaultShell.loadedPackMask & CoreEngine.packAstro, 0)
+        XCTAssertNil(astro.astroPack, "never written by reading it")
+
+        let shell = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), astro: astro)
+        let typed = { () -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.astroBoostKeys)
+            return c.client.marked
+        }
+        XCTAssertEqual(typed(), "風水換", "off: the boost table is not read")
+        shell.setAstroPack(true)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packAstro, CoreEngine.packAstro)
+        XCTAssertEqual(typed(), "風水渙", "on: the bundled boost row puts 風水渙 first")
+        shell.setAstroPack(false)
+        XCTAssertEqual(typed(), "風水換", "off again")
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the switch writes the preference, the mask and the typed result follow, and a new shell built on the same store (a restart) starts with it.
