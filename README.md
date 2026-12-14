@@ -34,7 +34,7 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.2.0，重播開發集 `dev302` 的每鍵處理時間，p50 為聊天 `0.67 ms`／書面 `0.67 ms`，p95 為聊天 `3.18 ms`／書面 `3.21 ms`；`bench.py` 重播子行程（未載會意）峰值 RSS 為聊天 `234.5 MiB`／書面 `268.5 MiB`（v1.1.0 為 `383.2 MiB`／`378.7 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）與 Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。在 AWS EC2 mac2（Apple M1）實測 v1.2.2，重播開發集 `dev302` 的每鍵處理時間，p50 為聊天 `0.67 ms`／書面 `0.67 ms`，p95 為聊天 `3.17 ms`／書面 `3.16 ms`，語意校正每列 p50 `16.41 ms`／p95 `22.84 ms`；`bench.py` 重播子行程（未載會意）峰值 RSS 為聊天 `229.5 MiB`／書面 `263.5 MiB`（同場 v1.2.0 為 `233.8 MiB`／`268.1 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
 
 ---
 
@@ -101,7 +101,8 @@ flowchart LR
 | 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；兩個平台都可開「未完成音節顯示原始按鍵」（預設關，標準排列混打且未開可省略韻母時生效，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
 | 台灣詞庫與七大主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規詞包（醫學與藥品、法律與法規預設關，macOS 與 Windows 皆內附） |
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
-| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)） |
+| 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換（預設關）。組字與候選仍顯示繁體，送出時才轉成簡體 |
+| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；macOS 的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
 | 本機隱私與雙平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 與 Windows 共用同一核心引擎 |
 
 ---
@@ -133,7 +134,7 @@ brew install --cask nanako0129/tap/bopomola
 
 > **注意：** 本版安裝檔未簽章，執行時 SmartScreen 攔下請按「其他資訊」→「仍要執行」，UAC 視窗發行者會顯示「未知」，確認是你剛開的安裝檔後按「是」；關掉 UAC 的電腦不能用。
 
-**x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`）。
+**x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（單機安裝與升級建議用 `setup.exe`；大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`；若直接雙擊 `.msi` 覆蓋升級遇「檔案使用中」視窗，兩次都按「忽略」即可完成）。
 
 **ARM64**：從同一頁下載 `bopomola-<版本>-arm64-setup.exe`（大量部署用同頁的 `bopomola-<版本>-arm64.msi`，以系統管理員執行 `msiexec /i … /qn`）。ARM64 的電腦請用 `arm64` 的檔；x64 的安裝程式在 ARM64 上會提示改用 `arm64` 的並結束。
 
@@ -158,7 +159,7 @@ brew install --cask nanako0129/tap/bopomola
 
 ## 受益於善解的開源專案
 
-善解希望讓開源注音輸入法的選字更正確，詞庫、模型與公開的規格歡迎其他專案採用。下面這些開源專案用了善解的詞庫與模型、可以載入它們，或參考了善解公開的模型設計與規格，各自由原作者維護：
+善解希望讓開源注音輸入法的選字更正確，詞庫、模型與公開的規格歡迎其他專案採用。下面這些開源專案用了善解的詞庫與模型、可以載入它們，或參考了善解公開的模型設計與規格、在語料與評測方法上交流技術，各自由原作者維護：
 
 | 專案 | 說明 |
 |---|---|
@@ -166,6 +167,7 @@ brew install --cask nanako0129/tap/bopomola
 | [唯音輸入法（vChewing）](https://github.com/vChewing/vChewing-macOS) | 該輸入法並不同捆善解資料，但可載入以其原廠辭典建置格式專門建置的善解詞庫（詳見下一節）。 |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | 開源注音輸入法，模型、詞庫與程式獨立於善解訓練與實作；神經重排模型的架構與尺寸、二進位檔頭的命名方式、簡繁防護測試例句等設計參考善解公開的規格，技術對照見 [bopomola.dev/project-key](https://bopomola.dev/project-key) |
 | [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；善解 v1.2.0 已內建繁體漢語拼音，原作者已封存並引導使用者改用官方版本 |
+| [千秋輸入法（ChiaKey）](https://github.com/chiakich/ChiaKey) | 開源注音輸入法，核心、詞庫與統計模型皆獨立實作；2.0 版的語料治理與評測方法曾與善解交流技術 |
 
 ---
 

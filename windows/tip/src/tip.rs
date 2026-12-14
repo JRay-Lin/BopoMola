@@ -662,6 +662,11 @@ pub(crate) fn should_show_break_hint(out: &Out, ascii_mode: bool) -> bool {
     !ascii_mode && out.candidates.is_empty() && out.english_run_utf16_len > 0
 }
 
+#[cfg(windows)]
+fn ascii_on_last_config() -> bool {
+    client::last_config().is_none_or(|c| c.ascii_on())
+}
+
 /// Pure gate for `CjkSpacing` while `OPENCLOSE == 0`: only idle state (no active composition,
 /// no open candidate/prediction selection, no in-flight `PendingKey`) may eat a strict ASCII
 /// alnum after Han; while composing or pending, `!open` always passes through.
@@ -1551,7 +1556,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         client::escape_pending_key();
     }
     fn ascii_on_cfg(&self) -> bool {
-        client::last_config().is_none_or(|c| c.layout == 0 && !c.abbreviation)
+        ascii_on_last_config()
     }
     fn allows_left_context_for(&self, k: Key) -> bool {
         self.svc.active.get() && leftctx::should_read_for_key(k) && client::allows_left_context()
@@ -2648,7 +2653,7 @@ impl TextService_Impl {
     }
 
     fn ascii_on_cfg(&self) -> bool {
-        client::last_config().is_none_or(|c| c.layout == 0 && !c.abbreviation)
+        ascii_on_last_config()
     }
 
     fn focused_dim(&self) -> Option<ITfDocumentMgr> {
@@ -3621,6 +3626,13 @@ impl TextService_Impl {
             timing::diag(timing::EV_KD_UNMAPPED);
             return Ok(false);
         };
+        if !composing_now && raw_k.kind == keys::KIND_KEYPAD {
+            if idle_due && shift_toggle_on {
+                self.show_idle_mode_hint(&ctx, ascii_mode);
+            }
+            self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+            return Ok(false);
+        }
         let k = if ascii_mode && composing_now && self.ascii_on_cfg() {
             keys::translate_ascii_composing(raw_k)
         } else {
@@ -6360,10 +6372,10 @@ mod tests {
             }
 
             // 2. map_key == None passthrough exit (Zhuyin mode, non-composing): both invalidate to Unknown.
-            // Use VKs outside `SPECIAL`/`OEM`/alnum: VK_F1 (0x70), VK_PRIOR (0x21, unmapped when !page_keys_open), VK_NUMPAD0 (0x60).
+            // Use VKs outside `SPECIAL`/`KEYPAD`/`OEM`/alnum: VK_F1 (0x70), VK_PRIOR (0x21, unmapped when !page_keys_open), VK_F2 (0x71).
             svc_test.ascii_dims.borrow_mut().clear();
             svc_key.ascii_dims.borrow_mut().clear();
-            for vk in [0x70usize, 0x21, 0x60] {
+            for vk in [0x70usize, 0x21, 0x71] {
                 svc_test.last_char_kind.set(LastCharKind::Han);
                 svc_key.last_char_kind.set(LastCharKind::Han);
                 assert_eq!(svc_test.OnTestKeyDown(Ref::from(&ctx), WPARAM(vk), LPARAM(0)).unwrap(), FALSE);
@@ -6371,6 +6383,13 @@ mod tests {
                 assert_eq!(svc_test.last_char_kind.get(), LastCharKind::Unknown);
                 assert_eq!(svc_key.last_char_kind.get(), svc_test.last_char_kind.get());
             }
+            // 2b. Keypad digit VK_NUMPAD0 (0x60) in non-composing Zhuyin mode passes through and records Ascii.
+            svc_test.last_char_kind.set(LastCharKind::Han);
+            svc_key.last_char_kind.set(LastCharKind::Han);
+            assert_eq!(svc_test.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x60), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(svc_key.OnKeyDown(Ref::from(&ctx), WPARAM(0x60), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(svc_test.last_char_kind.get(), LastCharKind::Ascii);
+            assert_eq!(svc_key.last_char_kind.get(), LastCharKind::Ascii);
 
             // 3. map_key == None while composing_now (sel_open == true): neither overwrites Han.
             // VK_F1 (0x70) and VK_PRIOR (0x21 when page_keys_open == false) stay unmapped even with sel_open == true.

@@ -13,27 +13,48 @@
 //!   tot_low[C] + tot_ov_idx[n_ov_tot] + tot_ov_val:u64[n_ov_tot], blk_starts[C/64+1] + deg_low[C] + deg_ov,
 //!   next_u24[E] + cnt_low[E] + cnt_ov, hi_idx[n_hi_back] + hi_back:f64[n_hi_back] (deg >= 16).
 //!
-//! Both formats are kept as-is (nothing is copied into heap arrays) and every field is read in place; `parse_staged` checks all
-//! invariants the lookups rely on, so no index can panic as long as the bytes do not change afterwards (`StagedMapped::open`'s
-//! contract, `mmap.rs`: the file is never rewritten in place while mapped). R2: errors carry no content.
-//! The bytes are a read-only mapping of the file (docs/spec/decoder.md §3.5) or, in tests, a `Vec<u8>`.
+//! Both formats are kept on disk (nothing is copied into heap arrays) and validated through a temporary read-only mapping (`TempMapped`),
+//! then unmapped and read on demand through `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5) or, in tests,
+//! a `Vec<u8>`. `parse_staged` checks all invariants the lookups rely on before unmapping; runtime reads fail closed if the file
+//! is externally truncated. R2: errors carry no content.
 
+use crate::block_cache::BlockFile;
 use crate::lm::LmError;
-pub(crate) use crate::mmap::{MapError, Mapped, StagedMapped};
+pub(crate) use crate::mmap::{MapError, TempMapped};
 use std::cmp::Ordering;
+use std::fs::File;
 use std::ops::Deref;
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
-/// Where a table's bytes live before sealing: a staged read-only file mapping (`StagedMapped`) or memory (`Vec<u8>`).
+/// Where a table's bytes live during load-time validation: a temporary read-only file mapping (`TempMapped`)
+/// paired with the same open `File` handle, or memory (`Vec<u8>`).
+///
+/// Field order (`SEC-BC-01`): `map` is declared strictly before `file` so error-path drop unmaps before closing `file`.
 pub(crate) enum StagedBytes {
-    Staged(StagedMapped),
+    Staged { map: TempMapped, file: Arc<File>, len: usize },
     Mem(Vec<u8>),
 }
 
 impl StagedBytes {
-    pub(crate) fn seal(self) -> MappedBytes {
+    /// Opens `path` once via `open_regular_file` and maps it temporarily for load-time validation.
+    ///
+    /// # Safety
+    /// The file must not be truncated or rewritten in place while `StagedBytes` is alive.
+    pub(crate) unsafe fn open_staged(path: &Path, max: Option<u64>) -> Result<StagedBytes, MapError> {
+        let (file, len) = crate::mmap::open_regular_file(path, max)?;
+        // SAFETY: caller's read-only contract passed on; `map` is dropped strictly before `file`.
+        let map = unsafe { TempMapped::from_open_file(&file, len)? };
+        Ok(StagedBytes::Staged { map, file: Arc::new(file), len })
+    }
+
+    /// Drops the temporary mapping completely and hands the same open `File` handle to `BlockFile`.
+    pub(crate) fn into_cached(self) -> MappedBytes {
         match self {
-            StagedBytes::Staged(m) => MappedBytes::Map(m.seal()),
+            StagedBytes::Staged { map, file, len } => {
+                drop(map);
+                MappedBytes::Cached(BlockFile::from_open_file(file, len))
+            }
             StagedBytes::Mem(v) => MappedBytes::Mem(v),
         }
     }
@@ -44,32 +65,236 @@ impl Deref for StagedBytes {
     #[inline]
     fn deref(&self) -> &[u8] {
         match self {
-            StagedBytes::Staged(m) => m,
+            StagedBytes::Staged { map, .. } => map,
             StagedBytes::Mem(v) => v,
         }
     }
 }
 
-/// Where a table's bytes live: the sealed mapping the shipping path uses, or memory (tests, `Lm::parse`, `Lm::add_kn`, `Lm::add_tri_for`, 0-byte empty).
+/// Where a table's bytes live after validation: `BlockFile` backed by the shared 4 KiB `BlockCache` (shipping path),
+/// or memory (tests, `Lm::parse`, `Lm::add_kn`, `Lm::add_tri_for`, 0-byte empty).
 pub(crate) enum MappedBytes {
-    Map(Mapped),
+    Cached(BlockFile),
     Mem(Vec<u8>),
 }
 
 impl MappedBytes {
     #[cfg(test)]
-    pub(crate) fn is_mapped(&self) -> bool {
-        matches!(self, MappedBytes::Map(_))
+    pub(crate) fn is_block_cached(&self) -> bool {
+        matches!(self, MappedBytes::Cached(_))
     }
-}
 
-impl Deref for MappedBytes {
-    type Target = [u8];
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.is_block_cached()
+    }
+
     #[inline]
-    fn deref(&self) -> &[u8] {
+    pub(crate) fn block_file(&self) -> Option<&BlockFile> {
         match self {
-            MappedBytes::Map(m) => m,
-            MappedBytes::Mem(v) => v,
+            MappedBytes::Cached(bf) => Some(bf),
+            MappedBytes::Mem(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mem_slice(&self) -> Option<&[u8]> {
+        match self {
+            MappedBytes::Cached(_) => None,
+            MappedBytes::Mem(v) => Some(v),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            MappedBytes::Cached(bf) => bf.len(),
+            MappedBytes::Mem(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_u8(&self, off: usize) -> u8 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_u8(off),
+            MappedBytes::Mem(v) => v[off],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_u16_le(&self, off: usize) -> u16 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_u16_le(off),
+            MappedBytes::Mem(v) => u16::from_le_bytes(v[off..off + 2].try_into().unwrap()),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn read_u24_le(&self, off: usize) -> u32 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_u24_le(off),
+            MappedBytes::Mem(v) => u32::from_le_bytes([v[off], v[off + 1], v[off + 2], 0]),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_u32_le(&self, off: usize) -> u32 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_u32_le(off),
+            MappedBytes::Mem(v) => u32::from_le_bytes(v[off..off + 4].try_into().unwrap()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_u64_le(&self, off: usize) -> u64 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_u64_le(off),
+            MappedBytes::Mem(v) => u64::from_le_bytes(v[off..off + 8].try_into().unwrap()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_f64_le(&self, off: usize) -> f64 {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_f64_le(off),
+            MappedBytes::Mem(v) => f64::from_le_bytes(v[off..off + 8].try_into().unwrap()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_exact_at(&self, off: usize, dst: &mut [u8]) {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_exact_at(off, dst),
+            MappedBytes::Mem(v) => dst.copy_from_slice(&v[off..off + dst.len()]),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn read_chunk(&self, off: usize, dst: &mut [u8]) -> usize {
+        match self {
+            MappedBytes::Cached(bf) => bf.read_chunk(off, dst),
+            MappedBytes::Mem(v) => {
+                assert!(off <= v.len(), "read_chunk offset out of bounds");
+                let take = (v.len() - off).min(dst.len());
+                dst[..take].copy_from_slice(&v[off..off + take]);
+                take
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cmp_bytes_at(&self, off: usize, len: usize, target: &[u8]) -> Ordering {
+        match self {
+            MappedBytes::Cached(bf) => bf.cmp_bytes_at(off, len, target),
+            MappedBytes::Mem(v) => v[off..off + len].cmp(target),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u24_le(&self, base_off: usize, n: usize, target: u32) -> Result<usize, usize> {
+        match self {
+            MappedBytes::Cached(bf) => bf.binary_search_u24_le(base_off, n, target),
+            MappedBytes::Mem(v) => {
+                let bytes = n.checked_mul(3).expect("u24 search range overflow");
+                let end = base_off.checked_add(bytes).expect("u24 search range overflow");
+                assert!(end <= v.len(), "u24 search range out of bounds");
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let p = base_off + 3 * mid;
+                    let val = u32::from_le_bytes([v[p], v[p + 1], v[p + 2], 0]);
+                    match val.cmp(&target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(mid),
+                    }
+                }
+                Err(lo)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u32_le(&self, base_off: usize, n: usize, target: u32) -> Result<usize, usize> {
+        match self {
+            MappedBytes::Cached(bf) => bf.binary_search_u32_le(base_off, n, target),
+            MappedBytes::Mem(v) => {
+                let bytes = n.checked_mul(4).expect("u32 search range overflow");
+                let end = base_off.checked_add(bytes).expect("u32 search range overflow");
+                assert!(end <= v.len(), "u32 search range out of bounds");
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let p = base_off + 4 * mid;
+                    let val = u32::from_le_bytes([v[p], v[p + 1], v[p + 2], v[p + 3]]);
+                    match val.cmp(&target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(mid),
+                    }
+                }
+                Err(lo)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u32_low24_le(&self, base_off: usize, n: usize, target: u32) -> Result<(usize, u8), usize> {
+        match self {
+            MappedBytes::Cached(bf) => bf.binary_search_u32_low24_le(base_off, n, target),
+            MappedBytes::Mem(v) => {
+                let bytes = n.checked_mul(4).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                let end = base_off.checked_add(bytes).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                if end > v.len() {
+                    panic!("{}", crate::block_cache::IO_PANIC_MSG);
+                }
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let p = base_off + 4 * mid;
+                    let val = u32::from_le_bytes([v[p], v[p + 1], v[p + 2], 0]);
+                    match val.cmp(&target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok((mid, v[p + 3])),
+                    }
+                }
+                Err(lo)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u64_le(&self, base_off: usize, n: usize, target: u64) -> Result<usize, usize> {
+        match self {
+            MappedBytes::Cached(bf) => bf.binary_search_u64_le(base_off, n, target),
+            MappedBytes::Mem(v) => {
+                let bytes = n.checked_mul(8).expect("u64 search range overflow");
+                let end = base_off.checked_add(bytes).expect("u64 search range overflow");
+                assert!(end <= v.len(), "u64 search range out of bounds");
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let p = base_off + 8 * mid;
+                    let val = u64::from_le_bytes([v[p], v[p + 1], v[p + 2], v[p + 3], v[p + 4], v[p + 5], v[p + 6], v[p + 7]]);
+                    match val.cmp(&target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(mid),
+                    }
+                }
+                Err(lo)
+            }
+        }
+    }
+
+    pub(crate) fn stream_sha256_hex(&self) -> String {
+        match self {
+            MappedBytes::Cached(bf) => bf.stream_sha256_hex().expect("read-only model file I/O failed"),
+            MappedBytes::Mem(v) => crate::eval::sha256_hex(v),
         }
     }
 }
@@ -162,26 +387,12 @@ fn read_f64_at(r: &[u8], p: usize) -> f64 {
     f64::from_le_bytes([r[p], r[p + 1], r[p + 2], r[p + 3], r[p + 4], r[p + 5], r[p + 6], r[p + 7]])
 }
 
-#[inline]
-fn bsearch_u32_idx(r: &[u8], idx_base: usize, len: usize, target: u32) -> Option<usize> {
-    let (mut lo, mut hi) = (0usize, len);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match read_u32_at(r, idx_base + 4 * mid).cmp(&target) {
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-            Ordering::Equal => return Some(mid),
-        }
-    }
-    None
-}
-
 impl Tri {
     /// `raw` is the whole file; `v` and `model_sha` (hex) are the bigram model it must be bound to.
-    /// Validates every invariant on `&raw` before calling `raw.seal()` so post-verification PTEs are dropped immediately.
+    /// Validates every invariant on `&raw` before calling `raw.into_cached()` so the temporary mapping is dropped immediately.
     pub(crate) fn parse_staged(raw: StagedBytes, v: usize, model_sha: &str) -> Result<Tri, LmError> {
         let (v_u64, d, c, layout) = Self::parse_layout(&raw, v, model_sha)?;
-        Ok(Tri { v: v_u64, d, c, raw: raw.seal(), layout, tag: OnceLock::new() })
+        Ok(Tri { v: v_u64, d, c, raw: raw.into_cached(), layout, tag: OnceLock::new() })
     }
 
     fn parse_layout(r: &[u8], v: usize, model_sha: &str) -> Result<(u64, f64, usize, TriLayout), LmError> {
@@ -494,36 +705,28 @@ impl Tri {
         }
     }
     #[inline]
-    fn v1_key(&self, i: usize) -> u64 {
-        read_u64_at(&self.raw, self.v1_at()[0] + 8 * i)
-    }
-    #[inline]
     fn v1_total(&self, i: usize) -> u64 {
-        read_u64_at(&self.raw, self.v1_at()[1] + 8 * i)
+        self.raw.read_u64_le(self.v1_at()[1] + 8 * i)
     }
     #[inline]
     fn v1_off(&self, i: usize) -> u32 {
-        read_u32_at(&self.raw, self.v1_at()[2] + 4 * i)
-    }
-    #[inline]
-    fn v1_next(&self, j: usize) -> u32 {
-        read_u32_at(&self.raw, self.v1_at()[3] + 4 * j)
+        self.raw.read_u32_le(self.v1_at()[2] + 4 * i)
     }
     #[inline]
     fn v1_count(&self, j: usize) -> u32 {
-        read_u32_at(&self.raw, self.v1_at()[4] + 4 * j)
+        self.raw.read_u32_le(self.v1_at()[4] + 4 * j)
     }
 
-    /// Whether the bytes are a file mapping (what `Lm::load_opts` must give; the tests look at it).
+    /// Whether the bytes are file-backed (`BlockFile` + `BlockCache`).
+    #[cfg(test)]
+    pub(crate) fn is_block_cached(&self) -> bool {
+        self.raw.is_block_cached()
+    }
+
+    /// Whether the bytes are file-backed (what `Lm::load_opts` must give; the tests look at it).
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
         self.raw.is_mapped()
-    }
-
-    /// Raw mapped/memory bytes for OS-level residency tests.
-    #[cfg(test)]
-    pub(crate) fn raw_bytes(&self) -> &[u8] {
-        &self.raw
     }
 
     /// Format version (`1` for `SJT30001`, `2` for `SJT30002`).
@@ -535,10 +738,10 @@ impl Tri {
         }
     }
 
-    /// The tag `+tri:<sha8 of the file>` (same text as reference/proto/lm_eval.py).
+    /// The tag `+tri:<sha8 of the file>` (same text as reference/proto/lm_eval.py), computed by streaming the file without polluting `BlockCache`.
     pub(crate) fn tag(&self) -> &str {
         self.tag.get_or_init(|| {
-            let sha = crate::eval::sha256_hex(&self.raw);
+            let sha = self.raw.stream_sha256_hex();
             format!("+tri:{}", &sha[..8])
         })
     }
@@ -549,29 +752,26 @@ impl Tri {
         if u as u64 >= self.v || v as u64 >= self.v {
             return None;
         }
-        let r: &[u8] = &self.raw;
         match &self.layout {
-            TriLayout::V1 { .. } => {
+            TriLayout::V1 { at } => {
                 let k = u as u64 * self.v + v as u64;
-                let (mut lo, mut hi) = (0, self.c);
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    match self.v1_key(mid).cmp(&k) {
-                        Ordering::Less => lo = mid + 1,
-                        Ordering::Greater => hi = mid,
-                        Ordering::Equal => {
-                            let e_lo = self.v1_off(mid) as usize;
-                            let e_hi = self.v1_off(mid + 1) as usize;
-                            let mut kept = 0.0f64;
-                            for j in e_lo..e_hi {
-                                kept += self.v1_count(j) as f64 - self.d;
-                            }
-                            let tot = self.v1_total(mid) as f64;
-                            return Some(TriCtx { lo: e_lo, hi: e_hi, tot, back: 1.0 - kept / tot });
-                        }
+                let mid = self.raw.binary_search_u64_le(at[0], self.c, k).ok()?;
+                let e_lo = self.v1_off(mid) as usize;
+                let e_hi = self.v1_off(mid + 1) as usize;
+                let mut kept = 0.0f64;
+                let mut cur = e_lo;
+                let mut buf = [0u8; 256];
+                while cur < e_hi {
+                    let take = (e_hi - cur).min(64);
+                    self.raw.read_exact_at(at[4] + 4 * cur, &mut buf[..4 * take]);
+                    for chunk in buf[..4 * take].chunks_exact(4) {
+                        let cnt = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        kept += cnt as f64 - self.d;
                     }
+                    cur += take;
                 }
-                None
+                let tot = self.v1_total(mid) as f64;
+                Some(TriCtx { lo: e_lo, hi: e_hi, tot, back: 1.0 - kept / tot })
             }
             TriLayout::V2 {
                 dense_u,
@@ -597,61 +797,58 @@ impl Tri {
                 n_hi_back,
                 ..
             } => {
-                let row = if *dense_u { u as usize } else { bsearch_u32_idx(r, *u_id, *u_len, u)? };
-                let mut c_lo = read_u32_at(r, *u_off + 4 * row) as usize;
-                let mut c_hi = read_u32_at(r, *u_off + 4 * (row + 1)) as usize;
-                let mut found = None;
-                while c_lo < c_hi {
-                    let mid = c_lo + (c_hi - c_lo) / 2;
-                    match read_u24_at(r, *v_u24 + 3 * mid).cmp(&v) {
-                        Ordering::Less => c_lo = mid + 1,
-                        Ordering::Greater => c_hi = mid,
-                        Ordering::Equal => {
-                            found = Some(mid);
-                            break;
-                        }
-                    }
-                }
-                let idx = found?;
+                let row = if *dense_u {
+                    u as usize
+                } else {
+                    self.raw.binary_search_u32_le(*u_id, *u_len, u).ok()?
+                };
+                let c_lo = self.raw.read_u32_le(*u_off + 4 * row) as usize;
+                let c_hi = self.raw.read_u32_le(*u_off + 4 * (row + 1)) as usize;
+                let rel = self.raw.binary_search_u24_le(*v_u24 + 3 * c_lo, c_hi - c_lo, v).ok()?;
+                let idx = c_lo + rel;
 
                 let blk = idx / BLOCK_SIZE;
                 let blk_base = blk * BLOCK_SIZE;
-                let mut e_lo = read_u32_at(r, *blk_starts + 4 * blk) as usize;
-                let read_deg = |ci: usize| -> usize {
-                    let dl = r[*deg_low + ci];
+                let mut e_lo = self.raw.read_u32_le(*blk_starts + 4 * blk) as usize;
+                let run_len = idx - blk_base + 1;
+                let mut dls = [0u8; BLOCK_SIZE];
+                self.raw.read_exact_at(*deg_low + blk_base, &mut dls[..run_len]);
+                let read_deg = |ci: usize, dl: u8| -> usize {
                     if dl < 255 {
                         dl as usize
                     } else {
-                        let pos = bsearch_u32_idx(r, *deg_ov_idx, *n_ov_deg, ci as u32).unwrap();
-                        read_u32_at(r, *deg_ov_val + 4 * pos) as usize
+                        let pos = self.raw.binary_search_u32_le(*deg_ov_idx, *n_ov_deg, ci as u32).unwrap();
+                        self.raw.read_u32_le(*deg_ov_val + 4 * pos) as usize
                     }
                 };
-                for ci in blk_base..idx {
-                    e_lo += read_deg(ci);
+                for (offset, &dl) in dls[..run_len - 1].iter().enumerate() {
+                    e_lo += read_deg(blk_base + offset, dl);
                 }
-                let deg = read_deg(idx);
+                let deg = read_deg(idx, dls[run_len - 1]);
                 let e_hi = e_lo + deg;
 
-                let tl = r[*tot_low + idx];
+                let tl = self.raw.read_u8(*tot_low + idx);
                 let tot = if tl < 255 {
                     tl as f64
                 } else {
-                    let pos = bsearch_u32_idx(r, *tot_ov_idx, *n_ov_tot, idx as u32).unwrap();
-                    read_u64_at(r, *tot_ov_val + 8 * pos) as f64
+                    let pos = self.raw.binary_search_u32_le(*tot_ov_idx, *n_ov_tot, idx as u32).unwrap();
+                    self.raw.read_u64_le(*tot_ov_val + 8 * pos) as f64
                 };
 
                 let back = if deg >= HIGH_DEG_THR as usize {
-                    let pos = bsearch_u32_idx(r, *hi_idx, *n_hi_back, idx as u32).unwrap();
-                    read_f64_at(r, *hi_back + 8 * pos)
+                    let pos = self.raw.binary_search_u32_le(*hi_idx, *n_hi_back, idx as u32).unwrap();
+                    self.raw.read_f64_le(*hi_back + 8 * pos)
                 } else {
+                    let mut cls = [0u8; HIGH_DEG_THR as usize];
+                    self.raw.read_exact_at(*cnt_low + e_lo, &mut cls[..deg]);
                     let mut kept = 0.0f64;
-                    for j in e_lo..e_hi {
-                        let cl = r[*cnt_low + j];
+                    for (offset, &cl) in cls[..deg].iter().enumerate() {
                         let cnt = if cl < 255 {
                             cl as u32
                         } else {
-                            let pos = bsearch_u32_idx(r, *cnt_ov_idx, *n_ov_cnt, j as u32).unwrap();
-                            read_u32_at(r, *cnt_ov_val + 4 * pos)
+                            let j = e_lo + offset;
+                            let pos = self.raw.binary_search_u32_le(*cnt_ov_idx, *n_ov_cnt, j as u32).unwrap();
+                            self.raw.read_u32_le(*cnt_ov_val + 4 * pos)
                         };
                         kept += cnt as f64 - self.d;
                     }
@@ -665,40 +862,23 @@ impl Tri {
     /// P3(w | u, v) given P2 = `p2` (reference/proto/trigram.py `prob`): an entry adds `(c - D) / total`, and every word gets `back * P2`; the result
     /// is never below `TRI_FLOOR * p2`.
     pub(crate) fn prob(&self, ctx: TriCtx, w: Option<u32>, p2: f64) -> f64 {
-        let r: &[u8] = &self.raw;
         let found = w.and_then(|w| match &self.layout {
-            TriLayout::V1 { .. } => {
-                let (mut a, mut b) = (ctx.lo, ctx.hi);
-                while a < b {
-                    let mid = a + (b - a) / 2;
-                    match self.v1_next(mid).cmp(&w) {
-                        Ordering::Less => a = mid + 1,
-                        Ordering::Greater => b = mid,
-                        Ordering::Equal => return Some(self.v1_count(mid)),
-                    }
-                }
-                None
-            }
+            TriLayout::V1 { at } => self
+                .raw
+                .binary_search_u32_le(at[3] + 4 * ctx.lo, ctx.hi - ctx.lo, w)
+                .ok()
+                .map(|rel| self.v1_count(ctx.lo + rel)),
             TriLayout::V2 { nxt_u24, cnt_low, cnt_ov_idx, cnt_ov_val, n_ov_cnt, .. } => {
-                let (mut a, mut b) = (ctx.lo, ctx.hi);
-                while a < b {
-                    let mid = a + (b - a) / 2;
-                    match read_u24_at(r, *nxt_u24 + 3 * mid).cmp(&w) {
-                        Ordering::Less => a = mid + 1,
-                        Ordering::Greater => b = mid,
-                        Ordering::Equal => {
-                            let cl = r[*cnt_low + mid];
-                            let cnt = if cl < 255 {
-                                cl as u32
-                            } else {
-                                let pos = bsearch_u32_idx(r, *cnt_ov_idx, *n_ov_cnt, mid as u32).unwrap();
-                                read_u32_at(r, *cnt_ov_val + 4 * pos)
-                            };
-                            return Some(cnt);
-                        }
-                    }
-                }
-                None
+                let rel = self.raw.binary_search_u24_le(*nxt_u24 + 3 * ctx.lo, ctx.hi - ctx.lo, w).ok()?;
+                let mid = ctx.lo + rel;
+                let cl = self.raw.read_u8(*cnt_low + mid);
+                let cnt = if cl < 255 {
+                    cl as u32
+                } else {
+                    let pos = self.raw.binary_search_u32_le(*cnt_ov_idx, *n_ov_cnt, mid as u32).unwrap();
+                    self.raw.read_u32_le(*cnt_ov_val + 4 * pos)
+                };
+                Some(cnt)
             }
         });
         let p3 = match found.filter(|&k| k != 0) {

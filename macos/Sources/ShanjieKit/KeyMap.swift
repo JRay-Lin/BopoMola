@@ -8,7 +8,8 @@ enum KeyMap {
     // ShanjieKey.kind (docs/spec/c-abi.md §3.1).
     static let char: UInt32 = 1, space: UInt32 = 2, enter: UInt32 = 3, backspace: UInt32 = 4,
         delete: UInt32 = 5, esc: UInt32 = 6, left: UInt32 = 7, right: UInt32 = 8, up: UInt32 = 9,
-        down: UInt32 = 10, home: UInt32 = 11, end: UInt32 = 12, tab: UInt32 = 13, pageUp: UInt32 = 14, pageDown: UInt32 = 15
+        down: UInt32 = 10, home: UInt32 = 11, end: UInt32 = 12, tab: UInt32 = 13, pageUp: UInt32 = 14, pageDown: UInt32 = 15,
+        keypad: UInt32 = 16
 
     /// kVK_PageUp and kVK_PageDown. Deliberately not in `specials` or `translate`: the shell turns them into the core's
     /// kinds 14 / 15 only while a vertical candidate window is open and no modifier is held (docs/spec/macos-shell.md §8.6.2, `Session.handle`); every other time they are keys outside the tables.
@@ -37,6 +38,12 @@ enum KeyMap {
         44: "/",
     ]
 
+    /// Right-hand numeric keypad character keys (`kVK_ANSI_Keypad*`, NUMPAD-1). Keypad Enter (76) stays in `specials`.
+    static let keypadChars: [UInt16: Character] = [
+        82: "0", 83: "1", 84: "2", 85: "3", 86: "4", 87: "5", 88: "6", 89: "7", 91: "8", 92: "9",
+        65: ".", 67: "*", 69: "+", 75: "/", 78: "-", 81: "=",
+    ]
+
     /// bit0 SHIFT, bit1 CONTROL, bit2 OPTION, bit3 COMMAND, bit4 CAPSLOCK.
     static func modifiers(_ flags: NSEvent.ModifierFlags) -> UInt32 {
         var m: UInt32 = 0
@@ -48,10 +55,13 @@ enum KeyMap {
         return m
     }
 
-    /// nil for keys outside both tables (keypad digits, function keys, ...): those never reach the core.
+    /// nil for keys outside the tables (function keys, page keys outside vertical window, ...): those never reach the core.
     static func translate(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> ShanjieKey? {
         let mods = modifiers(flags)
         if let kind = specials[keyCode] { return ShanjieKey(kind: kind, ch: 0, modifiers: mods) }
+        if let c = keypadChars[keyCode], let scalar = c.unicodeScalars.first {
+            return ShanjieKey(kind: keypad, ch: scalar.value, modifiers: mods)
+        }
         if let c = ansi[keyCode], let scalar = c.unicodeScalars.first {
             return ShanjieKey(kind: char, ch: scalar.value, modifiers: mods)
         }

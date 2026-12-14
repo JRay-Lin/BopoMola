@@ -226,6 +226,35 @@ pub extern "C" fn bopomola_reap(c: *mut Client) -> bool {
 }
 
 #[no_mangle]
+pub extern "C" fn bopomola_settings_read(c: *mut Client, out: *mut addon::QuickSettings) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    with(c, false, |c| {
+        let v = c.settings_read();
+        // SAFETY: `out` is a non-null writable pointer provided by the caller.
+        unsafe { *out = v };
+        true
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn bopomola_settings_apply_async(
+    c: *mut Client,
+    prev: *const addon::QuickSettings,
+    next: *const addon::QuickSettings,
+) -> bool {
+    if prev.is_null() || next.is_null() {
+        return false;
+    }
+    with(c, false, |c| {
+        // SAFETY: `prev` and `next` are non-null readable pointers valid for this call.
+        let (p, n) = unsafe { (*prev, *next) };
+        c.settings_apply_async(p, n)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn bopomola_out_free(o: *mut BopomolaOut) {
     if o.is_null() {
         return;
@@ -335,8 +364,22 @@ mod tests {
         let x = bopomola_ctx_new(c);
         assert!(!x.is_null());
         let (cp, xp) = (c as usize, x as usize);
-        let r = std::thread::spawn(move || bopomola_ctx_new(cp as *mut Client).is_null() && bopomola_update(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS);
+        let r = std::thread::spawn(move || {
+            let mut qs = addon::QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
+            bopomola_ctx_new(cp as *mut Client).is_null()
+                && bopomola_update(cp as *mut Client, xp as *mut Ctx, 0, std::ptr::null(), 0) == PASS
+                && !bopomola_settings_read(cp as *mut Client, &mut qs)
+                && !bopomola_settings_apply_async(cp as *mut Client, &qs, &qs)
+        });
         assert!(r.join().unwrap());
+        let mut qs = addon::QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
+        assert!(!bopomola_settings_read(std::ptr::null_mut(), &mut qs));
+        assert!(!bopomola_settings_read(c, std::ptr::null_mut()));
+        assert!(!bopomola_settings_apply_async(std::ptr::null_mut(), &qs, &qs));
+        assert!(!bopomola_settings_apply_async(c, std::ptr::null(), &qs));
+        assert!(!bopomola_settings_apply_async(c, &qs, std::ptr::null()));
+        let bad = addon::QuickSettings { key_scheme: 9, ..qs };
+        assert!(!bopomola_settings_apply_async(c, &qs, &bad));
         bopomola_ctx_free(x);
         bopomola_client_free(c);
     }

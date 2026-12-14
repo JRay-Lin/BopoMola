@@ -176,10 +176,15 @@ fn all_rows() -> Vec<Row> {
 }
 
 /// What the new engine must equal: the output of the engine built from the files at the same mask, in both profiles and with the rerank off and on.
+/// Both engines are already live here, so running them side by side uses no extra engine/memory and halves wall time.
 fn assert_same(shared: &mut Engine, files: &mut Engine, rows: &[Row], what: &str) {
     for profile in [Profile::Chat, Profile::Formal] {
         for rerank in [false, true] {
-            let (a, b) = (run(shared, rows, profile, rerank), run(files, rows, profile, rerank));
+            let (a, b) = std::thread::scope(|s| {
+                let h = s.spawn(|| run(shared, rows, profile, rerank));
+                let b = run(files, rows, profile, rerank);
+                (h.join().unwrap(), b)
+            });
             assert_eq!(a.len(), b.len(), "{what}: {profile:?} rerank {rerank}: output count");
             if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
                 panic!("{what}: {profile:?} rerank {rerank}: output {i} of {} differs (preedit {:?} / {:?})", a.len(), a[i].preedit.chars().count(), b[i].preedit.chars().count());

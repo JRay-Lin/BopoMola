@@ -14,8 +14,9 @@ final class ShellTests: XCTestCase {
         resources = try XCTUnwrap(TestData.resources())
     }
 
-    private func makeShell(secure: Bool = false, store: LayoutStore = MemoryLayoutStore(), english: EnglishStore = MemoryEnglishStore(overwrite: true)) -> Shell {
-        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: store, learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+    private func makeShell(secure: Bool = false, store: LayoutStore = MemoryLayoutStore(), english: EnglishStore = MemoryEnglishStore(overwrite: true),
+                           spacing: Bool? = nil, hint: ShiftHintPanel? = nil, simplified: SimplifiedOutputStore = MemorySimplifiedOutputStore()) -> Shell {
+        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: store, learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(spacing), shiftHint: hint, simplifiedOutputStore: simplified)
         XCTAssertNotNil(shell.engine)
         return shell
     }
@@ -299,12 +300,51 @@ final class ShellTests: XCTestCase {
         let c = Controller(makeShell())
         c.session.activate()
         c.type("su3")
-        XCTAssertFalse(c.press(Keys.keypad0))
+        let f1 = UInt16(kVK_F1)
+        XCTAssertFalse(c.press(f1))
         XCTAssertEqual(c.client.text, "你")
         XCTAssertEqual(c.client.marked, "")
         let calls = c.client.calls
-        XCTAssertFalse(c.press(Keys.keypad0), "empty composition: pass through")
+        XCTAssertFalse(c.press(f1), "empty composition: pass through")
         XCTAssertEqual(c.client.calls, calls)
+    }
+
+    func testNumpadEmptyComposingCandidateAndUnfinished() {
+        let c = Controller(makeShell())
+        c.session.activate()
+        let kp1 = UInt16(kVK_ANSI_Keypad1)
+        let kp2 = UInt16(kVK_ANSI_Keypad2)
+        let kp3 = UInt16(kVK_ANSI_Keypad3)
+        // Empty composition passes through.
+        XCTAssertFalse(c.press(kp1))
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertEqual(c.client.marked, "")
+        // Composing: keypad digits stay inside the underline in exact order.
+        c.type("hk4g4")
+        XCTAssertEqual(c.client.marked, "測試")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertTrue(c.press(kp3))
+        XCTAssertEqual(c.client.marked, "測試123")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "測試123")
+        XCTAssertEqual(c.client.marked, "")
+        // Candidate window open: keypad 2 picks candidate #2.
+        c.type("g4")
+        XCTAssertTrue(c.press(UInt16(kVK_DownArrow)))
+        XCTAssertTrue(c.panel.visible && c.panel.items.count >= 2)
+        let second = c.panel.items[1]
+        XCTAssertTrue(c.press(kp2))
+        XCTAssertFalse(c.panel.visible)
+        XCTAssertEqual(c.client.marked, second)
+        XCTAssertTrue(c.press(Keys.esc))
+        // Unfinished Zhuyin alone: drops unfinished syllable and commits digit.
+        c.type("hk")
+        XCTAssertEqual(c.client.marked, "ㄘㄜ")
+        XCTAssertTrue(c.press(kp1))
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertEqual(c.client.text, "測試1231")
     }
 
     func testNilEventAndFlagsChanged() {
@@ -614,6 +654,110 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(store.demote, true)
         again.type(report)
         XCTAssertEqual(again.client.marked, "搞完了")
+    }
+
+    func testSimplifiedOutputMenuItemTogglesStoresAndSurvivesRestart() {
+        let store = MemorySimplifiedOutputStore()
+        let shell = makeShell(simplified: store)
+        let c = Controller(shell)
+        let model = SettingsModel(shell: shell)
+        let item = { c.session.menu.first { $0.action == .toggleSimplifiedOutput } }
+        XCTAssertEqual(item()?.title, "簡體中文輸出")
+        XCTAssertEqual(item()?.checked, false)
+        XCTAssertFalse(model.simplifiedOutput)
+        XCTAssertNil(store.simplifiedOutput)
+
+        c.session.perform(.toggleSimplifiedOutput)
+        XCTAssertEqual(item()?.checked, true)
+        XCTAssertTrue(model.simplifiedOutput)
+        XCTAssertEqual(store.simplifiedOutput, true)
+        let restarted = Controller(makeShell(simplified: store))
+        XCTAssertEqual(restarted.session.menu.first { $0.action == .toggleSimplifiedOutput }?.checked, true)
+
+        model.setSimplifiedOutput(false)
+        XCTAssertEqual(item()?.checked, false)
+        XCTAssertEqual(store.simplifiedOutput, false)
+    }
+
+    func testSimplifiedOutputHotkeyIsConsumedWithoutChangingComposition() throws {
+        let store = MemorySimplifiedOutputStore()
+        let hint = FakeShiftHint()
+        let c = Controller(makeShell(hint: hint, simplified: store))
+        let modifiers: NSEvent.ModifierFlags = [.control, .command]
+        for flags in [modifiers.union(.option), modifiers.union(.shift), .control, .command] {
+            c.press(UInt16(kVK_ANSI_G), flags: flags)
+            XCTAssertNil(store.simplifiedOutput)
+        }
+        XCTAssertFalse(c.session.handle(Keys.event(UInt16(kVK_ANSI_F), flags: modifiers, characters: "g")))
+        XCTAssertNil(store.simplifiedOutput)
+        c.session.activate()
+        c.type("5k4")
+        XCTAssertEqual(c.client.marked, "這")
+        XCTAssertTrue(c.panel.visible)
+        let predictions = c.panel.items
+        let calls = c.client.calls
+        let key = Keys.event(UInt16(kVK_ANSI_G), flags: modifiers, characters: "ж")
+        XCTAssertTrue(c.session.handle(key))
+        XCTAssertEqual(store.simplifiedOutput, true)
+        XCTAssertEqual(c.client.calls, calls)
+        XCTAssertEqual(c.panel.items, predictions)
+        XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開"])
+
+        let repeatingKey = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+            timestamp: 0, windowNumber: 0, context: nil, characters: "g", charactersIgnoringModifiers: "g",
+            isARepeat: true, keyCode: UInt16(kVK_ANSI_G)))
+        XCTAssertTrue(c.session.handle(repeatingKey))
+        XCTAssertEqual(store.simplifiedOutput, true)
+        XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開"])
+
+        XCTAssertTrue(c.session.handle(key))
+        XCTAssertEqual(store.simplifiedOutput, false)
+        XCTAssertEqual(c.client.calls, calls)
+        XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開", "簡體中文輸出：關"])
+
+        let capsLockKey = Keys.event(UInt16(kVK_ANSI_G), flags: modifiers.union(.capsLock), characters: "G")
+        XCTAssertTrue(c.session.handle(capsLockKey))
+        XCTAssertEqual(store.simplifiedOutput, true)
+        XCTAssertEqual(hint.shown.map(\.text), ["簡體中文輸出：開", "簡體中文輸出：關", "簡體中文輸出：開"])
+    }
+
+    func testSimplifiedOutputFallsBackToOriginalWhenTablesMissing() throws {
+        let minimal = try XCTUnwrap(TestData.resources())
+        try FileManager.default.removeItem(at: minimal.appendingPathComponent("TSPhrases.txt"))
+        try FileManager.default.removeItem(at: minimal.appendingPathComponent("TSCharacters.txt"))
+        let shell = Shell(resources: minimal, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
+                          predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(),
+                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(),
+                          rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
+                          appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
+                          simplifiedOutputStore: MemorySimplifiedOutputStore(true))
+        XCTAssertNotNil(shell.engine)
+        let c = Controller(shell)
+        c.session.activate()
+        c.type("5k4")
+        XCTAssertEqual(c.client.marked, "這")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "這")
+    }
+
+    func testSimplifiedOutputConvertsCommitsAfterTraditionalCandidates() throws {
+        for enabled in [false, true] {
+            let c = Controller(makeShell(spacing: true, simplified: MemorySimplifiedOutputStore(enabled)))
+            c.session.activate()
+            c.client.before = "A"
+            c.type("5k4")
+            XCTAssertEqual(c.client.marked, "這")
+            XCTAssertTrue(c.press(UInt16(kVK_DownArrow)))
+            let index = try XCTUnwrap(c.panel.items.firstIndex(of: "這"))
+            XCTAssertFalse(c.panel.items.contains("这"))
+            c.panel.click(index)
+            XCTAssertEqual(c.client.marked, "這")
+            XCTAssertTrue(c.press(Keys.enter))
+            XCTAssertEqual(c.client.text, enabled ? " 这" : " 這")
+        }
     }
 
     /// V3 (docs/spec/prediction.md §7): the "即時預測" item is checked by default, switches the row off
@@ -1136,7 +1280,7 @@ final class ShellTests: XCTestCase {
         let line = "資料更新至 2026-10-06（維基百科）"
         // docs/spec/lexicon-and-packs.md §4.2: the date line moved to Settings (SettingsTests); the menu has one non-clickable pack line instead.
         // No pack file in this fixture, so no 已開啟的詞包 section either (testPackLineNamesTheLoadedPacks covers it).
-        XCTAssertEqual(titles(on), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(titles(on), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         XCTAssertFalse(titles(on).contains(line), "the date is not in the menu")
         XCTAssertEqual(on.session.shell.acgDataDate.map(MenuEntry.Text.acgDataDate), line, "the date Settings shows")
         try #"{"version": "x"}"#.write(to: manifest, atomically: true, encoding: .utf8)
@@ -1183,9 +1327,9 @@ final class ShellTests: XCTestCase {
     }
 
     private func packShell(acg: MemoryAcgPackStore, it: MemoryItPackStore, beauty: MemoryBeautyPackStore = MemoryBeautyPackStore(false), meme: MemoryMemePackStore = MemoryMemePackStore(false),
-                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore()) -> Shell {
+                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore(), astro: MemoryAstroPackStore = MemoryAstroPackStore()) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal)
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro)
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the medical pack is off until chosen (unlike the beauty and meme packs): an app that never touched any switch builds with mask 29, the pack's file
@@ -1244,6 +1388,32 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(typed(), "公證", "on: the bundled boost row puts 公證 first")
         shell.setLegalPack(false)
         XCTAssertEqual(typed(), "公正", "off again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2: the astro pack is off until chosen, leaves the unset preference untouched, and reads astro-boost.tsv only while on.
+    func testAstroPackIsOffUntilChosenAndLoadsItsBoostTableOnlyWhenOn() throws {
+        try TestData.addBundledPack(to: resources, itPack: false, beautyPack: false, memePack: false, astroPack: true)
+        let astro = MemoryAstroPackStore()
+        let defaultShell = packShell(acg: MemoryAcgPackStore(), it: MemoryItPackStore(), beauty: MemoryBeautyPackStore(), meme: MemoryMemePackStore(), astro: astro)
+        XCTAssertNotNil(defaultShell.engine)
+        XCTAssertFalse(defaultShell.astroPackOn)
+        XCTAssertEqual(defaultShell.packMask, 29, "ACG, IT, meme and beauty; no astro bit")
+        XCTAssertEqual(defaultShell.loadedPackMask & CoreEngine.packAstro, 0)
+        XCTAssertNil(astro.astroPack, "never written by reading it")
+
+        let shell = packShell(acg: MemoryAcgPackStore(false), it: MemoryItPackStore(false), astro: astro)
+        let typed = { () -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.astroBoostKeys)
+            return c.client.marked
+        }
+        XCTAssertEqual(typed(), "風水換", "off: the boost table is not read")
+        shell.setAstroPack(true)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packAstro, CoreEngine.packAstro)
+        XCTAssertEqual(typed(), "風水渙", "on: the bundled boost row puts 風水渙 first")
+        shell.setAstroPack(false)
+        XCTAssertEqual(typed(), "風水換", "off again")
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the switch writes the preference, the mask and the typed result follow, and a new shell built on the same store (a restart) starts with it.

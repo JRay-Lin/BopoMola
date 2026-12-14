@@ -76,13 +76,15 @@ for lp in "zh-Hant|$NAME_ZH" "en|$NAME_EN"; do
   done
 done
 for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx predidx-core.sjpi bigram.sjli demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv chewing-symbols.dat models.tsv shanjie.tiff \
-         packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/medical-add.tsv packs/medical-boost.tsv packs/medical-protect.tsv packs/medical-sources.tsv packs/medical.json packs/legal-add.tsv packs/legal-boost.tsv packs/legal-protect.tsv packs/legal-sources.tsv packs/legal.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
+         packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/medical-add.tsv packs/medical-boost.tsv packs/medical-protect.tsv packs/medical-sources.tsv packs/medical.json packs/legal-add.tsv packs/legal-boost.tsv packs/legal-protect.tsv packs/legal-sources.tsv packs/legal.json packs/astro-add.tsv packs/astro-boost.tsv packs/astro-protect.tsv packs/astro-sources.tsv packs/astro.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
          LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/ESDB-Copyright.txt LICENSES/Linguist-MIT.txt LICENSES/Homebrew-BSD-2-Clause.txt LICENSES/GoogleBooksNgram-CC-BY-3.0.txt LICENSES/Sparkle-MIT.txt LICENSES/colloquial-attribution.tsv LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt LICENSES/libchewing-data-CC-BY-4.0.txt; do
   [ -s "$R/$f" ] || fail "Resources/$f is missing or empty"
 done
 # The models: the bundled models.tsv is the list (docs/spec/models.md §1.3), checked both ways against the files.
 "$(dirname "$0")/check-models.sh" bundle "$R" "$ROOT" || exit 1
 cmp -s "$R/models.tsv" "$(dirname "$0")/../data/models.tsv" || fail "Resources/models.tsv differs from data/models.tsv"
+(cd "$R" && shasum -a 256 -c "$ROOT/data/opencc/SHA256SUMS") || fail "the bundled OpenCC tables are missing or do not match data/opencc/SHA256SUMS"
+cmp -s "$R/LICENSES/OpenCC-Apache-2.0.txt" "$ROOT/LICENSES/OpenCC-Apache-2.0.txt" || fail "Resources/LICENSES/OpenCC-Apache-2.0.txt differs from LICENSES/OpenCC-Apache-2.0.txt"
 # lexicon-core.sjlx is optional for the core too (without it the engine builds the lexicon from the texts, and nothing says so; docs/spec/lexicon-binary.md
 # §7): rebuilt here from the repository's texts by the same evaluation CLI in a fresh folder, it must equal the bundle's byte for byte. data/lexicon holds
 # digits.tsv, so the rebuilt file carries the digit table: a bundle whose file was built before its digits.tsv was in place (no table in it) differs here.
@@ -176,6 +178,23 @@ for name, meta in files.items():
         sys.exit(name + " does not match legal.json")
 PY
 grep -q '^packs/legal-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/legal-add.tsv paragraph"
+# The astrology and divination pack (docs/spec/lexicon-and-packs.md §4.4, §12): the same checks as the legal pack.
+python3 - "$R/packs" <<'PY' || fail "packs/astro.json does not match the astro pack files"
+import hashlib, json, os, sys
+d = sys.argv[1]
+files = json.load(open(os.path.join(d, "astro.json"), encoding="utf-8"))["files"]
+for required in ("astro-add.tsv", "astro-boost.tsv", "astro-protect.tsv"):
+    if required not in files:
+        sys.exit(required + " is not in astro.json")
+for name, meta in files.items():
+    path = os.path.join(d, name)
+    if not os.path.isfile(path):
+        sys.exit(name + " is listed in astro.json but not bundled")
+    data = open(path, "rb").read()
+    if hashlib.sha256(data).hexdigest() != meta["sha256"] or len(data) != meta["bytes"]:
+        sys.exit(name + " does not match astro.json")
+PY
+grep -q '^packs/astro-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/astro-add.tsv paragraph"
 grep -q 'packs/acg-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/acg-add.tsv"
 grep -q 'packs/it-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/it-add.tsv"
 grep -q '^packs/meme-add.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/meme-add.tsv paragraph"

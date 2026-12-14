@@ -49,9 +49,15 @@
  *    for both profiles; a missing one only turns that profile's trigram level off). Each profile scores with its own table
  *    and with kn.sjkn: the chat profile with the side file's beta, the formal profile with beta 0.75 (FORMAL_KN_BETA in
  *    core/src/lm.rs) whatever beta the file records. The prediction row and the digit scores use the profile's beta too and never a trigram table.
- *    The model file (.sjlm), classes.sjc, kn.sjkn (when present) and the trigram tables (trigram.sjt3, trigram-chat.sjt3) are all
- *    loaded as read-only memory maps (docs/spec/decoder.md §3.5): while an engine has them loaded they must not be truncated or
- *    rewritten in place (a truncated page is a SIGBUS); replace them by rename, as the install paths do.
+ *    The model file (.sjlm; both SJLM0001 and Dense SJLM0002 v2.0 are supported), its optional index (.sjli; applies only
+ *    to SJLM0001 and is ignored beside SJLM0002, which embeds its dense index tables on disk with zero heap index tables),
+ *    classes.sjc, kn.sjkn (when present), and the trigram tables
+ *    (trigram.sjt3, trigram-chat.sjt3) are validated through a temporary read-only mapping (`TempMapped`), then unmapped and
+ *    read on demand via `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5): these model and index
+ *    files must not be overwritten or truncated in place while any `ShanjieShared` handle or engine using them is alive
+ *    (runtime unexpected EOF fails closed). On Unix, replace them atomically by rename (as the install paths do); on Windows,
+ *    `BlockFile` holds `FILE_SHARE_READ` handles without `FILE_SHARE_DELETE`, so release all engines and `ShanjieShared`
+ *    handles (e.g. stop the host, as the Windows installer does) before replacing the files.
  *  - data_dir must hold names-add.tsv (the always-on common proper nouns, docs/spec/lexicon-and-packs.md §1.1, §3) next to overlay-add.tsv and
  *    sandhi-add.tsv: shanjie_engine_new / _new_packs read it into the lexicon and shanjie_engine_load_lm reads it again to cap
  *    its words like overlay-add.tsv's; missing or unreadable, either call fails with 3.
@@ -64,9 +70,10 @@
  *    term), it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
  *  - data_dir may hold predidx-core.sjpi (the prediction index's always-on lexicon part precompiled,
  *    docs/spec/prediction-index-binary.md): when it is not there, shanjie_engine_load_lm builds that part as before; when it is
- *    there, shanjie_engine_load_lm maps it read-only, and any failed check, a binding that differs (lexicon-core.sjlx, the model
+ *    there, shanjie_engine_load_lm validates it via a temporary mapping (`TempMapped`), then unmaps it and reads it on demand
+ *    through `BlockFile` + the shared 4 KiB `BlockCache`. Any failed check, a binding that differs (lexicon-core.sjlx, the model
  *    or the cap), or an always-on lexicon that was not mapped from lexicon-core.sjlx fails with 3 (never a build instead).
- *    The mapping rules are the ones of lexicon-core.sjlx above. No function or parameter changes.
+ *    The no-truncate/no-rewrite-in-place caller contract is the same as lexicon-core.sjlx above. No function or parameter changes.
  *  - data_dir must hold variant-order.tsv (docs/spec/decoder.md §2.3): `reading TAB less-typed spelling TAB more-typed spelling TAB source` rows that keep the
  *    less-typed spelling's lexicon score below the more-typed one's (the candidate window and the decoder both follow; in the window a less-typed spelling
  *    the user taught keeps its learned place). shanjie_engine_new / _new_packs read it into the lexicon: missing, unreadable, malformed, or a row naming a
@@ -103,11 +110,16 @@ extern "C" {
 #endif
 
 typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
-// kind: 1 CHAR, 2 SPACE, 3 ENTER, 4 BACKSPACE, 5 DELETE, 6 ESC, 7 LEFT, 8 RIGHT, 9 UP, 10 DOWN, 11 HOME, 12 END, 13 TAB, 14 PAGE_UP, 15 PAGE_DOWN
+// kind: 1 CHAR, 2 SPACE, 3 ENTER, 4 BACKSPACE, 5 DELETE, 6 ESC, 7 LEFT, 8 RIGHT, 9 UP, 10 DOWN, 11 HOME, 12 END, 13 TAB, 14 PAGE_UP, 15 PAGE_DOWN, 16 KEYPAD
 // PAGE_UP / PAGE_DOWN (docs/spec/macos-shell.md §8.6.2): the shell sends them only while the last output had
 //   candidate_vertical 1 and no modifier is held. They move the vertical window by nine. With any other state of the
 //   engine (no vertical window open, or a modifier) they are not handled (handled 0), change nothing and commit nothing.
-// ch: Unicode scalar of the keycap without Shift when kind is CHAR; ignored for other kinds
+// KEYPAD (NUMPAD-1, docs/spec/keys-and-composition.md): right-hand numeric keypad character key (ch must be one of
+//   '0'-'9', '.', '+', '-', '*', '/', '='; any other ch returns SHANJIE_ERR_INVALID = 2 and sets *out = NULL).
+//   Empty composition passes through (handled 0); open candidate window / entered prediction row / symbol menu uses
+//   unmodified '1'-'9' to pick item 1-9; composing inserts literal ASCII inside the underline (Standard/ETen, or
+//   full-width under scheme 2 full_width) or commits best Chinese + char atomically (Flypy/Pinyin).
+// ch: Unicode scalar of the keycap without Shift when kind is CHAR, or one of '0'-'9' . + - * / = when kind is KEYPAD; ignored for other kinds
 // modifiers: bit0 SHIFT, bit1 CONTROL, bit2 OPTION, bit3 COMMAND, bit4 CAPSLOCK
 typedef struct {
   int32_t handled;            // 1 = engine handled it, do not forward; 0 = pass through (insert commit first, then let the key go)
@@ -136,9 +148,10 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 #define SHANJIE_PACK_BEAUTY 16u // bit4: the beauty and skincare pack, docs/spec/lexicon-and-packs.md §4.1, §8
 #define SHANJIE_PACK_MEDICAL 32u // bit5: the medical and drug-name pack, docs/spec/lexicon-and-packs.md §4.1
 #define SHANJIE_PACK_LEGAL 64u   // bit6: the law and regulation pack, docs/spec/lexicon-and-packs.md §4.1
+#define SHANJIE_PACK_ASTRO 128u  // bit7: the astrology and divination pack, docs/spec/lexicon-and-packs.md §4.1, §12
 // acg-pack (docs/spec/lexicon-and-packs.md §4.1, §4.2): word packs. packs is a bit mask (SHANJIE_PACK_ACG = ACG, packs_dir/acg-add.tsv;
-//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; SHANJIE_PACK_MEDICAL = medical, packs_dir/medical-add.tsv; SHANJIE_PACK_LEGAL = legal, packs_dir/legal-add.tsv; the files are read
-//   in that order (ACG, quotes, IT, meme, beauty, medical, legal), the bits combine; a pack's optional <pack>-protect.tsv is read with it, only when that pack's -add.tsv is there, docs/spec/lexicon-and-packs.md §2.12, and a broken one makes new_packs return 3);
+//   SHANJIE_PACK_QUOTES = classic quotes, packs_dir/quotes-add.tsv; SHANJIE_PACK_IT = IT+AI, packs_dir/it-add.tsv; SHANJIE_PACK_MEME = meme, packs_dir/meme-add.tsv; SHANJIE_PACK_BEAUTY = beauty, packs_dir/beauty-add.tsv; SHANJIE_PACK_MEDICAL = medical, packs_dir/medical-add.tsv; SHANJIE_PACK_LEGAL = legal, packs_dir/legal-add.tsv; SHANJIE_PACK_ASTRO = astrology and divination, packs_dir/astro-add.tsv; the files are read
+//   in that order (ACG, quotes, IT, meme, beauty, medical, legal, astro), the bits combine; a pack's optional <pack>-protect.tsv is read with it, only when that pack's -add.tsv is there, docs/spec/lexicon-and-packs.md §2.12, and a broken one makes new_packs return 3);
 //   the rows are a layer over the always-on lexicon (docs/spec/lexicon-and-packs.md §1.5), made when the engine is created, so the set
 //   is fixed for the engine's life: the shell turns a pack on or off by creating another engine (shanjie_engine_new_shared below builds
 //   one from the first one's loaded parts and its always-on lexicon: only the layer is built), like a layout
@@ -147,9 +160,9 @@ int32_t shanjie_engine_new(const char *data_dir, uint32_t layout, ShanjieEngine 
 //   A pack may also have a word-boost table, packs_dir/<pack>-boost.tsv (docs/spec/decoder.md §4.8, docs/spec/lexicon-and-packs.md §4.4): read
 //   at engine creation only when the pack is loaded (its bit in the mask and its -add.tsv present), merged with data_dir/word-boost.tsv; a missing table contributes nothing, a table
 //   that breaks a rule of word-boost.tsv (or is a pack table with a layer other than base, or repeats a (reading, word) of another table) is 3.
-//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
+//   2 for a bit outside the mask (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO) or a non-UTF-8 data_dir or packs_dir, 1 for a NULL packs_dir with a non-zero mask, 3 when a pack file exists but cannot
 //   be read or parsed. The anime pack's words keep the pack file's score (not capped) and are unknown to the LM when decoding (pack-oov);
-//   the quote pack's, the IT+AI pack's, the meme pack's, the beauty pack's, the medical pack's and the legal pack's words are capped at their corpus frequency like the overlay.
+//   the quote pack's, the IT+AI pack's, the meme pack's, the beauty pack's, the medical pack's, the legal pack's and the astrology pack's words are capped at their corpus frequency like the overlay.
 int32_t shanjie_engine_new_packs(const char *data_dir, uint32_t layout, const char *packs_dir, uint32_t packs, ShanjieEngine **out);
 void    shanjie_engine_free(ShanjieEngine *engine);
 int32_t shanjie_engine_key(ShanjieEngine *engine, ShanjieKey key, ShanjieOutput **out);
@@ -185,8 +198,9 @@ int32_t shanjie_engine_pick(ShanjieEngine *engine, uint32_t index, ShanjieOutput
 int32_t shanjie_engine_reset(ShanjieEngine *engine, uint32_t mode, ShanjieOutput **out); // mode 0 commit what is shown (unfinished zhuyin included, like ENTER; an open English run goes out in its writing, docs/spec/english-mixed.md §4.4, like ENTER too) then clear, 1 discard, 2 drop the unfinished syllable (every unfinished unit of the abbreviation composer, what ESC clears under rule 12) and then as mode 0 ("" when there was nothing else); any other value returns 2
 void    shanjie_output_free(ShanjieOutput *output);
 // S2c / TRIGRAM-SLIM-2A (docs/spec/c-abi.md, docs/spec/models.md §2.2, §3.4):
-//   load_lm maps and verifies the active profile's optional trigram table beside bigram.sjlm (chat: trigram-chat.sjt3,
-//   formal: trigram.sjt3) and defers the inactive profile's table until shanjie_engine_set_profile switches to it.
+//   load_lm validates the active profile's optional trigram table beside bigram.sjlm (chat: trigram-chat.sjt3,
+//   formal: trigram.sjt3) via TempMapped then reads it through BlockFile + BlockCache, and defers the inactive profile's table
+//   until shanjie_engine_set_profile switches to it.
 //   set_profile returns 0 with a snapshot (handled 1, commit ""), 1 NULL, 2 profile > 1 (state unchanged), 3 if lazy-loading
 //   the target profile's trigram table fails (*out is NULL; previous profile and composition stay intact without resetting the
 //   engine), or 4 internal (engine reset).
@@ -230,6 +244,13 @@ int32_t shanjie_engine_set_candidate_forward(ShanjieEngine *engine, uint32_t ena
 //   the same conditions (none with an English run, a digit-showing run or the ASCII state); Ctrl+\ stays key_scheme 0's rule 2.
 //   key_scheme 1 ignores it. Nothing shown changes, so apart from handled 1 and commit "" the snapshot equals the output before the call. Call it after every engine creation.
 int32_t shanjie_engine_set_ctrl_punct(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// space-behavior (docs/spec/keys-and-composition.md §4.1.4): set_space_behavior 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
+//   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. What a plain Space does on a
+//   composition with no unfinished syllable, window, entered row or digit run, in every key scheme, Zhuyin layouts only: 0 the rules as they are
+//   (15, 15m, 16a); 1 with the cursor at the end, commit what is shown (as Enter: no decode again) and a space, elsewhere a space unit; 2 a space
+//   unit at the cursor (key_scheme 1's rule 15m). An open English run ends and the space follows in the same press. The space is U+3000 in
+//   key_scheme 2's full-width state, else a half-width one. Nothing shown changes. Call it after every engine creation.
+int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavior, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // key-scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows): set_key_scheme 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. 0 is the key rules
 //   as they are (the macOS shell never calls this). 1 adds the Microsoft Zhuyin habits the Windows text service uses: Enter and Shift+Enter
@@ -343,8 +364,16 @@ int32_t shanjie_engine_set_abbreviation(ShanjieEngine *engine, uint32_t enabled,
 //   off, only remembers `on` without recomputing and returns the snapshot.
 int32_t shanjie_engine_set_candidate_length_cap(ShanjieEngine *engine, uint32_t on, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // set_english 0 or 1 (2 otherwise, state unchanged), default 0 at engine creation, like set_abbreviation in its codes and its
-//   snapshot (handled 1; commit "" except as noted for turning it off, below); 1 when engine or out is NULL. With 1, and only with the
-//   standard layout and the abbreviation composer off, the engine reverts to the raw keys the moment the
+//   snapshot (handled 1; commit "" except as noted for turning it off, below); 1 when engine or out is NULL.
+//   Under Flypy (layout = 2), 1 enables in-composition Shift+<letter> English runs (`en_run`, official writings from
+//   `data/english-extra.txt` / `data/lexicon/names-english.txt`, passive mixed-word and completion row on the open run
+//   with `Tab`/`Shift+Tab`/`Down` entry and `Space`/`Enter`/`1`-`9` selection, `<UPPER><flypy>` `Space` split such as
+//   `CPvi`+`Space`->`CP值`, and Backspace token reopening), `mixed-words.tsv` mixed-word decoding behind an English token
+//   (or tinyLM left context), direct lowercase `mixed-words.tsv` matching (`MixedTable::match_flypy_raw`, e.g. `cpvi`->`CP值`,
+//   `vegecpvi`->`這個CP值`), and raw-key English candidates on `FlySeg::Raw` / `english.tsv` / official-writing matches (plus
+//   LM-scored valid-pair English promotion when `set_english_auto` is 1, and trailing raw-English / mixed / completion suffix
+//   splitting after a decoded Chinese prefix) while leaving Zhuyin-only sub-features (reverts, digit layer, 4 English
+//   sub-toggles) inactive; turning it off settles any open English run and refreshes open Flypy candidates. Under Standard Zhuyin (layout = 0) with the abbreviation composer off, the engine reverts to the raw keys the moment the
 //   unfinished syllable cannot be what was meant (docs/spec/english-mixed.md §3): the unfinished Zhuyin goes and an English run (the
 //   run of docs/spec/english-mixed.md §4.1, underlined by the output's english_run_utf16_start / english_run_utf16_len)
 //   holds every key typed for that syllable, in the order typed and with the keys a later key replaced in its column (the key record,
@@ -505,7 +534,9 @@ int32_t shanjie_engine_set_digit_reorder_zhuyin_first(ShanjieEngine *engine, uin
 //   opens the run with the tone digit on it. Esc right after such a Space token (no key that changes the state in between) takes
 //   the token back and puts the syllable those keys are without this rule in its place, with the two English items at the end of its
 //   list; after any other key, Esc clears the composition as after any token. With 0 every key is the key of the engine without the
-//   comparison. A quality switch for measurements; the shell keeps the default.
+//   comparison. A quality switch for measurements; the shell keeps the default. Under Flypy (layout = 2) with set_english(1), a loaded
+//   model and english.tsv (`AutoTable`), 1 also enables LM-scored promotion of valid-pair English words (comparing `auto_table.lp_e`
+//   against the Chinese LM path when no single lexicon word covers the entire buffer, subject to the high-frequency Chinese floor).
 int32_t shanjie_engine_set_english_auto(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // set_ascii 0 or 1 (2 otherwise, state unchanged), default 0 at engine creation; the ASCII state of the shell's per-app Shift toggle
 //   (docs/spec/keys-and-composition.md §9). Returns a snapshot like set_english (handled 1; `commit` may be non-empty when reaching the
@@ -513,8 +544,11 @@ int32_t shanjie_engine_set_english_auto(ShanjieEngine *engine, uint32_t enabled,
 //   without choosing; the digit run ends as the digit layer's boundary rule does; with set_english 1 the unfinished syllable's key record (every key in the order typed)
 //   opens the English run, as Shift+letter does (`c` stays `c`), and with set_english 0 the unfinished syllable is dropped, as ESC drops it (there is
 //   no key record); with no syllable the run opens with the first character. The state is available with the standard layout and the abbreviation
-//   composer off, whatever set_english says (with set_english 0 nothing else of English mixing applies: no revert, no digit layer, no Shift+letter run,
-//   Backspace takes an English token whole and Space after one types no space). Where it is not available (the ETen layout, the abbreviation composer) 1 only records the
+//   composer off, or with Flypy (layout = 2, regardless of abbreviation or set_english; with Flypy it confirms decoded
+//   Chinese prefix and moves trailing raw keys into the verbatim ASCII run when set_english is 1 or drops them when 0,
+//   keeps verbatim casing and half-width symbols, and ends any open run as a token on 0). With standard layout and
+//   set_english 0 nothing else of English mixing applies: no revert, no digit layer, no Shift+letter run,
+//   Backspace takes an English token whole and Space after one types no space. Where it is not available (the ETen layout, the Pinyin layout, or the standard abbreviation composer) 1 only records the
 //   state: the composition is left untouched and the rules below do not apply (the shell sends the composition first, reset mode 2). From then
 //   on a CHAR key without modifier bits whose ch is 0x21-0x7E is handled right after rule 1 (Caps Lock / Option / Command / Control
 //   pass through; rule 1o does not apply in this state, the shell turns an Option key into the character without Option first), before the prediction row, the digit run, the English run and the window: a letter, digit or one of `,.;/-` goes
@@ -674,7 +708,8 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   freeing them; docs/spec/models.md §2.2). Nothing is written to disk; on Apple platforms the restored weights live in purgeable
 //   memory of the process (docs/spec/semantic-rerank.md §2.4).
 int32_t shanjie_engine_load_tinylm(ShanjieEngine *engine, const char *path);
-// load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), loaded as a read-only memory map
+// load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), validated through a temporary
+//   read-only mapping (`TempMapped`) then unmapped and read via `BlockFile` + the shared 4 KiB `BlockCache`
 //   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename).
 //   The engine takes the word sets of its k term
 //   from the lexicon it was created with (built from mcbpmf-data.txt, overlay-add.tsv and the pack rows it was created with; those files are not read
@@ -786,9 +821,10 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 
 // Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the
 //   always-on lexicon again.
-//   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, classes.sjc, kn.sjkn and the two trigram tables inside
-//   it are read-only memory maps), the small model (its .sjtl is a read-only memory map too: the same no-rewrite-in-place rule as
-//   load_tinylm), the colloquial table (its .sjlm file is a read-only memory map), the digit table,
+//   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
+//   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
+//   a persistent read-only memory map: the same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
+//   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,

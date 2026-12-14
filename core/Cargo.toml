@@ -15,6 +15,8 @@ tinylm-force-route-a = []
 phase-timing = []
 # Measurement probe for the prediction row (contract pred-latency): records every `recompute_pred` call on the engine. Off in every shipping build.
 pred-probe = []
+# Measurement probe for the block cache (RSS-BLOCK-CACHE-2): exposes purge/residency/stats. Off in every shipping build.
+block-cache-probe = []
 
 [[example]]
 name = "pred_probe"

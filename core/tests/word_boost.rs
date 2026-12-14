@@ -555,3 +555,18 @@ fn new_shared_merges_the_pack_tables_of_its_own_mask_only() {
     assert!(matches!(Engine::new_shared(&shared, Layout::Standard, Some((&pd.0, PACK_MEDICAL))), Err(EngineError::LoadFailed)));
     assert!(Engine::new_shared(&shared, Layout::Standard, Some((&pd.0, 0))).is_ok());
 }
+
+/// docs/spec/lexicon-and-packs.md §4.4, §12: `PACK_ASTRO` loads `astro-boost.tsv` when bit 7 is set and `astro-add.tsv` exists.
+#[test]
+fn the_astro_pack_boost_table_acts_only_with_pack_astro() {
+    let a_table = format!("{WORD}\t{READING}\tbase\tn\n");
+    let pd = packs_dir("astro-boost", &[("astro-add.tsv", ""), ("astro-boost.tsv", &a_table)]);
+    let d = dir_with("astro-wb", None);
+    let (_, on) = load_word_boosts(&d.0, Some((&pd.0, PACK_ASTRO)), true, None).unwrap();
+    let (_, off) = load_word_boosts(&d.0, Some((&pd.0, PACK_LEGAL)), true, None).unwrap();
+    assert!(on.is_some(), "astro-boost.tsv loads with PACK_ASTRO");
+    assert!(off.is_none(), "astro-boost.tsv is unread without PACK_ASTRO");
+    let mut e = engine_packs(&d.0, Some((&pd.0, PACK_ASTRO)));
+    assert!(e.word_boost_tag().contains(&format!("+pb:astro:{}", sha8_of(&a_table))));
+    assert_eq!(typed(&mut e, READING), WORD);
+}

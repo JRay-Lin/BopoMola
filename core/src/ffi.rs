@@ -88,10 +88,10 @@ pub struct ShanjiePredJob {
 /// calls may read it. No `Debug`: it holds the data folder's path, which no log may carry.
 pub struct ShanjieShared(Shared);
 
-// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: the only one beneath them is
-// `mmap::Mapped`'s (read-only maps of the n-gram model and its side files, the colloquial table and the .sjtl,
-// docs/spec/c-abi.md §5.4); the small model's purgeable slabs (Apple)
-// are Send and Sync from their `Mutex` of plain integers.
+// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: `mmap::Mapped`
+// (persistent read-only maps of `lexicon-core.sjlx` and `tinylm.sjtl`, docs/spec/c-abi.md §5.4) is the only `unsafe impl Send/Sync`
+// beneath them; the 7 block-cached model/index assets (`BlockFile` + `BlockCache`) are safe `Send + Sync` via `Arc<File>`, and the
+// small model's purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
@@ -141,7 +141,17 @@ unsafe fn clear_out<T>(out: *mut *mut T) -> bool {
 
 fn to_key(k: ShanjieKey) -> Option<Key> {
     let kind = KeyKind::from_code(k.kind)?;
-    let ch = if kind == KeyKind::Char { char::from_u32(k.ch)? } else { '\0' };
+    let ch = match kind {
+        KeyKind::Char => char::from_u32(k.ch)?,
+        KeyKind::Keypad => {
+            let c = char::from_u32(k.ch)?;
+            if !matches!(c, '0'..='9' | '.' | '+' | '-' | '*' | '/' | '=') {
+                return None;
+            }
+            c
+        }
+        _ => '\0',
+    };
     Some(Key { kind, ch, modifiers: k.modifiers })
 }
 
@@ -903,6 +913,39 @@ pub unsafe extern "C" fn shanjie_engine_set_ctrl_punct(
         match e.set_ctrl_punct(enabled == 1) {
             // SAFETY: `out` checked non-NULL above.
             Ok(o) => unsafe { emit(o, out) },
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
+/// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition, in every key scheme (default 0): 0 the rules as they are, 1 at the end
+/// commit the composition and a space, 2 a space unit at the cursor. Nothing shown changes; the snapshot equals the output before the call. Any value
+/// above 2 changes nothing and returns 2.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_space_behavior(
+    engine: *mut ShanjieEngine,
+    behavior: u32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.set_space_behavior(behavior) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(Some(o)) => unsafe { emit(o, out) },
+            Ok(None) => SHANJIE_ERR_INVALID,
             Err(_) => SHANJIE_ERR_INTERNAL,
         }
     });
@@ -2774,10 +2817,17 @@ mod tests {
         o = sentinel();
         assert!(unsafe { shanjie_engine_key(e, key(ESC, '\0'), ptr::null_mut()) } == 1, "key out NULL");
         assert!(unsafe { shanjie_engine_key(ptr::null_mut(), key(ESC, '\0'), &mut o) } == 1 && o.is_null(), "key engine NULL");
-        for (kind, ch) in [(0, 0x61), (16, 0x61), (CHAR, 0xD800), (CHAR, 0x110000)] {
+        for (kind, ch) in [(0, 0x61), (17, 0x61), (16, 0), (16, 0x61), (16, 0xD800), (16, 0x110000), (CHAR, 0xD800), (CHAR, 0x110000)] {
             o = sentinel();
             let k = ShanjieKey { kind, ch, modifiers: 0 };
             assert!(unsafe { shanjie_engine_key(e, k, &mut o) } == 2 && o.is_null(), "key invalid");
+        }
+        // Valid KEYPAD (kind 16) on empty composition passes through (rc 0, handled 0).
+        for c in ['0', '1', '9', '.', '+', '-', '*', '/', '='] {
+            o = sentinel();
+            let k = ShanjieKey { kind: 16, ch: c as u32, modifiers: 0 };
+            assert!(unsafe { shanjie_engine_key(e, k, &mut o) } == 0 && !o.is_null() && unsafe { (*o).handled == 0 }, "keypad empty passthrough");
+            unsafe { shanjie_output_free(o) };
         }
         // `ch` is ignored for non-CHAR kinds.
         assert!(send(e, ShanjieKey { kind: ESC, ch: 0xD800, modifiers: 0 }).0 == 0, "non-CHAR ch ignored");
@@ -3012,6 +3062,18 @@ mod tests {
             assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
             unsafe { shanjie_output_free(o) };
         }
+        // set_space_behavior: 0, 1 or 2, the same codes; its effect is core/tests/engine_space_behavior.rs's. Back to 0 before the checks below.
+        assert!(unsafe { shanjie_engine_set_space_behavior(e, 1, ptr::null_mut()) } == 1, "space: out NULL");
+        assert!(unsafe { shanjie_engine_set_space_behavior(ptr::null_mut(), 1, &mut o) } == 1 && o.is_null(), "space: engine NULL");
+        for v in [3, 256, u32::MAX] {
+            o = sentinel();
+            assert!(unsafe { shanjie_engine_set_space_behavior(e, v, &mut o) } == 2 && o.is_null(), "space: out of range");
+        }
+        for v in [1, 2, 0] {
+            assert!(unsafe { shanjie_engine_set_space_behavior(e, v, &mut o) } == 0 && !o.is_null(), "space: set");
+            assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
+            unsafe { shanjie_output_free(o) };
+        }
         // The failed calls changed nothing: the window still opens horizontal.
         for c in ['s', 'u', '3'] {
             send(e, key(CHAR, c));
@@ -3026,13 +3088,15 @@ mod tests {
         assert!(unsafe { (*o).handled == 1 && (*o).candidate_vertical == 0 } && snap.0.is_empty() && snap.1 == -1);
         unsafe { shanjie_output_free(o) };
 
-        // Kinds 14 / 15 are accepted (not code 2); 16 is not. With no vertical window they are not handled.
+        // Kinds 14 / 15 / 16 are accepted (not code 2); 17 is not. With no vertical window 14/15 are not handled.
         for kind in [PAGE_UP, PAGE_DOWN] {
             let r = vkey(e, key(kind, '\0'));
             assert!(r.0 == 0 && r.1 == 0, "no window: accepted, not handled");
         }
         o = sentinel();
-        assert!(unsafe { shanjie_engine_key(e, key(16, '\0'), &mut o) } == 2 && o.is_null(), "kind 16");
+        assert!(unsafe { shanjie_engine_key(e, key(17, '\0'), &mut o) } == 2 && o.is_null(), "kind 17");
+        o = sentinel();
+        assert!(unsafe { shanjie_engine_key(e, key(16, '\0'), &mut o) } == 2 && o.is_null(), "kind 16 invalid ch");
 
         // Vertical window: nine rows, columns 0, candidate_vertical 1; Down moves, Page Down turns by nine.
         let v = vkey(e, key(SPACE, '\0'));
@@ -4566,17 +4630,17 @@ mod tests {
         assert!(call(sh, 0, ptr::null(), 1) == (1, ptr::null_mut()), "packs_dir NULL with a mask");
         assert!(unsafe { shanjie_engine_new_shared(sh, 0, pk.as_ptr(), 1, ptr::null_mut()) } == 1, "out NULL");
         assert!(call(sh, 4, pk.as_ptr(), 1) == (2, ptr::null_mut()), "layout 4");
-        assert!(call(sh, 0, pk.as_ptr(), 128) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the legal pack's 64)");
-        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 128) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
+        assert!(call(sh, 0, pk.as_ptr(), 256) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the astro pack's 128)");
+        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 256) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
         let bad_utf8 = CString::new(vec![0xffu8, 0xfe]).unwrap();
         assert!(call(sh, 0, bad_utf8.as_ptr(), 1) == (2, ptr::null_mut()), "packs_dir not UTF-8");
         // Mask 0 ignores packs_dir, even NULL.
         let (rc, e0) = call(sh, 0, ptr::null(), 0);
         assert!(rc == 0 && !e0.is_null() && types_nihao(e0), "mask 0, no packs_dir");
         unsafe { shanjie_engine_free(e0) };
-        // The medical and legal bits (32, 64) are known: with no file of theirs in the packs folder the engine is built and types.
-        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64);
-        assert!(rc == 0 && types_nihao(e2), "the medical and legal bits are accepted");
+        // The medical, legal and astro bits (32, 64, 128) are known and accepted with the shipped packs folder.
+        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64 | 128);
+        assert!(rc == 0 && types_nihao(e2), "the medical, legal and astro bits are accepted");
         unsafe { shanjie_engine_free(e2) };
         // A pack file that exists but is broken is 3; a missing one contributes nothing.
         let bad_packs = std::env::temp_dir().join(format!("shanjie-ffi-share-{}-badpack", std::process::id()));
@@ -4902,5 +4966,178 @@ mod tests {
         assert!(out.contains("1 passed"), "child test actually ran");
         assert!(!out.contains("R2MARKER") && !err.contains("R2MARKER"), "R2MARKER leaked to stdout/stderr");
         assert!(!out.contains("shanjie-ffi-") && !err.contains("shanjie-ffi-"), "a path leaked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_block_file_returns_internal_without_leak() {
+        if !is_child("child_truncated_block_file_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-bc-secret-path", b"18 \xE5\x85\xAB -2\n");
+        // Write valid lexicon row using real Zhuyin (`ㄅㄚ` = keys `1`, `8`, `space`) and synthetic SJLM0001 + SJCL0001.
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+        let lm_path = dir.join("bigram.sjlm");
+        let cls_path = dir.join("classes.sjc");
+
+        // Build minimal valid SJLM0001 with vocab ["<s>", "</s>", "八", "怕"] (UTF-8 ascending: E5 85 AB < E6 80 95).
+        let mut model = Vec::new();
+        model.extend_from_slice(b"SJLM0001");
+        model.extend_from_slice(&4u32.to_le_bytes()); // V = 4
+        model.extend_from_slice(&20u64.to_le_bytes()); // N = 20
+        model.extend_from_slice(&1u64.to_le_bytes()); // eos_total = 1
+        model.extend_from_slice(&0.75f64.to_le_bytes()); // D = 0.75
+        for w in ["<s>", "</s>", "八", "怕"] {
+            model.extend_from_slice(&(w.len() as u16).to_le_bytes());
+            model.extend_from_slice(w.as_bytes());
+        }
+        for u in [0u64, 0, 10, 10] {
+            model.extend_from_slice(&u.to_le_bytes());
+        }
+        model.extend_from_slice(&0u32.to_le_bytes()); // C = 0
+        model.extend_from_slice(&0u32.to_le_bytes()); // off = [0]
+        model.extend_from_slice(&0u32.to_le_bytes()); // E = 0
+        std::fs::write(&lm_path, &model).unwrap();
+
+        let classes = crate::lm::test_classes(
+            &model,
+            1,
+            0.1,
+            &[0xFFFF, 0xFFFF, 0, 0],
+            &[1.0, 1.0, 0.5, 0.5],
+            &[0.25; 16],
+        );
+        std::fs::write(&cls_path, &classes).unwrap();
+
+        let e = new_engine(&dir, 0);
+        let c_lm = CString::new(lm_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e, c_lm.as_ptr()) }, SHANJIE_OK, "load_lm");
+
+        // Externally truncate bigram.sjlm and drop BlockCache so the next decode fails closed with a static panic.
+        std::fs::OpenOptions::new().write(true).open(&lm_path).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(CHAR, '1'), &mut o) }, SHANJIE_OK);
+        unsafe { shanjie_output_free(o) };
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(CHAR, '8'), &mut o) }, SHANJIE_OK);
+        unsafe { shanjie_output_free(o) };
+
+        let mut o = 1usize as *mut ShanjieOutput;
+        let rc = unsafe { shanjie_engine_key(e, key(SPACE, ' '), &mut o) };
+        assert_eq!(rc, SHANJIE_ERR_INTERNAL, "truncated BlockFile panic must map to SHANJIE_ERR_INTERNAL (4)");
+        assert!(o.is_null(), "output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_block_file_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_block_file_returns_internal_without_leak", false);
+        assert!(ok, "truncated BlockFile R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-bc-secret-path") && !err.contains("trunc-bc-secret-path"), "path leaked");
+        assert!(!out.contains("bigram.sjlm") && !err.contains("bigram.sjlm"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak() {
+        if !is_child("child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-v2-secret-path", b"18 \xE5\x85\xAB -2\n");
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+
+        // Build minimal valid SJLM0002 with vocab ["<s>", "</s>", "八", "怕"] and non-empty context <s> -> 八, 怕.
+        let v2_model = crate::lm::tests::lm_v2_bytes_full(
+            &["<s>", "</s>", "八", "怕"],
+            &[0, 0, 10, 10],
+            20,
+            1,
+            0.75,
+            &[(0, 10, &[(2, 4), (3, 3)])],
+        );
+        let classes = crate::lm::test_classes(
+            &v2_model,
+            1,
+            0.1,
+            &[0xFFFF, 0xFFFF, 0, 0],
+            &[1.0, 1.0, 0.5, 0.5],
+            &[0.25; 16],
+        );
+
+        let trigger_internal = |eng: *mut ShanjieEngine, label: &str| {
+            let mut hit_internal = false;
+            for k in [key(CHAR, '1'), key(CHAR, '8'), key(SPACE, ' ')] {
+                let mut o = 1usize as *mut ShanjieOutput;
+                let rc = unsafe { shanjie_engine_key(eng, k, &mut o) };
+                if rc == SHANJIE_ERR_INTERNAL {
+                    assert!(o.is_null(), "{label}: output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+                    hit_internal = true;
+                    break;
+                }
+                assert_eq!(rc, SHANJIE_OK, "{label}: unexpected rc {rc}");
+                unsafe { shanjie_output_free(o) };
+            }
+            assert!(hit_internal, "{label}: must return SHANJIE_ERR_INTERNAL (4)");
+        };
+
+        // Case 1: External truncation of SJLM0002.
+        let lm_path = dir.join("bigram.sjlm");
+        let cls_path = dir.join("classes.sjc");
+        std::fs::write(&lm_path, &v2_model).unwrap();
+        std::fs::write(&cls_path, &classes).unwrap();
+
+        let e = new_engine(&dir, 0);
+        let c_lm = CString::new(lm_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e, c_lm.as_ptr()) }, SHANJIE_OK, "load_lm v2");
+
+        std::fs::OpenOptions::new().write(true).open(&lm_path).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+        trigger_internal(e, "truncated V2");
+        unsafe { shanjie_engine_free(e) };
+
+        // Case 2: Mid-use in-place corruption of SJLM0002 (corrupt body bytes -> triggers SEC-SJLM2-02 io_panic()).
+        let lm_path2 = dir.join("bigram-corrupt.sjlm");
+        std::fs::write(&lm_path2, &v2_model).unwrap();
+        let e2 = new_engine(&dir, 0);
+        let c_lm2 = CString::new(lm_path2.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { shanjie_engine_load_lm(e2, c_lm2.as_ptr()) }, SHANJIE_OK, "load_lm v2 #2");
+
+        let mut bad = v2_model.clone();
+        for b in &mut bad[96..] {
+            *b = 0xFF;
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&lm_path2).unwrap();
+            f.write_all(&bad).unwrap();
+            f.sync_all().unwrap();
+        }
+        crate::block_cache::purge_all();
+        trigger_internal(e2, "corrupted V2");
+        unsafe { shanjie_engine_free(e2) };
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_and_corrupted_v2_block_file_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_and_corrupted_v2_block_file_returns_internal_without_leak", false);
+        assert!(ok, "V2 R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-v2-secret-path") && !err.contains("trunc-v2-secret-path"), "path leaked");
+        assert!(!out.contains("bigram.sjlm") && !err.contains("bigram.sjlm"), "filename leaked");
+        assert!(!out.contains("bigram-corrupt.sjlm") && !err.contains("bigram-corrupt.sjlm"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
+        assert!(!out.contains("怕") && !err.contains("怕"), "user content leaked");
     }
 }

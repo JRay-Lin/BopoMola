@@ -3,7 +3,7 @@
 # their `cargo test` commands from this script's output, so ci.yml names no test file.
 #
 #   scripts/ci-shard.sh <platform> <shard>          one line of `--test <name>` arguments for `cargo test -p core`
-#                                                   (nothing for macos `cli`, whose job runs `cargo test -p cli`)
+#                                                   (nothing for macos/pr `cli`, whose job runs `cargo test -p cli`)
 #   scripts/ci-shard.sh <platform> --names          the platform's shard names, one per line
 #   scripts/ci-shard.sh <platform> --check-matrix   the `shard:` matrix of the platform's job in ci.yml has exactly these names
 #
@@ -20,7 +20,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TABLE="$ROOT/scripts/ci-shards.tsv"
 WORKFLOW="$ROOT/.github/workflows/ci.yml"
-PLATFORMS="macos windows debug"
+PLATFORMS="macos pr windows debug"
 fail() { echo "error: ci-shard.sh: $*" >&2; exit 1; }
 argc=$#
 arg_plat="${1-}"
@@ -30,6 +30,7 @@ arg_what="${2-}"
 names_of() {
   case "$1" in
     macos) echo "cli share rest" ;;
+    pr) echo "cli share pack rest" ;;
     windows | debug) echo "1 2" ;;
     *) return 1 ;;
   esac
@@ -37,6 +38,7 @@ names_of() {
 job_of() {
   case "$1" in
     macos) echo core ;;
+    pr) echo core-pr ;;
     windows) echo windows-tests ;;
     debug) echo debug-tests ;;
   esac

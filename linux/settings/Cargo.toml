@@ -16,5 +16,6 @@ publish = false
 [dependencies]
 bopomola-settings-file = { path = "../settings-file" }
 shanjie-win-proto = { path = "../../windows/proto" }
+shanjie_core = { package = "core", path = "../../core" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_6"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_1"] }

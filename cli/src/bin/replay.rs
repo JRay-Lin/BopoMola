@@ -58,7 +58,7 @@
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
 use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
-use core::engine::{PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
+use core::engine::{PACK_ACG, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 use core::eval::sha256_hex;
 use core::learn_store::{Opened, FILE};
 use core::lm::Profile;
@@ -192,7 +192,8 @@ fn run() -> Result<(), String> {
                         "beauty" => Ok(PACK_BEAUTY),
                         "medical" => Ok(PACK_MEDICAL),
                         "legal" => Ok(PACK_LEGAL),
-                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal, or none"),
+                        "astro" => Ok(PACK_ASTRO),
+                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal, astro, or none"),
                     })
                     .try_fold(0, |m, b| b.map(|b| m | b))?
             }
@@ -267,14 +268,15 @@ fn run() -> Result<(), String> {
         co8.as_ref().map_or(String::new(), |h| format!(" colloquial.sjlm:{h}"))
     );
     let packs = format!(
-        "{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}",
         if packs_mask & PACK_ACG != 0 { "+acg" } else { "" },
         if packs_mask & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs_mask & PACK_IT != 0 { "+it" } else { "" },
         if packs_mask & PACK_MEME != 0 { "+meme" } else { "" },
         if packs_mask & PACK_BEAUTY != 0 { "+beauty" } else { "" },
         if packs_mask & PACK_MEDICAL != 0 { "+medical" } else { "" },
-        if packs_mask & PACK_LEGAL != 0 { "+legal" } else { "" }
+        if packs_mask & PACK_LEGAL != 0 { "+legal" } else { "" },
+        if packs_mask & PACK_ASTRO != 0 { "+astro" } else { "" }
     );
     if lexicon_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lexicon-bin: file not found".into());

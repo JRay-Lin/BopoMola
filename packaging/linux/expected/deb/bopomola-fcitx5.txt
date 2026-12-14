@@ -1,0 +1,18 @@
+# Every entry of bopomola-fcitx5_*.deb as `dpkg-deb -c` lists it (LINUX-C9a2 §3.3); " elf-so" marks ELF shared modules.
+./
+./usr/
+./usr/lib/
+./usr/lib/@MULTIARCH@/
+./usr/lib/@MULTIARCH@/fcitx5/
+./usr/lib/@MULTIARCH@/fcitx5/libbopomola.so elf-so
+./usr/share/
+./usr/share/doc/
+./usr/share/doc/bopomola-fcitx5/
+./usr/share/doc/bopomola-fcitx5/changelog.gz
+./usr/share/doc/bopomola-fcitx5/copyright
+./usr/share/doc/bopomola-fcitx5/vendored-crates.txt
+./usr/share/fcitx5/
+./usr/share/fcitx5/addon/
+./usr/share/fcitx5/addon/bopomola.conf
+./usr/share/fcitx5/inputmethod/
+./usr/share/fcitx5/inputmethod/bopomola.conf

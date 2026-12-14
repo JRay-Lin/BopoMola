@@ -66,6 +66,18 @@
 | `data/packs/legal-add.tsv`、`data/packs/legal-boost.tsv`、`data/packs/legal-sources.tsv`、`data/packs/legal.json` | 由 `tools/build_meme_pack.py --pack legal` 產生（`docs/spec/lexicon-and-packs.md` §10）：只收詞（字串）與讀音，不收定義、說明或內文。候選來源：法務部「中文法規_法律資料檔」與「中文法規_命令資料檔」裡現行法規的名稱與條文用語；中文維基法律相關分類的條目標題；台灣公開論壇（論壇 A）法律討論區挖出的字串；外部語言模型建議的字串。收錄依論壇 A 的用量，每個詞的來源代號在 `legal-sources.tsv`；`legal.json` 記版號、各來源與下載檔、計數檔的雜湊。原始下載不進 repo。隨 App 內附，設定裡可開關（預設關）；`legal-boost.tsv` 是開著時才讀的詞包加分表 | **CC BY-SA 4.0**；法務部的資料依政府資料開放授權條款第 1 版釋出（https://data.gov.tw/license ） | Wikipedia 貢獻者；法務部。標示寫進 App 的 `Resources/LICENSES/CC-BY-SA-4.0-attribution.txt` |
 | `data/packs/legal-protect.tsv` | 由 `tools/build_meme_pack.py --pack legal` 產生（`docs/spec/lexicon-and-packs.md` §2.12、§11）：詞包開著時才讀的重排保護表，格式同 `medical-protect.tsv`；法律詞包沒有手寫的指定詞，所以只有表頭、沒有列。隨 App 內附 | CC0 | — |
 | `data/packs/legal-collisions.tsv`、`data/packs/legal-readings.tsv`、`data/packs/legal-exclude.tsv` | 法律詞包的同音衝突處置、人工確認過的讀音（詞、讀音、依據）與分類及人工審後剔除的字串與剔除類別。建置輸入 | CC0 | — |
+| `data/packs/astro-add.tsv`、`data/packs/astro-boost.tsv`、`data/packs/astro-sources.tsv`、`data/packs/astro.json` | 由 `tools/build_meme_pack.py --pack astro` 產生（`docs/spec/lexicon-and-packs.md` §12）：只收詞（字串）與讀音，不收定義、說明或內文。候選來源：中文維基 2026-10-01 離線 SQL dump 的命理、星宿、易經、風水、占星與塔羅相關分類條目與重新導向標題；台灣公開論壇（論壇 A）命理與占星討論區挖出的字串；`astro-manual.tsv`。收錄依論壇 A 與維基的用量，每個詞的來源代號在 `astro-sources.tsv`；`astro.json` 記版號、各來源與計數檔的雜湊。原始快取不進 repo。目前由核心與 CLI 載入（預設關，App 與安裝檔打包於下一片接上）；`astro-boost.tsv` 是開著時才讀的詞包加分表 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
+| `data/packs/astro-protect.tsv` | 由 `tools/build_meme_pack.py --pack astro` 產生（`docs/spec/lexicon-and-packs.md` §2.12、§12）：詞包開著時才讀的重排保護表，涵蓋 `astro-manual.tsv` 指定詞與自動重排保護探測出的詞彙（共 207 列），只列詞、讀音與備註，不含定義與說明內文 | CC0 | — |
+| `data/packs/astro-manual.tsv`、`data/packs/astro-collisions.tsv`、`data/packs/astro-readings.tsv`、`data/packs/astro-exclude.tsv` | 命理與占星詞包的手寫詞表（詞、類別、備註、可選 `pin`/`cand` 標記）、同音衝突處置、雙盲與教育部辭典確認過的讀音（詞、讀音、依據）與分類審查剔除的字串及類別。建置輸入 | CC0 | — |
+
+## macOS 簡體中文輸出
+
+| 路徑 | 來源 | 授權 | 署名 |
+|---|---|---|---|
+| `data/opencc/TSPhrases.txt` | [OpenCC `ver.1.4.2` 詞組表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSPhrases.txt)，原樣內附於 macOS App 的 `Resources/` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
+| `data/opencc/TSCharacters.txt` | [OpenCC `ver.1.4.2` 單字表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSCharacters.txt)，原樣內附於 macOS App 的 `Resources/` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
+
+兩份表的 SHA-256 記在 `data/opencc/SHA256SUMS`。
 
 ## 模型檔（不在 git，GitHub Release 附件）
 
@@ -108,6 +120,7 @@
 | `eval/dev/beauty/words.txt` | 美妝詞包本身的檢查集：從 `beauty-add.tsv` 抽 60 個詞（固定種子 20261108），一列一詞、沒有前文，讀音取自建置用的讀音 | CC0 | — |
 | `eval/dev/medical/words.txt`、`words-all.txt`、`examples.txt`、`hospital-drugs.txt`、`tfda-drugs.txt` | 醫學詞包本身的檢查集：`words.txt` 從詞包依四類比例抽 60 個詞（固定種子 20261207），`words-all.txt` 是詞包全部的列的詞加加分表全部的詞，`examples.txt` 是五個指定詞，`hospital-drugs.txt` 是從收進的醫院藥名抽的 300 個（固定種子 20261207），`tfda-drugs.txt` 是從收進的食藥署許可證品名抽的 300 個（固定種子 20261209）；一列一詞、沒有前文，讀音取自建置用的讀音 | CC BY-SA 4.0，與 `medical-add.tsv` 相同 | Wikipedia 貢獻者；國家教育研究院；衛生福利部食品藥物管理署 |
 | `eval/dev/legal/words.txt`、`words-all.txt`、`examples.txt` | 法律詞包本身的檢查集：`words.txt` 從詞包依四類比例抽 60 個詞（固定種子 20261208），`words-all.txt` 是詞包全部的列的詞加加分表全部的詞，`examples.txt` 是照 `words.txt` 順序挑出的三個例子（出貨設定下不開詞包時錯、開了對）；一列一詞、沒有前文，讀音取自建置用的讀音 | CC BY-SA 4.0，與 `legal-add.tsv` 相同 | Wikipedia 貢獻者；法務部 |
+| `eval/dev/astro/words.txt`、`words-all.txt`、`examples.txt`、`sentences.txt` | 命理與占星詞包本身的檢查集：`words.txt` 依四類比例抽 60 個詞（固定種子 20261213），`words-all.txt` 是詞包全部的非候選詞列加加分表全部的詞，`examples.txt` 是五個指定代表詞（紫炁、羅喉、計都、軫宿、斗宿）；`sentences.txt` 是 18 句專案自寫的領域語境測試句（CC0），供會意重排自動保護探測與驗收使用 | `words.txt`、`words-all.txt`、`examples.txt` 為 CC BY-SA 4.0（與 `astro-add.tsv` 相同）；`sentences.txt` 為 CC0 | Wikipedia 貢獻者 |
 | `eval/dev/acg/*.txt` | Wikidata 的 zh-tw 標籤（作品名、角色、角色名片段，sitelink 數最多者），讀音由 `tools/readings.py` 產生 | CC0（Wikidata 的資料授權） | — |
 | `eval/dev/acg/recent.txt` | 2026 年作品與角色名 23 個的中文維基百科條目，逐一對照條目確認；讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
 | `eval/dev/acg/interpunct.txt` | 動漫詞包的檢查集：從含間隔號、角色列表條目整頁的角色名依作品分層抽 40 個（固定種子 20261010；`tools/readings.py` 標 CHECK、讀音有疑義的詞不抽），加 5 個指定詞共 45 列；名字取自中文維基百科的角色列表條目（revision 記在 `acg-sources.tsv`），讀音由 `tools/readings.py` 產生 | **CC BY-SA 4.0** | Wikipedia 貢獻者 |
@@ -124,7 +137,7 @@
 |---|---|---|---|
 | `packaging/AppIcon.icon/`（macOS App 與 macOS 安裝程式的圖示） | 本專案的設計；圖層 `glyph.svg` 的「解」是 Noto Serif CJK TC Black（Adobe／Google）的字形外框，由 `scripts/make-app-icon.swift` 轉成路徑；字型檔不進 repo、不隨 App 內附 | 圖示：Apache-2.0（和專案程式一致）；字型：SIL Open Font License 1.1。OFL FAQ 1.1 允許把字型用在 logo 與設計，1.13 寫明用字型做出的圖不受 OFL 約束（https://openfontlicense.org/ofl-faq/ ） | Noto Serif CJK TC（Adobe／Google） |
 | 執行期模型（S5 起） | Gemma 4 E2B 等；不隨安裝檔散布，第一次啟用時下載並顯示授權 | 各自授權（Gemma 4：Apache-2.0） | — |
-| `tools/vanguard_textmap.py` 產生的唯音辭典（`vchewing-dict-*`，`VanguardFactoryDict4Typing.txtMap`） | 由本專案的詞庫、詞包與模型轉成唯音（vChewing）讀的辭典（`docs/spec/vanguard-textmap.md`）：`mcbpmf-data.txt`、`sandhi-add.tsv`、疊加層、名單層、詞包（定版用 `acg`、`it`、`meme`、`beauty`），分數由 `bigram.sjlm`、`kn.sjkn` 算出，上面各列的授權與署名都帶進來。開 `--simplified` 時簡體字形由 OpenCC 的 `TSPhrases.txt`、`TSCharacters.txt`（Apache-2.0）轉出，表本身不在 repo 內、也不在輸出檔裡。不隨 App 內附 | 整份以 **CC BY-SA 4.0** 散布（內含 MIT、BSD、BSD-3-Clause 與政府資料開放授權條款第 1 版的成分，聲明照上面各列保留）；OpenCC 為 Apache-2.0 | 上面各列的署名，加 OpenCC contributors（`--simplified` 時） |
+| `tools/vanguard_textmap.py` 產生的唯音辭典（`vchewing-dict-*`，`VanguardFactoryDict4Typing.txtMap`） | 由本專案的詞庫、詞包與模型轉成唯音（vChewing）讀的辭典（`docs/spec/vanguard-textmap.md`）：`mcbpmf-data.txt`、`sandhi-add.tsv`、疊加層、名單層、詞包（定版用 `acg`、`it`、`meme`、`beauty`），分數由 `bigram.sjlm`、`kn.sjkn` 算出，上面各列的授權與署名都帶進來。開 `--simplified` 時簡體字形由工具另行指定版本的 OpenCC `TSPhrases.txt`、`TSCharacters.txt`（Apache-2.0）轉出，輸出檔只含轉換後的字形。唯音辭典不隨 App 內附 | 整份以 **CC BY-SA 4.0** 散布（內含 MIT、BSD、BSD-3-Clause 與政府資料開放授權條款第 1 版的成分，聲明照上面各列保留）；OpenCC 為 Apache-2.0 | 上面各列的署名，加 OpenCC contributors（`--simplified` 時） |
 
 ## Windows 安裝程式（MSI）
 
@@ -136,9 +149,9 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 | 根 | `LICENSE` | Apache-2.0 |
 | `data\` | `models.tsv` | Apache-2.0（模型檔案名稱、雜湊與版本編號對照表，同 macOS App） |
 | `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`english.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
-| `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json`、`medical-add.tsv`、`medical-boost.tsv`、`medical-protect.tsv`、`medical-sources.tsv`、`medical.json`、`legal-add.tsv`、`legal-boost.tsv`、`legal-protect.tsv`、`legal-sources.tsv`、`legal.json` | 各檔的列在「詞庫與詞包」 |
+| `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json`、`medical-add.tsv`、`medical-boost.tsv`、`medical-protect.tsv`、`medical-sources.tsv`、`medical.json`、`legal-add.tsv`、`legal-boost.tsv`、`legal-protect.tsv`、`legal-sources.tsv`、`legal.json`、`astro-add.tsv`、`astro-boost.tsv`、`astro-protect.tsv`、`astro-sources.tsv`、`astro.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」；`bigram.sjli` 是建置時由 `bigram.sjlm` 算出的詞表位移與前文退讓值（`docs/spec/models.md` §2.4），授權與署名同 `bigram.sjlm` |
 | `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`ESDB-Copyright.txt`、`Linguist-MIT.txt`、`Homebrew-BSD-2-Clause.txt`、`GoogleBooksNgram-CC-BY-3.0.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |
 
-- `LICENSES\CC-BY-SA-4.0-attribution.txt` 在建置時產生（`scripts/windows/build-msi.ps1`）：內容由 `scripts/cc-by-sa-4.0-attribution.txt.in` 產生（與 `scripts/attribution.sh` 讀同一份正本，取 `@name-suggestion-index-BSD-3-Clause.txt@` 之前，並在 name-suggestion-index 的聲明全文後保留 `@name-suggestion-index-BSD-3-Clause.txt@` 之後到 `chewing-symbols.dat:` 之前的段落），保留迷因詞包的三個檔名與 `packs/meme-add.tsv:` 署名段落、`packs/medical-add.tsv` 與 `packs/legal-add.tsv` 署名段落及 `english.tsv`（Windows 版也帶這張表），只排除 Windows 未帶的 `chewing-symbols.dat:` 段落，其餘的檔案清單與各來源的署名和 macOS App 相同；另加一段，點名靜態連結進 DLL 與 exe 的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0）。
-- 和 macOS App 的差別：七個詞包完整與 macOS App 相同；`english.tsv` 也帶（`windows/installer/shanjie.wxs` 的 `CLexEnglish`）；Windows 版不帶 `chewing-symbols.dat`，也沒有 Sparkle 的授權檔（Windows 版沒有 Sparkle）。
+- `LICENSES\CC-BY-SA-4.0-attribution.txt` 在建置時產生（`scripts/windows/build-msi.ps1`）：內容由 `scripts/cc-by-sa-4.0-attribution.txt.in` 產生（與 `scripts/attribution.sh` 讀同一份正本，取 `@name-suggestion-index-BSD-3-Clause.txt@` 之前，並在 name-suggestion-index 的聲明全文後保留 `@name-suggestion-index-BSD-3-Clause.txt@` 之後到 `chewing-symbols.dat:` 之前的段落），保留迷因詞包的三個檔名與 `packs/meme-add.tsv:` 署名段落、`packs/medical-add.tsv`、`packs/legal-add.tsv` 與 `packs/astro-add.tsv` 署名段落及 `english.tsv`（Windows 版也帶這張表），只排除 Windows 未帶的 `chewing-symbols.dat:` 段落，其餘的檔案清單與各來源的署名和 macOS App 相同；另加一段，點名靜態連結進 DLL 與 exe 的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0）。
+- 和 macOS App 的差別：八個詞包完整與 macOS App 相同；`english.tsv` 也帶（`windows/installer/shanjie.wxs` 的 `CLexEnglish`）；Windows 版不帶 `chewing-symbols.dat`，也沒有 Sparkle 的授權檔（Windows 版沒有 Sparkle）。

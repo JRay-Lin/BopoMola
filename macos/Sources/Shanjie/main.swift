@@ -70,6 +70,14 @@ final class DefaultsPredictionStore: PredictionStore {
     }
 }
 
+@MainActor
+final class DefaultsSimplifiedOutputStore: SimplifiedOutputStore {
+    var simplifiedOutput: Bool? {
+        get { UserDefaults.standard.object(forKey: "simplifiedOutput") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "simplifiedOutput") }
+    }
+}
+
 /// The diagnostic preferences of the prediction row's background mode (docs/spec/macos-shell.md §14.1, §14.4), not in the settings window; `defaults write` only.
 /// `predictionAsync`: absent means on, read when an engine is built. `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
 @MainActor
@@ -157,6 +165,11 @@ final class DefaultsHalfPunctStore: HalfPunctStore {
         get { UserDefaults.standard.object(forKey: "ctrlPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "ctrlPunct") }
     }
+    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
+    var spaceBehavior: String? {
+        get { UserDefaults.standard.string(forKey: "spaceBehavior") }
+        set { UserDefaults.standard.set(newValue, forKey: "spaceBehavior") }
+    }
     var halfPunct: Bool? {
         get { UserDefaults.standard.object(forKey: "halfPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "halfPunct") }
@@ -233,6 +246,15 @@ final class DefaultsLegalPackStore: LegalPackStore {
     var legalPack: Bool? {
         get { UserDefaults.standard.object(forKey: "legalPack") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "legalPack") }
+    }
+}
+
+/// The "命理與占星詞" switch (docs/spec/lexicon-and-packs.md §4.2), key `astroPack` in the same domain; absent means **off**.
+@MainActor
+final class DefaultsAstroPackStore: AstroPackStore {
+    var astroPack: Bool? {
+        get { UserDefaults.standard.object(forKey: "astroPack") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "astroPack") }
     }
 }
 
@@ -429,7 +451,7 @@ func runServer() -> Never {
         rerankStore: DefaultsRerankStore(), rerankRunner: QueueRerankRunner(),
         profileModeStore: DefaultsProfileModeStore(), appProfileStore: DefaultsAppProfileStore(), packBuilder: QueuePackBuilder(), fuzzyStore: DefaultsFuzzyStore(),
         // 可省略韻母 is offered (default off); the constant is in ShanjieKit so the tests can read the value the app passes.
-        showsAbbreviation: Shell.shipsAbbreviation, spacingStore: DefaultsSpacingStore(), itPackStore: DefaultsItPackStore(), beautyPackStore: DefaultsBeautyPackStore(), memePackStore: DefaultsMemePackStore(), medicalPackStore: DefaultsMedicalPackStore(), legalPackStore: DefaultsLegalPackStore(),
+        showsAbbreviation: Shell.shipsAbbreviation, spacingStore: DefaultsSpacingStore(), itPackStore: DefaultsItPackStore(), beautyPackStore: DefaultsBeautyPackStore(), memePackStore: DefaultsMemePackStore(), medicalPackStore: DefaultsMedicalPackStore(), legalPackStore: DefaultsLegalPackStore(), astroPackStore: DefaultsAstroPackStore(),
         shiftToggleStore: DefaultsShiftToggleStore(), shiftHint: ShiftHintAdapter(),
         englishNoticeStore: DefaultsEnglishNoticeStore(), englishNotice: EnglishNoticeAdapter(), diagLogStore: DefaultsDiagLogStore(),
         // docs/spec/macos-shell.md §13.1: the only place the real counter is passed; no permission needed.
@@ -437,7 +459,8 @@ func runServer() -> Never {
         halfPunctStore: DefaultsHalfPunctStore(),
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
-        shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) })
+        shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
+        simplifiedOutputStore: DefaultsSimplifiedOutputStore())
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

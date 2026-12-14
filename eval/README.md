@@ -24,6 +24,10 @@
 | `dev/legal/words.txt` | 60 | 讀音照建置用的讀音（`tools/readings.py`＋`data/packs/legal-readings.tsv`） | 法律與法規詞包（`docs/spec/lexicon-and-packs.md` §11）的檢查集：詞包列的詞與加分表的（詞, 讀音）依四類比例抽 60 個（固定種子 20261208），一列一詞、沒有前文。授權同 `legal-add.tsv`（CC BY-SA 4.0）。只用來回報，**不用來調任何參數**；`--dev N` 不會讀到 |
 | `dev/legal/words-all.txt` | 745 | 同 `words.txt` | 法律詞包全部的列的詞（671），再接加分表的（詞, 讀音）（74 列），建置輸出的同名檔；會意關時（只看 n-gram 第一名），開著詞包聊天與書面第一名正確各至少 95%（書面不算加分表的詞），不開時對的列開了不能變錯 |
 | `dev/legal/examples.txt` | 3 | 同 `words.txt` | 法律詞包的例子：照 `words.txt` 的順序，取前三個在出貨設定（聊天、標準強度）不開詞包時錯、開了對的詞；每個詞先一行註解寫不開與開時的第一名 |
+| `dev/astro/words.txt` | 60 | 讀音照建置用的讀音（`tools/readings.py`＋`data/packs/astro-readings.tsv`） | 命理與占星詞包（`docs/spec/lexicon-and-packs.md` §12）的檢查集：詞包列的詞與加分表的（詞, 讀音）依四類比例抽 60 個（固定種子 20261213），一列一詞、沒有前文。授權同 `astro-add.tsv`（CC BY-SA 4.0）。只用來回報，**不用來調任何參數**；`--dev N` 不會讀到 |
+| `dev/astro/words-all.txt` | 2068 | 同 `words.txt` | 命理與占星詞包全部的非候選詞列（2,014；不含 2 筆 `cand` 異體列），再接加分表的（詞, 讀音）（54 列），建置輸出的同名檔；會意關時（只看 n-gram），開著詞包 `add` 列聊天第一名正確 ≥ 95%（95.33%）、3 字以上聊天與書面皆 ≥ 99%（99.93%／99.65%）、聊天與書面 `oracle@64` = 100%，不開時對的列開了不能變錯 |
+| `dev/astro/examples.txt` | 5 | 同 `words.txt` | 命理與占星詞包五個代表指定詞（紫炁、羅喉、計都、軫宿、斗宿），出貨設定聊天 5/5 命中（書面 4/5 第一名、5/5 `oracle@64`；`紫炁` 屬 `overlay`＋加分表列，同醫學詞包行為） |
+| `dev/astro/sentences.txt` | 18 | 確認過（雙盲核＋教育部辭典） | 命理與占星領域語境測試句（CC0），涵蓋五個代表詞、八個會意易誤改旗艦詞與東西方／塔羅／現代占卜術語，供建置 `--protect-sentences` 探測與出貨設定驗證（保護詞與目標詞 0 件遭會意改壞） |
 | `dev/issue194/words.txt` | 107 | 讀音照 `data/lexicon/overlay-manual.tsv`、`slang-add.tsv`、`names-stores.tsv` 檔裡寫的 | 使用者投稿（issue #194）詞彙的檢查集：第 1 片收進來的每一對（詞, 讀音）一列，沒有前文；聊天、會意開時第一名正確率要 ≥ 85%。CC0 |
 | `dev/net-slang/words.txt` | 每個讀音一列 | 讀音同 `data/lexicon/slang-add.tsv` | 網路用語（`docs/spec/lexicon-and-packs.md` §2.10）的檢查集：每個讀音上排第一的收錄詞一列（同讀音排後面的寫法只當候選、不收），加 4 個已經打得對的對照（幹你娘、靠北、三小、北七）；一列一詞、沒有前文。授權同 `slang-add.tsv`（CC BY-SA 4.0）。只用來回報，**不用來調任何參數**；放在子資料夾，`--dev N` 不會讀到 |
 | `dev/net-slang/round2.txt` | 906 | 讀音同 `data/lexicon/slang-add.tsv` | 網路用語第二輪（`docs/spec/lexicon-and-packs.md` §2.10）的檢查集：每個讀音上排第一的第二輪新詞一列，沒有前文。授權同 `slang-add.tsv`（CC BY-SA 4.0）。只用來回報，**不用來調任何參數**；門檻不算會意重排 |
@@ -138,6 +142,8 @@
 | 2026-12-12 | shard-3 | 口語半邊 | 換份：shard-2 用滿 8 次，`next/shard-3/talk.txt` 移到 `holdout/talk.txt`，shard-2 移到 `holdout/retired/shard-2/`（`rows_sha256` `743d3687…`） | 0 |
 | 2026-12-12 | shard-3 | 口語半邊（`talk.txt`，聊天） | v1.2.0 發版（v1.1.0 對 v1.2.0，fresh verifier；131 → 131（0／0，p 1.0）；`rows_sha256` `743d3687…`） | 1 |
 | 2026-12-12 | `holdout-news-2` | 新聞半邊（書面） | v1.2.0 發版（v1.1.0 對 v1.2.0，fresh verifier；131 → 131（0／0，p 1.0）；`rows_sha256` `d0c0b82e…`） | 5 |
+| 2026-12-13 | shard-3 | 口語半邊（`talk.txt`，聊天） | v1.2.2 發版（v1.2.0 對 v1.2.2，fresh verifier；131 → 131（0／0，p 1.0）；`rows_sha256` `743d3687…`） | 2 |
+| 2026-12-13 | `holdout-news-2` | 新聞半邊（書面） | v1.2.2 發版（v1.2.0 對 v1.2.2，fresh verifier；131 → 131（0／0，p 1.0）；`rows_sha256` `d0c0b82e…`） | 6 |
 
 2026-10-29 換手：兩個半邊從此各算各的使用次數，上表原有的第 1–4 次是舊新聞半邊加口語半邊合併的 shard-1 用量，列保持原樣。**口語半邊**（shard-1 的 `talk.txt`）接著上表的 4 次往下數，滿 8 次或有決定因它而做就換成 `next/shard-2/talk.txt`；**新聞半邊**（`holdout-news-1.txt`）從 0 起算，同一條規則，滿了換成 `holdout-news-2.txt`。每個半邊各自適用上面的「換下一份」規則，不互相牽動。換份前後的數字不跨份比。之後每次使用在上表為兩個半邊各記一列（「半邊」欄寫口語或新聞）。2026-11-11 口語半邊用滿 8 次，換成 shard-2，從 0 起算；新聞半邊照舊是 `holdout-news-1.txt`（4 次）。shard-2 換上前有一列內容進過一個審查 agent 的 session（見下一段，沒有數字回來、不計使用），照規則照常換上。2026-12-01 新聞半邊 `holdout-news-1.txt` 在 v0.9.1 用滿 8 次後換成 `holdout-news-2.txt`，從 0 起算；口語半邊照舊是 shard-2。
 

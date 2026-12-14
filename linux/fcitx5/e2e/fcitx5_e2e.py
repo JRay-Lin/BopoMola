@@ -24,11 +24,15 @@ ENGINE = os.environ["ENGINE"]
 FCITX_PID = int(os.environ["FCITX_PID"])
 DATA = os.path.join(os.environ["XDG_DATA_HOME"], "bopomola")
 LEARN_FILE = os.path.join(DATA, "learning", "learning.tsv")
+SETTINGS_CONF = os.path.join(os.environ["XDG_CONFIG_HOME"], "bopomola", "settings.conf")
+FCITX_CONF = os.path.join(os.environ["XDG_CONFIG_HOME"], "fcitx5", "conf", "bopomola.conf")
 
 NAME = "org.fcitx.Fcitx5"
 IM_PATH = "/org/freedesktop/portal/inputmethod"
 IM_IFACE = "org.fcitx.Fcitx.InputMethod1"
 IC_IFACE = "org.fcitx.Fcitx.InputContext1"
+CTRL_PATH = "/controller"
+CTRL_IFACE = "org.fcitx.Fcitx.Controller1"
 
 # fcitx5 CapabilityFlag bits (fcitx-utils/capabilityflags.h).
 CAP_PREEDIT = 1 << 1
@@ -202,10 +206,122 @@ def alive():
         return not any(w in str(e) for w in ("Timeout", "NoReply", "ServiceUnknown", "NameHasNoOwner", "Disconnected"))
 
 
+def get_fcitx_config(uri):
+    res = call(CTRL_PATH, CTRL_IFACE, "GetConfig", GLib.Variant("(s)", (uri,)))
+    val, desc = res.unpack()
+    return val, desc
+
+
+def set_fcitx_config(uri, mapping):
+    body = GLib.Variant("a{sv}", {k: GLib.Variant("s", v) for k, v in mapping.items()})
+    call(CTRL_PATH, CTRL_IFACE, "SetConfig", GLib.Variant("(sv)", (uri, body)))
+
+
+def parse_conf(path):
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    except FileNotFoundError:
+        return None
+    return out
+
+
+def wait_conf(pred, limit=3.0):
+    deadline = time.time() + limit
+    last = None
+    while time.time() < deadline:
+        last = parse_conf(SETTINGS_CONF)
+        if last is not None and pred(last):
+            return True, last
+        time.sleep(0.05)
+    return False, last
+
+
+def config_checks():
+    """LINUX-W2-CLEAR-FCITX §4: verify dual-URI GetConfig/SetConfig (addon & inputmethod),
+    direct SetConfig before GetConfig, partial RawConfig preservation, 2->1->2 round-trip,
+    ExternalOption path, and absence of fcitx5/conf/bopomola.conf."""
+    uris = ["fcitx://config/addon/bopomola", "fcitx://config/inputmethod/bopomola"]
+
+    # 1. SetConfig BEFORE any GetConfig (partial RawConfig with only Prediction=False).
+    set_fcitx_config(uris[1], {"Prediction": "False"})
+    ok_disk, conf = wait_conf(lambda d: d.get("Prediction") == "0")
+    check("SetConfig before GetConfig (inputmethod URI) writes Prediction=0 to settings.conf",
+          ok_disk and "KeyScheme" not in (conf or {}), repr((ok_disk, conf)))
+
+    # Both URIs reflect the change and preserve defaults of untouched keys.
+    for uri in uris:
+        val, desc = get_fcitx_config(uri)
+        check(f"GetConfig ({uri}) returns expected quick settings and ExternalOption",
+              isinstance(val, dict)
+              and val.get("KeyScheme") == "Chewing"
+              and val.get("Prediction") == "False"
+              and val.get("Rerank") == "True"
+              and val.get("CandidateVertical") == "True"
+              and "/usr/libexec/bopomola/bopomola-settings" in repr(desc),
+              repr((val, "/usr/libexec/bopomola/bopomola-settings" in repr(desc))))
+
+    # 2. For BOTH URIs: partial RawConfig does not overwrite other keys, and SetConfig -> GetConfig -> SetConfig (2->1->2) round-trips.
+    for uri in uris:
+        set_fcitx_config(uri, {"Rerank": "False"})
+        ok_p, conf_p = wait_conf(lambda d: d.get("Rerank") == "0" and d.get("Prediction") == "0")
+        check(f"partial SetConfig ({uri}) updates Rerank=0 without overwriting Prediction=0",
+              ok_p, repr(conf_p))
+
+        # 2 -> 1
+        set_fcitx_config(uri, {"KeyScheme": "Microsoft"})
+        val1, _ = get_fcitx_config(uri)
+        ok_1, conf_1 = wait_conf(lambda d: d.get("KeyScheme") == "1")
+        check(f"SetConfig->GetConfig ({uri}) 2->1 updates KeyScheme=1",
+              val1.get("KeyScheme") == "Microsoft" and ok_1, repr((val1, conf_1)))
+
+        # 1 -> 2
+        set_fcitx_config(uri, {"KeyScheme": "Chewing"})
+        val2, _ = get_fcitx_config(uri)
+        ok_2, conf_2 = wait_conf(lambda d: d.get("KeyScheme") == "2")
+        check(f"SetConfig->GetConfig ({uri}) 1->2 restores KeyScheme=2",
+              val2.get("KeyScheme") == "Chewing" and ok_2, repr((val2, conf_2)))
+
+        # Restore Rerank=True and wait for it to reach disk before the external KeyScheme edit:
+        # because `KeyScheme=2` was already renamed to disk above, `Rerank=True` runs in a strictly
+        # subsequent batch on the single serial writer thread, proving the prior `KeyScheme=2` batch
+        # has finished `fsync(dir_fd)` and cleared `in_flight[0]` while `last_sent_.key_scheme` stays 2.
+        set_fcitx_config(uri, {"Rerank": "True"})
+        ok_rr, conf_rr = wait_conf(lambda d: d.get("Rerank") == "1" and d.get("KeyScheme") == "2")
+        check(f"barrier SetConfig ({uri}) restores Rerank=1 after KeyScheme=2", ok_rr, repr(conf_rr))
+
+        # External atomic edit to KeyScheme=1 while cached last_sent_ is 2 and in_flight[0] is None:
+        # partial SetConfig {KeyScheme: Chewing} must still refresh from disk and write KeyScheme=2.
+        with open(SETTINGS_CONF, "r", encoding="utf-8") as f:
+            cur_text = f.read()
+        ext_tmp = SETTINGS_CONF + ".ext"
+        with open(ext_tmp, "w", encoding="utf-8") as f:
+            f.write(cur_text.replace("KeyScheme=2", "KeyScheme=1"))
+        os.chmod(ext_tmp, 0o600)
+        os.replace(ext_tmp, SETTINGS_CONF)
+        set_fcitx_config(uri, {"KeyScheme": "Chewing"})
+        ok_ext, conf_ext = wait_conf(lambda d: d.get("KeyScheme") == "2")
+        check(f"partial SetConfig ({uri}) after external edit still writes KeyScheme=2",
+              ok_ext, repr(conf_ext))
+
+    # Restore Prediction=True so subsequent typing E2E runs with Linux defaults.
+    set_fcitx_config(uris[0], {"Prediction": "True"})
+    ok_rest, conf_rest = wait_conf(lambda d: d.get("Prediction") == "1" and d.get("Rerank") == "1" and d.get("KeyScheme") == "2")
+    check("config restored to Linux defaults before typing checks", ok_rest, repr(conf_rest))
+    check("fcitx5/conf/bopomola.conf does not exist", not os.path.exists(FCITX_CONF), FCITX_CONF)
+
+
 def main():
     if not wait_for_fcitx():
         print("FAIL fcitx5 never took its bus name")
         return 1
+    config_checks()
     c = Client("kate")
     check("no engine before the first key", engines() == [], repr(engines()))
     handled, took = c.press("h")
@@ -310,6 +426,7 @@ def main():
     c.press("Escape")
     check("engine resumed: typing comes back (after the 10 s breaker)", c.wait_ready(30))
     check("fcitx5 survived everything", os.path.exists(f"/proc/{FCITX_PID}") and alive())
+    check("fcitx5/conf/bopomola.conf still does not exist at end of E2E", not os.path.exists(FCITX_CONF), FCITX_CONF)
     for p in engines():
         os.kill(p, signal.SIGTERM)
     return 1 if failures else 0

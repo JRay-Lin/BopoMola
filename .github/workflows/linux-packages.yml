@@ -1,13 +1,13 @@
 name: Linux packages
 
-# LINUX-C9a (docs/spec/linux.md §9): bopomola-engine and bopomola-data as .deb and .rpm, built in each distribution's official container
-# (packaging/linux/distros.json: images pinned by multi-arch index digest, tag in the reference) on x86_64 and aarch64 runners, then
-# installed and tested in a clean container of the same distribution. Build only: the packages and SHA256SUMS are CI artifacts (14 days)
-# and are published nowhere; SHA256SUMS is a list, not an integrity guarantee (signing and attestation are LINUX-C9b, which publishes only
-# what a v* tag built, never a pull request's).
+# LINUX-C9a / LINUX-C9a2 (docs/spec/linux.md §9): bopomola-engine, bopomola-settings, bopomola-fcitx5 and bopomola-data as .deb and .rpm,
+# built in each distribution's official container (packaging/linux/distros.json: images pinned by multi-arch index digest, tag in the
+# reference) on x86_64 and aarch64 runners, then installed and tested in a clean container of the same distribution. Build only: the
+# packages and SHA256SUMS are CI artifacts (14 days) and are published nowhere; SHA256SUMS is a list, not an integrity guarantee
+# (signing and attestation are LINUX-C9b, which publishes only what a v* tag built, never a pull request's).
 #
 # Two phases per build (§2.2 item 2): phase 1 (network) installs the build dependencies, rustup-init (hash in packaging/linux/rustup-init.sha256)
-# with the toolchain ci.yml pins, and vendors the crates; the container is committed to a local image and phase 2 (dpkg-buildpackage or
+# with the toolchain ci.yml pins, and vendors both lockfiles; the container is committed to a local image and phase 2 (dpkg-buildpackage or
 # rpmbuild, the checks and the lint) runs from it with --network=none. A probe proves both (packaging/linux/build.sh probe).
 on:
   workflow_dispatch:
@@ -135,7 +135,7 @@ jobs:
         with:
           name: data-stage
           path: ${{ env.W }}/data-stage.tar
-          retention-days: 1
+          retention-days: 14
           if-no-files-found: error
 
   # The noarch data .rpm from the same tree (x86_64, Fedora 45), with the data-only spec; every Fedora install cell installs this one.
@@ -203,7 +203,7 @@ jobs:
     env:
       IMAGE: ${{ matrix.cell.image }}
       FMT: ${{ matrix.cell.fmt }}
-      # One .deb cell and one .rpm cell build twice, from another path and with umask 077, and compare the bytes (§2.2 item 8).
+      # One .deb cell and one .rpm cell build twice, from another path and with umask 077, and compare all three packages byte-for-byte.
       REPRO: ${{ matrix.cell.repro && matrix.arch == 'x86_64' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -227,22 +227,36 @@ jobs:
       - name: Cargo.lock unchanged, crates.io sources with checksums
         run: bash packaging/linux/build.sh host-lock "$W"
 
-      - name: Phase 2 (no network) - engine package, check, white-list self-test and lint
+      - name: Phase 2 (no network) - binary packages, check, white-list self-test and lint
         run: |
           mkdir -p "$W/out"
-          bash packaging/linux/build.sh expected "$FMT" bopomola-engine > "$W/expected-bopomola-engine.txt"
-          docker run --rm --network=none -v "$W:/w" -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c \
-            'B=/w/src/packaging/linux/build.sh; bash $B engine $FMT /build /w/out && P=$(ls /w/out/bopomola-engine*.$FMT) && bash $B check $FMT $P /w/expected-bopomola-engine.txt && bash $B self-test $FMT $P /w/expected-bopomola-engine.txt && bash $B lint $FMT $P'
+          for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+            bash packaging/linux/build.sh expected "$FMT" "$name" > "$W/expected-$name.txt"
+          done
+          docker run --rm --network=none -v "$W:/w" -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c '
+            set -euo pipefail
+            B=/w/src/packaging/linux/build.sh
+            bash "$B" engine "$FMT" /build /w/out
+            for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+              P="$(ls /w/out/"$name"[_-]*."$FMT")"
+              bash "$B" check "$FMT" "$P" "/w/expected-$name.txt"
+              bash "$B" self-test "$FMT" "$P" "/w/expected-$name.txt"
+              bash "$B" lint "$FMT" "$P"
+            done
+          '
 
-      - name: Second build from another path and umask; byte comparison
+      - name: Second build from another path and umask; byte comparison (all three packages)
         if: env.REPRO == 'true'
         run: |
           mkdir -p "$W/out-second"
           docker run --rm --network=none -v "$W:/w" -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c \
             'umask 077 && bash /w/src/packaging/linux/build.sh engine $FMT /var/tmp/second-build-root /w/out-second'
-          a="$(ls "$W"/out/bopomola-engine*."$FMT")"; b="$(ls "$W"/out-second/bopomola-engine*."$FMT")"
-          sha256sum "$a" "$b"
-          cmp "$a" "$b"
+          for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+            a="$(ls "$W"/out/"$name"[_-]*."$FMT")"
+            b="$(ls "$W"/out-second/"$name"[_-]*."$FMT")"
+            sha256sum "$a" "$b"
+            cmp "$a" "$b"
+          done
 
       - name: SHA256SUMS
         run: cd "$W/out" && sha256sum -- *."$FMT" > SHA256SUMS && cat SHA256SUMS
@@ -254,8 +268,8 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # §2.4: a clean container of the same distribution, no checkout inside (no data/): /t holds the two packages, the test scripts and the
-  # expected lists only.
+  # §2.4 / LINUX-C9a2 §3.4: a clean container of the same distribution, no checkout inside (no data/): /t holds the four packages,
+  # the test scripts and the expected lists only.
   install:
     needs: [matrix, data, data-rpm, engine]
     strategy:
@@ -292,9 +306,10 @@ jobs:
         run: |
           mkdir -p "$T"
           cp "$RUNNER_TEMP"/engine/*."$FMT" "$RUNNER_TEMP"/data/*."$FMT" "$T/"
-          cp packaging/linux/install-test.sh linux/engine/e2e/e2e-installed.sh linux/engine/e2e/ibus_e2e.py "$T/"
-          bash packaging/linux/build.sh expected "$FMT" bopomola-engine > "$T/expected-bopomola-engine.txt"
-          bash packaging/linux/build.sh expected "$FMT" bopomola-data > "$T/expected-bopomola-data.txt"
+          cp packaging/linux/install-test.sh linux/engine/e2e/e2e-installed.sh linux/engine/e2e/ibus_e2e.py linux/fcitx5/e2e/fcitx5-e2e-installed.sh "$T/"
+          for name in bopomola-engine bopomola-settings bopomola-fcitx5 bopomola-data; do
+            bash packaging/linux/build.sh expected "$FMT" "$name" > "$T/expected-$name.txt"
+          done
           ls -l "$T"
 
       - name: Install test

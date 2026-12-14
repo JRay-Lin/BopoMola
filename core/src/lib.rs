@@ -1,6 +1,23 @@
 //! S0 core: port of reference/proto/ime.py (lexicon, to_syllables, beam decode, learners).
 //! R2 (docs/spec/privacy.md): errors carry a kind and a length only, never input text.
 
+mod block_cache;
+#[cfg(feature = "block-cache-probe")]
+#[doc(hidden)]
+pub mod block_cache_probe {
+    pub fn purge_all() {
+        crate::block_cache::purge_all();
+    }
+    pub fn resident_bytes() -> usize {
+        crate::block_cache::resident_bytes()
+    }
+    pub fn cap_bytes() -> usize {
+        crate::block_cache::cap_bytes()
+    }
+    pub fn stats() -> (u64, u64) {
+        crate::block_cache::stats()
+    }
+}
 pub mod colloquial;
 pub mod digits;
 pub mod engine;

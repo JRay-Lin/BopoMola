@@ -24,8 +24,8 @@ use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
 use shanjie_win_proto::settings::{self, Settings};
 use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
-/// Full 7-pack mask (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL`).
-pub const PACK_ALL: u32 = 0x7F;
+/// Full 8-pack mask (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO`).
+pub const PACK_ALL: u32 = 0xFF;
 const _: () = assert!(
     PACK_ALL
         == settings::PACK_ACG
@@ -35,9 +35,10 @@ const _: () = assert!(
             | settings::PACK_BEAUTY
             | settings::PACK_MEDICAL
             | settings::PACK_LEGAL
+            | settings::PACK_ASTRO
 );
 
-/// Effective 7-pack mask from `Settings` (`0..=0x7F`, default `29` = ACG + IT + Meme + Beauty).
+/// Effective 8-pack mask from `Settings` (`0..=0xFF`, default `29` = ACG + IT + Meme + Beauty).
 pub fn active_packs_mask(settings: &Settings) -> u32 {
     settings.packs_mask() & PACK_ALL
 }
@@ -154,10 +155,10 @@ unsafe impl Send for EngineBox {}
 
 impl EngineBox {
     /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0..=3)
-    /// and loaded 7-pack mask (`0..=0x7F`).
+    /// and loaded 8-pack mask (`0..=0xFF`).
     ///
     /// # Safety
-    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0x7F`.
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0xFF`.
     pub unsafe fn from_raw_layout_packs(p: *mut ShanjieEngine, layout: u8, loaded_packs_mask: u8) -> Self {
         Self { ptr: p, layout: layout.min(3), loaded_packs_mask: loaded_packs_mask & shanjie_win_proto::LOADED_PACKS_MAX_MASK }
     }
@@ -190,6 +191,13 @@ impl EngineBox {
 
     pub fn loaded_packs_mask(&self) -> u8 {
         self.loaded_packs_mask
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_raw(mut self) -> *mut ShanjieEngine {
+        let p = self.ptr;
+        self.ptr = ptr::null_mut();
+        p
     }
 }
 
@@ -739,7 +747,7 @@ pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
     install_with_settings(e, &s);
 }
 
-/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0x7F`, `Layout`, or `chewing_lists`: the Windows
+/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0xFF`, `Layout`, or `chewing_lists`: the Windows
 /// punctuation table is installed only when the engine is built (`configure_engine_raw`), so a switch into or out of libchewing's
 /// lists takes a rebuild to match a fresh start; the registry clamps `KeyScheme` and `PunctLayout` to 1, so on Windows it never changes).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1085,7 +1093,7 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
 }
 
 /// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W6; WIN-W7 §1.1).
-/// Uses `settings.layout.min(3)` and full 7-pack mask (`active_packs_mask(settings) & 0x7F`), then applies all active settings
+/// Uses `settings.layout.min(3)` and full 8-pack mask (`active_packs_mask(settings) & 0xFF`), then applies all active settings
 /// and enables async prediction (`set_pred_async(1)`). Returns `None` on any failure without affecting the live engine.
 // The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
@@ -1333,7 +1341,7 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
 
 /// Loads the engine of `dir/data` using all active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
 /// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`,
-/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x7F`, `English`, `EnglishReversalGuard`,
+/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0xFF`, `English`, `EnglishReversalGuard`,
 /// `EnglishKeyOrder`, `EnglishOverwrite` [default 0]) with async prediction (`set_pred_async(1)`),
 /// vertical 3-column expand (`set_vertical_expand(1)`), `ascii = 0`, and `Learning = 0`.
 // The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
@@ -2258,7 +2266,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
 ///   `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
 /// - Owner (`g.owner == Some(me)`): enforces `set_learning_read(auth.read)` and
 ///   `set_learning(auth.write && g.ctx_allow_learning)` immediately before the core call under `SHARED`;
-///   when `effective_on && !(layout == 0 && !abbreviation)`, runs `shanjie_engine_reset(e, 2, ...)`
+///   when `effective_on && !((layout == 0 && !abbreviation) || layout == 2)`, runs `shanjie_engine_reset(e, 2, ...)`
 ///   to discard unfinished syllables and commit completed ones (empty `preedit`); otherwise runs
 ///   `shanjie_engine_set_ascii(e, effective_on, ...)`.
 /// - Drains BOTH `shanjie_engine_rerank_take` and `shanjie_engine_pred_take`.
@@ -2291,7 +2299,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     }
     // Taskbar left-click `OnClick` toggles Chinese/English freely via `T_SET_ASCII` (WIN-W12 §1.1).
     let effective_on = on;
-    let ascii_on = g.client_config.layout == 0 && !g.client_config.abbreviation;
+    let ascii_on = g.client_config.ascii_on();
     let mut o: *mut ShanjieOutput = ptr::null_mut();
     // SAFETY: `e` is the live `g.eng` under `SHARED`; `o` is freed by `copy_out`.
     let rc = unsafe {
@@ -2898,7 +2906,7 @@ mod tests {
 
         let prep_empty = |e| {
             // SAFETY: live engine owned by this test.
-            check(unsafe { reset(e) }, "Flypy reset succeeds");
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 0, o)) && reset(e) }, "Flypy reset succeeds");
         };
         let prep_initial = |e| {
             prep_empty(e);
@@ -2914,6 +2922,15 @@ mod tests {
             prep_comp(e);
             let o = send_key(e, kind(DOWN));
             check(o.candidate_selected == 1 && !o.candidates.is_empty(), "Flypy Down moves selection to 1");
+        };
+        let prep_en_run = |e| {
+            prep_empty(e);
+            let _ = send_key(e, shanjie_win_proto::Key { modifiers: 1, ..chr('c') });
+        };
+        let prep_ascii_comp = |e| {
+            prep_comp(e);
+            // SAFETY: live engine owned by this test.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 1, o)) }, "Flypy set_ascii(1) succeeds");
         };
 
         for s in configs {
@@ -2943,12 +2960,16 @@ mod tests {
             let enter_commit = send_key(e, kind(ENTER));
             check(enter_commit.handled && enter_commit.commit == "nihk" && enter_commit.preedit.is_empty(), "Flypy nihk + Enter commits raw nihk");
 
-            let states: [(&str, &dyn Fn(*mut ShanjieEngine), bool, bool); 4] = [
+            let mut states: Vec<(&str, &dyn Fn(*mut ShanjieEngine), bool, bool)> = vec![
                 ("empty", &prep_empty, false, false),
                 ("initial", &prep_initial, true, true),
                 ("composition", &prep_comp, true, true),
                 ("window_moved", &prep_moved, true, true),
+                ("ascii_comp", &prep_ascii_comp, true, false),
             ];
+            if s.english {
+                states.push(("en_run", &prep_en_run, true, false));
+            }
 
             for (name, prepare, composing, window) in states {
                 for &vk in &vks {

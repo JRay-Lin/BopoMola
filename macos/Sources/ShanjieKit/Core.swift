@@ -102,6 +102,7 @@ final class CoreEngine {
     static let packBeauty = UInt32(SHANJIE_PACK_BEAUTY)
     static let packMedical = UInt32(SHANJIE_PACK_MEDICAL)
     static let packLegal = UInt32(SHANJIE_PACK_LEGAL)
+    static let packAstro = UInt32(SHANJIE_PACK_ASTRO)
 
     /// The 27-bit half-width punctuation mask constants (`SHANJIE_HALF_PUNCT_*` in shanjie.h).
     static let halfPunctDefaultMask: UInt32 = UInt32(SHANJIE_HALF_PUNCT_DEFAULT_MASK)
@@ -371,6 +372,13 @@ final class CoreEngine {
     func setCtrlPunct(_ on: Bool) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return Self.take(shanjie_engine_set_ctrl_punct(handle, on ? 1 : 0, &out), out)
+    }
+
+    /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (the core's default is the rules as they are).
+    /// Sent to every engine `Shell.build()` makes and on every change.
+    func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult {
+        var out: UnsafeMutablePointer<ShanjieOutput>?
+        return Self.take(shanjie_engine_set_space_behavior(handle, b.code, &out), out)
     }
 
     func pick(_ index: UInt32) -> CoreResult {
