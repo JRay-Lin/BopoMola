@@ -1770,6 +1770,12 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         310,
         s.cjk_spacing,
         "CjkSpacing"));
+    root.Children().Append(MakeBoolToggleCard(
+        L"簡體中文輸出",
+        L"送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。",
+        334,
+        s.simplified_output,
+        "SimplifiedOutput"));
 
     // Section: 候選詞排序與語意
     root.Children().Append(MakeSectionHeader(L"候選詞排序與語意"));

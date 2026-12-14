@@ -3224,3 +3224,99 @@ fn host_left_context_space_behavior_1_trimming_and_key2_preservation() {
     finished(end_owner);
     s.end(&[end_owner]);
 }
+
+/// WIN-PARITY-2: OpenCC Simplified Chinese output converts `Out.commit` while keeping `preedit`,
+/// `candidates`, and UTF-16 spans Traditional, preserves active composition on mid-composition toggle,
+/// survives `install_rebuilt` + `promote_pending`, and resets cleanly to `false` on `Settings::default()`.
+#[test]
+fn simplified_output_wire_mid_composition_toggle_and_pending_promotion() {
+    use crate::testkit::{chr, DOWN, ESC};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    engine::init_data_dir(root);
+    engine::ensure_simplified_loaded();
+
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.simplified_output = false;
+    engine::apply_settings_in_place(&base);
+    check(!engine::simplified_output_enabled() && !engine::client_config().simplified_output, "baseline simplified_output is false");
+
+    let a = owner(440);
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // 螺旋手裡劍
+
+    // 1. Mid-composition toggle OFF -> ON preserves active preedit & candidate window without disturbing composition.
+    let composed = type_keys(a, ACG_KEYS);
+    check(composed.preedit == w("螺旋手裡劍") && composed.commit.is_empty(), "preedit is Traditional 螺旋手裡劍");
+    let opened = key(a, kind(DOWN));
+    check(opened.candidate_selected == 0 && opened.candidates.iter().any(|c| *c == w("劍") || *c == w("螺旋手裡劍")), "candidate window open in Traditional");
+
+    let gen_before = engine::config_gen();
+    let eng_before = probe::eng_gen();
+    let gen_after = engine::update_in_place_field(|st| st.simplified_output = true);
+    check(gen_after > gen_before && engine::simplified_output_enabled() && engine::client_config().simplified_output, "update_in_place_field enables simplified_output");
+    check(probe::eng_gen() == eng_before, "mid-composition toggle never rebuilds engine");
+    check(probe::owner() == Some(a) && probe::window(), "active composition and candidate window remain unbroken");
+
+    // Pick candidate 1 (or Enter) while candidate window was open -> commit is Simplified!
+    let _picked = key(a, chr('1'));
+    let committed_on = key(a, kind(ENTER));
+    check(committed_on.commit == w("螺旋手里剑") && committed_on.preedit.is_empty(), "commit converted to Simplified 螺旋手里剑");
+
+    // 2. While `simplified_output == true`, composition `preedit` and `candidates` still stay Traditional.
+    let mid_on = type_keys(a, ACG_KEYS);
+    check(mid_on.preedit == w("螺旋手裡劍") && mid_on.commit.is_empty(), "preedit stays Traditional while simplified_output=true");
+    let opened_on = key(a, kind(DOWN));
+    check(opened_on.candidate_selected == 0 && !opened_on.candidates.is_empty(), "candidates open while simplified_output=true");
+    for c in &opened_on.candidates {
+        check(*c != w("螺旋手里剑") && *c != w("剑"), "candidate strings stay Traditional");
+    }
+
+    // 3. Park a rebuilt engine (`pack_quotes = true`) behind active composition, toggle `simplified_output` OFF -> ON via apply_settings_in_place,
+    //    finish active composition, verify `promote_pending` preserves `simplified_output = true` and subsequent commit is Simplified.
+    let mut parked_cfg = base.clone();
+    parked_cfg.pack_quotes = true;
+    parked_cfg.simplified_output = false;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for pending_eng");
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng(), "rebuilt engine parked behind composition");
+
+    let mut re_on = parked_cfg.clone();
+    re_on.simplified_output = true;
+    engine::apply_settings_in_place(&re_on);
+    check(engine::client_config().simplified_output && engine::simplified_output_enabled(), "client_config updated while pending_eng parked");
+
+    let _ = key(a, kind(ESC));
+    engine::release(a);
+    check(!probe::has_pending_eng(), "pending_eng promoted on release");
+    check(engine::client_config().simplified_output && engine::simplified_output_enabled(), "promoted pending_eng preserves simplified_output=true");
+
+    let b = owner(441);
+    let _ = type_keys(b, ACG_KEYS);
+    let committed_promoted = key(b, kind(ENTER));
+    check(committed_promoted.commit == w("螺旋手里剑"), "promoted engine commits Simplified 螺旋手里剑");
+
+    // 4. HKCU deletion / fallback to `Settings::default()` resets `SIMPLIFIED_OUTPUT` to false.
+    engine::apply_settings_in_place(&Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    check(!engine::simplified_output_enabled() && !engine::client_config().simplified_output, "Settings::default() resets simplified_output to false");
+    let _ = type_keys(b, ACG_KEYS);
+    let committed_off = key(b, kind(ENTER));
+    check(committed_off.commit == w("螺旋手裡劍"), "commit returns to Traditional 螺旋手裡劍 after reset");
+    engine::release(b);
+
+    // Restore baseline with a clean rerank job.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    type_sentence(b);
+    finished(b);
+    s.end(&[b]);
+}

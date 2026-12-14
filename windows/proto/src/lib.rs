@@ -69,7 +69,10 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// 15 (WIN-PARITY-1): appends `ctrl_punct: bool` (offset 38) and `space_behavior: u8` (`0..=2`, offset 39) to the tail
 /// of `ClientConfig` (25 fields / 40 body bytes, preserving offsets 9, 26, 29 and `candidate_size` at 37). A PROTO 14 host
 /// answers a PROTO 15 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 15;
+/// 16 (WIN-PARITY-2): appends `simplified_output: bool` (offset 40) to the tail of `ClientConfig` (26 fields / 41 body bytes,
+/// preserving offsets 9, 26, 29, 37, 38, 39) and adds `MenuAction::ToggleSimplifiedOutput = 13` (`MenuAction::MAX = 13`).
+/// A PROTO 15 host answers a PROTO 16 `Hello` with `Refuse { 1 }`, and vice versa.
+pub const PROTO: u16 = 16;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -155,10 +158,11 @@ pub enum MenuAction {
     OpenUpdatePage = 10,
     SetLayoutFlypy = 11,
     SetLayoutPinyin = 12,
+    ToggleSimplifiedOutput = 13,
 }
 
 impl MenuAction {
-    pub const MAX: u8 = 12;
+    pub const MAX: u8 = 13;
 
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -175,6 +179,7 @@ impl MenuAction {
             10 => Some(Self::OpenUpdatePage),
             11 => Some(Self::SetLayoutFlypy),
             12 => Some(Self::SetLayoutPinyin),
+            13 => Some(Self::ToggleSimplifiedOutput),
             _ => None,
         }
     }
@@ -248,6 +253,8 @@ pub struct ClientConfig {
     pub ctrl_punct: bool,
     /// Zhuyin plain Space behavior (`0` open candidates / `1` commit at end + space / `2` insert space unit).
     pub space_behavior: u8,
+    /// Whether committed output is converted to Simplified Chinese via bundled OpenCC tables (default false).
+    pub simplified_output: bool,
 }
 
 impl ClientConfig {
@@ -424,6 +431,7 @@ impl Enc {
         self.u8(c.candidate_size);
         self.flag(c.ctrl_punct);
         self.u8(c.space_behavior);
+        self.flag(c.simplified_output);
     }
     /// `None` when the message would be longer than `MAX_LEN`.
     fn finish(mut self) -> Option<Vec<u8>> {
@@ -654,6 +662,7 @@ impl<'a> Dec<'a> {
         let candidate_size = self.u8().filter(|&v| v <= settings::CANDIDATE_SIZE_MAX)?;
         let ctrl_punct = self.flag()?;
         let space_behavior = self.u8().filter(|&v| v <= settings::SPACE_BEHAVIOR_MAX)?;
+        let simplified_output = self.flag()?;
         Some(ClientConfig {
             config_gen,
             key_scheme,
@@ -680,6 +689,7 @@ impl<'a> Dec<'a> {
             candidate_size,
             ctrl_punct,
             space_behavior,
+            simplified_output,
         })
     }
     fn out(&mut self) -> Option<Out> {
@@ -1001,6 +1011,7 @@ mod tests {
             candidate_size: 1,
             ctrl_punct: true,
             space_behavior: 1,
+            simplified_output: true,
         }
     }
 
@@ -1062,6 +1073,7 @@ mod tests {
             ClientMsg::MenuAction { action: MenuAction::SetLayoutStandard as u8 },
             ClientMsg::MenuAction { action: MenuAction::ToggleThisAppChat as u8 },
             ClientMsg::MenuAction { action: MenuAction::OpenUpdatePage as u8 },
+            ClientMsg::MenuAction { action: MenuAction::ToggleSimplifiedOutput as u8 },
             ClientMsg::SetApp { ctx: 9, app_id: w("org.telegram.desktop") },
             ClientMsg::SetApp { ctx: u64::MAX, app_id: vec![] },
         ]
@@ -1176,16 +1188,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_15_version_and_refuse_and_pushed() {
-        assert!(PROTO == 15);
+    fn proto_16_version_and_refuse_and_pushed() {
+        assert!(PROTO == 16);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 15, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 16, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 15 client reads older Refuse { 1 }.
-        for old_proto in 4u16..=14u16 {
+        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 16 client reads older Refuse { 1 }.
+        for old_proto in 4u16..=15u16 {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1279,20 +1291,24 @@ mod tests {
             let mut sz_cfg = base;
             sz_cfg.candidate_size = sz;
             let frame = encode_server(1, &ServerMsg::Config(sz_cfg)).unwrap();
-            assert_eq!(frame.len(), HEADER_LEN + 40, "ClientConfig body length in PROTO 15 is 40 bytes");
+            assert_eq!(frame.len(), HEADER_LEN + 41, "ClientConfig body length in PROTO 16 is 41 bytes");
             assert_eq!(frame[HEADER_LEN + 37], sz, "candidate_size stays at body offset 37");
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(sz_cfg))));
         }
         for cp in [false, true] {
             for sb in 0u8..=settings::SPACE_BEHAVIOR_MAX {
-                let mut c = base;
-                c.ctrl_punct = cp;
-                c.space_behavior = sb;
-                let frame = encode_server(1, &ServerMsg::Config(c)).unwrap();
-                assert_eq!(frame.len(), HEADER_LEN + 40, "ClientConfig body length in PROTO 15 is 40 bytes");
-                assert_eq!(frame[HEADER_LEN + 38], u8::from(cp), "ctrl_punct sits at body offset 38");
-                assert_eq!(frame[HEADER_LEN + 39], sb, "space_behavior sits at body offset 39");
-                assert!(decode_server(&frame) == Some((1, ServerMsg::Config(c))));
+                for so in [false, true] {
+                    let mut c = base;
+                    c.ctrl_punct = cp;
+                    c.space_behavior = sb;
+                    c.simplified_output = so;
+                    let frame = encode_server(1, &ServerMsg::Config(c)).unwrap();
+                    assert_eq!(frame.len(), HEADER_LEN + 41, "ClientConfig body length in PROTO 16 is 41 bytes");
+                    assert_eq!(frame[HEADER_LEN + 38], u8::from(cp), "ctrl_punct sits at body offset 38");
+                    assert_eq!(frame[HEADER_LEN + 39], sb, "space_behavior sits at body offset 39");
+                    assert_eq!(frame[HEADER_LEN + 40], u8::from(so), "simplified_output sits at body offset 40");
+                    assert!(decode_server(&frame) == Some((1, ServerMsg::Config(c))));
+                }
             }
         }
         // PROTO 13+ widens loaded_packs_mask to 8 bits (0x00..=0xFF).
@@ -1329,8 +1345,8 @@ mod tests {
             let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: c }).unwrap();
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
-        // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank, ctrl_punct).
-        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28, 38] {
+        // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank, ctrl_punct, simplified_output).
+        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28, 38, 40] {
             let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
             f[HEADER_LEN + offset] = 2;
             assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");
@@ -1511,15 +1527,15 @@ mod tests {
     }
 
     #[test]
-    fn proto_15_accepts_all_8_pack_bits_and_refuses_proto_14_hello() {
-        assert_eq!(PROTO, 15);
+    fn proto_16_accepts_all_8_pack_bits_and_refuses_proto_15_hello() {
+        assert_eq!(PROTO, 16);
         assert_eq!(LOADED_PACKS_MAX_MASK, 0xFF);
         let mut cfg = cfg();
         cfg.loaded_packs_mask = 0xFF;
         let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
         assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
         let mut old_hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
-        old_hello[4..6].copy_from_slice(&14u16.to_le_bytes());
+        old_hello[4..6].copy_from_slice(&15u16.to_le_bytes());
         assert!(matches!(HostSession::default().accept(&old_hello), Accept::VersionMismatch(1)));
     }
 

@@ -1060,7 +1060,13 @@ jobs:
                With = '/s &quot;[#FTipDll32]&quot;" Execute="deferred" Impersonate="no" Return="ignore" />' },
             @{ Name = 'register32-uses-system64'; Area = 'FAIL [CustomAction Register32]'; Marker = 'ExeCommand is "[System64Folder]regsvr32.exe"'
                Find = 'Id="Register32" Directory="InstallDir" ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot;'
-               With = 'Id="Register32" Directory="InstallDir" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot;' }
+               With = 'Id="Register32" Directory="InstallDir" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot;' },
+            @{ Name = 'opencc-hash-mismatch'; Area = 'FAIL [Files]'; Marker = 'data\opencc\TSPhrases.txt has SHA-256'
+               Find = '<File Id="FOpenccPhrases" Source="$(var.Repo)\data\opencc\TSPhrases.txt" KeyPath="yes" />'
+               With = '<File Id="FOpenccPhrases" Name="TSPhrases.txt" Source="$(var.Repo)\data\opencc\TSCharacters.txt" KeyPath="yes" />' },
+            @{ Name = 'missing-opencc-license'; Area = 'FAIL [Files]'; Marker = 'missing LICENSES\OpenCC-Apache-2.0.txt'
+               Find = '<Component Id="CLicOpencc" Directory="LicensesDir" Guid="*" Win64="yes"><File Id="FLicOpencc" Source="$(var.Repo)\LICENSES\OpenCC-Apache-2.0.txt" KeyPath="yes" /></Component>'
+               With = '' }
           )
           New-Item -ItemType Directory -Force build/msi/broken | Out-Null
           $ver = "0.0.$env:RUN"

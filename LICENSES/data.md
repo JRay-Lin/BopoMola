@@ -70,12 +70,12 @@
 | `data/packs/astro-protect.tsv` | 由 `tools/build_meme_pack.py --pack astro` 產生（`docs/spec/lexicon-and-packs.md` §2.12、§12）：詞包開著時才讀的重排保護表，涵蓋 `astro-manual.tsv` 指定詞與自動重排保護探測出的詞彙（共 207 列），只列詞、讀音與備註，不含定義與說明內文 | CC0 | — |
 | `data/packs/astro-manual.tsv`、`data/packs/astro-collisions.tsv`、`data/packs/astro-readings.tsv`、`data/packs/astro-exclude.tsv` | 命理與占星詞包的手寫詞表（詞、類別、備註、可選 `pin`/`cand` 標記）、同音衝突處置、雙盲與教育部辭典確認過的讀音（詞、讀音、依據）與分類審查剔除的字串及類別。建置輸入 | CC0 | — |
 
-## macOS 簡體中文輸出
+## 簡體中文輸出
 
 | 路徑 | 來源 | 授權 | 署名 |
 |---|---|---|---|
-| `data/opencc/TSPhrases.txt` | [OpenCC `ver.1.4.2` 詞組表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSPhrases.txt)，原樣內附於 macOS App 的 `Resources/` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
-| `data/opencc/TSCharacters.txt` | [OpenCC `ver.1.4.2` 單字表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSCharacters.txt)，原樣內附於 macOS App 的 `Resources/` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
+| `data/opencc/TSPhrases.txt` | [OpenCC `ver.1.4.2` 詞組表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSPhrases.txt)，原樣內附於 macOS App 的 `Resources/` 與 Windows MSI 的 `data\opencc\` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
+| `data/opencc/TSCharacters.txt` | [OpenCC `ver.1.4.2` 單字表](https://github.com/BYVoid/OpenCC/blob/ver.1.4.2/data/dictionary/TSCharacters.txt)，原樣內附於 macOS App 的 `Resources/` 與 Windows MSI 的 `data\opencc\` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`） | OpenCC contributors |
 
 兩份表的 SHA-256 記在 `data/opencc/SHA256SUMS`。
 
@@ -151,7 +151,8 @@ Windows 安裝程式裝在 `C:\Program Files\Shanjie\`。檔案本身和 macOS A
 | `data\lexicon\` | `mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`english.tsv`、`mixed-words.tsv` | 各檔的列在「詞庫與詞包」 |
 | `data\packs\` | `acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json`、`medical-add.tsv`、`medical-boost.tsv`、`medical-protect.tsv`、`medical-sources.tsv`、`medical.json`、`legal-add.tsv`、`legal-boost.tsv`、`legal-protect.tsv`、`legal-sources.tsv`、`legal.json`、`astro-add.tsv`、`astro-boost.tsv`、`astro-protect.tsv`、`astro-sources.tsv`、`astro.json` | 各檔的列在「詞庫與詞包」 |
 | `data\lm\` | `bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`tinylm.sjtl`、`colloquial.sjlm` | 各檔的列在「模型檔」；`bigram.sjli` 是建置時由 `bigram.sjlm` 算出的詞表位移與前文退讓值（`docs/spec/models.md` §2.4），授權與署名同 `bigram.sjlm` |
-| `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`ESDB-Copyright.txt`、`Linguist-MIT.txt`、`Homebrew-BSD-2-Clause.txt`、`GoogleBooksNgram-CC-BY-3.0.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |
+| `data\opencc\` | `TSCharacters.txt`、`TSPhrases.txt` | Apache-2.0（`LICENSES/OpenCC-Apache-2.0.txt`，見「簡體中文輸出」；雜湊記在 `data/opencc/SHA256SUMS`） |
+| `LICENSES\` | `McBopomofo-MIT.txt`、`data.md`（本檔，原樣）、`name-suggestion-index-BSD-3-Clause.txt`、`ESDB-Copyright.txt`、`Linguist-MIT.txt`、`Homebrew-BSD-2-Clause.txt`、`GoogleBooksNgram-CC-BY-3.0.txt`、`colloquial-attribution.tsv`、`MOE-dict-revised-terms.txt`、`MOE-dict-concised-terms.txt`、`CC-BY-SA-4.0-attribution.txt`、`OpenCC-Apache-2.0.txt` | 同 macOS App 的 `Resources/LICENSES/` 裡同名的檔 |
 
 - `LICENSES\CC-BY-SA-4.0-attribution.txt` 在建置時產生（`scripts/windows/build-msi.ps1`）：內容由 `scripts/cc-by-sa-4.0-attribution.txt.in` 產生（與 `scripts/attribution.sh` 讀同一份正本，取 `@name-suggestion-index-BSD-3-Clause.txt@` 之前，並在 name-suggestion-index 的聲明全文後保留 `@name-suggestion-index-BSD-3-Clause.txt@` 之後到 `chewing-symbols.dat:` 之前的段落），保留迷因詞包的三個檔名與 `packs/meme-add.tsv:` 署名段落、`packs/medical-add.tsv`、`packs/legal-add.tsv` 與 `packs/astro-add.tsv` 署名段落及 `english.tsv`（Windows 版也帶這張表），只排除 Windows 未帶的 `chewing-symbols.dat:` 段落，其餘的檔案清單與各來源的署名和 macOS App 相同；另加一段，點名靜態連結進 DLL 與 exe 的 Rust 套件（`windows`、`windows-core`、`windows-sys` 與它們用到的其他 `windows-*` 套件、標準函式庫，MIT 或 Apache-2.0）。
 - 和 macOS App 的差別：八個詞包完整與 macOS App 相同；`english.tsv` 也帶（`windows/installer/shanjie.wxs` 的 `CLexEnglish`）；Windows 版不帶 `chewing-symbols.dat`，也沒有 Sparkle 的授權檔（Windows 版沒有 Sparkle）。

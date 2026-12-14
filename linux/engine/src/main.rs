@@ -30,6 +30,10 @@ mod profile;
 mod rerank;
 #[cfg(unix)]
 #[allow(dead_code)]
+#[path = "../../../windows/host/src/simplified.rs"]
+mod simplified;
+#[cfg(unix)]
+#[allow(dead_code)]
 #[path = "../../../windows/host/src/startup.rs"]
 mod startup;
 #[cfg(unix)]

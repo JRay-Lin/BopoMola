@@ -108,6 +108,7 @@ pub enum MenuCmd {
     OpenClearLearning = 111,
     LayoutFlypy = 112,
     LayoutPinyin = 113,
+    ToggleSimplifiedOutput = 114,
 }
 
 impl MenuCmd {
@@ -130,6 +131,7 @@ impl MenuCmd {
             111 => Some(Self::OpenClearLearning),
             112 => Some(Self::LayoutFlypy),
             113 => Some(Self::LayoutPinyin),
+            114 => Some(Self::ToggleSimplifiedOutput),
             _ => None,
         }
     }
@@ -149,6 +151,7 @@ impl MenuCmd {
             Self::OpenUpdatePage => MenuAction::OpenUpdatePage,
             Self::OpenSettings => MenuAction::OpenSettings,
             Self::OpenClearLearning => MenuAction::OpenClearLearning,
+            Self::ToggleSimplifiedOutput => MenuAction::ToggleSimplifiedOutput,
         }
     }
 }
@@ -249,6 +252,14 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         id: MenuCmd::LayoutPinyin.id(),
         label: "漢語拼音".to_owned(),
         checked: cfg.layout == 3,
+        enabled: act,
+    });
+
+    // 3d. 簡體中文輸出
+    items.push(MenuEntry::Item {
+        id: MenuCmd::ToggleSimplifiedOutput.id(),
+        label: "簡體中文輸出".to_owned(),
+        checked: cfg.simplified_output,
         enabled: act,
     });
 
@@ -1707,6 +1718,7 @@ mod win_impl {
                 candidate_size: 0,
                 ctrl_punct: false,
                 space_behavior: 0,
+                simplified_output: true,
             };
             let entries = build_menu_spec(
                 &cfg,
@@ -1823,6 +1835,7 @@ mod tests {
             candidate_size: 0,
             ctrl_punct: false,
             space_behavior: 0,
+            simplified_output: false,
         }
     }
 
@@ -1854,11 +1867,12 @@ mod tests {
             (111, MenuCmd::OpenClearLearning),
             (112, MenuCmd::LayoutFlypy),
             (113, MenuCmd::LayoutPinyin),
+            (114, MenuCmd::ToggleSimplifiedOutput),
         ] {
             assert_eq!(MenuCmd::from_id(id), Some(expected));
             assert_eq!(expected.id(), id);
         }
-        for ignored in [0u32, 1, 100, 114, 201, 202, 203, 210, 214, 215, 216, 217, u32::MAX] {
+        for ignored in [0u32, 1, 100, 115, 201, 202, 203, 210, 214, 215, 216, 217, u32::MAX] {
             assert_eq!(MenuCmd::from_id(ignored), None, "id {ignored} must be ignored");
         }
     }
@@ -1891,6 +1905,7 @@ mod tests {
                 "倚天鍵盤",
                 "雙拼",
                 "漢語拼音",
+                "簡體中文輸出",
                 "避免把敏感字詞排在前面",
                 "即時預測",
                 "可省略韻母",
@@ -2092,5 +2107,32 @@ mod tests {
         let astro_entries = build_menu_spec(&cfg, default_inputs());
         assert!(astro_entries.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ID_HEADER_LOADED_PACKS)));
         assert!(astro_entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 217, label, checked: false, enabled: false } if label == "命理與占星詞")));
+    }
+
+    #[test]
+    fn simplified_output_menu_item_tracks_state_and_is_enabled_across_all_layouts() {
+        assert_eq!(MenuCmd::ToggleSimplifiedOutput.to_proto_action() as u8, MenuAction::ToggleSimplifiedOutput as u8);
+        for layout in 0u8..=3 {
+            for simplified in [false, true] {
+                let mut cfg = base_cfg();
+                cfg.layout = layout;
+                cfg.simplified_output = simplified;
+                let entries = build_menu_spec(&cfg, default_inputs());
+                let pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 114, label, checked, enabled: true } if label == "簡體中文輸出" && *checked == simplified))
+                    .expect("簡體中文輸出 item present and enabled");
+                let pinyin_pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 113, .. }))
+                    .expect("漢語拼音 present");
+                let demote_pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 103, .. }))
+                    .expect("避免把敏感字詞排在前面 present");
+                assert_eq!(pos, pinyin_pos + 1);
+                assert_eq!(demote_pos, pos + 1);
+            }
+        }
     }
 }
