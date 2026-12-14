@@ -2065,7 +2065,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     if predidx_bin.is_some() && lexicon_bin.is_none() {
         return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
     }
-    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin)] {
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin), ("--tinylm", &tinylm)] {
         if p.as_deref().is_some_and(|p| !p.is_file()) {
             return Err(format!("{flag}: file not found"));
         }
@@ -2085,9 +2085,6 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lmidx_bin(lmidx_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
-    if tinylm.as_deref().is_some_and(|p| !p.is_file()) {
-        return Err("--tinylm: file not found".into());
-    }
     let mut e = cli::replay::build_engine_packs(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
         Err(why) => format!("{err}: {}", fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
         Ok(_) => err,
@@ -2100,6 +2097,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
     let pred_tiny_async = tinylm.is_some();
     e.set_pred_async(pred_tiny_async);
+    e.set_pred_model(pred_tiny_async);
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
         e.reset(ResetMode::Discard);

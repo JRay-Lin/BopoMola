@@ -2519,8 +2519,10 @@ impl TinyLm {
     }
 
     /// docs/spec/prediction.md §3.3 step 8: the LLs of any number of candidates under one key, through the rerank jobs' shared-prefix path
-    /// (`rerank_ll_with` on the default backend). Unlike `rerank_ll` it does not require two candidates or cut to `TOPK`.
-    pub fn ll_shared(&self, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
+    /// (`rerank_ll_with` on the default backend). Unlike `rerank_ll` it does not require two candidates or cut to `TOPK`; like it, versions 1 to 4
+    /// read the key's `SENTINEL` as the empty k.
+    pub fn ll_shared(&self, cands: &[&str], key: &str) -> Result<Vec<f64>, TinyLmError> {
+        let k = if key == SENTINEL && self.left_len.is_none() { "" } else { key };
         self.rerank_ll_with(Backend::DEFAULT, cands, k)
     }
 
@@ -3990,6 +3992,7 @@ mod tests {
         assert_eq!(m.alpha_tau_delta(Profile::Chat), (0.7, 2.0, 0.0), "a version 1 file");
         assert_eq!(chosen, pick(&ng[..TOPK], &ll, 0.7, 2.0, 0.0));
         assert_eq!(m.rerank(&ng, &cands, SENTINEL, chat, &[], &Default::default()).unwrap().1.unwrap(), with(""), "SENTINEL is the empty k");
+        assert_eq!(m.ll_shared(&cands[..TOPK], SENTINEL).unwrap(), with(""), "ll_shared: SENTINEL is the empty k too");
         assert_eq!(m.rerank(&ng[..1], &cands[..1], key, chat, &[], &Default::default()).unwrap(), (0, None));
         // params the header check would refuse are refused here too, even when fewer than two candidates would run nothing
         for bad in [(f64::NAN, 2.0, 0.0), (f64::INFINITY, 2.0, 0.0), (0.7, f64::NAN, 0.0), (0.7, 2.0, -0.25), (0.7, 2.0, f64::NAN), (0.7, 2.0, MAX_DELTA + 1.0)] {

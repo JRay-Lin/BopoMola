@@ -1925,6 +1925,32 @@ pub unsafe extern "C" fn shanjie_engine_set_pred_async(engine: *mut ShanjieEngin
     rc
 }
 
+/// docs/spec/prediction.md §3.3 step 8: with `on` 1 a row planned for a job (`shanjie_engine_set_pred_async` 1) may be ordered by the small model inside
+/// `shanjie_pred_run`; 0 (the default) leaves it as step 7 made it. 2 for any other value, state unchanged. Read when a row is planned, so there is
+/// no output.
+///
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_pred_model(engine: *mut ShanjieEngine, on: u32) -> i32 {
+    let rc = guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        unsafe { &mut (*engine).0 }.set_pred_model(on == 1);
+        SHANJIE_OK
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
 /// # Safety
 /// `engine` is NULL or a live handle; `job` is NULL or valid for one pointer write.
 #[no_mangle]

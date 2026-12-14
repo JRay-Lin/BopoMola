@@ -767,6 +767,11 @@ fn pred_async_options_change_only_the_tag_and_need_pred() {
         assert!(!o.status.success(), "{args:?} must be refused");
         assert!(String::from_utf8_lossy(&o.stderr).contains("--pred-async"), "{args:?}: the error names the option");
     }
+    // `--pred-model` with `drop`: the jobs never run, so only the tag differs; without an async option it is refused.
+    let out = run(replay, &["--rows", rows, "--pred", "--pred-async-drop", "--pred-model"]);
+    assert_eq!(base.replace("+pred+noen", "+pred+async:drop+predmodel+noen"), out, "--pred-model with drop: only the tag differs");
+    let o = Command::new(replay).args(["--rows", rows, "--pred", "--pred-model"]).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--pred-model"), "--pred-model needs an async option");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

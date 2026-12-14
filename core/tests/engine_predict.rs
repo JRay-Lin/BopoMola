@@ -3500,12 +3500,13 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
 // ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
 
 /// The test engine with the shipped small model loaded, the semantic correction `rerank` (on in the App by default) and the background mode `async_on`
-/// (on in the macOS shell, §12.2).
+/// with the model's order (`set_pred_model`; both on in the macOS shell, §12.2).
 fn model_engine(rerank: bool, async_on: bool) -> Engine {
     let mut e = engine();
     e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
     e.set_rerank(rerank).unwrap();
     e.set_pred_async(async_on);
+    e.set_pred_model(async_on);
     e
 }
 
@@ -3527,6 +3528,14 @@ fn the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on(
     assert_eq!(row(&sync_on), plain, "the synchronous mode never runs the model on the row");
     let (mut e, o) = build_in(model_engine(false, true), "我想喝一杯", &[], "ㄋ");
     assert_eq!(row(&settle(&mut e, o)), plain, "correction off: the row of step 7");
+    let mut model_off = model_engine(true, true);
+    model_off.set_pred_model(false);
+    let (mut e, o) = build_in(model_off, "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "the background mode without set_pred_model (the Windows and Linux hosts): the row of step 7");
+    let mut demote_off = model_engine(true, true);
+    demote_off.set_demote(false).unwrap();
+    let (mut e, o) = build_in(demote_off, "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "set_demote(false) stops the rerank jobs, and the model's order with them: the row of step 7");
     let (mut e, o) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
     let on = row(&settle(&mut e, o));
     let sorted = |v: &[String]| {
@@ -3543,11 +3552,68 @@ fn the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on(
             assert!(at(drink) < at(other), "{drink} before {other}: {on:?}");
         }
     }
-    // A key that reads an owed row computes it itself (§12.4) in the same order as the applied job.
+    // A key that reads an owed row computes it itself (§12.4) on the thread that handles keys, so without the model: the row of step 7.
     let (mut e, _) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
     drop(e.take_pred_job());
+    let before = e.pred_catch_ups();
     let entered = e.key(kind(KeyKind::Tab)).unwrap();
-    assert_eq!(row(&entered), on, "the caught-up row is the applied job's row");
+    assert_eq!(e.pred_catch_ups(), before + 1, "premise: Tab computed the owed row itself");
+    assert_eq!(row(&entered), plain, "the caught-up row is step 7's: the model never runs on the key path");
+}
+
+/// §3.3 step 8 reads the left text the rerank jobs read (`left_full` for a model declaring a left length), not the 2 characters of `left`: the row is
+/// ordered by the model's log10 P per character under `key_for_len` of the whole left text.
+#[test]
+fn the_small_model_reads_the_whole_left_text() {
+    let left = "我想喝一杯";
+    let (_, plain) = build(left, &[], "ㄋ");
+    let plain = row(&plain);
+    let (mut e, o) = build_in(model_engine(true, true), left, &[], "ㄋ");
+    let on = row(&settle(&mut e, o));
+    let tl = core::tinylm::TinyLm::load(&root().join("data/lm/tinylm.sjtl")).unwrap();
+    assert!(tl.left_len().is_some(), "premise: the shipped model declares a left length");
+    let n = plain.iter().map(|w| w.chars().count()).max().unwrap();
+    let words: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let ll = tl.ll_shared(&words, &tl.key_for_len(left, n)).unwrap();
+    let mut want: Vec<(f64, &String)> = ll.iter().zip(&plain).map(|(v, w)| (v / w.chars().count() as f64, w)).collect();
+    want.sort_by(|a, b| b.0.total_cmp(&a.0));
+    assert_eq!(on, want.into_iter().map(|(_, w)| w.clone()).collect::<Vec<_>>());
+}
+
+/// docs/spec/english-mixed.md §7.6: the row behind a digit is the digit context's, which the model has no Han context for. The job leaves the row as
+/// step 7 made it (a digit-context query never runs the model, whatever the text before the start holds).
+#[test]
+fn the_small_model_leaves_the_row_behind_a_digit_alone() {
+    // English mixing on with the digit table: the digit keys open a digit run (as core/tests/engine_digits.rs types them).
+    let digits_on = |async_on: bool| {
+        let mut e = model_engine(true, async_on);
+        e.set_digit_table(Some(digit_table()));
+        e.set_english(true).unwrap();
+        e.set_left_context("下午");
+        e
+    };
+    let mut s = digits_on(false);
+    let so = s.key(digit(3)).unwrap();
+    assert!(row(&so).len() >= 2 && row(&so).contains(&"點".to_string()), "premise: the digit row: {:?}", row(&so));
+    let mut a = digits_on(true);
+    let o = a.key(digit(3)).unwrap();
+    let r = a.take_pred_job().expect("premise: a job is planned").run();
+    assert!(!r.model_scored(), "no model behind a digit");
+    let done = a.apply_pred_job(r).unwrap().expect("the job's row");
+    assert_eq!(row(&done), row(&so), "the row of step 7: {:?}", row(&o));
+}
+
+/// §12.3: a job the engine has planned a newer row since skips the model (its result would be dropped anyway).
+#[test]
+fn a_stale_job_skips_the_small_model() {
+    let mut e = model_engine(true, true);
+    e.set_left_context("我想喝一杯");
+    typ(&mut e, &[], "ㄋ");
+    let old = e.take_pred_job().expect("premise: a job");
+    typ(&mut e, &[], "ㄞ");
+    let new = e.take_pred_job().expect("premise: a newer job");
+    assert!(!old.run().model_scored(), "the stale job skips the model");
+    assert!(new.run().model_scored(), "the live job runs it");
 }
 
 #[test]

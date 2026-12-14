@@ -713,6 +713,7 @@ static int run_rerank(const char *dir, const char *lm, const char *missing) {
     CHECK(925, shanjie_engine_pred_apply(e, (ShanjiePredJob *)&dummy, 0) == 1);
     CHECK(926, shanjie_engine_set_pred_async(0, 1) == 1 && shanjie_engine_set_pred_async(e, 2) == 2 && shanjie_engine_set_pred_async(e, 0) == 0);
     CHECK(927, shanjie_engine_pred_pending(e, &pending) == 0 && pending == 0 && shanjie_engine_pred_pending(0, &pending) == 1 && shanjie_engine_pred_pending(e, 0) == 1);
+    CHECK(929, shanjie_engine_set_pred_model(0, 1) == 1 && shanjie_engine_set_pred_model(e, 2) == 2 && shanjie_engine_set_pred_model(e, 1) == 0 && shanjie_engine_set_pred_model(e, 0) == 0);
     CHECK(928, shanjie_engine_pred_catch_ups(e, &catch_ups) == 0 && catch_ups == 0 && shanjie_engine_pred_catch_ups(0, &catch_ups) == 1 && shanjie_engine_pred_catch_ups(e, 0) == 1);
     shanjie_pred_free(0);
   }

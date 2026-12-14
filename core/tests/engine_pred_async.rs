@@ -559,14 +559,6 @@ fn only_the_latest_job_takes_effect() {
 /// `old_row_empty`: the row of the n-gram path is empty, so the apply of the rerank leaves the row empty and plans nothing (the synchronous engine recomputes only
 /// a row that is showing). `new_row_shows`: a recompute on the new path (`set_prediction(true)` right after the apply, on both engines) shows a row, so a row
 /// that was planned from the new path (what an engine that treated its owed, empty row as "no row" might do) would differ from the synchronous engine's empty one.
-/// `row_of` with the items as a set: with a small model the background mode orders the row (docs/spec/prediction.md §3.3 step 8) and the synchronous
-/// mode does not, so here only which items show is compared; the order is checked in core/tests/engine_predict.rs.
-fn row_set(o: &Output) -> RowFields {
-    let mut r = row_of(o);
-    r.0.sort();
-    r
-}
-
 fn rerank_case(make: &dyn Fn(bool) -> Engine, syls: &[String], pending: &str, old_row_empty: bool, new_row_shows: bool) {
     let mut s = make(false);
     let mut typed = type_syls(&mut s, syls);
@@ -614,12 +606,12 @@ fn rerank_case(make: &dyn Fn(bool) -> Engine, syls: &[String], pending: &str, ol
             drop(a.take_pred_job());
         } else {
             let ao = settle_now(&mut a, ao);
-            assert!(row_set(&ao) == row_set(&so), "{order}: the row after the rerank is the synchronous engine's");
+            assert!(row_of(&ao) == row_of(&so), "{order}: the row after the rerank is the synchronous engine's");
         }
         let ap = a.set_prediction(true).unwrap();
-        assert!(fields(&ap) == fields(&sp) && row_set(&ap) == row_set(&sp), "{order}: a recompute on the new path");
+        assert!(fields(&ap) == fields(&sp) && row_of(&ap) == row_of(&sp), "{order}: a recompute on the new path");
         let t = a.key(k(KeyKind::Tab)).unwrap();
-        assert!(fields(&t) == fields(&tab_s) && row_set(&t) == row_set(&tab_s), "{order}: the next key that reads the row");
+        assert!(fields(&t) == fields(&tab_s) && row_of(&t) == row_of(&tab_s), "{order}: the next key that reads the row");
     }
 }
 

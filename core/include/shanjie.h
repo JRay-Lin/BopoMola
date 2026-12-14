@@ -746,6 +746,10 @@ typedef struct ShanjiePredJob ShanjiePredJob;
 //   it inside the call. 2 for any other value (state unchanged), 1 when engine is NULL. Changes nothing the row has now (no output): a row that is
 //   owed stays owed and a job already taken stays valid, whichever way the setting is turned.
 int32_t shanjie_engine_set_pred_async(ShanjieEngine *engine, uint32_t on);
+// set_pred_model: on 1 a row planned for a job (set_pred_async 1) may be ordered by the small model inside shanjie_pred_run (docs/spec/prediction.md
+//   §3.3 step 8); 0 (the default) leaves it as step 7 made it. 2 for any other value (state unchanged), 1 when engine is NULL. Read when a row is
+//   planned (no output).
+int32_t shanjie_engine_set_pred_model(ShanjieEngine *engine, uint32_t on);
 // pred_take: hands out the job of the last plan, once; 0 with *job NULL when there is none (nothing was planned, the row needed no query, the job
 //   was taken, or the row was cleared, computed or planned again since). 1 when engine or job is NULL (*job is set to NULL first whenever job is
 //   non-NULL); 4 internal (the engine is reset in discard mode, *job NULL). Every job handed out must be freed exactly once with shanjie_pred_free.
