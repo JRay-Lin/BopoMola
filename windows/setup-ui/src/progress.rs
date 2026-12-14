@@ -74,11 +74,15 @@ impl OperationKind {
 
     /// Finish-page body when the MSI returns `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`): a locked
     /// `shanjie-settings.exe` or an injected `shanjie_tip.dll` is only replaced after a reboot
-    /// (Issue #439).
+    /// (Issue #439). `Install` keeps its own wording and the keyboard-list guidance, because a
+    /// fresh install can also come back `3010` when a leftover file is still locked.
     pub const fn finish_body_reboot(self) -> &'static str {
         match self {
-            Self::Install | Self::Upgrade => {
-                "更新已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。\r\n\r\n請重新啟動電腦，完整套用這次更新；重新啟動後再開啟的程式就會使用新版。"
+            Self::Install => {
+                "安裝已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。\r\n\r\n請重新啟動電腦，完整套用這次安裝；重新啟動後再開啟的程式就會使用新版。\r\n\r\n如果輸入法清單裡沒有看到善解輸入法：到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」。"
+            }
+            Self::Upgrade => {
+                "更新已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。\r\n\r\n請重新啟動電腦，完整套用這次更新；重新啟動後再開啟的程式就會使用新版。\r\n\r\n如果輸入法清單裡沒有看到善解輸入法：到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」。"
             }
             Self::Repair => {
                 "修復已經完成，但有些正在被使用的檔案要等重新啟動電腦才會換成新版。請重新啟動電腦，完整套用這次修復。"
@@ -233,6 +237,16 @@ fn positive_ticks(v: i32) -> u64 {
 /// has to close. Matched case-insensitively on the basename.
 pub const OWN_PROCESS_NAMES: &[&str] = &["shanjie-settings.exe", "shanjie-host.exe", "shanjie-maintain.exe"];
 
+/// Case-insensitive basename test for our own executables. The MSI's built-in `FilesInUse`
+/// sometimes reports a bare process stem (`shanjie-settings`) instead of the image name, so the
+/// `.exe` suffix is optional on both sides (Issue #439 review).
+fn is_own_process_name(name_lower: &str) -> bool {
+    let stem = name_lower.strip_suffix(".exe").unwrap_or(name_lower);
+    OWN_PROCESS_NAMES
+        .iter()
+        .any(|n| n.strip_suffix(".exe").unwrap_or(n) == stem)
+}
+
 /// Filters `INSTALLMESSAGE_FILESINUSE` pairs `(proc_id_or_name, display_title)` to remove the
 /// current process itself and every other 善解 executable (WIN-W11 S6, Issue #439).
 ///
@@ -265,8 +279,8 @@ pub fn filter_files_in_use(
             || f2 == self_pid_str
             || (!self_exe_lower.is_empty() && (f1_base == self_exe_lower || f2_base == self_exe_lower))
             || (!self_window_title.is_empty() && (f1 == self_window_title || f2 == self_window_title))
-            || OWN_PROCESS_NAMES.contains(&f1_base.as_str())
-            || OWN_PROCESS_NAMES.contains(&f2_base.as_str())
+            || is_own_process_name(f1_base.as_str())
+            || is_own_process_name(f2_base.as_str())
             || own_pid_strs.iter().any(|p| p == f1 || p == f2)
         {
             continue;
@@ -744,6 +758,16 @@ mod tests {
             filter_files_in_use(&pid_only, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[1234]),
             vec!["未命名 - 記事本".to_owned()]
         );
+
+        // The built-in FilesInUse may report the bare process stem without `.exe`.
+        let stem_only = vec![
+            ("shanjie-settings".to_owned(), "善解輸入法設定".to_owned()),
+            ("8888".to_owned(), "未命名 - 記事本".to_owned()),
+        ];
+        assert_eq!(
+            filter_files_in_use(&stem_only, 4321, "shanjie-maintain.exe", "管理善解輸入法", &[]),
+            vec!["未命名 - 記事本".to_owned()]
+        );
     }
 
     #[test]
@@ -756,5 +780,18 @@ mod tests {
         ] {
             assert!(op.finish_body_reboot().contains("重新啟動"), "{op:?}");
         }
+    }
+
+    #[test]
+    fn finish_body_reboot_keeps_install_and_upgrade_distinct() {
+        let install = OperationKind::Install.finish_body_reboot();
+        let upgrade = OperationKind::Upgrade.finish_body_reboot();
+
+        assert!(install.contains("安裝已經完成"), "{install}");
+        assert!(!install.contains("更新"), "fresh install must not say 更新: {install}");
+        assert!(upgrade.contains("更新已經完成"), "{upgrade}");
+
+        // Both keep the keyboard-list guidance that the finish page's language button explains.
+        assert!(install.contains("新增鍵盤") && upgrade.contains("新增鍵盤"));
     }
 }

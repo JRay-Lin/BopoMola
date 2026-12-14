@@ -61,7 +61,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
     BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_MULTILINE,
     ES_READONLY, HICON, HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN, IDYES, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_ICONWARNING, MB_YESNO, MSG, SM_CXICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_DEFBUTTON3, MB_ICONWARNING, MB_YESNO,
+    MSG, SM_CXICON,
     SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY,
@@ -1584,7 +1585,15 @@ fn handle_files_in_use(hwnd: HWND) -> i32 {
     let msg_w = wide_nul(&msg);
     let cap_w = wide_nul("檔案正在使用中");
     // SAFETY: modal native MessageBoxW owned by the main window on the UI thread; no RefCell borrow held.
-    let ans = unsafe { MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), MB_CANCELTRYCONTINUE | MB_ICONWARNING) };
+    // MB_DEFBUTTON3 keeps the focus off 取消, matching the .msi path's Ignore-by-default behaviour (#439 review).
+    let ans = unsafe {
+        MessageBoxW(
+            hwnd,
+            msg_w.as_ptr(),
+            cap_w.as_ptr(),
+            MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_DEFBUTTON3,
+        )
+    };
     match ans {
         IDTRYAGAIN => IDRETRY,
         IDCONTINUE => IDIGNORE,

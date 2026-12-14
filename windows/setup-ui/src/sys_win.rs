@@ -64,7 +64,8 @@ pub fn own_process_pids(names: &[&str]) -> Vec<u32> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
     let mut pids = Vec::new();
-    // SAFETY: read-only ToolHelp snapshot; `snap` is closed exactly once on both return paths.
+    // SAFETY: read-only ToolHelp snapshot; the `INVALID_HANDLE_VALUE` path returns before any
+    // handle is owned, and the valid handle is closed exactly once before returning.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -80,7 +81,7 @@ pub fn own_process_pids(names: &[&str]) -> Vec<u32> {
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
             let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if names.iter().any(|n| n.eq_ignore_ascii_case(&exe)) {
+            if entry.th32ProcessID != 0 && names.iter().any(|n| n.eq_ignore_ascii_case(&exe)) {
                 pids.push(entry.th32ProcessID);
             }
             more = Process32NextW(snap, &mut entry);
