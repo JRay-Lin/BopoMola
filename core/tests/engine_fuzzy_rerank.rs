@@ -37,7 +37,7 @@ fn nbest(syls: &[&str], flags: u32) -> Vec<(String, bool, f64)> {
     decode_from_fuzzy_scored(&s.capped, &v, &s.lm, Profile::Chat, BEAM_S1, "<s>", true, flags, core::fuzzy::DELTA_SOUND, None, None)
         .unwrap()
         .into_iter()
-        .map(|(sc, ws)| (ws.iter().map(|w| w.0).collect(), ws.iter().any(|w| w.4), sc))
+        .map(|(sc, ws)| (ws.iter().map(|w| w.0.as_str()).collect(), ws.iter().any(|w| w.4), sc))
         .collect()
 }
 

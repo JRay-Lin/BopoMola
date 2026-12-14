@@ -165,6 +165,16 @@ impl PinyinState {
         self.prefix_cache = None;
     }
 
+    /// Release decode/prefix caches (freeing backing allocations) and optionally drop the
+    /// lazily-built `Frontend` when another layout is active (`SEC-3A-03`).
+    pub(super) fn trim_caches(&mut self, drop_front: bool) {
+        self.decode_cache = PatternDecodeCache::default();
+        self.prefix_cache = None;
+        if drop_front {
+            self.front = None;
+        }
+    }
+
     /// Rebuilds the displayed candidate list (`<= PINYIN_SENTENCES` sentences from `rerank_pool`,
     /// followed by non-duplicate prefix words from `prefix_words`).
     pub(super) fn rebuild_cands(&mut self) {

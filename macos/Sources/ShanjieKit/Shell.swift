@@ -1558,6 +1558,17 @@ public final class Shell {
         discardOrphan()
     }
 
+    /// Reclaim cached working memory and rebuildable caches under OS memory pressure
+    /// (`docs/spec/c-abi.md` §4.3, §5.4, `SEC-3A-07`). Non-destructive: preserves active
+    /// composition, user context, candidate/prediction windows, learner, and pending jobs.
+    public func trimMemory() {
+        guard let engine else { return }
+        let code = engine.trimMemory()
+        if code != 0 {
+            Log.shell.error("shanjie_engine_trim_memory failed, code \(code)")
+        }
+    }
+
     /// The clear with its confirmation window (docs/spec/learning.md §10), for the menu and the settings window.
     /// `done` runs after the answer, cleared or not.
     func confirmAndClear(done: (@MainActor () -> Void)? = nil) {

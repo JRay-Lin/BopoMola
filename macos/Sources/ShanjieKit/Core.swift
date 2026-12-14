@@ -379,6 +379,15 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_space_behavior(handle, b.code, &out), out)
     }
 
+    /// Reclaim cached working memory and rebuildable caches under memory pressure
+    /// (`docs/spec/c-abi.md` §4.3, §5.4, `SEC-3A-07`). Non-destructive: never disturbs
+    /// an active composition, left context, candidates, prediction row, learner, or pending jobs.
+    @MainActor
+    @discardableResult
+    func trimMemory() -> Int32 {
+        shanjie_engine_trim_memory(handle)
+    }
+
     func pick(_ index: UInt32) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return Self.take(shanjie_engine_pick(handle, index, &out), out)

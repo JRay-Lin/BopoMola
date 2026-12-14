@@ -88,10 +88,14 @@ pub struct ShanjiePredJob {
 /// calls may read it. No `Debug`: it holds the data folder's path, which no log may carry.
 pub struct ShanjieShared(Shared);
 
-// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: `mmap::Mapped`
-// (persistent read-only maps of `lexicon-core.sjlx` and `tinylm.sjtl`, docs/spec/c-abi.md §5.4) is the only `unsafe impl Send/Sync`
-// beneath them; the 7 block-cached model/index assets (`BlockFile` + `BlockCache`) are safe `Send + Sync` via `Arc<File>`, and the
-// small model's purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
+// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from an `unsafe impl` on
+// `ShanjieShared` or `Engine`. Beneath `ShanjieShared`, `core/src/mmap.rs` holds two `unsafe impl Send + Sync`
+// primitives: `mmap::Mapped` (cross-platform: Unix `mmap` and Windows `MapViewOfFile`, persistent read-only map of
+// `tinylm.sjtl`, docs/spec/c-abi.md §5.4) and `mmap::AnonBuf<T>` (Unix-only `#[cfg(unix)]` exclusively owned
+// `MAP_PRIVATE | MAP_ANON` slice unmapped on `Drop`; non-Unix/Windows uses safe owned `Box<[T]>`, backing Unix
+// `TinyLm::Scratch`, `BlockCache` shard buffers, and `PagedF64`/`PagedU32` tables). The 8 block-cached
+// lexicon/model/index assets (`BlockFile`) share O(1) open fds safely via `Arc<File>`, and the small model's
+// purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
@@ -2099,6 +2103,27 @@ pub unsafe extern "C" fn shanjie_engine_pred_catch_ups(engine: *mut ShanjieEngin
     })
 }
 
+/// Release cached working memory and rebuildable caches without disturbing active composition,
+/// user context, candidates, prediction row, learner, pending async jobs, or generation counters
+/// (docs/spec/c-abi.md §4.3, §5.4, SEC-3A-03). Does not call `discard(engine)` on code 4.
+///
+/// # Safety
+/// `engine` is NULL or a live handle owned by the calling thread (docs/spec/c-abi.md §1).
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_trim_memory(engine: *mut ShanjieEngine) -> i32 {
+    guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        e.trim_memory();
+        #[cfg(test)]
+        tests::inject_trim();
+        SHANJIE_OK
+    })
+}
+
 /// # Safety
 /// `output` is NULL or an output from this library not yet freed.
 #[no_mangle]
@@ -2158,6 +2183,15 @@ mod tests {
     pub(super) fn inject_pred_run(j: &PredJob) {
         if ARMED.with(|a| a.replace(false)) {
             let msg = format!("injected panic: {}", j.texts());
+            PAYLOAD.with(|p| *p.borrow_mut() = msg.clone());
+            std::panic::panic_any(msg);
+        }
+    }
+
+    /// Injection point in `shanjie_engine_trim_memory`: when armed, panic once with a marker payload.
+    pub(super) fn inject_trim() {
+        if ARMED.with(|a| a.replace(false)) {
+            let msg = format!("injected trim panic: {MARKER}");
             PAYLOAD.with(|p| *p.borrow_mut() = msg.clone());
             std::panic::panic_any(msg);
         }
@@ -5116,5 +5150,104 @@ mod tests {
         assert!(!out.contains("bigram-corrupt.sjlm") && !err.contains("bigram-corrupt.sjlm"), "filename leaked");
         assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
         assert!(!out.contains("怕") && !err.contains("怕"), "user content leaked");
+    }
+
+    /// SEC-3A-03: `shanjie_engine_trim_memory` returns 1 on NULL, 0 on valid engine, and on panic
+    /// returns 4 silently (R2) WITHOUT calling `discard(engine)` (composition stays intact).
+    #[test]
+    fn child_trim_memory_ffi_null_valid_and_panic_preserves_composition() {
+        if !is_child("child_trim_memory_ffi_null_valid_and_panic_preserves_composition") {
+            return;
+        }
+        assert_eq!(unsafe { shanjie_engine_trim_memory(ptr::null_mut()) }, SHANJIE_ERR_NULL);
+
+        let dir = tiny_dir("trim-ffi", "ㄒㄧㄣ 鑫 -1.0\nㄅㄣ 犇 -1.0\n".as_bytes());
+        let e = new_engine(&dir, 0);
+        // Idle trim returns 0.
+        assert_eq!(unsafe { shanjie_engine_trim_memory(e) }, SHANJIE_OK);
+
+        // Compose MARKER (`鑫犇` via `v u p space 1 p space`).
+        for k in [key(CHAR, 'v'), key(CHAR, 'u'), key(CHAR, 'p'), key(SPACE, ' '), key(CHAR, '1'), key(CHAR, 'p'), key(SPACE, ' ')] {
+            let mut o = ptr::null_mut();
+            assert_eq!(unsafe { shanjie_engine_key(e, k, &mut o) }, SHANJIE_OK);
+            unsafe { shanjie_output_free(o) };
+        }
+        // Normal mid-composition trim succeeds.
+        assert_eq!(unsafe { shanjie_engine_trim_memory(e) }, SHANJIE_OK);
+
+        // Armed panic inside trim_memory returns SHANJIE_ERR_INTERNAL (4) WITHOUT discarding composition.
+        ARMED.with(|a| a.set(true));
+        let rc = unsafe { shanjie_engine_trim_memory(e) };
+        assert_eq!(rc, SHANJIE_ERR_INTERNAL, "panic inside trim_memory must return 4");
+
+        // Pressing Enter immediately commits the intact MARKER (proving `discard` was NOT called).
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(ENTER, '\0'), &mut o) }, SHANJIE_OK);
+        assert!(!o.is_null());
+        let committed = unsafe { CStr::from_ptr((*o).commit).to_str().unwrap().to_string() };
+        unsafe { shanjie_output_free(o) };
+        assert_eq!(committed, MARKER, "SEC-3A-03: rc == 4 from trim_memory must NOT discard composition");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trim_memory_ffi_null_valid_and_panic_preserves_composition() {
+        let (ok, out, err) = run_child("child_trim_memory_ffi_null_valid_and_panic_preserves_composition", false);
+        assert!(ok, "trim_memory FFI child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains(MARKER) && !err.contains(MARKER), "MARKER leaked");
+    }
+
+    /// SEC-3A-02: post-load truncation of `lexicon-core.sjlx` (`CoreBytes::Cached`) fails closed
+    /// at the C ABI boundary with `SHANJIE_ERR_INTERNAL` (4), `*out == NULL`, and zero path or
+    /// user-input leakage on stdout/stderr (R2).
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_lexicon_core_sjlx_returns_internal_without_leak() {
+        if !is_child("child_truncated_lexicon_core_sjlx_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-sjlx-secret-path", b"");
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+        let bin = dir.join(crate::engine::LEXICON_BIN_FILE);
+        let img = crate::lexbin::build_image(&dir).unwrap();
+        crate::lexbin::write_atomic(&bin, &img).unwrap();
+
+        let e = new_engine(&dir, 0);
+        // Truncate lexicon-core.sjlx to 0 bytes and purge BlockCache.
+        std::fs::OpenOptions::new().write(true).open(&bin).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+
+        let mut hit_internal = false;
+        for k in [key(CHAR, '1'), key(CHAR, '8'), key(SPACE, ' ')] {
+            let mut o = 1usize as *mut ShanjieOutput;
+            let rc = unsafe { shanjie_engine_key(e, k, &mut o) };
+            if rc == SHANJIE_ERR_INTERNAL {
+                assert!(o.is_null(), "output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+                hit_internal = true;
+                break;
+            }
+            assert_eq!(rc, SHANJIE_OK, "unexpected rc {rc}");
+            unsafe { shanjie_output_free(o) };
+        }
+        assert!(hit_internal, "truncated lexicon-core.sjlx must return SHANJIE_ERR_INTERNAL (4)");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_lexicon_core_sjlx_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_lexicon_core_sjlx_returns_internal_without_leak", false);
+        assert!(ok, "truncated lexicon-core.sjlx R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-sjlx-secret-path") && !err.contains("trunc-sjlx-secret-path"), "path leaked");
+        assert!(!out.contains("lexicon-core.sjlx") && !err.contains("lexicon-core.sjlx"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
     }
 }

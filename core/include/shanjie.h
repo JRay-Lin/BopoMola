@@ -828,7 +828,8 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   a persistent read-only memory map: the same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
 //   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
-//   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row) and its
+//   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
+//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache, never a persistent mmap) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.
@@ -889,6 +890,16 @@ int32_t shanjie_engine_set_shuangpin_scheme(ShanjieEngine *engine, uint32_t sche
 //   1 engine, data or out NULL (*out set to NULL first whenever out != NULL); 2 invalid length or scheme (state unchanged, *out NULL);
 //   4 internal error (engine reset in discard mode, *out NULL).
 int32_t shanjie_engine_set_shuangpin_custom(ShanjieEngine *engine, const uint8_t *data, size_t len, ShanjieOutput **out);
+
+// engine_trim_memory (docs/spec/c-abi.md §4.3, §5.4): releases cached working memory and rebuildable caches under memory pressure
+//   (purges the process-wide 4 KiB BlockCache, drops TinyLM's reusable Scratch buffer, marks Apple unpinned purgeable weight slabs
+//   VM_PURGABLE_EMPTY, resets decode caches and drops rebuildable lazy caches, and shrinks idle composition buffers when no composition
+//   is open). Must be called on the engine's owning thread; safe while background rerank or prediction jobs are in flight (TinyLM
+//   scratch/slab trimming uses non-blocking try_lock, while BlockCache shard purging may briefly wait on a shard mutex with all disk
+//   I/O kept outside the lock). Never disturbs an active composition, left context, candidate window, prediction row, learner, pending
+//   async jobs, or generation counters.
+//   0 ok; 1 engine is NULL; 4 internal error (does NOT reset the engine).
+int32_t shanjie_engine_trim_memory(ShanjieEngine *engine);
 
 #ifdef __cplusplus
 }

@@ -68,11 +68,11 @@ enum Swap {
 /// and the score without what the lift added to it (the word's marker holds both, `DecodedWord`). The marker stays on the word.
 fn sinit_unlift<'a>(path: &Scored<'a>) -> Scored<'a> {
     let gain: f64 = path.1.iter().filter_map(|w| w.5).map(|m| m.1).sum();
-    (path.0 - gain, path.1.iter().map(|&(w, lp, delta, n, fuzzy, mark, mixed)| (w, mark.map_or(lp, |m| m.0), delta, n, fuzzy, mark, mixed)).collect())
+    (path.0 - gain, path.1.iter().map(|(w, lp, delta, n, fuzzy, mark, mixed)| (w.clone(), mark.map_or(*lp, |m| m.0), *delta, *n, *fuzzy, *mark, *mixed)).collect())
 }
 
 fn text_of(path: &[DecodedWord]) -> String {
-    path.iter().map(|w| w.0).collect()
+    path.iter().map(|w| w.0.as_str()).collect()
 }
 
 /// docs/spec/learning.md §7.3: makes sure the pool (`rerank_pool`'s indices into the unlifted n-best `best`, two paths at least) holds the best path that
@@ -103,13 +103,13 @@ fn sinit_unlift_toneless<'a>(path: &crate::lm::ScoredToneless<'a>) -> crate::lm:
         path.0 - gain,
         path.1
             .iter()
-            .map(|(w, r)| ((w.0, w.5.map_or(w.1, |m| m.0), w.2, w.3, w.4, w.5, w.6), r.clone()))
+            .map(|(w, r)| ((w.0.clone(), w.5.map_or(w.1, |m| m.0), w.2, w.3, w.4, w.5, w.6), r.clone()))
             .collect(),
     )
 }
 
 fn text_of_toneless(path: &[crate::lm::DecodedTonelessWord<'_>]) -> String {
-    path.iter().map(|(w, _)| w.0).collect()
+    path.iter().map(|(w, _)| w.0.as_str()).collect()
 }
 
 fn sinit_swap_toneless<'a>(
@@ -1281,7 +1281,7 @@ type Shadow = (char, u8);
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
 /// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
 /// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
-/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`mmap::Mapped`) and
+/// (persistent read-only `mmap::Mapped`), the colloquial table (`BlockFile` + `BlockCache`), the always-on lexicon (`BlockFile` + `BlockCache`) and
 /// prediction index (`BlockFile` + `BlockCache`), the reading table, the digit table and the English follower table, all `Arc`s, plus the
 /// data folder. It owns no raw user text,
 /// left context, composition, candidates, or learner data, and borrows nothing from the engine, so it outlives it. Model weights and
@@ -2512,21 +2512,23 @@ pub fn capping_overlay_detailed(data_dir: &Path, layer_rows: &str) -> Result<Str
 /// (line ends removed like `str::lines`) through one reused buffer: the text is never held. The pack words are not in it (`CapMask::or_packs`).
 /// A file that is missing or not UTF-8 is a load failure, as in `capping_overlay_detailed`.
 pub(crate) fn stream_capping_word_bits(lex: &Lexicon, data_dir: &Path) -> Result<crate::lm::CapMask, EngineError> {
-    let colloq: HashSet<&str> = lex.colloq_ranges().flatten().map(|p| lex.word(p)).collect();
+    let lv = lex.startup_view();
+    let colloq: HashSet<crate::WordBuf<'_>> = lv.colloq_ranges().flatten().map(|p| lv.word(p)).collect();
     let mut cap = crate::lm::CapMask::new(lex);
     for (file, curated_all) in [("overlay-add.tsv", false), (NAMES_FILE, true)] {
-        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_line(lex, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_line_view(&lv, &colloq, line, curated_all)).map_err(|_| EngineError::LoadFailed)?;
     }
     Ok(cap)
 }
 
 /// Curated-only streaming over `overlay-add.tsv` (`slang`) and optionally `names-add.tsv` (`names`), for mapped `load_capped_core` and `load_curated_mask`.
 fn stream_curated_word_bits(core: &Lexicon, data_dir: &Path, names: bool) -> Result<crate::lm::CapMask, LoadError> {
+    let lv = core.startup_view();
     let mut cap = crate::lm::CapMask::new(core);
     let mut colloq: Option<HashSet<String>> = None;
     let files: &[(&str, bool)] = if names { &[("overlay-add.tsv", false), (NAMES_FILE, true)] } else { &[("overlay-add.tsv", false)] };
     for &(file, curated_all) in files {
-        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_curated_line(core, &mut colloq, line, curated_all))?;
+        stream_lines(data_dir.join(file), LoadSource::DataDir, |line| cap.feed_curated_line_view(&lv, &mut colloq, line, curated_all))?;
     }
     Ok(cap)
 }
@@ -3441,6 +3443,45 @@ impl Engine {
         self.pinyin.clear_cache();
         self.zhuyin_caches.clear();
         self.flypy_cache.clear();
+    }
+
+    /// Release cached working memory and rebuildable caches without disturbing active
+    /// composition, user context, candidate/prediction windows, learner, pending async jobs,
+    /// or generation counters (`SEC-3A-03`, `docs/spec/c-abi.md` §5.4).
+    pub fn trim_memory(&mut self) {
+        crate::block_cache::purge_all();
+        if let Some(t) = &self.tinylm {
+            t.trim_memory();
+        }
+        // Replace decode caches with `Default::default()` so HashMap/Vec backing allocations are
+        // actually returned to the allocator (`SEC-3A-03`).
+        self.zhuyin_caches = Vec::new();
+        self.flypy_cache = TonelessDecodeCache::default();
+        self.pinyin.trim_caches(self.layout != Layout::Pinyin);
+        // Drop rebuildable lazy caches.
+        self.en_index = None;
+        if self.drun.is_none() {
+            self.d_reuse = Default::default();
+        }
+        if self.layout != Layout::Pinyin {
+            self.pattern_index = None;
+        }
+        if self.layout != Layout::Flypy {
+            self.shuangpin_fkb = None;
+        }
+        // When idle, shrink empty composition buffers only (NEVER `.clear()`, and NEVER touch
+        // `left*`, `recur`, `cands`, `pred`, `learner`, `store`, `generation`, `pred_gen`,
+        // `rerank_job`, `pred_job`, `last_*`, or `late`).
+        if self.composition_empty() {
+            self.syls.shrink_to_fit();
+            self.fixed.shrink_to_fit();
+            self.display.shrink_to_fit();
+            self.path.shrink_to_fit();
+            self.unigram_spans.shrink_to_fit();
+            self.run.shrink_to_fit();
+            self.forgot.shrink_to_fit();
+            self.free.shrink_to_fit();
+        }
     }
 
     /// The composition shows nothing (the shell's "not composing", `Output::preedit` empty): no unit, no English run, no unfinished symbol and no
@@ -5643,8 +5684,8 @@ impl Engine {
                 .map(|&(r, _)| st.capped.reading_best(r))
                 .reduce(f64::max)
         };
-        let mut best: HashMap<&str, (f64, usize)> = HashMap::new();
-        let mut order: Vec<&str> = Vec::new();
+        let mut best: HashMap<crate::WordBuf<'_>, (f64, usize)> = HashMap::new();
+        let mut order: Vec<crate::WordBuf<'_>> = Vec::new();
         let mut consider = |r: usize, rpen: f64, learned_only: bool| {
             let (eps, hits) = match (learner, &ctx_key) {
                 (Some(l), Some(ck)) => {
@@ -5677,15 +5718,15 @@ impl Engine {
                     None => sc0,
                 };
                 let sc = lp - rpen;
-                match best.get_mut(w) {
+                match best.get_mut(w.as_str()) {
                     Some(b) => {
                         if sc > b.0 {
                             *b = (sc, r);
                         }
                     }
                     None => {
+                        order.push(w.clone());
                         best.insert(w, (sc, r));
-                        order.push(w);
                     }
                 }
             }
@@ -5696,10 +5737,10 @@ impl Engine {
         for &(r, rpen) in &learned_extra {
             consider(r, rpen, true);
         }
-        let mut out: Vec<(&str, f64, usize)> = order
+        let mut out: Vec<(crate::WordBuf<'_>, f64, usize)> = order
             .into_iter()
             .map(|w| {
-                let (sc, r) = best[w];
+                let (sc, r) = best[w.as_str()];
                 (w, sc, r)
             })
             .collect();
@@ -6930,9 +6971,9 @@ impl Engine {
                 let in_job = pool.is_some();
                 // docs/spec/english-mixed.md §4.4: the token before a path that takes the mixed word shows the table's writing of the English part (the same
                 // bytes in another case), so the text the job and the next stretches see is the text shown; `mixed_sync` then sets the token itself.
-                let taken = best[0].1.first().filter(|w| w.6).map(|w| (w.0, w.3));
-                if let (Some((_, k)), Some(t), true) = (taken, &table, start > 0) {
-                    if let Some(w) = english_of(&self.syls[start - 1]).and_then(|e| Some(&t.get(e, &self.syls[start..start + k])?[..e.len()])) {
+                let taken = best[0].1.first().filter(|w| w.6).map(|w| (w.0.clone(), w.3));
+                if let (Some((_, k)), Some(t), true) = (&taken, &table, start > 0) {
+                    if let Some(w) = english_of(&self.syls[start - 1]).and_then(|e| Some(&t.get(e, &self.syls[start..start + *k])?[..e.len()])) {
                         if let Some(last) = path.last_mut().filter(|p: &&mut PathWord| p.is_punct && out.ends_with(p.word.as_str())) {
                             out.truncate(out.len() - last.word.len());
                             out.push_str(w);
@@ -6952,13 +6993,13 @@ impl Engine {
                     let texts: Vec<String> = top.iter().map(|(_, ws)| text_of(ws)).collect();
                     let cands: Vec<&str> = texts.iter().map(String::as_str).collect();
                     let ng: Vec<f64> = top.iter().map(|(score, _)| *score).collect();
-                    let used = || self.lex.path_readings_with_fuzzy(&self.syls[start..stop], best[0].1.iter().map(|w| (w.0, w.3)), &t3[start..stop], fuzzy);
-                    let (masked, bonus, order) = pool_lists(&cands, &ng, used, &manual, pool_recur.then_some(&self.recur), taken.map(|t| t.0));
-                    let word_paths: Vec<Vec<&str>> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+                    let used = || self.lex.path_readings_with_fuzzy(&self.syls[start..stop], best[0].1.iter().map(|w| (w.0.as_str(), w.3)), &t3[start..stop], fuzzy);
+                    let (masked, bonus, order) = pool_lists(&cands, &ng, used, &manual, pool_recur.then_some(&self.recur), taken.as_ref().map(|t| t.0.as_str()));
+                    let word_paths: Vec<Vec<&str>> = top.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
                     let broken_curated = stretch_broken_curated(&word_paths, &order, &st.capped);
                     stretches.push(Stretch {
                         at: path.len(),
-                        paths: top.iter().map(|(_, ws)| ws.iter().map(|&(w, lp, delta, l, _, sinit, mixed)| (w.to_string(), lp, delta, l, sinit.is_some(), mixed)).collect()).collect(),
+                        paths: top.iter().map(|(_, ws)| ws.iter().map(|(w, lp, delta, l, _, sinit, mixed)| (w.to_string(), *lp, *delta, *l, sinit.is_some(), *mixed)).collect()).collect(),
                         ng,
                         bonus,
                         order,
@@ -7061,7 +7102,8 @@ impl Engine {
             return false;
         }
         let mut at = from;
-        words.iter().any(|&(w, lp, _, n, _, sinit, mixed)| {
+        words.iter().any(|(w, lp, _, n, _, sinit, mixed)| {
+            let (lp, n, sinit, mixed) = (*lp, *n, *sinit, *mixed);
             let span = self.syls.get(at..at + n);
             at += n;
             // The Han part of a mixed word (docs/spec/decoder.md §4.7) is the table's, not a taught boost: its lp is the edge's score.
@@ -7078,10 +7120,10 @@ impl Engine {
             // no learner, reranks it too). (A fuzzy-sound word never gets here: a first path with one is no rerank candidate at all,
             // `rerank_pool`.)
             // A word the capped lexicon lacks under its reading is a learned new word (docs/spec/learning.md §8.4): taught, so boosted.
-            let sandhi = |s: &[String]| self.lex.tone3_reading(s, t3.get(at - n..at).unwrap_or(&[]), w);
+            let sandhi = |s: &[String]| self.lex.tone3_reading(s, t3.get(at - n..at).unwrap_or(&[]), w.as_str());
             span.is_none_or(|s| {
                 let s = sandhi(s).unwrap_or_else(|| s.to_vec());
-                !s.iter().any(|x| !self.lex.has_syllable(x)) && st.capped.best_lp_with(&s, w, self.tone3).is_none_or(|best| lp > best)
+                !s.iter().any(|x| !self.lex.has_syllable(x)) && st.capped.best_lp_with(&s, w.as_str(), self.tone3).is_none_or(|best| lp > best)
             })
         })
     }
@@ -8989,7 +9031,7 @@ impl Engine {
                                 let top_toneless: Vec<&ScoredToneless<'_>> = pool.iter().map(|&i| &best[i]).collect();
                                 let texts: Vec<String> = top_toneless
                                     .iter()
-                                    .map(|(_, ws)| ws.iter().map(|((w, ..), _)| *w).collect())
+                                    .map(|(_, ws)| ws.iter().map(|((w, ..), _)| w.as_str()).collect())
                                     .collect();
                                 let cands_ref: Vec<&str> = texts.iter().map(String::as_str).collect();
                                 let ng: Vec<f64> = top_toneless.iter().map(|(sc, _)| *sc).collect();
@@ -8998,12 +9040,12 @@ impl Engine {
                                 let used = || {
                                     self.lex.path_readings(
                                         &best0_syls,
-                                        best[0].1.iter().map(|((w, _, _, l, ..), _)| (*w, *l)),
+                                        best[0].1.iter().map(|((w, _, _, l, ..), _)| (w.as_str(), *l)),
                                         &best0_t3,
                                     )
                                 };
                                 let pool_recur = self.pool_recur_on && self.recur_on && !self.recur.is_empty();
-                                let taken = best[0].1.first().filter(|((_, _, _, _, _, _, mixed), _)| *mixed).map(|((w, ..), _)| *w);
+                                let taken = best[0].1.first().filter(|((_, _, _, _, _, _, mixed), _)| *mixed).map(|((w, ..), _)| w.as_str());
                                 let (masked, bonus, order) = pool_lists(
                                     &cands_ref,
                                     &ng,
@@ -9014,13 +9056,13 @@ impl Engine {
                                 );
                                 self.flypy.rerank_readings = top_toneless
                                     .iter()
-                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, .., mixed), r)| ((*w).to_string(), *l, r.clone(), *mixed)).collect())
+                                    .map(|(_, ws)| ws.iter().map(|((w, _, _, l, .., mixed), r)| (w.to_string(), *l, r.clone(), *mixed)).collect())
                                     .collect();
                                 let paths = top_toneless
                                     .iter()
                                     .map(|(_, ws)| {
                                         ws.iter()
-                                            .map(|&((w, lp, delta, l, _, sinit, mixed), _)| (w.to_string(), lp, delta, l, sinit.is_some(), mixed))
+                                            .map(|((w, lp, delta, l, _, sinit, mixed), _)| (w.to_string(), *lp, *delta, *l, sinit.is_some(), *mixed))
                                             .collect()
                                     })
                                     .collect();
@@ -9039,7 +9081,7 @@ impl Engine {
                                 let params = model.params(self.profile, self.rerank_level);
                                 let colloquial = self.colloquial.clone().filter(|_| colloquial::applies(self.profile, model));
                                 let b = top_toneless.iter().map(|(_, ws)| sinit_b_toneless(ws, &sinit_chars)).collect();
-                                let word_paths: Vec<Vec<&str>> = top_toneless.iter().map(|(_, ws)| ws.iter().map(|((w, ..), _)| *w).collect()).collect();
+                                let word_paths: Vec<Vec<&str>> = top_toneless.iter().map(|(_, ws)| ws.iter().map(|((w, ..), _)| w.as_str()).collect()).collect();
                                 let broken_curated = stretch_broken_curated(&word_paths, &order, &st.capped);
                                 let stretches = vec![Stretch {
                                     at: 0,
@@ -9073,7 +9115,7 @@ impl Engine {
                         ms: self.key_scheme == 1,
                         win_expand: self.vertical_expand,
                     };
-                    let zh_words: Vec<(&str, f64)> = best[0].1.iter().map(|((w, lp, ..), _)| (*w, *lp)).collect();
+                    let zh_words: Vec<(&str, f64)> = best[0].1.iter().map(|((w, lp, ..), _)| (w.as_str(), *lp)).collect();
                     let zh_lm_lp = st.lm.path_lp(&st.capped, cfg, prev, &zh_words);
                     let promo = self.rebuild_flypy_cands(&segs, decoded_n, &decoded_text, Some((prev, zh_lm_lp)), view);
                     if let Some((word, new_consumed)) = self.flypy_apply_cand_promo(promo, segs.len()) {
@@ -11766,7 +11808,7 @@ mod sinit_tests {
     /// A path of one-character words `text`; `fuzzy` marks its last word as a fuzzy-sound one. `score` is its (unlifted) score.
     fn scored(text: &'static str, score: f64, fuzzy: bool) -> Scored<'static> {
         let n = text.chars().count();
-        (score, text.char_indices().enumerate().map(|(i, (at, c))| (&text[at..at + c.len_utf8()], 0.0, 0.0, 1, fuzzy && i + 1 == n, None, false)).collect())
+        (score, text.char_indices().enumerate().map(|(i, (at, c))| (crate::WordBuf::Borrowed(&text[at..at + c.len_utf8()]), 0.0, 0.0, 1, fuzzy && i + 1 == n, None, false)).collect())
     }
     fn path(text: &'static str, fuzzy: bool) -> Scored<'static> {
         scored(text, 0.0, fuzzy)
@@ -11782,7 +11824,7 @@ mod sinit_tests {
         assert_eq!(sinit_b(&path("照建議", false).1, &LEARNED), 0.5);
         assert_eq!(sinit_b(&path("趙建議", false).1, &LEARNED), 0.0);
         assert_eq!(sinit_b(&path("建議照", false).1, &LEARNED), 0.0, "only the first character counts");
-        assert_eq!(sinit_b(&[("照建", 0.0, 0.0, 2, false, None, false), ("議", 0.0, 0.0, 1, false, None, false)], &LEARNED), 0.5, "inside a two-character word");
+        assert_eq!(sinit_b(&[(crate::WordBuf::Borrowed("照建"), 0.0, 0.0, 2, false, None, false), (crate::WordBuf::Borrowed("議"), 0.0, 0.0, 1, false, None, false)], &LEARNED), 0.5, "inside a two-character word");
         assert_eq!(sinit_b(&[], &LEARNED), 0.0);
         assert_eq!(sinit_b(&path("照", false).1, &[]), 0.0);
     }
@@ -11796,7 +11838,7 @@ mod sinit_tests {
         let mut pool: Vec<usize> = (0..8).collect();
         // The lifted n-best: its best learned path carries the lifted lp 0.0 and a score 2.0 above its unlifted -7.5 (lp0 -5.0 and the gain 2.0 in the marker).
         let mut learned = scored("照9", -5.5, false);
-        learned.1[0] = ("照", 0.0, 0.0, 1, false, Some((-5.0, 2.0)), false);
+        learned.1[0] = (crate::WordBuf::Borrowed("照"), 0.0, 0.0, 1, false, Some((-5.0, 2.0)), false);
         let lifted = vec![path("趙0", false), learned.clone(), scored("照10", -9.0, false)];
         assert_eq!(sinit_swap(&mut best, &lifted, &mut pool, &LEARNED), Swap::In);
         assert_eq!(pool, [0, 1, 2, 3, 4, 5, 6, 10], "the best learned path, in the last place; the first is where it was");
@@ -12352,7 +12394,7 @@ mod pool_recur_tests {
             Lexicon::parse("ㄋㄧˇ 你 -2.0\nㄏㄠˇ 好 -2.0\nㄋㄧˇ-ㄏㄠˇ 你好 -2.0\nㄨㄛˇ 我 -2.0\nㄨㄛˇ-ㄏㄠˇ 我好 -2.0\n").unwrap(),
         );
         let mut cap = crate::lm::CapMask::new(&lex);
-        let colloq = HashSet::new();
+        let colloq: HashSet<&str> = HashSet::new();
         cap.feed_line(&lex, &colloq, "ㄋㄧˇ-ㄏㄠˇ\t你好\t-2.0\tslang", false);
         cap.feed_line(&lex, &colloq, "ㄨㄛˇ-ㄏㄠˇ\t我好\t-2.0\tslang", false);
         let core = Arc::new(crate::lm::CappedCore::with_word_masks(&lex, &cap, &lm, None));
@@ -12573,7 +12615,7 @@ mod core_size {
         let c = &*e.lex.core;
         let mut dup = 0usize;
         for r in 0..c.n_readings() {
-            let mut w: Vec<&str> = c.range(r).map(|p| c.word(p)).collect();
+            let mut w: Vec<crate::WordBuf<'_>> = c.range(r).map(|p| c.word(p)).collect();
             let n = w.len();
             w.sort_unstable();
             w.dedup();
@@ -13085,6 +13127,9 @@ mod map_reads_tests {
         assert_eq!(e_nodir.predidx_error(), None);
         assert_eq!(e_nodir.lmidx_error(), None);
 
+        // Release `BlockFile` handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+        drop(e_nodir);
+        drop(e);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -13184,6 +13229,107 @@ mod map_reads_tests {
         compare(&p6, PACK_ACG | PACK_IT);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// SEC-3A-03: `Engine::trim_memory` releases `BlockCache`, `TinyLm::Scratch`, decode caches,
+    /// and rebuildable lazy caches, and shrinks empty idle buffers — while strictly preserving
+    /// active composition, `left*`, `recur`, `cands`, `pred`, `learner`, `generation`, `pred_gen`,
+    /// pending `rerank_job`/`pred_job`, and active `drun`.
+    #[test]
+    fn trim_memory_preserves_composition_context_drun_and_pending_jobs_while_releasing_caches() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let lex_dir = root.join("data/lexicon");
+        let lm_dir = root.join("data/lm");
+        let mut e = Engine::new(&lex_dir, Layout::Standard).unwrap();
+        e.load_lm(&lm_dir.join("bigram.sjlm")).unwrap();
+        let tl_path = lm_dir.join("tinylm.sjtl");
+        if tl_path.is_file() {
+            e.load_tinylm(&tl_path).unwrap();
+            e.set_rerank(true).unwrap();
+        }
+        e.set_english(true).unwrap();
+        e.set_pred_async(true);
+
+        // 1) Set left context, populate lazy caches (pattern_index, shuangpin_fkb, en_index), and
+        //    compose a sentence so zhuyin_caches, cands, generation, pred_gen, rerank_job, pred_job are live.
+        e.set_left_context("昨天看到的反映讓人在意，");
+        let _ = e.pattern_index();
+        assert!(e.pattern_index.is_some(), "premise: pattern_index populated");
+
+        let mut last_preedit = String::new();
+        for ch in ['s', 'u', '3', 'c', 'l', '3'] {
+            last_preedit = e.key(Key::ch(ch, 0)).unwrap().preedit;
+        }
+        assert_eq!(last_preedit, "你好", "premise: composing 你好");
+        // Type one unfinished symbol to plan an async pred_job while keeping composition active.
+        let _ = e.key(Key::ch('s', 0)).unwrap();
+        let snap_display = e.display.clone();
+        let snap_syls = e.syls.clone();
+        let snap_left = e.left.clone();
+        let snap_left_full = e.left_full.clone();
+        let snap_recur_len = e.recur.len();
+        let snap_gen = e.generation;
+        let snap_pred_gen = e.pred_gen;
+        let snap_has_rerank_job = e.rerank_job.is_some();
+        let snap_has_pred_job = e.pred_job.is_some();
+        let snap_pred_owed = e.pred_owed;
+
+        // If TinyLm is present, run one rerank so its Scratch is populated before trim.
+        if let Some(t) = &e.tinylm {
+            let _ = t.rerank(&[-1.0, -2.0], &["你好", "泥好"], "", t.alpha_tau_delta(Profile::Chat), &[], &Default::default());
+            assert!(t.has_scratch(), "premise: TinyLm Scratch populated before trim");
+        }
+
+        e.trim_memory();
+
+        // Caches released:
+        assert!(e.zhuyin_caches.is_empty(), "zhuyin_caches must be cleared");
+        assert!(e.pattern_index.is_none(), "inactive Pinyin pattern_index must be dropped");
+        assert!(e.shuangpin_fkb.is_none(), "inactive Flypy shuangpin_fkb must be dropped");
+        assert!(e.en_index.is_none(), "en_index must be dropped");
+        if let Some(t) = &e.tinylm {
+            assert!(!t.has_scratch(), "TinyLm Scratch must be reclaimed by Engine::trim_memory");
+        }
+
+        // User state strictly preserved (SEC-3A-03):
+        assert_eq!(e.display, snap_display, "display preserved");
+        assert_eq!(e.syls, snap_syls, "syls preserved");
+        assert_eq!(e.left, snap_left, "left context preserved");
+        assert_eq!(e.left_full, snap_left_full, "left_full preserved");
+        assert_eq!(e.recur.len(), snap_recur_len, "recur preserved");
+        assert_eq!(e.generation, snap_gen, "generation preserved");
+        assert_eq!(e.pred_gen, snap_pred_gen, "pred_gen preserved");
+        assert_eq!(e.rerank_job.is_some(), snap_has_rerank_job, "rerank_job preserved");
+        assert_eq!(e.pred_job.is_some(), snap_has_pred_job, "pred_job preserved");
+        assert_eq!(e.pred_owed, snap_pred_owed, "pred_owed preserved");
+
+        // Deleting the unfinished symbol and pressing Enter commits intact composition.
+        let _ = e.key(Key::new(KeyKind::Backspace)).unwrap();
+        let committed = e.key(Key::new(KeyKind::Enter)).unwrap();
+        assert_eq!(committed.commit, "你好", "composition must commit cleanly after trim_memory");
+
+        // 2) Active digit run (`drun.is_some()`): `trim_memory` preserves `drun` and commits cleanly.
+        e.set_pred_async(false);
+        let _ = e.key(Key::ch('1', 0)).unwrap();
+        let _ = e.key(Key::ch('2', 0)).unwrap();
+        let _ = e.key(Key::ch('u', 0)).unwrap();
+        if e.drun.is_some() {
+            let drun_m = e.drun.as_ref().unwrap().m;
+            e.trim_memory();
+            assert!(e.drun.is_some(), "active drun must be preserved across trim_memory");
+            assert_eq!(e.drun.as_ref().unwrap().m, drun_m);
+        }
+        let _ = e.reset(ResetMode::Discard);
+
+        // 3) Idle trim shrinks empty composition buffers without clearing left context or crashing.
+        assert!(e.composition_empty());
+        e.set_left_context("保存前文");
+        e.trim_memory();
+        assert_eq!(e.left, "前文", "idle trim_memory must never clear left context");
+        assert_eq!(e.left_full, "保存前文", "idle trim_memory must never clear left_full context");
+        assert!(e.composition_empty());
+        assert_eq!(e.syls.capacity(), 0);
+        assert_eq!(e.display.capacity(), 0);
     }
 }
 

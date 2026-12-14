@@ -45,7 +45,7 @@ fn syls(s: &str) -> Vec<String> {
 /// The n-best of `s` as (score, surface).
 fn nbest(c: &CappedLexicon, lm: &Lm, s: &str, start: &str, end: End) -> Vec<(f64, String)> {
     let nb = decode_segment_learned(c, &syls(s), lm, Profile::Chat.lambda(), start, end, 64, None, true).unwrap();
-    nb.into_iter().map(|(sc, ws)| (sc, ws.iter().map(|w| w.0).collect())).collect()
+    nb.into_iter().map(|(sc, ws)| (sc, ws.iter().map(|w| w.0.as_str()).collect())).collect()
 }
 fn score_of(nb: &[(f64, String)], surface: &str) -> f64 {
     nb.iter().find(|x| x.1 == surface).map(|x| x.0).unwrap()

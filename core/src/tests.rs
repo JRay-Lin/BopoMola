@@ -19,7 +19,7 @@ fn lexicon_parse_rules() {
     assert_eq!(l.entries(&v(&["a", "b"])).len(), 1);
     assert_eq!(l.max_len, 2);
     // duplicates kept, stable sort by score desc: 甲 -1, 丁 -1, 甲 -1 (file order), 丙 -3
-    let a: Vec<&str> = l.entries(&v(&["a"])).iter().map(|(w, _)| *w).collect();
+    let a: Vec<String> = l.entries(&v(&["a"])).into_iter().map(|(w, _)| w.to_string()).collect();
     assert_eq!(a, ["甲", "丁", "甲", "丙"]);
     // by_word: first occurrence wins on a tie
     assert_eq!(l.word_info("甲").unwrap().1, -1.0);
@@ -212,7 +212,7 @@ fn overlay_duplicate_of_base_entry_is_error() {
 #[test]
 fn overlay_tie_sorts_base_first_then_file_order() {
     let l = Lexicon::parse_with("a 甲 -1.0\na 丙 -3.0\n", Some("a\t乙\t-1.0\twikt\na\t丁\t-1.0\twikt\na\t戊\t-0.5\twikt\n")).unwrap();
-    let a: Vec<&str> = l.entries(&v(&["a"])).iter().map(|(w, _)| *w).collect();
+    let a: Vec<String> = l.entries(&v(&["a"])).into_iter().map(|(w, _)| w.to_string()).collect();
     assert_eq!(a, ["戊", "甲", "乙", "丁", "丙"]);
 }
 
@@ -253,7 +253,7 @@ fn tolerance_tables_are_built_on_first_use() {
     assert!(l.tolerant_words(&v(&["ㄗ"]), 0, &[]).is_empty());
     assert!(l.tolerant_words(&v(&["ㄗ"]), fuzzy::FUZZY_ADJACENT, &[]).is_empty(), "bit 4 alone tolerates no known syllable");
     assert!(l.tol.get().is_none(), "flags 0 (or the adjacent bit) and known syllables: no table");
-    assert_eq!(l.tolerant_words(&v(&["ㄗ"]), 0b10, &[]).iter().map(|x| x.0).collect::<Vec<_>>(), ["之"]);
+    assert_eq!(l.tolerant_words(&v(&["ㄗ"]), 0b10, &[]).into_iter().map(|x| x.0).collect::<Vec<_>>(), ["之"]);
     assert!(l.tol.get().is_some(), "a sound pair needs them");
 }
 
@@ -292,12 +292,12 @@ fn variant_order_puts_the_common_spelling_first_and_leaves_a_lower_one_alone() {
     let base = "a 甲 -0.2\na 乙 -0.5\na 庚 -3.0\nb 丙 -1.0\nb 丁 -1.0\nc 戊 -9.0\nc 己 -1.0\n";
     let l = Lexicon::parse_with_variants(base, None, Some(&table)).unwrap();
     // 甲 was above 乙 and is now 0.01 below it; 庚 (not in the table) stays; the tie goes to the common spelling; 戊 was already lower: unchanged.
-    assert_eq!(l.entries(&v(&["a"])), [("乙", -0.5), ("甲", -0.5 - VARIANT_GAP), ("庚", -3.0)]);
-    assert_eq!(l.entries(&v(&["b"])).iter().map(|(w, _)| *w).collect::<Vec<_>>(), ["丁", "丙"]);
-    assert_eq!(l.entries(&v(&["c"])), [("己", -1.0), ("戊", -9.0)]);
+    assert_eq!(l.entries(&v(&["a"])), [(WordBuf::Borrowed("乙"), -0.5), (WordBuf::Borrowed("甲"), -0.5 - VARIANT_GAP), (WordBuf::Borrowed("庚"), -3.0)]);
+    assert_eq!(l.entries(&v(&["b"])).into_iter().map(|(w, _)| w).collect::<Vec<_>>(), ["丁", "丙"]);
+    assert_eq!(l.entries(&v(&["c"])), [(WordBuf::Borrowed("己"), -1.0), (WordBuf::Borrowed("戊"), -9.0)]);
     assert_eq!(l.best_word_score("甲"), Some(-0.5 - VARIANT_GAP), "by_word follows the overridden score");
     // Without the table the lexicon is what it was.
-    assert_eq!(Lexicon::parse_with(base, None).unwrap().entries(&v(&["a"]))[0], ("甲", -0.2));
+    assert_eq!(Lexicon::parse_with(base, None).unwrap().entries(&v(&["a"]))[0], (WordBuf::Borrowed("甲"), -0.2));
 }
 
 #[test]
@@ -361,8 +361,8 @@ fn assert_variant_steps_agree(base: &str, table: &str) -> Result<Lexicon, Error>
 fn variant_order_one_pass_equals_the_scanning_step_on_small_tables() {
     // Two rows under one reading (and a third under another): each keeps to its own `less`.
     let l = assert_variant_steps_agree("a 甲 -1.0\na 乙 -0.5\na 丙 -0.2\na 丁 -4.0\nb 戊 -1\nb 甲 -3\n", "a\t乙\t甲\tt\na\t丙\t丁\tt\nb\t戊\t甲\tt\n").unwrap();
-    let es: Vec<(&str, f64)> = l.entries(&v(&["a"])).to_vec();
-    assert_eq!(es.iter().map(|e| e.0).collect::<Vec<_>>(), ["甲", "乙", "丁", "丙"], "{es:?}");
+    let es: Vec<(WordBuf<'_>, f64)> = l.entries(&v(&["a"]));
+    assert_eq!(es.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["甲", "乙", "丁", "丙"], "{es:?}");
     // `more` twice in the reading: its highest score counts, whichever row comes first in the file.
     let l = assert_variant_steps_agree("a 甲 -3.0\na 甲 -1.0\na 乙 -0.5\n", "a\t乙\t甲\tt\n").unwrap();
     assert_eq!(l.entries(&v(&["a"]))[0].0, "甲");

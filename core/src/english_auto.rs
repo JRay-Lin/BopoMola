@@ -51,14 +51,33 @@ pub struct AutoTable {
     a: u64,
     arena: Box<str>,
     d: Box<[(Span, u64, u64)]>,
-    /// (word, count, marked `nopredict`): a marked word is left out of the English completions (docs/spec/prediction.md §3.5).
-    e: Box<[(Span, u64, bool)]>,
+    /// (word, count, marked `nopredict`): packed into 16 bytes (`ERow`, H3 / `SEC-3A-09`).
+    /// A marked word is left out of the English completions (docs/spec/prediction.md §3.5).
+    e: Box<[ERow]>,
     /// G(xyz) and G(xy.), over `^`, the letters and `$`.
     g3: Box<[([u8; 3], u64)]>,
     g2: Box<[([u8; 2], u64)]>,
     /// L(n) for n in UNSEEN_MIN..=MAX_LEN (other indices stay 0) and their sum.
     l: [u64; MAX_LEN + 1],
     sum_l: u64,
+}
+
+/// Packed `E` table row (16 bytes, zero alignment padding waste; H3 / `SEC-3A-09`).
+#[derive(Clone, Copy)]
+struct ERow {
+    count: u64,
+    off: u32,
+    len: u16,
+    nopredict: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<ERow>() == 16);
+
+impl ERow {
+    #[inline]
+    fn span(self) -> Span {
+        Span { off: self.off, len: self.len }
+    }
 }
 
 /// A string inside a table's arena.
@@ -170,7 +189,7 @@ impl AutoTable {
         let mut d_arena = String::with_capacity(counts.d_bytes);
         let mut arena = String::with_capacity(counts.e_bytes.saturating_add(counts.d_bytes));
         let mut d: Vec<(Span, u64, u64)> = Vec::with_capacity(counts.d_cnt);
-        let mut e: Vec<(Span, u64, bool)> = Vec::with_capacity(counts.e_cnt);
+        let mut e: Vec<ERow> = Vec::with_capacity(counts.e_cnt);
         let mut g3: Vec<([u8; 3], u64)> = Vec::with_capacity(counts.g3_cnt);
         // Digits only: `parse` alone would take a leading `+`, which the Python reader refuses.
         let num = |x: Option<&str>| x.filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u64>().ok());
@@ -204,7 +223,7 @@ impl AutoTable {
                         _ => return None,
                     };
                     let sp = intern(&mut arena, k)?;
-                    e.push((sp, num(f2)?, marked));
+                    e.push(ERow { count: num(f2)?, off: sp.off, len: sp.len, nopredict: marked });
                 }
                 "G" => {
                     let g: [u8; 3] = f1?.as_bytes().try_into().ok()?;
@@ -243,14 +262,14 @@ impl AutoTable {
         drop(d_arena);
         // `e` and `g3` reject duplicates below, so unstable in-place sort avoids allocating a merge buffer.
         e.sort_unstable_by(|x, y| {
-            let sx = &arena[x.0.off as usize..x.0.off as usize + x.0.len as usize];
-            let sy = &arena[y.0.off as usize..y.0.off as usize + y.0.len as usize];
+            let sx = &arena[x.off as usize..x.off as usize + x.len as usize];
+            let sy = &arena[y.off as usize..y.off as usize + y.len as usize];
             sx.cmp(sy)
         });
         g3.sort_unstable_by_key(|r| r.0);
         if e.windows(2).any(|w| {
-            let s0 = &arena[w[0].0.off as usize..w[0].0.off as usize + w[0].0.len as usize];
-            let s1 = &arena[w[1].0.off as usize..w[1].0.off as usize + w[1].0.len as usize];
+            let s0 = &arena[w[0].off as usize..w[0].off as usize + w[0].len as usize];
+            let s1 = &arena[w[1].off as usize..w[1].off as usize + w[1].len as usize];
             s0 == s1
         }) || g3.windows(2).any(|w| w[0].0 == w[1].0)
         {
@@ -305,8 +324,8 @@ impl AutoTable {
     /// anything else (shorter, or with a digit) is minus infinity.
     pub fn lp_word(&self, e: &str) -> f64 {
         let den = self.n as f64 + self.a as f64;
-        if let Some(&(_, n, _)) = self.find(&self.e, |r| r.0, e) {
-            return (n as f64 / den).log10();
+        if let Some(row) = self.find(&self.e, |r| r.span(), e) {
+            return (row.count as f64 / den).log10();
         }
         let b = e.as_bytes();
         if b.len() < UNSEEN_MIN || b.len() > MAX_LEN || !b.iter().all(u8::is_ascii_lowercase) || self.a == 0 {
@@ -322,17 +341,17 @@ impl AutoTable {
 
     /// Whether the table has an `E` row for `e` (tools: "not in the table").
     pub fn has(&self, e: &str) -> bool {
-        self.find(&self.e, |r| r.0, e).is_some()
+        self.find(&self.e, |r| r.span(), e).is_some()
     }
 
     /// Every `E` row: the word and its count (docs/spec/prediction.md §3.5: the English completions of an open run).
     pub fn words(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.e.iter().map(|&(w, n, _)| (self.s(w), n))
+        self.e.iter().map(|r| (self.s(r.span()), r.count))
     }
 
     /// The words marked `nopredict` (docs/spec/prediction.md §3.5: left out of the English completions; typing and the auto decision ignore it).
     pub fn no_predict_words(&self) -> impl Iterator<Item = &str> {
-        self.e.iter().filter(|r| r.2).map(|r| self.s(r.0))
+        self.e.iter().filter(|r| r.nopredict).map(|r| self.s(r.span()))
     }
 }
 
@@ -621,5 +640,21 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEC-3A-09: `ERow` is packed to 16 bytes, preserves `u64` counts > `u32::MAX` and `nopredict`,
+    /// and `field_bytes()` accounts for `e` at 16 bytes/row.
+    #[test]
+    fn erow_packed_layout_preserves_u64_count_and_nopredict() {
+        assert_eq!(std::mem::size_of::<ERow>(), 16);
+        let big_count = u64::from(u32::MAX) + 123_456;
+        let text = format!(
+            "T\t1000\nN\t10\nA\t5\nL\t5\t10\nE\tok\t{big_count}\tnopredict\nE\thi\t42\nG\t^^s\t2\n"
+        );
+        let t = AutoTable::parse(&text).unwrap();
+        assert_eq!(t.words().collect::<Vec<_>>(), [("hi", 42), ("ok", big_count)]);
+        assert_eq!(t.no_predict_words().collect::<Vec<_>>(), ["ok"]);
+        let e_bytes = t.field_bytes().into_iter().find(|(k, _, _)| *k == "e").unwrap().1;
+        assert_eq!(e_bytes, 2 * 16);
     }
 }

@@ -2058,7 +2058,7 @@ fn forget_a_frozen_word_redecodes_it_without_the_record() {
     .unwrap()[0]
         .1
         .iter()
-        .map(|w| w.0)
+        .map(|w| w.0.as_str())
         .collect::<String>();
     assert_ne!(want, a_taught, "the unlearned decode differs from the taught word");
     println!("forget on frozen A: {} (taught {a_taught}, unlearned {want})", o.preedit);
@@ -2093,7 +2093,7 @@ fn forget_a_cut_learned_word_leaves_no_pieces() {
     .unwrap()[0]
         .1
         .iter()
-        .map(|w| w.0)
+        .map(|w| w.0.as_str())
         .collect::<String>();
     println!("cut learned word, forgotten: {got} (shown with the record: 井官工作)");
     assert_eq!(got, format!("井{mid}工作"));
@@ -2503,7 +2503,7 @@ fn decode_with(e: &Engine, lexicon: &str, reading: &str, sinit: lm::Sinit, readi
     lm::decode_segment_fuzzy(&capped, &syls(reading), &s.lm, s.lm.scoring(lm::Profile::Chat), "<s>", lm::End::Eos, core::BEAM_S1, Some(&learn), true, 0, core::fuzzy::DELTA_SOUND, None, None, None)
         .unwrap()
         .into_iter()
-        .map(|(sc, ws)| (ws.iter().map(|w| w.0).collect::<String>(), sc, ws[0].1, ws[0].5))
+        .map(|(sc, ws)| (ws.iter().map(|w| w.0.as_str()).collect::<String>(), sc, ws[0].1, ws[0].5))
         .collect()
 }
 

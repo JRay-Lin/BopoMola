@@ -93,7 +93,7 @@ fn an_image_round_trips_and_the_text_core_passes_the_same_checks() {
     let l = small();
     l.core.validate().unwrap();
     let b = image_of(&l);
-    assert_eq!(encode_unhashed(l.core.to_parts(), &l.core.meta), l.core.image(), "the text core's own image is the encoding of its tables");
+    assert_eq!(encode_unhashed(l.core.to_parts(), &l.core.meta), &*l.core.image(), "the text core's own image is the encoding of its tables");
     assert!(l.core.image()[HASH_AT..HASH_AT + 32].iter().all(|&c| c == 0) && b[HEADER_LEN..] == l.core.image()[HEADER_LEN..], "the in-memory image differs from the file's only in the hash");
     let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice())).unwrap();
     assert_eq!(encode(core.to_parts(), &core.meta), b, "serialize(parse(f)) == f");
@@ -400,7 +400,7 @@ fn sweep(l: &Lexicon) {
         let k: Vec<String> = l.reading_syllables(r).iter().map(|s| s.to_string()).collect();
         for c in [false, true] {
             for (w, _) in l.entries_with(&k, c) {
-                let _ = (l.has_with(&k, w, c), l.has_word(w), l.word_info(w), l.is_overlay_only(w), l.best_word_score(w));
+                let _ = (l.has_with(&k, &w, c), l.has_word(&w), l.word_info(&w), l.is_overlay_only(&w), l.best_word_score(&w));
             }
         }
         let _ = l.colloq_range(&k);
@@ -658,7 +658,7 @@ fn digit_meta() -> Meta {
 /// The image of `small()` with the table of `DIGITS` in it, the table's sections changed by `f` first (the hash is the encoder's).
 fn digit_image(f: impl FnOnce(&mut [Vec<u8>; 8])) -> Vec<u8> {
     let mut p = small().core.to_parts();
-    p.digits = crate::digits::DigitTable::parse(DIGITS).unwrap().sections().map(<[u8]>::to_vec);
+    p.digits = crate::digits::DigitTable::parse(DIGITS).unwrap().sections().map(|s| s.into_owned());
     f(&mut p.digits);
     encode(p, &digit_meta())
 }
@@ -705,7 +705,7 @@ fn digit_table_cases() {
     assert_eq!(digit_case(|d| d[D_META].extend_from_slice(&[0; 8])), Err(E::DigitPresence), "a meta section of 14 values");
     // The table is there and the header says `digits.tsv` was not.
     let mut p = small().core.to_parts();
-    p.digits = crate::digits::DigitTable::parse(DIGITS).unwrap().sections().map(<[u8]>::to_vec);
+    p.digits = crate::digits::DigitTable::parse(DIGITS).unwrap().sections().map(|s| s.into_owned());
     assert_eq!(check_image(&encode(p, &small().core.meta)), Err(E::DigitPresence), "a table in a file whose digits.tsv is marked absent");
     // 30, 31: the arena and the keys' spans. Row 0 of `d` is 我 (3 bytes at offset 0).
     assert_eq!(digit_case(|d| d[D_ARENA][0] = 0xff), Err(E::DigitArena), "the arena is not UTF-8");
@@ -989,4 +989,544 @@ fn build_image_and_open_refuse_non_regular_sources_without_blocking() {
             }
         }
     }
+}
+
+/// SEC-3A-02: `CoreBytes::Cached(BlockFile)` holds an open `File` descriptor so unlinking and
+/// atomically replacing `lexicon-core.sjlx` on disk leaves the already-open `Core` and its
+/// `DigitTable` reading the original inode cleanly.
+#[cfg(unix)]
+#[test]
+fn block_cached_core_survives_unlink_and_replace_via_inode() {
+    let delta = crate::tone3::neutral_delta();
+    let d = engine_dir("unlink-inode", Some(DIGITS));
+    let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+    let img = build_image(&d).unwrap();
+    write_atomic(&bin, &img).unwrap();
+    let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+    assert!(core.is_block_cached(), "lexbin::open must back Core with CoreBytes::Cached");
+    let lex = Lexicon::over(Arc::clone(&core));
+    let dt = crate::digits::DigitTable::of_core(Arc::clone(&core)).expect("digit table in image");
+    let before_entries: Vec<(String, u64)> = lex.entries(&["ㄅㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s.to_bits())).collect();
+    let before_digits: Vec<String> = dt.all_words().into_iter().collect();
+
+    // Unlink and replace the path with junk bytes (new inode).
+    std::fs::remove_file(&bin).unwrap();
+    std::fs::write(&bin, b"replaced-different-inode-garbage").unwrap();
+    crate::block_cache::purge_all();
+
+    // Old Core and DigitTable still read from the unlinked inode cleanly after cache purge.
+    let after_entries: Vec<(String, u64)> = lex.entries(&["ㄅㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s.to_bits())).collect();
+    let mut after_digits: Vec<String> = dt.all_words().into_iter().collect();
+    let mut before_digits = before_digits;
+    before_digits.sort();
+    after_digits.sort();
+    assert_eq!(after_entries, before_entries);
+    assert_eq!(after_digits, before_digits);
+    assert_eq!(lex.word_info("八").map(|x| x.1), Some(-3.0));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// SEC-3A-02: Post-load truncation, corrupt UTF-8 in `words`, oversized `Ent::len > MAX_WORD_BYTES`,
+/// and OOB `by_word` index on `CoreBytes::Cached` all fail closed with `block_cache::IO_PANIC_MSG`
+/// (pathless R2).
+#[cfg(unix)]
+#[test]
+fn block_cached_core_fail_closed_on_post_load_corruption_and_truncation() {
+    use std::io::{Seek, SeekFrom, Write};
+    let delta = crate::tone3::neutral_delta();
+    fn assert_io_panic(label: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+        let err = std::panic::catch_unwind(f).expect_err(&format!("{label}: must panic fail-closed"));
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert_eq!(msg, crate::block_cache::IO_PANIC_MSG, "{label}: panic must be exact pathless IO_PANIC_MSG");
+    }
+
+    // Case 1: Post-load truncation to 0 bytes.
+    {
+        let d = engine_dir("sec3a02-trunc", Some(DIGITS));
+        let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+        write_atomic(&bin, &build_image(&d).unwrap()).unwrap();
+        let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+        let lex = Lexicon::over(Arc::clone(&core));
+        std::fs::OpenOptions::new().write(true).open(&bin).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+        assert_io_panic("truncated core entries", || {
+            let _ = lex.entries(&["ㄅㄚ".to_string()]);
+        });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Case 2: Post-load corrupt UTF-8 in `words` section.
+    {
+        let d = engine_dir("sec3a02-utf8", None);
+        let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+        let img = build_image(&d).unwrap();
+        let (w_off, w_len) = seg(&img, SEG_WORDS);
+        write_atomic(&bin, &img).unwrap();
+        let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+        let lex = Lexicon::over(Arc::clone(&core));
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+            f.seek(SeekFrom::Start(w_off as u64)).unwrap();
+            f.write_all(&vec![0xFFu8; w_len]).unwrap();
+            f.sync_all().unwrap();
+        }
+        crate::block_cache::purge_all();
+        assert_io_panic("corrupt utf8 words", || {
+            let _ = lex.entries(&["ㄅㄚ".to_string()]);
+        });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Case 3: Post-load oversized `Ent::len > MAX_WORD_BYTES` (257).
+    {
+        let d = engine_dir("sec3a02-entlen", None);
+        let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+        let img = build_image(&d).unwrap();
+        let (e_off, _) = seg(&img, SEG_ENTS);
+        write_atomic(&bin, &img).unwrap();
+        let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+            // Ent layout: [off: u32, len: u32, score: f64] -> overwrite len of entry 0 with MAX_WORD_BYTES + 1
+            f.seek(SeekFrom::Start((e_off + 4) as u64)).unwrap();
+            f.write_all(&((MAX_WORD_BYTES as u32) + 1).to_le_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        crate::block_cache::purge_all();
+        assert_io_panic("oversized Ent::len", || {
+            let _ = core.word(0);
+        });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Case 4: Post-load OOB `by_word` entry index (`u32::MAX`).
+    {
+        let d = engine_dir("sec3a02-byword", None);
+        let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+        let img = build_image(&d).unwrap();
+        let (bw_off, bw_len) = seg(&img, SEG_BY_WORD);
+        write_atomic(&bin, &img).unwrap();
+        let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+        let lex = Lexicon::over(Arc::clone(&core));
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+            f.seek(SeekFrom::Start(bw_off as u64)).unwrap();
+            f.write_all(&vec![0xFFu8; bw_len]).unwrap();
+            f.sync_all().unwrap();
+        }
+        crate::block_cache::purge_all();
+        assert_io_panic("oob by_word", || {
+            let _ = lex.word_info("八");
+        });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// SEC-3A-02: `WordBuf` and `KeyIds` cross-variant parity (`Eq`, `Ord`, `Hash`, `Deref`) across
+/// boundary lengths 1, 16, 17, 64, 65, 256.
+#[test]
+fn word_buf_and_key_ids_cross_variant_parity_at_boundaries() {
+    use crate::{KeyIds, WordBuf};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of<T: Hash>(v: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    for len in [1usize, 16, 17, 64, 65, 256] {
+        let s: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let borrowed = WordBuf::Borrowed(&s);
+        let owned = WordBuf::Owned(s.clone().into_boxed_str());
+        assert_eq!(borrowed, owned, "len {len}");
+        assert_eq!(borrowed.cmp(&owned), std::cmp::Ordering::Equal, "len {len}");
+        assert_eq!(hash_of(&borrowed), hash_of(&owned), "len {len}");
+        assert_eq!(borrowed.as_str(), s.as_str());
+        assert_eq!(&*owned, s.as_str());
+        assert_eq!(borrowed, s.as_str());
+        assert_eq!(owned, s);
+        if len <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..len].copy_from_slice(s.as_bytes());
+            let inline = WordBuf::Inline { buf, len: len as u8 };
+            assert_eq!(inline, borrowed, "inline len {len}");
+            assert_eq!(inline, owned, "inline len {len}");
+            assert_eq!(inline.cmp(&owned), std::cmp::Ordering::Equal, "inline cmp len {len}");
+            assert_eq!(hash_of(&inline), hash_of(&borrowed), "inline hash len {len}");
+            assert_eq!(inline.as_str(), s.as_str());
+        }
+
+        // KeyIds parity at numeric boundaries (including > 255 where little-endian byte order differs from u32 order).
+        let ids: Vec<u32> = (0..len).map(|i| (i as u32) * 257 + 1).collect();
+        let bytes: Vec<[u8; 4]> = ids.iter().map(|id| id.to_le_bytes()).collect();
+        let slice_k = KeyIds::Slice(&bytes);
+        let heap_k = KeyIds::Heap(ids.clone().into_boxed_slice());
+        assert_eq!(slice_k, heap_k, "KeyIds len {len}");
+        assert_eq!(slice_k.cmp(&heap_k), std::cmp::Ordering::Equal, "KeyIds cmp len {len}");
+        assert_eq!(slice_k.len(), len);
+        assert_eq!(heap_k.len(), len);
+        assert_eq!(slice_k.first(), ids.first().copied());
+        assert_eq!(heap_k.first(), ids.first().copied());
+        assert_eq!(slice_k.cmp_ids(&ids), std::cmp::Ordering::Equal);
+        assert_eq!(heap_k.cmp_ids(&ids), std::cmp::Ordering::Equal);
+        if len <= 16 {
+            let mut ibuf = [0u32; 16];
+            ibuf[..len].copy_from_slice(&ids);
+            let inline_k = KeyIds::Inline { buf: ibuf, len: len as u8 };
+            assert_eq!(inline_k, slice_k, "KeyIds inline len {len}");
+            assert_eq!(inline_k, heap_k, "KeyIds inline len {len}");
+            assert_eq!(inline_k.cmp(&heap_k), std::cmp::Ordering::Equal, "KeyIds inline cmp len {len}");
+            assert_eq!(inline_k.cmp_ids(&ids), std::cmp::Ordering::Equal);
+        }
+    }
+}
+
+/// SEC-3A-02: text-built `Core` (`CoreBytes::Owned`) returns `core_image_hash() == None` and
+/// `predidx::open` rejects it with `PredidxError::LexiconNotMapped`.
+#[test]
+fn text_core_image_hash_is_none_and_predidx_rejects_with_lexicon_not_mapped() {
+    let delta = crate::tone3::neutral_delta();
+    let d = engine_dir("sec3a02-notmapped", None);
+    let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+    write_atomic(&bin, &build_image(&d).unwrap()).unwrap();
+    let mapped_core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+    let mapped_lex = Arc::new(Lexicon::over(Arc::clone(&mapped_core)));
+    assert!(mapped_lex.core_image_hash().is_some(), "CoreBytes::Cached must expose core_image_hash()");
+
+    let lm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("data/lm/bigram.sjlm");
+    let lm = Lm::load(&lm_path).unwrap();
+    let pi_bytes = crate::predidx::build_image(&d, &lm_path).unwrap();
+    let pi_path = d.join("predidx-core.sjpi");
+    write_atomic(&pi_path, &pi_bytes).unwrap();
+
+    // Text-built Core has core_image_hash() == None -> predidx::open rejects with LexiconNotMapped.
+    let text_lex = Arc::new(small());
+    assert!(text_lex.core_image_hash().is_none(), "CoreBytes::Owned must return core_image_hash() == None");
+    let err = crate::predidx::open(&pi_path, text_lex, &lm, None).err();
+    assert_eq!(err, Some(crate::predidx::PredidxError::LexiconNotMapped));
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(mapped_lex);
+    drop(mapped_core);
+    drop(lm);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// SEC-3A-08: bulk startup scans (`Core::to_parts`, `DigitTable::all_words_sharded`,
+/// `DigitTable::sections`, `LayerBuilder::finish` hit scan) read via `read_direct_exact_at`
+/// and leave `BlockCache` completely unpolluted (`resident_bytes() == 0`).
+/// Runs in an isolated single-threaded child process so concurrent tests cannot race on the
+/// global `BlockCache`.
+#[cfg(unix)]
+#[test]
+fn bulk_startup_scans_do_not_pollute_block_cache() {
+    const CHILD_ENV: &str = "SHANJIE_SEC3A08_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let delta = crate::tone3::neutral_delta();
+        let d = engine_dir("sec3a08-direct", Some(DIGITS));
+        let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+        write_atomic(&bin, &build_image(&d).unwrap()).unwrap();
+        let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+        let lex = Lexicon::over(Arc::clone(&core));
+        let dt = crate::digits::DigitTable::of_core(Arc::clone(&core)).expect("digit table");
+
+        crate::block_cache::purge_all();
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "premise: cache starts empty");
+
+        let _parts = core.to_parts();
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "Core::to_parts polluted BlockCache");
+
+        let _secs = dt.sections();
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "DigitTable::sections polluted BlockCache");
+
+        let _sharded = dt.all_words_sharded();
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "DigitTable::all_words_sharded polluted BlockCache");
+
+        let _all = dt.all_words();
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "DigitTable::all_words polluted BlockCache");
+
+        // Bulk main-reading scan used by LayerBuilder::finish (`hit` / `redo` scan) must stay direct.
+        let mut hit = std::collections::HashSet::new();
+        hit.insert("八");
+        let mut matched_readings = 0usize;
+        core.scan_main_readings_for_words(&hit, |_, _, _, _| matched_readings += 1);
+        assert!(matched_readings > 0, "premise: hit scan found reading(s) containing 八");
+        assert_eq!(crate::block_cache::resident_bytes(), 0, "Core::scan_main_readings_for_words polluted BlockCache");
+
+        // LayerBuilder::finish itself still builds the exact layered lexicon cleanly.
+        let layered = lex.with_layer("ㄆㄧㄚ\t八\t-5\tacg\n").unwrap();
+        assert!(layered.has(&["ㄆㄧㄚ".to_string()], "八"));
+
+        std::fs::remove_dir_all(&d).unwrap();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lexbin::tests::bulk_startup_scans_do_not_pollute_block_cache", "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "SEC-3A-08 child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Verify `first_syl_off`, `by_word_fence`, and single-read `Core::range` / `colloq_range_of`
+/// produce bit-exact results on both `CoreBytes::Owned` and `CoreBytes::Cached` across all
+/// edge cases: empty `ids`, unknown `syl_id >= syl_names.len()`, words `< 8`, `== 8`, `> 8` bytes,
+/// > 512 distinct words spanning multiple `BY_WORD_STRIDE = 256` fences, shared 8-byte prefixes
+/// crossing a fence boundary, before-first / after-last / NUL queries, and `r == n - 1` boundaries.
+#[test]
+fn lookup_dirs_and_single_read_range_exact_equivalence() {
+    let mut base_txt = String::new();
+    // Single-syllable and multi-syllable readings with matching char/syllable counts:
+    // words < 8 bytes (1, 2, 3, 6 bytes), == 8 bytes (8 ASCII bytes, and 2 CJK + 2 ASCII = 8 bytes), and > 8 bytes (9, 12 bytes).
+    let sample_rows = [
+        ("ㄅㄚ", "a", -1.01),
+        ("ㄅㄚ", "一", -1.02),
+        ("ㄅㄚ-ㄇㄚ", "ab", -1.03),
+        ("ㄅㄚ-ㄇㄚ", "十二", -1.04),
+        ("ㄅㄚ-ㄇㄚ-ㄆㄚ", "abc", -1.05),
+        ("ㄅㄚ-ㄇㄚ-ㄆㄚ", "測試詞", -1.06),
+        ("ㄅㄚ-ㄇㄚ-ㄆㄚ-ㄈㄚ", "一二ab", -1.07), // 3 + 3 + 1 + 1 = 8 bytes exact
+        ("ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ", "abcdefgh", -1.08), // 8 bytes exact
+        ("ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ-ㄅㄚ", "01234567", -1.09), // 8 bytes exact
+    ];
+    for (r, w, s) in sample_rows {
+        assert_eq!(w.chars().count(), r.split('-').count());
+        base_txt.push_str(&format!("{r} {w} {s}\n"));
+    }
+    // 320 4-char CJK words (12 bytes each) sharing the exact same first 8 UTF-8 bytes ("測試試" = 9 bytes)
+    // -> guaranteed to cross a `BY_WORD_STRIDE = 256` fence boundary with identical BE64 prefix!
+    for i in 0..320u32 {
+        let ch = char::from_u32(0x4E00 + i).unwrap();
+        let w = format!("測試試{ch}");
+        let score = -2.0 - (i as f64) * 0.001;
+        base_txt.push_str(&format!("ㄅㄚ-ㄇㄚ-ㄆㄚ-ㄈㄚ {w} {score}\n"));
+    }
+    // 320 more distinct 1-char and 2-char CJK words across 3 different first syllables -> > 640 total distinct words (3+ fences).
+    for i in 0..320u32 {
+        let c1 = char::from_u32(0x5000 + i).unwrap();
+        let c2 = char::from_u32(0x5200 + i).unwrap();
+        let score = -3.0 - (i as f64) * 0.001;
+        let syl = if i % 3 == 0 { "ㄆㄚ" } else if i % 3 == 1 { "ㄇㄚ" } else { "ㄈㄚ" };
+        base_txt.push_str(&format!("{syl} {c1} {score}\n"));
+        base_txt.push_str(&format!("{syl}-ㄅㄚ {c1}{c2} {score}\n"));
+    }
+    // Colloquial readings (3 readings so we test both `i < n_colloq - 1` and `i == n_colloq - 1`).
+    let overlay_txt = format!(
+        "ㄅㄚ\t啊\t-5.0\t{}\nㄆㄚ\t吧\t-5.1\t{}\nㄇㄚ\t嗎\t-5.2\t{}\n",
+        crate::tone3::COLLOQ_TAG,
+        crate::tone3::COLLOQ_TAG,
+        crate::tone3::COLLOQ_TAG
+    );
+
+    let d = small_dir("lookup-dirs-equiv");
+    std::fs::write(d.join("mcbpmf-data.txt"), &base_txt).unwrap();
+    std::fs::write(d.join("overlay-add.tsv"), &overlay_txt).unwrap();
+    std::fs::write(d.join("sandhi-add.tsv"), "").unwrap();
+    std::fs::write(d.join("names-add.tsv"), "").unwrap();
+    std::fs::write(d.join("variant-order.tsv"), "").unwrap();
+
+    let delta = crate::tone3::neutral_delta();
+    let owned_lex = crate::Lexicon::parse_with(&base_txt, Some(&overlay_txt)).unwrap();
+    let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+    write_atomic(&bin, &build_image(&d).unwrap()).unwrap();
+    let cached_core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+    assert!(cached_core.is_block_cached(), "opened image must be CoreBytes::Cached");
+    let cached_lex = Lexicon::over(Arc::clone(&cached_core));
+
+    // Reference unindexed sorted word table.
+    let n_words = owned_lex.core_word_count();
+    assert!(n_words > 600, "need > 512 distinct words to exercise multiple 256-stride fences, got {n_words}");
+    let all_words: Vec<String> = (0..n_words as u32).map(|w| owned_lex.word_by_wix(w).to_string()).collect();
+    assert!(all_words.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()), "reference words strictly sorted");
+
+    let check_core = |label: &str, lex: &Lexicon| {
+        let core = &lex.core;
+        let sv = core.startup_view();
+        let lv = lex.startup_view();
+        assert!(!core.first_syl_off.is_empty(), "{label}: first_syl_off must be populated");
+        assert!(!core.by_word_fence.is_empty(), "{label}: by_word_fence must be populated");
+
+        // 1. `Core::find` edge cases: empty ids, out-of-range syl_id, all present readings, absent readings.
+        assert_eq!(core.find(&[]), None, "{label}: empty ids");
+        assert_eq!(sv.find(&[]), None, "{label}: sv empty ids");
+        let oob = core.syl_names.len() as u32;
+        assert_eq!(core.find(&[oob]), None, "{label}: syl_id == syl_names.len()");
+        assert_eq!(sv.find(&[oob]), None, "{label}: sv syl_id == syl_names.len()");
+        assert_eq!(core.find(&[u32::MAX]), None, "{label}: syl_id == u32::MAX");
+        assert_eq!(sv.find(&[u32::MAX]), None, "{label}: sv syl_id == u32::MAX");
+
+        let nr = core.n_readings();
+        let mut expected_singles = Vec::new();
+        let mut prev_end = 0usize;
+        for r in 0..nr {
+            let k: Vec<u32> = core.key_of(&core.reading(r)).iter().collect();
+            assert_eq!(core.find(&k), Some(r), "{label}: find(reading {r})");
+            assert_eq!(sv.find(&k), Some(r), "{label}: sv.find(reading {r})");
+            let rg = core.range(r);
+            assert_eq!(rg, sv.range(r), "{label}: range({r}) parity");
+            assert_eq!(rg.start, prev_end, "{label}: contiguous reading range {r}");
+            assert!(!rg.is_empty(), "{label}: non-empty reading range {r}");
+            prev_end = rg.end;
+            if k.len() == 1 {
+                expected_singles.push((k[0], rg));
+            }
+            // Absent multi-syllable key starting with an existing first syllable.
+            let mut absent = k.clone();
+            absent.push(oob);
+            assert_eq!(core.find(&absent), None, "{label}: absent suffix on reading {r}");
+            assert_eq!(sv.find(&absent), None, "{label}: sv absent suffix on reading {r}");
+        }
+        // Explicitly check last reading boundary `r == nr - 1`.
+        assert!(nr >= 2);
+        let last_rg = core.range(nr - 1);
+        assert_eq!(last_rg, sv.range(nr - 1), "{label}: last reading range parity");
+        // Colloquial ranges: both `i < n_colloq - 1` and `i == n_colloq - 1`.
+        let nc = core.n_colloq();
+        assert_eq!(nc, 3, "{label}: expected 3 colloquial readings");
+        for i in 0..nc {
+            let crg = core.colloq_range_of(i);
+            assert_eq!(crg, sv.colloq_range_of(i), "{label}: colloq_range_of({i}) parity");
+            assert_eq!(crg.start, prev_end, "{label}: contiguous colloq range {i}");
+            prev_end = crg.end;
+        }
+        assert_eq!(prev_end, core.n_ents(), "{label}: ranges must tile all entries");
+        assert_eq!(lv.single_readings(), expected_singles, "{label}: single_readings parity");
+
+        // 2. `Core::word_index` exact `Result<usize, usize>` equivalence on every present word.
+        for (i, w) in all_words.iter().enumerate() {
+            assert_eq!(core.word_index(w), Ok(i), "{label}: word_index({w})");
+            assert_eq!(sv.word_index(w), Ok(i), "{label}: sv.word_index({w})");
+        }
+        // Absent probes: before first, after last, fence boundaries, shared 8-byte prefix interior, NUL byte fallback.
+        let mut probes: Vec<String> = vec![
+            String::new(),
+            "\x01".to_string(),
+            "\0".to_string(),
+            "0123456".to_string(),
+            "01234568".to_string(),
+            "a\0b".to_string(),
+            "abcdefg".to_string(),
+            "abcdefgh\0".to_string(),
+            "abcdefgh0000a".to_string(),
+            "abcdefgh0127a".to_string(),
+            "abcdefgh0255a".to_string(),
+            "abcdefgh0256a".to_string(),
+            "abcdefgh0319a".to_string(),
+            "abcdefgh9999".to_string(),
+            "p000".to_string(),
+            "p255_w0255a".to_string(),
+            "p256_w0256a".to_string(),
+            "~~~~~~".to_string(),
+            "一二aa".to_string(),
+            "一二ac".to_string(),
+            "測試試".to_string(),
+            "測試試\u{4DFF}".to_string(),
+            "測試試\u{4E80}!".to_string(),
+            "測試試\u{4EFF}!".to_string(),
+            "測試試\u{4F00}!".to_string(),
+            "測試試\u{9FFF}".to_string(),
+            "龜".to_string(),
+        ];
+        // Add probes right around every 256-stride fence boundary.
+        for stride in (256..n_words).step_by(256) {
+            probes.push(format!("{}!", all_words[stride - 1]));
+            probes.push(format!("{}!", all_words[stride]));
+        }
+        for q in &probes {
+            let expected = all_words.binary_search_by(|w| w.as_bytes().cmp(q.as_bytes()));
+            assert_eq!(core.word_index(q), expected, "{label}: word_index probe {q:?}");
+            assert_eq!(sv.word_index(q), expected, "{label}: sv.word_index probe {q:?}");
+        }
+    };
+
+    check_core("Owned", &owned_lex);
+    check_core("Cached", &cached_lex);
+
+    // Single-reading core edge case (`n_readings == 1`, so `r == n - 1 == 0`).
+    let single_lex = crate::Lexicon::parse("ㄅㄚ 八 -1.0\n").unwrap();
+    assert_eq!(single_lex.core.n_readings(), 1);
+    assert_eq!(single_lex.core.range(0), 0..1);
+    assert_eq!(single_lex.core.startup_view().range(0), 0..1);
+    assert_eq!(single_lex.core.word_index("八"), Ok(0));
+    assert_eq!(single_lex.core.word_index("七"), Err(0));
+    assert_eq!(single_lex.core.word_index("十"), Err(1));
+
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(cached_lex);
+    drop(cached_core);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Verify `Core::startup_view()` drops its transient `TempMapped` immediately (leaving 0 persistent
+/// mmap VMA for this fixture's `(dev, ino)`), and that a zero-length pack word span on a cached core
+/// returns `""` without panicking.
+#[test]
+fn startup_view_leaves_zero_persistent_vma() {
+    let delta = crate::tone3::neutral_delta();
+    let d = engine_dir("sv-zero-vma", Some(DIGITS));
+    let bin = d.join(crate::engine::LEXICON_BIN_FILE);
+    write_atomic(&bin, &build_image(&d).unwrap()).unwrap();
+    let core = Arc::new(open(&bin, &d, true, delta, true).unwrap());
+    assert!(core.is_block_cached(), "opened core must use BlockFile");
+    let lex = Lexicon::over(Arc::clone(&core));
+
+    {
+        let sv = core.startup_view();
+        assert_eq!(sv.range(0), core.range(0));
+        let w = sv.word(0);
+        assert_eq!(sv.word_index(&w), core.word_index(&w));
+        assert!(!lex.startup_view().single_readings().is_empty());
+    }
+    // After `sv` drops, no persistent mapping may remain for this fixture's `(dev, ino)`.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&bin).expect("stat fixture bin");
+        let dev = meta.dev();
+        let want_maj = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+        let want_min = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
+        let want_ino = meta.ino();
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        assert!(
+            !maps.lines().any(|line| {
+                let mut cols = line.split_whitespace();
+                let dev_col = cols.nth(3);
+                let ino_col = cols.next();
+                let dev_match = dev_col.and_then(|s| s.split_once(':')).is_some_and(|(ma, mi)| {
+                    u32::from_str_radix(ma, 16) == Ok(want_maj) && u32::from_str_radix(mi, 16) == Ok(want_min)
+                });
+                let ino_match = ino_col.and_then(|s| s.parse::<u64>().ok()) == Some(want_ino);
+                dev_match && ino_match
+            }),
+            "persistent mmap VMA found for fixture dev={want_maj:x}:{want_min:x} ino={want_ino} after Core::startup_view() drop"
+        );
+    }
+    assert!(core.is_block_cached());
+
+    // Regression: an empty-word pack row after a non-empty pack word records `off > core.pool_len()`,
+    // `len == 0` and must return `""` on both `Lexicon::str_at` and `LexStartupView::str_at`.
+    let pack = "ㄅㄚ\t中\t-1.0\t\nㄅㄚ\t\t-2.0\t\n";
+    let layered = lex.with_layer_parts(&[(pack, crate::OverlayLayer::PackOther)]).unwrap();
+    let ents = layered.entries(&["ㄅㄚ".to_string()]);
+    assert!(ents.iter().any(|(w, _)| w.as_str().is_empty()), "empty pack word must round-trip without panic");
+    let lv = layered.startup_view();
+    let r = layered.find(&layered.ids(&["ㄅㄚ".to_string()])).unwrap();
+    assert!(lv.range(r).any(|p| lv.word(p).as_str().is_empty()), "startup_view must handle zero-len layer span");
+    drop(lv);
+    drop(layered);
+
+    // Release BlockFile handles (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(lex);
+    drop(core);
+    std::fs::remove_dir_all(&d).unwrap();
 }

@@ -246,7 +246,7 @@ fn total_score_is_the_first_path_score_with_the_boost_in_it() {
     let syls: Vec<String> = READING.split(' ').map(String::from).collect();
     let top = |c: &CappedLexicon| {
         let nb = decode_from_fuzzy_scored(c, &syls, &lm, Profile::Chat, BEAM_S1, "<s>", true, 0, core::fuzzy::DELTA_SOUND, None, None).unwrap();
-        (nb[0].0, nb[0].1.iter().map(|w| w.0).collect::<String>(), nb[0].1.len())
+        (nb[0].0, nb[0].1.iter().map(|w| w.0.as_str()).collect::<String>(), nb[0].1.len())
     };
     let ((_, text0, _), (score1, text1, words1)) = (top(&plain), top(&boosted));
     assert!(text0 != WORD && text1 == WORD && words1 == 1, "premise: the boost puts the table's entry first ({text0}, {text1})");
@@ -374,7 +374,7 @@ fn a_mixed_word_edge_scores_the_boosted_ordinary_path_and_adds_nothing() {
     let top = |on: bool| {
         capped.set_word_boost(on, V);
         let nb = decode_from_fuzzy_scored(&capped, &syls, &lm, Profile::Chat, BEAM_S1, "<s>", true, 0, core::fuzzy::DELTA_SOUND, None, None).unwrap();
-        (nb[0].0, nb[0].1.iter().map(|w| w.0).collect::<String>())
+        (nb[0].0, nb[0].1.iter().map(|w| w.0.as_str()).collect::<String>())
     };
     let ((_, text0), (score1, text1)) = (top(false), top(true));
     assert!(text0 != "世新" && text1 == "世新", "premise: only the boost puts 世新 first over these syllables ({text0}, {text1})");
