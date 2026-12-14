@@ -31,6 +31,7 @@ let package = Package(
         // TIS registration shared by `shanjie install` and the installer (docs/spec/install-and-update.md §5). ShanjieKit stays free of TIS.
         .target(
             name: "ShanjieInstall",
+            dependencies: ["UpdateHost"],
             linkerSettings: [.linkedFramework("Carbon")]
         ),
         .executableTarget(

@@ -481,7 +481,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 
 輸入法 bundle 裡一支不在沙盒、沒有視窗、沒有 entitlements 的命令列程式（SwiftPM target `ShanjieEnable`，邏輯在 `ShanjieInstall`），正式版隨輸入法一起以 Developer ID 簽章、公證（§7.2）。檔名就是系統對話框裡顯示的名字：`Allow "善解輸入法" to enable "BopoMola"?`。
 
-為什麼要它（維護者 2026-12-13 在全新 macOS 27.2（26B123）虛擬機以正式簽章 v1.2.1 量測）：
+2026-12-13 在全新 macOS 27.2（26B123）虛擬機以正式簽章 v1.2.1 量測，系統是否詢問「允許」和呼叫順序有關。
 
 1. 先跑沙盒內的 `shanjie install`（回 3），之後不論是安裝程式的「啟用」，還是非沙盒的程式再呼叫一次 `TISRegisterInputSource`＋`TISEnableInputSource`（都回 `noErr`），系統都不再問要不要允許。這時 `.zhuyin` 模式已是 `enabled=true`、本體仍是 `enabled=false`，安裝程式的 `Registration.decide` 走 `skipNotAccepted`。
 2. 不跑 `shanjie install`，只把 bundle 放進 `~/Library/Input Methods`、`lsregister -f`，再由沒有視窗、不在沙盒的命令列程式呼叫那兩個函式：系統立刻問要不要允許。
@@ -490,9 +490,11 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 規則：
 
 - 參數只認「沒有參數」；其他（含空字串）在碰 TIS 之前以結束碼 2 結束。
-- 只登記包著自己的那份：執行檔真實路徑往上三層要是 `.app`、bundle ID 是正式或開發版 ID、所在資料夾的真實路徑是 `~/Library/Input Methods` 或 `/Library/Input Methods`；不符合就結束碼 1，不碰 TIS（`build/` 底下的組建一律不登記，`docs/spec/release-and-ci.md`）。
-- 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式 → 不呼叫任何會改 TIS 的函式，結束碼 0。其他情況一律跑 §5.8 的完整流程，**不因為模式已列出、還沒接受就跳過**：那正是要靠這次啟用讓系統發問的情況。
-- 完整流程結束時還沒接受：先印一行請使用者在系統對話框按「允許」，之後每 0.5 秒查一次，最多 120 秒（跑 run loop，期間不再呼叫會改 TIS 的函式）；接受了結束碼 0，等不到結束碼 3 並印系統設定的步驟。
+- 執行檔的真實路徑必須正好是 `<root>/<appName>/Contents/Helpers/善解輸入法`。`<root>` 只認 `/Library/Input Methods` 或 `<家目錄真實路徑>/Library/Input Methods`，家目錄取自 `getpwuid(getuid())`。正式版 `善解輸入法.app` 只配 `com.nyanako.inputmethod.shanjie`，開發版 `善解（開發版）.app` 只配 `com.nyanako.inputmethod.shanjie.dev`。路徑、名稱或 ID 不符就以結束碼 1 結束，不碰 TIS。
+- 小指令以 `SecCodeCopySelf` 取得自己，檢查是否由團隊 `2LJ882GPY8` 的 Developer ID Application 簽署。符合時只接受正式版，並用 `SecStaticCodeCheckValidity` 驗證宿主的所有架構與內嵌程式碼，要求與「善解更新」相同的正式版 identifier、簽章鏈和團隊。驗證失敗以結束碼 1 結束。本機 ad-hoc 或其他簽章的小指令可用上述兩種配對，不要求宿主有該團隊的簽章。
+- 已接受（本體與 `.zhuyin` 都在啟用清單）而且沒有啟用中的舊模式時，不呼叫任何會改 TIS 的函式，結束碼 0。其餘情況若一開始已列出模式，每 0.25 秒重讀一次，最多 2 秒，恢復到可跳過的狀態就結束。這段緩衝避免升級換檔時短暫的「未啟用」觸發重複登記，影響 Caps Lock 切換（§8）。
+- 一開始未列出模式，或緩衝結束仍不符合跳過條件，就跑 §5.8 的完整流程。即使模式已列出、仍未接受，也依使用者明確下達的啟用指令嘗試啟用，讓系統有機會詢問「允許」。
+- 啟用後仍未接受時，只有小指令符合上述 Developer ID 要求、macOS 主版本至少為 27，且登入工作階段有圖形介面存取權（`SessionGetInfo` 回報 `sessionHasGraphicAccess`），才印等待提示並每 0.5 秒重查一次，最多 120 秒。期間不再呼叫會改 TIS 的函式，接受了就回 0。可隨時按 Ctrl-C 中止等待，再到系統設定手動加入。任一條件不成立就不提示等待，和逾時一樣回 3 並印出系統設定步驟。
 - 結束碼：0 已啟用；3 系統還沒接受或模式還沒列出；1 登記、啟用失敗或 host 不合格；2 用法錯誤。
 - defaults 傳 `UserDefaults(suiteName: <bundle ID>)`，與安裝程式相同（§5.10）。
 - 本機 ad-hoc 簽章的開發版：系統沒有發問（2026-12-13，macOS 27.2.1，以本機簽章的 App 呼叫同樣兩個函式時量到），照結束碼 3 的步驟手動加入。
@@ -508,9 +510,9 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 | `registrationFailed` | `enable: TISRegisterInputSource failed` | 1 |
 | `enableFailed` | `enable: TISEnableInputSource failed` | 1 |
 | `modeNotListed` | `enable: the input mode is not listed yet` ＋系統設定的步驟 | 3 |
-| `notAccepted`（等了 120 秒） | `enable: the system has not accepted the input method yet` ＋系統設定的步驟 | 3 |
+| `notAccepted`（不等待或等待逾時） | `enable: the system has not accepted the input method yet` ＋系統設定的步驟 | 3 |
 
-開始等待時印 `enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method`。`TISRegisterInputSource` 回錯誤而模式仍列出時另加 `enable: warning: TISRegisterInputSource failed`；停用舊模式失敗另加 `enable: warning: TISDisableInputSource failed`。
+開始等待時印 `enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method. Press Ctrl-C at any time to skip waiting and add it in System Settings.`。`TISRegisterInputSource` 回錯誤而模式仍列出時另加 `enable: warning: TISRegisterInputSource failed`。停用舊模式失敗另加 `enable: warning: TISDisableInputSource failed`。
 
 ## 7. 發版（與更新有關的部分）
 
@@ -664,7 +666,7 @@ EOF
 | `RegistrationTests` | `macos/Tests/ShanjieInstallTests/RegistrationTests.swift` | 已啟用清單的判定、`decide` 全部組合、`accepted` 需要本體與 `.zhuyin`、未列出會重讀 2 秒、`moved` 永遠走完整流程、跳過時不改任何東西（以注入的計數斷言）、`waitUntilAccepted`（5 秒內接受／一直沒接受）、完整流程後不等 |
 | `InstallerFlowTests` | `macos/Tests/ShanjieInstallTests/InstallerFlowTests.swift` | 每個結果對應的畫面、換位置後的表格每一格、系統設定監看條件、挑 `.zhuyin` 模式、複製路徑的倚天延續（等檔案到磁碟才換檔、等待有上限、沒有延續時只換檔）、`layoutOnDisk` |
 | `InstallCommandTests` | `macos/Tests/ShanjieInstallTests/InstallCommandTests.swift` | `shanjie install` 的結束碼與訊息 |
-| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）：只接受零個參數、從執行檔的真實路徑確認 host 位置與 ID、已接受且沒有舊模式才跳過、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
+| `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、升級時重讀最多 2 秒與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
 
 - 不呼叫 TIS：狀態用注入的；沒有 `UpdateHost` 以外的 Sparkle 呼叫在測試裡。
 - `Updater` 與 `ShanjieUpdater` 的 Sparkle 接線不在單元測試裡（app target 沒有測試），由 §10.4 的虛擬機項目驗證。

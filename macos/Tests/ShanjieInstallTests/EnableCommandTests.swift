@@ -39,20 +39,117 @@ final class EnableCommandTests: XCTestCase {
         let valid = try fixture(in: installed, name: "善解輸入法.app", id: shipping)
         let validDev = try fixture(in: installed, name: "善解（開發版）.app", id: dev)
         let uninstalled = try fixture(in: build, name: "善解輸入法.app", id: shipping)
-        let wrongID = try fixture(in: installed, name: "其他.app", id: "org.example.ime")
-        let noPlist = try fixture(in: installed, name: "無清單.app", id: nil)
+        let wrongName = try fixture(in: installed, name: "改名.app", id: shipping)
+        let nested = try fixture(in: installed.appendingPathComponent("extra"), name: "善解輸入法.app", id: shipping)
+        let helpers = valid.deletingLastPathComponent()
+        let renamed = helpers.appendingPathComponent("其他指令")
+        let misplaced = helpers.deletingLastPathComponent().appendingPathComponent("MacOS/善解輸入法")
+        try fs.createDirectory(at: misplaced.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: renamed)
+        try Data().write(to: misplaced)
         let wrongExtension = try fixture(in: installed, name: "善解.bundle", id: dev)
         let helperLink = root.appendingPathComponent("helper")
-        let installedLink = installed.appendingPathComponent("指向組建.app")
         try fs.createSymbolicLink(at: helperLink, withDestinationURL: valid)
-        try fs.createSymbolicLink(at: installedLink,
-                                  withDestinationURL: uninstalled.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
 
-        XCTAssertEqual(EnableCommand.host(executablePath: helperLink.path, home: homeLink.path)?.bundleID, shipping)
-        XCTAssertEqual(EnableCommand.host(executablePath: validDev.path, home: homeLink.path)?.bundleID, dev)
-        let linkedBuild = installedLink.appendingPathComponent("Contents/Helpers/善解輸入法")
-        for path in [uninstalled, linkedBuild, wrongID, noPlist, wrongExtension, root.appendingPathComponent("missing")] {
-            XCTAssertNil(EnableCommand.host(executablePath: path.path, home: home.path), path.path)
+        func localHost(_ path: URL) -> EnableCommand.Host? {
+            EnableCommand.host(executablePath: path.path, home: homeLink.path, selfIsDeveloperID: false) { _ in
+                XCTFail("Local builds do not require a Developer ID host")
+                return false
+            }
+        }
+        XCTAssertEqual(localHost(helperLink)?.bundleID, shipping)
+        XCTAssertEqual(localHost(validDev)?.bundleID, dev)
+        for path in [uninstalled, wrongName, nested, renamed, misplaced, wrongExtension, root.appendingPathComponent("missing")] {
+            XCTAssertNil(localHost(path), path.path)
+        }
+        for (name, id) in [("善解輸入法.app", dev), ("善解（開發版）.app", shipping), ("善解輸入法.app", "org.example.ime")] {
+            let mismatched = try fixture(in: installed, name: name, id: id)
+            XCTAssertNil(localHost(mismatched), id)
+        }
+        let shippingBundle = installed.appendingPathComponent("善解輸入法.app")
+        try fs.removeItem(at: shippingBundle)
+        let noPlist = try fixture(in: installed, name: "善解輸入法.app", id: nil)
+        XCTAssertNil(localHost(noPlist))
+        try fs.removeItem(at: shippingBundle)
+        try fs.createSymbolicLink(at: shippingBundle, withDestinationURL: build.appendingPathComponent("善解輸入法.app"))
+        XCTAssertNil(localHost(valid))
+    }
+
+    func testDeveloperIDHelperRequiresSignedShippingHost() throws {
+        let fs = FileManager.default
+        let home = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fs.removeItem(at: home) }
+        let installed = home.appendingPathComponent("Library/Input Methods")
+        let shipping = "com.nyanako.inputmethod.shanjie"
+        let helper = try fixture(in: installed, name: "善解輸入法.app", id: shipping)
+        let devHelper = try fixture(in: installed, name: "善解（開發版）.app", id: shipping + ".dev")
+        XCTAssertNil(EnableCommand.host(executablePath: devHelper.path, home: home.path, selfIsDeveloperID: true) { _ in true })
+        for valid in [false, true] {
+            var checked: [String] = []
+            let host = EnableCommand.host(executablePath: helper.path, home: home.path, selfIsDeveloperID: true) { url in
+                checked.append(url.resolvingSymlinksInPath().path)
+                return valid
+            }
+            XCTAssertEqual(checked, [installed.appendingPathComponent("善解輸入法.app").resolvingSymlinksInPath().path])
+            XCTAssertEqual(host?.bundleID, valid ? shipping : nil)
+        }
+    }
+
+    func testUpgradeRecoverySkipsFullFlowEvenOnLastRecheck() {
+        for acceptedAt: TimeInterval in [0, 0.25, 2] {
+            var elapsed: TimeInterval = 0
+            let report = EnableCommand.run(
+                readState: { .init(modeListed: true, accepted: elapsed >= acceptedAt, legacyEnabled: false) },
+                pause: { XCTAssertEqual($0, 0.25); elapsed += $0 },
+                fullFlow: { XCTFail("Already enabled"); return .init(outcome: .done) })
+            XCTAssertEqual(elapsed, acceptedAt)
+            XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
+        }
+    }
+
+    func testFullFlowRunsOnceAfterRecheckingOnlyListedModes() {
+        for listed in [false, true] {
+            var elapsed: TimeInterval = 0
+            var flows = 0
+            let report = EnableCommand.run(
+                readState: { .init(modeListed: listed, accepted: false, legacyEnabled: false) },
+                pause: { elapsed += $0 },
+                fullFlow: {
+                    XCTAssertEqual(elapsed, listed ? 2 : 0)
+                    flows += 1
+                    return .init(outcome: .notAccepted)
+                })
+            XCTAssertEqual(flows, 1)
+            XCTAssertEqual(report.exitCode, 3)
+            XCTAssertEqual(report.messages.last, settings)
+        }
+    }
+
+    func testListedModeCanDisappearBrieflyDuringUpgrade() {
+        var elapsed: TimeInterval = 0
+        let report = EnableCommand.run(
+            readState: { .init(modeListed: elapsed != 0.25, accepted: elapsed >= 0.5, legacyEnabled: false) },
+            pause: { elapsed += $0 },
+            fullFlow: { XCTFail("Upgrade recovered"); return .init(outcome: .done) })
+        XCTAssertEqual(elapsed, 0.5)
+        XCTAssertEqual(report, .init(exitCode: 0, messages: ["enable: already enabled"]))
+    }
+
+    func testOnlyDeveloperIDWithGraphicAccessOnMacOS27OrLaterPromptsAndWaits() {
+        for signed in [false, true] {
+            for major in [26, 27, 28] {
+                for graphics in [false, true] {
+                    var messages: [String] = []
+                    var waits = 0
+                    let accepted = EnableCommand.waitForAcceptance(
+                        selfIsDeveloperID: signed, macOSMajorVersion: major, hasGraphicAccess: graphics,
+                        emit: { messages.append($0) }, wait: { waits += 1; return true })
+                    let expected = signed && major >= 27 && graphics
+                    XCTAssertEqual(accepted, expected)
+                    XCTAssertEqual(messages, expected ? [EnableCommand.waitingMessage] : [])
+                    XCTAssertEqual(waits, expected ? 1 : 0)
+                }
+            }
         }
     }
 
@@ -77,7 +174,7 @@ final class EnableCommandTests: XCTestCase {
         for (result, exitCode, messages) in cases {
             XCTAssertEqual(EnableCommand.report(.registration(result)), .init(exitCode: exitCode, messages: messages))
         }
-        XCTAssertEqual(EnableCommand.waitingMessage, "enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method")
+        XCTAssertEqual(EnableCommand.waitingMessage, "enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method. Press Ctrl-C at any time to skip waiting and add it in System Settings.")
     }
 
     func testWaitPollsEveryHalfSecondUntilAccepted() {

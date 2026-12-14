@@ -1,9 +1,11 @@
 import Foundation
+import UpdateHost
 
 package enum EnableCommand {
     package struct Host {
         let bundleURL: URL
         let bundleID: String
+        let selfIsDeveloperID: Bool
     }
 
     enum Decision: Equatable {
@@ -19,28 +21,37 @@ package enum EnableCommand {
         package let messages: [String]
     }
 
-    static let waitingMessage = "enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method"
+    static let waitingMessage = "enable: click Allow when macOS asks whether to let “善解輸入法” enable the input method. Press Ctrl-C at any time to skip waiting and add it in System Settings."
     private static let settingsSteps = "enable: System Settings > Keyboard > Input Sources > Edit… > + > Chinese (Traditional), choose 善解輸入法 (BopoMola) or 善解（開發版）, then press Add"
 
     package static func acceptsArguments(_ arguments: [String]) -> Bool {
         arguments.isEmpty
     }
 
-    package static func host(executablePath: String, home: String) -> Host? {
-        guard let executable = realPath(executablePath) else { return nil }
-        let bundle = URL(fileURLWithPath: executable)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let parent = bundle.deletingLastPathComponent().path
-        let userRoot = realPath(home).map { URL(fileURLWithPath: $0).appendingPathComponent("Library/Input Methods").path }
-        guard bundle.pathExtension == "app",
-              parent == "/Library/Input Methods" || parent == userRoot,
+    package static func host(
+        executablePath: String, home: String, selfIsDeveloperID: Bool, hostSatisfiesRequirement: (URL) -> Bool
+    ) -> Host? {
+        guard let executable = realPath(executablePath),
+              let bundle = UpdateHost.host(helper: URL(fileURLWithPath: executable), roots: UpdateHost.roots(home: home)),
+              executable == bundle.path + "/Contents/Helpers/善解輸入法",
               let data = try? Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let bundleID = info["CFBundleIdentifier"] as? String,
-              bundleID == "com.nyanako.inputmethod.shanjie" || bundleID == "com.nyanako.inputmethod.shanjie.dev" else {
-            return nil
+              let bundleID = info["CFBundleIdentifier"] as? String else { return nil }
+        return trustedHost(bundle: bundle, bundleID: bundleID, selfIsDeveloperID: selfIsDeveloperID,
+                           hostSatisfiesRequirement: hostSatisfiesRequirement)
+    }
+
+    static func trustedHost(
+        bundle: URL, bundleID: String, selfIsDeveloperID: Bool, hostSatisfiesRequirement: (URL) -> Bool
+    ) -> Host? {
+        switch (bundle.lastPathComponent, bundleID) {
+        case ("善解輸入法.app", "com.nyanako.inputmethod.shanjie"):
+            guard !selfIsDeveloperID || hostSatisfiesRequirement(bundle) else { return nil }
+        case ("善解（開發版）.app", "com.nyanako.inputmethod.shanjie.dev"):
+            guard !selfIsDeveloperID else { return nil }
+        default: return nil
         }
-        return Host(bundleURL: bundle, bundleID: bundleID)
+        return Host(bundleURL: bundle, bundleID: bundleID, selfIsDeveloperID: selfIsDeveloperID)
     }
 
     private static func realPath(_ path: String) -> String? {
@@ -53,19 +64,43 @@ package enum EnableCommand {
         state.accepted && !state.legacyEnabled ? .skipDone : .fullFlow
     }
 
-    package static func run(host: Host, emit: (String) -> Void) -> Report {
+    package static func run(host: Host, macOSMajorVersion: Int, hasGraphicAccess: Bool, emit: (String) -> Void) -> Report {
         guard let defaults = UserDefaults(suiteName: host.bundleID) else { return report(.invalidHost) }
         let bundleID = host.bundleID
-        switch decide(Registration.readState(bundleID: bundleID)) {
-        case .skipDone:
-            return report(.registration(.init(outcome: .done, skipped: true)))
-        case .fullFlow:
-            let result = Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID, defaults: defaults) {
-                emit(waitingMessage)
-                return waitUntilAccepted(isAccepted: { Registration.isAccepted(bundleID: bundleID) })
+        return run(readState: { Registration.readState(bundleID: bundleID) }) {
+            Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID, defaults: defaults) {
+                waitForAcceptance(selfIsDeveloperID: host.selfIsDeveloperID, macOSMajorVersion: macOSMajorVersion,
+                                  hasGraphicAccess: hasGraphicAccess, emit: emit) {
+                    waitUntilAccepted(isAccepted: { Registration.isAccepted(bundleID: bundleID) })
+                }
             }
-            return report(.registration(result))
         }
+    }
+
+    static func run(
+        readState: () -> Registration.State, pause: (TimeInterval) -> Void = Registration.pause,
+        fullFlow: () -> Registration.Result
+    ) -> Report {
+        let initial = readState()
+        var decision = decide(initial)
+        var waited: TimeInterval = 0
+        while initial.modeListed, decision == .fullFlow, waited < Registration.listedRecheckLimit {
+            pause(Registration.listedRecheckInterval)
+            waited += Registration.listedRecheckInterval
+            decision = decide(readState())
+        }
+        if decision == .skipDone {
+            return report(.registration(.init(outcome: .done, skipped: true)))
+        }
+        return report(.registration(fullFlow()))
+    }
+
+    static func waitForAcceptance(
+        selfIsDeveloperID: Bool, macOSMajorVersion: Int, hasGraphicAccess: Bool, emit: (String) -> Void, wait: () -> Bool
+    ) -> Bool {
+        guard selfIsDeveloperID, macOSMajorVersion >= 27, hasGraphicAccess else { return false }
+        emit(waitingMessage)
+        return wait()
     }
 
     static func waitUntilAccepted(
