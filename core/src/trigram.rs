@@ -242,6 +242,32 @@ impl MappedBytes {
     }
 
     #[inline]
+    pub(crate) fn binary_search_u32_low24_le(&self, base_off: usize, n: usize, target: u32) -> Result<(usize, u8), usize> {
+        match self {
+            MappedBytes::Cached(bf) => bf.binary_search_u32_low24_le(base_off, n, target),
+            MappedBytes::Mem(v) => {
+                let bytes = n.checked_mul(4).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                let end = base_off.checked_add(bytes).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                if end > v.len() {
+                    panic!("{}", crate::block_cache::IO_PANIC_MSG);
+                }
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let p = base_off + 4 * mid;
+                    let val = u32::from_le_bytes([v[p], v[p + 1], v[p + 2], 0]);
+                    match val.cmp(&target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok((mid, v[p + 3])),
+                    }
+                }
+                Err(lo)
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn binary_search_u64_le(&self, base_off: usize, n: usize, target: u64) -> Result<usize, usize> {
         match self {
             MappedBytes::Cached(bf) => bf.binary_search_u64_le(base_off, n, target),

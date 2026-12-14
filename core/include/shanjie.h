@@ -49,7 +49,9 @@
  *    for both profiles; a missing one only turns that profile's trigram level off). Each profile scores with its own table
  *    and with kn.sjkn: the chat profile with the side file's beta, the formal profile with beta 0.75 (FORMAL_KN_BETA in
  *    core/src/lm.rs) whatever beta the file records. The prediction row and the digit scores use the profile's beta too and never a trigram table.
- *    The model file (.sjlm), its optional index (.sjli), classes.sjc, kn.sjkn (when present), and the trigram tables
+ *    The model file (.sjlm; both SJLM0001 and Dense SJLM0002 v2.0 are supported), its optional index (.sjli; applies only
+ *    to SJLM0001 and is ignored beside SJLM0002, which embeds its dense index tables on disk with zero heap index tables),
+ *    classes.sjc, kn.sjkn (when present), and the trigram tables
  *    (trigram.sjt3, trigram-chat.sjt3) are validated through a temporary read-only mapping (`TempMapped`), then unmapped and
  *    read on demand via `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5): these model and index
  *    files must not be overwritten or truncated in place while any `ShanjieShared` handle or engine using them is alive
