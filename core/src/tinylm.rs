@@ -1944,13 +1944,17 @@ struct Layer {
     fc2_b: Vec<f32>,
 }
 
-/// Growable `f32` scratch buffer backed by `AnonBuf<f32>` (`mmap(MAP_PRIVATE | MAP_ANON)` / `munmap`
-/// on Unix, falling back to `Vec<f32>` only if `AnonBuf::try_new_zeroed` returns `None`).
-///
-/// Demand-paged zero initialization means reserving capacity touches zero physical pages beyond the
-/// historical high-water mark, and dropping `Scratch` on `trim_memory()` unmaps 100% of its pages
-/// from `phys_footprint` immediately without touching Apple `xzone_malloc`'s Deferred Reclaim ring.
+/// Growable `f32` scratch buffer:
+/// - On Unix (`#[cfg(unix)]`): backed by demand-zeroed `AnonBuf<f32>` (`mmap(MAP_PRIVATE | MAP_ANON)`
+///   / `munmap`), falling back to lazy `Vec<f32>` only if `AnonBuf::try_new_zeroed` returns `None`.
+///   Reserving capacity touches zero physical pages beyond the historical high-water mark, and
+///   dropping `Scratch` on `trim_memory()` unmaps 100% of its pages from `phys_footprint`
+///   immediately without touching Apple `xzone_malloc`'s Deferred Reclaim ring.
+/// - On non-Unix (Windows): backed by `Vec<f32>` with fallible `try_reserve(cap)` and lazy
+///   `resize(need, 0.0)` on first touch, preserving the zero-eager-fault high-water-mark contract
+///   without writing untouched reserved capacity.
 enum ScratchStorage {
+    #[cfg(unix)]
     Anon(crate::mmap::AnonBuf<f32>),
     Heap(Vec<f32>),
 }
@@ -1959,6 +1963,7 @@ impl ScratchStorage {
     #[inline]
     fn cap(&self) -> usize {
         match self {
+            #[cfg(unix)]
             ScratchStorage::Anon(a) => a.len(),
             ScratchStorage::Heap(v) => v.len(),
         }
@@ -1967,6 +1972,7 @@ impl ScratchStorage {
     #[inline]
     fn as_slice(&self) -> &[f32] {
         match self {
+            #[cfg(unix)]
             ScratchStorage::Anon(a) => a.as_slice(),
             ScratchStorage::Heap(v) => v.as_slice(),
         }
@@ -1975,6 +1981,7 @@ impl ScratchStorage {
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [f32] {
         match self {
+            #[cfg(unix)]
             ScratchStorage::Anon(a) => a.as_mut_slice(),
             ScratchStorage::Heap(v) => v.as_mut_slice(),
         }
@@ -1987,34 +1994,59 @@ struct ScratchBuf {
 }
 
 impl ScratchBuf {
+    /// Lazy heap backing (`Vec::new()` + fallible `try_reserve(cap)`, `len == 0`) so untouched
+    /// reserved capacity is never zero-written upfront. Used directly on non-Unix (Windows) and as
+    /// the Unix fallback when `AnonBuf::try_new_zeroed` returns `None`.
+    fn with_heap_capacity(cap: Option<usize>) -> Self {
+        let mut v = Vec::new();
+        if let Some(n) = cap {
+            let _ = v.try_reserve(n);
+        }
+        Self { storage: ScratchStorage::Heap(v), len: 0 }
+    }
+
     fn with_capacity(cap: Option<usize>) -> Self {
-        let storage = match cap {
-            Some(n) if n > 0 => match crate::mmap::AnonBuf::try_new_zeroed(n) {
-                Some(a) => ScratchStorage::Anon(a),
-                None => ScratchStorage::Heap(Vec::new()),
-            },
-            _ => ScratchStorage::Anon(crate::mmap::AnonBuf::try_new_zeroed(0).expect("zero-len AnonBuf")),
-        };
-        Self { storage, len: 0 }
+        #[cfg(unix)]
+        {
+            let storage = match cap {
+                Some(n) if n > 0 => match crate::mmap::AnonBuf::try_new_zeroed(n) {
+                    Some(a) => ScratchStorage::Anon(a),
+                    None => return Self::with_heap_capacity(None),
+                },
+                _ => ScratchStorage::Anon(crate::mmap::AnonBuf::try_new_zeroed(0).expect("zero-len AnonBuf")),
+            };
+            Self { storage, len: 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            Self::with_heap_capacity(cap)
+        }
     }
 
     fn grow_to(&mut self, need: usize) {
-        if need <= self.storage.cap() {
-            return;
-        }
-        let new_cap = need.max(self.storage.cap().saturating_mul(2));
-        if let Some(mut next) = crate::mmap::AnonBuf::try_new_zeroed(new_cap) {
-            if self.len > 0 {
-                next[..self.len].copy_from_slice(&self.storage.as_slice()[..self.len]);
+        match &mut self.storage {
+            #[cfg(unix)]
+            ScratchStorage::Anon(a) => {
+                if need <= a.len() {
+                    return;
+                }
+                let new_cap = need.max(a.len().saturating_mul(2));
+                if let Some(mut next) = crate::mmap::AnonBuf::try_new_zeroed(new_cap) {
+                    if self.len > 0 {
+                        next[..self.len].copy_from_slice(&a[..self.len]);
+                    }
+                    self.storage = ScratchStorage::Anon(next);
+                } else {
+                    let mut v = a[..self.len].to_vec();
+                    v.resize(need, 0.0);
+                    self.storage = ScratchStorage::Heap(v);
+                }
             }
-            self.storage = ScratchStorage::Anon(next);
-        } else {
-            let mut v = match std::mem::replace(&mut self.storage, ScratchStorage::Heap(Vec::new())) {
-                ScratchStorage::Heap(v) => v,
-                ScratchStorage::Anon(a) => a[..self.len].to_vec(),
-            };
-            v.resize(need, 0.0);
-            self.storage = ScratchStorage::Heap(v);
+            ScratchStorage::Heap(v) => {
+                if need > v.len() {
+                    v.resize(need, 0.0);
+                }
+            }
         }
     }
 
@@ -2059,9 +2091,9 @@ impl std::ops::DerefMut for ScratchBuf {
 /// Reusable per-model inference working memory (`docs/spec/semantic-rerank.md` §2.4,
 /// `docs/spec/privacy.md` §5.2).
 ///
-/// Intentionally does NOT implement `Debug` (`docs/spec/c-abi.md` §7). Every buffer is backed by
-/// demand-zeroed `AnonBuf<f32>` and grown monotonically via `ensure_len` so pages beyond the
-/// historical high-water mark are never touched and `Drop` unmaps them immediately.
+/// Intentionally does NOT implement `Debug` (`docs/spec/c-abi.md` §7). Backed by demand-zeroed
+/// `AnonBuf<f32>` on Unix (unmapping 100% on `Drop`) and lazy-resized `Vec<f32>` on non-Unix, grown
+/// monotonically via `ensure_len` so pages beyond the historical high-water mark are never touched.
 struct Scratch {
     x: ScratchBuf,
     ln: ScratchBuf,
@@ -7339,6 +7371,58 @@ mod tests {
             let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 24, 120);
             check("d512/default", &bytes_d512, Backend::DEFAULT, true);
         }
+    }
+
+    /// F-3A-01: non-Unix (`ScratchBuf::with_heap_capacity`) reserves capacity via fallible
+    /// `try_reserve` without eagerly zero-writing all `cap` elements, and `ensure_len` grows `len`
+    /// lazily up to the high-water mark without reallocating while `need <= cap`.
+    #[test]
+    fn scratch_buf_heap_backing_is_lazy_and_stays_within_reserved_capacity() {
+        let mut buf = ScratchBuf::with_heap_capacity(Some(4096));
+        match &buf.storage {
+            ScratchStorage::Heap(v) => {
+                assert_eq!(v.len(), 0, "with_heap_capacity must not eagerly zero-initialize elements");
+                assert!(v.capacity() >= 4096, "capacity should be reserved upfront");
+            }
+            #[cfg(unix)]
+            ScratchStorage::Anon(_) => panic!("with_heap_capacity must construct Heap storage"),
+        }
+        let orig_ptr = match &buf.storage {
+            ScratchStorage::Heap(v) => v.as_ptr(),
+            #[cfg(unix)]
+            ScratchStorage::Anon(_) => unreachable!(),
+        };
+
+        let s1 = buf.ensure_len(64);
+        assert_eq!(s1.len(), 64);
+        assert!(s1.iter().all(|&x| x == 0.0));
+        s1[0] = 3.5;
+        s1[63] = -2.25;
+        match &buf.storage {
+            ScratchStorage::Heap(v) => {
+                assert_eq!(v.len(), 64, "ensure_len must initialize only up to high-water mark");
+                assert_eq!(v.as_ptr(), orig_ptr, "growing within reserved capacity must not reallocate");
+            }
+            #[cfg(unix)]
+            ScratchStorage::Anon(_) => unreachable!(),
+        }
+
+        // Smaller request keeps high-water mark and existing data intact.
+        let s2 = buf.ensure_len(16);
+        assert_eq!(s2.len(), 16);
+        assert_eq!(s2[0], 3.5);
+        assert_eq!(buf.len(), 64);
+
+        // Growing past reserved capacity preserves prefix and zero-initializes the tail.
+        let s3 = buf.ensure_len(5000);
+        assert_eq!(s3.len(), 5000);
+        assert_eq!(s3[0], 3.5);
+        assert_eq!(s3[63], -2.25);
+        assert!(s3[64..].iter().all(|&x| x == 0.0));
+
+        // Extreme capacity fails `try_reserve` cleanly without aborting and still grows on demand.
+        let mut huge = ScratchBuf::with_heap_capacity(Some(usize::MAX));
+        assert_eq!(huge.ensure_len(8).len(), 8);
     }
 
     /// SEC-3A-01: `TinyLm::trim_memory` drops `Scratch` immediately when idle, drops it on

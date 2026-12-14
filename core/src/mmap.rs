@@ -37,17 +37,43 @@ const PROT_WRITE: i32 = 2;
 const MAP_PRIVATE: i32 = 2;
 #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
 const MAP_ANON: i32 = 0x1000;
-#[cfg(target_os = "linux")]
+/// Linux `MAP_ANONYMOUS`: `0x20` on generic Linux architectures (explicitly guarded so non-generic
+/// arches such as `mips`/`mips64` = `0x0800` or `alpha` = `0x10` hit `compile_error!`).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+    )
+))]
 const MAP_ANON: i32 = 0x20;
 #[cfg(all(
     unix,
     not(any(
         target_vendor = "apple",
-        target_os = "linux",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+            )
+        ),
     ))
 ))]
 compile_error!("verify MAP_ANON ABI constant for this Unix target");
