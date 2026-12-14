@@ -11597,9 +11597,17 @@ impl Engine {
         let syls = &self.syls;
         let n = reading.len();
         let spots: Vec<usize> = if new { (0..(syls.len() + 1).saturating_sub(n)).filter(|&p| syls[p..p + n] == *reading).collect() } else { Vec::new() };
+        let mixed = self.mixed.as_deref();
         for f in self.fixed.iter_mut() {
             if (f.word == word && syls[f.start..f.end] == *reading) || spots.iter().any(|&p| f.start < p + n && p < f.end) {
                 f.pre = None;
+            }
+            // docs/spec/learning.md §9.1: forgetting a mixed word also clears matching pending `^en:` learns in the same composition.
+            if f.mixed.picked > 0
+                && syls.get(f.end..f.end + f.mixed.picked) == Some(reading)
+                && syls.get(f.start).and_then(|s| english_of(s)).and_then(|e| mixed?.get(e, reading)) == Some(word)
+            {
+                f.mixed.picked = 0;
             }
         }
         self.learner.forget(reading, word);

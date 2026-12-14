@@ -1862,6 +1862,45 @@ fn open_english_run_down_forget_all_four_item_types() {
 }
 
 #[test]
+fn open_english_run_down_forget_clears_matching_pending_mixed_learn_only() {
+    let dir = std::env::temp_dir().join(format!("shanjie-issue445-forget-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut e = app_row_engine();
+    e.learning_open(&dir).unwrap();
+    // Teach K歌 first so S-k lists it at index 0.
+    run(&mut e, "S-k Tab 2 Enter");
+    assert_eq!(en_records(&e).len(), 1);
+    assert_eq!(en_records(&e)[0].2, "K歌");
+
+    // In one composition: pick K歌 (pending ^en:k for K歌), K線 (same English prefix, different reading/writing),
+    // and CP值 (different English prefix), then forget K歌 via S-k Down Cmd-BS, Esc, and commit with Enter.
+    run(&mut e, "S-k Tab Enter"); // picks K歌 (index 0, learned; stays in composition)
+    run(&mut e, "S-k Tab 2"); // picks K線 (index 1 while K歌 is learned; stays in composition)
+    run(&mut e, "S-c S-p Tab Enter"); // picks CP值 (index 0; stays in composition)
+    let o = run(&mut e, "S-k Down");
+    assert_eq!(o.candidates[0], "K歌");
+    run(&mut e, FORGET);
+    run(&mut e, "Esc Enter");
+
+    let recs = en_records(&e);
+    let words: Vec<&str> = recs.iter().map(|(_, _, w, _)| w.as_str()).collect();
+    assert!(!words.contains(&"K歌"), "forgotten K歌 must not be re-taught on Enter: {recs:?}");
+    assert!(words.contains(&"K線"), "other pending mixed word with same English prefix must stay taught: {recs:?}");
+    assert!(words.contains(&"CP值"), "other pending mixed word must stay taught: {recs:?}");
+
+    let mut reopened = app_row_engine();
+    reopened.learning_open(&dir).unwrap();
+    let disk_words: Vec<String> = en_records(&reopened).into_iter().map(|(_, _, w, _)| w).collect();
+    assert!(!disk_words.iter().any(|w| w == "K歌"), "K歌 must not persist on disk: {disk_words:?}");
+    assert!(disk_words.iter().any(|w| w == "K線"), "K線 must persist on disk: {disk_words:?}");
+    assert!(disk_words.iter().any(|w| w == "CP值"), "CP值 must persist on disk: {disk_words:?}");
+
+    drop((e, reopened));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn open_english_run_down_schemes_layouts_and_tab_matrix() {
     // key_scheme 0, 1, 2 and candidate_forward false/true all prepend run_row and keep selected == Some(0).
     for scheme in [0, 1, 2] {
