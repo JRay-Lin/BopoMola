@@ -45,31 +45,11 @@ const ENGINE_NAME: &str = "bopomola";
 /// All IBus input contexts share one connection id; each engine object is one context (`Owner.ctx`).
 const CONN: u64 = 1;
 static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
-/// Packed `(gen << 1) | u64::from(scheme2)`: bit 0 is whether KeyScheme 2 is in force (only then is the full-width property
-/// registered), and the upper bits are a monotonic generation incremented atomically on every flip so `--socket` connections
-/// read `(scheme2, gen)` in one load and clear per-context full-width state on exit/re-entry without a split-atomic window.
-static SCHEME2_STATE: AtomicU64 = AtomicU64::new(1 << 1);
+/// Key scheme 2 is in force (read from the settings file before any engine object exists): only then is the full-width property registered.
+static SCHEME2: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn scheme2() -> bool {
-    SCHEME2_STATE.load(Ordering::Acquire) & 1 != 0
-}
-
-#[cfg_attr(not(any(target_os = "linux", feature = "dev")), allow(dead_code))]
-pub(crate) fn scheme2_state() -> (bool, u64) {
-    let v = SCHEME2_STATE.load(Ordering::Acquire);
-    (v & 1 != 0, v >> 1)
-}
-
-fn set_scheme2(on: bool) {
-    let bit = u64::from(on);
-    let mut cur = SCHEME2_STATE.load(Ordering::Acquire);
-    while (cur & 1) != bit {
-        let next = (((cur >> 1).wrapping_add(1)) << 1) | bit;
-        match SCHEME2_STATE.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
+fn scheme2() -> bool {
+    SCHEME2.load(Ordering::Acquire)
 }
 
 /// `FocusId` (LINUX-C2S §2.1 item 4, probe P2). Stays false: with it true ibus-daemon serves every input context with one engine
@@ -209,8 +189,6 @@ pub(crate) fn load_and_install(
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
     let learning = open_learning(e);
-    // Must run strictly before `engine::install_with_learning` flips `READY` to true, so `--socket` sees the initial `SCHEME2` state.
-    set_scheme2(s.key_scheme == 2);
     engine::install_with_learning(e, &s, learning);
     // Keys stop being NotReady here. 0 ms when the models were ready before the worker joined the bus.
     if let Some(restarted) = restarted {
@@ -224,7 +202,7 @@ pub(crate) fn load_and_install(
                     // LINUX-C8: the full-width property follows the key scheme the engine runs with after the reload (shown from the
                     // next FocusIn/Enable/key on; a failed rebuild keeps the old scheme).
                     r.apply(next);
-                    set_scheme2(r.key_scheme() == 2);
+                    SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
                 })
             })
         });
@@ -440,7 +418,7 @@ pub fn run(restarted: bool) -> i32 {
     // adds the Linux punctuation table (the Windows one) for the other habits. Read here, before the bus is joined, so `SCHEME2`
     // is set before any engine object exists.
     let (s, stamp) = config::load();
-    set_scheme2(s.key_scheme == 2);
+    SCHEME2.store(s.key_scheme == 2, Ordering::Release);
     // Synchronously bind `ibus.sock` before spawning model loading; RAII guard unlinks it on every exit path (including bus-join return 4).
     // Any bind failure (RuntimeDir, Unsafe, Busy) logs a fixed line and lets the IBus input method continue serving normally.
     let _ctrl_guard = match socket::bind_named(

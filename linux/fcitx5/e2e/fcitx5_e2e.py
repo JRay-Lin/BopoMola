@@ -506,6 +506,11 @@ def full_width_checks(panel, c):
         pump(0.3)
     check("FullWidth: KeyScheme=2 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
     if reloaded:
+        c.commits.clear()
+        handled_fw_sp, _ = c.press("Space")
+        check("FullWidth: Space commits U+3000 after KeyScheme=2 hot-reload",
+              handled_fw_sp and c.commits == ["\u3000"],
+              repr((handled_fw_sp, c.commits)))
         c.press("Space", shift=True)
         check("FullWidth: restored to 半 after reload check", panel.wait_label("半"), repr(panel.props))
     c.commits.clear()

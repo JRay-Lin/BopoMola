@@ -52,30 +52,30 @@ fn policy(identity: Option<AppIdentity>) -> ClientPolicy {
 }
 
 /// Updates per-connection `full_width` after `engine::key_with_full_width` returns `(a, fw)`.
-/// If a hot-reload advanced `Out.config_gen` after the pre-key check, clears `full_width`, realigns
-/// `fw_cfg_gen`/`fw_gen`, and computes `post_fw = fw != fw_in` relative to the post-clear `false`
+/// Every `KeyScheme` or `Layout` hot-reload bumps `config_gen` atomically inside `SHARED`, and the core
+/// only flips `fw` from `false -> true` when the live engine runs `KeyScheme == 2 && Layout <= 1`.
+/// Keying strictly on `config_gen` (without out-of-band `ibus::SCHEME2`) eliminates any post-`SHARED`
+/// reload race: if a hot-reload advanced `Out.config_gen` after the pre-key check, clears `full_width`,
+/// realigns `fw_cfg_gen`, and computes `post_fw = fw != fw_in` relative to the post-clear `false`
 /// baseline so server and client agree across all `(fw_in, toggled)` combinations.
 #[allow(clippy::too_many_arguments)]
 fn apply_post_key_full_width(
     full_width: &mut HashSet<u64>,
     fw_cfg_gen: &mut u64,
-    fw_gen: &mut u64,
     ctx: u64,
     fw_in: bool,
     fw: bool,
-    fw_ok: bool,
+    layout_ok: bool,
     out_config_gen: Option<u64>,
-    post_state: impl FnOnce() -> (bool, u64, u8),
+    post_layout_ok: impl FnOnce() -> bool,
 ) {
-    let mut post_fw_ok = fw_ok;
+    let mut post_fw_ok = layout_ok;
     let mut post_fw = fw;
     if let Some(out_gen) = out_config_gen {
         if out_gen != 0 && out_gen != *fw_cfg_gen {
             full_width.clear();
             *fw_cfg_gen = out_gen;
-            let (post_s2, post_gen, post_layout) = post_state();
-            *fw_gen = post_gen;
-            post_fw_ok = post_s2 && post_layout <= 1;
+            post_fw_ok = post_layout_ok();
             post_fw = fw != fw_in;
         }
     }
@@ -134,7 +134,6 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
     let mut apps: HashMap<u64, AppIdentity> = HashMap::new();
     let mut full_width: HashSet<u64> = HashSet::new();
     let mut fw_cfg_gen = welcome_cfg.config_gen;
-    let (_, mut fw_gen) = crate::ibus::scheme2_state();
     loop {
         // No deadline between frames (a connection may idle), but a frame once begun must be in within a second.
         let Ok(f) = socket::read_frame(&mut s, None, None) else { return };
@@ -147,14 +146,12 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 let k = proto::Key { modifiers: crate::startup::sanitize_modifiers(key.modifiers), ..key };
                 let auth = LearnAuth { write: allow_learning, read: true };
                 let cfg = engine::client_config();
-                let (s2, cur_gen) = crate::ibus::scheme2_state();
-                let fw_ok = s2 && cfg.layout <= 1;
-                if cfg.config_gen != fw_cfg_gen || cur_gen != fw_gen || !fw_ok {
+                let layout_ok = cfg.layout <= 1;
+                if cfg.config_gen != fw_cfg_gen || !layout_ok {
                     full_width.clear();
                     fw_cfg_gen = cfg.config_gen;
-                    fw_gen = cur_gen;
                 }
-                let fw_in = fw_ok && full_width.contains(&ctx);
+                let fw_in = layout_ok && full_width.contains(&ctx);
                 let (a, fw) = engine::key_with_full_width(
                     Owner { conn, ctx },
                     k,
@@ -170,16 +167,12 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 apply_post_key_full_width(
                     &mut full_width,
                     &mut fw_cfg_gen,
-                    &mut fw_gen,
                     ctx,
                     fw_in,
                     fw,
-                    fw_ok,
+                    layout_ok,
                     out_cfg_gen,
-                    || {
-                        let (post_s2, post_gen) = crate::ibus::scheme2_state();
-                        (post_s2, post_gen, engine::client_config().layout)
-                    },
+                    || engine::client_config().layout <= 1,
                 );
                 (seq, reply(a))
             }

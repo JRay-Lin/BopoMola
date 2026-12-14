@@ -776,6 +776,9 @@ impl Client {
             let (disk, key_scheme_clean) = self.read_disk_settings();
             if !key_scheme_clean {
                 self.scheme2_confirmed = false;
+                if self.scheme2_settle_until_ms.is_some() && cfg.config_gen > 0 {
+                    self.scheme2_base_gen = Some(cfg.config_gen);
+                }
             } else {
                 let was_s2 = self.scheme2;
                 self.scheme2 = disk.key_scheme == 2;
