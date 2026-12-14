@@ -61,6 +61,7 @@ final class ShellTests: XCTestCase {
         let c = Controller(shell)
         c.session.activate()
         XCTAssertFalse(model.shiftEnterCommitOnly)
+        XCTAssertNil(store.shiftEnterCommitOnly)
 
         model.setShiftEnterCommitOnly(true)
         XCTAssertTrue(model.shiftEnterCommitOnly)
@@ -95,7 +96,7 @@ final class ShellTests: XCTestCase {
         let c = Controller(makeShell(store: store, english: MemoryEnglishStore(false)))
         c.session.activate()
         c.type("su3cl3")
-        for modifier: NSEvent.ModifierFlags in [.command, .control, .option] {
+        for modifier: NSEvent.ModifierFlags in [.command, .control, .option, .capsLock] {
             XCTAssertFalse(c.press(Keys.enter, flags: [.shift, modifier]))
             XCTAssertEqual(c.client.marked, "你好")
             XCTAssertEqual(c.client.text, "")

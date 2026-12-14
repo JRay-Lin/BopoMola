@@ -911,6 +911,8 @@ public final class Shell {
     public private(set) var ctrlPunctOn = false
     /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
     public private(set) var spaceBehavior = SpaceBehavior.original
+    /// Shift + Enter 只確認組字 (docs/spec/keys-and-composition.md §7.1, default off).
+    private(set) var shiftEnterCommitOnly = false
     /// docs/spec/keys-and-composition.md §8.1: the 27-bit symbol mask kept even while `halfPunctOn` is off; unknown bits are masked off on load and write.
     public private(set) var halfPunctMask: UInt32 = CoreEngine.halfPunctDefaultMask
     var effectiveHalfPunctMask: UInt32 { halfPunctOn ? halfPunctMask : 0 }
@@ -1354,6 +1356,7 @@ public final class Shell {
         shiftToggleOn = shiftToggleStore.shiftToggle ?? false // docs/spec/english-mixed.md §10.1: was true
         shiftTap.side = ShiftTap.Side(stored: shiftToggleStore.shiftSide)
         punctLayout = PunctLayout(stored: layoutStore.punctLayout)
+        shiftEnterCommitOnly = layoutStore.shiftEnterCommitOnly ?? false
         self.halfPunctStore = halfPunctStore
         halfPunctOn = halfPunctStore.halfPunct ?? false
         ctrlPunctOn = halfPunctStore.ctrlPunct ?? false
@@ -1581,9 +1584,8 @@ public final class Shell {
         }
     }
 
-    var shiftEnterCommitOnly: Bool { layoutStore.shiftEnterCommitOnly ?? false }
-
     func setShiftEnterCommitOnly(_ on: Bool) {
+        shiftEnterCommitOnly = on
         layoutStore.shiftEnterCommitOnly = on
         changed()
     }

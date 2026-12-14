@@ -482,7 +482,7 @@
 - 候選窗開著、預測列已進入時，Enter 與 Shift+Enter 都是選取（規則 6、1d），不送出也不換行。
 - Option、Command、Control＋Enter 走規則 1，直通且不改狀態（Enter 不是規則 1o 的鍵）；數字鍵盤的 Enter 與 Return 同一種按鍵。
 - 學習只看組字區已解出的部分（`learn_commit` 的輸入是解碼後的顯示文字，不含未完成符號）；未完成的符號不學、不進前文鍵。預測列清掉。
-- 驗證：`core/tests/engine.rs` 的 `enter_commits_what_is_shown_unfinished_symbols_included`（只有未完成音節、尾端有未完成音節、游標在中間、Shift+Enter 有無未完成音節、⌘Enter 直通且規則 13 仍吃掉 ↑）；`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testShiftEnterCommitsThenPassesTheKeyOn`。
+- 驗證：`core/tests/engine.rs` 的 `enter_commits_what_is_shown_unfinished_symbols_included`（只有未完成音節、尾端有未完成音節、游標在中間、Shift+Enter 有無未完成音節、⌘Enter 直通且規則 13 仍吃掉 ↑）；`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testShiftEnterCommitsThenPassesTheKeyOn`、`testShiftEnterCommitOnlyConsumesTheKeyWhenTextIsCommitted`、`testShiftEnterCommitOnlyRestoresPreferenceAndPreservesShortcuts`、`testShiftEnterCommitOnlyPreservesRawPinyinInput`、`testPinyinShiftEnterLeavesCompositionIntactByDefault`、`testShiftEnterCommitOnlySelectsAnEnteredPredictionBeforeCommitting`；`macos/Tests/ShanjieKitTests/CJKSpacingTests.swift` 的 `testShiftEnterCommitOnlyPreservesSpacingContext`。
 
 ### 7.2 其他送出路徑
 

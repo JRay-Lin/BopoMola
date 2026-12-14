@@ -300,6 +300,25 @@ final class CJKSpacingAsciiTests: XCTestCase {
         XCTAssertEqual(c.client.reads, reads, "no read: p was known")
     }
 
+    func testShiftEnterCommitOnlyPreservesSpacingContext() {
+        let shell = makeShell(spacing: true)
+        shell.setShiftEnterCommitOnly(true)
+        let c = Controller(shell)
+        c.session.activate()
+        c.type("su3cl3")
+        toEnglish(c)
+        XCTAssertTrue(key(c, "a"))
+        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
+        XCTAssertEqual(inserts(c), ["你好 a"])
+
+        // A late reply that still shows the Han text would make the shell add an extra space.
+        c.client.replyOverride = "你好"
+        let reads = c.client.reads
+        XCTAssertFalse(key(c, "b"))
+        XCTAssertEqual(c.client.reads, reads)
+        XCTAssertEqual(inserts(c), ["你好 a"])
+    }
+
     func testNoHanBeforeTheCursorPassesOn() {
         for before in ["Claude", "測試，", "測試 ", ""] {
             let c = english(before: before)
