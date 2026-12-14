@@ -61,6 +61,15 @@ impl SentenceData {
         }
         Some((self.byte_spans[pw.syllables - 1].1, pw.word.as_str(), pw.reading.as_slice()))
     }
+
+    fn last_word_bytes(&self) -> Option<(usize, usize)> {
+        let last = self.words.last()?.syllables;
+        if last == 0 {
+            return None;
+        }
+        let end: usize = self.words.iter().map(|word| word.syllables).sum();
+        Some((self.byte_spans.get(end - last)?.0, self.byte_spans.get(end - 1)?.1))
+    }
 }
 
 /// What picking a candidate does. Holds input text: no `Debug`.
@@ -105,6 +114,8 @@ struct PrefixCacheTag {
 pub(super) struct PinyinState {
     /// Text picked so far (prefix words), not yet committed.
     picked: String,
+    /// Byte offsets of picked words, including one shortened by Backspace.
+    picked_word_starts: Vec<usize>,
     /// Pinyin not yet converted: only a-z and `'`.
     letters: String,
     /// Up to `TOPK` (8) distinct non-empty whole-line sentences from the latest n-gram decode,
@@ -183,6 +194,7 @@ impl PinyinState {
     /// Clears the composition (keeps the front end).
     pub(super) fn clear(&mut self) {
         self.picked.clear();
+        self.picked_word_starts.clear();
         self.letters.clear();
         self.rerank_pool.clear();
         self.prefix_words.clear();
@@ -400,6 +412,11 @@ impl Engine {
             return eaten;
         }
 
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION {
+            self.pinyin_delete_previous_word(st);
+            return eaten;
+        }
+
         let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
         // Rule 1: Option, Command, Caps Lock or Control (except Mac Ctrl+\) pass through and change nothing.
         if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
@@ -518,18 +535,7 @@ impl Engine {
                     }
                 } else {
                     st.picked.pop();
-                    st.clear_cache();
-                    let kept = st.picked.chars().count();
-                    st.pending.retain(|s| s.picked_end <= kept);
-                    if st.picked.is_empty() {
-                        self.pinyin_done(st);
-                    } else {
-                        let ctx = format!("{}{}", st.base, st.picked);
-                        self.set_left_context(&ctx);
-                        self.left_fresh = false;
-                        self.invalidate();
-                        self.path.clear();
-                    }
+                    self.pinyin_after_picked_delete(st);
                 }
                 eaten
             }
@@ -549,6 +555,43 @@ impl Engine {
             }
             // Shift+Enter, Shift+Space, Delete, Home, End, Tab and the rest: eaten.
             _ => eaten,
+        }
+    }
+
+    fn pinyin_delete_previous_word(&mut self, st: &mut PinyinState) {
+        if st.letters.is_empty() {
+            st.picked.truncate(st.picked_word_starts.last().copied().unwrap_or(0));
+            self.pinyin_after_picked_delete(st);
+            return;
+        }
+
+        let letters = st.letters.trim_end_matches('\'');
+        let keep = match st.rerank_pool.first().and_then(|(_, data)| data.last_word_bytes()) {
+            Some((_, end)) if end < letters.len() => end,
+            Some((start, _)) => start,
+            None => letters.rfind('\'').unwrap_or(0),
+        };
+        st.letters.truncate(letters[..keep].trim_end_matches('\'').len());
+        if st.is_empty() {
+            self.pinyin_done(st);
+        } else {
+            self.pinyin_refresh(st);
+        }
+    }
+
+    fn pinyin_after_picked_delete(&mut self, st: &mut PinyinState) {
+        st.picked_word_starts.retain(|&start| start < st.picked.len());
+        let kept = st.picked.chars().count();
+        st.pending.retain(|s| s.picked_end <= kept);
+        if st.picked.is_empty() {
+            self.pinyin_done(st);
+        } else {
+            st.clear_cache();
+            let ctx = format!("{}{}", st.base, st.picked);
+            self.set_left_context(&ctx);
+            self.left_fresh = false;
+            self.invalidate();
+            self.path.clear();
         }
     }
 
@@ -621,6 +664,7 @@ impl Engine {
                         halves,
                     });
                 }
+                st.picked_word_starts.push(st.picked.len());
                 st.picked.push_str(&c.text);
                 st.clear_cache();
                 let rest = st.letters.get(letters..).unwrap_or("").trim_start_matches('\'').to_string();

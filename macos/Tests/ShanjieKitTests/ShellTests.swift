@@ -54,6 +54,60 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.text, "你好ㄅ你ㄇ")
     }
 
+    func testOptionDeleteClearsMarkedTextAndTheNextSyllableStartsFresh() {
+        let c = Controller(makeShell(english: MemoryEnglishStore(false)))
+        c.session.activate()
+        let delete = UInt16(kVK_Delete)
+        XCTAssertFalse(c.press(delete, flags: .option))
+
+        c.type("su3cl3")
+        XCTAssertEqual(c.client.marked, "你好")
+        XCTAssertTrue(c.press(delete, flags: .option))
+        XCTAssertEqual(c.client.calls.last, .mark("", cursor: 0, underlined: false))
+        XCTAssertEqual(c.client.marked, "")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertFalse(c.panel.visible)
+        XCTAssertFalse(c.press(delete, flags: .option))
+
+        c.type("1")
+        XCTAssertEqual(c.client.marked, "ㄅ")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "ㄅ")
+    }
+
+    func testOptionDeleteAfterKeypadInputKeepsTheSurroundingText() {
+        let c = Controller(makeShell(english: MemoryEnglishStore(false)))
+        c.session.activate()
+        c.type("su3cl3")
+        XCTAssertTrue(c.press(UInt16(kVK_LeftArrow)))
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad5)))
+        XCTAssertEqual(c.client.marked, "你5好")
+        XCTAssertTrue(c.press(UInt16(kVK_Delete), flags: .option))
+        XCTAssertEqual(c.client.marked, "你好")
+        XCTAssertEqual(c.client.text, "")
+        XCTAssertTrue(c.press(UInt16(kVK_ANSI_Keypad2)))
+        XCTAssertEqual(c.client.marked, "你2好")
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.text, "你2好")
+    }
+
+    func testOptionDeleteClearsMarkedTextInDoublePinyinAndHanyuPinyin() {
+        let delete = UInt16(kVK_Delete)
+        for (layout, word, marked, next) in [("flypy", "nihk", "你好", "h"), ("pinyin", "women", "women", "w")] {
+            let c = Controller(makeShell(store: MemoryLayoutStore(layout), english: MemoryEnglishStore(false)))
+            c.session.activate()
+            c.type(word)
+            XCTAssertEqual(c.client.marked, marked, layout)
+            XCTAssertTrue(c.press(delete, flags: .option), layout)
+            XCTAssertEqual(c.client.marked, "", layout)
+            XCTAssertEqual(c.client.text, "", layout)
+            XCTAssertFalse(c.panel.visible, layout)
+            XCTAssertFalse(c.press(delete, flags: .option), layout)
+            c.type(next)
+            XCTAssertEqual(c.client.marked, next, layout)
+        }
+    }
+
     func testCandidatesShowThenNumberSelects() throws {
         let c = Controller(makeShell())
         c.session.activate()

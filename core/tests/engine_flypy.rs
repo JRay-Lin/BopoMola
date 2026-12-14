@@ -63,6 +63,27 @@ fn basic_shuangpin_sentence_and_space_commit() {
 }
 
 #[test]
+fn option_backspace_deletes_a_flypy_word_or_unfinished_tail() {
+    let mut e = flypy();
+    let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
+    assert!(!e.key(delete).unwrap().handled);
+    assert_eq!(typ(&mut e, "jntmtmqihfhk").preedit, "今天天氣很好");
+    let word = e.key(delete).unwrap();
+    assert!(word.handled && word.commit.is_empty());
+    assert_eq!(word.preedit, "今天天氣");
+    assert_eq!(typ(&mut e, "h").preedit, "今天天氣h");
+    assert_eq!(e.key(delete).unwrap().preedit, "今天天氣");
+
+    e.set_english(true).unwrap();
+    e.key(shift('x')).unwrap();
+    assert_eq!(e.key(delete).unwrap().preedit, "今天天氣");
+    assert_eq!(e.key(delete).unwrap().preedit, "今天", "remove only the last confirmed word");
+    let empty = e.key(delete).unwrap();
+    assert!(empty.handled && empty.preedit.is_empty() && empty.candidates.is_empty());
+    assert!(!e.key(delete).unwrap().handled);
+}
+
+#[test]
 fn partial_prefix_pick_and_backspace_into_confirmed() {
     let mut e = flypy();
     let o = typ(&mut e, "jntmtm");

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import XCTest
 @testable import ShanjieKit
 
@@ -45,6 +46,20 @@ final class AbbreviationShellTests: XCTestCase {
             c.type("ok")
             XCTAssertEqual(c.client.marked, marked, "abbreviation \(abbreviation)")
         }
+    }
+
+    func testOptionDeleteKeepsAbbreviationCandidatesSelectable() throws {
+        let c = Controller(makeShell(abbreviation: true), bundle: "com.apple.TextEdit")
+        c.session.activate()
+        c.type("sucla8")
+        XCTAssertEqual(c.client.marked, "ㄋㄧㄏㄠㄇㄚ")
+        XCTAssertTrue(c.press(UInt16(kVK_Delete), flags: .option))
+        XCTAssertEqual(c.client.marked, "ㄋㄧㄏㄠ")
+        let first = try XCTUnwrap(c.panel.items.first)
+        XCTAssertTrue(c.press(UInt16(kVK_Tab)))
+        XCTAssertTrue(c.press(Keys.enter))
+        XCTAssertEqual(c.client.marked, first)
+        XCTAssertEqual(c.client.text, "")
     }
 
     /// Each example's keys give its word first, with an empty context; and toneless ㄒ ㄧ ㄢ shows 現在, two characters for

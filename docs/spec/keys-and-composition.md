@@ -87,6 +87,7 @@
   - **`Enter`／`Shift+Enter`**：僅在英數狀態開啟（`set_ascii(1)`）且無未完成按鍵緩衝時，送出已確認組字（並寫入中文學習）；其餘情況一律將目前原始 ASCII 鍵序列（已確認前綴原鍵 ＋ 未確認緩衝）直接送出，**不寫入中文學習**（小鶴雙拼的中文與中英混打組字請以 **`Space`** 送出）。`Shift+Enter` 送出後回傳 `handled = 0` 將按鍵交還 App。
   - **`Esc`**：清空整段組字（含已確認前綴）與候選窗；**`Backspace`**：刪除未確認緩衝最後一鍵，緩衝已空時將最後一段已確認前綴還原為其原始按鍵繼續編輯；**`Cmd+Backspace`**：遺忘目前反白之學習／詞庫／補全候選。
   - **標點符號**：組字區空時立即送出標點；組字中先送出目前組字區內容（並學習已確認前綴），再接上該標點。按鍵習慣 `0` 與 `2` 支援 `, . ; /`（`， 。 ； ／`）、`Shift+`（`SHIFT_PUNCT`／`SHIFT_PUNCT_1`／`SHIFT_PUNCT_2`／`SHIFT_PUNCT_3`）、單按 `` ` [ ] \ ' ``（`PLAIN_PUNCT`／`PLAIN_PUNCT_1`／`PLAIN_PUNCT_2`／`PLAIN_PUNCT_3`）、`Ctrl+\`（`、`）與 `half_punct_of`（不含 bit 22 `=`）；其中 `punct_layout = 3`（拼音／雙拼，見 §8.1）套用 `SHIFT_PUNCT_3` 與 `PLAIN_PUNCT_3`；按鍵習慣 `1` 支援 `, . ; /`、`Ctrl+, . ; ' [ ]`（`MS_CTRL_PUNCT`）與 `Ctrl+Shift+1 / ; [ ]`（`MS_CTRL_SHIFT_PUNCT`），其餘 `MS_PLAIN_PUNCT` 與 `Shift+<symbol>` 於空區直通、組字中於送出中文後補接該半形 ASCII。`set_ctrl_punct` 開著時，按鍵習慣 `0` 也套用 `MS_CTRL_PUNCT` 與 `MS_CTRL_SHIFT_PUNCT` 這 11 個鍵，結果與按鍵習慣 `1` 相同（§4.1.1）。
+  - **`Option+Backspace`**（習慣 0，規則 1w）：先刪仍開啟的英文段內上一個單字，或未解碼的原始尾鍵。沒有尾鍵時刪除最後一個已解碼／已選詞，保留先前的讀音與詞；其餘原始鍵仍可重算候選。組字區空時直通。
   - **功能邊界與組字內中英混打**：僅套用 `FUZZY_SOUND`（位元 `0..=3` 四對模糊音），自動忽略 `FUZZY_ADJACENT`（bit 4）與 `FUZZY_ONE_SYM`（bit 5）；數字層（`digits.tsv`）、可省略韻母與注音四項英文子開關（`set_english_raw_preedit`／`set_english_overwrite`／`set_english_key_order`／`set_english_reversal_guard`）在 `Layout::Flypy` 不生效。`set_english(1)` 下支援：(1) `Shift+<字母>` 開啟組字內英文段（含 `data/english-extra.txt`／`data/lexicon/names-english.txt` 正式寫法、英文段開著時的被動混合詞／補全預測列、`Tab`／`Shift+Tab`／`↓` 進入後支援 `Space`／`Enter`／`1`–`9` 選取與 `^en:` 學習／`⌘⌫` 遺忘、`Backspace` 重開英文 token、輸入「`1–16` 個大寫字母＋合法雙拼尾段」如 `CPvi` 時於預測列列出混合詞且對 ≥ 2 個大寫字母之非已知英文詞直接按 `Space` 亦切分為混合詞 `CP值`，`Space` 結束並留在組字中；非 `set_ascii(1)` 下第一下 `Space` 結束英文段、無未確認緩衝與候選窗時第二下 `Space` 直接送出組字區，若需於組字中插入半形空白單位則於 `set_ascii(1)` 下操作）；(2) `mixed-words.tsv` 中英混合詞於英文 token（或 TinyLM 前文）後的無聲調解碼（含／不含語言模型皆適用）及前綴大小寫同步／還原；(3) 出現 `FlySeg::Raw` 或完整原始按鍵命中 `english.tsv`／正式寫法表時列出原始按鍵英文候選（含語言模型對合法雙拼英文詞如 `push`／`macos`／`linux` 與中文路徑之評分提升、合法中文前綴後接原始英文尾段如 `dkgithub`／`dkrust`／`dkgith` 之合併候選與補全，及 `Enter` 仍送出原始小寫 ASCII 且不寫入中文學習）。另透過 `ascii_on()`（`Layout::Flypy` 不受 `abbreviation` 限制）支援 `set_ascii(1)`／`set_ascii(0)` 在保留進行中組字下切換英數狀態（ASCII 狀態下規則 1m 的 11 個鍵直通，按鍵習慣 `1` 與 `set_ctrl_punct` 皆同；按鍵習慣 `0` 帶 `MOD_SHIFT` 的標點鍵不套用 `half_punct_of`，而無修飾鍵可印 ASCII 則由 ASCII 分支吸收）。
 - 驗證：`core/src/flypy/mod.rs` 單元測試（微軟／國標 414 音節完備性、分號 `FirstKeyBodies`、PikeVM 對抗型 ReDoS）、`core/src/mixed.rs`（`match_toneless_matches_case_insensitively_and_dedups_tones`、`match_flypy_raw_matches_and_dedups`）、`core/tests/engine_flypy.rs`（涵蓋微軟／國標與 `';'` 正負向路由、四格式逐筆等價性、完整安全矩陣、64 音節＋`FUZZY_SOUND` 偶／奇鍵 `< 50 ms` DoS 防護、雙引擎 `Shared` 隔離與 `RerankJob`/`PredJob` 作廢、10,240 次跨四格式突變 fuzz，以及 `Shift` 英文段／預測列／`set_ascii`／`mixed-words.tsv` 中英混合詞／原始按鍵英文候選與補全），`core/src/lm.rs` 與 `core/src/engine.rs` 單元測試，`core/src/ffi.rs`（`flypy_through_the_c_abi`、`shuangpin_r2_zero_leak_through_c_abi`）與 `core/tests/c/abi_smoke.c`（`run_shuangpin_scheme`，編號 1401–1422）。
 
@@ -132,7 +133,7 @@
 
 1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）；符號選單開著時（`key_scheme == 2`、`cands.sym != 0`）緊接在後處理，只收無修飾鍵視窗鍵（含 `CHAR` 與 `KEYPAD` `'1'`–`'9'`），其餘鍵（含數字鍵盤 `'0'`、運算子與修飾鍵）一律吃掉不動（§4.1.2、§4.1.3）。
 2. 預測列已進入時的 ⌘⌫（規則 0）；候選窗開著時的 ⌘⌫（遺忘選取的詞，見 `docs/spec/learning.md`；規則 0a）。這兩條在規則 1 之前，否則 ⌘ 會被直通。
-3. 規則 1o（Option 加主鍵區的鍵：全形字元），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
+3. 規則 1o（Option 加主鍵區的鍵：全形字元）、規則 1w（Option+Backspace 刪詞），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
 4. 單按 Shift 切換的英數狀態（§9.3；`KEYPAD` 見 §4.1.3 第 3 步）。
 5. 已進入的預測列（規則 1a–1e；`KEYPAD` 見 §4.1.3 第 4 步）。
 6. 數字串、英文段（`docs/spec/english-mixed.md`；緊接在取出被動預測列 `old` 與檢查 `Tab` 之後先執行 `Shift+Keypad` 守衛，再處理無修飾鍵 `KEYPAD` 的 `drun`/`run`，見 §4.1.3 第 5–6 步）。
@@ -149,7 +150,8 @@
 |---|---|---|---|
 | 0 | 預測列已進入 | ⌘⌫ | 遺忘選取的那一項（不動任何固定詞）：丟掉同一個（詞、讀音）的待學記錄，照候選窗 ⌘⌫ 的規則改寫學習檔（學習暫停時也可以），重算預測列；仍是已進入，選取移到那個詞的新位置（不在列中是 0）。未進入時照規則 1 直通 |
 | 0a | 候選窗開啟 | ⌘⌫ | 遺忘反白的詞，窗保持開著（細節見 §6.6 與 `docs/spec/learning.md`）；反白在預測項目時照規則 0 的遺忘 |
-| 1 | 任何 | 帶 Option、Command、Caps Lock，或帶 Control（習慣 0 下不含修飾鍵恰為 Control 的 `Ctrl+\`；習慣 1 下不含規則 1m 的 6 鍵 `Ctrl+,`、`Ctrl+.`、`Ctrl+;`、`Ctrl+'`、`Ctrl+[`、`Ctrl+]`，而 `Ctrl+\` 屬本條直通；習慣 0 開了「用 Ctrl 打全形標點」時也不含規則 1m 的鍵，`Ctrl+\` 仍照規則 2，見 §4.1.1；`Ctrl+Shift+\` 兩習慣皆屬本條） | 不處理（直通，`handled` 0、`commit` 空），**不改任何狀態**：一段組字中間插入任意個本條的鍵，之後的輸出和沒按過時逐欄位相同。規則 1o 的鍵（Option、Option+Shift 加主鍵區的鍵，不在 ASCII 狀態）與規則 1m 的 11 鍵（按鍵習慣 1，或習慣 0、2 開了「用 Ctrl 打全形標點」時；6 個 `Ctrl+<symbol>` 與 5 個 `Ctrl+Shift+<symbol>`，見 §4.1.1）除外 |
+| 1 | 任何 | 帶 Option、Command、Caps Lock，或帶 Control（習慣 0 下不含修飾鍵恰為 Control 的 `Ctrl+\`；習慣 1 下不含規則 1m 的 6 鍵 `Ctrl+,`、`Ctrl+.`、`Ctrl+;`、`Ctrl+'`、`Ctrl+[`、`Ctrl+]`，而 `Ctrl+\` 屬本條直通；習慣 0 開了「用 Ctrl 打全形標點」時也不含規則 1m 的鍵，`Ctrl+\` 仍照規則 2，見 §4.1.1；`Ctrl+Shift+\` 兩習慣皆屬本條） | 不處理（直通，`handled` 0、`commit` 空），**不改任何狀態**：一段組字中間插入任意個本條的鍵，之後的輸出和沒按過時逐欄位相同。規則 1o 的鍵（Option、Option+Shift 加主鍵區的鍵，不在 ASCII 狀態）與規則 1m 的 11 鍵（按鍵習慣 1，或習慣 0、2 開了「用 Ctrl 打全形標點」時；6 個 `Ctrl+<symbol>` 與 5 個 `Ctrl+Shift+<symbol>`，見 §4.1.1）、規則 1w 的組字中 Option+Backspace 除外 |
+| 1w | 按鍵習慣 0，組字區有內容，候選窗未鎖存習慣 1 | Option+Backspace（Mac 鍵盤上的 Option+Delete） | 關閉候選窗與預測選取，刪除游標左側的詞或未完成音節，不送出文字。游標在詞中時只刪左側部分，在組字起點時吃掉按鍵並保留組字。組字區空時直通 App。此列為標準與倚天注音的做法，雙拼見 §2.3，漢語拼音見 `docs/spec/pinyin.md` §3.2 |
 | 1o | 不在 ASCII 狀態（§9.3） | Option 或 Option+Shift（沒有 Command、Control、Caps Lock）加 §8.1 Option 表的鍵：`` ` ``、`1`–`0`、`-`、`=`、`[`、`]`、`\`、`;`、`'`、`,`、`.`、`/`、a–z | 規則 1 的例外，照蘋果注音（§8.1）。**插入**（沒有未完成音節、候選窗關著、預測列沒有進入、沒有英文段與數字串；組字區空或有字都算）：把 §8.1 Option 表的字元照規則 2 當一個標點單位插入游標處（不送出），預測列照規則 2 處理，Enter 才送出。**吃掉**（有未完成音節，含只有聲母與可省略韻母的多個單位；候選窗開著；預測列已進入；英文段或數字串開著）：`handled` 1、`commit` 空，其他輸出欄位與上一個輸出相同，**不改任何狀態**，保證同規則 1：一段按鍵中間插入任意個被吃掉的鍵，之後的輸出和沒按過時逐欄位相同（顯示中的預測列、待歸鍵、短詞與自動回退的標記、前文、待學記錄都留著）。未完成音節的吃掉與兩種插入是實測；候選窗、預測列、英文段、數字串的吃掉沒有量過。ASCII 狀態下不套用，這些鍵照規則 1 直通 |
 | 1a | 預測列已進入 | 1–9（無修飾鍵） | 選預測列的第 n 個（超過個數就吃掉、不動作） |
 | 1b | 預測列已進入 | ←→、Tab（無 Shift） | 移動選取（Tab 往後），到兩端停住。設定是直排時 ↓ 同 →、↑ 同 ←，也在兩端停住；橫排時 ↑↓ 不是預測列的鍵，照規則 1e |
@@ -450,9 +452,15 @@
 - 放開的詞與新音節都是自由的，不再被固定，之後打的音節可以再改寫它們（例：「她是」＋ ㄐㄧˋ ㄓㄜˇ →「她是記者」，與蘋果注音相同）。例外是 §5.3：放開後的自由段超過 W 時同一鍵再固定。
 - 驗證：`insert_after_repick_merges_with_the_frozen_neighbour`、`insert_that_does_not_merge_keeps_the_frozen_word`、`insert_with_a_frozen_word_on_each_side`、`insert_inside_a_frozen_word_keeps_both_halves`、`apple_case_1_typing_on_after_a_repick_rewrites_the_neighbour`、`apple_case_4_typing_on_after_a_repick_gives_the_new_word`。
 
-### 6.5 刪除音節（`remove_syllable`）
+### 6.5 刪除音節與詞（`remove_syllable`、規則 1w）
 
 - 刪除前，畫面路徑上含該音節的詞（解碼出來的、凍結的、手動改選的都算）若有兩個以上音節，其餘音節就地變成單字凍結詞（有單字條目才保留，其餘交給解碼），標成「刪除拆出」；手動改選的那個詞本身照一般規則移除（待學紀錄跟著消失，拆出的單字是凍結詞、不學）。再刪那個音節，右邊的固定詞平移。標點、英文 token、空白單位只佔一個音節，不受影響。
+- Option+Backspace 先刪游標處整個未完成的注音單位。開啟「可省略韻母」且有多個未完成單位時，只刪最後一個（例如 ㄋㄧㄏㄠㄇㄚ → ㄋㄧㄏㄠ，可按 Tab 進入重算後的預測列選字）。有開啟的英文段時，略過尾端分隔符號，依 ASCII 字母、數字與底線的邊界刪除前一個單字。有開啟的數字串時，先刪除顯示成注音的尾段；沒有注音尾段時刪除該數字串仍留在組字區的部分。其餘情況依畫面上的解碼詞界刪除游標左側，連同游標前的半形空白一併刪除；刪到詞中時，其餘字依上面的凍結規則保留。
+- 刪除已完成詞、整個未完成注音或在組字起點按 Option+Backspace 時清空預測列，撤銷已排的工作，且不建立新的預測工作。只在刪除後仍有開啟的英文段、數字串或未完成的縮寫單位時重算。
+- 驗證規則 1w：`core/tests/engine.rs` 的 `option_backspace_*`、`engine_pred_async.rs` 的 `option_backspace_clears_prediction_without_planning_a_new_job`、`option_backspace_keeps_earlier_abbreviation_units`、`engine_repick.rs` 的 `option_backspace_keeps_the_split_word_and_rekeys_the_pick_to_its_right`。
+- 混打驗證：`engine_english.rs` 的 `option_backspace_preserves_the_earlier_part_of_an_open_english_run`、`option_backspace_removes_trailing_spaces_with_the_preceding_word`，以及 `engine_digits.rs` 的 `option_backspace_removes_the_zhuyin_tail_before_the_open_digit_run`。
+- 雙拼與漢語拼音驗證：`engine_flypy.rs` 的 `option_backspace_deletes_a_flypy_word_or_unfinished_tail`、`pinyin_compose.rs` 的 `option_backspace_deletes_pinyin_spelling_and_picked_words`。
+- macOS 驗證：`ShellTests.swift` 的三個 `testOptionDelete*`（含右側數字鍵盤在詞中插入、刪除後再輸入），以及 `AbbreviationShellTests.swift` 的 `testOptionDeleteKeepsAbbreviationCandidatesSelectable`。
 - 沒有「放開紀錄」：刪字不會把舊字放回（「她世界」Backspace →「她世」）。
 - 「刪除拆出」的單字在新打一個音節（`insert_token` 的音節）時、在解碼之前全部放開，照未固定的段落重新解碼（「他世界」Backspace →「他世」，再打 ㄏㄣˇ →「他是很」，與蘋果注音相同）。在那之前畫面照舊保留；Backspace、Delete、方向鍵、改選、送出都不放開。改選與預測選取凍結的詞、手動改選的詞不受影響。
 - 驗證：`backspace_after_a_merge_fixes_the_word_again`、`deleting_inside_a_frozen_word_keeps_the_rest`、`backspace_in_a_merged_or_frozen_word_like_apple`、`apple_case_2_backspace_keeps_the_rest_of_a_decoded_word`、`section_15_a_new_syllable_frees_the_pieces_a_backspace_split_off`、`section_15_arrow_keys_do_not_free_the_pieces_but_the_next_syllable_does`、`section_15_a_repick_freeze_is_not_released_by_a_new_syllable`（`core/tests/engine_repick.rs`）。
@@ -536,7 +544,7 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 | a–z | 全形小寫 ａ–ｚ（U+FF41–FF5A） | 全形大寫 Ａ–Ｚ（U+FF21–FF3A） |
 
 - Option 表照蘋果注音在虛擬機（macOS 26.6.2）用 HID 層的按鍵事件實測（2026-11-20）：上表字母以外的 42 格全量過，字母量了 a、u 兩個鍵，其他字母照同一個規律，沒有量。蘋果注音的 Option+Shift+B／L／H／E 另有功能（符號視窗、尋找輸入碼、半形標點、說明），善解不做，這幾個鍵照字母出全形大寫。組字區空時字元進組字區、不直接送出（接著的 Return 被吃掉、送出那個字元）；組字區有完整的字時插在游標處（ㄘㄜˋ 之後按 Option+; 再按 Return 得到「測；」）；最後是未完成音節時沒有作用（只有 ㄘ 時按了再按 Return，送出的是 ㄘ；「測」後接 ㄘ 時得到「測ㄘ」）。蘋果注音的半形英文模式下 Option 沒有效果，見 §9.2。程式裡是 `OPTION_KEYS`、`OPTION_PLAIN`、`OPTION_SHIFT`（各 21 個）與 `option_char`。非美式鍵盤配置照實體鍵位（§2.2），沒有量。
-- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、Backspace、空白、Enter、Tab 照規則 1 直通）。
+- 驗證：`core/tests/engine_option.rs`（每一格在空的組字區插入、Enter 送出，規則 2 有同一個字元的鍵時兩者輸出逐欄位相同；有字時插入；每一種吃掉的狀態在之後的按鍵序列上與沒按時逐欄位相同，含待歸鍵；ASCII 狀態與帶 Command、Control、Caps Lock 的組合、Option 加方向鍵、空白、Enter、Tab，以及 Option+Shift+Backspace 照規則 1 直通；Option+Backspace 見規則 1w）。
 - Shift 表只認修飾鍵恰為 Shift；單按表只認沒有修飾鍵。倚天排列的 `'`、`=` 是注音鍵，照舊。程式裡是 `SHIFT_PUNCT`（13 個）與 `PLAIN_PUNCT`（6 個）；標點排列 1 和它們不同的格另放在 `SHIFT_PUNCT_1`（8 個）與 `PLAIN_PUNCT_1`（2 個），查不到的鍵用排列 0 的表。
 - **標點排列**（`shanjie_engine_set_punct_layout`，殼的偏好鍵 `punctLayout`）：0 是上面的表（蘋果注音，預設；殼的值 `apple`，沒有值或不認得的值也是），1 是小麥注音的排列（殼的值 `mcbopomofo`），2 是新酷音的排列（只在按鍵習慣 2 讀，習慣 0、1 下等於 0；見下面的排列 2），3 是拼音／雙拼的排列（殼的值 `pinyin`；僅於雙拼與漢語拼音且非按鍵習慣 1 生效；見下面的排列 3）；4 起回 2、狀態不變。回傳碼與快照同 `set_candidate_vertical`（畫面上的東西不變，快照等於呼叫前的輸出），下一個鍵就照新值。排列 1 只有下面 10 格和排列 0 不同，其餘的鍵照排列 0：
 
