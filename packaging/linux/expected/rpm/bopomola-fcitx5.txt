@@ -1,0 +1,11 @@
+# Every path of bopomola-fcitx5-*.rpm as `rpm -qpl` lists it (LINUX-C9a2 §3.3); " elf-so" marks ELF shared modules.
+/usr/lib64/fcitx5
+/usr/lib64/fcitx5/libbopomola.so elf-so
+/usr/share/fcitx5
+/usr/share/fcitx5/addon
+/usr/share/fcitx5/addon/bopomola.conf
+/usr/share/fcitx5/inputmethod
+/usr/share/fcitx5/inputmethod/bopomola.conf
+/usr/share/licenses/bopomola-fcitx5
+/usr/share/licenses/bopomola-fcitx5/LICENSE
+/usr/share/licenses/bopomola-fcitx5/vendored-crates.txt

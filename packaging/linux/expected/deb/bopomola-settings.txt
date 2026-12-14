@@ -1,0 +1,15 @@
+# Every entry of bopomola-settings_*.deb as `dpkg-deb -c` lists it (LINUX-C9a2 §3.3); " elf" marks ELF executables.
+./
+./usr/
+./usr/libexec/
+./usr/libexec/bopomola/
+./usr/libexec/bopomola/bopomola-settings elf
+./usr/share/
+./usr/share/applications/
+./usr/share/applications/dev.bopomola.Settings.desktop
+./usr/share/applications/ibus-setup-bopomola.desktop
+./usr/share/doc/
+./usr/share/doc/bopomola-settings/
+./usr/share/doc/bopomola-settings/changelog.gz
+./usr/share/doc/bopomola-settings/copyright
+./usr/share/doc/bopomola-settings/vendored-crates.txt

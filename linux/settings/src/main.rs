@@ -8,9 +8,11 @@
 //! requires libadwaita >= 1.1 and GTK >= 4.6 at link time. Row titles and subtitles are parsed as Pango markup (there is no
 //! way to turn that off in 1.1), so every one is escaped ([`esc`]).
 //!
-//! Inputs: no command-line argument is parsed (`run_with_args` with the program name only; no `HANDLES_OPEN`), no application
-//! action is exported, and no environment variable is read directly here (`XDG_CONFIG_HOME` / `HOME` for settings and
-//! `XDG_RUNTIME_DIR` / `XDG_DATA_HOME` for clearing learned memory are read by `bopomola-settings-file`). Never as root or set-uid.
+//! Inputs: after refusing root/set-uid, only 0 arguments (starts the GUI with `run_with_args(&["bopomola-settings"])`; no
+//! `HANDLES_OPEN`) or a single literal `--version` (prints the build version and exits 0) are accepted; any other argument
+//! prints usage and exits 2. No application action is exported, and no environment variable is read directly here
+//! (`XDG_CONFIG_HOME` / `HOME` for settings and `XDG_RUNTIME_DIR` / `XDG_DATA_HOME` for clearing learned memory are read by
+//! `bopomola-settings-file`). Never as root or set-uid.
 
 use adw::prelude::*;
 use bopomola_settings_file as sf;
@@ -49,17 +51,57 @@ const SETUP_PATH: &str = "/usr/libexec/bopomola/bopomola-settings";
 /// The model list the build ships (docs/spec/models.md §1.3), read at build time: `file  sha256  name  code` per line.
 const MODELS_TSV: &str = include_str!("../../../data/models.tsv");
 
+/// The package version printed by `--version` (LINUX-C9a2 §3.4): `BOPOMOLA_VERSION` when built by packaging, else `0~dev`.
+const CLI_VERSION: &str = match option_env!("BOPOMOLA_VERSION") {
+    Some(v) => v,
+    None => "0~dev",
+};
+const CLI_USAGE: &str = "usage: bopomola-settings [--version]";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    RunGui,
+    PrintVersion,
+    InvalidUsage,
+}
+
+/// Strictly accepts either 0 arguments (GUI) or a single literal `--version`; any other argument fails with usage (exit 2).
+fn parse_cli_args<I, S>(args: I) -> CliAction
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut it = args.into_iter();
+    match (it.next(), it.next()) {
+        (None, _) => CliAction::RunGui,
+        (Some(arg), None) if arg.as_ref() == "--version" => CliAction::PrintVersion,
+        _ => CliAction::InvalidUsage,
+    }
+}
+
 fn main() -> glib::ExitCode {
     if sf::running_as_root() {
         eprintln!("bopomola-settings: refusing to run as root or set-uid");
         return glib::ExitCode::FAILURE;
     }
-    let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(|app| match app.active_window() {
-        Some(w) => w.present(),
-        None => build(app),
-    });
-    app.run_with_args(&["bopomola-settings"])
+    match parse_cli_args(std::env::args_os().skip(1)) {
+        CliAction::RunGui => {
+            let app = adw::Application::builder().application_id(APP_ID).build();
+            app.connect_activate(|app| match app.active_window() {
+                Some(w) => w.present(),
+                None => build(app),
+            });
+            app.run_with_args(&["bopomola-settings"])
+        }
+        CliAction::PrintVersion => {
+            println!("{CLI_VERSION}");
+            glib::ExitCode::SUCCESS
+        }
+        CliAction::InvalidUsage => {
+            eprintln!("{CLI_USAGE}");
+            glib::ExitCode::from(2)
+        }
+    }
 }
 
 /// Row titles and subtitles are markup in libadwaita 1.1.
@@ -774,6 +816,26 @@ mod tests {
         assert!(!validate_shuangpin_bytes(b""));
         assert!(!validate_shuangpin_bytes(b"{}"));
         assert!(!validate_shuangpin_bytes(&vec![b' '; sf::shuangpin::MAX_SCHEME_BYTES + 1]));
+    }
+
+    #[test]
+    fn parse_cli_args_is_strict() {
+        use std::ffi::OsStr;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(parse_cli_args::<[&str; 0], _>([]), CliAction::RunGui);
+        assert_eq!(parse_cli_args(["--version"]), CliAction::PrintVersion);
+        assert_eq!(parse_cli_args(["--unknown"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args(["-v"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args(["-V"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args(["--version", "extra"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args(["extra", "--version"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args(["--version=1"]), CliAction::InvalidUsage);
+        assert_eq!(parse_cli_args([""]), CliAction::InvalidUsage);
+        #[cfg(unix)]
+        assert_eq!(parse_cli_args([OsStr::from_bytes(b"\xff")]), CliAction::InvalidUsage);
+        assert!(!CLI_VERSION.is_empty());
     }
 
     #[test]

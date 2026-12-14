@@ -1,24 +1,40 @@
 #!/bin/bash
-# Generates vendored-crates.txt for bopomola-engine (LINUX-C9a §2.3 item 5, docs/spec/linux.md §9):
-#   1. Sorted index of external crates linked into bopomola-engine (`<name> v<ver> ... <license>`)
-#   2. Top-level LICENSE*/LICENCE*/COPYING*/NOTICE* texts from each crate's vendored directory under vendor/
+# Generates vendored-crates.txt for a Linux package (LINUX-C9a2 §3.2; docs/spec/linux.md §9):
+#   1. Sorted index of external crates linked into the target (`<name> v<ver> ... <license>`)
+#   2. Top-level LICENSE*/LICENCE*/COPYING*/NOTICE* texts from each crate's versioned directory under $PWD/vendor/
 #
-# Usage: bash packaging/linux/vendored-licenses.sh <output-path>
+# Usage: bash packaging/linux/vendored-licenses.sh (--package <pkg> | --manifest-path <path>) <output-path>
 set -euo pipefail
 
-[ "$#" -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 <output-path>" >&2; exit 2; }
-out="$1"
+[ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || {
+  echo "usage: $0 (--package <pkg> | --manifest-path <path>) <output-path>" >&2
+  exit 2
+}
+
+case "$1" in
+  --package) tree_target=(-p "$2") ;;
+  --manifest-path) tree_target=(--manifest-path "$2") ;;
+  *)
+    echo "usage: $0 (--package <pkg> | --manifest-path <path>) <output-path>" >&2
+    exit 2
+    ;;
+esac
+out="$3"
+
+vendor_dir="$PWD/vendor"
+[ -d "$vendor_dir" ] || { echo "error: vendor directory not found at $vendor_dir" >&2; exit 1; }
 
 CARGO_CONFIG=(
   --config 'source.crates-io.replace-with="vendored-sources"'
-  --config 'source.vendored-sources.directory="vendor"'
+  --config "source.vendored-sources.directory=\"$vendor_dir\""
 )
 
-# No local workspace crates (` (/...`), strip duplicate-node ` (*)` markers, sort deterministically.
-index="$(cargo tree --locked --offline -p bopomola-engine -e normal,build --prefix none --format '{p} {l}' "${CARGO_CONFIG[@]}" \
+# No local workspace/path crates (` (/...`), strip duplicate-node ` (*)` markers, sort deterministically.
+index="$(cargo tree --locked --offline "${tree_target[@]}" -e normal,build --prefix none --format '{p} {l}' "${CARGO_CONFIG[@]}" \
   | sed 's/ (\*)$//' | sed '/ (\//d' | LC_ALL=C sort -u)"
-[ -n "$index" ] || { echo "error: cargo tree produced no external crates" >&2; exit 1; }
+[ -n "$index" ] || { echo "error: cargo tree produced no external crates for $1 $2" >&2; exit 1; }
 
+mkdir -p "$(dirname "$out")"
 tmp="$(mktemp "${out}.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 
@@ -28,12 +44,9 @@ trap 'rm -f "$tmp"' EXIT
     [ -n "$line" ] || continue
     read -r name raw_ver _ <<< "$line"
     ver="${raw_ver#v}"
-    if [ -d "vendor/$name-$ver" ]; then
-      dir="vendor/$name-$ver"
-    elif [ -d "vendor/$name" ]; then
-      dir="vendor/$name"
-    else
-      echo "error: vendored directory for $name $ver not found under vendor/" >&2
+    dir="$vendor_dir/$name-$ver"
+    if [ ! -d "$dir" ]; then
+      echo "error: versioned vendored directory $dir not found" >&2
       exit 1
     fi
     while IFS= read -r f; do
