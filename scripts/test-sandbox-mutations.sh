@@ -175,4 +175,20 @@ A="$(copy 25)"; ents "$A" "$T/25.plist"
 codesign --force --sign - --entitlements "$T/25.plist" "$A" 2>/dev/null
 ent_fails 25 "$A" "are not exactly the four keys"
 
-echo "sandbox mutations: all 25 as expected"
+E=Contents/Helpers/善解輸入法
+A="$(copy 26)"; sign --entitlements "$T/one.plist" "$A/$E"; resign_app "$A"
+app_fails 26 "$A" 3 "Helpers/善解輸入法 carries entitlements"
+
+A="$(copy 27)"; rm "$A/$E"; resign_app "$A"
+app_fails 27 "$A" 3 "Contents/Helpers is not exactly 善解更新.app and 善解輸入法"
+
+A="$(copy 28)"; rm "$A/$E"; ln -s ../MacOS/shanjie "$A/$E"; resign_app "$A"
+app_fails 28 "$A" 3 "the enable helper is not a regular executable with mode 755"
+
+A="$(copy 29)"; printf '#!/bin/sh\nexit 0\n' > "$A/$E"; chmod 755 "$A/$E"; sign "$A/$E"; resign_app "$A"
+app_fails 29 "$A" 3 "the enable helper is not a Mach-O executable"
+
+A="$(copy 30)"; chmod 750 "$A/$E"
+app_fails 30 "$A" 3 "the enable helper is not a regular executable with mode 755"
+
+echo "sandbox mutations: all 30 as expected"

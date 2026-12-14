@@ -176,7 +176,7 @@
 7. 安裝腳本在暫存家目錄與假 App 下的檔案處理（`scripts/test-install-ime.sh`；不可能註冊任何東西）。
 8. 內附 selftest（拋棄式 ID）：執行前該 ID 的 container 不存在、執行後存在（證明在沙盒裡執行）。
 9. 正式 ID 組建的驗收檢查（`scripts/check-app.sh`）。另外核對 `Contents/Helpers` 的兩項內容、啟用小指令的模式、簽章與 entitlements，並確認帶 `foo`、空字串或 `--help` 執行小指令時都以 2 結束；從不以零個參數執行它。
-10. entitlements 與 Sparkle 的 25 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
+10. entitlements、Sparkle 與啟用小指令的 30 種變造（`scripts/test-sandbox-mutations.sh`，只檢查變造後的副本，不啟動）。
 11. 安裝程式的檢查（`make installer`、`scripts/check-installer.sh`，只檢查不啟動）。
 12. Homebrew cask：`scripts/test-render-cask.sh`，再把 `scripts/render-cask.sh` 產生的 cask 放進 `Casks/` 目錄跑 `brew style`（brew 只在 `Casks/` 目錄下套 cask 規則）。
 

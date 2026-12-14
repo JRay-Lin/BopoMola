@@ -456,8 +456,8 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 - 只有真的安裝才碰系統（LaunchServices、執行中的程序、輸入來源）：`HOME` 必須是這個帳號真正的家目錄（`dscl` 的 `NFSHomeDirectory`）。`SHANJIE_INSTALL_FILES_ONLY=1`（測試用）在檔案交換之後、碰任何系統之前停下，並允許 `SHANJIE_TEST_LSREGISTER`（假的 `lsregister`，當 tripwire）與 `SHANJIE_TEST_SYSTEM_IM`（`/Library/Input Methods` 的替身）。
 - 一台 Mac 一份正式 ID：要把正式 ID 裝進 `~/Library`、而 `/Library/Input Methods/善解輸入法.app` 存在（含懸空連結）時，什麼都不改，印出：`sudo rm -rf "/Library/Input Methods/善解輸入法.app" "/Library/Input Methods/.shanjie-previous"` 後結束碼 1。
 - `SHANJIE_INSTALL_NO_COPY=1` 且參數剛好是 `/Library/Input Methods/善解輸入法.app`（安裝程式的使用者階段）：不複製，只做 §5.7 的三步，登記留給安裝程式。
-- 步驟：(1) 複製到 `~/Library/Input Methods/.shanjie-staging-XXXXXX`（`ditto`；失敗不動已安裝的）；(2) 把舊版（DEST，或只裝了舊名時的 `shanjie.app`）移成上一版（先 `chmod -R u+w` 再刪原有的上一版），新的 `mv` 到位；兩個名稱都裝過時，新名稱的那份當上一版、舊名稱的只刪除；(3) `lsregister -f` 新的、結束執行中的舊程序（`pkill -U <uid> -f` 全路徑樣式，家目錄的正規表示式字元跳脫，正式 ID 比對兩個名稱與兩個位置，開發版只比對自己的資料夾，所以裝開發版不會停掉正式版），最多等 5 秒（10×0.5）；(4) 除非 `SHANJIE_INSTALL_SKIP_REGISTER=1` 或不複製模式，執行 `<目的地>/Contents/Helpers/善解輸入法`（§6.3）；裝的是還沒有這支小指令的舊版時，改執行 `<目的地>/Contents/MacOS/shanjie install`。中途被打斷且舊版已移開、新版還沒到位時，清理程序把新版放到位並印出補救指令（新版有小指令就印小指令）。
-- 結束碼：小指令（或 `shanjie install`）回 3 → 印「系統還沒接受新的輸入法：請到『系統設定 → 鍵盤』，在『輸入方式』按『編輯⋯』和『+』，選『繁體中文』裡的『<名稱>』，按『加入』。」並以 3 結束（不重跑整個腳本：那會把剛裝的當上一版、刪掉真正的上一版）；其他非 0 → 印失敗訊息、依上一版是兩模式舊版或一般舊版印出退回指令（一般舊版的最後一步：上一版有小指令就執行小指令，否則 `shanjie install`），正式 ID 另提醒退回沒有沙盒的版本時看不到學習資料與設定（§9）；成功印最後一行「Next:…」。
+- 步驟：(1) 複製到 `~/Library/Input Methods/.shanjie-staging-XXXXXX`（`ditto`；失敗不動已安裝的）；(2) 把舊版（DEST，或只裝了舊名時的 `shanjie.app`）移成上一版（先 `chmod -R u+w` 再刪原有的上一版），新的 `mv` 到位；兩個名稱都裝過時，新名稱的那份當上一版、舊名稱的只刪除；(3) `lsregister -f` 新的、結束執行中的舊程序（`pkill -U <uid> -f` 全路徑樣式，家目錄的正規表示式字元跳脫，正式 ID 比對兩個名稱與兩個位置，開發版只比對自己的資料夾，所以裝開發版不會停掉正式版），最多等 5 秒（10×0.5）；(4) 除非 `SHANJIE_INSTALL_SKIP_REGISTER=1` 或不複製模式，執行 `<目的地>/Contents/Helpers/善解輸入法`（§6.3；要是一般檔案、不是符號連結、可執行，同 `check-app.sh`）；執行期間腳本以空的 `INT` 處理程序擋住 Ctrl-C，小指令照樣被結束、腳本拿到 130 繼續往下；裝的是還沒有這支小指令的舊版時，改執行 `<目的地>/Contents/MacOS/shanjie install`。中途被打斷且舊版已移開、新版還沒到位時，清理程序把新版放到位並印出補救指令（新版有小指令就印小指令）。
+- 結束碼：小指令（或 `shanjie install`）回 3，或等待「允許」時被 Ctrl-C 略過（130）→ 印「系統還沒接受新的輸入法：請到『系統設定 → 鍵盤』，在『輸入方式』按『編輯⋯』和『+』，選『繁體中文』裡的『<名稱>』，按『加入』。」並以 3 結束（不重跑整個腳本：那會把剛裝的當上一版、刪掉真正的上一版）；其他非 0 → 印失敗訊息、依上一版是兩模式舊版或一般舊版印出退回指令（一般舊版的最後一步：上一版有小指令就執行小指令，否則 `shanjie install`），正式 ID 另提醒退回沒有沙盒的版本時看不到學習資料與設定（§9）；成功印最後一行「Next:…」。
 - 沒有 `--deep`、沒有 sudo、不寫系統目錄。
 
 ### 6.2 `shanjie install`
@@ -694,7 +694,7 @@ EOF
 
 ### 10.3 突變（`scripts/test-sandbox-mutations.sh`）
 
-對正式 ID 組建的複本各做一種改動、重簽 ad-hoc，對 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）：原本的先要兩者都過，否則突變什麼都證明不了；每個突變要失敗在**預期的檢查與預期的訊息**，而不是別的原因（`check 2` 要先過才測 check 3）。複本用 APFS clone（`cp -Rc`，不支援時退回 `ditto`），暫存目錄先 `touch .metadata_never_index`，不啟動任何東西，結束時刪除。共 25 種，結尾印 `sandbox mutations: all 25 as expected`：
+對正式 ID 組建的複本各做一種改動、重簽 ad-hoc，對 `check-entitlements.sh` 或 `check-app.sh`（`SKIP_RUN=1`）：原本的先要兩者都過，否則突變什麼都證明不了；每個突變要失敗在**預期的檢查與預期的訊息**，而不是別的原因（`check 2` 要先過才測 check 3）。複本用 APFS clone（`cp -Rc`，不支援時退回 `ditto`），暫存目錄先 `touch .metadata_never_index`，不啟動任何東西，結束時刪除。共 30 種，結尾印 `sandbox mutations: all 30 as expected`：
 
 | # | 改動 | 失敗的檢查 |
 |---|---|---|
@@ -712,6 +712,10 @@ EOF
 | 18–23 | 檔案 `chmod 700`、目錄少 `o+x`、執行檔少 `o+x`、檔案 `g+w`、setuid、setgid | check 3 |
 | 24 | 善解更新的 `CFBundleLocalizations` 拿掉 | check 3 |
 | 25 | 加上 `com.apple.security.files.user-selected.read-write`（選檔可寫） | `check-entitlements.sh`（不是剛好四個鍵） |
+| 26 | 啟用小指令 `善解輸入法` 帶 entitlements | check 3 |
+| 27 | 啟用小指令不見 | check 3（`Contents/Helpers` 不是剛好兩項） |
+| 28、29 | 啟用小指令換成符號連結／shell script | check 3（不是一般檔案／不是 Mach-O） |
+| 30 | 啟用小指令 `chmod 750` | check 3（模式不是 755） |
 
 `release.yml` 的 `verify()` 有同一套比對的字面副本，不在分支上做反向測試（`sign` 只在 main 觸發）；兩處的註解互相指向，改一處要同步改另一處。
 
@@ -738,6 +742,6 @@ EOF
 - 密碼框裡的「善解更新 wants permission to update 善解輸入法.」是 Sparkle 寫死的英文，不翻譯。
 - 選「這台 Mac」時，安全輸入期間按鍵會經過善解（學習暫停、不讀前文、不記錄）；終端機開著「加密的鍵盤輸入」時，`sudo` 的密碼提示也一樣會經過善解。系統的密碼欄（`NSSecureTextField`）應該強制 ASCII、不經輸入法〔沒量〕，但不是密碼欄的地方不受這條保護。所有會讀取或留存使用者文字的功能都要經過 `learningPause`。
 - Space（換到別的桌面）時 Sparkle 的視窗叫不回來：設定視窗本來就有同樣的限制，沒有實測。
-- `ci.yml` 的 Step 8 註解仍寫「ten changed copies」，實際是 25 種突變（§10.3）。
+- `ci.yml` 的 Step 8 註解仍寫「ten changed copies」，實際是 30 種突變（§10.3）。
 - 沒有 beta 頻道與差分更新（delta）；詞庫與模型不能獨立於 App 更新。
 - 通知的授權詢問沒回答、輸入法程序就結束時，系統記成拒絕，之後不再詢問；這樣的使用者要從關於頁的「打開通知設定」或系統設定自己打開（§3.8）。

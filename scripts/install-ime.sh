@@ -35,8 +35,9 @@ set -euo pipefail
 
 fail() { echo "error: $*" >&2; exit 1; }
 ENABLE_HELPER="Contents/Helpers/善解輸入法"
+has_enable_helper() { [ -f "$1/$ENABLE_HELPER" ] && [ ! -L "$1/$ENABLE_HELPER" ] && [ -x "$1/$ENABLE_HELPER" ]; }
 print_enable_command_for() {
-  if [ -x "$1/$ENABLE_HELPER" ]; then
+  if has_enable_helper "$1"; then
     echo "  ~/Library/Input\\ Methods/$NAME.app/$ENABLE_HELPER" >&2
   else
     echo "  ~/Library/Input\\ Methods/$NAME.app/Contents/MacOS/shanjie install" >&2
@@ -217,12 +218,14 @@ fi
 #    list. docs/spec/install-and-update.md §5.8: `install` registers only when the system does not know the
 #    mode yet, so an update of an enabled copy changes nothing and prints "registration skipped".
 rc=0
-if [ -x "$DEST/$ENABLE_HELPER" ]; then
+if has_enable_helper "$DEST"; then
+  trap ':' INT
   "$DEST/$ENABLE_HELPER" || rc=$?
+  trap - INT
 else
   "$DEST/Contents/MacOS/shanjie" install || rc=$?
 fi
-if [ "$rc" -eq 3 ]; then
+if [ "$rc" -eq 3 ] || [ "$rc" -eq 130 ]; then
   # Not accepted yet is fixed in System Settings, not by running anything again; rerunning the
   # whole script would keep the version just installed as the previous one and delete the real
   # previous version.
