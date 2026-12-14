@@ -32,7 +32,7 @@ const SHUANGPIN_ALL_LABELS: &[&str] = &["微軟雙拼", "國標雙拼", "自訂"
 /// Format-neutral note for custom Double Pinyin import (LINUX-W2-PARITY §3.4).
 const SHUANGPIN_NOTE: &str = "可匯入雙拼 JSON、INI、YAML 或善解 JSON 方案檔（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。";
 /// Note for `EnglishRawPreedit`, matching macOS `SettingsModel.englishRawPreeditNote`.
-const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。";
+const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的字母。Enter 或離開輸入欄位時送出畫面上的文字。";
 /// Fixed zh-TW status/error messages (R2: never include paths, file names, byte counts, or OS errno).
 const ERR_IMPORT_READ: &str = "無法讀取這個檔案。";
 const ERR_IMPORT_SIZE: &str = "檔案必須在 64 KB 以內，而且不能是空的。";

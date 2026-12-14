@@ -1,4 +1,5 @@
-//! Raw-key display is opt-in; it does not change parsing, candidate selection or editing rules.
+//! Raw-key display is opt-in; it does not change parsing or candidate selection. Backspace on the raw keys takes the last key shown
+//! (docs/spec/english-mixed.md §17).
 use core::engine::*;
 use std::sync::Arc;
 
@@ -53,11 +54,13 @@ fn enter_and_focus_loss_send_the_visible_raw_keys() {
 }
 
 #[test]
-fn backspace_keeps_the_column_rule_and_escape_cancels_the_syllable() {
+fn backspace_takes_the_last_raw_key_and_escape_cancels_the_syllable() {
     let mut e = engine();
     assert!(keys(&mut e, "eke").preedit == "eke");
     let o = e.key(Key::new(KeyKind::Backspace)).unwrap();
-    assert!(o.preedit == "e" && e.pending_units() == ["ㄍ"], "remove vowel, keep the latest initial key");
+    assert!(o.preedit == "ek" && e.pending_units() == ["ㄍㄜ"], "the last key shown goes; the Zhuyin is that of `ek`");
+    let o = e.key(Key::new(KeyKind::Backspace)).unwrap();
+    assert!(o.preedit == "e" && e.pending_units() == ["ㄍ"]);
     keys(&mut e, "k");
     assert!(e.key(Key::new(KeyKind::Esc)).unwrap().preedit.is_empty());
     // A reverted run's Escape explicitly asks for Zhuyin: the display choice must not hide that recovery.
@@ -65,6 +68,51 @@ fn backspace_keeps_the_column_rule_and_escape_cancels_the_syllable() {
     keys(&mut e, "su");
     keys(&mut e, "s");
     assert!(e.key(Key::new(KeyKind::Esc)).unwrap().preedit == "ㄋㄧ");
+}
+
+/// The keys of one column replace each other (`swift` is ㄔㄛ inside), so the column rule used to leave only the keys still in a column
+/// (`t`). Backspace now goes back one shown key at a time, and what is left closes as if only those keys had been typed.
+#[test]
+fn backspace_goes_back_one_shown_key_at_a_time() {
+    let bs = Key::new(KeyKind::Backspace);
+    let mut e = engine();
+    assert!(keys(&mut e, "swift").preedit == "swift" && e.pending_units() == ["ㄔㄛ"]);
+    for want in ["swif", "swi", "sw", "s", ""] {
+        let o = e.key(bs).unwrap();
+        assert!(o.handled && o.preedit == want, "{want:?}");
+        let mut fresh = engine();
+        let f = keys(&mut fresh, want);
+        assert!(e.pending_units() == fresh.pending_units() && o.preedit == f.preedit && o.cursor_utf16 == f.cursor_utf16);
+    }
+    assert!(e.pending_units().is_empty() && e.unfinished_span() == (0, 0));
+    // What is left closes as typing it would: `aiu` back to `ai`, then Space, is 摸.
+    let mut e = engine();
+    assert!(keys(&mut e, "aiu").preedit == "aiu" && e.pending_units() == ["ㄇㄧㄛ"], "premise: still one unfinished syllable");
+    e.key(bs).unwrap();
+    assert!(keys(&mut e, " ").preedit == "摸" && e.syllables() == ["ㄇㄛ"]);
+    // In the middle of a composition too: the cursor stays after the unfinished keys.
+    let mut e = engine();
+    keys(&mut e, "u su3");
+    e.key(Key::new(KeyKind::Left)).unwrap();
+    keys(&mut e, "hello");
+    let o = e.key(bs).unwrap();
+    assert!(o.preedit == "😀hell你" && o.cursor_utf16 == 6);
+}
+
+/// Where the Zhuyin is shown, Backspace keeps the column rule: the Zhuyin an Esc brought back (`pend_plain`), and a full key record.
+#[test]
+fn backspace_keeps_the_column_rule_where_the_zhuyin_is_shown() {
+    let bs = Key::new(KeyKind::Backspace);
+    let mut e = engine();
+    e.set_english_overwrite(true).unwrap();
+    keys(&mut e, "sus");
+    assert!(e.key(Key::new(KeyKind::Esc)).unwrap().preedit == "ㄋㄧ", "premise: Esc asked for the Zhuyin");
+    assert!(e.key(bs).unwrap().preedit == "ㄋ");
+    let mut e = engine();
+    let full = format!("{}u", "s".repeat(ENGLISH_RECORD_MAX - 1));
+    assert!(keys(&mut e, &full).preedit == "ㄋㄧ", "premise: a full record shows the Zhuyin");
+    let o = e.key(bs).unwrap();
+    assert!(e.pending_units() == ["ㄋ"] && o.preedit == "s", "the column rule; the record is then the shadow's one key");
 }
 
 #[test]
