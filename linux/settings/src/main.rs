@@ -52,6 +52,16 @@ const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
 const CJK_SPACING_NOTE: &str = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字；不讀取前文，終端機與隱私欄位不自動補空格（fcitx5 另自動排除常見程式碼編輯器）。";
 /// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
 const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
+/// Note for `CtrlPunct` (docs/spec/keys-and-composition.md §4.1.1; docs/spec/linux.md §10.2).
+const CTRL_PUNCT_NOTE: &str = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同微軟注音習慣）。開啟後中文狀態下這些組合鍵不再交給 App；fcitx5 組字區空時單按 Ctrl+; 仍保留給剪貼簿。";
+/// Subtitle when `CtrlPunct` is disabled because `KeyScheme == 1` (Microsoft Zhuyin).
+const CTRL_PUNCT_DISABLED_MS: &str = "微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點";
+/// Labels for `SpaceBehavior` 0..=2 (index is the stored `SpaceBehavior` ID).
+const SPACE_BEHAVIOR_LABELS: &[&str] = &["選字（原有規則）", "句尾送出並加空格", "插入空格"];
+/// Note for `SpaceBehavior` (docs/spec/keys-and-composition.md §4.1.4; docs/spec/linux.md §10.2).
+const SPACE_BEHAVIOR_NOTE: &str = "「句尾送出並加空格」在句尾把整句送出再加空格，句中則插入空格；「插入空格」留在組字區可再編輯（兩者皆改用 ↓ 選字，注音一聲與候選窗照舊）。";
+/// Subtitle when `SpaceBehavior` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
+const SPACE_BEHAVIOR_DISABLED_LAYOUT: &str = "雙拼與漢語拼音以空白鍵選字，不使用此設定";
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
 /// LINUX-C9a2). The test below keeps the three equal.
 #[cfg(test)]
@@ -204,6 +214,38 @@ fn apply_candidate_forward_state(row: &adw::ActionRow, key_scheme: u8, layout: u
     row.set_subtitle(&esc(subtitle.unwrap_or("")));
 }
 
+/// Sensitivity and disabled-reason subtitle for `CtrlPunct` (docs/spec/linux.md §10.2).
+/// Enabled iff `key_scheme != 1` (enabled on both Mac `0` and Linux default Chewing `2`; disabled on Microsoft `1`).
+fn ctrl_punct_state(key_scheme: u8) -> (bool, Option<&'static str>) {
+    if key_scheme == 1 {
+        (false, Some(CTRL_PUNCT_DISABLED_MS))
+    } else {
+        (true, None)
+    }
+}
+
+/// Sensitivity and disabled-reason subtitle for `SpaceBehavior` (docs/spec/linux.md §10.2).
+/// Enabled iff `layout <= 1` (Standard / ETen Zhuyin; disabled on Shuangpin `2` and Hanyu Pinyin `3`).
+fn space_behavior_state(layout: u8) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT))
+    } else {
+        (true, None)
+    }
+}
+
+fn apply_ctrl_punct_state(row: &adw::ActionRow, key_scheme: u8) {
+    let (sensitive, subtitle) = ctrl_punct_state(key_scheme);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+fn apply_space_behavior_state(row: &adw::ComboRow, layout: u8) {
+    let (sensitive, subtitle) = space_behavior_state(layout);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ImportOutcome {
     Ok,
@@ -327,7 +369,12 @@ impl Ctx {
         row.set_title(&esc(title));
         row.set_model(Some(&gtk::StringList::new(items)));
         let me = self.clone();
-        row.connect_selected_notify(move |r| me.save(name, r.selected()));
+        row.connect_selected_notify(move |r| {
+            let sel = r.selected();
+            if sel != gtk::INVALID_LIST_POSITION {
+                me.save(name, sel);
+            }
+        });
         let r = row.clone();
         self.on_refresh(move |s| r.set_selected(u32::from(get(s))));
         group.add(&row);
@@ -601,6 +648,42 @@ fn build(app: &adw::Application) {
 
     let r = cx.combo(&g, "標點排列", PUNCT_LAYOUT_LABELS, ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
     info(&r, "拼音／雙拼僅於雙拼與漢語拼音生效（微軟注音習慣除外）；注音排列下依按鍵習慣自動套用 macOS 注音或新酷音標點。");
+    let ctrl_punct_row = cx.switch(&g, "用 Ctrl 打全形標點", ws::VAL_CTRL_PUNCT, |s| s.ctrl_punct);
+    info(&ctrl_punct_row, CTRL_PUNCT_NOTE);
+    {
+        let r = ctrl_punct_row.clone();
+        cx.on_refresh(move |s| apply_ctrl_punct_state(&r, s.key_scheme));
+    }
+    {
+        let me = cx.clone();
+        let cp_row = ctrl_punct_row.clone();
+        key_scheme_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ks) = selected_u8(r) {
+                apply_ctrl_punct_state(&cp_row, ks);
+            }
+        });
+    }
+    let space_behavior_row = cx.combo(&g, "空白鍵", SPACE_BEHAVIOR_LABELS, ws::VAL_SPACE_BEHAVIOR, |s| s.space_behavior);
+    info(&space_behavior_row, SPACE_BEHAVIOR_NOTE);
+    {
+        let r = space_behavior_row.clone();
+        cx.on_refresh(move |s| apply_space_behavior_state(&r, s.layout));
+    }
+    {
+        let me = cx.clone();
+        let sb_row = space_behavior_row.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(r) {
+                apply_space_behavior_state(&sb_row, ly);
+            }
+        });
+    }
     let r = cx.switch(&g, "部分符號使用半形", ws::VAL_HALF_PUNCT, |s| s.half_punct);
     info(&r, "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可按 ↓ 選取。");
     let exp = adw::ExpanderRow::new();
@@ -828,6 +911,8 @@ mod tests {
             (ws::VAL_LAYOUT, LAYOUT_LABELS.len() as u32),
             (ws::VAL_SHUANGPIN_SCHEME, SHUANGPIN_ALL_LABELS.len() as u32),
             (ws::VAL_PUNCT_LAYOUT, PUNCT_LAYOUT_LABELS.len() as u32),
+            (ws::VAL_CTRL_PUNCT, 2),
+            (ws::VAL_SPACE_BEHAVIOR, u32::from(ws::SPACE_BEHAVIOR_MAX) + 1),
             (ws::VAL_PROFILE_MODE, 3),
             (ws::VAL_SHIFT_SIDE, 3),
             (ws::VAL_RERANK_LEVEL, 3),
@@ -842,6 +927,12 @@ mod tests {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }
         assert!(!CJK_SPACING_NOTE.is_empty());
+        assert!(!CTRL_PUNCT_NOTE.is_empty());
+        assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
+        assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
+        assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
+        assert_eq!(SPACE_BEHAVIOR_LABELS.len(), usize::from(ws::SPACE_BEHAVIOR_MAX) + 1);
+        assert_eq!(SPACE_BEHAVIOR_LABELS, &["選字（原有規則）", "句尾送出並加空格", "插入空格"]);
         assert!(sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert_eq!(LAYOUT_LABELS[2], "雙拼");
         assert_eq!(SHUANGPIN_BUILTIN_LABELS, &["微軟雙拼", "國標雙拼"]);
@@ -903,6 +994,26 @@ mod tests {
                 };
                 assert_eq!(candidate_forward_state(ks, ly), expected, "ks={ks} ly={ly}");
             }
+        }
+    }
+
+    #[test]
+    fn ctrl_punct_and_space_behavior_sensitivity_matrices() {
+        assert_eq!(combo_selected_u8(gtk::INVALID_LIST_POSITION), None);
+        assert!(!CTRL_PUNCT_NOTE.is_empty());
+        assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
+        assert_ne!(CTRL_PUNCT_NOTE, CTRL_PUNCT_DISABLED_MS);
+        assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
+        assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
+        assert_ne!(SPACE_BEHAVIOR_NOTE, SPACE_BEHAVIOR_DISABLED_LAYOUT);
+
+        for ks in 0u8..=u8::MAX {
+            let expected = if ks == 1 { (false, Some(CTRL_PUNCT_DISABLED_MS)) } else { (true, None) };
+            assert_eq!(ctrl_punct_state(ks), expected, "ks={ks}");
+        }
+        for ly in 0u8..=u8::MAX {
+            let expected = if ly >= 2 { (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT)) } else { (true, None) };
+            assert_eq!(space_behavior_state(ly), expected, "ly={ly}");
         }
     }
 

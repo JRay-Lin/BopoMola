@@ -42,6 +42,7 @@ CAP_SENSITIVE = 1 << 36
 CAP_CLIENT_SIDE_PANEL = 1 << 39
 BASE_CAPS = CAP_PREEDIT | CAP_FORMATTED_PREEDIT | CAP_CLIENT_SIDE_PANEL
 SHIFT = 1
+CTRL = 1 << 2
 
 ROWS = [("1234567890-=", 2, "!@#$%^&*()_+"), ("qwertyuiop[]", 16, "QWERTYUIOP{}"), ("asdfghjkl;'`", 30, 'ASDFGHJKL:"~'), ("zxcvbnm,./", 44, "ZXCVBNM<>?")]
 KEYS = {}
@@ -93,6 +94,7 @@ class Client:
         self.commits = []
         self.preedit = ""
         self.cands = []
+        self.cand_labels = []
         BUS.signal_subscribe(None, IC_IFACE, None, self.path, None, Gio.DBusSignalFlags.NONE, self._signal)
         self.caps(0)
         call(self.path, IC_IFACE, "FocusIn")
@@ -108,6 +110,7 @@ class Client:
             # The candidates are the one a(ss) argument (label, text).
             lists = [x for x in v if isinstance(x, list) and x and isinstance(x[0], tuple) and isinstance(x[0][1], str)]
             self.cands = [t for _, t in lists[0]] if lists else []
+            self.cand_labels = [lbl for lbl, _ in lists[0]] if lists else []
 
     def focus_in(self):
         call(self.path, IC_IFACE, "FocusIn")
@@ -121,14 +124,14 @@ class Client:
         call(self.path, IC_IFACE, "SetCapability", GLib.Variant("(t)", (BASE_CAPS | extra,)))
         pump(0.1)
 
-    def press(self, key, shift=False):
+    def press(self, key, shift=False, ctrl=False):
         """(handled, seconds the D-Bus call took) of one key press (the release follows)."""
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = SHIFT if shift else 0
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
         t0 = time.time()
         handled = call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (sym, code + 8, state, False, 0)), "(b)").unpack()[0]
         took = time.time() - t0
@@ -657,6 +660,122 @@ def cjk_spacing_checks(c):
     c.commits.clear()
 
 
+def space_and_ctrl_punct_checks(c):
+    """LINUX-PARITY-3: verify CtrlPunct=1/0 (idle Ctrl+, / Ctrl+Shift+; insert into preedit and commit on Return,
+    idle plain Ctrl+; stays passthrough for fcitx5 clipboard, mid-composition hk4g4 + Ctrl+; + Return commits 測試；)
+    and SpaceBehavior=1/2/0 hot-reload under Linux default KeyScheme=2 + Layout=0."""
+
+    base_conf = "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+
+    def ctrl_punct_probe(key, shift=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled, _ = c.press(key, shift=shift, ctrl=True)
+        if not handled:
+            c.commits.clear()
+            return False, "", ""
+        pre_before = c.preedit
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return True, pre_before, got
+
+    def hk4g4_space_probe(with_return=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.cands.clear()
+        c.cand_labels.clear()
+        c.type("hk4g4")
+        c.press("Space")
+        committed_sp = "".join(c.commits)
+        pre_sp = c.preedit
+        cand_open = c.cand_labels[:1] == ["1"] and bool(c.cands)
+        committed_ret = ""
+        if with_return:
+            c.press("Return")
+            committed_ret = "".join(c.commits)
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return committed_sp, pre_sp, cand_open, committed_ret
+
+    c.focus_in()
+    write_settings_conf(base_conf + "CtrlPunct=1\nSpaceBehavior=0\n")
+    deadline = time.time() + 10.0
+    res_comma = ctrl_punct_probe(",")
+    while time.time() < deadline and res_comma != (True, "，", "，"):
+        pump(0.25)
+        res_comma = ctrl_punct_probe(",")
+    check("CtrlPunct=1 hot-reload: idle Ctrl+, + Return commits ，",
+          res_comma == (True, "，", "，"), repr(res_comma))
+
+    # Idle Ctrl+Shift+; reaches core and commits ： (proves addon.rs:1410 fix).
+    res_colon = ctrl_punct_probe(";", shift=True)
+    check("CtrlPunct=1: idle Ctrl+Shift+; + Return commits ：",
+          res_colon == (True, "：", "："), repr(res_colon))
+
+    # Idle plain Ctrl+; still passes through locally (handled=False) for fcitx5 clipboard.
+    c.press("Escape")
+    c.commits.clear()
+    handled_idle_semi, _ = c.press(";", ctrl=True)
+    check("CtrlPunct=1: idle plain Ctrl+; passes through for fcitx5 clipboard",
+          handled_idle_semi is False and c.commits == [] and c.preedit == "",
+          repr((handled_idle_semi, c.commits, c.preedit)))
+
+    # Mid-composition hk4g4 + Ctrl+; + Return commits 測試；.
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4g4")
+    handled_mid_semi, _ = c.press(";", ctrl=True)
+    pre_mid = c.preedit
+    c.press("Return")
+    got_mid = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("CtrlPunct=1: mid-composition hk4g4 + Ctrl+; + Return commits 測試；",
+          handled_mid_semi is True and pre_mid == "測試；" and got_mid == "測試；",
+          repr((handled_mid_semi, pre_mid, got_mid)))
+
+    # CtrlPunct=0 + SpaceBehavior=1 hot-reload: hk4g4 + Space commits "測試 " with no candidate window; Ctrl+, passes through.
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=1\n")
+    deadline = time.time() + 10.0
+    sb1 = hk4g4_space_probe()
+    while time.time() < deadline and not (sb1[0] == "測試 " and sb1[1] == "" and not sb1[2]):
+        pump(0.25)
+        sb1 = hk4g4_space_probe()
+    check("SpaceBehavior=1 hot-reload: hk4g4 + Space commits '測試 ' with no candidate window",
+          sb1[0] == "測試 " and sb1[1] == "" and not sb1[2], repr(sb1))
+    res_off = ctrl_punct_probe(",")
+    check("CtrlPunct=0 restored via hot-reload: Ctrl+, passes through",
+          res_off == (False, "", ""), repr(res_off))
+
+    # SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit "測試 " then Return commits "測試 ".
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=2\n")
+    deadline = time.time() + 10.0
+    sb2 = hk4g4_space_probe(with_return=True)
+    while time.time() < deadline and not (sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 "):
+        pump(0.25)
+        sb2 = hk4g4_space_probe(with_return=True)
+    check("SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit '測試 ' then Return commits '測試 '",
+          sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 ", repr(sb2))
+
+    # Restore SpaceBehavior=0 (clean Linux defaults): hk4g4 + Space opens candidate window.
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=0\n")
+    deadline = time.time() + 10.0
+    sb0 = hk4g4_space_probe()
+    while time.time() < deadline and not (sb0[0] == "" and sb0[2]):
+        pump(0.25)
+        sb0 = hk4g4_space_probe()
+    check("SpaceBehavior=0 restored via hot-reload: hk4g4 + Space opens candidate window",
+          sb0[0] == "" and sb0[2], repr(sb0))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
 def main():
     if not wait_for_fcitx():
         print("FAIL fcitx5 never took its bus name")
@@ -740,6 +859,7 @@ def main():
 
     full_width_checks(panel, c)
     cjk_spacing_checks(c)
+    space_and_ctrl_punct_checks(c)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()

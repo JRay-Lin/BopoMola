@@ -833,3 +833,114 @@ fn cjk_spacing_enabled_covers_kate_english_exclusions_privacy_and_resets() {
     server.join().unwrap();
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn ctrl_punct_and_space_behavior_forwarding() {
+    const SHIFT: u32 = 1 << 0;
+    const CAPS: u32 = 1 << 1;
+    const CTRL: u32 = 1 << 2;
+    const COMMA: (u32, u32) = (b',' as u32, 51 + 8);
+    const SEMI: (u32, u32) = (b';' as u32, 39 + 8);
+    const COLON: (u32, u32) = (b':' as u32, 39 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+    const SPACE: (u32, u32) = (0x0020, 57 + 8);
+
+    let d = tmp("ctrlpunct");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { ctrl_punct: true, space_behavior: 1, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if let ClientMsg::Key { key, .. } = m {
+                seen.push((key.kind, key.ch, key.modifiers));
+                let out = match seen.len() {
+                    // 1: idle Ctrl+, -> preedit "，"
+                    1 => out_with("，"),
+                    // 2: Return -> commit "，"
+                    2 => Out { commit: w("，"), ..out_with("") },
+                    // 3: idle Ctrl+Shift+; -> preedit "："
+                    3 => out_with("："),
+                    // 4: Return -> commit "："
+                    4 => Out { commit: w("："), ..out_with("") },
+                    // 5: 'h' -> composing "測"
+                    5 => out_with("測"),
+                    // 6: mid-composition Ctrl+; -> preedit "測；"
+                    6 => out_with("測；"),
+                    // 7: plain Space under SpaceBehavior=1 -> commit "測； "
+                    _ => Out { commit: w("測； "), ..out_with("") },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+        seen
+    });
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+
+    // Idle plain Ctrl+; and CapsLock + Ctrl+; pass through locally without connecting.
+    for st in [CTRL, CTRL | CAPS] {
+        let (f, o) = c.key(&mut x, SEMI.0, SEMI.1, st, false, 0, b"kate");
+        assert_eq!(f, addon::PASS);
+        assert!(o.is_none());
+        assert!(!c.connected());
+    }
+
+    // Idle Ctrl+, connects and reaches the engine; Return commits "，".
+    let (f1, o1) = c.key(&mut x, COMMA.0, COMMA.1, CTRL, false, 0, b"kate");
+    assert_eq!(f1 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o1.unwrap().preedit).unwrap(), "，");
+    assert!(x.composing());
+    let (_, o2) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "，");
+    assert!(!x.composing());
+
+    // Connected and idle: plain Ctrl+; and CapsLock + Ctrl+; still pass through locally.
+    for st in [CTRL, CTRL | CAPS] {
+        let (f, o) = c.key(&mut x, SEMI.0, SEMI.1, st, false, 0, b"kate");
+        assert_eq!(f, addon::PASS);
+        assert!(o.is_none());
+    }
+
+    // Idle Ctrl+Shift+; forwards to the engine; Return commits "：".
+    let (f3, o3) = c.key(&mut x, COLON.0, COLON.1, CTRL | SHIFT, false, 0, b"kate");
+    assert_eq!(f3 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o3.unwrap().preedit).unwrap(), "：");
+    let (_, o4) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o4.unwrap().commit).unwrap(), "：");
+    assert!(!x.composing());
+
+    // Mid-composition Ctrl+; and plain Space both forward cleanly to the engine.
+    let (f5, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(f5 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert!(x.composing());
+    let (f6, o6) = c.key(&mut x, SEMI.0, SEMI.1, CTRL, false, 0, b"kate");
+    assert_eq!(f6 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o6.unwrap().preedit).unwrap(), "測；");
+    let (f7, o7) = c.key(&mut x, SPACE.0, SPACE.1, 0, false, 0, b"kate");
+    assert_eq!(f7 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o7.unwrap().commit).unwrap(), "測； ");
+    assert!(!x.composing());
+
+    drop(c);
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, u32::from(','), 2),
+            (3, 0, 0),
+            (1, u32::from(';'), 2 | 1),
+            (3, 0, 0),
+            (1, u32::from('h'), 0),
+            (1, u32::from(';'), 2),
+            (2, 0, 0),
+        ]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
