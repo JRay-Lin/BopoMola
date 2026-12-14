@@ -55,6 +55,7 @@ struct SettingsData {
     bool pack_beauty = true;
     bool pack_medical = false;
     bool pack_legal = false;
+    bool pack_astro = false;
 
     uint32_t fuzzy_flags = 0;
     bool tone3_sandhi = true;
@@ -209,6 +210,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("pack_beauty")) dst.pack_beauty = p->AsBool(true);
         if (auto* p = s->Get("pack_medical")) dst.pack_medical = p->AsBool(false);
         if (auto* p = s->Get("pack_legal")) dst.pack_legal = p->AsBool(false);
+        if (auto* p = s->Get("pack_astro")) dst.pack_astro = p->AsBool(false);
         if (auto* p = s->Get("fuzzy_flags")) dst.fuzzy_flags = p->AsUInt32(0);
         if (auto* p = s->Get("tone3_sandhi")) dst.tone3_sandhi = p->AsBool(true);
         if (auto* p = s->Get("candidate_vertical")) dst.candidate_vertical = p->AsBool(true);

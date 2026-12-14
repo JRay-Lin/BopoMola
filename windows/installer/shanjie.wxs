@@ -108,6 +108,11 @@
       <Component Id="CPackLegalProtect" Directory="PacksDir" Guid="*"><File Id="FPackLegalProtect" Source="$(var.Repo)\data\packs\legal-protect.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackLegalSources" Directory="PacksDir" Guid="*"><File Id="FPackLegalSources" Source="$(var.Repo)\data\packs\legal-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackLegalJson" Directory="PacksDir" Guid="*"><File Id="FPackLegalJson" Source="$(var.Repo)\data\packs\legal.json" KeyPath="yes" /></Component>
+      <Component Id="CPackAstroAdd" Directory="PacksDir" Guid="*"><File Id="FPackAstroAdd" Source="$(var.Repo)\data\packs\astro-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAstroBoost" Directory="PacksDir" Guid="*"><File Id="FPackAstroBoost" Source="$(var.Repo)\data\packs\astro-boost.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAstroProtect" Directory="PacksDir" Guid="*"><File Id="FPackAstroProtect" Source="$(var.Repo)\data\packs\astro-protect.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAstroSources" Directory="PacksDir" Guid="*"><File Id="FPackAstroSources" Source="$(var.Repo)\data\packs\astro-sources.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAstroJson" Directory="PacksDir" Guid="*"><File Id="FPackAstroJson" Source="$(var.Repo)\data\packs\astro.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <!-- docs/spec/models.md §2.4: the word offsets and back-off weights of bigram.sjlm, beside it (scripts/windows/build-msi.ps1 builds the file into the binaries folder). -->

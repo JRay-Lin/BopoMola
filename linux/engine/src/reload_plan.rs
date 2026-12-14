@@ -64,6 +64,7 @@ pub fn apply<P, E>(
         kept.pack_beauty = current.pack_beauty;
         kept.pack_medical = current.pack_medical;
         kept.pack_legal = current.pack_legal;
+        kept.pack_astro = current.pack_astro;
         kept.layout = current.layout;
         // The punctuation table goes with the engine that was built, so the key habits stay with it too.
         if chewing_lists(current) != chewing_lists(&kept) {
@@ -163,6 +164,7 @@ mod tests {
             layout: 2,
             pack_medical: false,
             pack_legal: false,
+            pack_astro: false,
             shuangpin_scheme: 0,
             shuangpin_custom_gen: 0,
             english_raw_preedit: false,
@@ -171,6 +173,7 @@ mod tests {
         let mut next = cur.clone();
         next.pack_medical = true;
         next.pack_legal = true;
+        next.pack_astro = true;
         next.layout = 3;
         next.key_scheme = 1; // flips chewing_lists(2,2) -> (1,2)
         next.punct_layout = 0;
@@ -198,9 +201,10 @@ mod tests {
             |_, _, _| panic!("install must not run on rebuild failure"),
             |kept, p| {
                 log.borrow_mut().push(format!(
-                    "in-place:med={}:leg={}:layout={}:ks={}:pl={}:sp={}:raw={}:{p}",
+                    "in-place:med={}:leg={}:ast={}:layout={}:ks={}:pl={}:sp={}:raw={}:{p}",
                     kept.pack_medical,
                     kept.pack_legal,
+                    kept.pack_astro,
                     kept.layout,
                     kept.key_scheme,
                     kept.punct_layout,
@@ -211,7 +215,7 @@ mod tests {
             },
         );
         assert_eq!(r, Applied::FallbackInPlace { gen: 9 });
-        assert!(!cur.pack_medical && !cur.pack_legal);
+        assert!(!cur.pack_medical && !cur.pack_legal && !cur.pack_astro);
         assert_eq!((cur.layout, cur.key_scheme, cur.punct_layout), (2, 2, 2));
         assert_eq!((cur.shuangpin_scheme, cur.shuangpin_custom_gen, cur.english_raw_preedit), (2, 3, true));
         assert_eq!(
@@ -220,7 +224,7 @@ mod tests {
                 "load:scheme=2:gen=3",
                 "cooldown",
                 "rebuild-fail:custom-bytes",
-                "in-place:med=false:leg=false:layout=2:ks=2:pl=2:sp=2:raw=true:custom-bytes",
+                "in-place:med=false:leg=false:ast=false:layout=2:ks=2:pl=2:sp=2:raw=true:custom-bytes",
             ]
         );
     }

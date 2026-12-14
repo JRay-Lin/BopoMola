@@ -118,6 +118,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_PACK_BEAUTY, 1),
     (ws::VAL_PACK_MEDICAL, 1),
     (ws::VAL_PACK_LEGAL, 1),
+    (ws::VAL_PACK_ASTRO, 1),
     (ws::VAL_FUZZY_FLAGS, ws::FUZZY_ALL_MASK),
     (ws::VAL_TONE3_SANDHI, 1),
     (ws::VAL_CANDIDATE_VERTICAL, 1),
@@ -306,6 +307,7 @@ mod tests {
         assert!(valid("Layout", 3) && !valid("Layout", 4));
         assert!(valid(ws::VAL_PACK_MEDICAL, 0) && valid(ws::VAL_PACK_MEDICAL, 1) && !valid(ws::VAL_PACK_MEDICAL, 2));
         assert!(valid(ws::VAL_PACK_LEGAL, 0) && valid(ws::VAL_PACK_LEGAL, 1) && !valid(ws::VAL_PACK_LEGAL, 2));
+        assert!(valid(ws::VAL_PACK_ASTRO, 0) && valid(ws::VAL_PACK_ASTRO, 1) && !valid(ws::VAL_PACK_ASTRO, 2));
         assert!(valid(ws::VAL_ENGLISH_RAW_PREEDIT, 0) && valid(ws::VAL_ENGLISH_RAW_PREEDIT, 1) && !valid(ws::VAL_ENGLISH_RAW_PREEDIT, 2));
         assert!(valid(ws::VAL_SHUANGPIN_SCHEME, 0) && valid(ws::VAL_SHUANGPIN_SCHEME, 1) && valid(ws::VAL_SHUANGPIN_SCHEME, 2) && !valid(ws::VAL_SHUANGPIN_SCHEME, 3));
         assert!(valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 1) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));

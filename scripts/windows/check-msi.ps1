@@ -257,6 +257,7 @@ $expectedFiles = @(
     'data\packs\beauty-add.tsv', 'data\packs\beauty-sources.tsv', 'data\packs\beauty.json',
     'data\packs\medical-add.tsv', 'data\packs\medical-boost.tsv', 'data\packs\medical-protect.tsv', 'data\packs\medical-sources.tsv', 'data\packs\medical.json',
     'data\packs\legal-add.tsv', 'data\packs\legal-boost.tsv', 'data\packs\legal-protect.tsv', 'data\packs\legal-sources.tsv', 'data\packs\legal.json',
+    'data\packs\astro-add.tsv', 'data\packs\astro-boost.tsv', 'data\packs\astro-protect.tsv', 'data\packs\astro-sources.tsv', 'data\packs\astro.json',
     'data\lm\bigram.sjlm', 'data\lm\bigram.sjli', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\ESDB-Copyright.txt', 'LICENSES\Linguist-MIT.txt', 'LICENSES\Homebrew-BSD-2-Clause.txt', 'LICENSES\GoogleBooksNgram-CC-BY-3.0.txt',
@@ -481,6 +482,17 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
         foreach ($req in '法務部', 'Wikipedia') {
             if ($para -notmatch [regex]::Escape($req)) {
                 Fail 'Attribution' "packs/legal-add.tsv paragraph missing attribution for '$req'"
+            }
+        }
+    }
+    $astroMatch = [regex]::Match($text, '(?m)^packs/astro-add\.tsv, packs/astro-boost\.tsv, packs/astro-sources\.tsv and packs/astro\.json:.*\n(?:  .*\n?)*')
+    if (-not $astroMatch.Success) {
+        Fail 'Attribution' 'missing packs/astro-add.tsv attribution paragraph'
+    } else {
+        $para = $astroMatch.Value
+        foreach ($req in 'Wikipedia') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "packs/astro-add.tsv paragraph missing attribution for '$req'"
             }
         }
     }
