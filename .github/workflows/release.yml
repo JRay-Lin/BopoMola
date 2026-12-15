@@ -1513,6 +1513,7 @@ jobs:
         id: build
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
+          SHANJIE_BUILD_ID: v${{ steps.version.outputs.version }}-${{ github.sha }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -1560,6 +1561,7 @@ jobs:
         id: build-arm64
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
+          SHANJIE_BUILD_ID: v${{ steps.version.outputs.version }}-${{ github.sha }}
           SHANJIE_PRODUCT_NAME: ${{ steps.build.outputs.product-name }}
         run: |
           Set-StrictMode -Version Latest
