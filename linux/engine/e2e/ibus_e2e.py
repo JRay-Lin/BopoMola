@@ -1733,7 +1733,7 @@ def notready_buf_steps():
             time.sleep(0.05)
         return os.path.exists(path)
 
-    # 1. NotReady buffering & async replay (BOPOMOLA_TEST_LOAD_DELAY_MS=2500).
+    # 1. NotReady buffering & async replay (BOPOMOLA_TEST_LOAD_DELAY_MS=2000).
     run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr1")
     d_env = dict(
         os.environ,
@@ -1741,7 +1741,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2500",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
     )
     daemon = None
     try:
@@ -1837,7 +1837,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2500",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
     )
     daemon = worker = conn = None
     try:
@@ -1865,7 +1865,7 @@ def notready_buf_steps():
                 if txt is not None:
                     commits_by_path.setdefault(path, []).append(txt)
 
-        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText"):
+        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText", "HideLookupTable"):
             conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, on_sig_inv)
 
         paths = []
@@ -1879,6 +1879,9 @@ def notready_buf_steps():
             paths.append(p)
             dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "FocusIn")
             dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "Enable")
+
+        # Keep first_at inside the 2000 ms delay with >=1.5 s TTL headroom even when CI model load takes ~2.5 s.
+        time.sleep(0.8)
 
         # Buffer hk4 on objects 0..5, then apply each distinct invalidation trigger independently.
         buf_ok = []
@@ -1931,7 +1934,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2500",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
     )
     daemon = worker = conn = None
     try:
@@ -1963,7 +1966,7 @@ def notready_buf_steps():
                 if txt is not None:
                     commits_by_path.setdefault(path, []).append(txt)
 
-        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText"):
+        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText", "HideLookupTable"):
             conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, on_sig_20)
 
         paths = []
@@ -1975,6 +1978,9 @@ def notready_buf_steps():
                 Gio.DBusCallFlags.NONE, 2000, None,
             ).unpack()[0]
             paths.append(p)
+
+        # Keep first_at inside the 2000 ms delay with >=1.5 s TTL headroom even when CI model load takes ~2.5 s.
+        time.sleep(0.8)
 
         handled_matrix = []
         for p in paths:

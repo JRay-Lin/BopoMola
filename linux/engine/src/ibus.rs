@@ -239,9 +239,11 @@ pub(crate) fn load_and_install(
     engine::install_with_learning(e, &s, learning);
     // Keys stop being NotReady here. 0 ms when the models were ready before the worker joined the bus.
     if let Some(restarted) = restarted {
+        let ready_at = Instant::now();
         record(rl::ready_line(JOINED.get().map_or(0, |j| j.elapsed().as_millis()), restarted));
         // SEC-01: acquire leaf lock L7 strictly after `engine::install_with_learning` released `SHARED` (L3);
         // spawn at most ONE thread to drain buffered objects sequentially (eliminates thread-DoS and Busy contention).
+        // Judge TTL against `ready_at` so objects later in the sequential queue are not dropped by drain latency.
         let pending = REPLAY_REG.lock().unwrap_or_else(|e| e.into_inner()).mark_ready_and_take();
         if !pending.is_empty() {
             let _ = std::thread::Builder::new().spawn(move || {
@@ -251,7 +253,7 @@ pub(crate) fn load_and_install(
                             let Ok(r) = server.interface::<_, Engine>(ObjectPath::from(&path)).await else { return };
                             let mut g = r.get_mut().await;
                             let _busy = Busy::enter();
-                            g.replay_notready(r.signal_emitter()).await;
+                            g.replay_notready(r.signal_emitter(), ready_at).await;
                         });
                     }
                 })
@@ -571,7 +573,8 @@ pub fn run(restarted: bool) -> i32 {
             None
         }
     };
-    // Models load off the bus thread: until `engine::ready()`, keys pass through to the app (the host's NotReady).
+    // Models load off the bus thread: until `engine::ready()`, allowlisted Chinese composing keys are buffered in
+    // `NotReadyBuf` and replayed once installed, while `PasswordOrPin`, English mode, and non-allowlisted keys pass through.
     std::thread::spawn(move || {
         #[cfg(feature = "dev")]
         if let Some(ms) = std::env::var("BOPOMOLA_TEST_LOAD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -753,12 +756,12 @@ impl Engine {
     }
 
     /// Replays buffered `NotReady` keys FIFO once `engine::ready()` is true, bounded by `REPLAY_BUDGET` (`SEC-02`, `SEC-06`).
-    async fn replay_notready(&mut self, em: &SignalEmitter<'_>) {
+    async fn replay_notready(&mut self, em: &SignalEmitter<'_>, now: Instant) {
         if self.destroyed || !engine::ready() || self.gate.passthrough() || self.english {
             self.clear_notready();
             return;
         }
-        let Some(batch) = self.notready_buf.take_for_replay(Instant::now()) else {
+        let Some(batch) = self.notready_buf.take_for_replay(now) else {
             self.notready_buf.reset_ready();
             return;
         };
@@ -1086,7 +1089,7 @@ impl Engine {
         self.sync_engine_properties(&em).await;
         if engine::ready() {
             if !self.notready_buf.is_empty() {
-                self.replay_notready(&em).await;
+                self.replay_notready(&em, Instant::now()).await;
             } else if self.notready_buf.is_abandoned() {
                 self.notready_buf.reset_ready();
             }
@@ -1166,7 +1169,7 @@ impl Engine {
                 PushOutcome::Buffered => match replay_register(self.server.clone(), self.path.clone()) {
                     RegisterOutcome::Registered => return true,
                     RegisterOutcome::AlreadyReady => {
-                        self.replay_notready(&em).await;
+                        self.replay_notready(&em, Instant::now()).await;
                         return true;
                     }
                     RegisterOutcome::Full => {
@@ -1191,7 +1194,7 @@ impl Engine {
         }
         // Close the race where `engine::ready()` became true after the top check above: replay FIFO before the new key.
         if !self.notready_buf.is_empty() {
-            self.replay_notready(&em).await;
+            self.replay_notready(&em, Instant::now()).await;
         } else if self.notready_buf.is_abandoned() {
             self.notready_buf.reset_ready();
         }
