@@ -61,7 +61,7 @@ foreach ($scriptPath in @($SignScript, $TestScript)) {
     $tokens = $null
     $parseErrors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
-    $errList = if ($null -eq $parseErrors) { @() } else { @($parseErrors) }
+    $errList = @($parseErrors | Where-Object { $null -ne $_ })
     Assert-True ($errList.Count -eq 0) "AST parse $([IO.Path]::GetFileName($scriptPath)) has 0 errors (got $($errList.Count): $($errList -join '; '))"
 }
 
@@ -171,7 +171,7 @@ foreach ($blk in $pwshBlocks) {
     $tokens = $null
     $parseErrors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseInput($blk.Code, [ref]$tokens, [ref]$parseErrors)
-    $errList = if ($null -eq $parseErrors) { @() } else { @($parseErrors) }
+    $errList = @($parseErrors | Where-Object { $null -ne $_ })
     Assert-True ($errList.Count -eq 0) "AST parse release.yml [$($blk.Job) / $($blk.Step)] has 0 errors (got $($errList.Count): $($errList -join '; '))"
 }
 
@@ -221,9 +221,12 @@ try {
     Assert-True ($masks.Contains("::add-mask::$ValidSeedRaw")) 'masks raw seed'
     Assert-True ($masks.Contains("::add-mask::$ValidSeedNorm")) 'masks normalized seed'
     Assert-True ($masks.Contains("::add-mask::$ValidEmail")) 'masks email'
-    Assert-True ($masks.Contains("::add-mask::$([Uri]::EscapeDataString($ValidEmail))")) 'masks URL-escaped email'
+    Assert-True ($masks.Contains("::add-mask::$([Uri]::EscapeDataString($ValidEmail).Replace('%', '%25'))")) 'masks URL-escaped email with %25 workflow command encoding'
     Assert-True ($masks.Contains("::add-mask::$ValidEmail|$ValidSeedNorm")) 'masks storepass'
     Assert-True ($masks.Contains("::add-mask::$SampleCard")) 'masks card'
+    $swPct = [IO.StringWriter]::new()
+    Write-WorkflowMask -Value 'tok%25val%end' -Writer $swPct
+    Assert-True ($swPct.ToString().Contains('::add-mask::tok%2525val%25end')) 'Write-WorkflowMask escapes % as %25 for GitHub Actions workflow commands'
     foreach ($cleared in @('WIN_SIGN_EMAIL', 'WIN_SIGN_TOTP_SECRET', 'WIN_SIGN_CARD', 'WIN_SIGN_STOREPASS', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH')) {
         Assert-True (-not (Test-Path -LiteralPath "Env:$cleared")) "Read-SigningConfig cleared Env:$cleared"
     }
@@ -273,7 +276,8 @@ try {
     foreach ($badThumb in @('', '0123456789abcdef0123456789abcdef0123456', '0123456789abcdef0123456789abcdef012345678', 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz')) {
         Assert-Throws { $null = Test-ValidatedThumbprint -Thumbprint $badThumb } 'WIN_SIGN_CERT_SHA1' "rejects hostile thumbprint '$badThumb'"
     }
-    foreach ($rejectCard in @('123456789012345', '12345678901234567', '123456789012345a', '--keystore')) {
+    $arabicDigitsCard = ([string][char]0x0660) * 16
+    foreach ($rejectCard in @('123456789012345', '12345678901234567', '123456789012345a', '--keystore', $arabicDigitsCard)) {
         Set-ValidTestEnv -WithCard $true
         $env:WIN_SIGN_CARD = $rejectCard
         Assert-Throws { $null = Read-SigningConfig -MaskWriter ([IO.StringWriter]::new()) } 'WIN_SIGN_CARD' "rejects hostile card '$rejectCard'"
@@ -363,6 +367,33 @@ try {
         Assert-True ($script:seenStorePassDuringCall -ceq $cfg.StorePass) 'WIN_SIGN_STOREPASS was set during java call'
         Assert-True (-not (Test-Path -LiteralPath Env:WIN_SIGN_STOREPASS)) 'WIN_SIGN_STOREPASS was cleared in finally after failure'
         Assert-True (-not [string]::IsNullOrEmpty($script:capturedArgFilePath) -and -not (Test-Path -LiteralPath $script:capturedArgFilePath)) 'argfile was deleted in finally after failure'
+
+        # Argfile delete failure on exit 0 must fail Invoke-JsignFile (not return signed path)
+        if ($IsWindows) {
+            $script:lockedHandle = $null
+            $script:lockedArgFile = ''
+            try {
+                Assert-Throws {
+                    $null = Invoke-JsignFile -FilePath $fakePe -JsignJar $fakeJar -CacheDir $cacheDir -Config $cfg -JavaRunner {
+                        param($af)
+                        $script:lockedArgFile = $af
+                        $script:lockedHandle = [IO.File]::Open($af, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                        return [pscustomobject]@{
+                            ExitCode = 0
+                            Output   = @('Signed OK')
+                        }
+                    }
+                } 'failed to delete signing argfile' 'Invoke-JsignFile fails if argfile cannot be deleted after signing'
+            } finally {
+                if ($null -ne $script:lockedHandle) {
+                    $script:lockedHandle.Dispose()
+                    $script:lockedHandle = $null
+                }
+                if (-not [string]::IsNullOrEmpty($script:lockedArgFile) -and (Test-Path -LiteralPath $script:lockedArgFile)) {
+                    Remove-Item -LiteralPath $script:lockedArgFile -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
 
         # Direct scrub check: no secret leaks in scrubbed output
         $rawErr = "err $($cfg.StorePass) $($cfg.SeedNorm) $($cfg.Email) $([Uri]::EscapeDataString($cfg.Email)) $SampleCard"

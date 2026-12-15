@@ -46,11 +46,12 @@ function Write-WorkflowMask {
     if ($Value -cmatch "[\r\n\0]") {
         throw 'error: refusing to emit workflow mask containing CR/LF/NUL'
     }
+    $encoded = $Value.Replace('%', '%25')
     if ($null -eq $Writer) {
-        [Console]::Out.WriteLine("::add-mask::$Value")
+        [Console]::Out.WriteLine("::add-mask::$encoded")
         [Console]::Out.Flush()
     } else {
-        $Writer.WriteLine("::add-mask::$Value")
+        $Writer.WriteLine("::add-mask::$encoded")
         $Writer.Flush()
     }
 }
@@ -231,7 +232,7 @@ function Read-SigningConfig {
 
     $card = $null
     if (-not [string]::IsNullOrEmpty($rawCard)) {
-        if ($rawCard -cnotmatch '^\d{16}$') {
+        if ($rawCard -cnotmatch '^[0-9]{16}$') {
             throw 'error: WIN_SIGN_CARD must be exactly 16 ASCII digits when provided'
         }
         $card = $rawCard
@@ -403,11 +404,11 @@ function Clear-SigningCacheDirs {
         [AllowNull()][AllowEmptyString()][string]$CacheDir = '',
         [AllowNull()][string[]]$CandidateDirs = $null
     )
-    $dirs = if ($null -ne $CandidateDirs -and $CandidateDirs.Count -gt 0) {
-        @($CandidateDirs | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    $dirs = @(if ($null -ne $CandidateDirs -and $CandidateDirs.Count -gt 0) {
+        $CandidateDirs | ForEach-Object { [IO.Path]::GetFullPath($_) }
     } else {
         Get-CandidateCacheDirs -CacheDir $CacheDir
-    }
+    })
     $errors = [Collections.Generic.List[string]]::new()
     foreach ($d in $dirs) {
         if (-not (Test-Path -LiteralPath $d)) { continue }
@@ -570,6 +571,7 @@ function Invoke-JsignFile {
     $argFile = New-JsignArgFile -CacheDir $CacheDir -JsignJar $JsignJar -Config $Config -TargetFiles @($resolvedFile)
     $javaOut = @()
     $javaRc = -1
+    $cleanupErr = $null
     $env:WIN_SIGN_STOREPASS = $Config.StorePass
     try {
         if ($null -eq $JavaRunner) {
@@ -584,7 +586,14 @@ function Invoke-JsignFile {
     } finally {
         Remove-Item -LiteralPath Env:WIN_SIGN_STOREPASS -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $argFile) {
-            Remove-Item -LiteralPath $argFile -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $argFile -Force -ErrorAction Stop
+            } catch {
+                $cleanupErr = $_.Exception.Message
+            }
+            if ((Test-Path -LiteralPath $argFile) -and [string]::IsNullOrEmpty($cleanupErr)) {
+                $cleanupErr = "argfile still exists after Remove-Item: $argFile"
+            }
         }
     }
     $scrubbed = Remove-SecretFromText -Text (($javaOut | ForEach-Object { "$_" }) -join "`n") -Secrets $Config.Secrets
@@ -592,7 +601,15 @@ function Invoke-JsignFile {
         Write-Host $scrubbed
     }
     if ($javaRc -ne 0) {
+        if (-not [string]::IsNullOrEmpty($cleanupErr)) {
+            $safeCleanupErr = Remove-SecretFromText -Text $cleanupErr -Secrets $Config.Secrets
+            Write-Host "warning: failed to remove signing argfile after jsign failure: $safeCleanupErr"
+        }
         throw "error: jsign failed for $([IO.Path]::GetFileName($resolvedFile)) (exit $javaRc): $scrubbed"
+    }
+    if (-not [string]::IsNullOrEmpty($cleanupErr)) {
+        $safeCleanupErr = Remove-SecretFromText -Text $cleanupErr -Secrets $Config.Secrets
+        throw "error: failed to delete signing argfile after signing $([IO.Path]::GetFileName($resolvedFile)): $safeCleanupErr"
     }
     return $resolvedFile
 }

@@ -1743,6 +1743,7 @@ jobs:
     concurrency:
       group: sign-windows-release
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     defaults:

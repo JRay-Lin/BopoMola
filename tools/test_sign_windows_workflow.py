@@ -34,19 +34,25 @@ def load_yaml(path: pathlib.Path) -> dict:
         with path.open("r", encoding="utf-8") as fh:
             return yaml.safe_load(fh)
     except ModuleNotFoundError:
-        proc = subprocess.run(
-            [
-                "ruby",
-                "-ryaml",
-                "-rjson",
-                "-e",
-                "puts JSON.generate(YAML.load_file(ARGV[0]))",
-                str(path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "ruby",
+                    "-ryaml",
+                    "-rjson",
+                    "-e",
+                    "puts JSON.generate(YAML.load_file(ARGV[0]))",
+                    str(path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "YAML parser required for tools/test_sign_windows_workflow.py: "
+                "install PyYAML (pip install pyyaml) or ensure ruby is on PATH"
+            ) from exc
         return json.loads(proc.stdout)
 
 
@@ -162,6 +168,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         self.assertIn("'--keystore'", self.sign_ps1)
         self.assertIn('"@$argFile"', self.sign_ps1)
         self.assertIn("Remove-Item -LiteralPath $argFile -Force", self.sign_ps1)
+        self.assertIn("failed to delete signing argfile", self.sign_ps1)
         self.assertIn("function Remove-SecretFromText", self.sign_ps1)
         self.assertNotIn("Sort-Object -Property Length -Descending -Unique", self.sign_ps1)
         self.assertIn("'WIN_SIGN_CARD'", self.sign_ps1)
@@ -170,7 +177,8 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
 
     # ---- SEC-03: Masking order, Console.Out, CR/LF/NUL guard, JVM env hygiene ----
     def test_sec03_masking_and_jvm_env_hygiene(self) -> None:
-        self.assertIn('[Console]::Out.WriteLine("::add-mask::$Value")', self.sign_ps1)
+        self.assertIn("$encoded = $Value.Replace('%', '%25')", self.sign_ps1)
+        self.assertIn('[Console]::Out.WriteLine("::add-mask::$encoded")', self.sign_ps1)
         self.assertIn("[Console]::Out.Flush()", self.sign_ps1)
         self.assertNotIn("Write-Output", self.sign_ps1)
         # CR/LF/NUL check appears before ::add-mask:: emission in Read-SigningConfig.
@@ -182,7 +190,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         self.assertIn(r"^[^|\s\x00-\x1F\x7F]+@[^|\s\x00-\x1F\x7F]+$", self.sign_ps1)
         self.assertIn(r"^[A-Z2-7]{16,}={0,6}$", self.sign_ps1)
         self.assertIn(r"^[0-9A-Fa-f]{40}$", self.sign_ps1)
-        self.assertIn(r"^\d{16}$", self.sign_ps1)
+        self.assertIn(r"^[0-9]{16}$", self.sign_ps1)
 
     # ---- SEC-04: SID-based icacls and 7-path cache wipe under if: always() ----
     def test_sec04_cache_acl_and_seven_path_wipe(self) -> None:
@@ -284,7 +292,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         conc = self.release["jobs"]["sign-windows"].get("concurrency")
         self.assertEqual(
             conc,
-            {"group": "sign-windows-release", "cancel-in-progress": False},
+            {"group": "sign-windows-release", "cancel-in-progress": False, "queue": "max"},
         )
 
     # ---- SEC-08: Isolated build-jsign, pinned actions, concrete SHA-256 parity ----
