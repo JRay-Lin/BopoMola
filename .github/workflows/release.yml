@@ -1316,6 +1316,41 @@ jobs:
               grep -qxF "$lf" <<<"$PUBLISHED" \
                 || { echo "error: release $GITHUB_REF_NAME exists without $lf" >&2; exit 1; }
             done
+            RELEASE_JSON="$RUNNER_TEMP/published-release.json"
+            TMP_VERIFY="$(mktemp -d "$RUNNER_TEMP/verify-linux-rerun-XXXXXX")"
+            rm -f "$RELEASE_JSON"
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" > "$RELEASE_JSON"
+            LINUX_VERIFIED=0
+            while IFS= read -r sum_line; do
+              expected_sha256="${sum_line%%  *}"
+              name="${sum_line#*  }"
+              [[ "$expected_sha256" =~ ^[0-9a-f]{64}$ ]] && [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$name" != "$sum_line" ] \
+                || { echo "error: malformed line in release-assets-sums.sha256: $sum_line" >&2; exit 1; }
+              grep -qxF "$name" <<<"$PUBLISHED" \
+                || { echo "error: release $GITHUB_REF_NAME exists without $name" >&2; exit 1; }
+              asset_count="$(jq --arg n "$name" '[.assets[] | select(.name == $n)] | length' "$RELEASE_JSON")"
+              [ "$asset_count" -eq 1 ] \
+                || { echo "error: expected exactly 1 published asset named $name, found $asset_count" >&2; exit 1; }
+              api_digest="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' "$RELEASE_JSON")"
+              if [[ "$api_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                got_sha256="${api_digest#sha256:}"
+                [ "$got_sha256" = "$expected_sha256" ] \
+                  || { echo "error: release $GITHUB_REF_NAME asset $name API digest mismatch ($got_sha256 != $expected_sha256)" >&2; exit 1; }
+              else
+                rm -f "$TMP_VERIFY/$name"
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$name" -D "$TMP_VERIFY"
+                [ -f "$TMP_VERIFY/$name" ] && [ ! -L "$TMP_VERIFY/$name" ] \
+                  || { echo "error: downloaded $name is missing or not a regular file" >&2; exit 1; }
+                got_sha256="$(sha256sum "$TMP_VERIFY/$name" | cut -d ' ' -f 1)"
+                rm -f "$TMP_VERIFY/$name"
+                [ "$got_sha256" = "$expected_sha256" ] \
+                  || { echo "error: release $GITHUB_REF_NAME asset $name SHA-256 mismatch ($got_sha256 != $expected_sha256)" >&2; exit 1; }
+              fi
+              LINUX_VERIFIED=$((LINUX_VERIFIED + 1))
+            done < "$LINUX_SUMS_FILE"
+            rm -rf "$TMP_VERIFY" "$RELEASE_JSON"
+            [ "$LINUX_VERIFIED" -eq 18 ] \
+              || { echo "error: expected 18 verified Linux assets on rerun, got $LINUX_VERIFIED" >&2; exit 1; }
             for ls_check in "$LINUX_SUMS_ASSET" "$LINUX_SUMS_ASSET.asc"; do
               rm -f "$RUNNER_TEMP/published-linux.check"
               gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$ls_check" -O "$RUNNER_TEMP/published-linux.check"
@@ -2654,7 +2689,7 @@ jobs:
           name: linux-repo-signed
           path: ${{ runner.temp }}/repo-out
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: "Step Upload: linux-release-assets"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2662,7 +2697,7 @@ jobs:
           name: linux-release-assets
           path: ${{ runner.temp }}/release-out
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # ---- Independent secret-less Linux repo & asset verification (LINUX-C9b; NO environment, ZERO secrets) ----
   verify-linux-repo:

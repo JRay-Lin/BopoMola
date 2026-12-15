@@ -45,6 +45,7 @@ SUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 ARCHES = ("x86_64", "aarch64")
 DEB_ARCH_MAP = {"x86_64": "amd64", "aarch64": "arm64"}
 BINARY_PKGS = ("bopomola-engine", "bopomola-fcitx5", "bopomola-settings")
+MAX_FALLBACK_PASSPHRASE_BYTES = 4096
 
 
 def fail(msg: str) -> None:
@@ -615,9 +616,19 @@ class EphemeralGpgSession:
                 check=False,
             )
         # Fallback for platforms without os.memfd_create (e.g. macOS local unit tests): RAM-only pipe.
+        if len(self.pass_bytes) > MAX_FALLBACK_PASSPHRASE_BYTES:
+            fail(
+                f"passphrase length {len(self.pass_bytes)} bytes exceeds non-memfd pipe fallback limit "
+                f"({MAX_FALLBACK_PASSPHRASE_BYTES} bytes)"
+            )
         r_fd, w_fd = os.pipe()
         try:
-            os.write(w_fd, self.pass_bytes)
+            written = 0
+            while written < len(self.pass_bytes):
+                n = os.write(w_fd, self.pass_bytes[written:])
+                if n <= 0:
+                    fail("failed writing passphrase to pipe")
+                written += n
             os.close(w_fd)
             w_fd = -1
             cmd = [
@@ -674,13 +685,90 @@ class EphemeralGpgSession:
         self.pass_bytes = b""
 
 
+def verify_probe_sig_with_expected_keyring(
+    probe_msg: bytes,
+    probe_sig: bytes,
+    expected_keyring: pathlib.Path,
+    expected_primary_fpr: str,
+    expected_subkey_fpr: str,
+    gpg_bin: str,
+) -> None:
+    gpgv_bin = shutil.which("gpgv")
+    if not gpgv_bin:
+        fail("gpgv is required to verify check-key probe signature against --expected-keyring")
+    with tempfile.TemporaryDirectory(prefix="gpg-probe-verify-") as vtmp:
+        vp = pathlib.Path(vtmp)
+        os.chmod(vp, 0o700)
+        msg_path = vp / "probe.msg"
+        sig_path = vp / "probe.sig"
+        keyring_gpg = vp / "expected-keyring.gpg"
+        msg_path.write_bytes(probe_msg)
+        sig_path.write_bytes(probe_sig)
+        v_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(vp),
+            "GNUPGHOME": str(vp),
+            "LC_ALL": "C.UTF-8",
+        }
+        dearmor = subprocess.run(
+            [gpg_bin, "--batch", "--no-tty", "--dearmor", "--output", str(keyring_gpg), str(expected_keyring)],
+            env=v_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dearmor.returncode != 0:
+            fail(f"gpg --dearmor failed for expected keyring {expected_keyring}: {dearmor.stderr.strip()}")
+        gv = subprocess.run(
+            [gpgv_bin, "--status-fd", "1", "--keyring", str(keyring_gpg.resolve()), str(sig_path), str(msg_path)],
+            env=v_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if gv.returncode != 0:
+            fail(
+                f"probe signature from subkey {expected_subkey_fpr} failed gpgv verification against "
+                f"expected keyring {expected_keyring}: {gv.stderr.strip()}"
+            )
+        validsigs = [line for line in gv.stdout.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+        if len(validsigs) != 1:
+            fail(f"expected exactly 1 [GNUPG:] VALIDSIG for check-key probe, found {len(validsigs)}")
+        fields = validsigs[0].split("VALIDSIG ", 1)[1].split()
+        if len(fields) < 10:
+            fail(f"malformed [GNUPG:] VALIDSIG for check-key probe: {validsigs[0]!r}")
+        sig_fpr = fields[0].upper()
+        pubkey_algo = fields[6]
+        hash_algo = fields[7]
+        primary_fpr = fields[9].upper()
+        if pubkey_algo != "22":
+            fail(f"unexpected check-key probe VALIDSIG pubkey algo {pubkey_algo!r} (expected '22' = EdDSA)")
+        if hash_algo != "8":
+            fail(f"unexpected check-key probe VALIDSIG hash algo {hash_algo!r} (expected '8' = SHA256)")
+        if primary_fpr != expected_primary_fpr.upper():
+            fail(f"check-key probe VALIDSIG primary FPR {primary_fpr} != expected {expected_primary_fpr.upper()}")
+        if sig_fpr != expected_subkey_fpr.upper():
+            fail(f"check-key probe VALIDSIG signing subkey FPR {sig_fpr} != expected {expected_subkey_fpr.upper()}")
+
+
 def cmd_check_key(here: pathlib.Path, args: argparse.Namespace) -> None:
-    with EphemeralGpgSession(args.expected_primary_fpr, pathlib.Path(args.expected_keyring)) as sess:
-        # Exercise an actual sign+verify probe in RAM to confirm the passphrase unlocks the subkey.
+    expected_keyring = pathlib.Path(args.expected_keyring)
+    with EphemeralGpgSession(args.expected_primary_fpr, expected_keyring) as sess:
+        # Exercise an actual sign+verify probe in RAM to confirm the passphrase unlocks the subkey
+        # and that --expected-keyring actually contains the active signing subkey.
         probe_msg = b"bopomola-key-policy-probe\n"
         sig = sess.run_gpg(["--armor", "--detach-sign", "-u", f"{sess.subkey_fpr}!"], input_bytes=probe_msg)
         if sig.returncode != 0:
             fail(f"test signing with subkey {sess.subkey_fpr} failed (wrong passphrase or unusable subkey)")
+        if args.expected_keyring:
+            verify_probe_sig_with_expected_keyring(
+                probe_msg,
+                sig.stdout,
+                expected_keyring,
+                args.expected_primary_fpr,
+                sess.subkey_fpr,
+                sess.gpg_bin,
+            )
         print(f"check-key ok: sec# primary={args.expected_primary_fpr} ed25519 sign-only subkey={sess.subkey_fpr}")
 
 
@@ -724,14 +812,21 @@ def cmd_s1(here: pathlib.Path, args: argparse.Namespace) -> None:
         copy_regular_0644(src, dst)
         to_sign.append(dst)
 
-    # Detect whether system rpm expects argv[0] repeated in %__gpg_sign_cmd (RPM 4.18 execve(argv[0], argv+1)).
-    eval_proc = subprocess.run(["rpm", "--eval", "%{__gpg_sign_cmd}"], capture_output=True, text=True, check=True)
-    repeat_argv0 = rpm_needs_repeat_argv0(eval_proc.stdout)
-
     with EphemeralGpgSession(args.expected_primary_fpr, pathlib.Path(args.expected_keyring)) as sess:
         if sess.memfd is None:
             fail("s1 requires Linux os.memfd_create for RAM-only rpmsign passphrase fd")
         assert sess.gnupghome is not None
+        # Detect whether system rpm expects argv[0] repeated in %__gpg_sign_cmd (RPM 4.18 execve(argv[0], argv+1)).
+        # Runs after EphemeralGpgSession has popped LINUX_GPG_* and additionally strips any LINUX_GPG_* prefix.
+        rpm_eval_env = {k: v for k, v in os.environ.items() if not k.startswith("LINUX_GPG_")}
+        eval_proc = subprocess.run(
+            ["rpm", "--eval", "%{__gpg_sign_cmd}"],
+            env=rpm_eval_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        repeat_argv0 = rpm_needs_repeat_argv0(eval_proc.stdout)
         wrapper = sess.gnupghome / "gpg-sign-wrapper.py"
         wrapper.write_text(
             "#!/usr/bin/env python3\n"

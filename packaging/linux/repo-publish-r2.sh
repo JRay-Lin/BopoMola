@@ -1,6 +1,20 @@
 #!/bin/bash
 # Pure-stdlib AWS SigV4 single-PUT publisher for Cloudflare R2 (LINUX-C9b; docs/spec/linux.md §9; SEC-01..04, SEC-08, SEC-09).
 # Never enables `set -x`, never passes secrets in argv, and never logs R2 credentials.
+#
+# Upload ordering & interrupted paired-PUT recovery contract:
+# - Phase 1 (immutable packages) and Phase 2 (immutable by-hash/{SHA256,SHA512} & repodata/<sha256>-* blobs)
+#   use `If-None-Match: *` and `x-amz-checksum-sha256`; HTTP 412 is verified via `HEAD` (`x-amz-checksum-mode: ENABLED`)
+#   and skips identical objects while aborting on any digest mismatch.
+# - Phase 3 updates mutable `Packages{,.gz,.xz}`; Phase 4 updates mutable root pointers (`gpg.asc`,
+#   `Release` / `Release.gpg` / `InRelease`, `repomd.xml.asc` / `repomd.xml`), and writes `release-version.txt` LAST.
+# - APT clients use single-object clearsigned `InRelease` + `Acquire-By-Hash: yes` as their atomic swap point.
+# - DNF (`repomd.xml.asc` + `repomd.xml`) and legacy APT (`Release` + `Release.gpg`) are two-object pairs on
+#   plain S3/R2 object storage (no multi-key transaction). If a network/5xx failure interrupts between the two
+#   paired PUTs, this script exits non-zero BEFORE Phase 4 updates `release-version.txt`.
+# - Recovery is an idempotent re-run of `publish-linux-repo` with the exact same `linux-repo-signed` artifact:
+#   Phase 1/2 skip identical immutable objects via `If-None-Match: *` + `412` SHA-256 verification, Phase 3/4
+#   finish both objects of every mutable pair, and `release-version.txt` advances only after every pair succeeds.
 set -euo pipefail
 exec python3 -I - "$@" <<'PY'
 import argparse
@@ -521,7 +535,7 @@ def make_synthetic_repo(root: pathlib.Path, version: str, data_ver: str, data_pa
     prim_sha = hashlib.sha256(prim).hexdigest()
     w(f"rpm/fedora/45/x86_64/repodata/{prim_sha}-primary.xml.zst", prim)
     w("rpm/fedora/45/x86_64/repodata/repomd.xml", f"<repomd>{version}</repomd>".encode())
-    w("rpm/fedora/45/x86_64/repodata/repomd.xml.asc", b"sig-repomd")
+    w("rpm/fedora/45/x86_64/repodata/repomd.xml.asc", f"sig-repomd-{version}".encode())
 
     w("gpg.asc", gpg_bytes)
     w("release-version.txt", f"{version}\n".encode())
@@ -531,6 +545,7 @@ def make_synthetic_repo(root: pathlib.Path, version: str, data_ver: str, data_pa
 def run_self_test() -> None:
     store: dict[str, dict] = {}
     put_log: list[dict] = []
+    fault_500_keys: set[str] = set()
     bucket = "bopomola-pkg"
     acct = "0123456789abcdef0123456789abcdef"
 
@@ -603,6 +618,11 @@ def run_self_test() -> None:
                 return
             inm = self.headers.get("If-None-Match", "")
             cc = self.headers.get("Cache-Control", "")
+            if key in fault_500_keys:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"injected transient 500")
+                return
             put_log.append({"key": key, "inm": inm, "cc": cc, "sha256_b64": b64_sha})
             if inm == "*" and key in store:
                 self.send_response(412)
@@ -746,11 +766,35 @@ def run_self_test() -> None:
                     raise AssertionError(f"expected key rejection for {bad_key}")
                 except PublishError:
                     pass
+
+            # 10. Interrupted paired PUT between repomd.xml.asc and repomd.xml -> fail before release-version.txt + idempotent rerun recovery
+            r142 = tp / "repo-1.4.2"
+            make_synthetic_repo(r142, "1.4.2", "2026.12.17", b"data-build-142", gpg2)
+            rmd_key = "rpm/fedora/45/x86_64/repodata/repomd.xml"
+            rmd_asc_key = "rpm/fedora/45/x86_64/repodata/repomd.xml.asc"
+            fault_500_keys.add(rmd_key)
+            put_log.clear()
+            try:
+                publish_repo(client, r142, "1.4.2", kr2)
+                raise AssertionError("expected injected 500 on repomd.xml to fail publish")
+            except PublishError as exc:
+                assert "HTTP 500" in str(exc), f"unexpected error: {exc}"
+            finally:
+                fault_500_keys.discard(rmd_key)
+            assert store[rmd_asc_key]["body"] == b"sig-repomd-1.4.2", "repomd.xml.asc should have uploaded before repomd.xml fault"
+            assert store[rmd_key]["body"] == b"<repomd>1.4.1</repomd>", "repomd.xml must remain at 1.4.1 after injected 500"
+            assert store["release-version.txt"]["body"] == b"1.4.1\n", "release-version.txt must not advance on interrupted paired PUT"
+
+            put_log.clear()
+            assert publish_repo(client, r142, "1.4.2", kr2) == 1, "idempotent rerun after fault clears must emit PUBLISHED=1"
+            assert store[rmd_asc_key]["body"] == b"sig-repomd-1.4.2", "repomd.xml.asc must be updated to 1.4.2 after recovery"
+            assert store[rmd_key]["body"] == b"<repomd>1.4.2</repomd>", "repomd.xml must be updated to 1.4.2 after recovery"
+            assert store["release-version.txt"]["body"] == b"1.4.2\n", "release-version.txt must advance to 1.4.2 after recovery"
     finally:
         srv.shutdown()
         srv.server_close()
         th.join(timeout=5)
-    print("SELF-TEST PASSED: all 9 R2 publish scenarios verified cleanly")
+    print("SELF-TEST PASSED: all 10 R2 publish scenarios verified cleanly")
 
 
 def main() -> None:

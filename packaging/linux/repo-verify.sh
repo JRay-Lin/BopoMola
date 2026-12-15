@@ -347,9 +347,8 @@ def verify_openpgp_sig_sha256(
     else:
         if clearsigned:
             if sqv_supports_cleartext(sqv_bin):
-                with tempfile.NamedTemporaryFile(delete=False) as tf:
-                    tmp_out = pathlib.Path(tf.name)
-                try:
+                with tempfile.TemporaryDirectory(prefix="bopomola-sqv-") as sqv_tmp:
+                    tmp_out = pathlib.Path(sqv_tmp) / "inrelease.body"
                     sv = subprocess.run(
                         [sqv_bin, "--keyring", str(keyring_asc), "--cleartext", "--output", str(tmp_out), str(sig_path)],
                         capture_output=True,
@@ -360,8 +359,6 @@ def verify_openpgp_sig_sha256(
                         fail(f"sqv --cleartext verification failed for {sig_path}: {sv.stderr.strip()}")
                     if data_path is not None and tmp_out.read_bytes() != data_path.read_bytes():
                         fail(f"sqv clearsigned body of {sig_path} does not match {data_path}")
-                finally:
-                    tmp_out.unlink(missing_ok=True)
             elif not _SQV_CLEARTEXT_NOTE_LOGGED:
                 _SQV_CLEARTEXT_NOTE_LOGGED = True
                 print(
@@ -732,6 +729,8 @@ def verify_release_assets(
                             if m.mode != 0o644:
                                 fail(f"tarball {tgz.name} file {m.name} mode is {oct(m.mode)}, expected 0o644")
                             base = m.name[len(bundle) + 1 :]
+                            if base in reg_bytes:
+                                fail(f"{tgz.name}: duplicate member basename {base}")
                             ex = tf.extractfile(m)
                             assert ex is not None
                             reg_bytes[base] = ex.read()
@@ -948,6 +947,7 @@ baseurl=http://127.0.0.1:{port}/rpm/fedora/$releasever/$basearch/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
+skip_if_unavailable=0
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 EOF
 dnf install -y bopomola-engine bopomola-settings bopomola-fcitx5
@@ -1129,19 +1129,19 @@ def run_dnf_negative_container(
 ) -> None:
     if install_after_makecache:
         stage_block = """
-if ! dnf --disablerepo='*' --enablerepo=bopomola makecache -y; then
+if ! dnf --disablerepo='*' --enablerepo=bopomola --setopt=skip_if_unavailable=0 makecache -y; then
   echo "NEGATIVE_FAIL: dnf makecache unexpectedly failed" >&2
   exit 1
 fi
 echo "STAGE1_OK"
 rc=0
-stage_out="$(dnf --disablerepo='*' --enablerepo=bopomola install -y bopomola-data 2>&1)" || rc=$?
+stage_out="$(dnf --disablerepo='*' --enablerepo=bopomola --setopt=skip_if_unavailable=0 install -y bopomola-data 2>&1)" || rc=$?
 printf '=== FAIL_STAGE_BEGIN ===\\n%s\\n=== FAIL_STAGE_END ===\\n' "$stage_out"
 """
     else:
         stage_block = """
 rc=0
-stage_out="$(dnf --disablerepo='*' --enablerepo=bopomola makecache -y 2>&1)" || rc=$?
+stage_out="$(dnf --disablerepo='*' --enablerepo=bopomola --setopt=skip_if_unavailable=0 makecache -y 2>&1)" || rc=$?
 printf '=== FAIL_STAGE_BEGIN ===\\n%s\\n=== FAIL_STAGE_END ===\\n' "$stage_out"
 """
     script = f"""
@@ -1154,6 +1154,7 @@ baseurl=http://127.0.0.1:{port}/rpm/fedora/$releasever/$basearch/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
+skip_if_unavailable=0
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 EOF
 {stage_block}

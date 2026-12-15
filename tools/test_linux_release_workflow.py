@@ -127,9 +127,20 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
     # ---- CI & Makefile registration ----
     def test_ci_and_makefile_registration(self) -> None:
         py_steps = self.ci["jobs"]["python"]["steps"]
-        self.assertTrue(
-            any("tools/test_linux_release_workflow.py" in str(s.get("run", "")) for s in py_steps),
-            "ci.yml python job must run tools/test_linux_release_workflow.py",
+        test_indices = [
+            i for i, s in enumerate(py_steps) if "tools/test_linux_release_workflow.py" in str(s.get("run", ""))
+        ]
+        self.assertTrue(test_indices, "ci.yml python job must run tools/test_linux_release_workflow.py")
+        sqv_indices = [
+            i
+            for i, s in enumerate(py_steps)
+            if "apt-get install" in str(s.get("run", "")) and "sqv" in str(s.get("run", ""))
+        ]
+        self.assertTrue(sqv_indices, "ci.yml python job must install sqv")
+        self.assertLess(
+            sqv_indices[0],
+            test_indices[0],
+            "ci.yml python job must install sqv before running tools/test_linux_release_workflow.py",
         )
         self.assertIn("tools/test_linux_release_workflow.py", self.makefile)
 
@@ -162,7 +173,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                 f"{jname} must propagate inputs.dry_run to BOPOMOLA_RELEASE_DRY_RUN",
             )
 
-        # unsigned-manifest depends on all build + install jobs and uploads linux-unsigned-sums (1-day retention)
+        # unsigned-manifest depends on all build + install jobs and uploads linux-unsigned-sums (7-day retention)
         um = self.linux_pkgs["jobs"]["unsigned-manifest"]
         self.assertEqual(set(normalize_needs(um)), {"matrix", "data", "data-rpm", "engine", "install"})
         self.assertEqual(um.get("permissions"), {"contents": "read"})
@@ -171,7 +182,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         um_uploads = [s for s in um["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
         self.assertEqual(len(um_uploads), 1)
         self.assertEqual(um_uploads[0]["with"]["name"], "linux-unsigned-sums")
-        self.assertEqual(um_uploads[0]["with"]["retention-days"], 1)
+        self.assertEqual(um_uploads[0]["with"]["retention-days"], 7)
 
         # PR-only smoke job MUST be strictly locked to pull_request and upload ZERO artifacts
         smoke = self.linux_pkgs["jobs"]["repo-smoke"]
@@ -253,12 +264,13 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertLess(b1_idx, s2_idx)
         self.assertLess(s2_idx, mf_idx)
 
-        sl_uploads = [
-            (s.get("with") or {}).get("name")
-            for s in sl_steps
-            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        sl_upload_steps = [
+            s for s in sl_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")
         ]
+        sl_uploads = [(s.get("with") or {}).get("name") for s in sl_upload_steps]
         self.assertEqual(sl_uploads, ["linux-repo-signed", "linux-release-assets"])
+        for ustep in sl_upload_steps:
+            self.assertEqual((ustep.get("with") or {}).get("retention-days"), 7)
 
         # 3. verify-linux-repo: NO environment, ZERO secrets, identical EXPECTED_LINUX_GPG_PRIMARY_FPR
         vl = jobs["verify-linux-repo"]
@@ -292,6 +304,10 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertIn("release-assets-sums.sha256", pub_text)
         self.assertIn("bopomola-linux-$VERSION-SHA256SUMS", pub_text)
         self.assertIn("expected 18 Linux assets", pub_text)
+        self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}"', pub_text)
+        self.assertIn("^sha256:[0-9a-f]{64}$", pub_text)
+        self.assertIn('gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$name" -D "$TMP_VERIFY"', pub_text)
+        self.assertIn('"$LINUX_VERIFIED" -eq 18', pub_text)
 
         # 5. publish-linux-repo: AFTER publish, serialized concurrency, tags ONLY, step-scoped R2_* ONLY
         plr = jobs["publish-linux-repo"]
@@ -435,7 +451,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"repo-publish-r2.sh --self-test failed:\n{proc.stdout}\n{proc.stderr}")
-        self.assertIn("SELF-TEST PASSED", proc.stdout)
+        self.assertIn("SELF-TEST PASSED: all 10 R2 publish scenarios", proc.stdout)
 
     # ---- repo-build.sh version/tilde mode boundaries & real GPG sec#/Ed25519/FPR key policy ----
     def test_repo_build_mode_boundaries_and_gpg_key_policy(self) -> None:
@@ -531,6 +547,11 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                     text=True,
                 )
                 primary_fpr = next(l.split(":")[9] for l in ls.stdout.splitlines() if l.startswith("fpr:"))
+                # Export primary-only keyring BEFORE adding the signing subkey so we can prove check-key rejects it.
+                pub_primary_only_asc = tp / "pub-primary-only.asc"
+                pub_primary_only_asc.write_bytes(
+                    subprocess.run(["gpg", "--batch", "--no-tty", "--armor", "--export", primary_fpr], env=genv, check=True, capture_output=True).stdout
+                )
                 subprocess.run(
                     [
                         "gpg", "--batch", "--no-tty", "--passphrase", passphrase, "--pinentry-mode", "loopback",
@@ -563,7 +584,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
 
             base_env = {"PATH": os.environ["PATH"], "HOME": str(tp)}
 
-            # 4a. Valid sec# Ed25519 sign-only subkey MUST PASS
+            # 4a. Valid sec# Ed25519 sign-only subkey with expected keyring containing active signing subkey MUST PASS
             ok = subprocess.run(
                 ["bash", str(REPO_BUILD_SH_PATH), "check-key", "--expected-primary-fpr", primary_fpr, "--expected-keyring", str(pub_asc)],
                 env={**base_env, "LINUX_GPG_PRIVATE_KEY": stub_sec, "LINUX_GPG_PASSPHRASE": passphrase},
@@ -572,6 +593,16 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, f"valid sec# check-key failed: {ok.stderr}")
             self.assertIn("check-key ok", ok.stdout)
+
+            # 4a2. Expected keyring with same primary [C] key WITHOUT active signing subkey MUST FAIL
+            r_no_subkey = subprocess.run(
+                ["bash", str(REPO_BUILD_SH_PATH), "check-key", "--expected-primary-fpr", primary_fpr, "--expected-keyring", str(pub_primary_only_asc)],
+                env={**base_env, "LINUX_GPG_PRIVATE_KEY": stub_sec, "LINUX_GPG_PASSPHRASE": passphrase},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_no_subkey.returncode, 0, "check-key must reject expected keyring missing the active signing subkey")
+            self.assertIn("failed gpgv verification", r_no_subkey.stderr)
 
             # 4b. Full non-sec# primary key MUST FAIL
             r_full = subprocess.run(
@@ -601,6 +632,19 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(r_pw.returncode, 0, f"expected failure for passphrase={bad_pw!r}")
+
+            # 4e. Non-memfd pipe fallback rejects passphrases exceeding MAX_FALLBACK_PASSPHRASE_BYTES before os.write
+            rb = load_embedded_python(REPO_BUILD_SH_PATH)
+            self.assertEqual(rb.MAX_FALLBACK_PASSPHRASE_BYTES, 4096)
+            fake_sess = object.__new__(rb.EphemeralGpgSession)
+            fake_sess.memfd = None
+            fake_sess.pass_bytes = b"x" * (rb.MAX_FALLBACK_PASSPHRASE_BYTES + 1)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as cm:
+                    fake_sess.run_gpg(["--version"])
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertIn("non-memfd pipe fallback limit", err_buf.getvalue())
 
     # ---- rpm_needs_repeat_argv0 detection for Ubuntu 24.04 RPM 4.18.2 vs RPM 4.19+ ----
     def test_rpm_needs_repeat_argv0(self) -> None:
@@ -847,6 +891,8 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
     def test_script_security_primitives(self) -> None:
         for tok in (
             "os.memfd_create",
+            "MAX_FALLBACK_PASSPHRASE_BYTES = 4096",
+            'not k.startswith("LINUX_GPG_")',
             "default-cache-ttl 0",
             "max-cache-ttl 0",
             "allow-loopback-pinentry",
@@ -863,11 +909,14 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
 
         for tok in (
             "127.0.0.1",
+            "bopomola-sqv-",
+            "duplicate member basename",
             "Acquire::AllowInsecureRepositories=false",
             "Acquire::AllowDowngradeToInsecureRepositories=false",
             "APT::Get::AllowUnauthenticated=false",
             "gpgcheck=1",
             "repo_gpgcheck=1",
+            "skip_if_unavailable=0",
             "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola",
             "digests signatures OK",
             "Header V4 EdDSA/SHA256 Signature",

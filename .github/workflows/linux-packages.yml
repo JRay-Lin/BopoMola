@@ -451,7 +451,7 @@ jobs:
         with:
           name: linux-unsigned-sums
           path: ${{ runner.temp }}/unsigned-sums/unsigned-sums.sha256
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   # PR-only throwaway Ed25519 [C]+[S] (sec#) repo build & 7-distro + 7-tamper verification smoke job (LINUX-C9b).
