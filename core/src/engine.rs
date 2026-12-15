@@ -529,6 +529,8 @@ struct PredPlan {
     qs: Vec<PQuery>,
     /// docs/spec/prediction.md §3.3 step 8: the small model when the plan decided the row is ordered by it; `None` otherwise.
     model: Option<Arc<TinyLm>>,
+    /// docs/spec/privacy.md §5.2: the model's `pred_epoch` when the row was planned; an engine clearing its left text after it moves it on.
+    epoch: u64,
 }
 
 /// One entry a `predict_*_capped` call returned. `score` and `is_succ` mean something for a general query only: the cuts of the abbreviation composer
@@ -582,8 +584,8 @@ impl PredJob {
         self.run_hooked(&mut |_| {})
     }
 
-    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` for every start the small model may score (in `score_hits`,
-    /// in order, before its one check), so a test can count the starts or plan a rerank job or a newer row before the call.
+    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` before the small model may score the i-th start (in
+    /// `score_hits`, before its checks), so a test can plan a rerank job or a newer row between two starts.
     #[doc(hidden)]
     pub fn run_hooked(&self, before_start: &mut dyn FnMut(usize)) -> PredResult {
         let idx = self.st.capped.predict_index(&self.st.lm);
@@ -617,12 +619,12 @@ impl PredJob {
         PredResult { generation: self.generation, plan: self.plan.clone(), hits, model, #[cfg(feature = "pred-probe")] nanos }
     }
 
-    /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, all starts in
-    /// one call of the rerank jobs' shared-prefix path (`TinyLm::ll_pred_starts`, each start keyed with `key_for_pred` for its longest word) in the
-    /// row's own scratch. A start offers
+    /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, through the
+    /// rerank jobs' shared-prefix path (`TinyLm::ll_pred_at`, keyed with `key_for_pred` for the start's longest word, in the epoch the row was planned
+    /// in) on this thread in the row's own scratch. A start offers
     /// at most `PREDICT_MAX` words: its query's first ones (the abbreviation's cuts merged first, as step 3 merges them), without the text it shows.
-    /// Checked once before the call: once the engine has planned a newer row (the result would be dropped anyway), or a rerank job is pending, the
-    /// model is not run, so typing fast spends no inference on stale rows.
+    /// Checked before every start: once the engine has planned a newer row (the result would be dropped anyway) the rest is skipped, so typing fast
+    /// spends no inference on stale rows.
     fn score_hits(&self, hits: &[Vec<PHit>], before_start: &mut dyn FnMut(usize)) -> Option<HashMap<(usize, String), f64>> {
         let tl = self.plan.model.as_ref()?;
         let mut by_start: Vec<(usize, &str, Vec<&str>)> = Vec::new();
@@ -676,31 +678,27 @@ impl PredJob {
         } else {
             None
         };
-        let starts: Vec<(usize, Vec<&str>, String)> = by_start
-            .into_iter()
-            .filter_map(|(st, before, words)| {
-                let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
-                let words: Vec<&str> = match &keep {
-                    Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
-                    None => words,
-                };
-                (!words.is_empty()).then(|| (st, words, tl.key_for_pred(before, n)))
-            })
-            .collect();
-        for i in 0..starts.len() {
-            before_start(i);
-        }
-        // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
-        if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
-            return None;
-        }
-        // Every start in one call, on this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
-        let calls: Vec<(&[&str], &str)> = starts.iter().map(|(_, w, k)| (w.as_slice(), k.as_str())).collect();
-        let lls = crate::tinylm::rowpool::scope(None, || tl.ll_pred_starts(&calls))?.ok()?;
         let mut out = HashMap::new();
-        for ((st, words, _), ll) in starts.iter().zip(lls) {
-            for (w, v) in words.iter().zip(ll) {
-                out.insert((*st, w.to_string()), v / w.chars().count().max(1) as f64);
+        let starts = by_start.into_iter().filter_map(|(st, before, words)| {
+            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+            let words: Vec<&str> = match &keep {
+                Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
+                None => words,
+            };
+            (!words.is_empty()).then_some((st, before, words, n))
+        });
+        for (i, (st, before, words, n)) in starts.enumerate() {
+            before_start(i);
+            // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
+                return None;
+            }
+            let key = tl.key_for_pred(before, n);
+            // On this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it, or an engine cleared its left
+            // text since the row was planned.
+            let ll = crate::tinylm::rowpool::scope(None, || tl.ll_pred_at(&words, &key, self.plan.epoch))?.ok()?;
+            for (w, v) in words.into_iter().zip(ll) {
+                out.insert((st, w.to_string()), v / w.chars().count().max(1) as f64);
             }
         }
         Some(out)
@@ -3643,6 +3641,12 @@ impl Engine {
     /// an empty one without this call first clears them (`key`).
     pub fn set_left_context(&mut self, text: &str) {
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: changes `left` and `left_full`, which the row reads and keeps; an owed row is computed first
+        // docs/spec/privacy.md §5.2: an emptied left text (a password field, a shell clearing it) takes the prediction row's cache with it.
+        if text.is_empty() {
+            if let Some(m) = &self.tinylm {
+                m.forget_pred_prefix();
+            }
+        }
         let k = context_key(text);
         self.left = if k == crate::learn::SENTINEL { String::new() } else { k };
         (self.left_full, self.left_cut) = match self.tinylm.as_ref().and_then(|m| m.left_len()) {
@@ -6693,7 +6697,7 @@ impl Engine {
             .filter(|_| !qs.iter().any(|q| matches!(q.call, PCall::English(..) | PCall::Digits(..))))
             .filter(|_| qs.iter().all(|q| q.before.chars().last().is_none_or(is_han)));
         self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
-        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
+        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, epoch: model.as_ref().map_or(0, |m| m.pred_epoch()), model }), live: self.pred_live.clone() })
     }
 
     /// docs/spec/prediction.md §3.3 steps 2 and 8, one start's gate: whether a record of the learner can match it (a record outside the new-word and
@@ -13656,6 +13660,35 @@ mod map_reads_tests {
     /// and rebuildable lazy caches, and shrinks empty idle buffers — while strictly preserving
     /// active composition, `left*`, `recur`, `cands`, `pred`, `learner`, `generation`, `pred_gen`,
     /// pending `rerank_job`/`pred_job`, and active `drun`.
+    /// docs/spec/privacy.md §5.2: an emptied left text (`set_left_context("")`) and a cleared one (`clear_left`, as on send, Esc or reset) forget the
+    /// prediction row's cache and move the epoch on, so a row job planned before neither scores nor keeps its text; a non-empty left text keeps it.
+    #[test]
+    fn an_emptied_or_cleared_left_text_forgets_the_rows_cache() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut e = Engine::new(&root.join("data/lexicon"), Layout::Standard).unwrap();
+        e.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        e.load_tinylm(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let tl = e.tinylm.clone().expect("premise: the model");
+        #[cfg(target_vendor = "apple")]
+        if tl.d < crate::tinylm::APPLE_PREFIX_KV_MIN_D {
+            return;
+        }
+        let fill = |tl: &TinyLm| {
+            tl.ll_pred(&["天氣", "我們"], &tl.key_for_pred("今天下午我們一起去", 2)).unwrap().unwrap();
+            assert!(tl.pred_kept_len() > 0, "premise: the row's cache holds a prefix");
+        };
+        fill(&tl);
+        e.set_left_context("昨天看到的");
+        assert!(tl.pred_kept_len() > 0, "a non-empty left text keeps the cache");
+        let planned = tl.pred_epoch();
+        e.set_left_context("");
+        assert_eq!(tl.pred_kept_len(), 0, "an emptied left text forgets the cache");
+        assert_ne!(tl.pred_epoch(), planned, "and moves the epoch on");
+        fill(&tl);
+        e.clear_left();
+        assert_eq!(tl.pred_kept_len(), 0, "a cleared left text forgets the cache");
+    }
+
     #[test]
     fn trim_memory_preserves_composition_context_drun_and_pending_jobs_while_releasing_caches() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

@@ -913,10 +913,10 @@ fn after_a_rerank_that_changes_the_display_the_new_row_uses_the_model() {
     assert!(p2.run().model_scored());
 }
 
-/// A rerank job planned after the row job has started, before its one call to the model (here by another engine sharing the model, while the job
-/// passes its starts): the row job does not run the model and the row keeps step 7's order.
+/// A rerank job planned while the row job is between two starts (here by another engine sharing the model): the row job stops before the next start
+/// and the row keeps step 7's order.
 #[test]
-fn a_row_job_gives_up_when_a_rerank_job_is_planned_before_its_call() {
+fn a_row_job_gives_up_between_starts_when_a_rerank_job_is_planned() {
     let _one = one_at_a_time();
     let s = unchanged_script();
     let mut e = model_app();
@@ -931,7 +931,7 @@ fn a_row_job_gives_up_when_a_rerank_job_is_planned_before_its_call() {
             play(&mut other, s); // plans a rerank job in the other engine, on the same model
         }
     });
-    assert!(seen.len() >= 2 && seen.iter().enumerate().all(|(i, &s)| s == i), "every start passed, in order: {seen:?}");
+    assert_eq!(seen, [0, 1], "scored the first start, stopped at the second");
     assert!(!r.model_scored());
     assert_eq!(row_of(&e.apply_pred_job(r).unwrap().expect("the row")).0, step7_row(s));
     assert!(other.take_rerank_job().is_some(), "premise: the other engine planned one");
