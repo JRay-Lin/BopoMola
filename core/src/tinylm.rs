@@ -7334,10 +7334,10 @@ mod tests {
             let want4 = TinyLm::parse(bytes).unwrap().rerank_ll_with(be, &cands_mid, &k_short).unwrap();
             assert_eq!(bits(&got4), bits(&want4), "{label}: step 4 (shorter prefix-KV) mismatch");
 
-            // 5. Over-capacity call: 20 candidates of length 7 with 8-char prefix on ctx = 16 ->
-            //    r_suf = 140 > BATCH * ctx (128) and total_rows = 121 > BATCH * (ctx - 1) (120),
+            // 5. Over-capacity call: 22 candidates of length 7 with 8-char prefix on ctx = 16 -> the suffix pass packs 6 rows each
+            //    (the final token is not computed), r_suf = 132 > BATCH * ctx (128) and total_rows = 133 > BATCH * (ctx - 1) (120),
             //    forcing x/ln/proj/rows/big to grow past initial `try_reserve`.
-            let owned_over: Vec<String> = (0..20u32)
+            let owned_over: Vec<String> = (0..22u32)
                 .map(|i| word(&[10 + (i % 40), 11 + (i % 40), 12 + (i % 40), 13 + (i % 40), 14 + (i % 40), 15 + (i % 40), 16 + (i % 40)]))
                 .collect();
             let cands_over: Vec<&str> = owned_over.iter().map(String::as_str).collect();
@@ -7364,6 +7364,45 @@ mod tests {
             let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 16, 120);
             check("d512/default", &bytes_d512, Backend::DEFAULT, true);
         }
+    }
+
+    /// docs/spec/semantic-rerank.md §2.4: the suffix pass skips each candidate's final token, so one-character candidates leave it empty
+    /// (`r_suf == 0`: no suffix pass at all), and the short-prefix fallback runs up to `ONE_PASS_MAX` (9) sequences in one `ll_batch`
+    /// (`ll_many_with` runs them 8 + 1); both give the bits of `ll_many_with`.
+    #[test]
+    fn one_character_suffixes_and_nine_short_prefix_sequences_match_bit_for_bit() {
+        let ch = |i: u32| char::from_u32(0x4e00 + i).unwrap();
+        let word = |ids: &[u32]| -> String { ids.iter().map(|&i| ch(i)).collect() };
+        let k = word(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let ones: Vec<String> = (20..24u32).map(|i| word(&[i])).collect();
+        let nine: Vec<String> = (0..9u32).map(|i| word(&[30 + i, 31 + i])).collect();
+        let check = |label: &str, bytes: &[u8], be: Backend, expect_prefix_kv: bool| {
+            let m = TinyLm::parse(bytes).unwrap();
+            // Four one-character candidates sharing the 12-character key: pre_len 13, saved 39 >= MIN_SAVED_PREFIX_ROWS, r_suf 0.
+            let cands: Vec<&str> = ones.iter().map(String::as_str).collect();
+            let before = prefix_kv_counter::count();
+            let got = m.rerank_ll_with(be, &cands, &k).unwrap();
+            if expect_prefix_kv {
+                assert_eq!(prefix_kv_counter::count() - before, 1, "{label}: one-character candidates must enter prefix-KV");
+            }
+            let items: Vec<(&str, &str)> = cands.iter().map(|&c| (k.as_str(), c)).collect();
+            let want = TinyLm::parse(bytes).unwrap().ll_many_with(be, &items).unwrap();
+            assert_eq!(bits(&got), bits(&want), "{label}: r_suf == 0 mismatch");
+            // Nine candidates under the empty key: saved 8 < MIN_SAVED_PREFIX_ROWS, the short-prefix fallback, one batch of 9.
+            let cands: Vec<&str> = nine.iter().map(String::as_str).collect();
+            let before = prefix_kv_counter::count();
+            let got = m.rerank_ll_with(be, &cands, "").unwrap();
+            assert_eq!(prefix_kv_counter::count() - before, 0, "{label}: nine short-prefix sequences must take the fallback");
+            let items: Vec<(&str, &str)> = cands.iter().map(|&c| ("", c)).collect();
+            let want = TinyLm::parse(bytes).unwrap().ll_many_with(be, &items).unwrap();
+            assert_eq!(bits(&got), bits(&want), "{label}: one batch of 9 mismatch");
+        };
+        let bytes_d64 = random_file_dims(Store::Int8, 2, 4, 64, 16, 120);
+        check("d64/plain", &bytes_d64, Backend::Plain, true);
+        #[cfg(not(target_vendor = "apple"))]
+        check("d64/default", &bytes_d64, Backend::DEFAULT, true);
+        #[cfg(target_vendor = "apple")]
+        check("d512/default", &random_file_dims(Store::Int8, 2, 8, 512, 16, 120), Backend::DEFAULT, true);
     }
 
     /// TLM-SCRATCH-1 (b): when `self.scratch` is held by another caller, `try_lock` falls back to

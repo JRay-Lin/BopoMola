@@ -521,6 +521,11 @@ impl Learner {
     pub fn records(&self) -> &[Record] {
         &self.records
     }
+    /// Each distinct reading with the positions (in `records`) of the records that have it, in no particular order: a scan over readings visits each
+    /// once (docs/spec/prediction.md §3.3 step 8, `Engine::pred_gate`). Reads only.
+    pub fn by_reading(&self) -> impl Iterator<Item = (&[String], &[usize])> {
+        self.index.iter().map(|(r, ix)| (r.as_slice(), ix.as_slice()))
+    }
     /// Active-bucket records matching `learn_ctx` (`^>$` for sentence start, else records sharing the last Han character).
     pub fn context_records(&self, learn_ctx: &str) -> impl Iterator<Item = &Record> {
         let slice: &[usize] = match ctx_bucket(learn_ctx) {

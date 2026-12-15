@@ -615,7 +615,8 @@ impl PredJob {
     }
 
     /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, through the
-    /// rerank jobs' shared-prefix path (`TinyLm::ll_shared`, keyed with `key_for_len` for the start's longest word) in the rerank pool. A start offers
+    /// rerank jobs' shared-prefix path (`TinyLm::ll_pred`, keyed with `key_for_len` for the start's longest word) on this thread in the row's own
+    /// scratch. A start offers
     /// at most `PREDICT_MAX` words: its query's first ones (the abbreviation's cuts merged first, as step 3 merges them), without the text it shows.
     /// Checked before every start: once the engine has planned a newer row (the result would be dropped anyway) the rest is skipped, so typing fast
     /// spends no inference on stale rows.
@@ -6485,6 +6486,9 @@ impl Engine {
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
         let learned = self.learning_read && !self.learner.is_empty();
         let today = self.today();
+        // docs/spec/prediction.md §3.3 step 8: the weights are copied into the plan only when the small model may order this row; every other plan
+        // (synchronous mode, the hosts without `set_pred_model`, a row computed on the key path) keeps the gate's early exit and copies nothing.
+        let need_weights = background && self.pred_async && self.pred_model && self.jobs_on();
         // docs/spec/semantic-rerank.md §5.2: the text the small model reads in front of an item, as the rerank jobs take it (`left_full` for a model
         // declaring a left length, else `left`).
         let model_left = if self.tinylm.as_ref().is_some_and(|m| m.left_len().is_some()) { self.left_full.as_str() } else { self.left.as_str() };
@@ -6521,7 +6525,7 @@ impl Engine {
             let shown: String = disp[off(s)..off(n)].iter().collect();
             // A start no record can match scans 9 and weighs nothing: its row is the slice-1 one, cheaper.
             // New-word records are no context record (docs/spec/learning.md §8.3): they never open the wider scan.
-            let (gate, weights) = self.pred_gate(learned, &key, &units, mode, today);
+            let (gate, weights) = self.pred_gate(learned, &key, &units, mode, today, need_weights);
             let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
             let max_chars = self.cand_len_cap.then_some(units.len());
             let call = match english {
@@ -6557,7 +6561,8 @@ impl Engine {
                         let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
                         let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
                         let max_chars = self.cand_len_cap.then_some(units.len());
-                        let (gate, weights) = self.pred_gate(learned, &key, &units, mode_c, today);
+                        // An abbreviation's cuts (up to `ABBR_MAX_CUTS`) never copy weights: the job scores their items as offered.
+                        let (gate, weights) = self.pred_gate(learned, &key, &units, mode_c, today, false);
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
                         let before = format!("{model_left}{before}");
                         qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, weights, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
@@ -6585,24 +6590,30 @@ impl Engine {
         Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
     }
 
-    /// docs/spec/prediction.md §3.3 steps 2 and 8, one start's gate: whether a record of the learner can match it (as before: a record outside the
-    /// new-word and English contexts whose reading matches the units; every record when `scan_gate` is off) and, from the same scan, every weight
-    /// `learned_weight` can give one of its items: for each reading such a record has, the learner's answer under the start's key. `None` for the
-    /// weights when the gate opened without a scan (`scan_gate` off). The scan goes through all records only when one matches, which costs no more
-    /// than the shut gate's scan did.
-    fn pred_gate(&self, learned: bool, key: &str, units: &[Unit], mode: Mode, today: i64) -> (bool, Option<Vec<(Vec<String>, String, f64)>>) {
+    /// docs/spec/prediction.md §3.3 steps 2 and 8, one start's gate: whether a record of the learner can match it (a record outside the new-word and
+    /// English contexts whose reading matches the units; every record when `scan_gate` is off). Without `need` (the plan's row is not ordered by the
+    /// small model, or the start is an abbreviation's cut) this is the gate as it always was, stopping at the first match, and no weights. With it,
+    /// the learner's distinct readings are scanned instead (`Learner::by_reading`, each reading tested once), and the weights are the learner's answer
+    /// under the start's key for each matching reading: what `learned_weight` gives an item. `None` for the weights when the gate opened without a scan (`scan_gate` off).
+    fn pred_gate(&self, learned: bool, key: &str, units: &[Unit], mode: Mode, today: i64, need: bool) -> (bool, Option<Vec<(Vec<String>, String, f64)>>) {
+        let matches = |r: &crate::learn::Record| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(units, &r.reading, mode);
+        if !need {
+            return (learned && (!self.scan_gate || self.learner.records().iter().any(matches)), None);
+        }
         if !learned {
             return (false, Some(Vec::new()));
         }
         if !self.scan_gate {
             return (true, None);
         }
-        let mut readings: Vec<&[String]> = Vec::new();
-        for r in self.learner.records() {
-            if r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(units, &r.reading, mode) && !readings.contains(&r.reading.as_slice()) {
-                readings.push(&r.reading);
-            }
-        }
+        // Over the learner's index, each distinct reading once: the same readings as a pass over every record, without testing a reading per record.
+        let recs = self.learner.records();
+        let readings: Vec<&[String]> = self
+            .learner
+            .by_reading()
+            .filter(|(rd, ix)| reading_matches_in(units, rd, mode) && ix.iter().any(|&i| matches(&recs[i])))
+            .map(|(rd, _)| rd)
+            .collect();
         if readings.is_empty() {
             return (false, Some(Vec::new()));
         }
@@ -6618,7 +6629,8 @@ impl Engine {
     }
 
     /// docs/spec/prediction.md §12.1, the apply: steps 2 to 7 of docs/spec/prediction.md §3.3 on what the queries returned, which set `self.pred`.
-    /// Everything that reads the learner stays here, so the job carries none of it.
+    /// The row's order is decided here, with the learner (`learned_weight`); the job may have run the same steps on the plan's copy of the weights
+    /// (`PQuery::weights`) only to choose what to score.
     fn finish_pred(&mut self, r: PredResult) {
         let today = self.today();
         #[cfg(feature = "pred-probe")]

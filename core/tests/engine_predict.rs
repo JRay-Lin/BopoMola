@@ -988,6 +988,32 @@ fn timing_typing76_keys_with_taught_picks_and_50k_abbreviation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The two 50k passes above in the macOS shell's mode with the small model's order (`time_typing76_with`'s `model`): the plan copies the learner's
+/// weights for the job (docs/spec/prediction.md §3.3 step 8), which the key path pays for.
+#[test]
+#[ignore]
+fn timing_typing76_keys_with_taught_picks_and_50k_model_order() {
+    timing_50k_model_order(false);
+}
+
+#[test]
+#[ignore]
+fn timing_typing76_keys_with_taught_picks_and_50k_model_order_abbreviation() {
+    timing_50k_model_order(true);
+}
+
+fn timing_50k_model_order(abbr: bool) {
+    let dir = tmp_dir(if abbr { "timing-taught50k-model-abbr" } else { "timing-taught50k-model" });
+    let taught = teach_typing76_picks(&dir);
+    let (store, mut records, _) = LearnStore::open(&dir).unwrap();
+    records.extend(synthetic_records(core::learn::CAPACITY - taught));
+    store.save(&records).unwrap();
+    drop(store);
+    println!("taught records: {taught}, total {}", records.len());
+    time_typing76_with(Some(&dir), abbr, false, true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn synthetic_records(count: usize) -> Vec<Record> {
     let text = std::fs::read_to_string(root().join("eval/dev/user-typing.txt")).unwrap();
     let mut readings: Vec<Vec<String>> = Vec::new();
@@ -1053,7 +1079,7 @@ fn abbreviation_keys(e: &mut Engine, sent: &str, reading: &str, mut each: impl F
 }
 
 fn time_typing76_in(dir: Option<&Path>, abbr: bool) {
-    time_typing76_with(dir, abbr, false);
+    time_typing76_with(dir, abbr, false, false);
 }
 
 /// The same pass with the English-mixing switch on and the digit table loaded (docs/spec/english-mixed.md §13.1): the keys of
@@ -1061,7 +1087,7 @@ fn time_typing76_in(dir: Option<&Path>, abbr: bool) {
 #[test]
 #[ignore]
 fn timing_typing76_keys_digits() {
-    time_typing76_with(None, false, true);
+    time_typing76_with(None, false, true, false);
 }
 
 #[test]
@@ -1074,7 +1100,7 @@ fn timing_typing76_keys_with_taught_picks_and_50k_digits() {
     store.save(&records).unwrap();
     drop(store);
     println!("taught records: {taught}, total {}", records.len());
-    time_typing76_with(Some(&dir), false, true);
+    time_typing76_with(Some(&dir), false, true, false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1190,7 +1216,9 @@ fn timing_reversed_keys() {
     assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
-fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
+/// `model`: the macOS shell's background mode with the small model's order (`set_pred_async`, `set_pred_model`, the correction on): each key's jobs are
+/// taken and dropped untimed, as the shell hands them to its runners, so only the key path is timed (docs/spec/prediction.md §3.3 step 8).
+fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool, model: bool) {
     let s = shared();
     // `PACKS` (docs/spec/lexicon-and-packs.md §4.1): the lexicon must hold the base plus the named packs, not fall back to the pack-less one.
     if let Some(p) = packs_from_env() {
@@ -1208,7 +1236,7 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
     for line in text.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split('|').collect();
         let (left, reading) = (f[0], f[2]);
-        let mut e = engine();
+        let mut e = if model { model_engine(true, true) } else { engine() };
         if digits {
             e.set_digit_table(Some(digit_table()));
             e.set_english(true).unwrap();
@@ -1227,6 +1255,10 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
             let t = Instant::now();
             let o = e.key(k).unwrap();
             let d = t.elapsed();
+            if model {
+                drop(e.take_pred_job());
+                drop(e.take_rerank_job());
+            }
             times.push(d);
             slow.push((d, rows, ki, k.kind));
             raw.push((0, rows, ki, d));
@@ -1254,7 +1286,8 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
     }
     println!("keys over 16 ms: {}", times.iter().filter(|d| **d > Duration::from_millis(16)).count());
     println!(
-        "typing76{}{}{}: rows {rows} keys {} p50 {:.3} ms p95 {:.3} ms max {:.3} ms",
+        "typing76{}{}{}{}: rows {rows} keys {} p50 {:.3} ms p95 {:.3} ms max {:.3} ms",
+        if model { " + model order" } else { "" },
         if dir.is_some() { " + store" } else { "" },
         if abbr { " + abbreviation" } else { "" },
         if digits { " + digits" } else { "" },

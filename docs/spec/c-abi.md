@@ -141,7 +141,7 @@
 - 新引擎的狀態和 `new_packs` ＋ 三個 `load_*` 都成功之後相同：設定都是核心預設值，選字記憶沒有開檔；殼照現在把每一個設定重送一遍。輸出（解碼、候選、預測）和同一個遮罩從檔案建的引擎逐鍵相同（`core/tests/engine_share.rs`）。
 - 所有權：`share` 交出的每個 handle 由呼叫端恰好 `shanjie_shared_free` 一次。同一個 handle 可以給好幾次 `new_shared` 用，一次一個呼叫。`shared_free` 只能在用它的每一個 `new_shared` 都返回之後呼叫。
 - 未定義行為（不做執行期檢查，和 §5.3 同一種寫法）：`new_shared` 還在進行時釋放它用的 handle、同一個 handle 釋放兩次、釋放之後再拿去 `new_shared`、釋放不是 `shanjie_engine_share` 交出的指標。
-- 裡面沒有使用者原文、前文、組字、選字記憶或候選文字；只有模型、表與資料目錄的路徑（內含 `Arc<TinyLm>` 持有 `docs/spec/privacy.md` §5.2 所列的可重用 `f32` 推論緩衝區 `Scratch`）。路徑不寫進任何紀錄。
+- 裡面沒有使用者原文、前文、組字、選字記憶或候選文字；只有模型、表與資料目錄的路徑（內含 `Arc<TinyLm>` 持有 `docs/spec/privacy.md` §5.2 所列兩份可重用 `f32` 推論緩衝區 `scratch` 與 `pred_scratch`）。路徑不寫進任何紀錄。
 - Rust API 同名：`Engine::share()`、`Engine::new_shared()`。評測 CLI 與重播不用它們。
 
 ### 5.5 預測列工作
@@ -151,7 +151,7 @@
 - 函式：`shanjie_engine_set_pred_async(engine, on)`（碼 0／1／2，沒有快照；`on` 只能是 0 或 1，預設 0）、`shanjie_engine_set_pred_model(engine, on)`（同上的碼與值，預設 0；1 時交給工作的列可由小模型排序，`docs/spec/prediction.md` §3.3 第 8 步）、`shanjie_engine_pred_take(engine, **job)`、`shanjie_pred_run(job)`、`shanjie_engine_pred_apply(engine, job, **out)`、`shanjie_pred_free(job)`、`shanjie_engine_pred_pending(engine, *pending)`、`shanjie_engine_pred_catch_ups(engine, *count)`。型別 `ShanjiePredJob` 對 C 不透明。
 - `set_pred_async` 關著（預設）時，這一組函式都用不到，`key`、`pick`、`rerank_apply` 的輸出和之前逐位元組相同。打開時，這三個呼叫不在呼叫裡算預測列，輸出的預測列是空的（`candidate_count` 0）；輸出結構沒有加欄位。
 - `pred_take` 交出上一次規劃留下的工作，只交一次；沒有工作時（沒規劃過、這一列不需要查詢、已經取走、或之後列被清空、補算或重新規劃）回 0 且 `*job` 為 NULL。
-- 工作只放擁有的資料與 `Arc`（查詢說明、模型狀態、數字與英文的表與快取），不借用引擎，所以引擎釋放之後仍可 `run` 或 `free`。`run` 不碰引擎，可在任何執行緒、不能取消；每次 `run` 開頭先清掉前一次的結果，回 4 時不留結果。
+- 工作只放擁有的資料與 `Arc`（查詢說明、模型狀態、數字與英文的表與快取；開了 `set_pred_model` 的計畫另含各起點的前文 `before`、學習權重複本 `weights` 與小模型的 `Arc`），不借用引擎，所以引擎釋放之後仍可 `run` 或 `free`。`run` 不碰引擎，可在任何執行緒、不能取消；每次 `run` 開頭先清掉前一次的結果，回 4 時不留結果。
 - `pred_apply` 在引擎的執行緒、`run` 回傳之後呼叫，不釋放工作。回 0 時附快照（`handled` 1、`commit` 空，含這一列）。回 5（`*out` 為 NULL、什麼都不改）：沒有結果、這份工作已經不是「還欠著」的那一份（它讀的東西變了、列已被按鍵或設定同步補算、列被清空或重新規劃）、同一個工作已經套用過。回 5 時殼什麼都不畫：畫面由讓它過期的那個呼叫的輸出決定。
 - `pred_pending`：`*pending` 為 1 表示預測列還欠著（規劃過，之後沒被套用、補算或清空），否則 0。殼在一個呼叫沒取到新工作時用它分辨「等的那一列還會來」和「不會有列」。
 - `pred_catch_ups`：`*count` 是引擎建立以來，按鍵、`pick` 或設定自己補算還欠著的列的次數（診斷用，殼的計時紀錄讀它）。
