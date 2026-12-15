@@ -146,10 +146,13 @@
 <p>支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45（<code>x86_64</code> 與 <code>arm64</code>／<code>aarch64</code>），支援 IBus（GNOME）與 fcitx5（KDE Plasma 等）。官方套件庫（<code>https://pkg.bopomola.dev</code>）使用離線 Ed25519 主金鑰簽章，設定前請先下載並核對公鑰指紋 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>。</p>
 
 <h3>Ubuntu／Debian（官方 APT 套件庫）</h3>
-<p>1. 下載官方簽章公鑰至本機並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）：</p>
-<pre><code>curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /usr/share/keyrings/bopomola.asc &gt;/dev/null
-sudo chmod 0644 /usr/share/keyrings/bopomola.asc
-gpg --show-keys --with-fingerprint /usr/share/keyrings/bopomola.asc</code></pre>
+<p>1. 下載官方簽章公鑰至暫存檔，顯示並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）通過後再安裝至本機（下載或驗證失敗時不會覆寫既有金鑰）：</p>
+<pre><code>tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &amp;&amp;
+  gpg --show-keys --with-fingerprint "$tmp" &amp;&amp;
+  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &amp;&amp;
+  sudo install -D -m 0644 "$tmp" /usr/share/keyrings/bopomola.asc
+rm -f "$tmp"</code></pre>
 <p>2. 建立 deb822 來源設定檔 <code>/etc/apt/sources.list.d/bopomola.sources</code>：</p>
 <pre><code>cat &lt;&lt;EOF | sudo tee /etc/apt/sources.list.d/bopomola.sources &gt;/dev/null
 Types: deb
@@ -163,16 +166,19 @@ EOF</code></pre>
 <pre><code>sudo apt update &amp;&amp; sudo apt install bopomola-engine bopomola-settings
 # 若使用 fcitx5：
 # sudo apt install bopomola-fcitx5</code></pre>
-<p>更新：<code>sudo apt update &amp;&amp; sudo apt upgrade</code>。解除安裝並移除套件庫與本機使用者資料：</p>
+<p>更新：<code>sudo apt update &amp;&amp; sudo apt upgrade</code>。解除安裝並移除套件庫與本機使用者資料（若自訂 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code> 亦會一併清除）：</p>
 <pre><code>sudo apt purge 'bopomola-*'
 sudo rm -f /etc/apt/sources.list.d/bopomola.sources /usr/share/keyrings/bopomola.asc
-rm -rf ~/.config/bopomola ~/.local/share/bopomola ~/.cache/bopomola</code></pre>
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"</code></pre>
 
 <h3>Fedora 44／45（官方 DNF 套件庫）</h3>
-<p>1. 下載官方簽章公鑰至本機並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）：</p>
-<pre><code>curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola &gt;/dev/null
-sudo chmod 0644 /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
-gpg --show-keys --with-fingerprint /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola</code></pre>
+<p>1. 下載官方簽章公鑰至暫存檔，顯示並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）通過後再安裝至本機（下載或驗證失敗時不會覆寫既有金鑰）：</p>
+<pre><code>tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &amp;&amp;
+  gpg --show-keys --with-fingerprint "$tmp" &amp;&amp;
+  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &amp;&amp;
+  sudo install -D -m 0644 "$tmp" /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+rm -f "$tmp"</code></pre>
 <p>2. 建立套件庫設定檔 <code>/etc/yum.repos.d/bopomola.repo</code>（固定使用本機金鑰檔並同時驗證套件與套件庫中繼資料簽章）：</p>
 <pre><code>sudo tee /etc/yum.repos.d/bopomola.repo &gt;/dev/null &lt;&lt;'EOF'
 [bopomola]
@@ -187,10 +193,10 @@ EOF</code></pre>
 <pre><code>sudo dnf install bopomola-engine bopomola-settings
 # 若使用 fcitx5：
 # sudo dnf install bopomola-fcitx5</code></pre>
-<p>更新：<code>sudo dnf upgrade</code>。解除安裝並移除套件庫與本機使用者資料：</p>
+<p>更新：<code>sudo dnf upgrade</code>。解除安裝並移除套件庫與本機使用者資料（若自訂 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code> 亦會一併清除）：</p>
 <pre><code>sudo dnf remove 'bopomola-*'
 sudo rm -f /etc/yum.repos.d/bopomola.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
-rm -rf ~/.config/bopomola ~/.local/share/bopomola ~/.cache/bopomola</code></pre>
+rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"</code></pre>
 
 <h3>第一次使用與手動下載（Linux）</h3>
 <ul>

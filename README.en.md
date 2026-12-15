@@ -174,10 +174,13 @@ Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, and **Fedora 44 /
 **Ubuntu / Debian (official APT repository)**:
 
 ```sh
-# 1. Download the signing key and verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24
-curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /usr/share/keyrings/bopomola.asc >/dev/null
-sudo chmod 0644 /usr/share/keyrings/bopomola.asc
-gpg --show-keys --with-fingerprint /usr/share/keyrings/bopomola.asc
+# 1. Download the signing key to a temp file, verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24, then install
+tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
+  gpg --show-keys --with-fingerprint "$tmp" &&
+  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  sudo install -D -m 0644 "$tmp" /usr/share/keyrings/bopomola.asc
+rm -f "$tmp"
 
 # 2. Add the deb822 repository source
 cat <<EOF | sudo tee /etc/apt/sources.list.d/bopomola.sources >/dev/null
@@ -194,15 +197,18 @@ sudo apt update && sudo apt install bopomola-engine bopomola-settings
 # sudo apt install bopomola-fcitx5
 ```
 
-Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall with `sudo apt purge 'bopomola-*'` and remove `/etc/apt/sources.list.d/bopomola.sources`, `/usr/share/keyrings/bopomola.asc`, and user data directories (`~/.config/bopomola`, `~/.local/share/bopomola`, `~/.cache/bopomola`).
+Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall with `sudo apt purge 'bopomola-*'` and remove `/etc/apt/sources.list.d/bopomola.sources`, `/usr/share/keyrings/bopomola.asc`, and user data directories (`rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`, which default to `~/.config/bopomola`, `~/.local/share/bopomola`, and `~/.cache/bopomola` when XDG variables are unset).
 
 **Fedora 44 / 45 (official DNF repository)**:
 
 ```sh
-# 1. Download the signing key and verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24
-curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola >/dev/null
-sudo chmod 0644 /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
-gpg --show-keys --with-fingerprint /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+# 1. Download the signing key to a temp file, verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24, then install
+tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
+  gpg --show-keys --with-fingerprint "$tmp" &&
+  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  sudo install -D -m 0644 "$tmp" /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+rm -f "$tmp"
 
 # 2. Add the repository with local-only key pinning and package + metadata signature checks
 sudo tee /etc/yum.repos.d/bopomola.repo >/dev/null <<'EOF'
@@ -220,7 +226,7 @@ sudo dnf install bopomola-engine bopomola-settings
 # sudo dnf install bopomola-fcitx5
 ```
 
-Upgrade with `sudo dnf upgrade`. Uninstall with `sudo dnf remove 'bopomola-*'` and remove `/etc/yum.repos.d/bopomola.repo`, `/etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola`, and user data directories (`~/.config/bopomola`, `~/.local/share/bopomola`, `~/.cache/bopomola`).
+Upgrade with `sudo dnf upgrade`. Uninstall with `sudo dnf remove 'bopomola-*'` and remove `/etc/yum.repos.d/bopomola.repo`, `/etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola`, and user data directories (`rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`, which default to `~/.config/bopomola`, `~/.local/share/bopomola`, and `~/.cache/bopomola` when XDG variables are unset).
 
 **Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages, and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings`.
 
