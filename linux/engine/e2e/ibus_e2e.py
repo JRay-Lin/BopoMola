@@ -61,8 +61,8 @@ for plain, first, shifted in ROWS:
         KEYS[c] = (first + i, ord(c), ord(shifted[i]))
 KEYS["\\"] = (43, ord("\\"), ord("|"))
 SPECIAL = {
-    "Return": (28, 0xFF0D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B), "space": (57, 0x20),
-    "Tab": (15, 0xFF09), "Page_Down": (109, 0xFF56),
+    "Return": (28, 0xFF0D), "KP_Enter": (96, 0xFF8D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B),
+    "space": (57, 0x20), "Tab": (15, 0xFF09), "Page_Down": (109, 0xFF56),
 }
 SHIFT_KEYS = {"L": (42, 0xFFE1), "R": (54, 0xFFE2)}
 TAB_GLYPH = "\u21e5"
@@ -970,6 +970,147 @@ def simplified_output_steps(c):
     c.commits.clear()
 
 
+def shift_enter_commit_only_steps(c):
+    """LINUX-PARITY-5: verify ShiftEnterCommitOnly=0/1 hot-reload (Shift+Return, Shift+KP_Enter, empty passthrough),
+    CjkSpacing=1 context preservation, Layout=3 (Hanyu Pinyin) 0 vs 1, PASSWORD passthrough, and clean restore."""
+
+    def hk4g4_shift_enter(key="Return"):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type(HK4G4)
+        handled = c.press(key, shift=True)
+        got = "".join(c.commits)
+        pre = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return handled, got, pre
+
+    def mixed_commit():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def pinyin_ni_shift_enter():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("ni")
+        pre_before = c.preedit
+        handled = c.press("Return", shift=True)
+        got = "".join(c.commits)
+        pre_after = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return pre_before, handled, got, pre_after
+
+    def toggle_mode_prop(want_symbol):
+        n_upd = len(c.mode_updates)
+        c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+        return wait_for(lambda: len(c.mode_updates) > n_upd and f"'{want_symbol}'" in c.last_mode(), 3)
+
+    # 1. Default (ShiftEnterCommitOnly=0): hk4g4 + Shift+Return commits 測試 with handled=False.
+    res0 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 default: hk4g4 + Shift+Return commits 測試 with handled=False",
+          res0 == (False, "測試", ""), repr(res0))
+
+    # 2. Hot-reload ONLY ShiftEnterCommitOnly=1: Shift+Return & Shift+KP_Enter consume (handled=True); empty passes through.
+    write_settings("ShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    res1 = hk4g4_shift_enter("Return")
+    while time.time() - t0 < 6 and res1 != (True, "測試", ""):
+        pump(0.25)
+        res1 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=1 hot-reload: hk4g4 + Shift+Return commits 測試 with handled=True",
+          res1 == (True, "測試", ""), repr(res1))
+
+    res_kp = hk4g4_shift_enter("KP_Enter")
+    check("ShiftEnterCommitOnly=1: hk4g4 + Shift+KP_Enter commits 測試 with handled=True",
+          res_kp == (True, "測試", ""), repr(res_kp))
+
+    c.press("Escape")
+    c.commits.clear()
+    h_empty = c.press("Return", shift=True)
+    check("ShiftEnterCommitOnly=1: empty composition Shift+Return passes through",
+          h_empty is False and c.commits == [] and c.preedit == "",
+          repr((h_empty, c.commits, c.preedit)))
+
+    # 3. CjkSpacing=1 + ShiftEnterCommitOnly=1 preserves Han context into English 'a' -> " a".
+    write_settings("CjkSpacing=1\nShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1 hot-reloaded", got_mixed == "測試 GPT", repr(got_mixed))
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    h_se_cjk = c.press("Return", shift=True)
+    commit_se = list(c.commits)
+    pump(0.05)
+    ok_en = toggle_mode_prop("英")
+    c.commits.clear()
+    h_a = c.press("a")
+    commit_a = list(c.commits)
+    ok_zh = toggle_mode_prop("中")
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1: hk4g4 + Shift+Return preserves Han spacing into English 'a' -> ' a'",
+          h_se_cjk is True and commit_se == ["測試"] and ok_en and ok_zh and h_a is True and commit_a == [" a"],
+          repr((h_se_cjk, commit_se, ok_en, ok_zh, h_a, commit_a)))
+
+    # 4. Layout=3 (Hanyu Pinyin): ShiftEnterCommitOnly=0 keeps preedit; ShiftEnterCommitOnly=1 commits "ni".
+    write_settings("Layout=3\nCjkSpacing=0\nShiftEnterCommitOnly=0\n")
+    t0 = time.time()
+    py0 = pinyin_ni_shift_enter()
+    while time.time() - t0 < 15 and py0 != ("ni", True, "", "ni"):
+        pump(0.35)
+        py0 = pinyin_ni_shift_enter()
+    check("Layout=3 ShiftEnterCommitOnly=0: ni + Shift+Return preserves preedit 'ni' (handled=True, no commit)",
+          py0 == ("ni", True, "", "ni"), repr(py0))
+
+    write_settings("Layout=3\nCjkSpacing=0\nShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    py1 = pinyin_ni_shift_enter()
+    while time.time() - t0 < 6 and py1 != ("ni", True, "ni", ""):
+        pump(0.25)
+        py1 = pinyin_ni_shift_enter()
+    check("Layout=3 ShiftEnterCommitOnly=1: ni + Shift+Return commits 'ni' with handled=True",
+          py1 == ("ni", True, "ni", ""), repr(py1))
+
+    # 5. PASSWORD purpose: Shift+Return passes through untouched.
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    c.commits.clear()
+    h_pw = c.press("Return", shift=True)
+    pw_commits = list(c.commits)
+    c.content(0, 0)
+    check("ShiftEnterCommitOnly=1: PASSWORD purpose passes Shift+Return through untouched",
+          h_pw is False and pw_commits == [], repr((h_pw, pw_commits)))
+
+    # 6. Restore clean defaults (Layout=0, KeyScheme=2, CjkSpacing=0, ShiftEnterCommitOnly=0).
+    write_settings("Layout=0\nKeyScheme=2\nCjkSpacing=0\nShiftEnterCommitOnly=0\n")
+    t0 = time.time()
+    rest = hk4g4_shift_enter("Return")
+    while time.time() - t0 < 15 and rest != (False, "測試", ""):
+        pump(0.35)
+        rest = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 restored via hot-reload (Layout=0, hk4g4 + Shift+Return handled=False)",
+          rest == (False, "測試", ""), repr(rest))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
 def busy_check():
     """Subprocess check: a worker whose ibus.sock.lock is busy still serves IBus normally."""
     c = Client("bopomola-e2e-busy")
@@ -1555,6 +1696,7 @@ def main():
     cjk_spacing_steps(c)
     space_and_ctrl_punct_steps(c)
     simplified_output_steps(c)
+    shift_enter_commit_only_steps(c)
     ibus_ctrl_socket_steps(c)
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.

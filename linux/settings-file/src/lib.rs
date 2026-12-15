@@ -29,6 +29,14 @@ pub const LINE_MAX: usize = 256;
 pub const FILE_NAME: &str = "settings.conf";
 /// The folder under `XDG_CONFIG_HOME`.
 pub const DIR_NAME: &str = "bopomola";
+/// Linux setting for `Shift + Enter` commit-only (docs/spec/keys-and-composition.md §7.1; default off).
+pub const VAL_SHIFT_ENTER_COMMIT_ONLY: &str = "ShiftEnterCommitOnly";
+
+/// Linux-only settings parsed from `settings.conf` alongside `shanjie_win_proto::settings::Settings`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct LinuxExtras {
+    pub shift_enter_commit_only: bool,
+}
 
 /// The Linux defaults of `KeyScheme` and `PunctLayout` (LINUX-C8): libchewing's habits, key scheme 2 with punctuation layout 2.
 /// Also what an out-of-range value falls back to. `windows/proto` clamps `KeyScheme` to 1 and refuses `PunctLayout = 2`, so
@@ -65,10 +73,10 @@ pub fn entry(line: &str) -> Option<(&str, u32)> {
     Some((name.trim(), n))
 }
 
-/// Settings from the file's text, as the file says (unknown names ignored, a repeated name takes its last value, out of range
-/// falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false)
-/// already applied. Both `bopomola-engine` and `bopomola-settings` use this directly.
-pub fn parse(text: &str) -> Settings {
+/// Settings and Linux-only extras from the file's text in one pass (unknown names ignored, a repeated name takes its last value,
+/// out of range falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle`
+/// default false, `ShiftEnterCommitOnly` default false) already applied.
+pub fn parse_all(text: &str) -> (Settings, LinuxExtras) {
     let mut vals: HashMap<&str, u32> = HashMap::new();
     for (name, n) in lines(text).filter_map(entry) {
         vals.insert(name, n);
@@ -82,7 +90,17 @@ pub fn parse(text: &str) -> Settings {
     s.punct_layout = clamp_max(VAL_PUNCT_LAYOUT, 3);
     // Linux default for `ShiftToggle` stays off (docs/spec/linux.md §4.1); missing or out-of-range falls back to false.
     s.shift_toggle = matches!(vals.get(VAL_SHIFT_TOGGLE), Some(&1));
-    s
+    let extras = LinuxExtras {
+        shift_enter_commit_only: matches!(vals.get(VAL_SHIFT_ENTER_COMMIT_ONLY), Some(&1)),
+    };
+    (s, extras)
+}
+
+/// Settings from the file's text, as the file says (unknown names ignored, a repeated name takes its last value, out of range
+/// falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false)
+/// already applied. Both `bopomola-engine` and `bopomola-settings` use this directly.
+pub fn parse(text: &str) -> Settings {
+    parse_all(text).0
 }
 
 /// The names the settings file may carry and the largest value of each (`windows/proto/src/settings.rs`, `from_lookup`,
@@ -94,6 +112,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_PUNCT_LAYOUT, 3),
     (ws::VAL_CTRL_PUNCT, 1),
     (ws::VAL_SPACE_BEHAVIOR, ws::SPACE_BEHAVIOR_MAX as u32),
+    (VAL_SHIFT_ENTER_COMMIT_ONLY, 1),
     (ws::VAL_HALF_PUNCT, 1),
     (ws::VAL_HALF_PUNCT_MASK, ws::HALF_PUNCT_ALL_MASK),
     (ws::VAL_PROFILE_MODE, 2),
@@ -308,6 +327,16 @@ mod tests {
         assert!(parse("SimplifiedOutput=1\n").simplified_output);
         assert!(!parse("SimplifiedOutput=2\n").simplified_output);
         assert!(!parse("SimplifiedOutput=99\n").simplified_output);
+        // ShiftEnterCommitOnly: default false; 0 -> false, 1 -> true, >= 2 -> false, last-wins, CRLF.
+        assert!(!parse_all("").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=2\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=7\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=1\nShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=0\nShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\r\n").1.shift_enter_commit_only);
+        assert!(parse_all("KeyScheme=1\nShiftEnterCommitOnly=1\n").0 == parse("KeyScheme=1\nShiftEnterCommitOnly=1\n"));
     }
 
     #[test]
@@ -338,6 +367,11 @@ mod tests {
                 && valid(ws::VAL_SPACE_BEHAVIOR, 2)
                 && !valid(ws::VAL_SPACE_BEHAVIOR, 3)
         );
+        assert!(
+            valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 0)
+                && valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)
+                && !valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 2)
+        );
         assert!(valid("ShiftToggle", 0) && valid("ShiftToggle", 1) && !valid("ShiftToggle", 2));
         assert!(valid(ws::VAL_CANDIDATE_FORWARD, 0) && valid(ws::VAL_CANDIDATE_FORWARD, 1) && !valid(ws::VAL_CANDIDATE_FORWARD, 2));
         assert!(valid("Layout", 3) && !valid("Layout", 4));
@@ -355,12 +389,12 @@ mod tests {
         }
         // Every name the shared parser reads is writable, and nothing else.
         let probe = |name: &str| {
-            let on = parse(&format!("{name}=0\n"));
-            let off = parse(&format!("{name}=1\n"));
-            on != off || parse("") != on
+            let on = parse_all(&format!("{name}=0\n"));
+            let off = parse_all(&format!("{name}=1\n"));
+            on != off || parse_all("") != on
         };
         for &(n, _) in RANGES {
-            assert!(probe(n), "{n} is not read by parse");
+            assert!(probe(n), "{n} is not read by parse_all");
         }
     }
 
@@ -380,6 +414,12 @@ mod tests {
         // A line over the line limit does not count, so it is kept and the name is added.
         let long = format!("KeyScheme=0{}\n", " ".repeat(LINE_MAX));
         assert_eq!(apply(&long, &[("KeyScheme", 1)]), format!("{long}KeyScheme=1\n"));
+        // ShiftEnterCommitOnly preserves hand-written comments/lines and CRLF.
+        let se = "# note\nShiftEnterCommitOnly=0\r\nKeyScheme=2\n";
+        let se_out = apply(se, &[(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)]);
+        assert_eq!(se_out, "# note\nShiftEnterCommitOnly=1\r\nKeyScheme=2\n");
+        assert!(parse_all(&se_out).1.shift_enter_commit_only);
+        assert_eq!(apply("# note\nKeyScheme=2", &[(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)]), "# note\nKeyScheme=2\nShiftEnterCommitOnly=1\n");
     }
 
     #[cfg(unix)]

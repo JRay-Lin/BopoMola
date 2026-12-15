@@ -65,8 +65,8 @@ impl Poller {
     }
 }
 
-/// One poll's work: `Some(settings)` to apply. The stamp check around the read lives here so it is tested with the poller.
-pub fn poll_once(path: &Path, poller: &mut Poller) -> Option<Settings> {
+/// One poll's work: `Some((settings, extras))` to apply. The stamp check around the read lives here so it is tested with the poller.
+pub fn poll_once(path: &Path, poller: &mut Poller) -> Option<(Settings, config::LinuxExtras)> {
     let Ok(now) = Stamp::at(path) else {
         poller.unknown();
         return None;
@@ -75,14 +75,14 @@ pub fn poll_once(path: &Path, poller: &mut Poller) -> Option<Settings> {
         Step::Nothing => None,
         Step::Defaults => {
             poller.done(None);
-            Some(config::parse(""))
+            Some(config::parse_all(""))
         }
         Step::Read(s) => match config::read_hardened(path) {
             // The descriptor's stamp differs from the two polls: the file changed in between; read again next poll.
             Ok((_, read)) if read != s => None,
             Ok((text, _)) => {
                 poller.done(Some(s));
-                Some(config::parse(&text))
+                Some(config::parse_all(&text))
             }
             // Refused (symlink, too large, not text, not ours): keep the current settings until the file changes.
             Err(config::Refused::Unreadable) if Stamp::at(path).ok().flatten() != Some(s) => None,
@@ -95,12 +95,12 @@ pub fn poll_once(path: &Path, poller: &mut Poller) -> Option<Settings> {
 }
 
 /// The watcher loop, forever: polls `path` every [`POLL`] and hands each settings snapshot to read to `apply`.
-pub fn watch(path: &Path, initial: Option<Stamp>, mut apply: impl FnMut(Settings)) -> ! {
+pub fn watch(path: &Path, initial: Option<Stamp>, mut apply: impl FnMut(Settings, config::LinuxExtras)) -> ! {
     let mut poller = Poller::new(initial);
     loop {
         std::thread::sleep(POLL);
-        if let Some(s) = poll_once(path, &mut poller) {
-            apply(s);
+        if let Some((s, extras)) = poll_once(path, &mut poller) {
+            apply(s, extras);
         }
     }
 }
@@ -164,7 +164,7 @@ impl<T> Default for WriteChannel<T> {
 }
 
 /// Wakeable settings watcher (`SEC-01`, `SEC-03`): sleeps until monotonic `next_poll` or an enqueued write request.
-/// Write wakeups run `write_fn` -> `config::read_hardened` -> `config::parse` -> `poller.done(Some(read_stamp))` -> `apply`,
+/// Write wakeups run `write_fn` -> `config::read_hardened` -> `config::parse_all` -> `poller.done(Some(read_stamp))` -> `apply`,
 /// never advancing `poller` on write/read errors and never accelerating or starving the [`POLL`] cadence for external edits.
 /// `notify` always runs after handling a write request so callers converge to the actual persisted state.
 pub fn watch_with_writes<V, M, E>(
@@ -172,7 +172,7 @@ pub fn watch_with_writes<V, M, E>(
     initial: Option<Stamp>,
     channel: WriteChannel<(V, M)>,
     mut write_fn: impl FnMut(V) -> Result<(), E>,
-    mut apply: impl FnMut(Settings),
+    mut apply: impl FnMut(Settings, config::LinuxExtras),
     mut notify: impl FnMut(M),
 ) -> ! {
     watch_with_writes_inner(path, initial, POLL, &channel, &mut write_fn, &mut apply, &mut notify);
@@ -185,7 +185,7 @@ fn watch_with_writes_inner<V, M, E>(
     poll_interval: Duration,
     channel: &WriteChannel<(V, M)>,
     write_fn: &mut impl FnMut(V) -> Result<(), E>,
-    apply: &mut impl FnMut(Settings),
+    apply: &mut impl FnMut(Settings, config::LinuxExtras),
     notify: &mut impl FnMut(M),
 ) {
     let mut poller = Poller::new(initial);
@@ -214,17 +214,17 @@ fn watch_with_writes_inner<V, M, E>(
         if let Some((desired, meta)) = req {
             if write_fn(desired).is_ok() {
                 if let Ok((text, read_stamp)) = config::read_hardened(path) {
-                    let parsed = config::parse(&text);
+                    let (parsed, extras) = config::parse_all(&text);
                     poller.done(Some(read_stamp));
-                    apply(parsed);
+                    apply(parsed, extras);
                 }
             }
             notify(meta);
         }
 
         if Instant::now() >= next_poll {
-            if let Some(s) = poll_once(path, &mut poller) {
-                apply(s);
+            if let Some((s, extras)) = poll_once(path, &mut poller) {
+                apply(s, extras);
             }
             next_poll = Instant::now() + poll_interval;
         }
@@ -294,7 +294,7 @@ mod tests {
         }
         std::fs::remove_file(&f).unwrap();
         assert!(poll_once(&f, &mut p).is_none(), "NotFound: first poll");
-        assert_eq!(poll_once(&f, &mut p).map(|s| s.key_scheme), Some(crate::config::parse("").key_scheme), "NotFound twice: defaults");
+        assert_eq!(poll_once(&f, &mut p).map(|(s, _)| s.key_scheme), Some(crate::config::parse("").key_scheme), "NotFound twice: defaults");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -308,7 +308,7 @@ mod tests {
         assert!(poll_once(&f, &mut p).is_none());
         std::fs::write(&f, "KeyScheme=1\n").unwrap();
         assert!(poll_once(&f, &mut p).is_none(), "first poll after the change");
-        assert_eq!(poll_once(&f, &mut p).map(|s| s.key_scheme), Some(1));
+        assert_eq!(poll_once(&f, &mut p).map(|(s, _)| s.key_scheme), Some(1));
         assert!(poll_once(&f, &mut p).is_none(), "unchanged");
         // Refused content keeps the current settings (no snapshot), and is not re-read every poll.
         std::fs::write(&f, b"KeyScheme=0\n\0").unwrap();
@@ -318,7 +318,29 @@ mod tests {
         // Gone: defaults after two polls.
         std::fs::remove_file(&f).unwrap();
         assert!(poll_once(&f, &mut p).is_none());
-        assert_eq!(poll_once(&f, &mut p).map(|s| s.key_scheme), Some(crate::config::parse("").key_scheme));
+        assert_eq!(poll_once(&f, &mut p).map(|(s, _)| s.key_scheme), Some(crate::config::parse("").key_scheme));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn poll_once_delivers_shift_enter_only_change_and_not_found_reset() {
+        let d = tmp_dir("shift-enter-only");
+        let f = d.join("settings.conf");
+        let mut p = Poller::new(None);
+        let default_settings = crate::config::parse("");
+        // Write only ShiftEnterCommitOnly=1 (leaving all `Settings` fields equal to defaults).
+        std::fs::write(&f, "ShiftEnterCommitOnly=1\n").unwrap();
+        assert!(poll_once(&f, &mut p).is_none(), "first poll debounced");
+        let got = poll_once(&f, &mut p).expect("second poll delivers snapshot");
+        assert!(got.0 == default_settings);
+        assert_eq!(got.1, config::LinuxExtras { shift_enter_commit_only: true });
+        assert!(poll_once(&f, &mut p).is_none(), "unchanged");
+        // Remove file: two NotFound polls reset ShiftEnterCommitOnly to false.
+        std::fs::remove_file(&f).unwrap();
+        assert!(poll_once(&f, &mut p).is_none(), "first NotFound debounced");
+        let reset = poll_once(&f, &mut p).expect("second NotFound delivers defaults");
+        assert!(reset.0 == default_settings);
+        assert_eq!(reset.1, config::LinuxExtras { shift_enter_commit_only: false });
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -366,7 +388,7 @@ mod tests {
                     }
                     std::fs::write(&f_w, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())
                 },
-                &mut |s| applied_w.lock().unwrap().push(s.simplified_output),
+                &mut |s, _| applied_w.lock().unwrap().push(s.simplified_output),
                 &mut |meta| {
                     notified_w.lock().unwrap().push(meta);
                     let _ = done_tx.send(meta);
@@ -423,7 +445,7 @@ mod tests {
                     std::fs::write(&tmp, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())?;
                     std::fs::rename(&tmp, &f_w).map_err(|_| ())
                 },
-                &mut |s| {
+                &mut |s, _| {
                     applied_w.lock().unwrap().push((s.simplified_output, s.key_scheme, s.punct_layout, s.shift_toggle));
                     if s.key_scheme == 1 {
                         let _ = ext_tx.send(());
@@ -477,7 +499,7 @@ mod tests {
                 Duration::from_secs(60),
                 &ch_w,
                 &mut |_val: bool| -> Result<(), ()> { Err(()) },
-                &mut |s| applied_w.lock().unwrap().push(s.key_scheme),
+                &mut |s, _| applied_w.lock().unwrap().push(s.key_scheme),
                 &mut |meta| {
                     let _ = notified_tx.send(meta);
                 },
@@ -519,7 +541,7 @@ mod tests {
                 Duration::from_millis(40),
                 &ch_w,
                 &mut |_val: bool| -> Result<(), ()> { Err(()) },
-                &mut |s| {
+                &mut |s, _| {
                     applied_w.lock().unwrap().push(s.simplified_output);
                     if s.simplified_output {
                         let _ = ext_tx.send(());

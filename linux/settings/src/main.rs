@@ -19,6 +19,7 @@ use bopomola_settings_file as sf;
 use gtk::{gio, glib};
 use shanjie_win_proto::settings::{self as ws, Settings};
 use std::cell::{Cell, RefCell};
+use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -64,6 +65,18 @@ const SPACE_BEHAVIOR_LABELS: &[&str] = &["選字（原有規則）", "句尾送�
 const SPACE_BEHAVIOR_NOTE: &str = "「句尾送出並加空格」在句尾把整句送出再加空格，句中則插入空格；「插入空格」留在組字區可再編輯（兩者皆改用 ↓ 選字，注音一聲與候選窗照舊）。";
 /// Subtitle when `SpaceBehavior` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
 const SPACE_BEHAVIOR_DISABLED_LAYOUT: &str = "雙拼與漢語拼音以空白鍵選字，不使用此設定";
+/// Note for `ShiftEnterCommitOnly` on Zhuyin & Shuangpin layouts (macos/Sources/Shanjie/SettingsWindow.swift:489).
+const SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT: &str = "關閉時，確認組字後，App 仍可能換行。開啟後，善解會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。";
+/// Note for `ShiftEnterCommitOnly` on Hanyu Pinyin layout (macos/Sources/Shanjie/SettingsWindow.swift:488).
+const SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN: &str = "關閉時，按下會保留組字。開啟後，會把已選字和還沒轉換的拼音字母輸入到 App。組字區空白時，按鍵照常交給 App。";
+
+fn shift_enter_commit_only_note(layout: u8) -> &'static str {
+    if layout == 3 {
+        SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN
+    } else {
+        SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT
+    }
+}
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
 /// LINUX-C9a2). The test below keeps the three equal.
 #[cfg(test)]
@@ -129,9 +142,26 @@ fn esc(s: &str) -> String {
     glib::markup_escape_text(s).to_string()
 }
 
+struct LoadedSettings {
+    base: Settings,
+    extras: sf::LinuxExtras,
+}
+
+impl Deref for LoadedSettings {
+    type Target = Settings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
 /// What the file says now (the engine's reader); the Linux defaults when there is no file or it is refused.
-fn current() -> Settings {
-    sf::path().and_then(|p| sf::read_hardened(&p).ok()).map(|(t, _)| sf::parse(&t)).unwrap_or_else(|| sf::parse(""))
+fn current() -> LoadedSettings {
+    let (base, extras) = sf::path()
+        .and_then(|p| sf::read_hardened(&p).ok())
+        .map(|(t, _)| sf::parse_all(&t))
+        .unwrap_or_else(|| sf::parse_all(""));
+    LoadedSettings { base, extras }
 }
 
 fn with_bit(mask: u32, bit: u32, on: bool) -> u32 {
@@ -273,7 +303,7 @@ fn run_import(path: &Path) -> ImportOutcome {
     }
 }
 
-type Refresh = Box<dyn Fn(&Settings)>;
+type Refresh = Box<dyn Fn(&LoadedSettings)>;
 
 struct Ctx {
     win: adw::PreferencesWindow,
@@ -342,7 +372,7 @@ impl Ctx {
         self.syncing.set(false);
     }
 
-    fn on_refresh(&self, f: impl Fn(&Settings) + 'static) {
+    fn on_refresh(&self, f: impl Fn(&LoadedSettings) + 'static) {
         self.refresh.borrow_mut().push(Box::new(f));
     }
 
@@ -352,7 +382,7 @@ impl Ctx {
         row
     }
 
-    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&Settings) -> bool) -> adw::ActionRow {
+    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&LoadedSettings) -> bool) -> adw::ActionRow {
         let row = Self::row(title);
         let sw = gtk::Switch::new();
         sw.set_valign(gtk::Align::Center);
@@ -366,7 +396,7 @@ impl Ctx {
     }
 
     /// A choice whose item index is the stored value.
-    fn combo(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, items: &[&str], name: &'static str, get: fn(&Settings) -> u8) -> adw::ComboRow {
+    fn combo(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, items: &[&str], name: &'static str, get: fn(&LoadedSettings) -> u8) -> adw::ComboRow {
         let row = adw::ComboRow::new();
         row.set_title(&esc(title));
         row.set_model(Some(&gtk::StringList::new(items)));
@@ -384,7 +414,7 @@ impl Ctx {
     }
 
     /// One bit of a mask setting; the mask is re-read from the file at the click, so only this bit changes.
-    fn bit(self: &Rc<Self>, title: &str, name: &'static str, bit: u32, get: fn(&Settings) -> u32) -> adw::ActionRow {
+    fn bit(self: &Rc<Self>, title: &str, name: &'static str, bit: u32, get: fn(&LoadedSettings) -> u32) -> adw::ActionRow {
         let row = Self::row(title);
         let cb = gtk::CheckButton::new();
         cb.set_valign(gtk::Align::Center);
@@ -401,8 +431,8 @@ impl Ctx {
     }
 }
 
-/// The second level (ⓘ): a flat button opening a popover with the note.
-fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
+/// The second level (ⓘ): a flat button opening a popover with the note, returning its label for dynamic text updates.
+fn info_label(row: &impl IsA<adw::ActionRow>, note: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(note));
     label.set_wrap(true);
     label.set_max_width_chars(40);
@@ -420,6 +450,12 @@ fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
     // ponytail: a tooltip only (gtk4-rs gates `update_property` behind v4_10); what a screen reader announces is unverified.
     b.set_tooltip_text(Some("說明"));
     row.add_suffix(&b);
+    label
+}
+
+/// The second level (ⓘ): a flat button opening a popover with a fixed note.
+fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
+    let _ = info_label(row, note);
 }
 
 fn page(win: &adw::PreferencesWindow, title: &str, icon: &str) -> adw::PreferencesPage {
@@ -686,6 +722,29 @@ fn build(app: &adw::Application) {
             }
         });
     }
+    let shift_enter_row = cx.switch(
+        &g,
+        "Shift + Enter 只確認組字",
+        sf::VAL_SHIFT_ENTER_COMMIT_ONLY,
+        |s| s.extras.shift_enter_commit_only,
+    );
+    let shift_enter_note_label = info_label(&shift_enter_row, SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT);
+    {
+        let lbl = shift_enter_note_label.clone();
+        cx.on_refresh(move |s| lbl.set_text(shift_enter_commit_only_note(s.layout)));
+    }
+    {
+        let me = cx.clone();
+        let lbl = shift_enter_note_label.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(r) {
+                lbl.set_text(shift_enter_commit_only_note(ly));
+            }
+        });
+    }
     let r = cx.switch(&g, "部分符號使用半形", ws::VAL_HALF_PUNCT, |s| s.half_punct);
     info(&r, "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可按 ↓ 選取。");
     let exp = adw::ExpanderRow::new();
@@ -917,6 +976,7 @@ mod tests {
             (ws::VAL_PUNCT_LAYOUT, PUNCT_LAYOUT_LABELS.len() as u32),
             (ws::VAL_CTRL_PUNCT, 2),
             (ws::VAL_SPACE_BEHAVIOR, u32::from(ws::SPACE_BEHAVIOR_MAX) + 1),
+            (sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2),
             (ws::VAL_PROFILE_MODE, 3),
             (ws::VAL_SHIFT_SIDE, 3),
             (ws::VAL_RERANK_LEVEL, 3),
@@ -937,6 +997,10 @@ mod tests {
         assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
         assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
         assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
+        assert!(sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 0) && sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 1) && !sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2));
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT.is_empty());
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN.is_empty());
+        assert_ne!(SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT, SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN);
         assert_eq!(SPACE_BEHAVIOR_LABELS.len(), usize::from(ws::SPACE_BEHAVIOR_MAX) + 1);
         assert_eq!(SPACE_BEHAVIOR_LABELS, &["選字（原有規則）", "句尾送出並加空格", "插入空格"]);
         assert!(sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
@@ -1012,6 +1076,9 @@ mod tests {
         assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
         assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
         assert_ne!(SPACE_BEHAVIOR_NOTE, SPACE_BEHAVIOR_DISABLED_LAYOUT);
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT.is_empty());
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN.is_empty());
+        assert_ne!(SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT, SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN);
 
         for ks in 0u8..=u8::MAX {
             let expected = if ks == 1 { (false, Some(CTRL_PUNCT_DISABLED_MS)) } else { (true, None) };
@@ -1020,6 +1087,10 @@ mod tests {
         for ly in 0u8..=u8::MAX {
             let expected = if ly >= 2 { (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT)) } else { (true, None) };
             assert_eq!(space_behavior_state(ly), expected, "ly={ly}");
+        }
+        for ly in 0u8..=u8::MAX {
+            let expected = if ly == 3 { SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN } else { SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT };
+            assert_eq!(shift_enter_commit_only_note(ly), expected, "ly={ly}");
         }
     }
 

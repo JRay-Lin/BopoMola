@@ -32,14 +32,14 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
     PROTO = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
-T_GET_DIAG, T_CLEAR_LEARNING, T_MENU_ACTION, T_SET_APP = 9, 10, 12, 13
+T_GET_DIAG, T_CLEAR_LEARNING, T_PAGE, T_MENU_ACTION, T_SET_APP = 9, 10, 11, 12, 13
 T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x8A
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
                   "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-6347"))
 KIND_CHAR, KIND_SPACE, KIND_ENTER, KIND_ESC, KIND_LEFT, KIND_DOWN = 1, 2, 3, 6, 7, 10
-MOD_SHIFT = 1
+MOD_SHIFT, MOD_CONTROL, MOD_CAPS = 1, 2, 16
 
 failures = 0
 started = []  # engine PIDs this test learned through SO_PEERCRED
@@ -265,6 +265,11 @@ class Typist:
         ty, body = self.call(frame(T_PICK, self.seq, struct.pack("<QIB", self.ctx, index, 1 if learn else 0)))
         return self._out(ty, body)
 
+    def page(self, delta):
+        self.seq += 1
+        ty, body = self.call(frame(T_PAGE, self.seq, struct.pack("<Qb", self.ctx, delta)))
+        return self._out(ty, body)
+
     def set_ascii(self, on, learn):
         self.seq += 1
         ty, body = self.call(frame(T_SET_ASCII, self.seq, struct.pack("<QBB", self.ctx, 1 if on else 0, 1 if learn else 0)))
@@ -434,6 +439,7 @@ def main():
         full_width_isolation(e)
         parity_w2_checks()
         candidate_forward_checks()
+        shift_enter_commit_only_checks()
 
         other_uid(data)
         sandbox(e)
@@ -863,6 +869,156 @@ def candidate_forward_checks():
             t.s.close()
     finally:
         cf.stop()
+
+
+def shift_enter_commit_only_checks():
+    """LINUX-PARITY-5: real-engine --socket E2E for ShiftEnterCommitOnly across Zhuyin (KeyScheme=2/1),
+    modifiers, empty passthrough, multi-context SEC-01 & rc==2 SEC-02 soundness, Hanyu Pinyin (Layout=3), and restore."""
+    def clear_comp(t):
+        for _ in range(3):
+            o = t.key(KIND_ESC, 0, learn=False)
+            if o is not None and o[2] == "" and not o[4]:
+                break
+
+    def hk4g4_shift_enter(t):
+        clear_comp(t)
+        t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+        o = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+        if o is None or o[2] != "":
+            clear_comp(t)
+        return o
+
+    def pinyin_ni_shift_enter(t):
+        clear_comp(t)
+        t.type([(KIND_CHAR, ord("n")), (KIND_CHAR, ord("i"))], learn=False)
+        o = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+        if o is None or o[2] != "":
+            clear_comp(t)
+        return o
+
+    def reload_conf(t, conf_path, content, extra_pred=None):
+        gen_before = t.get_config()[0]
+        write_atomic(conf_path, content)
+        return wait_until(
+            lambda: (lambda c: (c is not None and c[0] > gen_before and (extra_pred is None or extra_pred(c)), c))(t.get_config()),
+            limit=15.0,
+        )
+
+    d_se = os.path.join(TMP, "data-se")
+    os.makedirs(d_se)
+    se = Engine("se", d_se, settings="")
+    try:
+        s = se.wait_ready()
+        if not s:
+            check("se engine becomes ready within 90 s", False)
+            return
+        t = Typist(s, ctx=1, seq=10)
+        t2 = Typist(s, ctx=2, seq=50000)
+        conf_path = os.path.join(se.config, "bopomola", "settings.conf")
+        try:
+            # 1. Default (ShiftEnterCommitOnly=0, Layout=0): hk4g4 + Shift+Enter -> handled=False, commit="測試".
+            o0 = hk4g4_shift_enter(t)
+            check("ShiftEnterCommitOnly=0 default: hk4g4 + Shift+Enter commits 測試 with handled=False",
+                  o0 is not None and o0[0] == 0 and o0[1] == "測試" and o0[2] == "", repr(o0))
+
+            # 2. Hot-reload ONLY ShiftEnterCommitOnly=1 (no Settings field changed).
+            write_atomic(conf_path, "ShiftEnterCommitOnly=1\n")
+            ok_on, o1 = wait_until(
+                lambda: (lambda o: (o is not None and o[0] == 1 and o[1] == "測試" and o[2] == "", o))(hk4g4_shift_enter(t)),
+                limit=10.0,
+            )
+            check("ShiftEnterCommitOnly=1 hot-reload (only setting changed): hk4g4 + Shift+Enter commits 測試 with handled=True",
+                  ok_on, repr(o1))
+
+            # 3. Empty composition Shift+Enter passes through untouched.
+            o_empty = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            check("ShiftEnterCommitOnly=1: empty composition Shift+Enter passes through (handled=False)",
+                  o_empty is not None and o_empty[0] == 0 and o_empty[1] == "" and o_empty[2] == "", repr(o_empty))
+
+            # 4. Candidate window open under KeyScheme=2: Shift+Enter picks without corrupting behavior.
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_down = t.key(KIND_DOWN, 0, learn=False)
+            o_cand_se = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 KeyScheme=2: candidate window Shift+Enter picks cleanly (no commit, window closes)",
+                  o_down is not None and o_down[3] >= 0 and bool(o_down[4])
+                  and o_cand_se is not None and o_cand_se[0] == 1 and o_cand_se[1] == ""
+                  and o_cand_se[2] != "" and o_cand_se[3] < 0,
+                  repr((o_down, o_cand_se)))
+
+            # 5. CapsLock+Shift+Enter and Ctrl+Shift+Enter are not hijacked.
+            for mod_name, mod_bits in [("CapsLock+Shift+Enter", MOD_SHIFT | MOD_CAPS), ("Ctrl+Shift+Enter", MOD_SHIFT | MOD_CONTROL)]:
+                clear_comp(t)
+                t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+                o_mod = t.key(KIND_ENTER, 0, learn=False, mods=mod_bits)
+                clear_comp(t)
+                check(f"ShiftEnterCommitOnly=1: {mod_name} is not hijacked (handled=False, preedit intact)",
+                      o_mod is not None and o_mod[0] == 0 and o_mod[1] == "" and o_mod[2] == "測試", repr(o_mod))
+
+            # 6. Multi-context (SEC-01) and owner rc==2 Pick (SEC-02) preserve composing_ctx=Some(1).
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_other_pick = t2.pick(0, learn=False)
+            o_other_page = t2.page(1)
+            o_other_ascii = t2.set_ascii(True, learn=False)
+            # First out-of-range Pick may catch up owed prediction; second is guaranteed rc==2 (core_error, preedit=[]).
+            _ = t.pick(999, learn=False)
+            o_rc2 = t.pick(999, learn=False)
+            o_after_sec = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 SEC-01/SEC-02: non-owner Pick/Page/SetAscii and owner rc==2 Pick preserve composing_ctx",
+                  o_other_pick is not None and o_other_pick[2] == ""
+                  and o_other_page is not None and o_other_page[2] == ""
+                  and o_other_ascii is not None and o_other_ascii[2] == ""
+                  and o_rc2 is not None and o_rc2[0] == 0 and o_rc2[2] == ""
+                  and o_after_sec is not None and o_after_sec[0] == 1 and o_after_sec[1] == "測試" and o_after_sec[2] == "",
+                  repr((o_other_pick, o_other_page, o_other_ascii, o_rc2, o_after_sec)))
+
+            # 7. Candidate window open under KeyScheme=1 (K23): closes candidate window without picking (preedit preserved).
+            ok_ks1, cfg_ks1 = reload_conf(t, conf_path, "KeyScheme=1\nShiftEnterCommitOnly=1\n")
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_down_ms = t.key(KIND_DOWN, 0, learn=False)
+            o_k23 = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 KeyScheme=1 (K23): candidate window Shift+Enter closes window without picking",
+                  ok_ks1 and o_down_ms is not None and o_down_ms[3] >= 0
+                  and o_k23 is not None and o_k23[0] == 1 and o_k23[1] == "" and o_k23[2] == "測試" and o_k23[3] < 0,
+                  repr((cfg_ks1, o_down_ms, o_k23)))
+
+            # 8. Layout=3 (Hanyu Pinyin): ShiftEnterCommitOnly=0 preserves preedit; ShiftEnterCommitOnly=1 commits "ni".
+            ok_py0, cfg_py0 = reload_conf(t, conf_path, "Layout=3\nKeyScheme=2\nShiftEnterCommitOnly=0\n", extra_pred=lambda c: c[1] == 3)
+            clear_comp(t)
+            t.type([(KIND_CHAR, ord("n")), (KIND_CHAR, ord("i"))], learn=False)
+            o_py0 = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("Layout=3 ShiftEnterCommitOnly=0: ni + Shift+Enter keeps preedit intact (handled=True, commit='')",
+                  ok_py0 and o_py0 is not None and o_py0[0] == 1 and o_py0[1] == "" and o_py0[2] != "",
+                  repr((cfg_py0, o_py0)))
+
+            write_atomic(conf_path, "Layout=3\nKeyScheme=2\nShiftEnterCommitOnly=1\n")
+            ok_py1, o_py1 = wait_until(
+                lambda: (lambda o: (o is not None and o[0] == 1 and o[1] == "ni" and o[2] == "", o))(pinyin_ni_shift_enter(t)),
+                limit=10.0,
+            )
+            check("Layout=3 ShiftEnterCommitOnly=1: ni + Shift+Enter commits 'ni' with handled=True",
+                  ok_py1, repr(o_py1))
+            o_py_empty = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            check("Layout=3 ShiftEnterCommitOnly=1: empty Shift+Enter passes through (handled=False)",
+                  o_py_empty is not None and o_py_empty[0] == 0 and o_py_empty[1] == "" and o_py_empty[2] == "",
+                  repr(o_py_empty))
+
+            # 9. Restore Layout=0, KeyScheme=2, ShiftEnterCommitOnly=0.
+            ok_rest, cfg_rest = reload_conf(t, conf_path, "Layout=0\nKeyScheme=2\nShiftEnterCommitOnly=0\n", extra_pred=lambda c: c[1] == 0)
+            o_rest = hk4g4_shift_enter(t)
+            check("Restore Layout=0 KeyScheme=2 ShiftEnterCommitOnly=0: hk4g4 + Shift+Enter returns handled=False",
+                  ok_rest and o_rest is not None and o_rest[0] == 0 and o_rest[1] == "測試" and o_rest[2] == "",
+                  repr((cfg_rest, o_rest)))
+        finally:
+            t.s.close()
+    finally:
+        se.stop()
 
 
 def other_uid(data):
