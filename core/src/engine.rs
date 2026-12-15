@@ -582,8 +582,8 @@ impl PredJob {
         self.run_hooked(&mut |_| {})
     }
 
-    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` before the small model may score the i-th start (in
-    /// `score_hits`, before its checks), so a test can plan a rerank job or a newer row between two starts.
+    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` for every start the small model may score (in `score_hits`,
+    /// in order, before its one check), so a test can count the starts or plan a rerank job or a newer row before the call.
     #[doc(hidden)]
     pub fn run_hooked(&self, before_start: &mut dyn FnMut(usize)) -> PredResult {
         let idx = self.st.capped.predict_index(&self.st.lm);
@@ -617,12 +617,12 @@ impl PredJob {
         PredResult { generation: self.generation, plan: self.plan.clone(), hits, model, #[cfg(feature = "pred-probe")] nanos }
     }
 
-    /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, through the
-    /// rerank jobs' shared-prefix path (`TinyLm::ll_pred`, keyed with `key_for_len` for the start's longest word) on this thread in the row's own
-    /// scratch. A start offers
+    /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, all starts in
+    /// one call of the rerank jobs' shared-prefix path (`TinyLm::ll_pred_starts`, each start keyed with `key_for_pred` for its longest word) in the
+    /// row's own scratch. A start offers
     /// at most `PREDICT_MAX` words: its query's first ones (the abbreviation's cuts merged first, as step 3 merges them), without the text it shows.
-    /// Checked before every start: once the engine has planned a newer row (the result would be dropped anyway) the rest is skipped, so typing fast
-    /// spends no inference on stale rows.
+    /// Checked once before the call: once the engine has planned a newer row (the result would be dropped anyway), or a rerank job is pending, the
+    /// model is not run, so typing fast spends no inference on stale rows.
     fn score_hits(&self, hits: &[Vec<PHit>], before_start: &mut dyn FnMut(usize)) -> Option<HashMap<(usize, String), f64>> {
         let tl = self.plan.model.as_ref()?;
         let mut by_start: Vec<(usize, &str, Vec<&str>)> = Vec::new();
@@ -676,26 +676,31 @@ impl PredJob {
         } else {
             None
         };
-        let mut out = HashMap::new();
-        let starts = by_start.into_iter().filter_map(|(st, before, words)| {
-            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
-            let words: Vec<&str> = match &keep {
-                Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
-                None => words,
-            };
-            (!words.is_empty()).then_some((st, before, words, n))
-        });
-        for (i, (st, before, words, n)) in starts.enumerate() {
+        let starts: Vec<(usize, Vec<&str>, String)> = by_start
+            .into_iter()
+            .filter_map(|(st, before, words)| {
+                let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+                let words: Vec<&str> = match &keep {
+                    Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
+                    None => words,
+                };
+                (!words.is_empty()).then(|| (st, words, tl.key_for_pred(before, n)))
+            })
+            .collect();
+        for i in 0..starts.len() {
             before_start(i);
-            // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
-            if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
-                return None;
-            }
-            let key = tl.key_for_len(before, n);
-            // On this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
-            let ll = crate::tinylm::rowpool::scope(None, || tl.ll_pred(&words, &key))?.ok()?;
-            for (w, v) in words.into_iter().zip(ll) {
-                out.insert((st, w.to_string()), v / w.chars().count().max(1) as f64);
+        }
+        // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
+        if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
+            return None;
+        }
+        // Every start in one call, on this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
+        let calls: Vec<(&[&str], &str)> = starts.iter().map(|(_, w, k)| (w.as_slice(), k.as_str())).collect();
+        let lls = crate::tinylm::rowpool::scope(None, || tl.ll_pred_starts(&calls))?.ok()?;
+        let mut out = HashMap::new();
+        for ((st, words, _), ll) in starts.iter().zip(lls) {
+            for (w, v) in words.iter().zip(ll) {
+                out.insert((*st, w.to_string()), v / w.chars().count().max(1) as f64);
             }
         }
         Some(out)
