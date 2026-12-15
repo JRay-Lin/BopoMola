@@ -1821,6 +1821,10 @@ jobs:
       - name: Windows signing workflow security checks (Python)
         run: python3 -m unittest tools/test_sign_windows_workflow.py
 
+      # LINUX-C9b: offline static/YAML security regression checks, build.sh host-env guards, GPG key policy, and R2 mock-S3 self-test.
+      - name: Linux release repository security checks (Python)
+        run: python3 -m unittest tools/test_linux_release_workflow.py
+
       # docs/spec/lexicon-and-packs.md §13: the offline anime meme quotes pack builder (8-pack dedup, control/bidi hygiene,
       # type (c) lexicon rule, byte determinism, and shipped acgmeme-add.tsv/acgmeme.json integrity).
       - name: Anime meme quotes pack builder (Python)
