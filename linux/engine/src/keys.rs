@@ -155,6 +155,42 @@ pub fn shift_enter_apply(o: &mut shanjie_win_proto::Out, commit_only: bool) {
     }
 }
 
+/// `Ctrl+Alt+G` Simplified Chinese toggle hotkey (docs/spec/linux.md §3, §4.1):
+/// exact Control + Alt (`Mod1`) on `'g'`/`'G'` (`0x0067`/`0x0047`), ignoring CapsLock (`IBUS_LOCK_MASK`),
+/// rejecting releases and Shift/AltGr/Super/Mod4/Hyper/Meta.
+pub fn is_simplified_hotkey(keyval: u32, state: u32) -> bool {
+    if state & IBUS_RELEASE_MASK != 0 {
+        return false;
+    }
+    let relevant = IBUS_SHIFT_MASK
+        | IBUS_CONTROL_MASK
+        | IBUS_MOD1_MASK
+        | IBUS_MOD4_MASK
+        | IBUS_MOD5_MASK
+        | IBUS_SUPER_MASK
+        | IBUS_HYPER_MASK
+        | IBUS_META_MASK;
+    (state & relevant) == (IBUS_CONTROL_MASK | IBUS_MOD1_MASK)
+        && matches!(keyval, 0x0067 | 0x0047)
+}
+
+/// Keysyms whose release clears the `Ctrl+Alt+G` key-repeat suppression latch
+/// (`g`, `G`, `Control_L/R`, `Alt_L/R`, `Meta_L/R`; `SEC-05`).
+pub fn is_simplified_hotkey_release_key(keyval: u32) -> bool {
+    matches!(
+        keyval,
+        0x0067 | 0x0047 | 0xffe3 | 0xffe4 | 0xffe7 | 0xffe8 | 0xffe9 | 0xffea
+    )
+}
+
+/// Pure `Control_L/R` or `Alt_L/R` modifier-key keysyms whose standalone key-down does not
+/// move the caret or insert text, so `CjkSpacing` `last_char_kind` survives the physical
+/// `Control_L -> Alt_L -> g` sequence (`SEC-05`; any subsequent non-hotkey `Ctrl+key`/`Alt+key`
+/// still resets `last_char_kind = Unknown`).
+pub fn is_ctrl_or_alt_keysym(keyval: u32) -> bool {
+    matches!(keyval, 0xffe3 | 0xffe4 | 0xffe9 | 0xffea)
+}
+
 /// Updates `--socket` per-connection active composing context (`SEC-01`, `SEC-02`):
 /// - `clear_other = true` (`ClientMsg::Key`): `ctx` is always the engine's sole owner on return, so empty preedit clears any owner.
 /// - `clear_other = false` (`Pick`/`Page`/`SetAscii`/`Poll`): non-owner calls (`*composing_ctx != Some(ctx)`) return
@@ -486,5 +522,59 @@ mod tests {
         o.took_over = false;
         update_composing_ctx(&mut active, 1, &o, false, false);
         assert_eq!(active, None);
+    }
+
+    #[test]
+    fn simplified_hotkey_matching_release_and_modifier_helpers() {
+        let ca = IBUS_CONTROL_MASK | IBUS_MOD1_MASK;
+        // Exact Ctrl+Alt+g / Ctrl+Alt+G (including with CapsLock or NumLock/Mod2).
+        assert!(is_simplified_hotkey(0x0067, ca));
+        assert!(is_simplified_hotkey(0x0047, ca));
+        assert!(is_simplified_hotkey(0x0067, ca | IBUS_LOCK_MASK));
+        assert!(is_simplified_hotkey(0x0047, ca | IBUS_LOCK_MASK));
+        assert!(is_simplified_hotkey(0x0067, ca | (1 << 4))); // Mod2/NumLock ignored
+
+        // Releases rejected.
+        assert!(!is_simplified_hotkey(0x0067, ca | IBUS_RELEASE_MASK));
+        assert!(!is_simplified_hotkey(0x0047, ca | IBUS_RELEASE_MASK));
+
+        // Missing Ctrl or Alt rejected.
+        assert!(!is_simplified_hotkey(0x0067, 0));
+        assert!(!is_simplified_hotkey(0x0067, IBUS_CONTROL_MASK));
+        assert!(!is_simplified_hotkey(0x0067, IBUS_MOD1_MASK));
+
+        // Extra forbidden modifiers rejected.
+        for extra in [
+            IBUS_SHIFT_MASK,
+            IBUS_MOD4_MASK,
+            IBUS_MOD5_MASK,
+            IBUS_SUPER_MASK,
+            IBUS_HYPER_MASK,
+            IBUS_META_MASK,
+        ] {
+            assert!(!is_simplified_hotkey(0x0067, ca | extra), "extra={extra:#x}");
+            assert!(!is_simplified_hotkey(0x0047, ca | extra), "extra={extra:#x}");
+        }
+
+        // Other keysyms rejected.
+        for sym in [u32::from('f'), u32::from('h'), u32::from('s'), 0x0020, 0xff0d, 0xffe3, 0xffe9] {
+            assert!(!is_simplified_hotkey(sym, ca), "sym={sym:#x}");
+        }
+
+        // Release keys covering g, G, Control_L/R, Alt_L/R, Meta_L/R.
+        for sym in [0x0067, 0x0047, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0xffe9, 0xffea] {
+            assert!(is_simplified_hotkey_release_key(sym), "release sym={sym:#x}");
+        }
+        for sym in [u32::from('a'), 0xffe1, 0xffe2, 0xffeb, 0xff0d] {
+            assert!(!is_simplified_hotkey_release_key(sym), "non-release sym={sym:#x}");
+        }
+
+        // Bare Control_L/R and Alt_L/R keysyms only.
+        for sym in [0xffe3, 0xffe4, 0xffe9, 0xffea] {
+            assert!(is_ctrl_or_alt_keysym(sym), "ctrl/alt sym={sym:#x}");
+        }
+        for sym in [0xffe1, 0xffe2, 0xffe7, 0xffe8, 0xffeb, 0x0067] {
+            assert!(!is_ctrl_or_alt_keysym(sym), "non ctrl/alt sym={sym:#x}");
+        }
     }
 }

@@ -105,29 +105,31 @@ pub fn watch(path: &Path, initial: Option<Stamp>, mut apply: impl FnMut(Settings
     }
 }
 
-struct WriteSlot<T> {
-    pending: Option<T>,
+struct WriteSlot<V, M> {
+    pending: Option<(V, M)>,
+    in_flight: Option<V>,
     #[cfg(test)]
     closed: bool,
 }
 
 /// Non-blocking latest-value coalescing channel from D-Bus handlers to the settings reloader thread (`SEC-01`).
-pub struct WriteChannel<T> {
-    inner: Arc<(Mutex<WriteSlot<T>>, Condvar)>,
+pub struct WriteChannel<V, M> {
+    inner: Arc<(Mutex<WriteSlot<V, M>>, Condvar)>,
 }
 
-impl<T> Clone for WriteChannel<T> {
+impl<V, M> Clone for WriteChannel<V, M> {
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
 }
 
-impl<T> WriteChannel<T> {
+impl<V, M> WriteChannel<V, M> {
     pub fn new() -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(WriteSlot {
                     pending: None,
+                    in_flight: None,
                     #[cfg(test)]
                     closed: false,
                 }),
@@ -137,7 +139,7 @@ impl<T> WriteChannel<T> {
     }
 
     /// Enqueues the latest request without blocking on disk I/O (O(1) latest-value coalescing) and wakes the reloader.
-    pub fn enqueue(&self, req: T) {
+    pub fn enqueue(&self, req: (V, M)) {
         let (lock, cv) = &*self.inner;
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +159,24 @@ impl<T> WriteChannel<T> {
     }
 }
 
-impl<T> Default for WriteChannel<T> {
+impl<M> WriteChannel<bool, M> {
+    /// Atomically computes the next toggled boolean target against any queued `pending` or active `in_flight` write
+    /// (falling back to `live()` only when idle) so rapid hotkey double-toggles never drop or snap back (`SEC-01`).
+    pub fn enqueue_toggle(&self, live: impl FnOnce() -> bool, meta: M) -> bool {
+        let (lock, cv) = &*self.inner;
+        let next = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let base = g.pending.as_ref().map(|(v, _)| *v).or(g.in_flight).unwrap_or_else(live);
+            let next = !base;
+            g.pending = Some((next, meta));
+            next
+        };
+        cv.notify_one();
+        next
+    }
+}
+
+impl<V, M> Default for WriteChannel<V, M> {
     fn default() -> Self {
         Self::new()
     }
@@ -167,10 +186,10 @@ impl<T> Default for WriteChannel<T> {
 /// Write wakeups run `write_fn` -> `config::read_hardened` -> `config::parse_all` -> `poller.done(Some(read_stamp))` -> `apply`,
 /// never advancing `poller` on write/read errors and never accelerating or starving the [`POLL`] cadence for external edits.
 /// `notify` always runs after handling a write request so callers converge to the actual persisted state.
-pub fn watch_with_writes<V, M, E>(
+pub fn watch_with_writes<V: Copy, M, E>(
     path: &Path,
     initial: Option<Stamp>,
-    channel: WriteChannel<(V, M)>,
+    channel: WriteChannel<V, M>,
     mut write_fn: impl FnMut(V) -> Result<(), E>,
     mut apply: impl FnMut(Settings, config::LinuxExtras),
     mut notify: impl FnMut(M),
@@ -179,11 +198,11 @@ pub fn watch_with_writes<V, M, E>(
     unreachable!("watch_with_writes_inner only returns when channel is closed in tests")
 }
 
-fn watch_with_writes_inner<V, M, E>(
+fn watch_with_writes_inner<V: Copy, M, E>(
     path: &Path,
     initial: Option<Stamp>,
     poll_interval: Duration,
-    channel: &WriteChannel<(V, M)>,
+    channel: &WriteChannel<V, M>,
     write_fn: &mut impl FnMut(V) -> Result<(), E>,
     apply: &mut impl FnMut(Settings, config::LinuxExtras),
     notify: &mut impl FnMut(M),
@@ -195,8 +214,9 @@ fn watch_with_writes_inner<V, M, E>(
         let req = {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(req) = g.pending.take() {
-                    break Some(req);
+                if let Some((desired, meta)) = g.pending.take() {
+                    g.in_flight = Some(desired);
+                    break Some((desired, meta));
                 }
                 #[cfg(test)]
                 if g.closed {
@@ -218,6 +238,10 @@ fn watch_with_writes_inner<V, M, E>(
                     poller.done(Some(read_stamp));
                     apply(parsed, extras);
                 }
+            }
+            {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight = None;
             }
             notify(meta);
         }
@@ -359,7 +383,7 @@ mod tests {
 
         let d = tmp_dir("coalesce");
         let f = d.join("settings.conf");
-        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
         let ch_w = ch.clone();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -426,7 +450,7 @@ mod tests {
 
         let d = tmp_dir("extedit");
         let f = d.join("settings.conf");
-        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
         let ch_w = ch.clone();
         let (notified_tx, notified_rx) = mpsc::channel();
         let (ext_tx, ext_rx) = mpsc::channel();
@@ -483,7 +507,7 @@ mod tests {
         let d = tmp_dir("cadence");
         let f = d.join("settings.conf");
         std::fs::write(&f, "KeyScheme=1\n").unwrap();
-        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
         let ch_w = ch.clone();
         let (notified_tx, notified_rx) = mpsc::channel();
         let applied = Arc::new(Mutex::new(Vec::new()));
@@ -526,7 +550,7 @@ mod tests {
         let f = d.join("settings.conf");
         std::fs::write(&f, "SimplifiedOutput=0\n").unwrap();
         let initial = Stamp::at(&f).unwrap();
-        let ch: WriteChannel<(bool, u32)> = WriteChannel::new();
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
         let ch_w = ch.clone();
         let (notified_tx, notified_rx) = mpsc::channel();
         let (ext_tx, ext_rx) = mpsc::channel();
@@ -566,6 +590,128 @@ mod tests {
         ch.close();
         h.join().unwrap();
         assert_eq!(*applied.lock().unwrap(), vec![true]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn enqueue_toggle_tracks_in_flight_target_across_rapid_double_toggle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let d = tmp_dir("toggle-inflight");
+        let f = d.join("settings.conf");
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let live = Arc::new(AtomicBool::new(false));
+        let live_w = Arc::clone(&live);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let written_w = Arc::clone(&written);
+        let applied_w = Arc::clone(&applied);
+        let f_w = f.clone();
+
+        let h = std::thread::spawn(move || {
+            let mut first = true;
+            watch_with_writes_inner(
+                &f_w,
+                None,
+                Duration::from_secs(60),
+                &ch_w,
+                &mut |val: bool| -> Result<(), ()> {
+                    written_w.lock().unwrap().push(val);
+                    if first {
+                        first = false;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    std::fs::write(&f_w, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())
+                },
+                &mut |s, _| {
+                    live_w.store(s.simplified_output, Ordering::Release);
+                    applied_w.lock().unwrap().push(s.simplified_output);
+                },
+                &mut |meta| {
+                    let _ = done_tx.send(meta);
+                },
+            );
+        });
+
+        // First toggle: false -> true; wait until worker holds `in_flight = Some(true)` inside write_fn.
+        assert!(ch.enqueue_toggle(|| live.load(Ordering::Acquire), 1));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("writer entered");
+        assert!(!live.load(Ordering::Acquire), "live atomic is still false while first write is blocked");
+
+        // Second rapid toggle while first is in flight must observe `in_flight == Some(true)` and enqueue `false`.
+        assert!(!ch.enqueue_toggle(|| live.load(Ordering::Acquire), 2));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        ch.close();
+        h.join().unwrap();
+
+        assert_eq!(*written.lock().unwrap(), vec![true, false]);
+        assert_eq!(*applied.lock().unwrap(), vec![true, false]);
+        assert!(!live.load(Ordering::Acquire));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn enqueue_toggle_clears_in_flight_on_write_error_and_retries_same_target() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let d = tmp_dir("toggle-err");
+        let f = d.join("settings.conf");
+        let ch: WriteChannel<bool, u32> = WriteChannel::new();
+        let ch_w = ch.clone();
+        let live = Arc::new(AtomicBool::new(false));
+        let live_w = Arc::clone(&live);
+        let (done_tx, done_rx) = mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let written_w = Arc::clone(&written);
+        let f_w = f.clone();
+
+        let h = std::thread::spawn(move || {
+            let mut attempt = 0u32;
+            watch_with_writes_inner(
+                &f_w,
+                None,
+                Duration::from_secs(60),
+                &ch_w,
+                &mut |val: bool| -> Result<(), ()> {
+                    attempt += 1;
+                    written_w.lock().unwrap().push(val);
+                    if attempt == 1 {
+                        return Err(());
+                    }
+                    std::fs::write(&f_w, format!("SimplifiedOutput={}\n", u32::from(val))).map_err(|_| ())
+                },
+                &mut |s, _| {
+                    live_w.store(s.simplified_output, Ordering::Release);
+                },
+                &mut |meta| {
+                    let _ = done_tx.send(meta);
+                },
+            );
+        });
+
+        // First toggle fails in write_fn; `in_flight` must be cleared before notify.
+        assert!(ch.enqueue_toggle(|| live.load(Ordering::Acquire), 1));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert!(!live.load(Ordering::Acquire));
+
+        // Next toggle must retry `true` (not invert to `false`).
+        assert!(ch.enqueue_toggle(|| live.load(Ordering::Acquire), 2));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        ch.close();
+        h.join().unwrap();
+
+        assert_eq!(*written.lock().unwrap(), vec![true, true]);
+        assert!(live.load(Ordering::Acquire));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

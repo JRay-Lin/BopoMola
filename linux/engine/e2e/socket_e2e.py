@@ -33,7 +33,7 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
 T_GET_DIAG, T_CLEAR_LEARNING, T_PAGE, T_MENU_ACTION, T_SET_APP = 9, 10, 11, 12, 13
-T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x8A
+T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_DIAG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x89, 0x8A
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
@@ -284,6 +284,16 @@ class Typist:
         (gen,) = struct.unpack_from("<Q", body, 0)
         return gen, body[9], body[29]
 
+    def get_diag(self):
+        """Returns (clear_gen, empty, text) from T_GET_DIAG."""
+        self.seq += 1
+        ty, body = self.call(frame(T_GET_DIAG, self.seq))
+        if ty != T_DIAG or len(body) < 13:
+            return None
+        (clear_gen, empty_b) = struct.unpack_from("<QB", body, 0)
+        diag_text, _ = utext(body, 9)
+        return clear_gen, bool(empty_b), diag_text
+
     def type_letters_commit(self, letters, learn=False):
         """Layout 2/3: types raw ASCII letters then Space to commit the top Chinese candidate; returns (candidates, commit)."""
         o = self.type([(KIND_CHAR, ord(c)) for c in letters], learn)
@@ -346,7 +356,7 @@ def malformed(e):
     s.sendall(frame(99, 1))
     cases.append(("unknown type first", closed_without_answer(s)))
     for name, data in [("second Hello", hello(2)), ("unknown type", frame(99, 2)),
-                       ("MenuAction", frame(T_MENU_ACTION, 2, b"\x03")), ("GetDiag", frame(T_GET_DIAG, 2)),
+                       ("MenuAction", frame(T_MENU_ACTION, 2, b"\x03")),
                        ("left context over 256", key(2, 1, KIND_CHAR, ord("h"), left="字" * 257))]:
         s = fresh()
         s.settimeout(5)
@@ -440,6 +450,7 @@ def main():
         parity_w2_checks()
         candidate_forward_checks()
         shift_enter_commit_only_checks()
+        diag_checks()
 
         other_uid(data)
         sandbox(e)
@@ -1019,6 +1030,85 @@ def shift_enter_commit_only_checks():
             t.s.close()
     finally:
         se.stop()
+
+
+def diag_checks():
+    """LINUX-PARITY-6: real-engine --socket E2E for T_GET_DIAG (initial empty, non-owner SetAscii ignored,
+    owner SetAscii + settings_reload recorded R2-cleanly, DiagLog=0/1 clear_gen bumps)."""
+    def printable_diag_ascii(s):
+        return all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in s)
+
+    d_dg = os.path.join(TMP, "data-diag")
+    os.makedirs(d_dg)
+    dg = Engine("diag", d_dg, settings="DiagLog=1\n")
+    try:
+        s = dg.wait_ready()
+        if not s:
+            check("diag engine becomes ready within 90 s", False)
+            return
+        t = Typist(s, ctx=1, seq=10)
+        t2 = Typist(s, ctx=2, seq=2000)
+        conf_path = os.path.join(dg.config, "bopomola", "settings.conf")
+        try:
+            # 1. Initial DiagLog=1 has empty buffer.
+            d0 = t.get_diag()
+            check("T_GET_DIAG initial DiagLog=1 returns empty=True",
+                  d0 is not None and d0[1] is True and d0[2] == "", repr(d0))
+            if d0 is None:
+                return
+            g0 = d0[0]
+
+            # 2. Non-owner SetAscii does not record event=ascii (SEC-04).
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            _ = t2.set_ascii(True, learn=False)
+            d_nonowner = t.get_diag()
+            check("T_GET_DIAG: non-owner SetAscii does not record event=ascii",
+                  d_nonowner is not None and d_nonowner[1] is True and d_nonowner[2] == "", repr(d_nonowner))
+
+            # 3. Owner SetAscii records event=ascii R2-cleanly with zero typed text.
+            _ = t.set_ascii(True, learn=False)
+            _ = t.set_ascii(False, learn=False)
+            _ = t.key(KIND_ENTER, 0, learn=False)
+            d_ascii = t.get_diag()
+            check("T_GET_DIAG: owner SetAscii records printable ASCII event=ascii with zero typed text",
+                  d_ascii is not None and d_ascii[0] == g0 and d_ascii[1] is False
+                  and printable_diag_ascii(d_ascii[2])
+                  and "event=ascii" in d_ascii[2] and "tag=ascii_on" in d_ascii[2] and "tag=ascii_off" in d_ascii[2]
+                  and "測" not in d_ascii[2] and "試" not in d_ascii[2],
+                  repr(d_ascii))
+
+            # 4. Settings reload records event=settings_reload R2-cleanly.
+            write_atomic(conf_path, "DiagLog=1\nPrediction=0\n")
+            ok_rel, d_rel = wait_until(
+                lambda: (lambda d: (d is not None and d[1] is False and "event=settings_reload" in d[2], d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: settings reload records printable ASCII event=settings_reload with zero typed text",
+                  ok_rel and printable_diag_ascii(d_rel[2]) and "測" not in d_rel[2] and "試" not in d_rel[2],
+                  repr(d_rel))
+
+            # 5. Toggling DiagLog=0 clears buffer and bumps clear_gen.
+            write_atomic(conf_path, "DiagLog=0\nPrediction=0\n")
+            ok_off, d_off = wait_until(
+                lambda: (lambda d: (d is not None and d[0] > g0 and d[1] is True and d[2] == "", d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: DiagLog=0 clears buffer and bumps clear_gen", ok_off, repr(d_off))
+            if not ok_off:
+                return
+            g1 = d_off[0]
+
+            # 6. Toggling DiagLog=1 bumps clear_gen again.
+            write_atomic(conf_path, "DiagLog=1\nPrediction=0\n")
+            ok_on, d_on = wait_until(
+                lambda: (lambda d: (d is not None and d[0] > g1, d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: DiagLog=1 bumps clear_gen again", ok_on, repr(d_on))
+        finally:
+            t.s.close()
+    finally:
+        dg.stop()
 
 
 def other_uid(data):

@@ -46,6 +46,7 @@ from gi.repository import Gio, GLib, IBus  # noqa: E402
 
 SHIFT = IBus.ModifierType.SHIFT_MASK
 CTRL = IBus.ModifierType.CONTROL_MASK
+ALT = IBus.ModifierType.MOD1_MASK
 RELEASE = IBus.ModifierType.RELEASE_MASK
 
 # US keycap -> (evdev code, unshifted keysym, shifted keysym)
@@ -158,15 +159,20 @@ class Client:
             self.attr_types.add(int(attrs.get(i).get_attr_type()))
             i += 1
 
-    def press(self, key, shift=False, ctrl=False):
+    def press(self, key, shift=False, ctrl=False, alt=False):
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0) | (ALT if alt else 0)
         handled = self.ic.process_key_event(sym, code, state)
         self.ic.process_key_event(sym, code, state | RELEASE)
+        pump()
+        return handled
+
+    def raw_key(self, sym, code, state):
+        handled = self.ic.process_key_event(sym, code, state)
         pump()
         return handled
 
@@ -957,7 +963,8 @@ def simplified_output_steps(c):
           repr((snapshot(SETTINGS) == before_conf, c.mode_updates[n_upd:])))
     c.content(0, 0)
 
-    # 9. Restore SimplifiedOutput=0 & CjkSpacing=0.
+    # 9. Ctrl+Alt+G hotkey (LINUX-PARITY-6): toggle 0 -> 1, repeat suppression, composition & CjkSpacing preservation,
+    # English mode, PASSWORD passthrough + held-latch reset, and restore to 0 / 繁 / 測試.
     write_settings("CjkSpacing=0\nSimplifiedOutput=0\n")
     t0 = time.time()
     restored = hk4g4_commit(c)
@@ -965,6 +972,111 @@ def simplified_output_steps(c):
         pump(0.25)
         restored = hk4g4_commit(c)
     check("SimplifiedOutput=0 restored via hot-reload (hk4g4 commits 測試)", restored == "測試", repr(restored))
+
+    # 9a. Ctrl+Alt+G toggles 0 -> 1 (UpdateProperty 簡, persists SimplifiedOutput=1, commits 测试), repeat does not double-toggle.
+    CTRL_L_CODE, CTRL_L_SYM = 29, 0xFFE3
+    ALT_L_CODE, ALT_L_SYM = 56, 0xFFE9
+    G_CODE, G_SYM = KEYS["g"][0], ord("g")
+    n_upd = len(c.mode_updates)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL)
+    h_g1 = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    h_g_rep = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT | RELEASE)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL | RELEASE)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, RELEASE)
+    upd_hk_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_hk_on = read_settings_text()
+    hk_hk_on = hk4g4_commit(c)
+    check("Ctrl+Alt+G toggles SimplifiedOutput 0->1, suppresses repeat, emits 簡, persists, and commits 测试",
+          h_g1 is True and h_g_rep is True and upd_hk_on and "SimplifiedOutput=1" in conf_hk_on and hk_hk_on == "测试",
+          repr((h_g1, h_g_rep, upd_hk_on, conf_hk_on, hk_hk_on)))
+
+    # 9b. Preserves active composition across Ctrl+Alt+G toggle (1 -> 0).
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4")
+    pre_before = c.preedit
+    n_upd = len(c.mode_updates)
+    h_mid = c.press("g", ctrl=True, alt=True)
+    upd_mid = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    pre_after = c.preedit
+    c.press("Escape")
+    c.commits.clear()
+    check("Ctrl+Alt+G preserves active composition while toggling back to 繁",
+          h_mid is True and upd_mid and pre_before == "測" and pre_after == "測",
+          repr((h_mid, upd_mid, pre_before, pre_after)))
+
+    # 9c. Preserves CjkSpacing last_char_kind across physical Control_L -> Alt_L -> g, and works in English mode.
+    write_settings("CjkSpacing=1\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    got_cjk = mixed_commit()
+    while time.time() - t0 < 6 and got_cjk != "測試 GPT":
+        pump(0.25)
+        got_cjk = mixed_commit()
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    n_upd = len(c.mode_updates)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL)
+    h_cjk_g = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT | RELEASE)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL | RELEASE)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, RELEASE)
+    upd_cjk_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    en_ok = wait_for(lambda: len(c.mode_updates) > n_mode and "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    h_en_a = c.press("a")
+    en_a_commits = list(c.commits)
+    # In English mode, Ctrl+Alt+G toggles back to 繁 (1 -> 0).
+    n_upd = len(c.mode_updates)
+    h_en_g = c.press("g", ctrl=True, alt=True)
+    upd_en_off = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    zh_ok = wait_for(lambda: len(c.mode_updates) > n_mode and "'中'" in c.last_mode(), 3)
+    check("Ctrl+Alt+G preserves CjkSpacing Han context across Control_L->Alt_L->g and works in English mode",
+          h_cjk_g is True and upd_cjk_on and en_ok and zh_ok
+          and h_en_a is True and en_a_commits == [" a"] and h_en_g is True and upd_en_off,
+          repr((h_cjk_g, upd_cjk_on, en_ok, zh_ok, h_en_a, en_a_commits, h_en_g, upd_en_off)))
+
+    # 9d. PASSWORD ignores Ctrl+Alt+G without persisting and clears any held latch.
+    n_upd_pre = len(c.mode_updates)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT)  # toggles 0 -> 1 and leaves held latch active (no release yet)
+    pre_pw_settled = wait_for(
+        lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd_pre:])
+        and "SimplifiedOutput=1" in read_settings_text(),
+        3,
+    )
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    before_pw_conf = snapshot(SETTINGS)
+    n_upd = len(c.mode_updates)
+    h_pw_g = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    pump(0.4)
+    pw_unchanged = snapshot(SETTINGS) == before_pw_conf and not any("'SimplifiedOutput'" in u for u in c.mode_updates[n_upd:])
+    c.content(0, 0)
+    # Because PASSWORD cleared held latch, pressing Ctrl+Alt+G again (without prior release) toggles back 1 -> 0.
+    n_upd = len(c.mode_updates)
+    h_after_pw = c.press("g", ctrl=True, alt=True)
+    upd_restored = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_restored = read_settings_text()
+    hk_restored = hk4g4_commit(c)
+    check("Ctrl+Alt+G: PASSWORD passes through, clears held latch, and next Ctrl+Alt+G restores 繁/0/測試",
+          pre_pw_settled and h_pw_g is False and pw_unchanged and h_after_pw is True and upd_restored
+          and "SimplifiedOutput=0" in conf_restored and hk_restored == "測試",
+          repr((pre_pw_settled, h_pw_g, pw_unchanged, h_after_pw, upd_restored, conf_restored, hk_restored)))
+
+    # Restore clean defaults (CjkSpacing=0, SimplifiedOutput=0).
+    write_settings("CjkSpacing=0\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    restored2 = mixed_commit()
+    while time.time() - t0 < 6 and restored2 != "測試GPT":
+        pump(0.25)
+        restored2 = mixed_commit()
     c.press("Escape")
     c.press("Escape")
     c.commits.clear()
@@ -1129,8 +1241,8 @@ def ibus_ctrl_socket_steps(c):
     with open(os.path.join(root, "windows", "proto", "src", "lib.rs"), encoding="utf-8") as f:
         proto = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
 
-    T_HELLO, T_KEY, T_GET_CONFIG, T_CLEAR_LEARNING = 1, 2, 6, 10
-    T_WELCOME, T_NOT_READY, T_CLEARED = 0x81, 0x83, 0x8A
+    T_HELLO, T_KEY, T_GET_CONFIG, T_GET_DIAG, T_CLEAR_LEARNING = 1, 2, 6, 9, 10
+    T_WELCOME, T_NOT_READY, T_DIAG, T_CLEARED = 0x81, 0x83, 0x89, 0x8A
 
     def frame(ty, seq, body=b""):
         return struct.pack("<IHHQ", 16 + len(body), proto, ty, seq) + body
@@ -1196,6 +1308,40 @@ def ibus_ctrl_socket_steps(c):
         took = time.time() - t0
         check("ibus.sock closes idle connection after ~2 s", ty == T_WELCOME and seq == 1 and closed and 1.5 <= took <= 3.5,
               f"{hex(ty)} closed={closed} took={took:.2f}s")
+    finally:
+        s.close()
+
+    # ibus.sock GetDiag (LINUX-PARITY-6, SEC-04, PV-01): idle PropertyActivate("InputMode") records event=ascii.
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    en_diag = wait_for(lambda: len(c.mode_updates) > n_mode and "'英'" in c.last_mode(), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    zh_diag = wait_for(lambda: len(c.mode_updates) > n_mode and "'中'" in c.last_mode(), 3)
+    s = connect_ctrl(ctrl_sock)
+    try:
+        s.sendall(hello())
+        ty_w, seq_w, _ = read_msg(s)
+        s.sendall(frame(T_GET_DIAG, 2))
+        ty_d, seq_d, body_d = read_msg(s)
+        closed_d = closed_without_answer(s, 1.0)
+        diag_ok = False
+        diag_text = ""
+        if ty_d == T_DIAG and seq_d == 2 and len(body_d) >= 13:
+            _cgen, empty_b = struct.unpack_from("<QB", body_d, 0)
+            (n_u16,) = struct.unpack_from("<I", body_d, 9)
+            diag_text = body_d[13:13 + 2 * n_u16].decode("utf-16-le")
+            printable = all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in diag_text)
+            diag_ok = (
+                empty_b == 0
+                and printable
+                and "event=ascii" in diag_text
+                and "測" not in diag_text
+                and "試" not in diag_text
+            )
+        check("ibus.sock GetDiag returns printable ASCII event=ascii after idle InputMode toggle with zero typed text",
+              en_diag and zh_diag and ty_w == T_WELCOME and seq_w == 1 and diag_ok and closed_d,
+              repr((en_diag, zh_diag, hex(ty_w), hex(ty_d), seq_d, closed_d, diag_text[:200])))
     finally:
         s.close()
 
