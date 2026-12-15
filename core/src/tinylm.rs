@@ -5420,6 +5420,7 @@ mod tests {
                     0,
                     "{round_name}: BLASSetThreading({initial}) must return 0"
                 );
+                // SAFETY: queries calling thread's TLS BLAS threading setting (read-only).
                 assert_eq!(unsafe { BLASGetThreading() }, initial);
 
                 for &m in &[17usize, 33] {
@@ -5438,6 +5439,7 @@ mod tests {
                             Some(SINGLE),
                             "{round_name} tiled gemm(m={m}, {tb_name}): hook before cblas_sgemm must observe SINGLE (1)"
                         );
+                        // SAFETY: queries calling thread's TLS BLAS threading setting (read-only).
                         assert_eq!(
                             unsafe { BLASGetThreading() },
                             initial,
