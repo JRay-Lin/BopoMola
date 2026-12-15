@@ -1097,20 +1097,25 @@ impl Engine {
         }
         self.timer_on = true;
         let (server, path) = (self.server.clone(), self.path.clone());
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(TICK);
-                let keep = zbus::block_on(async {
-                    let Ok(r) = server.interface::<_, Engine>(ObjectPath::from(&path)).await else { return false };
-                    let mut g = r.get_mut().await;
-                    let _busy = Busy::enter();
-                    g.tick(r.signal_emitter()).await
-                });
-                if !keep {
-                    break;
+        if std::thread::Builder::new()
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(TICK);
+                    let keep = zbus::block_on(async {
+                        let Ok(r) = server.interface::<_, Engine>(ObjectPath::from(&path)).await else { return false };
+                        let mut g = r.get_mut().await;
+                        let _busy = Busy::enter();
+                        g.tick(r.signal_emitter()).await
+                    });
+                    if !keep {
+                        break;
+                    }
                 }
-            }
-        });
+            })
+            .is_err()
+        {
+            self.timer_on = false;
+        }
     }
 }
 

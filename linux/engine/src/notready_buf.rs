@@ -50,7 +50,8 @@ fn zero_slots(slots: &mut [Key]) {
 ///
 /// - Rejects key releases and any bit in [`DISALLOWED_MODS`] (ignores only `IBUS_MOD2_MASK`).
 /// - Maps via `keys::map_key(keyval, keycode, state, false)`:
-///   - `KIND_CHAR`: allowed, except ASCII digits `'0'..='9'` when `buf_empty && matches!(layout, 2 | 3)`.
+///   - `KIND_CHAR`: allowed, except ASCII digits `'0'..='9'` when `buf_empty && matches!(layout, 2 | 3)` and
+///     unshifted `'-'` / `'='` when `buf_empty && layout == 3`.
 ///   - `KIND_SPACE` (`2`) and `KIND_ENTER` (`3`): allowed ONLY when `!buf_empty`.
 ///   - Everything else (`Escape`, `Backspace`, arrows, `Tab`, keypad, unknown): rejected (`None`).
 pub fn allow_key(keyval: u32, keycode: u32, state: u32, buf_empty: bool, layout: u8) -> Option<Key> {
