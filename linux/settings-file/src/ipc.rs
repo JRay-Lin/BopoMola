@@ -45,6 +45,15 @@ pub(crate) enum HelloReply {
     NotReady,
 }
 
+/// Verified endpoint identity for one live Unix socket (`(st_dev, st_ino)` + peer PID via `SO_PEERCRED` on Linux).
+/// R2: intentionally omits `Debug` so inode/PID metadata cannot be printed via `{:?}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub peer_pid: Option<u32>,
+}
+
 pub(crate) fn last_errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -145,8 +154,8 @@ fn connect_nb(path: &Path, deadline: Instant) -> Connect {
     }
 }
 
-/// Peer uid via `SO_PEERCRED` (Linux) or `getpeereid` (macOS). Never stats `/proc/<pid>/root`.
-fn peer_uid(fd: RawFd) -> Option<u32> {
+/// Peer `(uid, pid)` via `SO_PEERCRED` (Linux) or `getpeereid` (macOS). Never stats `/proc/<pid>/root`.
+fn peer_cred(fd: RawFd) -> Option<(u32, Option<u32>)> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: an all-zero ucred is valid.
@@ -154,13 +163,18 @@ fn peer_uid(fd: RawFd) -> Option<u32> {
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: valid descriptor and out pointers.
         let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut len) };
-        (rc == 0 && len as usize == std::mem::size_of::<libc::ucred>()).then_some(c.uid)
+        if rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() {
+            let pid = u32::try_from(c.pid).ok().filter(|&p| p != 0);
+            Some((c.uid, pid))
+        } else {
+            None
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
         // SAFETY: valid descriptor and out pointers.
-        (unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0).then_some(uid)
+        (unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0).then_some((uid, None))
     }
 }
 
@@ -298,14 +312,14 @@ pub(crate) fn for_each_socket<F>(
     mut visit: F,
 ) -> Result<(), IpcError>
 where
-    F: FnMut(usize, RawFd, Instant) -> Result<(), IpcError>,
+    F: FnMut(usize, RawFd, SocketIdentity, Instant) -> Result<(), IpcError>,
 {
     let RuntimeDir::Ready { dir_fd, base_path } = open_runtime_dir(xdg_runtime_dir, uid)? else {
         return Ok(());
     };
     for (idx, name) in SOCKETS.iter().enumerate() {
         let cname = cstr(name);
-        match fstatat_nofollow(&dir_fd, &cname) {
+        let st = match fstatat_nofollow(&dir_fd, &cname) {
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
             Err(_) => return Err(IpcError::UnsafeRuntime),
             Ok(st) => {
@@ -315,8 +329,9 @@ where
                 {
                     return Err(IpcError::UnsafeRuntime);
                 }
+                st
             }
-        }
+        };
         let deadline = Instant::now() + socket_deadline;
         let sock_path = base_path.join(name);
         let fd = match connect_nb(&sock_path, deadline) {
@@ -324,10 +339,14 @@ where
             Connect::Absent => continue,
             Connect::Failed => return Err(IpcError::UnsafeRuntime),
         };
-        if peer_uid(fd.as_raw_fd()) != Some(uid) {
+        let Some((puid, peer_pid)) = peer_cred(fd.as_raw_fd()) else {
+            return Err(IpcError::UnsafeRuntime);
+        };
+        if puid != uid {
             return Err(IpcError::UnsafeRuntime);
         }
-        visit(idx, fd.as_raw_fd(), deadline)?;
+        let ident = SocketIdentity { dev: st.st_dev as u64, ino: st.st_ino as u64, peer_pid };
+        visit(idx, fd.as_raw_fd(), ident, deadline)?;
     }
     Ok(())
 }

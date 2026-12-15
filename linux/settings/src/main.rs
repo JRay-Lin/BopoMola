@@ -1229,7 +1229,7 @@ fn build(app: &adw::Application) {
                     let dlg_copy = dlg.clone();
                     let cancelled_copy = cancelled.clone();
                     let copying_copy = copying.clone();
-                    let expected_gens = snapshot.clear_gens;
+                    let expected_tokens = snapshot.tokens;
                     let preview_text = Rc::new(snapshot.text);
                     confirm_copy_btn.connect_clicked(move |b| {
                         if copying_copy.replace(true) {
@@ -1241,7 +1241,7 @@ fn build(app: &adw::Application) {
                         let cancelled_v = cancelled_copy.clone();
                         let text_v = preview_text.clone();
                         glib::MainContext::default().spawn_local(async move {
-                            let res = gio::spawn_blocking(move || sf::diag::verify_diag_unchanged(&expected_gens)).await;
+                            let res = gio::spawn_blocking(move || sf::diag::verify_diag_unchanged(&expected_tokens)).await;
                             if cancelled_v.get() {
                                 return;
                             }

@@ -57,7 +57,7 @@ fn probe_learning_status_inner(
     let mut any_cannot_save = false;
     let mut saw_not_ready = false;
 
-    let res = ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |_idx, fd, deadline| {
+    let res = ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |_idx, fd, _ident, deadline| {
         match ipc::hello(fd, deadline)? {
             HelloReply::Welcome(cfg) => {
                 saw_welcome = true;

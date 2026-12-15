@@ -14,13 +14,33 @@ use std::ffi::OsStr;
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
-/// Diagnostic snapshot fetched from live engine(s) with per-socket `clear_gen` values (`[ibus, socket]`).
-/// `clear_gens[i]` is `Some(clear_gen)` iff socket `i` returned `!empty` (contributed text), else `None` (`PV-03`).
+/// Opaque per-socket diagnostic generation + endpoint identity (`clear_gen`, socket `(dev, ino)`, peer PID).
+/// Binds a previewed snapshot to the exact live engine instance so an exit + restart at the same socket path
+/// resetting `clear_gen` to `0` cannot satisfy [`verify_diag_unchanged`].
+///
+/// R2: intentionally omits `Debug` so peer PID / inode metadata cannot leak via `{:?}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DiagToken {
+    clear_gen: u64,
+    dev: u64,
+    ino: u64,
+    peer_pid: Option<u32>,
+}
+
+impl DiagToken {
+    /// Returns the engine's `clear_gen` recorded in this token.
+    pub fn clear_gen(self) -> u64 {
+        self.clear_gen
+    }
+}
+
+/// Diagnostic snapshot fetched from live engine(s) with per-socket verification tokens (`[ibus, socket]`).
+/// `tokens[i]` is `Some(token)` iff socket `i` returned `!empty` (contributed text), else `None` (`PV-03`).
 ///
 /// R2 (`SEC-03`): MUST NOT derive `Debug` so diagnostic text can never leak via `{:?}`.
 pub struct DiagSnapshot {
     pub text: String,
-    pub clear_gens: [Option<u64>; 2],
+    pub tokens: [Option<DiagToken>; 2],
 }
 
 /// Why fetching or verifying diagnostics failed. Fieldless (R2).
@@ -97,16 +117,16 @@ fn fetch_diag_inner(
     }
     let mut live_count = 0usize;
     let mut parts: [Option<String>; 2] = [None, None];
-    let mut clear_gens: [Option<u64>; 2] = [None, None];
+    let mut tokens: [Option<DiagToken>; 2] = [None, None];
 
-    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |idx, fd, deadline| {
+    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |idx, fd, ident, deadline| {
         if let Some((clear_gen, empty, decoded)) = query_diag_on_socket(fd, deadline)? {
             live_count += 1;
             if !empty {
-                clear_gens[idx] = Some(clear_gen);
+                tokens[idx] = Some(DiagToken { clear_gen, dev: ident.dev, ino: ident.ino, peer_pid: ident.peer_pid });
                 parts[idx] = Some(decoded);
             } else {
-                clear_gens[idx] = None;
+                tokens[idx] = None;
             }
         }
         Ok(())
@@ -119,7 +139,7 @@ fn fetch_diag_inner(
 
     match (parts[0].take(), parts[1].take()) {
         (None, None) => Err(DiagError::Empty),
-        (Some(t), None) | (None, Some(t)) => Ok(DiagSnapshot { text: t, clear_gens }),
+        (Some(t), None) | (None, Some(t)) => Ok(DiagSnapshot { text: t, tokens }),
         (Some(t0), Some(t1)) => {
             let mut joined = String::with_capacity(t0.len() + t1.len() + 20);
             joined.push_str("# ibus\n");
@@ -129,15 +149,16 @@ fn fetch_diag_inner(
             }
             joined.push_str("# socket\n");
             joined.push_str(&t1);
-            Ok(DiagSnapshot { text: joined, clear_gens })
+            Ok(DiagSnapshot { text: joined, tokens })
         }
     }
 }
 
-/// Re-verifies that every engine contributing to a previously fetched snapshot still has the exact same `clear_gen`
-/// and non-empty diagnostic buffer (TOCTOU guard before clipboard copy; `SEC-03`, `PV-03`).
+/// Re-verifies that every engine contributing to a previously fetched snapshot is still the exact same endpoint
+/// instance (`(dev, ino, peer_pid)`) with the exact same `clear_gen` and a non-empty diagnostic buffer
+/// (TOCTOU guard before clipboard copy; `SEC-03`, `PV-03`).
 /// Returns `Ok(false)` immediately if `expected` is all `None` (non-vacuous).
-pub fn verify_diag_unchanged(expected: &[Option<u64>; 2]) -> Result<bool, DiagError> {
+pub fn verify_diag_unchanged(expected: &[Option<DiagToken>; 2]) -> Result<bool, DiagError> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
@@ -148,7 +169,7 @@ pub fn verify_diag_unchanged(expected: &[Option<u64>; 2]) -> Result<bool, DiagEr
 pub fn verify_diag_unchanged_with(
     xdg_runtime_dir: Option<&OsStr>,
     uid: u32,
-    expected: &[Option<u64>; 2],
+    expected: &[Option<DiagToken>; 2],
 ) -> Result<bool, DiagError> {
     verify_diag_unchanged_inner(xdg_runtime_dir, uid, running_as_root(), SOCKET_DEADLINE, expected)
 }
@@ -158,7 +179,7 @@ fn verify_diag_unchanged_inner(
     uid: u32,
     is_root: bool,
     socket_deadline: Duration,
-    expected: &[Option<u64>; 2],
+    expected: &[Option<DiagToken>; 2],
 ) -> Result<bool, DiagError> {
     if is_root {
         return Err(DiagError::Root);
@@ -168,14 +189,15 @@ fn verify_diag_unchanged_inner(
     }
     let mut matched = [false; 2];
 
-    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |idx, fd, deadline| {
+    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |idx, fd, ident, deadline| {
         match ipc::hello(fd, deadline)? {
             HelloReply::NotReady => {}
             HelloReply::Welcome(_) => {
-                if let Some(want_gen) = expected[idx] {
+                if let Some(want) = expected[idx] {
                     let reply = ipc::send_and_recv(fd, 2, &ClientMsg::GetDiag, deadline)?;
                     let (clear_gen, empty, decoded) = decode_diag_reply(reply)?;
-                    if !empty && !decoded.is_empty() && clear_gen == want_gen {
+                    let got = DiagToken { clear_gen, dev: ident.dev, ino: ident.ino, peer_pid: ident.peer_pid };
+                    if !empty && !decoded.is_empty() && got == want {
                         matched[idx] = true;
                     }
                 }
@@ -303,8 +325,9 @@ mod tests {
 
     #[test]
     fn root_unset_runtime_not_ready_and_vacuous_verify() {
+        let dummy_tok = DiagToken { clear_gen: 1, dev: 1, ino: 1, peer_pid: None };
         assert_eq!(fetch_diag_inner(None, euid(), true, SOCKET_DEADLINE).err(), Some(DiagError::Root));
-        assert_eq!(verify_diag_unchanged_inner(None, euid(), true, SOCKET_DEADLINE, &[Some(1), None]), Err(DiagError::Root));
+        assert_eq!(verify_diag_unchanged_inner(None, euid(), true, SOCKET_DEADLINE, &[Some(dummy_tok), None]), Err(DiagError::Root));
         assert_eq!(fetch_diag_with(None, euid()).err(), Some(DiagError::NoLiveEngine));
         // SEC-03: [None, None] must never vacuously succeed.
         assert_eq!(verify_diag_unchanged_with(None, euid(), &[None, None]), Ok(false));
@@ -402,12 +425,12 @@ mod tests {
         );
 
         let snap = fetch_diag_with(Some(rt.as_os_str()), euid()).ok().expect("fetch_diag_with succeeded");
-        assert_eq!(snap.clear_gens, [Some(7), None]);
+        assert_eq!(snap.tokens.map(|t| t.map(DiagToken::clear_gen)), [Some(7), None]);
         assert_eq!(snap.text, "shanjie-host diag\nt=1 event=ascii tag=ascii_on\n");
 
-        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.clear_gens), Ok(true));
-        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.clear_gens), Ok(false));
-        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.clear_gens), Ok(false));
+        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(true));
+        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(false));
+        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(false));
 
         h0.join().unwrap();
         h1.join().unwrap();
@@ -415,13 +438,40 @@ mod tests {
         // Vanished socket -> Ok(false).
         std::fs::remove_file(rt.join("bopomola/ibus.sock")).unwrap();
         std::fs::remove_file(rt.join("bopomola/engine.sock")).unwrap();
-        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.clear_gens), Ok(false));
+        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(false));
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    #[test]
+    fn rebound_socket_at_same_path_with_same_clear_gen_is_rejected() {
+        // Simulates an engine exiting and a fresh engine instance rebinding the same socket path with clear_gen == 0:
+        // keeping the old listener open while replacing the path guarantees a distinct socket inode across all filesystems.
+        let rt = scratch("rebind");
+        let l1 = bind_mock(&rt, "engine.sock");
+        let l1_keep = l1.try_clone().unwrap();
+        let h1 = spawn_mock_n(
+            l1,
+            vec![DiagMock::Ok { clear_gen: 0, empty: false, text: w("shanjie-host diag\nt=1 event=ascii tag=ascii_on\n") }],
+        );
+        let snap = fetch_diag_with(Some(rt.as_os_str()), euid()).ok().expect("initial fetch");
+        assert_eq!(snap.tokens.map(|t| t.map(DiagToken::clear_gen)), [None, Some(0)]);
+        h1.join().unwrap();
+
+        // Unlink and rebind a new listener at the exact same path, also reporting clear_gen == 0.
+        let l2 = bind_mock(&rt, "engine.sock");
+        let h2 = spawn_mock_n(
+            l2,
+            vec![DiagMock::Ok { clear_gen: 0, empty: false, text: w("shanjie-host diag\nt=1 event=ascii tag=ascii_off\n") }],
+        );
+        assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(false));
+        h2.join().unwrap();
+        drop(l1_keep);
         std::fs::remove_dir_all(&rt).unwrap();
     }
 
     #[test]
     fn dual_non_empty_joins_with_headers_and_fail_closed_short_circuits() {
-        // Both sockets non-empty -> joined with `# ibus\n...\n# socket\n...` and both clear_gens populated.
+        // Both sockets non-empty -> joined with `# ibus\n...\n# socket\n...` and both tokens populated.
         {
             let rt = scratch("dual-both");
             let h0 = spawn_mock_n(
@@ -439,9 +489,9 @@ mod tests {
                 ],
             );
             let snap = fetch_diag_with(Some(rt.as_os_str()), euid()).ok().expect("dual fetch");
-            assert_eq!(snap.clear_gens, [Some(2), Some(5)]);
+            assert_eq!(snap.tokens.map(|t| t.map(DiagToken::clear_gen)), [Some(2), Some(5)]);
             assert_eq!(snap.text, "# ibus\nibus-line\n# socket\nsock-line\n");
-            assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.clear_gens), Ok(true));
+            assert_eq!(verify_diag_unchanged_with(Some(rt.as_os_str()), euid(), &snap.tokens), Ok(true));
             h0.join().unwrap();
             h1.join().unwrap();
             std::fs::remove_dir_all(&rt).unwrap();

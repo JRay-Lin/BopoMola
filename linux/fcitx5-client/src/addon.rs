@@ -774,8 +774,6 @@ pub struct Client {
     simplified_output: bool,
     /// Bounded deadline (`now() + SCHEME2_SETTLE_MS`) while a `SimplifiedOutput` toggle settles across the engine's hot-reload window.
     simplified_settle_until_ms: Option<u64>,
-    /// `last_config_gen` observed when the `SimplifiedOutput` toggle began, allowing early confirmation once `config_gen` advances.
-    simplified_base_gen: Option<u64>,
     /// Background settings writer; joined in `Drop` before `dlclose`.
     writer: SettingsWriter,
 }
@@ -821,7 +819,6 @@ impl Client {
             fw_gen: 1,
             simplified_output: false,
             simplified_settle_until_ms: None,
-            simplified_base_gen: None,
             writer,
         };
         let (disk, _) = c.read_disk_settings();
@@ -912,8 +909,12 @@ impl Client {
             }
         };
         self.simplified_settle_until_ms = None;
-        self.simplified_base_gen = None;
         self.simplified_output = rollback;
+    }
+
+    fn simplified_slot_busy(&self) -> bool {
+        let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending[SLOT_SIMPLIFIED].is_some() || g.in_flight[SLOT_SIMPLIFIED].is_some()
     }
 
     fn status_state(&self, ctx: &Ctx) -> (bool, bool, bool) {
@@ -1002,21 +1003,19 @@ impl Client {
                 }
             }
         }
-        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active unless engine converged or advanced past `base_gen`.
+        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active until either the window
+        // expires or the engine converges to the local target after slot 4 finishes writing (prevents a rapid
+        // double-toggle or unrelated config reload advancing `config_gen` from overwriting the pending target).
         let simplified_settled = match self.simplified_settle_until_ms {
             None => true,
             Some(until) => {
-                cfg.simplified_output == self.simplified_output
-                    || self.now() >= until
-                    || self.simplified_base_gen.is_some_and(|b| cfg.config_gen > b)
+                self.now() >= until
+                    || (cfg.simplified_output == self.simplified_output && !self.simplified_slot_busy())
             }
         };
         if simplified_settled {
             self.simplified_output = cfg.simplified_output;
             self.simplified_settle_until_ms = None;
-            self.simplified_base_gen = None;
-        } else if self.simplified_base_gen.is_none() && cfg.config_gen > 0 {
-            self.simplified_base_gen = Some(cfg.config_gen);
         }
         // Any engine config reload (`config_gen` advance) clears `full_width` in `serve.rs`, so bump `fw_gen` in lockstep.
         if config_gen_changed || (was_enabled && !self.full_width_enabled()) {
@@ -1401,7 +1400,6 @@ impl Client {
             if simplified_sync {
                 self.simplified_output = disk.simplified_output;
                 self.simplified_settle_until_ms = None;
-                self.simplified_base_gen = None;
             }
             if !self.connected() {
                 self.layout = disk.layout;
@@ -1500,7 +1498,6 @@ impl Client {
         cv.notify_one();
         self.simplified_output = next;
         self.simplified_settle_until_ms = Some(self.now().saturating_add(SCHEME2_SETTLE_MS));
-        self.simplified_base_gen = (self.last_config_gen > 0).then_some(self.last_config_gen);
         flags | SIMPLIFIED
     }
 
@@ -4525,6 +4522,50 @@ mod tests {
         assert!(c2.simplified_output(), "rolled back to persisted true");
         drop(c2);
         std::fs::set_permissions(xdg.join("bopomola"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_rapid_double_toggle_ignores_stale_intermediate_gen_and_converges() {
+        let xdg = temp_xdg("simp-dbl");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        c.sync_engine_config(ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+
+        // Rapid double-toggle: false -> true -> false before client receives gen 2 (true).
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(!c.simplified_output());
+
+        // Wait until writer drains slot 4 so we exercise engine-side reload lag specifically.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && c.simplified_slot_busy() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.simplified_slot_busy());
+
+        // Stale intermediate engine reload (`gen=2, simplified_output=true` from toggle #1) must NOT clobber `false`.
+        c.sync_engine_config(ClientConfig { config_gen: 2, simplified_output: true, ..ClientConfig::default() });
+        assert!(!c.simplified_output(), "stale intermediate gen=2 must not overwrite pending local false");
+        assert!(c.simplified_settle_until_ms.is_some());
+
+        // Final reload (`gen=3, simplified_output=false`) converges and clears settle window.
+        c.sync_engine_config(ClientConfig { config_gen: 3, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        // If an external editor genuinely overrides during settle window, expiry still converges to engine truth.
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        c.simplified_settle_until_ms = Some(0);
+        c.sync_engine_config(ClientConfig { config_gen: 4, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        drop(c);
         std::fs::remove_dir_all(&xdg).unwrap();
     }
 

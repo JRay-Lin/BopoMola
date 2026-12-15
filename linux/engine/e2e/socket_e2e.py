@@ -291,8 +291,10 @@ class Typist:
         if ty != T_DIAG or len(body) < 13:
             return None
         (clear_gen, empty_b) = struct.unpack_from("<QB", body, 0)
+        if empty_b not in (0, 1):
+            return None
         diag_text, _ = utext(body, 9)
-        return clear_gen, bool(empty_b), diag_text
+        return clear_gen, empty_b == 1, diag_text
 
     def type_letters_commit(self, letters, learn=False):
         """Layout 2/3: types raw ASCII letters then Space to commit the top Chinese candidate; returns (candidates, commit)."""
@@ -1035,8 +1037,19 @@ def shift_enter_commit_only_checks():
 def diag_checks():
     """LINUX-PARITY-6: real-engine --socket E2E for T_GET_DIAG (initial empty, non-owner SetAscii ignored,
     owner SetAscii + settings_reload recorded R2-cleanly, DiagLog=0/1 clear_gen bumps)."""
-    def printable_diag_ascii(s):
-        return all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in s)
+    diag_line_re = re.compile(
+        r"^(?:t=\d+ event=ascii tag=(?:ascii_on|ascii_off)"
+        r"|t=\d+ event=settings_reload gen=\d+ scheme=[012] rerank=[01] packs=\d+ rebuild_ok=[01]"
+        r"|t=\d+ event=opencc_load ok=0)$"
+    )
+
+    def valid_linux_diag_text(s):
+        if not s or not s.endswith("\n"):
+            return False
+        if not all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in s):
+            return False
+        lines = s.splitlines()
+        return len(lines) >= 2 and lines[0] == "shanjie-host diag" and all(diag_line_re.match(ln) for ln in lines[1:])
 
     d_dg = os.path.join(TMP, "data-diag")
     os.makedirs(d_dg)
@@ -1072,9 +1085,9 @@ def diag_checks():
             d_ascii = t.get_diag()
             check("T_GET_DIAG: owner SetAscii records printable ASCII event=ascii with zero typed text",
                   d_ascii is not None and d_ascii[0] == g0 and d_ascii[1] is False
-                  and printable_diag_ascii(d_ascii[2])
+                  and valid_linux_diag_text(d_ascii[2])
                   and "event=ascii" in d_ascii[2] and "tag=ascii_on" in d_ascii[2] and "tag=ascii_off" in d_ascii[2]
-                  and "測" not in d_ascii[2] and "試" not in d_ascii[2],
+                  and "測" not in d_ascii[2] and "試" not in d_ascii[2] and "hk4" not in d_ascii[2],
                   repr(d_ascii))
 
             # 4. Settings reload records event=settings_reload R2-cleanly.
@@ -1084,7 +1097,8 @@ def diag_checks():
                 limit=10.0,
             )
             check("T_GET_DIAG: settings reload records printable ASCII event=settings_reload with zero typed text",
-                  ok_rel and printable_diag_ascii(d_rel[2]) and "測" not in d_rel[2] and "試" not in d_rel[2],
+                  ok_rel and valid_linux_diag_text(d_rel[2])
+                  and "測" not in d_rel[2] and "試" not in d_rel[2] and "hk4" not in d_rel[2],
                   repr(d_rel))
 
             # 5. Toggling DiagLog=0 clears buffer and bumps clear_gen.

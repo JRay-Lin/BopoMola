@@ -309,9 +309,9 @@ fn ibus_worker_clear_removes_learning_file_and_unlinks_socket_on_exit() {
         }
     };
     assert!(snap.text.contains("event=settings_reload"), "expected settings_reload event in ibus.sock diag");
-    assert!(snap.clear_gens[0].is_some() && snap.clear_gens[1].is_none());
+    assert!(snap.tokens[0].is_some() && snap.tokens[1].is_none());
     assert_eq!(
-        verify_diag_unchanged_with(Some(env.run.as_os_str()), euid(), &snap.clear_gens),
+        verify_diag_unchanged_with(Some(env.run.as_os_str()), euid(), &snap.tokens),
         Ok(true)
     );
 

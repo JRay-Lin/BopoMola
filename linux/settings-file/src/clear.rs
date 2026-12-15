@@ -108,7 +108,7 @@ enum OnlineOutcome {
 
 fn try_clear_online(xdg_runtime_dir: Option<&OsStr>, uid: u32, socket_deadline: Duration) -> Result<OnlineOutcome, ClearError> {
     let mut results: Vec<(bool, bool)> = Vec::with_capacity(ipc::SOCKETS.len());
-    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |_idx, fd, deadline| {
+    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |_idx, fd, _ident, deadline| {
         let HelloReply::Welcome(config) = ipc::hello(fd, deadline)? else {
             return Err(IpcError::Protocol);
         };

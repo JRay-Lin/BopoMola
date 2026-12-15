@@ -993,9 +993,10 @@ def simplified_output_steps(c):
           repr((h_g1, h_g_rep, upd_hk_on, conf_hk_on, hk_hk_on)))
 
     # 9b. Preserves active composition across Ctrl+Alt+G toggle (1 -> 0).
+    # Use 2-syllable HK4G4 (測試) so async 1-syllable rerank (冊 -> 測) cannot flip preedit mid-check.
     c.press("Escape")
     c.commits.clear()
-    c.type("hk4")
+    c.type(HK4G4)
     pre_before = c.preedit
     n_upd = len(c.mode_updates)
     h_mid = c.press("g", ctrl=True, alt=True)
@@ -1004,7 +1005,7 @@ def simplified_output_steps(c):
     c.press("Escape")
     c.commits.clear()
     check("Ctrl+Alt+G preserves active composition while toggling back to 繁",
-          h_mid is True and upd_mid and pre_before == "測" and pre_after == "測",
+          h_mid is True and upd_mid and pre_before == "測試" and pre_after == "測試",
           repr((h_mid, upd_mid, pre_before, pre_after)))
 
     # 9c. Preserves CjkSpacing last_char_kind across physical Control_L -> Alt_L -> g, and works in English mode.
@@ -1331,13 +1332,22 @@ def ibus_ctrl_socket_steps(c):
             _cgen, empty_b = struct.unpack_from("<QB", body_d, 0)
             (n_u16,) = struct.unpack_from("<I", body_d, 9)
             diag_text = body_d[13:13 + 2 * n_u16].decode("utf-16-le")
-            printable = all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in diag_text)
+            diag_line_re = re.compile(
+                r"^(?:t=\d+ event=ascii tag=(?:ascii_on|ascii_off)"
+                r"|t=\d+ event=settings_reload gen=\d+ scheme=[012] rerank=[01] packs=\d+ rebuild_ok=[01]"
+                r"|t=\d+ event=opencc_load ok=0)$"
+            )
+            printable = bool(diag_text) and diag_text.endswith("\n") and all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in diag_text)
+            diag_lines = diag_text.splitlines()
+            grammar_ok = len(diag_lines) >= 2 and diag_lines[0] == "shanjie-host diag" and all(diag_line_re.match(ln) for ln in diag_lines[1:])
             diag_ok = (
                 empty_b == 0
                 and printable
+                and grammar_ok
                 and "event=ascii" in diag_text
                 and "測" not in diag_text
                 and "試" not in diag_text
+                and "hk4" not in diag_text
             )
         check("ibus.sock GetDiag returns printable ASCII event=ascii after idle InputMode toggle with zero typed text",
               en_diag and zh_diag and ty_w == T_WELCOME and seq_w == 1 and diag_ok and closed_d,

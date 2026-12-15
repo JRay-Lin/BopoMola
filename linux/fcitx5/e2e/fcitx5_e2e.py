@@ -907,9 +907,10 @@ def simplified_output_checks(c, panel):
           repr((h_hk1, h_hk_rep, ok_hk_lbl, ok_hk_disk, conf_hk_on, panel.props)))
 
     # Active composition preserved across Ctrl+Alt+G toggle (1 -> 0).
+    # Use 2-syllable hk4g4 (測試) so async 1-syllable rerank (冊 -> 測) cannot flip preedit mid-check.
     c.press("Escape")
     c.commits.clear()
-    c.type("hk4")
+    c.type("hk4g4")
     pre_before = c.preedit
     h_hk_mid, _ = c.press("g", ctrl=True, alt=True)
     ok_mid_lbl = panel.wait_simplified_label("繁")
@@ -918,7 +919,7 @@ def simplified_output_checks(c, panel):
     c.press("Escape")
     c.commits.clear()
     check("Ctrl+Alt+G hotkey preserves active composition and toggles back to 繁 / SimplifiedOutput=0",
-          h_hk_mid is True and ok_mid_lbl and ok_mid_disk and pre_before == "測" and pre_after == "測",
+          h_hk_mid is True and ok_mid_lbl and ok_mid_disk and pre_before == "測試" and pre_after == "測試",
           repr((h_hk_mid, ok_mid_lbl, ok_mid_disk, pre_before, pre_after, conf_hk_off)))
 
     # CAP_PASSWORD fails closed on Ctrl+Alt+G without toggling or writing settings.conf.
