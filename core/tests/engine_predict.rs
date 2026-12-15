@@ -93,7 +93,7 @@ fn expected_readings(packs: Option<(PathBuf, u32)>) -> usize {
     let mut overlays: Vec<PathBuf> = ["overlay-add.tsv", "sandhi-add.tsv", "names-add.tsv"].iter().map(|f| dir.join(f)).collect();
     if let Some((pdir, mask)) = packs {
         // Optional packs not yet in the tree: left out only while the file is absent.
-        overlays.extend(PACK_FILES.iter().filter(|(b, _)| mask & b != 0).map(|(_, f)| pdir.join(f)).filter(|p| p.exists() || !p.ends_with("medical-add.tsv") && !p.ends_with("legal-add.tsv") && !p.ends_with("astro-add.tsv")));
+        overlays.extend(PACK_FILES.iter().filter(|(b, _)| mask & b != 0).map(|(_, f)| pdir.join(f)).filter(|p| p.exists() || !p.ends_with("medical-add.tsv") && !p.ends_with("legal-add.tsv") && !p.ends_with("astro-add.tsv") && !p.ends_with("acgmeme-add.tsv")));
     }
     for f in overlays {
         seen.extend(std::fs::read_to_string(f).unwrap().lines().filter(|l| l.split('\t').nth(3) != Some(core::tone3::COLLOQ_TAG)).map(|l| l.split('\t').next().unwrap().to_string()));

@@ -99,7 +99,7 @@ flowchart LR
 |---|---|
 | 整句解碼與語意重排 | 內附 7 個本機模型：每鍵依詞庫與 6 張統計模型表即時解碼，停頓時由「會意」看前文重排前 8 名；提供聊天／書面設定並可依 App 自動切換；macOS 與 Windows（Mac 按鍵習慣）皆可開「從游標右側選字」（預設關，空白鍵與 ↓ 從游標右邊的字開始列候選，同 Windows 版微軟注音按鍵習慣的 ↓，詳見 [按鍵規格](docs/spec/keys-and-composition.md#61-候選範圍與排序)） |
 | 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；兩個平台都可開「未完成音節顯示原始按鍵」（預設關，標準排列混打且未開可省略韻母時生效，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
-| 台灣詞庫與七大主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規詞包（醫學與藥品、法律與法規預設關，macOS 與 Windows 皆內附） |
+| 台灣詞庫與主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規、命理與占星等主題詞包，以及核心與 CLI 已就緒的動畫迷因台詞詞包（預設關，App 打包與開關將於後續切片接上） |
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換（預設關）。組字與候選仍顯示繁體，送出時才轉成簡體 |
 | 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；macOS 的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
@@ -187,6 +187,7 @@ brew install --cask nanako0129/tap/bopomola
 | 版本變化與發佈說明 | https://bopomola.dev/updates （每版變化、已合併改動與已知問題）與 [`docs/releases/`](docs/releases/) |
 | 行為規格與開發參與 | [`docs/spec/`](docs/spec/) 與 [`CONTRIBUTING.md`](CONTRIBUTING.md)（參與開發、回報選錯的字） |
 | 程式與資料授權 | 程式碼為 Apache-2.0（[`LICENSE`](LICENSE)）；App 內含的 Sparkle 為 MIT（[`LICENSES/Sparkle-MIT.txt`](LICENSES/Sparkle-MIT.txt)，含它附帶的第三方授權）；資料見 [`LICENSES/data.md`](LICENSES/data.md) 與 https://bopomola.dev/licenses |
+| 社群詞包致謝 | **動畫迷因台詞詞包（預設關）**：MyGO!!!!!／Ave Mujica 熱門台詞候選線索參考 [@miyago9267](https://github.com/miyago9267) 維護的 [miyago9267/mygo-searcher](https://github.com/miyago9267/mygo-searcher) （僅作非複製候選線索，不複製上游資料檔，各 2–10 漢字短分句均獨立核對公開台詞）；海綿寶寶台詞感謝社群朋友投稿整理 |
 
 ---
 

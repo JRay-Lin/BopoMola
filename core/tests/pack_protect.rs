@@ -28,7 +28,7 @@ fn packs(tag: &str, medical: &[(&str, &[u8])]) -> Dir {
     let d = std::env::temp_dir().join(format!("shanjie-pack-protect-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    for (_, f) in PACK_FILES.iter().filter(|(b, _)| b & (PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO) == 0) {
+    for (_, f) in PACK_FILES.iter().filter(|(b, _)| b & (PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME) == 0) {
         let from = root().join("data/packs").join(f);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&from, d.join(f)).unwrap();

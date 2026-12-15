@@ -160,7 +160,7 @@ fn window_first(packs: Option<(&Path, u32)>, syls: &[&str]) -> Vec<String> {
 #[test]
 fn the_it_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_IT, 4);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME);
     let syls = ["ㄊㄨˊ", "ㄒㄧㄤˋ", "ㄕㄥ", "ㄔㄥˊ"];
     let (both, none) = (tempdir("it-both", Some(PACK)), tempdir("it-none", None));
     std::fs::write(both.join("it-add.tsv"), IT_PACK).unwrap();
@@ -187,7 +187,7 @@ const BEAUTY_PACK: &str = "ㄅㄧˋ-ㄌㄧˇ-ㄐㄧㄥ-ㄏㄨㄚˊ\t碧莉菁華
 #[test]
 fn the_beauty_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_BEAUTY, 16);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME);
     let syls = ["ㄅㄧˋ", "ㄌㄧˇ", "ㄐㄧㄥ", "ㄏㄨㄚˊ"];
     let (both, none) = (tempdir("beauty-both", Some(PACK)), tempdir("beauty-none", None));
     std::fs::write(both.join("beauty-add.tsv"), BEAUTY_PACK).unwrap();
@@ -216,11 +216,12 @@ const LEGAL_PACK: &str = "ㄑㄩㄢˊ-ㄈㄚˇ-ㄩㄢˋ-ㄉㄧㄢˇ\t權法院�
 
 #[test]
 fn the_medical_and_legal_packs_have_their_own_bits_and_files() {
-    assert_eq!((PACK_MEDICAL, PACK_LEGAL, PACK_ASTRO), (32, 64, 128));
+    assert_eq!((PACK_MEDICAL, PACK_LEGAL, PACK_ASTRO, PACK_ACGMEME), (32, 64, 128, 256));
     assert_eq!(PACK_FILES[5], (PACK_MEDICAL, "medical-add.tsv"));
     assert_eq!(PACK_FILES[6], (PACK_LEGAL, "legal-add.tsv"));
     assert_eq!(PACK_FILES[7], (PACK_ASTRO, "astro-add.tsv"));
-    assert_eq!(PACK_FILES.len(), 8);
+    assert_eq!(PACK_FILES[8], (PACK_ACGMEME, "acgmeme-add.tsv"));
+    assert_eq!(PACK_FILES.len(), 9);
     let m_syls = ["ㄒㄧㄣ", "ㄍㄨㄢˇ", "ㄔㄠ", "ㄕㄥ"];
     let l_syls = ["ㄑㄩㄢˊ", "ㄈㄚˇ", "ㄩㄢˋ", "ㄉㄧㄢˇ"];
     let (both, none) = (tempdir("ml-both", Some(PACK)), tempdir("ml-none", None));
@@ -278,6 +279,32 @@ fn the_astro_pack_has_its_own_bit_and_file() {
     }
 }
 
+/// docs/spec/lexicon-and-packs.md §4.1, §13: the anime meme quotes pack is bit 8 (`PACK_ACGMEME`, 256) and reads `acgmeme-add.tsv`,
+/// appended after the astrology pack. Fixture row is a made-up word the base lexicon cannot spell.
+const ACGMEME_PACK: &str = "ㄇㄧˊ-ㄧㄣ-ㄊㄞˊ-ㄘˊ\t迷因台詞\t-6.60980192\tacgmeme\n";
+
+#[test]
+fn the_acgmeme_pack_has_its_own_bit_and_file() {
+    assert_eq!(PACK_ACGMEME, 256);
+    assert_eq!(PACK_FILES[8], (PACK_ACGMEME, "acgmeme-add.tsv"));
+    let syls = ["ㄇㄧˊ", "ㄧㄣ", "ㄊㄞˊ", "ㄘˊ"];
+    let (both, none) = (tempdir("acgmeme-both", Some(PACK)), tempdir("acgmeme-none", None));
+    std::fs::write(both.join("acgmeme-add.tsv"), ACGMEME_PACK).unwrap();
+    std::fs::write(both.join("astro-add.tsv"), ASTRO_PACK).unwrap();
+    let plain = window_first(None, &syls);
+    assert!(plain.iter().all(|w| w != "迷因台詞"), "fixture already first without pack: {plain:?}");
+    let not_acgmeme = PACK_ALL & !PACK_ACGMEME;
+    assert_eq!(window_first(Some((&both, not_acgmeme)), &syls), plain, "acgmeme-add.tsv was read without PACK_ACGMEME");
+    assert_eq!(window_first(Some((&none, PACK_ACGMEME)), &syls), plain, "missing acgmeme-add.tsv changes the engine");
+    assert_eq!(window_first(Some((&both, PACK_ACGMEME)), &syls), vec!["迷因台詞"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_ALL)), &syls), vec!["迷因台詞"; 2]);
+    assert_eq!(window_first(Some((&both, PACK_ALL)), &["ㄗˇ", "ㄒㄧㄥ", "ㄍㄨㄚˋ", "ㄒㄧㄤˋ"]), vec!["紫星卦象"; 2]);
+    assert!(run(Some((&none, PACK_ACGMEME))) == run(None), "missing acgmeme-add.tsv changes full output");
+    for d in [both, none] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// docs/spec/lexicon-and-packs.md §4.1, §9.3: the meme pack is bit 3 (`PACK_MEME`, value 8) and reads `meme-add.tsv`, appended after the IT pack and before the beauty pack.
 /// Same checks as the beauty pack: its own bit and file, off (bit clear, or no file) is the engine without it, and it sits beside the others.
 /// The fixture row is a made-up word the base lexicon cannot spell (a fixture, so the test does not depend on the generated data/packs/meme-add.tsv), scored like the IT row.
@@ -286,7 +313,7 @@ const MEME_PACK: &str = "ㄇㄧˊ-ㄧㄣ-ㄍㄨㄥˇ-ㄕˋ\t迷因公式\t-6.609
 #[test]
 fn the_meme_pack_has_its_own_bit_and_file() {
     assert_eq!(PACK_MEME, 8);
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME);
     // read in bit order: the meme pack after the IT pack and before the beauty pack (docs/spec/lexicon-and-packs.md §4.1)
     assert_eq!(PACK_FILES[3], (PACK_MEME, "meme-add.tsv"));
     assert_eq!(PACK_FILES[4], (PACK_BEAUTY, "beauty-add.tsv"));
@@ -366,11 +393,11 @@ fn the_meme_pack_offers_whole_words_in_the_prediction_row() {
 #[test]
 fn an_unknown_pack_bit_is_refused() {
     let d = tempdir("bit", None);
-    // Bits 5, 6 and 7 are the medical, legal and astro packs; the first bit outside the known ones is 256.
-    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, 256))), Err(EngineError::LoadFailed)));
-    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, PACK_ALL | 256))), Err(EngineError::LoadFailed)));
+    // Bits 5, 6, 7 and 8 are the medical, legal, astro and acgmeme packs; the first bit outside the known ones is 512.
+    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, 512))), Err(EngineError::LoadFailed)));
+    assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, PACK_ALL | 512))), Err(EngineError::LoadFailed)));
     assert!(matches!(Engine::new_with_packs(&root().join("data/lexicon"), L, Some((&d, PACK_ALL << 1))), Err(EngineError::LoadFailed)));
-    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO);
+    assert_eq!(PACK_ALL, PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME);
     let _ = std::fs::remove_dir_all(d);
 }
 
