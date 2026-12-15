@@ -2236,6 +2236,16 @@ fn ensure_len(buf: &mut ScratchBuf, need: usize) -> &mut [f32] {
 }
 
 impl Scratch {
+    /// docs/spec/privacy.md §5.2: the prediction row's kept prefix is no longer reused, and its tokens are overwritten with zeros (its K/V and
+    /// residual rows stay until overwritten or reclaimed, like every other buffer's).
+    fn forget_pred(&mut self) {
+        let n = self.pred_len;
+        self.pred_len = 0;
+        if n > 0 {
+            self.pred_toks.ensure_len(n).fill(0.0);
+        }
+    }
+
     fn new(n_layers: usize, d: usize, ctx: usize, v: usize) -> Self {
         let max_rows = BATCH.checked_mul(ctx);
         let max_score_rows = ctx.checked_sub(1).and_then(|c| BATCH.checked_mul(c));
@@ -2426,6 +2436,8 @@ pub struct TinyLm {
     pred_scratch: ScratchSlot,
     /// docs/spec/prediction.md §3.3 step 8: how many rerank jobs (of every engine sharing this model) are planned, waiting or running (`RerankPending`).
     rerank_pending: std::sync::atomic::AtomicUsize,
+    /// docs/spec/privacy.md §5.2: `forget_pred_prefix` found the row's scratch in use; the next `ll_pred_starts` forgets the kept prefix first.
+    pred_forget: std::sync::atomic::AtomicBool,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -2745,6 +2757,7 @@ impl TinyLm {
             scratch: ScratchSlot::new(),
             pred_scratch: ScratchSlot::new(),
             rerank_pending: std::sync::atomic::AtomicUsize::new(0),
+            pred_forget: std::sync::atomic::AtomicBool::new(false),
             raw: raw.seal(),
         })
     }
@@ -2966,13 +2979,21 @@ impl TinyLm {
             let mut g = match self.pred_scratch.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(e)) => {
-                    let g = e.into_inner();
+                    let mut g = e.into_inner();
                     self.pred_scratch.clear_poison();
+                    // A call that stopped part way may have left the kept prefix half written (`pass1_cached` sets its length to 0 first, but
+                    // nothing is assumed of a poisoned scratch): it is not reused.
+                    if let Some(sc) = g.as_mut() {
+                        sc.forget_pred();
+                    }
                     g
                 }
                 Err(std::sync::TryLockError::WouldBlock) => return None,
             };
-            g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
+            let sc = g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
+            if self.pred_forget.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                sc.forget_pred();
+            }
             // A loan on the row's slot, so a `trim_memory` that finds it in use drops it on return (SEC-3A-01).
             let mut loan = ScratchLoan::Locked { slot: &self.pred_scratch, guard: Some(g) };
             match self.shared_prefix_ll(Backend::DEFAULT, &seqs, loan.as_mut(), true, || {}) {
@@ -2988,6 +3009,25 @@ impl TinyLm {
     /// (`RerankPending`); the prediction row then leaves the model alone.
     pub fn rerank_pending(&self) -> bool {
         self.rerank_pending.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// docs/spec/privacy.md §5.2: an engine clears its left text (send, Esc, reset, …): the prediction row's kept prefix (`Scratch::pred_toks`) is
+    /// forgotten now, or, when a row job holds the row's scratch, at the start of the next `ll_pred_starts`. Non-blocking; the scratch itself stays.
+    pub fn forget_pred_prefix(&self) {
+        self.pred_forget.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut g = match self.pred_scratch.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let g = e.into_inner();
+                self.pred_scratch.clear_poison();
+                g
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Some(sc) = g.as_mut() {
+            sc.forget_pred();
+        }
+        self.pred_forget.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn rerank_ll_with(&self, be: Backend, cands: &[&str], k: &str) -> Result<Vec<f64>, TinyLmError> {
@@ -3129,16 +3169,26 @@ impl TinyLm {
             }
         }
 
+        // Where each group's prefix K/V rows are. The prediction row's call (docs/spec/prediction.md §3.3 step 8) reads a group's first `hit` rows
+        // from the prefix its last call kept (`Scratch::pred_kv`); `scratch.kv` holds only the other rows, `r_kv` of them, a group's from `kv_off`.
+        // Otherwise `hit` is 0 and `scratch.kv` holds every prefix row, a group's from its prefix offset.
+        let (hit, kv_off, r_kv) = if pred_cache {
+            pred_hits(&groups, scratch)
+        } else {
+            (vec![0; groups.len()], pre_spans.iter().map(|&(off, _)| off).collect(), r_pre)
+        };
+
         // --- Pass 1 (§3.2): Prefix forward pass + single-call prefix K/V into `scratch.kv` ---
         let rd_pre = mul_checked(r_pre, d);
         let big_need_pre = mul_checked(12, rd_pre);
-        let kv_layer_stride = mul_checked(2, rd_pre);
+        let rd_kv = mul_checked(r_kv, d);
+        let kv_layer_stride = mul_checked(2, rd_kv);
         let kv_need = mul_checked(self.layers.len(), kv_layer_stride);
 
         let mut emb_tmp = vec![0f32; d];
         let mut s = vec![0f32; max_seq_len];
         let last_pre_lnf = if pred_cache {
-            self.pass1_cached(be, &groups, &pre_spans, scratch, max_seq_len)
+            self.pass1_cached(be, &groups, &hit, &kv_off, scratch, max_seq_len)
         } else {
             let x_pre = ensure_len(&mut scratch.x, rd_pre);
             let ln_pre = ensure_len(&mut scratch.ln, rd_pre);
@@ -3228,6 +3278,8 @@ impl TinyLm {
             let proj_suf = ensure_len(&mut scratch.proj, rd_suf);
             let big_suf = ensure_len(&mut scratch.big, big_need_suf);
             let kv_buf = &scratch.kv[..kv_need];
+            let (ctx_d, kept_stride) = (mul_checked(self.ctx, d), mul_checked(2, mul_checked(self.ctx, d)));
+            let kept: &[f32] = if pred_cache { scratch.pred_kv.ensure_len(mul_checked(self.layers.len(), kept_stride)) } else { &[] };
 
             for item in &suf_items {
                 let pre_len = pre_spans[item.group_idx].1;
@@ -3252,17 +3304,23 @@ impl TinyLm {
                     self.mul(be, ln_suf, &l.qkv_w, qkv_suf, (r_suf, d, 3 * d), false);
 
                     let kv_base = mul_checked(li, kv_layer_stride);
-                    let (k_pre, v_pre) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at(rd_pre);
+                    let (k_pre, v_pre) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at(rd_kv);
+                    let (k_kept, v_kept): (&[f32], &[f32]) =
+                        if pred_cache { kept[li * kept_stride..(li + 1) * kept_stride].split_at(ctx_d) } else { (&[], &[]) };
                     att_suf.fill(0.0);
                     for item in &suf_items {
-                        let (pre_off, pre_len) = pre_spans[item.group_idx];
+                        let (n, off, pre_len) = (hit[item.group_idx], kv_off[item.group_idx], pre_spans[item.group_idx].1);
                         let (suf_off, suf_len) = (item.suf_off, item.suf_len);
                         for hd in 0..h {
                             for rel in 0..suf_len - 1 {
                                 let abs_ti = pre_len + rel;
                                 let q = &qkv_suf[(suf_off + rel) * 3 * d + hd * dh..][..dh];
-                                for tj in 0..pre_len {
-                                    let k = &k_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                                for tj in 0..n {
+                                    let k = &k_kept[tj * d + hd * dh..][..dh];
+                                    s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                                }
+                                for tj in n..pre_len {
+                                    let k = &k_pre[(off + tj - n) * d + hd * dh..][..dh];
                                     s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
                                 }
                                 for rj in 0..=rel {
@@ -3274,8 +3332,12 @@ impl TinyLm {
                                 s[..=abs_ti].iter_mut().for_each(|e| *e = (*e - m).exp());
                                 let sum: f32 = s[..=abs_ti].iter().sum();
                                 let o = &mut att_suf[(suf_off + rel) * d + hd * dh..][..dh];
-                                for tj in 0..pre_len {
-                                    let v = &v_pre[(pre_off + tj) * d + hd * dh..][..dh];
+                                for tj in 0..n {
+                                    let v = &v_kept[tj * d + hd * dh..][..dh];
+                                    o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                                }
+                                for tj in n..pre_len {
+                                    let v = &v_pre[(off + tj - n) * d + hd * dh..][..dh];
                                     o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
                                 }
                                 for rj in 0..=rel {
@@ -3298,6 +3360,10 @@ impl TinyLm {
                 x_suf.iter_mut().zip(proj_suf.iter()).for_each(|(a, b)| *a += b);
             }
             layer_norm_into(x_suf, &self.lnf_w, &self.lnf_b, ln_suf);
+        }
+        // Pass 2 has read the kept rows: now the call's prefix may replace them.
+        if pred_cache {
+            keep_pred_prefix(&groups, &hit, &kv_off, r_kv, self.layers.len(), d, self.ctx, scratch);
         }
 
         // --- Pass 3 (§3.3): One combined `mul_logits` for shared first-token rows + remaining suffix rows ---
@@ -3363,56 +3429,37 @@ impl TinyLm {
         Ok(ll)
     }
 
-    /// docs/spec/prediction.md §3.3 step 8: Pass 1 of the prediction row with the prefix its last call kept (`Scratch::pred_toks`). Each group's prefix
-    /// shares its first n tokens with the kept one: their K/V rows are copied into `scratch.kv`, and only rows n.. are computed, attending to them, as
-    /// Pass 1 computes them (same order of every sum; the weights' products are row-independent, `APPLE_PREFIX_KV_MIN_D`). Fills `scratch.kv` for all
-    /// prefix rows and returns the final LayerNorm of each group's last prefix row, as Pass 1 does; then keeps the longest group's prefix.
+    /// docs/spec/prediction.md §3.3 step 8: Pass 1 of the prediction row with the prefix its last call kept (`Scratch::pred_kv`). A group's first
+    /// `hit` rows are the kept rows (same tokens at the same absolute positions: the same numbers); only its rows `hit..` are computed, into
+    /// `scratch.kv` from `kv_off`, attending to the kept rows then to the new ones, in Pass 1's order of every sum (the weights' products are
+    /// row-independent, `APPLE_PREFIX_KV_MIN_D`). Returns the final LayerNorm of each group's last prefix row, as Pass 1 does. When the call will keep
+    /// its prefix (`kept_group`), the kept length is set to 0 first and the new rows' residuals are written; `keep_pred_prefix` finishes after Pass 2.
     fn pass1_cached(
-        &self, be: Backend, groups: &[PrefixGroup], pre_spans: &[(usize, usize)], scratch: &mut Scratch, max_seq_len: usize,
+        &self, be: Backend, groups: &[PrefixGroup], hit: &[usize], kv_off: &[usize], scratch: &mut Scratch, max_seq_len: usize,
     ) -> Vec<f32> {
         let (d, h, nl, ctx) = (self.d, self.n_head, self.layers.len(), self.ctx);
         let dh = d / h;
         let scale = (dh as f32).sqrt();
-        let r_pre: usize = pre_spans.iter().map(|&(_, len)| len).sum();
-        let rd_pre = mul_checked(r_pre, d);
-        let kv_layer_stride = mul_checked(2, rd_pre);
-        let kept_stride = mul_checked(2, mul_checked(ctx, d));
-        let kept_len = scratch.pred_len;
-        let kept_toks = &scratch.pred_toks.ensure_len(ctx)[..kept_len];
-        let hit: Vec<usize> = groups.iter().map(|g| g.prefix.iter().zip(kept_toks).take_while(|(a, b)| **a == b.to_bits()).count()).collect();
-        let mut new_off = Vec::with_capacity(groups.len());
-        let mut r_new = 0usize;
-        for (g, &n) in groups.iter().zip(&hit) {
-            new_off.push(r_new);
-            r_new += g.prefix.len() - n;
-        }
+        let r_new: usize = groups.iter().zip(hit).map(|(g, &n)| g.prefix.len() - n).sum();
+        let rd_new = mul_checked(r_new, d);
+        let kv_layer_stride = mul_checked(2, rd_new);
+        let (ctx_d, kept_stride) = (mul_checked(ctx, d), mul_checked(2, mul_checked(ctx, d)));
         #[cfg(test)]
         prefix_kv_counter::PRED_NEW_ROWS.with(|c| c.set(r_new));
 
-        let kv_buf = ensure_len(&mut scratch.kv, mul_checked(nl, kv_layer_stride));
-        let kept_kv = scratch.pred_kv.ensure_len(mul_checked(nl, kept_stride));
-        for (gi, &n) in hit.iter().enumerate() {
-            let pre_off = pre_spans[gi].0;
-            for li in 0..nl {
-                let (src, dst) = (li * kept_stride, li * kv_layer_stride);
-                kv_buf[dst + pre_off * d..dst + (pre_off + n) * d].copy_from_slice(&kept_kv[src..src + n * d]);
-                let (src, dst) = (src + ctx * d, dst + rd_pre);
-                kv_buf[dst + pre_off * d..dst + (pre_off + n) * d].copy_from_slice(&kept_kv[src..src + n * d]);
-            }
-        }
-
-        let rd_new = mul_checked(r_new, d);
         if r_new > 0 {
             let x = ensure_len(&mut scratch.x, rd_new);
             let ln = ensure_len(&mut scratch.ln, rd_new);
             let proj = ensure_len(&mut scratch.proj, rd_new);
             let big = ensure_len(&mut scratch.big, mul_checked(12, rd_new));
+            let kv_buf = ensure_len(&mut scratch.kv, mul_checked(nl, kv_layer_stride));
+            let kept: &[f32] = scratch.pred_kv.ensure_len(mul_checked(nl, kept_stride));
             let mut emb_tmp = vec![0f32; d];
             for (gi, g) in groups.iter().enumerate() {
                 for ti in hit[gi]..g.prefix.len() {
                     self.emb_row(g.prefix[ti] as usize, &mut emb_tmp);
                     let p = &self.pos[ti * d..][..d];
-                    let r = new_off[gi] + ti - hit[gi];
+                    let r = kv_off[gi] + ti - hit[gi];
                     x[r * d..(r + 1) * d].iter_mut().zip(emb_tmp.iter().zip(p)).for_each(|(o, (a, b))| *o = a + b);
                 }
             }
@@ -3426,33 +3473,37 @@ impl TinyLm {
                     layer_norm_into(x, &l.ln1_w, &l.ln1_b, ln);
                     self.mul(be, ln, &l.qkv_w, qkv, (r_new, d, 3 * d), false);
                     let kv_base = mul_checked(li, kv_layer_stride);
-                    let (k_layer, v_layer) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at_mut(rd_pre);
-                    for (gi, g) in groups.iter().enumerate() {
-                        for ti in hit[gi]..g.prefix.len() {
-                            let r = new_off[gi] + ti - hit[gi];
-                            let dst = (pre_spans[gi].0 + ti) * d;
-                            k_layer[dst..dst + d].copy_from_slice(&qkv[r * 3 * d + d..r * 3 * d + 2 * d]);
-                            v_layer[dst..dst + d].copy_from_slice(&qkv[r * 3 * d + 2 * d..r * 3 * d + 3 * d]);
-                        }
+                    let (k_new, v_new) = kv_buf[kv_base..kv_base + kv_layer_stride].split_at_mut(rd_new);
+                    for (ri, row) in qkv.chunks_exact(3 * d).enumerate() {
+                        k_new[ri * d..(ri + 1) * d].copy_from_slice(&row[d..2 * d]);
+                        v_new[ri * d..(ri + 1) * d].copy_from_slice(&row[2 * d..3 * d]);
                     }
+                    let (k_kept, v_kept) = kept[li * kept_stride..(li + 1) * kept_stride].split_at(ctx_d);
                     att.fill(0.0);
                     for (gi, g) in groups.iter().enumerate() {
-                        let pre_off = pre_spans[gi].0;
+                        let (n, off) = (hit[gi], kv_off[gi]);
                         for hd in 0..h {
-                            for ti in hit[gi]..g.prefix.len() {
-                                let r = new_off[gi] + ti - hit[gi];
-                                let q = &qkv[r * 3 * d + hd * dh..][..dh];
-                                for tj in 0..=ti {
-                                    let k = &k_layer[(pre_off + tj) * d + hd * dh..][..dh];
+                            for ti in n..g.prefix.len() {
+                                let q = &qkv[(off + ti - n) * 3 * d + hd * dh..][..dh];
+                                for tj in 0..n {
+                                    let k = &k_kept[tj * d + hd * dh..][..dh];
+                                    s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
+                                }
+                                for tj in n..=ti {
+                                    let k = &k_new[(off + tj - n) * d + hd * dh..][..dh];
                                     s[tj] = q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / scale;
                                 }
                                 let m = s[..=ti].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                                 // Scalar exp on both paths: identical to `hidden()`.
                                 s[..=ti].iter_mut().for_each(|e| *e = (*e - m).exp());
                                 let sum: f32 = s[..=ti].iter().sum();
-                                let o = &mut att[r * d + hd * dh..][..dh];
-                                for tj in 0..=ti {
-                                    let v = &v_layer[(pre_off + tj) * d + hd * dh..][..dh];
+                                let o = &mut att[(off + ti - n) * d + hd * dh..][..dh];
+                                for tj in 0..n {
+                                    let v = &v_kept[tj * d + hd * dh..][..dh];
+                                    o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
+                                }
+                                for tj in n..=ti {
+                                    let v = &v_new[(off + tj - n) * d + hd * dh..][..dh];
                                     o.iter_mut().zip(v).for_each(|(o, v)| *o += s[tj] / sum * v);
                                 }
                             }
@@ -3472,41 +3523,28 @@ impl TinyLm {
             }
         }
 
-        // The residual of a row after the last layer: a kept row (n of them shared) or a row just computed.
+        // The residual of a row after the last layer: a kept row, or a row just computed.
         let x_new = &scratch.x.ensure_len(rd_new)[..rd_new];
-        let kept_x = scratch.pred_x.ensure_len(mul_checked(ctx, d));
+        let kept_x = scratch.pred_x.ensure_len(ctx_d);
         let mut last_pre_x = Vec::with_capacity(mul_checked(groups.len(), d));
         for (gi, g) in groups.iter().enumerate() {
             let ti = g.prefix.len() - 1;
             if ti < hit[gi] {
                 last_pre_x.extend_from_slice(&kept_x[ti * d..(ti + 1) * d]);
             } else {
-                let r = new_off[gi] + ti - hit[gi];
+                let r = kv_off[gi] + ti - hit[gi];
                 last_pre_x.extend_from_slice(&x_new[r * d..(r + 1) * d]);
             }
         }
-
-        // Keep the longest prefix (the first of equal ones): its rows n.. replace the kept ones; rows ..n are already the same numbers.
-        if let Some(gi) = (0..groups.len()).rev().max_by_key(|&gi| groups[gi].prefix.len()) {
-            let (g, n, pre_off) = (&groups[gi], hit[gi], pre_spans[gi].0);
-            let len = g.prefix.len();
-            for ti in n..len {
-                let r = new_off[gi] + ti - n;
+        // Pass 2 still reads the kept K/V rows, which `keep_pred_prefix` replaces after it; the kept length is 0 until then, so a call that stops
+        // in between (a panic, a poisoned lock) leaves nothing half kept.
+        if let Some(gi) = kept_group(groups, hit) {
+            scratch.pred_len = 0;
+            let (n, off) = (hit[gi], kv_off[gi]);
+            for ti in n..groups[gi].prefix.len() {
+                let r = off + ti - n;
                 kept_x[ti * d..(ti + 1) * d].copy_from_slice(&x_new[r * d..(r + 1) * d]);
             }
-            let kv_buf = &scratch.kv.ensure_len(mul_checked(nl, kv_layer_stride))[..];
-            let kept_kv = scratch.pred_kv.ensure_len(mul_checked(nl, kept_stride));
-            for li in 0..nl {
-                let (src, dst) = (li * kv_layer_stride, li * kept_stride);
-                kept_kv[dst + n * d..dst + len * d].copy_from_slice(&kv_buf[src + (pre_off + n) * d..src + (pre_off + len) * d]);
-                let (src, dst) = (src + rd_pre, dst + ctx * d);
-                kept_kv[dst + n * d..dst + len * d].copy_from_slice(&kv_buf[src + (pre_off + n) * d..src + (pre_off + len) * d]);
-            }
-            let toks = scratch.pred_toks.ensure_len(ctx);
-            for (t, &id) in toks.iter_mut().zip(&g.prefix) {
-                *t = f32::from_bits(id);
-            }
-            scratch.pred_len = len;
         }
         layer_norm(&last_pre_x, &self.lnf_w, &self.lnf_b)
     }
@@ -4025,6 +4063,50 @@ mod prefix_kv_counter {
         /// The prefix rows the row's last `pass1_cached` computed (the rest came from the kept prefix).
         pub(super) static PRED_NEW_ROWS: Cell<usize> = const { Cell::new(usize::MAX) };
     }
+}
+
+/// docs/spec/prediction.md §3.3 step 8: how many first rows of each group's prefix are the kept prefix's (`Scratch::pred_toks`, `pred_len` of them),
+/// where each group's other rows go in `scratch.kv` (packed in group order), and how many those are.
+fn pred_hits(groups: &[PrefixGroup], scratch: &mut Scratch) -> (Vec<usize>, Vec<usize>, usize) {
+    let kept_len = scratch.pred_len;
+    let kept = &scratch.pred_toks.ensure_len(kept_len)[..kept_len];
+    let hit: Vec<usize> = groups.iter().map(|g| g.prefix.iter().zip(kept).take_while(|(a, b)| **a == b.to_bits()).count()).collect();
+    let mut kv_off = Vec::with_capacity(groups.len());
+    let mut r_new = 0usize;
+    for (g, &n) in groups.iter().zip(&hit) {
+        kv_off.push(r_new);
+        r_new += g.prefix.len() - n;
+    }
+    (hit, kv_off, r_new)
+}
+
+/// The group whose prefix the call keeps: the longest (the first of equal ones), unless it is all kept rows already (then the kept prefix stays,
+/// whatever its length).
+fn kept_group(groups: &[PrefixGroup], hit: &[usize]) -> Option<usize> {
+    let gi = (0..groups.len()).rev().max_by_key(|&gi| groups[gi].prefix.len())?;
+    (hit[gi] < groups[gi].prefix.len()).then_some(gi)
+}
+
+/// After Pass 2: the kept group's new K/V rows (in `scratch.kv`) and tokens become the kept prefix (`pass1_cached` wrote their residuals and set the
+/// kept length to 0); its first `hit` rows are the kept ones already.
+#[allow(clippy::too_many_arguments)]
+fn keep_pred_prefix(groups: &[PrefixGroup], hit: &[usize], kv_off: &[usize], r_kv: usize, nl: usize, d: usize, ctx: usize, scratch: &mut Scratch) {
+    let Some(gi) = kept_group(groups, hit) else { return };
+    let (g, n, off) = (&groups[gi], hit[gi], kv_off[gi]);
+    let len = g.prefix.len();
+    let (rd_kv, ctx_d) = (mul_checked(r_kv, d), mul_checked(ctx, d));
+    let kv_buf = &scratch.kv.ensure_len(mul_checked(nl, mul_checked(2, rd_kv)))[..];
+    let kept = scratch.pred_kv.ensure_len(mul_checked(nl, mul_checked(2, ctx_d)));
+    for li in 0..nl {
+        for (src, dst) in [(li * 2 * rd_kv, li * 2 * ctx_d), (li * 2 * rd_kv + rd_kv, li * 2 * ctx_d + ctx_d)] {
+            kept[dst + n * d..dst + len * d].copy_from_slice(&kv_buf[src + off * d..src + (off + len - n) * d]);
+        }
+    }
+    let toks = scratch.pred_toks.ensure_len(ctx);
+    for (t, &id) in toks.iter_mut().zip(&g.prefix) {
+        *t = f32::from_bits(id);
+    }
+    scratch.pred_len = len;
 }
 
 /// One effective-prefix group for `rerank_ll` (ITEM-E §3.1): all non-empty candidates whose
@@ -8236,6 +8318,9 @@ mod tests {
             vec![(&cands, key(4))],
             vec![(&cands[..2], key(12)), (&cands[2..], key(9))],
             vec![(&cands[..1], key(12)), (&cands[1..], key(14))],
+            // Kept: the first 14 characters. One start shares 12 of them, a longer one only 6: the longer one's prefix replaces the kept one after
+            // Pass 2, which still reads the 12 kept rows.
+            vec![(&cands[..2], key(12)), (&cands[2..], format!("{}{}", key(6), "完全不同的前文接下去"))],
             vec![(&cands, "完全不同的前文".to_string())],
         ];
         for (i, c) in calls.iter().enumerate() {
@@ -8261,13 +8346,61 @@ mod tests {
                 match i {
                     1 => assert_eq!(new_rows, 1, "call 1 computes only the new character's row"),
                     2 | 3 => assert_eq!(new_rows, 0, "call {i}: the whole prefix is kept"),
-                    6 => assert!(new_rows > 1, "call 6: a different text computes its rows"),
+                    7 => assert!(new_rows > 1, "call 7: a different text computes its rows"),
                     _ => {}
                 }
             }
         }
         m.trim_memory();
         assert!(!m.has_pred_scratch() && m.pred_kept_len() == 0, "trim_memory drops the kept prefix with the row's scratch");
+    }
+
+    /// docs/spec/privacy.md §5.2 and semantic-rerank.md §2.4: the row's kept prefix is not reused after `forget_pred_prefix` (now when the scratch is
+    /// free, at the next call when a row job holds it) nor after the row's scratch was poisoned; the LLs stay those of a fresh scratch.
+    #[test]
+    fn the_kept_prefix_is_forgotten_and_not_reused_after_a_poison() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let m = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        #[cfg(target_vendor = "apple")]
+        if m.d < APPLE_PREFIX_KV_MIN_D {
+            return;
+        }
+        let cands = ["天氣", "我們", "公園"];
+        let key = m.key_for_pred("今天下午我們一起去公園", 2);
+        let call = || {
+            let ll = m.ll_pred(&cands, &key).unwrap().unwrap();
+            (bits(&ll), prefix_kv_counter::PRED_NEW_ROWS.with(|c| c.get()))
+        };
+        let (want, full) = call();
+        assert!(full > 1 && m.pred_kept_len() == full, "premise: the call kept its {full} rows");
+        assert_eq!(call(), (want.clone(), 0), "premise: the same key reuses every row");
+
+        // Forgotten while the scratch is free: at once, the tokens zeroed.
+        m.forget_pred_prefix();
+        assert_eq!(m.pred_kept_len(), 0);
+        {
+            let mut g = m.pred_scratch.lock().unwrap();
+            let sc = g.as_mut().unwrap();
+            assert!(sc.pred_toks.ensure_len(full).iter().all(|&t| t.to_bits() == 0), "the kept tokens are zeroed");
+        }
+        assert_eq!(call(), (want.clone(), full), "nothing reused after forgetting");
+
+        // Forgotten while a row job holds the scratch: at the start of the next call.
+        {
+            let _held = m.pred_scratch.lock().unwrap();
+            m.forget_pred_prefix();
+        }
+        assert_eq!(m.pred_kept_len(), full, "premise: the scratch was held, the prefix is still there");
+        assert_eq!(call(), (want.clone(), full), "the next call forgets it first");
+
+        // Poisoned while held: the next call does not reuse the kept prefix.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.pred_scratch.lock().unwrap();
+            panic!("poison the row's scratch");
+        }));
+        assert!(m.pred_scratch.is_poisoned(), "premise: poisoned");
+        assert_eq!(call(), (want, full), "a poisoned scratch's kept prefix is not reused");
+        assert!(!m.pred_scratch.is_poisoned());
     }
 
     /// SEC-3A-01 / SEC-3A-04: concurrent reranks and `trim_memory()` calls never deadlock, never

@@ -3666,6 +3666,10 @@ impl Engine {
     fn clear_left(&mut self) {
         self.left.clear();
         self.left_full.clear();
+        // docs/spec/privacy.md §5.2: the prediction row's kept prefix (`TinyLm::forget_pred_prefix`) goes with the left text.
+        if let Some(m) = &self.tinylm {
+            m.forget_pred_prefix();
+        }
         self.left_cut = false;
         self.recur = RecurGrams::default();
         self.recur_gen = self.recur_gen.wrapping_add(1);
