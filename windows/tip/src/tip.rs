@@ -5857,6 +5857,64 @@ mod tests {
         assert!(!should_show_post_key_idle_hint(idle_due_4, Some(welcome_mismatch), false));
     }
 
+    #[test]
+    fn shift_enter_commit_only_tip_preserves_cjk_spacing_and_interrupts_shift_tap() {
+        use crate::cjk_spacing::{self, LastCharKind};
+        use crate::shift_tap::{ShiftEnv, ShiftSide, ShiftTap};
+
+        let shift = Mods { shift: true, ..Mods::default() };
+        let shift_bits = mods_to_bits(shift);
+        let shift_enter_key = keys::map_key(0x0D, shift, false).expect("VK_RETURN maps to Key");
+        assert_eq!(shift_enter_key.kind, 3);
+        assert_eq!(shift_enter_key.modifiers, keys::MOD_SHIFT);
+        let cfg = ClientConfig::default();
+
+        // 1. may_eat claims Shift+Enter while composing and passes it through when idle.
+        assert!(keys::may_eat(&cfg, true, false, shift_enter_key));
+        assert!(!keys::may_eat(&cfg, false, false, shift_enter_key));
+
+        // 2. When host sets `out.handled == true` with non-empty `out.commit` (`ShiftEnterCommitOnly = 1`),
+        //    `apply_key_out_port` eats the key (`eaten = true`), skips `note_unhandled_passthrough`, and
+        //    `cjk_spacing::apply` preserves `LastCharKind::Han`.
+        let mut out_handled = out_with("", "你", -1, 0, vec![]);
+        out_handled.handled = true;
+        assert_eq!(passthrough_commit_char(true, &out_handled, 0x0D, shift), None);
+        let (_, kind_after_commit) = cjk_spacing::apply(LastCharKind::Unknown, &out_handled.commit);
+        assert_eq!(kind_after_commit, LastCharKind::Han);
+
+        let make_meta = || PendingKeyMeta {
+            vk: 0x0D,
+            mods: shift_bits,
+            composing_before: true,
+            t_start_us: 1_000,
+        };
+        let mut port_on = MockTipPort::new(make_meta());
+        let applied_on = apply_key_out_port(&mut port_on, make_meta(), &out_handled, 2_000, 1).expect("apply ok");
+        assert!(applied_on.eaten, "Shift+Enter commit-only must be eaten (no newline to app)");
+        assert!(port_on.unhandled_passthroughs.is_empty(), "handled=true must not call note_unhandled_passthrough");
+        assert_eq!(port_on.kind_reset_calls, 0);
+
+        // Contrast: `out.handled == false` (`ShiftEnterCommitOnly = 0`) notifies unhandled passthrough
+        // so `LastCharKind` resets to `Unknown` via `passthrough_next_kind(0x0D, shift)`.
+        let mut out_unhandled = out_with("", "你", -1, 0, vec![]);
+        out_unhandled.handled = false;
+        assert_eq!(passthrough_commit_char(true, &out_unhandled, 0x0D, shift), None);
+        let mut port_off = MockTipPort::new(make_meta());
+        let applied_off = apply_key_out_port(&mut port_off, make_meta(), &out_unhandled, 2_000, 1).expect("apply ok");
+        assert!(!applied_off.eaten);
+        assert_eq!(port_off.unhandled_passthroughs, vec![0x0D]);
+        assert_eq!(cjk_spacing::passthrough_next_kind(0x0D, shift), LastCharKind::Unknown);
+
+        // 3. `VK_RETURN` (0x0D) is a non-Shift key -> `observe_shift_or_interrupt_down` calls `shift_tap.interrupt()`,
+        //    so releasing Shift after `Shift+Enter` never triggers a Chinese/English toggle.
+        #[cfg(windows)]
+        assert!(!crate::shift_tap::is_shift_vk(0x0D));
+        let mut tap = ShiftTap::default();
+        tap.on_shift_down(ShiftSide::Left, false, ShiftEnv { left_down: true, ..Default::default() }, 1_000);
+        tap.interrupt();
+        assert_eq!(tap.on_shift_up(ShiftSide::Left, ShiftEnv::default(), 1_050), None);
+    }
+
     #[cfg(windows)]
     fn well_known_sid_bytes(kind: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<u8> {
         use windows::Win32::Security::{CreateWellKnownSid, PSID};
