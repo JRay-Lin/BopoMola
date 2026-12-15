@@ -478,11 +478,11 @@
 
 - 組字區有字、無修飾鍵的 Enter（規則 19、12a）：送出組字區顯示的整串，未完成的注音符號照它在畫面上的位置一起送出（游標在中間打「你好嗎」← 兩次再打 ㄅ，Enter 送出「你ㄅ好嗎」），然後清空組字區；只有未完成音節時送出那幾個符號（ㄅ、ㄋㄧ）。`handled` 1。與蘋果注音實測相同。
 - Shift+Enter（規則 19a、12b）：先送出同樣的整串，再直通這個鍵（`handled` 0、`commit` 非空），App 收到換行。蘋果注音相同。
-- macOS「鍵盤」設定的「Shift + Enter 只確認組字」（偏好鍵 `shiftEnterCommitOnly`，預設關）開啟時，殼會吃掉已送出組字的 Shift+Enter（含數字鍵盤 Enter），避免 App 收到換行。空組字區照常直通，注音候選窗與已進入的預測列照常選取。漢語拼音組字中原本會吃掉 Shift+Enter 並保留組字，開啟後改用該排列的 Enter 規則送出已選字和原始字母（選中文候選仍用空白鍵）。
+- macOS「鍵盤」設定與 Linux `bopomola-settings`「一般 → 鍵盤」的「Shift + Enter 只確認組字」（macOS 偏好鍵 `shiftEnterCommitOnly`、Linux `settings.conf` `ShiftEnterCommitOnly`，皆預設關）開啟時，殼會吃掉已送出組字的 Shift+Enter（含數字鍵盤 Enter），避免 App 收到換行。空組字區照常直通，注音候選窗與已進入的預測列照常選取。漢語拼音組字中原本會吃掉 Shift+Enter 並保留組字，開啟後改用該排列的 Enter 規則送出已選字和原始字母（選中文候選仍用空白鍵）。
 - 候選窗開著、預測列已進入時，Enter 與 Shift+Enter 都是選取（規則 6、1d），不送出也不換行。
 - Option、Command、Control＋Enter 走規則 1，直通且不改狀態（Enter 不是規則 1o 的鍵）；數字鍵盤的 Enter 與 Return 同一種按鍵。
 - 學習只看組字區已解出的部分（`learn_commit` 的輸入是解碼後的顯示文字，不含未完成符號）；未完成的符號不學、不進前文鍵。預測列清掉。
-- 驗證：`core/tests/engine.rs` 的 `enter_commits_what_is_shown_unfinished_symbols_included`（只有未完成音節、尾端有未完成音節、游標在中間、Shift+Enter 有無未完成音節、⌘Enter 直通且規則 13 仍吃掉 ↑）；`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testShiftEnterCommitsThenPassesTheKeyOn`、`testShiftEnterCommitOnlyConsumesTheKeyWhenTextIsCommitted`、`testShiftEnterCommitOnlyRestoresPreferenceAndPreservesShortcuts`、`testShiftEnterCommitOnlyPreservesRawPinyinInput`、`testPinyinShiftEnterLeavesCompositionIntactByDefault`、`testShiftEnterCommitOnlySelectsAnEnteredPredictionBeforeCommitting`；`macos/Tests/ShanjieKitTests/CJKSpacingTests.swift` 的 `testShiftEnterCommitOnlyPreservesSpacingContext`。
+- 驗證：`core/tests/engine.rs` 的 `enter_commits_what_is_shown_unfinished_symbols_included`（只有未完成音節、尾端有未完成音節、游標在中間、Shift+Enter 有無未完成音節、⌘Enter 直通且規則 13 仍吃掉 ↑）；`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testShiftEnterCommitsThenPassesTheKeyOn`、`testShiftEnterCommitOnlyConsumesTheKeyWhenTextIsCommitted`、`testShiftEnterCommitOnlyRestoresPreferenceAndPreservesShortcuts`、`testShiftEnterCommitOnlyPreservesRawPinyinInput`、`testPinyinShiftEnterLeavesCompositionIntactByDefault`、`testShiftEnterCommitOnlySelectsAnEnteredPredictionBeforeCommitting`；`macos/Tests/ShanjieKitTests/CJKSpacingTests.swift` 的 `testShiftEnterCommitOnlyPreservesSpacingContext`；Linux 為 `linux/settings-file`（`ShiftEnterCommitOnly` 解析與夾限）、`linux/engine/src/keys.rs`（`shift_enter_prepare_matrix`、`shift_enter_apply_rules`、`update_composing_ctx_state_table`）、`linux/engine/src/reload.rs`（單獨熱重載）、`linux/fcitx5-client/tests/socket.rs`（`shift_enter_commit_only_eats_and_preserves_cjk_spacing_context`），以及 `socket_e2e.py`／`ibus_e2e.py`／`fcitx5_e2e.py`。
 
 ### 7.2 其他送出路徑
 

@@ -52,6 +52,8 @@ static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
 static SCHEME2: AtomicBool = AtomicBool::new(false);
 /// Simplified Chinese output is in force (read from the settings file before any engine object exists; updated on hot-reload).
 static SIMPLIFIED: AtomicBool = AtomicBool::new(false);
+/// `Shift + Enter` commit-only mode (read from `settings.conf` at startup and updated unconditionally on every hot-reload).
+static SHIFT_ENTER_COMMIT_ONLY: AtomicBool = AtomicBool::new(false);
 /// Non-blocking channel from IBus `PropertyActivate("SimplifiedOutput")` to the reloader thread (`SEC-01`).
 type SimplifiedWriteReq = (bool, Option<(ObjectServer, OwnedObjectPath)>);
 static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<SimplifiedWriteReq>> = OnceLock::new();
@@ -62,6 +64,10 @@ fn scheme2() -> bool {
 
 fn simplified() -> bool {
     SIMPLIFIED.load(Ordering::Acquire)
+}
+
+pub(crate) fn shift_enter_commit_only() -> bool {
+    SHIFT_ENTER_COMMIT_ONLY.load(Ordering::Acquire)
 }
 
 /// `FocusId` (LINUX-C2S §2.1 item 4, probe P2). Stays false: with it true ibus-daemon serves every input context with one engine
@@ -157,6 +163,7 @@ pub(crate) fn shuangpin_payload(s: &shanjie_win_proto::settings::Settings) -> en
 /// passes `None` and writes none (that line times the IBus worker's bus join, which the socket entry does not have).
 pub(crate) fn load_and_install(
     s: shanjie_win_proto::settings::Settings,
+    extras: config::LinuxExtras,
     stamp: Option<bopomola_engine::reload::Stamp>,
     restarted: Option<bool>,
 ) {
@@ -206,6 +213,7 @@ pub(crate) fn load_and_install(
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
     let learning = open_learning(e);
+    SHIFT_ENTER_COMMIT_ONLY.store(extras.shift_enter_commit_only, Ordering::Release);
     engine::install_with_learning(e, &s, learning);
     // Keys stop being NotReady here. 0 ms when the models were ready before the worker joined the bus.
     if let Some(restarted) = restarted {
@@ -219,11 +227,12 @@ pub(crate) fn load_and_install(
                 .spawn(move || {
                     crate::guard::run((), || {
                         let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
-                        let apply_snapshot = |next: ws::Settings| {
-                            // LINUX-C8 / SEC-03: keep both `SCHEME2` and `SIMPLIFIED` synced with the live engine on every reload.
+                        let apply_snapshot = |next: ws::Settings, next_extras: config::LinuxExtras| {
+                            // LINUX-C8 / SEC-03: keep `SCHEME2`, `SIMPLIFIED`, and `SHIFT_ENTER_COMMIT_ONLY` synced on every reload.
                             r.apply(next);
                             SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
                             SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                            SHIFT_ENTER_COMMIT_ONLY.store(next_extras.shift_enter_commit_only, Ordering::Release);
                         };
                         reload::watch_with_writes(
                             &path,
@@ -258,10 +267,11 @@ pub(crate) fn load_and_install(
             let _ = std::thread::Builder::new().spawn(move || {
                 crate::guard::run((), || {
                     let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
-                    reload::watch(&path, stamp, |next| {
+                    reload::watch(&path, stamp, |next, next_extras| {
                         r.apply(next);
                         SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
                         SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                        SHIFT_ENTER_COMMIT_ONLY.store(next_extras.shift_enter_commit_only, Ordering::Release);
                     })
                 })
             });
@@ -477,9 +487,10 @@ pub fn run(restarted: bool) -> i32 {
     // LINUX-C8: libchewing's habits (key scheme 2, punctuation layout 2) unless the file says otherwise; `engine::load_with_settings`
     // adds the Linux punctuation table (the Windows one) for the other habits. Read here, before the bus is joined, so `SCHEME2`
     // is set before any engine object exists.
-    let (s, stamp) = config::load();
+    let (s, extras, stamp) = config::load();
     SCHEME2.store(s.key_scheme == 2, Ordering::Release);
     SIMPLIFIED.store(s.simplified_output, Ordering::Release);
+    SHIFT_ENTER_COMMIT_ONLY.store(extras.shift_enter_commit_only, Ordering::Release);
     // Synchronously bind `ibus.sock` before spawning model loading; RAII guard unlinks it on every exit path (including bus-join return 4).
     // Any bind failure (RuntimeDir, Unsafe, Busy) logs a fixed line and lets the IBus input method continue serving normally.
     let _ctrl_guard = match socket::bind_named(
@@ -515,7 +526,7 @@ pub fn run(restarted: bool) -> i32 {
         if let Some(ms) = std::env::var("BOPOMOLA_TEST_LOAD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_millis(ms.min(60_000)));
         }
-        load_and_install(s, stamp, Some(restarted));
+        load_and_install(s, extras, stamp, Some(restarted));
     });
     let conn = zbus::blocking::connection::Builder::address(addr.as_str())
         .and_then(|b| b.serve_at(FACTORY_PATH, Factory))
@@ -759,6 +770,7 @@ impl Engine {
         let owner = self.owner;
         let passthrough = self.gate.passthrough();
         let full_width = self.full_width;
+        let composing_before = self.composing;
         let (a, fw) = rl::send_key(
             &DIAG,
             owner.ctx,
@@ -766,8 +778,18 @@ impl Engine {
             passthrough,
             key,
             |k| {
+                let (core_key, commit_only) = keys::shift_enter_prepare(
+                    k,
+                    composing_before,
+                    engine::client_config().layout,
+                    shift_enter_commit_only(),
+                );
                 let auth = self.auth();
-                engine::key_with_full_width(owner, k, policy(), &[], auth, full_width)
+                let (mut a, fw) = engine::key_with_full_width(owner, core_key, policy(), &[], auth, full_width);
+                if let Answer::Out(ref mut o) = a {
+                    keys::shift_enter_apply(o, commit_only);
+                }
+                (a, fw)
             },
             |(a, _)| answered(a),
             record,

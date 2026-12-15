@@ -1008,3 +1008,117 @@ fn simplified_output_config_sync_toggle_persistence_and_password_gate() {
     assert!(std::fs::read_to_string(&conf_path).unwrap().contains("SimplifiedOutput=1"));
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn shift_enter_commit_only_eats_and_preserves_cjk_spacing_context() {
+    const SHIFT: u32 = 1 << 0;
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+    const KP_ENTER: (u32, u32) = (0xff8d, 96 + 8);
+
+    let d = tmp("shiftenter");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { cjk_spacing: true, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            match m {
+                ClientMsg::Key { key, .. } => {
+                    seen.push((key.kind, key.ch, key.modifiers));
+                    let out = match seen.len() {
+                        // 1, 3, 5: 'h' starts composition
+                        1 | 3 | 5 => out_with("測"),
+                        // 2 (Shift+Return), 4 (Shift+KP_Enter): commit-only on -> handled = true
+                        2 | 4 => Out { handled: true, commit: w("測試"), ..out_with("") },
+                        // 6 (Shift+Return): commit-only off -> handled = false
+                        _ => Out { handled: false, commit: w("測試"), ..out_with("") },
+                    };
+                    send(&mut s, seq, &ServerMsg::Out(out));
+                }
+                ClientMsg::SetAscii { .. } => {
+                    send(&mut s, seq, &ServerMsg::Out(out_with("")));
+                }
+                _ => {}
+            }
+        }
+        seen
+    });
+
+    let shift_tap = |c: &mut Client, x: &mut addon::Ctx| {
+        let _ = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+        let (f, _) = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+        assert!(f & addon::MODE != 0);
+    };
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // 1. Shift+Return with commit-only on: EAT | APPLY, commits "測試", preserves CjkSpacing Han context for 'a' -> " a".
+    let (fh, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh & addon::EAT != 0 && x.composing());
+    let (fr, or) = c.key(&mut x, RETURN.0, RETURN.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fr & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&or.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+    shift_tap(&mut c, &mut x);
+    assert!(!x.ascii());
+
+    // 2. Shift+KP_Enter with commit-only on: identical EAT | APPLY and CjkSpacing preservation.
+    c.focus_in(&mut x, b"kate");
+    let (fh2, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh2 & addon::EAT != 0 && x.composing());
+    let (fk, ok) = c.key(&mut x, KP_ENTER.0, KP_ENTER.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fk & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&ok.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa2, oa2) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa2 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa2.unwrap().commit).unwrap(), " a");
+    shift_tap(&mut c, &mut x);
+    assert!(!x.ascii());
+
+    // 3. Contrast: Shift+Return with commit-only off (handled == false): no EAT, commits "測試", resets last_char_kind so 'a' passes through.
+    c.focus_in(&mut x, b"kate");
+    let (fh3, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh3 & addon::EAT != 0 && x.composing());
+    let (fu, ou) = c.key(&mut x, RETURN.0, RETURN.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fu & addon::EAT, 0);
+    assert!(fu & addon::APPLY != 0);
+    assert_eq!(String::from_utf16(&ou.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa3, oa3) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa3, addon::PASS);
+    assert!(oa3.is_none());
+
+    drop(c);
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+        ]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}

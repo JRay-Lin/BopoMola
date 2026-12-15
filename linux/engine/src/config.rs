@@ -6,16 +6,22 @@
 
 #[cfg(unix)]
 pub use bopomola_settings_file::read_hardened;
-pub use bopomola_settings_file::{parse, path, Refused, FILE_MAX, LINE_MAX};
+pub use bopomola_settings_file::{parse, parse_all, path, LinuxExtras, Refused, FILE_MAX, LINE_MAX, VAL_SHIFT_ENTER_COMMIT_ONLY};
 #[cfg(unix)]
 use shanjie_win_proto::settings::Settings;
 
-/// The settings for this run and the stamp of the file that gave them (`None`: the defaults, nothing read). Startup only.
+/// The settings and Linux-only extras for this run and the stamp of the file that gave them (`None`: the defaults, nothing read). Startup only.
 #[cfg(unix)]
-pub fn load() -> (Settings, Option<crate::reload::Stamp>) {
+pub fn load() -> (Settings, LinuxExtras, Option<crate::reload::Stamp>) {
     match path().map(|p| read_hardened(&p)) {
-        Some(Ok((text, stamp))) => (parse(&text), Some(stamp)),
-        _ => (parse(""), None),
+        Some(Ok((text, stamp))) => {
+            let (s, extras) = parse_all(&text);
+            (s, extras, Some(stamp))
+        }
+        _ => {
+            let (s, extras) = parse_all("");
+            (s, extras, None)
+        }
     }
 }
 
@@ -88,6 +94,14 @@ mod tests {
         assert!(parse("SimplifiedOutput=1\n").simplified_output);
         assert!(!parse("SimplifiedOutput=2\n").simplified_output);
         assert!(!parse("SimplifiedOutput=7\n").simplified_output);
+        // ShiftEnterCommitOnly defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false; repeated last-wins.
+        assert!(!parse_all("").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=2\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=7\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=1\nShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=0\nShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
     }
 
     #[test]

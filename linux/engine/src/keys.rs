@@ -6,6 +6,7 @@
 pub use shanjie_win_proto::Key;
 
 pub const KIND_CHAR: u32 = 1;
+pub const KIND_ENTER: u32 = 3;
 pub const KIND_LEFT: u32 = 7;
 pub const KIND_RIGHT: u32 = 8;
 pub const KIND_UP: u32 = 9;
@@ -130,6 +131,50 @@ pub fn map_key_english(keyval: u32, keycode: u32, state: u32, window_open: bool)
         return Some(Key { kind: KIND_CHAR, ch: keyval, modifiers: 0 });
     }
     map_key(keyval, keycode, state, window_open)
+}
+
+/// Prepares a key for the core under `ShiftEnterCommitOnly` (docs/spec/keys-and-composition.md §7.1).
+/// Returns `(core_key, commit_only)`:
+/// - `commit_only` is true iff `enabled && composing_before && key.kind == KIND_ENTER && key.modifiers == MOD_SHIFT`.
+/// - Only in Hanyu Pinyin (`layout == 3`) is `MOD_SHIFT` cleared to `0` so the core commits picked text + raw letters
+///   instead of eating `Shift+Enter` without committing. Zhuyin (`0`/`1`) and Shuangpin (`2`) keep `MOD_SHIFT` intact
+///   so candidate-window (`KeyScheme=1` K23) and symbol-menu (`KeyScheme=2`) rules are never altered.
+pub fn shift_enter_prepare(key: Key, composing_before: bool, layout: u8, enabled: bool) -> (Key, bool) {
+    let commit_only = enabled && composing_before && key.kind == KIND_ENTER && key.modifiers == MOD_SHIFT;
+    let mut core_key = key;
+    if commit_only && layout == 3 {
+        core_key.modifiers = 0;
+    }
+    (core_key, commit_only)
+}
+
+/// Suppresses unhandled passthrough when `commit_only` produced a non-empty commit without a core error.
+pub fn shift_enter_apply(o: &mut shanjie_win_proto::Out, commit_only: bool) {
+    if commit_only && !o.commit.is_empty() && !o.core_error {
+        o.handled = true;
+    }
+}
+
+/// Updates `--socket` per-connection active composing context (`SEC-01`, `SEC-02`):
+/// - `clear_other = true` (`ClientMsg::Key`): `ctx` is always the engine's sole owner on return, so empty preedit clears any owner.
+/// - `clear_other = false` (`Pick`/`Page`/`SetAscii`/`Poll`): non-owner calls (`*composing_ctx != Some(ctx)`) return
+///   `core_error: true, took_over: true, preedit: []` without touching the active owner and must never clear another `ctx`.
+/// - `keep_on_core_error = true` (`Pick`/`Page`): state-preserving `rc == 2` errors return `core_error: true, took_over: false,
+///   preedit: []` without resetting the active owner's composition, so `Some(ctx)` stays preserved.
+pub fn update_composing_ctx(
+    composing_ctx: &mut Option<u64>,
+    ctx: u64,
+    o: &shanjie_win_proto::Out,
+    clear_other: bool,
+    keep_on_core_error: bool,
+) {
+    if !o.preedit.is_empty() {
+        *composing_ctx = Some(ctx);
+    } else if clear_other {
+        *composing_ctx = None;
+    } else if *composing_ctx == Some(ctx) && (o.took_over || !keep_on_core_error || !o.core_error) {
+        *composing_ctx = None;
+    }
 }
 
 #[cfg(test)]
@@ -283,5 +328,163 @@ mod tests {
         // Plain Space maps to KIND_SPACE (2) with ch == 0 and modifiers == 0.
         let sp = map_key(0x0020, 57, 0, false).expect("plain Space");
         assert_eq!((sp.kind, sp.ch, sp.modifiers), (2, 0, 0));
+    }
+
+    fn blank_out() -> shanjie_win_proto::Out {
+        shanjie_win_proto::Out {
+            config_gen: 0,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: false,
+            pending: false,
+            pred_pending: false,
+            commit: vec![],
+            preedit: vec![],
+            cursor_utf16: 0,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            unfinished_span_utf16_start: 0,
+            unfinished_span_utf16_len: 0,
+            candidates: vec![],
+        }
+    }
+
+    #[test]
+    fn shift_return_and_kp_enter_map_to_enter_with_shift() {
+        for (sym, code) in [(0xff0d, 28), (0xff8d, 96)] {
+            let zh = map_key(sym, code, IBUS_SHIFT_MASK, false).expect("zh Shift+Enter");
+            assert_eq!((zh.kind, zh.ch, zh.modifiers), (KIND_ENTER, 0, MOD_SHIFT));
+            let en = map_key_english(sym, code, IBUS_SHIFT_MASK, false).expect("en Shift+Enter");
+            assert_eq!((en.kind, en.ch, en.modifiers), (KIND_ENTER, 0, MOD_SHIFT));
+        }
+    }
+
+    #[test]
+    fn shift_enter_prepare_matrix() {
+        const KIND_SPACE: u32 = 2;
+        for layout in 0u8..=3 {
+            for enabled in [false, true] {
+                for composing_before in [false, true] {
+                    for mods in [0, MOD_SHIFT, MOD_SHIFT | MOD_CAPS, MOD_SHIFT | MOD_CONTROL] {
+                        for (kind, ch) in [(KIND_ENTER, 0), (KIND_SPACE, 0), (KIND_CHAR, u32::from('a'))] {
+                            let input = Key { kind, ch, modifiers: mods };
+                            let (core_key, commit_only) = shift_enter_prepare(input, composing_before, layout, enabled);
+                            let expected_commit_only =
+                                enabled && composing_before && kind == KIND_ENTER && mods == MOD_SHIFT;
+                            assert_eq!(commit_only, expected_commit_only);
+                            assert_eq!(core_key.kind, input.kind);
+                            assert_eq!(core_key.ch, input.ch);
+                            let expected_mods = if expected_commit_only && layout == 3 { 0 } else { mods };
+                            assert_eq!(core_key.modifiers, expected_mods);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_enter_apply_rules() {
+        // Flips handled false -> true iff commit_only && !commit.is_empty() && !core_error.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        shift_enter_apply(&mut o, true);
+        assert!(o.handled);
+
+        // Empty commit stays unhandled.
+        let mut o = blank_out();
+        shift_enter_apply(&mut o, true);
+        assert!(!o.handled);
+
+        // Core error stays unhandled even with non-empty commit.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        o.core_error = true;
+        shift_enter_apply(&mut o, true);
+        assert!(!o.handled);
+
+        // commit_only == false leaves handled unchanged.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        shift_enter_apply(&mut o, false);
+        assert!(!o.handled);
+
+        // Already handled stays handled.
+        let mut o = blank_out();
+        o.handled = true;
+        shift_enter_apply(&mut o, true);
+        assert!(o.handled);
+    }
+
+    #[test]
+    fn update_composing_ctx_state_table() {
+        let non_empty = || {
+            let mut o = blank_out();
+            o.preedit = "測".encode_utf16().collect();
+            o
+        };
+        let empty = blank_out;
+
+        // clear_other = true (Key): non-empty sets Some(ctx); empty clears Some(ctx) and Some(other).
+        let mut active = None;
+        update_composing_ctx(&mut active, 1, &non_empty(), true, false);
+        assert_eq!(active, Some(1));
+        update_composing_ctx(&mut active, 1, &empty(), true, false);
+        assert_eq!(active, None);
+
+        let mut active = Some(1);
+        update_composing_ctx(&mut active, 2, &non_empty(), true, false);
+        assert_eq!(active, Some(2));
+        update_composing_ctx(&mut active, 1, &empty(), true, false);
+        assert_eq!(active, None);
+
+        // clear_other = false (Pick/Page/SetAscii/Poll): non-owner ctx=2 with core_error=true, took_over=true preserves Some(1) (SEC-01).
+        for keep_on_core_error in [false, true] {
+            let mut active = Some(1);
+            let mut o = empty();
+            o.core_error = true;
+            o.took_over = true;
+            update_composing_ctx(&mut active, 2, &o, false, keep_on_core_error);
+            assert_eq!(active, Some(1));
+        }
+
+        // clear_other = false, keep_on_core_error = true (Pick/Page):
+        // owner ctx=1 with core_error=true, took_over=false (rc == 2) preserves Some(1) (SEC-02).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = false;
+        update_composing_ctx(&mut active, 1, &o, false, true);
+        assert_eq!(active, Some(1));
+
+        // owner ctx=1 with core_error=true, took_over=true clears Some(1).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = true;
+        update_composing_ctx(&mut active, 1, &o, false, true);
+        assert_eq!(active, None);
+
+        // owner ctx=1 with core_error=false, preedit=[] (committed) clears Some(1).
+        let mut active = Some(1);
+        update_composing_ctx(&mut active, 1, &empty(), false, true);
+        assert_eq!(active, None);
+
+        // clear_other = false, keep_on_core_error = false (SetAscii/Poll):
+        // owner ctx=1 with core_error=true, took_over=false clears Some(1).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = false;
+        update_composing_ctx(&mut active, 1, &o, false, false);
+        assert_eq!(active, None);
     }
 }

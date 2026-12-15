@@ -8,8 +8,8 @@
 use crate::engine::{self, Answer, LearnAuth};
 use crate::profile::{AppIdentity, ClientPolicy};
 use crate::rerank::Owner;
-use bopomola_engine::{chat_apps, config, socket};
-use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, ServerMsg};
+use bopomola_engine::{chat_apps, config, keys, socket};
+use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, PollResult, ServerMsg};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -134,6 +134,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
     let mut apps: HashMap<u64, AppIdentity> = HashMap::new();
     let mut full_width: HashSet<u64> = HashSet::new();
     let mut fw_cfg_gen = welcome_cfg.config_gen;
+    let mut composing_ctx: Option<u64> = None;
     loop {
         // No deadline between frames (a connection may idle), but a frame once begun must be in within a second.
         let Ok(f) = socket::read_frame(&mut s, None, None) else { return };
@@ -143,26 +144,41 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 left_context.fill(0);
                 std::hint::black_box(&left_context);
                 drop(left_context);
+                let composing_before = composing_ctx == Some(ctx);
                 let k = proto::Key { modifiers: crate::startup::sanitize_modifiers(key.modifiers), ..key };
                 let auth = LearnAuth { write: allow_learning, read: true };
                 let cfg = engine::client_config();
+                let (core_key, commit_only) = keys::shift_enter_prepare(
+                    k,
+                    composing_before,
+                    cfg.layout,
+                    crate::ibus::shift_enter_commit_only(),
+                );
                 let layout_ok = cfg.layout <= 1;
                 if cfg.config_gen != fw_cfg_gen || !layout_ok {
                     full_width.clear();
                     fw_cfg_gen = cfg.config_gen;
                 }
                 let fw_in = layout_ok && full_width.contains(&ctx);
-                let (a, fw) = engine::key_with_full_width(
+                let (mut a, fw) = engine::key_with_full_width(
                     Owner { conn, ctx },
-                    k,
+                    core_key,
                     policy(apps.get(&ctx).copied()),
                     &[],
                     auth,
                     fw_in,
                 );
-                let out_cfg_gen = match &a {
-                    Answer::Out(o) => Some(o.config_gen),
-                    _ => None,
+                let out_cfg_gen = match &mut a {
+                    Answer::Out(o) => {
+                        keys::shift_enter_apply(o, commit_only);
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, true, false);
+                        Some(o.config_gen)
+                    }
+                    Answer::NotReady => {
+                        composing_ctx = None;
+                        None
+                    }
+                    Answer::Busy => None,
                 };
                 apply_post_key_full_width(
                     &mut full_width,
@@ -177,22 +193,52 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 (seq, reply(a))
             }
             Accept::Msg(seq, ClientMsg::Pick { ctx, index, allow_learning }) => {
-                (seq, reply(engine::pick_with_auth(Owner { conn, ctx }, index, LearnAuth { write: allow_learning, read: true })))
+                let a = engine::pick_with_auth(Owner { conn, ctx }, index, LearnAuth { write: allow_learning, read: true });
+                match &a {
+                    Answer::Out(o) => keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, true),
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
             }
-            Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => (seq, reply(engine::page_with_auth(Owner { conn, ctx }, delta, full))),
+            Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
+                let a = engine::page_with_auth(Owner { conn, ctx }, delta, full);
+                match &a {
+                    Answer::Out(o) => keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, true),
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
+            }
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on, allow_learning }) => {
-                (seq, reply(engine::set_ascii_with_auth(Owner { conn, ctx }, on, LearnAuth { write: allow_learning, read: true })))
+                let a = engine::set_ascii_with_auth(Owner { conn, ctx }, on, LearnAuth { write: allow_learning, read: true });
+                match &a {
+                    Answer::Out(o) => keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, false),
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
             }
-            Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => (seq, ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))),
+            Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => {
+                let p = engine::poll(Owner { conn, ctx }, snap);
+                if let PollResult::Snapshot { ref out, .. } = p.what {
+                    keys::update_composing_ctx(&mut composing_ctx, ctx, out, false, false);
+                }
+                (seq, ServerMsg::Polled(p))
+            }
             Accept::Msg(seq, ClientMsg::GetConfig) => (seq, ServerMsg::Config(engine::client_config())),
             Accept::Msg(seq, ClientMsg::ClearLearning) => (seq, ServerMsg::Cleared { ok: engine::clear_learning() }),
             Accept::Msg(_, ClientMsg::Release { ctx }) => {
                 engine::release(Owner { conn, ctx });
+                if composing_ctx == Some(ctx) {
+                    composing_ctx = None;
+                }
                 continue;
             }
             Accept::Msg(_, ClientMsg::Reset { .. }) => {
                 engine::drop_connection(conn);
                 full_width.clear();
+                composing_ctx = None;
                 continue;
             }
             Accept::Msg(_, ClientMsg::SetApp { ctx, app_id }) => {
@@ -283,8 +329,8 @@ pub fn run() -> i32 {
             std::thread::sleep(Duration::from_millis(ms.min(60_000)));
         }
         // The settings file decides the key habit the engine is built with (LINUX-C8: Linux defaults to KeyScheme 2).
-        let (s, stamp) = config::load();
-        crate::ibus::load_and_install(s, stamp, None);
+        let (s, extras, stamp) = config::load();
+        crate::ibus::load_and_install(s, extras, stamp, None);
     });
     loop {
         std::thread::sleep(socket::STALE_CHECK);

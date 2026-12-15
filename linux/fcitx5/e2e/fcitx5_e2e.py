@@ -49,7 +49,7 @@ KEYS = {}
 for plain, first, shifted in ROWS:
     for i, c in enumerate(plain):
         KEYS[c] = (first + i, ord(c), ord(shifted[i]))
-SPECIAL = {"Return": (28, 0xFF0D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B), "Space": (57, 0x0020)}
+SPECIAL = {"Return": (28, 0xFF0D), "KP_Enter": (96, 0xFF8D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B), "Space": (57, 0x0020)}
 
 failures = 0
 
@@ -884,6 +884,134 @@ def simplified_output_checks(c, panel):
     c.commits.clear()
 
 
+def shift_enter_commit_only_checks(c):
+    """LINUX-PARITY-5: verify ShiftEnterCommitOnly=0/1 hot-reload (Shift+Return, Shift+KP_Enter, empty passthrough),
+    CjkSpacing=1 context preservation, Layout=3 (Hanyu Pinyin), and clean default restore."""
+
+    base_conf = "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+
+    def hk4g4_shift_enter(key="Return"):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("hk4g4")
+        handled, _ = c.press(key, shift=True)
+        got = "".join(c.commits)
+        pre = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return handled, got, pre
+
+    def mixed_commit():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("hk4g4")
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def pinyin_ni_shift_enter():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("ni")
+        pre_before = c.preedit
+        handled, _ = c.press("Return", shift=True)
+        got = "".join(c.commits)
+        pre_after = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return pre_before, handled, got, pre_after
+
+    c.focus_in()
+
+    # 1. Default (ShiftEnterCommitOnly=0): hk4g4 + Shift+Return commits 測試 with handled=False.
+    res0 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 default: hk4g4 + Shift+Return commits 測試 with handled=False",
+          res0 == (False, "測試", ""), repr(res0))
+
+    # 2. Hot-reload ShiftEnterCommitOnly=1: Shift+Return & Shift+KP_Enter consume (handled=True); empty passes through.
+    write_settings_conf(base_conf + "ShiftEnterCommitOnly=1\n")
+    deadline = time.time() + 10.0
+    res1 = hk4g4_shift_enter("Return")
+    while time.time() < deadline and res1 != (True, "測試", ""):
+        pump(0.25)
+        res1 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=1 hot-reload: hk4g4 + Shift+Return commits 測試 with handled=True",
+          res1 == (True, "測試", ""), repr(res1))
+
+    res_kp = hk4g4_shift_enter("KP_Enter")
+    check("ShiftEnterCommitOnly=1: hk4g4 + Shift+KP_Enter commits 測試 with handled=True",
+          res_kp == (True, "測試", ""), repr(res_kp))
+
+    c.press("Escape")
+    c.commits.clear()
+    h_empty, _ = c.press("Return", shift=True)
+    check("ShiftEnterCommitOnly=1: empty composition Shift+Return passes through",
+          h_empty is False and c.commits == [] and c.preedit == "",
+          repr((h_empty, c.commits, c.preedit)))
+
+    # 3. CjkSpacing=1 + ShiftEnterCommitOnly=1 preserves Han context into English 'a' -> " a".
+    write_settings_conf(
+        "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=1\nShiftToggle=1\nShiftSide=0\nShiftEnterCommitOnly=1\n"
+    )
+    deadline = time.time() + 10.0
+    got_mixed = mixed_commit()
+    while time.time() < deadline and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1 hot-reloaded in kate", got_mixed == "測試 GPT", repr(got_mixed))
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4g4")
+    h_se_cjk, _ = c.press("Return", shift=True)
+    commit_se = list(c.commits)
+    c.shift_tap_right()
+    c.commits.clear()
+    h_a, _ = c.press("a")
+    commit_a = list(c.commits)
+    c.shift_tap_right()
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1: hk4g4 + Shift+Return preserves Han spacing into English 'a' -> ' a'",
+          h_se_cjk is True and commit_se == ["測試"] and h_a is True and commit_a == [" a"],
+          repr((h_se_cjk, commit_se, h_a, commit_a)))
+
+    # 4. Layout=3 (Hanyu Pinyin) + ShiftEnterCommitOnly=1: ni + Shift+Return commits "ni" with handled=True.
+    write_settings_conf(base_conf + "Layout=3\nShiftEnterCommitOnly=1\n")
+    deadline = time.time() + 15.0
+    py1 = pinyin_ni_shift_enter()
+    while time.time() < deadline and py1 != ("ni", True, "ni", ""):
+        pump(0.35)
+        py1 = pinyin_ni_shift_enter()
+    check("Layout=3 ShiftEnterCommitOnly=1: ni + Shift+Return commits 'ni' with handled=True",
+          py1 == ("ni", True, "ni", ""), repr(py1))
+    c.press("Escape")
+    c.commits.clear()
+    h_py_empty, _ = c.press("Return", shift=True)
+    check("Layout=3 ShiftEnterCommitOnly=1: empty Shift+Return passes through",
+          h_py_empty is False and c.commits == [], repr((h_py_empty, c.commits)))
+
+    # 5. Restore clean defaults (Layout=0, KeyScheme=2, CjkSpacing=0, ShiftToggle=0, ShiftEnterCommitOnly=0).
+    write_settings_conf(base_conf + "Layout=0\nShiftEnterCommitOnly=0\n")
+    deadline = time.time() + 15.0
+    rest = hk4g4_shift_enter("Return")
+    while time.time() < deadline and rest != (False, "測試", ""):
+        pump(0.35)
+        rest = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 restored via hot-reload (Layout=0, hk4g4 + Shift+Return handled=False)",
+          rest == (False, "測試", ""), repr(rest))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
 def main():
     if not wait_for_fcitx():
         print("FAIL fcitx5 never took its bus name")
@@ -969,6 +1097,7 @@ def main():
     cjk_spacing_checks(c)
     space_and_ctrl_punct_checks(c)
     simplified_output_checks(c, panel)
+    shift_enter_commit_only_checks(c)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()
