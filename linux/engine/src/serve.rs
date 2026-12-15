@@ -213,7 +213,12 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on, allow_learning }) => {
                 let a = engine::set_ascii_with_auth(Owner { conn, ctx }, on, LearnAuth { write: allow_learning, read: true });
                 match &a {
-                    Answer::Out(o) => keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, false),
+                    Answer::Out(o) => {
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, false);
+                        if !o.took_over && !o.core_error {
+                            crate::diag::record_ascii(if on { "ascii_on" } else { "ascii_off" });
+                        }
+                    }
                     Answer::NotReady => composing_ctx = None,
                     Answer::Busy => {}
                 }
@@ -227,6 +232,10 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 (seq, ServerMsg::Polled(p))
             }
             Accept::Msg(seq, ClientMsg::GetConfig) => (seq, ServerMsg::Config(engine::client_config())),
+            Accept::Msg(seq, ClientMsg::GetDiag) => {
+                let (clear_gen, empty, text) = crate::diag::export();
+                (seq, ServerMsg::Diag { clear_gen, empty, text })
+            }
             Accept::Msg(seq, ClientMsg::ClearLearning) => (seq, ServerMsg::Cleared { ok: engine::clear_learning() }),
             Accept::Msg(_, ClientMsg::Release { ctx }) => {
                 engine::release(Owner { conn, ctx });
@@ -252,7 +261,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 }
                 continue;
             }
-            // MenuAction, GetDiag, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
+            // MenuAction, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
             _ => return,
         };
         if !send(&mut s, seq, &m) {

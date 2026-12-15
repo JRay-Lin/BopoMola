@@ -329,6 +329,8 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 - 存在 `PredictionStore` 的 `browserFirstSyllable`（UserDefaults 鍵 `browserFirstSyllable`），沒存過算關；存過的（在設定裡改過，不論開或關）照存的值。
 - 判斷放在 `Session.apply(_:)`（`hidesFirstSyllableRow`），所以每一種輸出都照同一條：按鍵、點選、重排工作、各個設定的快照、activate。bundle 不另外讀：Session 記住最近一次既有讀取的值（`send` 每鍵讀的那一次，以及 `applyProfile(bundle:)` 收到的那一次），不新增 `bundleIdentifier` 讀取。
 
+- **Linux 支援**：`bopomola-settings` 於「選字 → 選字」提供同一個開關（`BrowserFirstSyllable`，存進 `settings.conf`）；執行期僅在 fcitx5 入口（`linux/fcitx5-client/src/addon.rs`）透過 `is_browser_program`（比對 Linux 瀏覽器執行檔名與 Flatpak／Wayland 反向網域 ID，歸納為 1-bit `is_browser`）搭配共用的 `poll::hides_first_syllable_row` 生效。IBus 入口因不辨識 App（`FOCUS_ID = false`），不套用此隱藏規則（設定頁 `ⓘ` 與 `docs/spec/linux.md` §7.7、§10.2 均明示）。
+
 ### 9.5 驗證
 
 `macos/Tests/ShanjieKitTests/BrowserFirstSyllableTests.swift`（`make test-swift`，用假的 client 與面板，經過真的核心）：

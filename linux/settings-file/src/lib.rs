@@ -15,7 +15,13 @@ use std::path::Path;
 #[cfg(unix)]
 pub mod clear;
 #[cfg(unix)]
+pub mod diag;
+#[cfg(unix)]
+pub(crate) mod ipc;
+#[cfg(unix)]
 pub mod shuangpin;
+#[cfg(unix)]
+pub mod status;
 #[cfg(unix)]
 mod write;
 #[cfg(unix)]

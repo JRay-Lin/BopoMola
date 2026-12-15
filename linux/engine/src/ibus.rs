@@ -54,9 +54,9 @@ static SCHEME2: AtomicBool = AtomicBool::new(false);
 static SIMPLIFIED: AtomicBool = AtomicBool::new(false);
 /// `Shift + Enter` commit-only mode (read from `settings.conf` at startup and updated unconditionally on every hot-reload).
 static SHIFT_ENTER_COMMIT_ONLY: AtomicBool = AtomicBool::new(false);
-/// Non-blocking channel from IBus `PropertyActivate("SimplifiedOutput")` to the reloader thread (`SEC-01`).
-type SimplifiedWriteReq = (bool, Option<(ObjectServer, OwnedObjectPath)>);
-static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<SimplifiedWriteReq>> = OnceLock::new();
+/// Non-blocking channel from IBus `PropertyActivate("SimplifiedOutput")` and `Ctrl+Alt+G` to the reloader thread (`SEC-01`).
+type SimplifiedWriteMeta = Option<(ObjectServer, OwnedObjectPath)>;
+static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<bool, SimplifiedWriteMeta>> = OnceLock::new();
 
 fn scheme2() -> bool {
     SCHEME2.load(Ordering::Acquire)
@@ -167,6 +167,8 @@ pub(crate) fn load_and_install(
     stamp: Option<bopomola_engine::reload::Stamp>,
     restarted: Option<bool>,
 ) {
+    // SEC-04: initialize diagnostics before data-dir / OpenCC load so startup opencc_load errors are never wiped.
+    crate::diag::init(s.diag_log);
     let dir = data_root();
     // SEC-07: pin `<data_root>` unconditionally before startup load & install; lazily load OpenCC tables strictly outside `SHARED`.
     engine::init_data_dir(&dir);
@@ -410,7 +412,8 @@ fn ctrl_send(s: &mut UnixStream, seq: u64, m: &ServerMsg) -> bool {
 }
 
 /// One control connection on `ibus.sock`: fixed `accepted + 2s` deadline, accepts only `Hello` (`Welcome` or `NotReady`)
-/// followed by a single `ClearLearning` (`Cleared { ok }`), then immediately closes. Everything else drops silently.
+/// followed by a single `ClearLearning` (`Cleared { ok }`) or `GetDiag` (`Diag { clear_gen, empty, text }`), then immediately
+/// closes. Everything else drops silently.
 fn ctrl_serve(mut s: UnixStream, accepted: Instant) {
     if s.set_write_timeout(Some(socket::WRITE)).is_err() {
         return;
@@ -434,8 +437,15 @@ fn ctrl_serve(mut s: UnixStream, accepted: Instant) {
         return;
     }
     let Ok(second) = socket::read_frame(&mut s, Some(deadline), Some(deadline)) else { return };
-    if let Accept::Msg(seq, ClientMsg::ClearLearning) = session.accept(&second) {
-        let _ = ctrl_send(&mut s, seq, &ServerMsg::Cleared { ok: engine::clear_learning() });
+    match session.accept(&second) {
+        Accept::Msg(seq, ClientMsg::ClearLearning) => {
+            let _ = ctrl_send(&mut s, seq, &ServerMsg::Cleared { ok: engine::clear_learning() });
+        }
+        Accept::Msg(seq, ClientMsg::GetDiag) => {
+            let (clear_gen, empty, text) = crate::diag::export();
+            let _ = ctrl_send(&mut s, seq, &ServerMsg::Diag { clear_gen, empty, text });
+        }
+        _ => {}
     }
 }
 
@@ -586,6 +596,7 @@ impl Factory {
             full_width: false,
             registered_scheme2: None,
             registered_simplified: None,
+            simplified_hotkey_held: false,
             shift: ShiftKeys::default(),
             last_char_kind: LastCharKind::Unknown,
             last_preedit: None,
@@ -645,6 +656,8 @@ struct Engine {
     registered_scheme2: Option<bool>,
     /// Which `SimplifiedOutput` state was last announced on this object; synced via `UpdateProperty` on mismatch after external hot-reload.
     registered_simplified: Option<bool>,
+    /// Suppresses key-repeat while `Ctrl+Alt+G` stays held (cleared on release, other press, `clear_view`, or `PasswordOrPin`; `SEC-05`).
+    simplified_hotkey_held: bool,
     /// Which Shift keys are down, for the single-Shift tap.
     shift: ShiftKeys,
     /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
@@ -745,6 +758,7 @@ impl Engine {
         self.composing = false;
         self.pending = false;
         self.last_preedit = None;
+        self.simplified_hotkey_held = false;
         self.shift.reset();
         self.last_char_kind = LastCharKind::Unknown;
         self.passive_shown = false;
@@ -861,6 +875,11 @@ impl Engine {
         let auth = self.auth();
         match engine::set_ascii_with_auth(self.owner, self.english, auth) {
             Answer::Out(o) => {
+                // SEC-04 / PV-01: idle/non-owner `set_ascii_with_auth` sets both `took_over` and `core_error`,
+                // so record static ASCII toggle on `o.took_over || !o.core_error` (never on active-owner core error).
+                if o.took_over || !o.core_error {
+                    crate::diag::record_ascii(if self.english { "ascii_on" } else { "ascii_off" });
+                }
                 if !o.took_over {
                     let _ = self.apply(em, &o).await;
                 } else if self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0) {
@@ -935,9 +954,29 @@ impl Engine {
         // PasswordOrPin: every key goes to the app untouched; the core never sees it (nor the Shift tracker, nor the switch,
         // nor the restart diagnostics). Nor do keys dropped by English-empty passthrough or map_key / map_key_english.
         if self.gate.passthrough() {
+            self.simplified_hotkey_held = false;
             return false;
         }
         self.sync_engine_properties(&em).await;
+        // Ctrl+Alt+G Simplified Chinese toggle hotkey (SEC-01, SEC-05): works in Chinese/English, composing or idle,
+        // preserves active composition and `last_char_kind`, suppresses repeats via `simplified_hotkey_held`.
+        if state & keys::IBUS_RELEASE_MASK != 0 {
+            if keys::is_simplified_hotkey_release_key(keyval) {
+                self.simplified_hotkey_held = false;
+            }
+        } else if keys::is_simplified_hotkey(keyval, state) {
+            self.shift.reset();
+            if !self.simplified_hotkey_held {
+                let Some(writer) = SIMPLIFIED_WRITER.get().filter(|_| engine::ready()) else {
+                    return false;
+                };
+                self.simplified_hotkey_held = true;
+                writer.enqueue_toggle(simplified, Some((self.server.clone(), self.path.clone())));
+            }
+            return true;
+        } else {
+            self.simplified_hotkey_held = false;
+        }
         // Single Shift (default off): only once the models and settings are installed (before `engine::ready()`,
         // `client_config()` returns Windows' default with `shift_toggle: true`). The app always gets the Shift key too.
         if engine::ready() {
@@ -955,10 +994,17 @@ impl Engine {
                 }
             }
         }
-        // Key releases (e.g. `Return` release after a Chinese commit) and bare `Shift_L`/`Shift_R`
-        // (when `ShiftToggle=0`) pass straight through without wiping `last_char_kind`.
+        // Key releases (e.g. `Return` release after a Chinese commit), bare `Shift_L`/`Shift_R` (when `ShiftToggle=0`),
+        // and bare `Control_L/R` / `Alt_L/R` (leading into `Ctrl+Alt+G`; strictly AFTER `ShiftToggle`, PV-02) pass
+        // straight through without wiping `last_char_kind`.
+        let extra_mods = keys::IBUS_MOD4_MASK
+            | keys::IBUS_MOD5_MASK
+            | keys::IBUS_SUPER_MASK
+            | keys::IBUS_HYPER_MASK
+            | keys::IBUS_META_MASK;
         if state & keys::IBUS_RELEASE_MASK != 0
             || (cjk_spacing::is_shift_keysym(keyval) && !cjk_spacing::has_non_shift_mod(state))
+            || (keys::is_ctrl_or_alt_keysym(keyval) && (state & extra_mods) == 0)
         {
             return false;
         }

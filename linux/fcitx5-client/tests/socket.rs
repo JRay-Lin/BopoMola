@@ -1122,3 +1122,205 @@ fn shift_enter_commit_only_eats_and_preserves_cjk_spacing_context() {
     );
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn ctrl_alt_g_hotkey_preserves_composition_and_cjk_spacing_over_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CTRL: u32 = 1 << 2;
+    const ALT: u32 = 1 << 3;
+    const REPEAT: u32 = 1 << 31;
+    const CTRL_L: (u32, u32) = (0xffe3, 29 + 8);
+    const ALT_L: (u32, u32) = (0xffe9, 56 + 8);
+    const G_KEY: (u32, u32) = (0x0067, 34 + 8);
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+
+    let d = tmp("hotkey-simp");
+    let xdg = d.join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig {
+            config_gen: 1,
+            cjk_spacing: true,
+            shift_toggle: true,
+            shift_side: 0,
+            simplified_output: false,
+            ..ClientConfig::default()
+        };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut keys_seen = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            match m {
+                ClientMsg::Key { .. } => {
+                    keys_seen += 1;
+                    let out = match keys_seen {
+                        1 => Out { config_gen: 1, ..out_with("測") },
+                        _ => Out { config_gen: 1, commit: w("測試"), ..out_with("") },
+                    };
+                    send(&mut s, seq, &ServerMsg::Out(out));
+                }
+                ClientMsg::SetAscii { .. } => send(&mut s, seq, &ServerMsg::Out(Out { config_gen: 1, ..out_with("") })),
+                _ => {}
+            }
+        }
+        keys_seen
+    });
+
+    let mut c = Client::new_with_xdg(Some(sock.clone()), PathBuf::from("/nonexistent/bopomola-engine"), false, xdg.clone());
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // Start composition ("測"), press Control_L -> Alt_L -> g: composition stays intact and SimplifiedOutput flips on.
+    let (fh, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh & addon::EAT != 0 && x.composing());
+    let (fc, _) = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+    assert_eq!(fc, addon::PASS);
+    let (fa_mod, _) = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, false, 0, b"kate");
+    assert_eq!(fa_mod, addon::PASS);
+    let (fg, og) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, 0, b"kate");
+    assert_eq!(fg & (addon::EAT | addon::SIMPLIFIED), addon::EAT | addon::SIMPLIFIED);
+    assert!(og.is_none());
+    assert!(x.composing(), "Ctrl+Alt+G must preserve active composition");
+    assert!(c.simplified_output());
+    // Repeat ignored.
+    let (fg_rep, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT | REPEAT, false, 0, b"kate");
+    assert_eq!(fg_rep, addon::EAT);
+    assert!(c.simplified_output());
+    let _ = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, true, 0, b"kate");
+
+    // Return commits "測試", setting CjkSpacing last_char_kind = Han.
+    let (_, o_ret) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o_ret.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+
+    // Physical Control_L -> Alt_L -> g after commit toggles back off AND preserves CjkSpacing Han context into English 'a'.
+    let _ = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+    let _ = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, false, 0, b"kate");
+    let (fg2, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, 0, b"kate");
+    assert_eq!(fg2 & (addon::EAT | addon::SIMPLIFIED), addon::EAT | addon::SIMPLIFIED);
+    assert!(!c.simplified_output());
+    let _ = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, true, 0, b"kate");
+    let _ = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, true, 0, b"kate");
+    let _ = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, true, 0, b"kate");
+
+    // Switch to English via Shift_R tap, press 'a': must emit " a" proving Han context survived Ctrl+Alt+G.
+    let _ = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+    let (fm, _) = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+    assert!(fm & addon::MODE != 0 && x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+
+    // CAP_PASSWORD passes Ctrl+Alt+G through untouched.
+    let (fpw, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, addon::CAP_PASSWORD, b"kate");
+    assert_eq!(fpw, addon::PASS);
+    assert!(!c.simplified_output());
+
+    drop(c);
+    let keys_seen = server.join().unwrap();
+    assert_eq!(keys_seen, 2, "Ctrl+Alt+G and bare modifiers must never reach the engine socket");
+    let conf = std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap();
+    assert!(conf.contains("SimplifiedOutput=0"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn browser_first_syllable_filters_passive_row_across_browsers_and_preserves_other_cases() {
+    let d = tmp("browser-first-syl");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig {
+            config_gen: 1,
+            layout: 0,
+            prediction: true,
+            browser_first_syllable: true,
+            abbreviation: false,
+            ..ClientConfig::default()
+        };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut step = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                step += 1;
+                let out = match step {
+                    // 1-syllable passive prediction row (google-chrome, firefox.desktop, org.mozilla.firefox, kate).
+                    1 | 2 | 3 | 6 => Out {
+                        config_gen: 1,
+                        preedit: w("測"),
+                        candidate_selected: -1,
+                        candidate_total: 2,
+                        candidates: vec![w("測試"), w("測驗")],
+                        ..out_with("測")
+                    },
+                    // 4: 2-syllable passive prediction row in browser -> must NOT hide.
+                    4 => Out {
+                        config_gen: 1,
+                        preedit: w("測試"),
+                        candidate_selected: -1,
+                        candidate_total: 2,
+                        candidates: vec![w("測試一下"), w("測試版")],
+                        ..out_with("測試")
+                    },
+                    // 5: 1-syllable OPEN candidate window (candidate_selected == 0) in browser -> must NOT hide.
+                    _ => Out {
+                        config_gen: 1,
+                        preedit: w("測"),
+                        candidate_selected: 0,
+                        candidate_total: 2,
+                        candidates: vec![w("測"), w("策")],
+                        ..out_with("測")
+                    },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+    });
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+
+    // 1..=3: 1-syllable passive prediction row hidden in google-chrome, firefox.desktop, org.mozilla.firefox.
+    for browser in [b"google-chrome".as_slice(), b"firefox.desktop", b"org.mozilla.firefox"] {
+        c.focus_in(&mut x, browser);
+        let (_, o) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, browser);
+        let o = o.unwrap();
+        assert!(o.candidates.is_empty() && o.candidate_total == 0, "must hide 1-syllable passive row on {:?}", String::from_utf8_lossy(browser));
+    }
+
+    // 4: 2-syllable passive row in browser -> kept.
+    let (_, o4) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"google-chrome");
+    let o4 = o4.unwrap();
+    assert_eq!(o4.candidates.len(), 2);
+    assert_eq!(o4.candidate_total, 2);
+
+    // 5: 1-syllable open candidate window (candidate_selected == 0) in browser -> kept.
+    let (_, o5) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"google-chrome");
+    let o5 = o5.unwrap();
+    assert_eq!(o5.candidates.len(), 2);
+    assert_eq!(o5.candidate_selected, 0);
+
+    // 6: 1-syllable passive row in non-browser `kate` -> kept.
+    c.focus_in(&mut x, b"kate");
+    let (_, o6) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    let o6 = o6.unwrap();
+    assert_eq!(o6.candidates.len(), 2);
+    assert_eq!(o6.candidate_total, 2);
+
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}

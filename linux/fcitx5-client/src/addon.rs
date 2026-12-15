@@ -175,6 +175,68 @@ pub fn sanitize_app_id(raw: &[u8]) -> Vec<u16> {
     out
 }
 
+/// Linux browser binary names and Flatpak/Wayland reverse-DNS IDs covered by `BrowserFirstSyllable` (`SEC-07`).
+const LINUX_BROWSER_APPS: &[&str] = &[
+    "chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "microsoft-edge-beta",
+    "microsoft-edge-dev",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "vivaldi-bin",
+    "opera",
+    "firefox",
+    "firefox-esr",
+    "zen",
+    "zen-bin",
+    "zen-browser",
+    "arc",
+    "com.google.chrome",
+    "org.chromium.chromium",
+    "com.brave.browser",
+    "com.microsoft.edge",
+    "com.vivaldi.vivaldi",
+    "com.opera.opera",
+    "org.mozilla.firefox",
+    "app.zen_browser.zen",
+];
+
+fn matches_browser_name(name: &str) -> bool {
+    LINUX_BROWSER_APPS.iter().any(|b| name.eq_ignore_ascii_case(b))
+}
+
+/// Classifies fcitx5 `program` into a 1-bit browser flag (`SEC-07`), matching `cjk_spacing.rs` normalization:
+/// rejects invalid UTF-8, control chars, `U+2028`/`U+2029`, and empty leaf; strips ASCII `.desktop` suffix safely;
+/// matches zero-alloc ASCII case-insensitively against Linux browser binaries and Flatpak/Wayland reverse-DNS IDs.
+pub fn is_browser_program(program: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(program) else {
+        return false;
+    };
+    if s.is_empty() || s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return false;
+    }
+    let leaf = s.rsplit(['/', '\\']).next().unwrap_or("");
+    if leaf.is_empty() {
+        return false;
+    }
+    if leaf.len() >= 8 && leaf.as_bytes()[leaf.len() - 8..].eq_ignore_ascii_case(b".desktop") {
+        let stem = &leaf[..leaf.len() - 8];
+        if stem.is_empty() {
+            return false;
+        }
+        return matches_browser_name(leaf) || matches_browser_name(stem);
+    }
+    matches_browser_name(leaf)
+}
+
 /// The server's uid must be this process's (`SO_PEERCRED` after connect); anything else, or no answer, closes the socket.
 pub fn server_uid_ok(peer: Option<u32>, me: u32) -> bool {
     peer == Some(me)
@@ -202,6 +264,10 @@ pub struct Ctx {
     excluded_commit: bool,
     /// Cached 1-bit exclusion for English/Rule-21 passthrough spacing (initialized fail-closed `true`, SEC-1).
     excluded_ascii: bool,
+    /// Cached 1-bit browser flag for `BrowserFirstSyllable` (zero program strings kept on `Ctx`, `SEC-07`).
+    is_browser: bool,
+    /// Suppresses key-repeat while `Ctrl+Alt+G` stays held (cleared on release, `Shift`, `focus_in`, `end`, `passthrough`; `SEC-05`).
+    simplified_hotkey_held: bool,
 }
 
 impl Ctx {
@@ -241,6 +307,7 @@ impl Ctx {
         self.preedit_len = 0;
         self.cursor_utf16 = 0;
         self.last_char_kind = LastCharKind::Unknown;
+        self.simplified_hotkey_held = false;
         self.gate.composition_ended();
         self.poller.ended();
     }
@@ -256,6 +323,14 @@ fn apply_cjk_commit(ctx: &mut Ctx, spacing_on: bool, config_synced: bool, out: &
         out.commit = cjk_spacing::apply_commit_utf16(&out.commit, true, false, &mut ctx.last_char_kind);
     }
     blocked_before_end
+}
+
+/// Suppresses the passive 1-syllable prediction row in supported browsers when `BrowserFirstSyllable` is active (`SEC-07`).
+fn apply_browser_first_syllable(cfg: &ClientConfig, is_browser: bool, config_synced: bool, out: &mut Out) {
+    if config_synced && poll::hides_first_syllable_row(cfg, out, is_browser) {
+        out.candidates.clear();
+        out.candidate_total = 0;
+    }
 }
 
 /// Constructs a synthetic `Out` carrying only a single commit string (for English-mode `CjkSpacing`).
@@ -699,8 +774,6 @@ pub struct Client {
     simplified_output: bool,
     /// Bounded deadline (`now() + SCHEME2_SETTLE_MS`) while a `SimplifiedOutput` toggle settles across the engine's hot-reload window.
     simplified_settle_until_ms: Option<u64>,
-    /// `last_config_gen` observed when the `SimplifiedOutput` toggle began, allowing early confirmation once `config_gen` advances.
-    simplified_base_gen: Option<u64>,
     /// Background settings writer; joined in `Drop` before `dlclose`.
     writer: SettingsWriter,
 }
@@ -746,7 +819,6 @@ impl Client {
             fw_gen: 1,
             simplified_output: false,
             simplified_settle_until_ms: None,
-            simplified_base_gen: None,
             writer,
         };
         let (disk, _) = c.read_disk_settings();
@@ -837,8 +909,12 @@ impl Client {
             }
         };
         self.simplified_settle_until_ms = None;
-        self.simplified_base_gen = None;
         self.simplified_output = rollback;
+    }
+
+    fn simplified_slot_busy(&self) -> bool {
+        let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending[SLOT_SIMPLIFIED].is_some() || g.in_flight[SLOT_SIMPLIFIED].is_some()
     }
 
     fn status_state(&self, ctx: &Ctx) -> (bool, bool, bool) {
@@ -927,21 +1003,19 @@ impl Client {
                 }
             }
         }
-        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active unless engine converged or advanced past `base_gen`.
+        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active until either the window
+        // expires or the engine converges to the local target after slot 4 finishes writing (prevents a rapid
+        // double-toggle or unrelated config reload advancing `config_gen` from overwriting the pending target).
         let simplified_settled = match self.simplified_settle_until_ms {
             None => true,
             Some(until) => {
-                cfg.simplified_output == self.simplified_output
-                    || self.now() >= until
-                    || self.simplified_base_gen.is_some_and(|b| cfg.config_gen > b)
+                self.now() >= until
+                    || (cfg.simplified_output == self.simplified_output && !self.simplified_slot_busy())
             }
         };
         if simplified_settled {
             self.simplified_output = cfg.simplified_output;
             self.simplified_settle_until_ms = None;
-            self.simplified_base_gen = None;
-        } else if self.simplified_base_gen.is_none() && cfg.config_gen > 0 {
-            self.simplified_base_gen = Some(cfg.config_gen);
         }
         // Any engine config reload (`config_gen` advance) clears `full_width` in `serve.rs`, so bump `fw_gen` in lockstep.
         if config_gen_changed || (was_enabled && !self.full_width_enabled()) {
@@ -1134,6 +1208,8 @@ impl Client {
             // SEC-1: fail-closed until `focus_in` or `update_inner` classifies `program`.
             excluded_commit: true,
             excluded_ascii: true,
+            is_browser: false,
+            simplified_hotkey_held: false,
         }
     }
 
@@ -1274,8 +1350,10 @@ impl Client {
     /// `settings.conf` edits (from `bopomola-settings`) are re-read at most once per second.
     pub fn focus_in(&mut self, ctx: &mut Ctx, program: &[u8]) {
         ctx.last_char_kind = LastCharKind::Unknown;
+        ctx.simplified_hotkey_held = false;
         ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
         ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
+        ctx.is_browser = is_browser_program(program);
         let now = self.now();
         if now.saturating_sub(self.last_scheme_check_ms) >= SCHEME_CHECK_GAP_MS {
             self.last_scheme_check_ms = now;
@@ -1322,7 +1400,6 @@ impl Client {
             if simplified_sync {
                 self.simplified_output = disk.simplified_output;
                 self.simplified_settle_until_ms = None;
-                self.simplified_base_gen = None;
             }
             if !self.connected() {
                 self.layout = disk.layout;
@@ -1373,9 +1450,10 @@ impl Client {
     }
 
     fn update_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
-        // SEC-1: recompute both exclusion flags from `program` before checking the reset condition.
+        // SEC-1: recompute both exclusion flags and browser flag from `program` before checking the reset condition.
         ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
         ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
+        ctx.is_browser = is_browser_program(program);
         let (purpose, hints) = gate_bits(caps, program);
         let was_composing = ctx.composing || ctx.poller.in_pending_key();
         // A key whose answer is still owed already reached the core, so it counts as composing (marks the composition private).
@@ -1420,7 +1498,6 @@ impl Client {
         cv.notify_one();
         self.simplified_output = next;
         self.simplified_settle_until_ms = Some(self.now().saturating_add(SCHEME2_SETTLE_MS));
-        self.simplified_base_gen = (self.last_config_gen > 0).then_some(self.last_config_gen);
         flags | SIMPLIFIED
     }
 
@@ -1506,18 +1583,41 @@ impl Client {
         // The gate is sampled on every key, never cached.
         let mut flags = self.update(ctx, caps, program);
         if ctx.gate.passthrough() {
+            ctx.simplified_hotkey_held = false;
             self.shift.interrupt();
             return (flags, None);
         }
         if sym == XK_SHIFT_L || sym == XK_SHIFT_R {
+            if !release {
+                ctx.simplified_hotkey_held = false;
+            }
             let (f, o) = self.shift_key(ctx, sym == XK_SHIFT_R, states, release);
             return (flags | f, o);
         }
         if release {
+            if keys::is_simplified_hotkey_release_key(sym) {
+                ctx.simplified_hotkey_held = false;
+            }
             return (flags, None);
         }
         self.shift.interrupt();
         let ibus_st = ibus_state(states, false);
+        if keys::is_simplified_hotkey(sym, ibus_st) {
+            if !ctx.simplified_hotkey_held && (states & ks::REPEAT) == 0 {
+                ctx.simplified_hotkey_held = true;
+                flags |= self.toggle_simplified_output_inner(ctx, caps, program);
+            }
+            return (flags | EAT, None);
+        }
+        ctx.simplified_hotkey_held = false;
+        let extra_mods = keys::IBUS_MOD4_MASK
+            | keys::IBUS_MOD5_MASK
+            | keys::IBUS_SUPER_MASK
+            | keys::IBUS_HYPER_MASK
+            | keys::IBUS_META_MASK;
+        if keys::is_ctrl_or_alt_keysym(sym) && (ibus_st & extra_mods) == 0 {
+            return (flags, None);
+        }
         if ctx.ascii && !ctx.composing {
             // SEC-2 & SEC-4: gate synthetic injection on `!self.blocked() && !pending_key`, and
             // unconditionally reset `last_char_kind = Unknown` whenever disabled/blocked/excluded/pending.
@@ -1675,6 +1775,7 @@ impl Client {
                 };
                 let spacing_on = self.config.cjk_spacing;
                 let blocked_before_end = apply_cjk_commit(ctx, spacing_on, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 if o.handled {
                     flags |= EAT;
@@ -1764,6 +1865,7 @@ impl Client {
                     self.ensure_config_gen_synced(o.config_gen)
                 };
                 let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (flags, Some(o))
             }
@@ -1819,6 +1921,7 @@ impl Client {
         if let Some(o) = out.as_mut() {
             let config_synced = self.ensure_config_gen_synced(o.config_gen);
             let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, o);
+            apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, o);
             ctx.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             ctx.window_open = o.candidate_selected >= 0 && !o.candidates.is_empty();
             ctx.record_out_meta(o);
@@ -1877,6 +1980,7 @@ impl Client {
                 };
                 ctx.poller.clear_pending_key();
                 let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (f, Some(o))
             }
@@ -1954,6 +2058,7 @@ impl Client {
                     self.ensure_config_gen_synced(o.config_gen)
                 };
                 let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (MODE | f, Some(o))
             }
@@ -4251,5 +4356,277 @@ mod tests {
         drop(c);
         server.join().unwrap();
         std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn browser_program_classification_matches_binaries_desktop_and_flatpak_and_rejects_bad() {
+        for ok in [
+            b"chrome".as_slice(),
+            b"google-chrome",
+            b"google-chrome-stable",
+            b"google-chrome-beta",
+            b"google-chrome-unstable",
+            b"chromium",
+            b"chromium-browser",
+            b"microsoft-edge",
+            b"microsoft-edge-stable",
+            b"microsoft-edge-beta",
+            b"microsoft-edge-dev",
+            b"brave",
+            b"brave-browser",
+            b"vivaldi",
+            b"vivaldi-bin",
+            b"opera",
+            b"firefox",
+            b"firefox-esr",
+            b"zen",
+            b"zen-bin",
+            b"zen-browser",
+            b"arc",
+            b"com.google.chrome",
+            b"org.chromium.chromium",
+            b"com.brave.browser",
+            b"com.microsoft.edge",
+            b"com.vivaldi.vivaldi",
+            b"com.opera.opera",
+            b"org.mozilla.firefox",
+            b"app.zen_browser.zen",
+            b"/usr/bin/google-chrome",
+            b"C:\\Program Files\\firefox.desktop",
+            b"firefox.desktop",
+            b"ORG.MOZILLA.FIREFOX.DESKTOP",
+            b"Com.Google.Chrome",
+        ] {
+            assert!(is_browser_program(ok), "expected browser: {:?}", String::from_utf8_lossy(ok));
+        }
+
+        for bad in [
+            b"".as_slice(),
+            b"kate",
+            b"konsole",
+            b"code",
+            b".desktop",
+            b"/usr/bin/firefox/",
+            b"firefox\x00",
+            b"firefox\n",
+            "firefox\u{2028}".as_bytes(),
+            "firefox\u{2029}".as_bytes(),
+            "火狐.desktop".as_bytes(),
+            "火狐".as_bytes(),
+            b"\xff\xfe",
+            b"firefox\xff",
+        ] {
+            assert!(!is_browser_program(bad), "expected non-browser: {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn simplified_hotkey_toggles_suppresses_repeat_preserves_state_and_rolls_back_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CTRL_L: (u32, u32) = (0xffe3, 29 + 8);
+        const ALT_L: (u32, u32) = (0xffe9, 56 + 8);
+        const META_L: (u32, u32) = (0xffe7, 56 + 8);
+        const G_KEY: (u32, u32) = (0x0067, 34 + 8);
+        const SHIFT_L: (u32, u32) = (0xffe1, 42 + 8);
+        const CA: u32 = ks::CTRL | ks::ALT;
+
+        let xdg = temp_xdg("simp-hotkey");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        assert!(!c.simplified_output());
+
+        // Set up CjkSpacing `Han` state and English mode to confirm both are preserved across `Control_L -> Alt_L -> g`.
+        ctx.last_char_kind = LastCharKind::Han;
+        ctx.ascii = true;
+
+        let (f_ctrl, _) = c.key(&mut ctx, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+        assert_eq!(f_ctrl, PASS);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        let (f_alt, _) = c.key(&mut ctx, ALT_L.0, ALT_L.1, ks::CTRL, false, 0, b"kate");
+        assert_eq!(f_alt, PASS);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+
+        // Initial Ctrl+Alt+G press: toggles `false -> true`, emits `EAT | SIMPLIFIED`, keeps `config.simplified_output == false` (`SEC-05`).
+        let (f1, o1) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f1 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(o1.is_none());
+        assert!(c.simplified_output());
+        assert!(!c.config.simplified_output, "config.simplified_output must stay intact for rollback (SEC-05)");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        assert!(ctx.ascii);
+
+        // Repeat while held (both without and with ks::REPEAT): eats key without double-toggling.
+        let (f_rep1, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f_rep1, EAT);
+        assert!(c.simplified_output());
+        let (f_rep2, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA | ks::REPEAT, false, 0, b"kate");
+        assert_eq!(f_rep2, EAT);
+        assert!(c.simplified_output());
+
+        // Release Meta_L clears held latch (`SEC-05`), allowing next press to toggle back off.
+        let (f_rel, _) = c.key(&mut ctx, META_L.0, META_L.1, CA, true, 0, b"kate");
+        assert_eq!(f_rel, PASS);
+        assert!(!ctx.simplified_hotkey_held);
+        let (f2, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f2 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(!c.simplified_output());
+
+        // CAP_PASSWORD clears held latch and passes through untouched without flipping.
+        assert!(ctx.simplified_hotkey_held);
+        let (f_pw, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, CAP_PASSWORD, b"kate");
+        assert_eq!(f_pw, PASS);
+        assert!(!ctx.simplified_hotkey_held);
+        assert!(!c.simplified_output());
+
+        // Password manager KeePassXC also passes through untouched.
+        let (f_pm, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"org.keepassxc.KeePassXC");
+        assert_eq!(f_pm, PASS);
+        assert!(!c.simplified_output());
+
+        // Shift press clears held latch (`SEC-05`).
+        let (f3, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f3 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(ctx.simplified_hotkey_held);
+        let _ = c.key(&mut ctx, SHIFT_L.0, SHIFT_L.1, 0, false, 0, b"kate");
+        assert!(!ctx.simplified_hotkey_held);
+        let _ = c.key(&mut ctx, SHIFT_L.0, SHIFT_L.1, 0, true, 0, b"kate");
+
+        // Flush settings.conf by dropping `c`, verify persisted SimplifiedOutput=1.
+        drop(c);
+        let conf_path = xdg.join("bopomola/settings.conf");
+        assert!(sf::parse(&std::fs::read_to_string(&conf_path).unwrap()).simplified_output);
+
+        // Rollback on slot-4 write failure: make `bopomola` dir group-writable (`0o770`) so `sf::write_with` refuses it.
+        std::fs::set_permissions(xdg.join("bopomola"), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let mut c2 = client_with_xdg(&xdg);
+        let mut ctx2 = c2.new_ctx();
+        c2.focus_in(&mut ctx2, b"kate");
+        assert!(c2.simplified_output());
+        let (ft, _) = c2.key(&mut ctx2, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(ft & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(!c2.simplified_output());
+        // Wait until worker records failure on slot 4.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let g = c2.writer.shared.0.lock().unwrap();
+            if g.failed_slots[SLOT_SIMPLIFIED] && g.in_flight[SLOT_SIMPLIFIED].is_none() {
+                break;
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let f_reconcile = c2.update(&mut ctx2, 0, b"kate");
+        assert!(f_reconcile & SIMPLIFIED != 0, "failed slot-4 write must roll back and emit SIMPLIFIED");
+        assert!(c2.simplified_output(), "rolled back to persisted true");
+        drop(c2);
+        std::fs::set_permissions(xdg.join("bopomola"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_rapid_double_toggle_ignores_stale_intermediate_gen_and_converges() {
+        let xdg = temp_xdg("simp-dbl");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        c.sync_engine_config(ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+
+        // Rapid double-toggle: false -> true -> false before client receives gen 2 (true).
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(!c.simplified_output());
+
+        // Wait until writer drains slot 4 so we exercise engine-side reload lag specifically.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && c.simplified_slot_busy() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.simplified_slot_busy());
+
+        // Stale intermediate engine reload (`gen=2, simplified_output=true` from toggle #1) must NOT clobber `false`.
+        c.sync_engine_config(ClientConfig { config_gen: 2, simplified_output: true, ..ClientConfig::default() });
+        assert!(!c.simplified_output(), "stale intermediate gen=2 must not overwrite pending local false");
+        assert!(c.simplified_settle_until_ms.is_some());
+
+        // Final reload (`gen=3, simplified_output=false`) converges and clears settle window.
+        c.sync_engine_config(ClientConfig { config_gen: 3, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        // If an external editor genuinely overrides during settle window, expiry still converges to engine truth.
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        c.simplified_settle_until_ms = Some(0);
+        c.sync_engine_config(ClientConfig { config_gen: 4, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        drop(c);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn browser_first_syllable_hides_passive_one_syllable_row_only() {
+        let mut cfg = ClientConfig {
+            layout: 0,
+            prediction: true,
+            browser_first_syllable: true,
+            abbreviation: false,
+            ..ClientConfig::default()
+        };
+        let passive_one = || Out {
+            preedit: "測".encode_utf16().collect(),
+            candidate_selected: -1,
+            candidate_total: 2,
+            candidates: vec!["測試".encode_utf16().collect(), "測驗".encode_utf16().collect()],
+            ..out_for(1, "測")
+        };
+
+        // 1-syllable passive row on browser -> hidden.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert!(o.candidates.is_empty() && o.candidate_total == 0);
+
+        // Non-browser -> kept.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, false, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.candidate_total, 2);
+
+        // Unsynced config -> kept.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, false, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // Open candidate window (candidate_selected >= 0) -> kept.
+        let mut o = passive_one();
+        o.candidate_selected = 0;
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // 2-syllable passive row -> kept.
+        let mut o = passive_one();
+        o.preedit = "測試".encode_utf16().collect();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // Abbreviation=1 -> kept.
+        cfg.abbreviation = true;
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+        cfg.abbreviation = false;
+
+        // Layout >= 2 -> kept.
+        for layout in [2u8, 3] {
+            cfg.layout = layout;
+            let mut o = passive_one();
+            apply_browser_first_syllable(&cfg, true, true, &mut o);
+            assert_eq!(o.candidates.len(), 2);
+        }
     }
 }

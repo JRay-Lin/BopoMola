@@ -43,6 +43,8 @@ CAP_CLIENT_SIDE_PANEL = 1 << 39
 BASE_CAPS = CAP_PREEDIT | CAP_FORMATTED_PREEDIT | CAP_CLIENT_SIDE_PANEL
 SHIFT = 1
 CTRL = 1 << 2
+ALT = 1 << 3
+REPEAT = 1 << 31
 
 ROWS = [("1234567890-=", 2, "!@#$%^&*()_+"), ("qwertyuiop[]", 16, "QWERTYUIOP{}"), ("asdfghjkl;'`", 30, 'ASDFGHJKL:"~'), ("zxcvbnm,./", 44, "ZXCVBNM<>?")]
 KEYS = {}
@@ -124,20 +126,25 @@ class Client:
         call(self.path, IC_IFACE, "SetCapability", GLib.Variant("(t)", (BASE_CAPS | extra,)))
         pump(0.1)
 
-    def press(self, key, shift=False, ctrl=False):
+    def press(self, key, shift=False, ctrl=False, alt=False):
         """(handled, seconds the D-Bus call took) of one key press (the release follows)."""
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0) | (ALT if alt else 0)
         t0 = time.time()
         handled = call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (sym, code + 8, state, False, 0)), "(b)").unpack()[0]
         took = time.time() - t0
         call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (sym, code + 8, state, True, 0)), "(b)")
         pump()
         return handled, took
+
+    def raw_key(self, sym, code, state, release):
+        handled = call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (sym, code + 8, state, release, 0)), "(b)").unpack()[0]
+        pump()
+        return handled
 
     def type(self, keys):
         return [self.press(k)[0] for k in keys]
@@ -880,8 +887,116 @@ def simplified_output_checks(c, panel):
     check("SimplifiedOutput: TriggerProperty restores 繁, SimplifiedOutput=0, and 測試 commit",
           ok_lbl_off and ok_disk_off and got_off == "測試",
           repr((ok_lbl_off, ok_disk_off, conf_off, got_off, panel.props)))
+
+    # Ctrl+Alt+G hotkey (LINUX-PARITY-6): toggle 0 -> 1 (with repeat suppression), preserve composition on 1 -> 0,
+    # fail closed on CAP_PASSWORD, and verify clean 繁 / SimplifiedOutput=0 state.
+    CTRL_L_CODE, CTRL_L_SYM = 29, 0xFFE3
+    ALT_L_CODE, ALT_L_SYM = 56, 0xFFE9
+    G_CODE, G_SYM = KEYS["g"][0], ord("g")
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0, False)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL, False)
+    h_hk1 = c.raw_key(G_SYM, G_CODE, CTRL | ALT, False)
+    h_hk_rep = c.raw_key(G_SYM, G_CODE, CTRL | ALT | REPEAT, False)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT, True)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL, True)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0, True)
+    ok_hk_lbl = panel.wait_simplified_label("簡")
+    ok_hk_disk, conf_hk_on = wait_conf(lambda d: d.get("SimplifiedOutput") == "1")
+    check("Ctrl+Alt+G hotkey toggles 繁->簡, suppresses repeat, and persists SimplifiedOutput=1",
+          h_hk1 is True and h_hk_rep is True and ok_hk_lbl and ok_hk_disk,
+          repr((h_hk1, h_hk_rep, ok_hk_lbl, ok_hk_disk, conf_hk_on, panel.props)))
+
+    # Active composition preserved across Ctrl+Alt+G toggle (1 -> 0).
+    # Use 2-syllable hk4g4 (測試) so async 1-syllable rerank (冊 -> 測) cannot flip preedit mid-check.
     c.press("Escape")
     c.commits.clear()
+    c.type("hk4g4")
+    pre_before = c.preedit
+    h_hk_mid, _ = c.press("g", ctrl=True, alt=True)
+    ok_mid_lbl = panel.wait_simplified_label("繁")
+    ok_mid_disk, conf_hk_off = wait_conf(lambda d: d.get("SimplifiedOutput") == "0")
+    pre_after = c.preedit
+    c.press("Escape")
+    c.commits.clear()
+    check("Ctrl+Alt+G hotkey preserves active composition and toggles back to 繁 / SimplifiedOutput=0",
+          h_hk_mid is True and ok_mid_lbl and ok_mid_disk and pre_before == "測試" and pre_after == "測試",
+          repr((h_hk_mid, ok_mid_lbl, ok_mid_disk, pre_before, pre_after, conf_hk_off)))
+
+    # CAP_PASSWORD fails closed on Ctrl+Alt+G without toggling or writing settings.conf.
+    c.caps(CAP_PASSWORD)
+    h_pw, _ = c.press("g", ctrl=True, alt=True)
+    BUS.flush_sync(None)
+    alive()
+    pump(0.35)
+    conf_pw2 = parse_conf(SETTINGS_CONF)
+    c.caps(0)
+    check("Ctrl+Alt+G hotkey: CAP_PASSWORD passes through without toggling or writing settings.conf",
+          h_pw is False and (conf_pw2 or {}).get("SimplifiedOutput") == "0" and panel.wait_simplified_label("繁"),
+          repr((h_pw, conf_pw2, panel.props)))
+    c.press("Escape")
+    c.commits.clear()
+
+
+def browser_first_syllable_checks(c):
+    """LINUX-PARITY-6: verify BrowserFirstSyllable=1 suppresses 1-syllable passive prediction row in google-chrome
+    while keeping 2-syllable passive row in google-chrome and 1-syllable passive row in kate, then restores default."""
+    base_conf = "KeyScheme=2\nLayout=0\nPrediction=1\nAbbreviation=0\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+
+    def passive_row_probe(client, keys, wait_s=0.6):
+        client.focus_in()
+        client.press("Escape")
+        client.press("Escape")
+        client.commits.clear()
+        client.cands.clear()
+        client.cand_labels.clear()
+        client.type(keys)
+        deadline = time.time() + wait_s
+        while time.time() < deadline and not client.cands:
+            pump(0.05)
+        pre = client.preedit
+        cands = list(client.cands)
+        client.press("Escape")
+        client.press("Escape")
+        client.commits.clear()
+        return pre, cands
+
+    chrome = Client("google-chrome")
+    # Confirm non-empty passive prediction row baseline on google-chrome before enabling BrowserFirstSyllable=1.
+    pre_base, cands_base = passive_row_probe(chrome, "hk4", wait_s=2.0)
+    check("BrowserFirstSyllable=0 baseline: 1-syllable hk4 in google-chrome shows passive prediction row",
+          pre_base == "測" and bool(cands_base), repr((pre_base, cands_base[:5])))
+
+    write_settings_conf(base_conf + "BrowserFirstSyllable=1\n")
+
+    # Wait for hot-reload: 1-syllable hk4 on google-chrome hides passive prediction row.
+    deadline = time.time() + 10.0
+    pre_c1, cands_c1 = passive_row_probe(chrome, "hk4", wait_s=0.8)
+    while time.time() < deadline and (pre_c1 != "測" or cands_c1 != []):
+        pump(0.25)
+        pre_c1, cands_c1 = passive_row_probe(chrome, "hk4", wait_s=0.8)
+    check("BrowserFirstSyllable=1: 1-syllable hk4 in google-chrome hides passive prediction row",
+          pre_c1 == "測" and cands_c1 == [], repr((pre_c1, cands_c1)))
+
+    # 2-syllable hk4g4 in google-chrome STILL shows passive prediction row.
+    pre_c2, cands_c2 = passive_row_probe(chrome, "hk4g4", wait_s=2.0)
+    check("BrowserFirstSyllable=1: 2-syllable hk4g4 in google-chrome shows passive prediction row",
+          pre_c2 == "測試" and bool(cands_c2), repr((pre_c2, cands_c2[:5])))
+
+    # 1-syllable hk4 in kate STILL shows passive prediction row.
+    pre_k1, cands_k1 = passive_row_probe(c, "hk4", wait_s=2.0)
+    check("BrowserFirstSyllable=1: 1-syllable hk4 in kate still shows passive prediction row",
+          pre_k1 == "測" and bool(cands_k1), repr((pre_k1, cands_k1[:5])))
+
+    # Restore BrowserFirstSyllable=0.
+    write_settings_conf(base_conf + "BrowserFirstSyllable=0\n")
+    deadline = time.time() + 10.0
+    pre_rest, cands_rest = passive_row_probe(chrome, "hk4", wait_s=0.8)
+    while time.time() < deadline and not (pre_rest == "測" and bool(cands_rest)):
+        pump(0.25)
+        pre_rest, cands_rest = passive_row_probe(chrome, "hk4", wait_s=0.8)
+    check("BrowserFirstSyllable=0 restored: 1-syllable hk4 in google-chrome shows passive prediction row again",
+          pre_rest == "測" and bool(cands_rest), repr((pre_rest, cands_rest[:5])))
+    c.focus_in()
 
 
 def shift_enter_commit_only_checks(c):
@@ -1097,6 +1212,7 @@ def main():
     cjk_spacing_checks(c)
     space_and_ctrl_punct_checks(c)
     simplified_output_checks(c, panel)
+    browser_first_syllable_checks(c)
     shift_enter_commit_only_checks(c)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.

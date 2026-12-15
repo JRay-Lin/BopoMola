@@ -16,25 +16,20 @@
 //!
 //! R2: nothing here prints, and no error carries a path, file name, pid, or OS errno.
 
+use crate::ipc::{self, last_errno, HelloReply, IpcError, SOCKET_DEADLINE};
 use crate::running_as_root;
 use crate::write::{cstr, fstat, fstatat_nofollow, owned};
 use shanjie_win_proto::{self as proto, ClientMsg, ServerMsg};
 use std::ffi::{CStr, CString, OsStr};
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const RUNTIME_DIR_NAME: &str = "bopomola";
-const SOCKETS: [&str; 2] = ["ibus.sock", "engine.sock"];
 const DATA_DIR_NAME: &str = "bopomola";
 const LEARNING_DIR_NAME: &str = "learning";
 const LOCK_FILE_NAME: &str = "engine.lock";
 /// Exact allowlist of files written by core `LearnStore::clear`.
 const LEARNING_FILES: [&str; 3] = ["learning.tsv", "learning.tsv.tmp", "learning.tsv.corrupt"];
-/// Total deadline per socket (connect + Hello/Welcome + ClearLearning/Cleared).
-const SOCKET_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Why clearing learned choice memory failed. Fieldless (R2).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -111,265 +106,20 @@ enum OnlineOutcome {
 
 // ---- Step A: online IPC ----
 
-#[cfg(target_os = "linux")]
-const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
-#[cfg(not(target_os = "linux"))]
-const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
-
-fn last_errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-fn socket_nb() -> io::Result<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    // SAFETY: plain socket(2).
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
-    #[cfg(not(target_os = "linux"))]
-    // SAFETY: plain socket(2).
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh descriptor owned from here on.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    #[cfg(not(target_os = "linux"))]
-    {
-        let one: libc::c_int = 1;
-        // SAFETY: valid descriptor; fcntl/setsockopt with valid arguments.
-        let ok = unsafe {
-            libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
-                && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) == 0
-                && libc::setsockopt(
-                    fd.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    (&one as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                ) == 0
-        };
-        if !ok {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(fd)
-}
-
-fn poll_wait(fd: RawFd, events: libc::c_short, deadline: Instant) -> bool {
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        let mut p = libc::pollfd { fd, events, revents: 0 };
-        // SAFETY: one valid pollfd.
-        let rc = unsafe { libc::poll(&mut p, 1, ms) };
-        if rc > 0 {
-            return p.revents & (events | libc::POLLHUP | libc::POLLERR) != 0;
-        }
-        if rc == 0 || last_errno() != libc::EINTR {
-            return false;
-        }
-    }
-}
-
-enum Connect {
-    Connected(OwnedFd),
-    Absent,
-    Failed,
-}
-
-fn connect_nb(path: &Path, deadline: Instant) -> Connect {
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: an all-zero sockaddr_un is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.is_empty() || bytes[0] != b'/' || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
-        return Connect::Failed;
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
-        *d = *s as libc::c_char;
-    }
-    let Ok(fd) = socket_nb() else { return Connect::Failed };
-    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    // SAFETY: valid descriptor and address of `len` bytes.
-    if unsafe { libc::connect(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), len) } == 0 {
-        return Connect::Connected(fd);
-    }
-    match last_errno() {
-        libc::ENOENT | libc::ECONNREFUSED => Connect::Absent,
-        libc::EINPROGRESS => {
-            if !poll_wait(fd.as_raw_fd(), libc::POLLOUT, deadline) {
-                return Connect::Failed;
-            }
-            let mut err: libc::c_int = 0;
-            let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: valid descriptor and out pointers.
-            let rc = unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut l) };
-            match (rc, err) {
-                (0, 0) => Connect::Connected(fd),
-                (0, libc::ENOENT | libc::ECONNREFUSED) => Connect::Absent,
-                _ => Connect::Failed,
-            }
-        }
-        _ => Connect::Failed,
-    }
-}
-
-/// Peer uid via `SO_PEERCRED` (Linux) or `getpeereid` (macOS). Never stats `/proc/<pid>/root`.
-fn peer_uid(fd: RawFd) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: an all-zero ucred is valid.
-        let mut c: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: valid descriptor and out pointers.
-        let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut len) };
-        (rc == 0 && len as usize == std::mem::size_of::<libc::ucred>()).then_some(c.uid)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
-        // SAFETY: valid descriptor and out pointers.
-        (unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0).then_some(uid)
-    }
-}
-
-fn send_all_by(fd: RawFd, buf: &[u8], deadline: Instant) -> bool {
-    let mut off = 0;
-    while off < buf.len() {
-        // SAFETY: valid descriptor and buffer slice.
-        let n = unsafe { libc::send(fd, buf[off..].as_ptr().cast(), buf.len() - off, SEND_FLAGS) };
-        if n > 0 {
-            off += n as usize;
-        } else if n < 0 && matches!(last_errno(), libc::EAGAIN | libc::EINTR) {
-            if !poll_wait(fd, libc::POLLOUT, deadline) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-fn recv_exact_by(fd: RawFd, buf: &mut [u8], deadline: Instant) -> bool {
-    let mut got = 0;
-    while got < buf.len() {
-        // SAFETY: valid descriptor and buffer slice.
-        let n = unsafe { libc::recv(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got, libc::MSG_DONTWAIT) };
-        if n > 0 {
-            got += n as usize;
-        } else if n == 0 {
-            return false;
-        } else if matches!(last_errno(), libc::EAGAIN | libc::EINTR) {
-            if !poll_wait(fd, libc::POLLIN, deadline) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
-fn read_frame_by(fd: RawFd, deadline: Instant) -> Option<Vec<u8>> {
-    let mut head = [0u8; 4];
-    if !recv_exact_by(fd, &mut head, deadline) {
-        return None;
-    }
-    let n = proto::frame_len(head)?;
-    let mut frame = vec![0u8; n];
-    frame[..4].copy_from_slice(&head);
-    if !recv_exact_by(fd, &mut frame[4..], deadline) {
-        return None;
-    }
-    Some(frame)
-}
-
-/// Sends `Hello` + `ClearLearning` over one verified connected socket. Returns `(has_store, ok)`.
-fn clear_on_socket(fd: RawFd, uid: u32, deadline: Instant) -> Result<(bool, bool), ClearError> {
-    if peer_uid(fd) != Some(uid) {
-        return Err(ClearError::OnlineFailed);
-    }
-    let hello = proto::encode_client(
-        1,
-        &ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid: std::process::id(), tid: 0, app_id: Vec::new() },
-    )
-    .ok_or(ClearError::OnlineFailed)?;
-    if !send_all_by(fd, &hello, deadline) {
-        return Err(ClearError::OnlineFailed);
-    }
-    let welcome_frame = read_frame_by(fd, deadline).ok_or(ClearError::OnlineFailed)?;
-    let has_store = match proto::decode_server(&welcome_frame) {
-        Some((1, ServerMsg::Welcome { config, .. })) => (config.learning_status_flags & proto::LEARNING_STATUS_UNAVAILABLE) == 0,
-        _ => return Err(ClearError::OnlineFailed),
-    };
-    let clear_msg = proto::encode_client(2, &ClientMsg::ClearLearning).ok_or(ClearError::OnlineFailed)?;
-    if !send_all_by(fd, &clear_msg, deadline) {
-        return Err(ClearError::OnlineFailed);
-    }
-    let cleared_frame = read_frame_by(fd, deadline).ok_or(ClearError::OnlineFailed)?;
-    let ok = match proto::decode_server(&cleared_frame) {
-        Some((2, ServerMsg::Cleared { ok })) => ok,
-        _ => return Err(ClearError::OnlineFailed),
-    };
-    Ok((has_store, ok))
-}
-
 fn try_clear_online(xdg_runtime_dir: Option<&OsStr>, uid: u32, socket_deadline: Duration) -> Result<OnlineOutcome, ClearError> {
-    let Some(rt) = xdg_runtime_dir else {
-        return Ok(OnlineOutcome::NoLiveEngine);
-    };
-    if rt.as_bytes().first() != Some(&b'/') {
-        return Err(ClearError::OnlineFailed);
-    }
-    let crt = CString::new(rt.as_bytes()).map_err(|_| ClearError::OnlineFailed)?;
-    // SAFETY: valid NUL-terminated path.
-    let rt_fd = owned(unsafe { libc::open(crt.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
-        .map_err(|_| ClearError::OnlineFailed)?;
-    let rt_st = fstat(rt_fd.as_raw_fd()).map_err(|_| ClearError::OnlineFailed)?;
-    if (rt_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || rt_st.st_uid != uid || (rt_st.st_mode as u32 & 0o777) != 0o700 {
-        return Err(ClearError::OnlineFailed);
-    }
-
-    let cdir = cstr(RUNTIME_DIR_NAME);
-    // SAFETY: `rt_fd` is an open directory descriptor; `cdir` is NUL-terminated.
-    let dir_fd = match owned(unsafe {
-        libc::openat(rt_fd.as_raw_fd(), cdir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-    }) {
-        Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(OnlineOutcome::NoLiveEngine),
-        Err(_) => return Err(ClearError::OnlineFailed),
-    };
-    let dir_st = fstat(dir_fd.as_raw_fd()).map_err(|_| ClearError::OnlineFailed)?;
-    if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || dir_st.st_uid != uid || (dir_st.st_mode as u32 & 0o077) != 0 {
-        return Err(ClearError::OnlineFailed);
-    }
-
-    let base_path = Path::new(rt).join(RUNTIME_DIR_NAME);
-    let mut results: Vec<(bool, bool)> = Vec::with_capacity(SOCKETS.len());
-    for name in SOCKETS {
-        let cname = cstr(name);
-        match fstatat_nofollow(&dir_fd, &cname) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-            Err(_) => return Err(ClearError::OnlineFailed),
-            Ok(st) => {
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK || st.st_uid != uid || (st.st_mode as u32 & 0o077) != 0 {
-                    return Err(ClearError::OnlineFailed);
-                }
-            }
-        }
-        let deadline = Instant::now() + socket_deadline;
-        let sock_path = base_path.join(name);
-        let fd = match connect_nb(&sock_path, deadline) {
-            Connect::Connected(fd) => fd,
-            Connect::Absent => continue,
-            Connect::Failed => return Err(ClearError::OnlineFailed),
+    let mut results: Vec<(bool, bool)> = Vec::with_capacity(ipc::SOCKETS.len());
+    ipc::for_each_socket(xdg_runtime_dir, uid, socket_deadline, |_idx, fd, _ident, deadline| {
+        let HelloReply::Welcome(config) = ipc::hello(fd, deadline)? else {
+            return Err(IpcError::Protocol);
         };
-        let (has_store, ok) = clear_on_socket(fd.as_raw_fd(), uid, deadline)?;
+        let has_store = (config.learning_status_flags & proto::LEARNING_STATUS_UNAVAILABLE) == 0;
+        let ServerMsg::Cleared { ok } = ipc::send_and_recv(fd, 2, &ClientMsg::ClearLearning, deadline)? else {
+            return Err(IpcError::Protocol);
+        };
         results.push((has_store, ok));
-    }
+        Ok(())
+    })
+    .map_err(|_| ClearError::OnlineFailed)?;
 
     if results.is_empty() {
         return Ok(OnlineOutcome::NoLiveEngine);
@@ -547,7 +297,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn scratch(tag: &str) -> PathBuf {

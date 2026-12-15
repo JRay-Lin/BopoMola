@@ -49,10 +49,29 @@ const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒�
 const MSG_CLEAR_OK: &str = "已清除選字記憶。";
 const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
 const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
+const MSG_DIAG_EMPTY: &str = "目前沒有可複製的診斷紀錄。";
+const MSG_DIAG_NO_ENGINE: &str = "找不到執行中的善解輸入法引擎。";
+const MSG_DIAG_READ_FAIL: &str = "無法讀取診斷紀錄，請再試一次。";
+const MSG_DIAG_COPIED: &str = "已複製診斷紀錄。";
+const MSG_DIAG_CHANGED: &str = "診斷紀錄已變更，未複製。";
+const MSG_DIAG_VERIFY_FAIL: &str = "無法確認診斷紀錄狀態，未複製。";
+const MSG_DIAG_CLIPBOARD_FAIL: &str = "無法存取剪貼簿，未複製。";
 /// Note for `CjkSpacing` (docs/spec/english-mixed.md §9, §11; docs/spec/linux.md §10.2).
 const CJK_SPACING_NOTE: &str = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字；不讀取前文，終端機與隱私欄位不自動補空格（fcitx5 另自動排除常見程式碼編輯器）。";
 /// Note for `SimplifiedOutput` (docs/spec/linux.md §10.2).
-const SIMPLIFIED_OUTPUT_NOTE: &str = "送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。";
+const SIMPLIFIED_OUTPUT_NOTE: &str = "送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。也可用 Ctrl+Alt+G 隨時切換。";
+/// Note for `BrowserFirstSyllable` (docs/spec/prediction.md §9; docs/spec/linux.md §10.2).
+const BROWSER_FIRST_SYLLABLE_NOTE: &str = "在 Chromium／Firefox 等瀏覽器裡，第一個字不顯示預測列（避免部分版本把預測列擺到視窗左上角）。Linux 僅在 fcitx5 生效（IBus 認不出 App）；開啟「可省略韻母」時不作用。";
+/// Subtitle when `BrowserFirstSyllable` is disabled because `Layout >= 2`.
+const BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT: &str = "雙拼與漢語拼音不使用此設定";
+/// Subtitle when `BrowserFirstSyllable` is disabled because `Prediction == false`.
+const BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION: &str = "「即時預測」關閉時不使用此設定";
+/// Note for `Abbreviation` (docs/spec/prediction.md; docs/spec/linux.md §10.2).
+const ABBREVIATION_NOTE: &str = "只打聲母、不打聲調也能從預測列選詞，例如：\nㄇ ㄊ → 明天\nㄇ ㄅ ㄈ → 沒辦法\nㄗㄨㄟ ㄐㄧㄣ → 最近\n開著時中英混打不作用。";
+/// Note for learning memory status row (docs/spec/linux.md §10.2).
+const LEARNING_STATUS_NOTE: &str = "密碼與隱私欄位會自動暫停學習；若另有工作階段持有鎖檔或資料夾不可用，將自動退回本次工作階段暫存。";
+/// Note for `DiagLog` (docs/spec/linux.md §10.2).
+const DIAG_LOG_NOTE: &str = "只存在本機記憶體中，不會寫入磁碟或自動送出。僅記錄設定重載與中英切換等狀態事件，不記你打的字、候選字、路徑或 App 名稱。切換開關時會立刻清空紀錄。";
 /// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
 const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
 /// Note for `CtrlPunct` (docs/spec/keys-and-composition.md §4.1.1; docs/spec/linux.md §10.2).
@@ -278,6 +297,40 @@ fn apply_space_behavior_state(row: &adw::ComboRow, layout: u8) {
     row.set_subtitle(&esc(subtitle.unwrap_or("")));
 }
 
+/// Sensitivity and disabled-reason subtitle for `BrowserFirstSyllable` (docs/spec/linux.md §10.2).
+/// Enabled iff `layout <= 1 && prediction`; `layout >= 2` takes precedence over `!prediction`.
+fn browser_first_syllable_state(layout: u8, prediction: bool) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT))
+    } else if !prediction {
+        (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION))
+    } else {
+        (true, None)
+    }
+}
+
+fn apply_browser_first_syllable_state(row: &adw::ActionRow, layout: u8, prediction: bool) {
+    let (sensitive, subtitle) = browser_first_syllable_state(layout, prediction);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+/// Fixed zh-TW status line for the learning memory status row (all 6 `LearningStatus` variants; R2).
+fn learning_status_text(st: sf::status::LearningStatus) -> &'static str {
+    match st {
+        sf::status::LearningStatus::Ok => "運作正常",
+        sf::status::LearningStatus::Unavailable => "本次工作階段暫存（無法持久化）",
+        sf::status::LearningStatus::CannotSave => "上次儲存失敗，請檢查本機存取權限",
+        sf::status::LearningStatus::NotReady => "輸入法引擎載入中",
+        sf::status::LearningStatus::NotRunning => "尚未連線到執行中的善解輸入法引擎",
+        sf::status::LearningStatus::UnsafeRuntime => "無法確認執行期狀態（權限或通訊異常）",
+    }
+}
+
+fn sync_copy_btn(btn: &gtk::Button, diag_on: bool, busy: bool) {
+    btn.set_sensitive(diag_on && !busy);
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ImportOutcome {
     Ok,
@@ -313,6 +366,14 @@ struct Ctx {
     import_busy: Cell<bool>,
     /// True while the clear-learning confirmation dialog or background clear is in progress.
     clear_busy: Cell<bool>,
+    /// True while fetching diagnostics or displaying the diagnostic preview window (`SEC-02`).
+    diag_busy: Cell<bool>,
+    /// Single-flight coalescing flag for background learning-status probes (`SEC-06`).
+    status_probing: Cell<bool>,
+    /// Set when another learning-status refresh is requested while a probe is in flight (`SEC-06`).
+    status_dirty: Cell<bool>,
+    /// Monotonic generation guarding against out-of-order learning-status updates (`SEC-06`).
+    status_gen: Cell<u64>,
     /// Whether the Double Pinyin `ComboRow` currently offers the `"自訂"` item.
     shuangpin_has_custom: Cell<bool>,
     /// Whether a sanitized custom scheme display name is currently available to show.
@@ -323,6 +384,10 @@ struct Ctx {
     /// Strong reference to the active clear-learning `MessageDialog` until its response handler completes.
     #[allow(deprecated)]
     clear_dialog: RefCell<Option<gtk::MessageDialog>>,
+    /// Strong reference to the active diagnostic preview window until closed (`SEC-02`).
+    diag_dialog: RefCell<Option<gtk::Window>>,
+    /// Top status row on the `選字記憶` page updated asynchronously by `refresh_learning_status`.
+    status_row: RefCell<Option<adw::ActionRow>>,
     refresh: RefCell<Vec<Refresh>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
 }
@@ -363,13 +428,46 @@ impl Ctx {
         }
     }
 
-    fn reload(&self) {
+    fn reload(self: &Rc<Self>) {
         let s = current();
         self.syncing.set(true);
         for r in self.refresh.borrow().iter() {
             r(&s);
         }
         self.syncing.set(false);
+        self.refresh_learning_status();
+    }
+
+    /// Single-flight coalesced + generation-guarded off-thread learning-status refresh (`SEC-06`).
+    fn refresh_learning_status(self: &Rc<Self>) {
+        let next_gen = self.status_gen.get().wrapping_add(1);
+        self.status_gen.set(next_gen);
+        if self.status_probing.get() {
+            self.status_dirty.set(true);
+            return;
+        }
+        self.status_probing.set(true);
+        self.status_dirty.set(false);
+        let me = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let mut cur_gen = next_gen;
+            loop {
+                let st = gio::spawn_blocking(sf::status::probe_learning_status)
+                    .await
+                    .unwrap_or(sf::status::LearningStatus::UnsafeRuntime);
+                if me.status_gen.get() == cur_gen {
+                    if let Some(row) = me.status_row.borrow().as_ref() {
+                        row.set_subtitle(&esc(learning_status_text(st)));
+                    }
+                }
+                if me.status_dirty.replace(false) {
+                    cur_gen = me.status_gen.get();
+                    continue;
+                }
+                me.status_probing.set(false);
+                break;
+            }
+        });
     }
 
     fn on_refresh(&self, f: impl Fn(&LoadedSettings) + 'static) {
@@ -382,7 +480,13 @@ impl Ctx {
         row
     }
 
-    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&LoadedSettings) -> bool) -> adw::ActionRow {
+    fn switch_with_widget(
+        self: &Rc<Self>,
+        group: &adw::PreferencesGroup,
+        title: &str,
+        name: &'static str,
+        get: fn(&LoadedSettings) -> bool,
+    ) -> (adw::ActionRow, gtk::Switch) {
         let row = Self::row(title);
         let sw = gtk::Switch::new();
         sw.set_valign(gtk::Align::Center);
@@ -390,9 +494,14 @@ impl Ctx {
         row.set_activatable_widget(Some(&sw));
         let me = self.clone();
         sw.connect_active_notify(move |sw| me.save(name, u32::from(sw.is_active())));
-        self.on_refresh(move |s| sw.set_active(get(s)));
+        let sw_r = sw.clone();
+        self.on_refresh(move |s| sw_r.set_active(get(s)));
         group.add(&row);
-        row
+        (row, sw)
+    }
+
+    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&LoadedSettings) -> bool) -> adw::ActionRow {
+        self.switch_with_widget(group, title, name, get).0
     }
 
     /// A choice whose item index is the stored value.
@@ -483,10 +592,16 @@ fn build(app: &adw::Application) {
         syncing: Cell::new(false),
         import_busy: Cell::new(false),
         clear_busy: Cell::new(false),
+        diag_busy: Cell::new(false),
+        status_probing: Cell::new(false),
+        status_dirty: Cell::new(false),
+        status_gen: Cell::new(0),
         shuangpin_has_custom: Cell::new(false),
         shuangpin_has_name: Cell::new(false),
         chooser: RefCell::new(None),
         clear_dialog: RefCell::new(None),
+        diag_dialog: RefCell::new(None),
+        status_row: RefCell::new(None),
         refresh: RefCell::new(Vec::new()),
         monitor: RefCell::new(None),
     });
@@ -805,8 +920,55 @@ fn build(app: &adw::Application) {
             }
         });
     }
-    cx.switch(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
-    cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
+    let (_pred_row, pred_sw) = cx.switch_with_widget(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
+    let browser_first_row = cx.switch(
+        &g,
+        "在瀏覽器裡，第一個字不顯示預測",
+        ws::VAL_BROWSER_FIRST_SYLLABLE,
+        |s| s.browser_first_syllable,
+    );
+    info(&browser_first_row, BROWSER_FIRST_SYLLABLE_NOTE);
+    {
+        let r = browser_first_row.clone();
+        cx.on_refresh(move |s| apply_browser_first_syllable_state(&r, s.layout, s.prediction));
+    }
+    {
+        let me = cx.clone();
+        let lay_row = layout_row.clone();
+        let p_sw = pred_sw.clone();
+        let bf_row = browser_first_row.clone();
+        layout_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(&lay_row) {
+                apply_browser_first_syllable_state(&bf_row, ly, p_sw.is_active());
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let lay_row = layout_row.clone();
+        let bf_row = browser_first_row.clone();
+        pred_sw.connect_active_notify(move |sw| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(&lay_row) {
+                apply_browser_first_syllable_state(&bf_row, ly, sw.is_active());
+            }
+        });
+    }
+    let abbr_row = cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
+    info(&abbr_row, ABBREVIATION_NOTE);
+    let try_row = Ctx::row("試打");
+    let try_entry = gtk::Entry::new();
+    try_entry.set_placeholder_text(Some("在這裡試打"));
+    try_entry.set_valign(gtk::Align::Center);
+    try_entry.set_width_chars(20);
+    try_row.add_suffix(&try_entry);
+    try_row.set_activatable_widget(Some(&try_entry));
+    g.add(&try_row);
     let r = cx.switch(&g, "中英混打（實驗）", ws::VAL_ENGLISH, |s| s.english);
     info(&r, "打英文不用切換輸入法：打的字不可能是注音時直接變成英文，留在組字區；按空白才發現音節不存在（例如 so）也一樣，那一種要用 Backspace 修，不能按 Esc 變回注音；數字列的鍵也會打出數字（例如 2026年、3.14）。");
     let r = cx.switch(&g, "未完成音節顯示原始按鍵", ws::VAL_ENGLISH_RAW_PREEDIT, |s| s.english_raw_preedit);
@@ -855,9 +1017,14 @@ fn build(app: &adw::Application) {
     let g = group(&p, "外觀");
     cx.combo(&g, "候選窗方向", &["橫排", "直排"], ws::VAL_CANDIDATE_VERTICAL, |s| u8::from(s.candidate_vertical));
 
-    // 選字記憶: online IPC (`ibus.sock` / `engine.sock`) or hardened offline clear (LINUX-W2-CLEAR-FCITX §3.1).
+    // 選字記憶: read-only status probe (`status`) + online IPC / hardened offline clear (`clear`).
     let p = page(&win, "選字記憶", "user-trash-symbolic");
     let g = group(&p, "選字記憶");
+    let status_row = Ctx::row("狀態");
+    status_row.set_subtitle(&esc("檢查中…"));
+    info(&status_row, LEARNING_STATUS_NOTE);
+    g.add(&status_row);
+    cx.status_row.replace(Some(status_row));
     let r = Ctx::row("清除選字記憶…");
     let b = gtk::Button::with_label("清除");
     b.set_valign(gtk::Align::Center);
@@ -912,6 +1079,7 @@ fn build(app: &adw::Application) {
                         _ => MSG_CLEAR_FAIL,
                     };
                     me_bg.win.add_toast(adw::Toast::new(msg));
+                    me_bg.refresh_learning_status();
                 });
             });
             dlg.present();
@@ -919,10 +1087,187 @@ fn build(app: &adw::Application) {
     }
     g.add(&r);
 
-    // 診斷: only the engine's switch (no Linux diagnostics viewer).
+    // 診斷: toggle + modal diagnostic preview and `clear_gen`-verified clipboard copy (`SEC-02`, `SEC-03`).
     let p = page(&win, "診斷", "utilities-system-monitor-symbolic");
     let g = group(&p, "診斷");
-    cx.switch(&g, "記錄偶發問題的診斷資料", ws::VAL_DIAG_LOG, |s| s.diag_log);
+    let (diag_row, diag_sw) = cx.switch_with_widget(&g, "記錄偶發問題的診斷資料", ws::VAL_DIAG_LOG, |s| s.diag_log);
+    info(&diag_row, DIAG_LOG_NOTE);
+    let copy_row = Ctx::row("複製診斷紀錄…");
+    let copy_btn = gtk::Button::with_label("複製…");
+    copy_btn.set_valign(gtk::Align::Center);
+    copy_row.add_suffix(&copy_btn);
+    g.add(&copy_row);
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        cx.on_refresh(move |s| sync_copy_btn(&btn, s.diag_log, me.diag_busy.get()));
+    }
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        diag_sw.connect_active_notify(move |sw| sync_copy_btn(&btn, sw.is_active(), me.diag_busy.get()));
+    }
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        let d_sw = diag_sw.clone();
+        copy_btn.connect_clicked(move |_| {
+            if me.diag_busy.get() || !d_sw.is_active() {
+                return;
+            }
+            me.diag_busy.set(true);
+            sync_copy_btn(&btn, d_sw.is_active(), true);
+            let me_bg = me.clone();
+            let btn_bg = btn.clone();
+            let d_sw_bg = d_sw.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(sf::diag::fetch_diag).await;
+                let snapshot = match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(sf::diag::DiagError::Empty)) => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_EMPTY));
+                        return;
+                    }
+                    Ok(Err(sf::diag::DiagError::NoLiveEngine)) => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_NO_ENGINE));
+                        return;
+                    }
+                    _ => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_READ_FAIL));
+                        return;
+                    }
+                };
+
+                let dlg = gtk::Window::builder()
+                    .transient_for(&me_bg.win)
+                    .modal(true)
+                    .destroy_with_parent(true)
+                    .title("診斷紀錄預覽")
+                    .default_width(520)
+                    .default_height(360)
+                    .build();
+                let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                vbox.set_margin_top(12);
+                vbox.set_margin_bottom(12);
+                vbox.set_margin_start(12);
+                vbox.set_margin_end(12);
+
+                let scroller = gtk::ScrolledWindow::new();
+                scroller.set_vexpand(true);
+                scroller.set_hexpand(true);
+                scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+
+                let label = gtk::Label::new(None);
+                label.set_use_markup(false);
+                label.set_text(&snapshot.text);
+                label.set_selectable(false);
+                label.set_wrap(false);
+                label.set_xalign(0.0);
+                label.set_yalign(0.0);
+                label.add_css_class("monospace");
+                label.set_margin_top(6);
+                label.set_margin_bottom(6);
+                label.set_margin_start(6);
+                label.set_margin_end(6);
+                scroller.set_child(Some(&label));
+                vbox.append(&scroller);
+
+                let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                actions.set_halign(gtk::Align::End);
+                let cancel_btn = gtk::Button::with_label("取消");
+                let confirm_copy_btn = gtk::Button::with_label("複製");
+                confirm_copy_btn.add_css_class("suggested-action");
+                actions.append(&cancel_btn);
+                actions.append(&confirm_copy_btn);
+                vbox.append(&actions);
+                dlg.set_child(Some(&vbox));
+
+                let cancelled = Rc::new(Cell::new(false));
+                let copying = Rc::new(Cell::new(false));
+
+                let key_ctl = gtk::EventControllerKey::new();
+                {
+                    let dlg_esc = dlg.clone();
+                    key_ctl.connect_key_pressed(move |_, key, _, _| {
+                        if key == gtk::gdk::Key::Escape {
+                            dlg_esc.close();
+                            glib::Propagation::Stop
+                        } else {
+                            glib::Propagation::Proceed
+                        }
+                    });
+                }
+                dlg.add_controller(key_ctl);
+
+                {
+                    let me_close = me_bg.clone();
+                    let btn_close = btn_bg.clone();
+                    let sw_close = d_sw_bg.clone();
+                    let cancelled_close = cancelled.clone();
+                    dlg.connect_close_request(move |_| {
+                        cancelled_close.set(true);
+                        me_close.diag_dialog.replace(None);
+                        me_close.diag_busy.set(false);
+                        sync_copy_btn(&btn_close, sw_close.is_active(), false);
+                        glib::Propagation::Proceed
+                    });
+                }
+
+                {
+                    let dlg_cancel = dlg.clone();
+                    cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+                }
+
+                {
+                    let me_copy = me_bg.clone();
+                    let dlg_copy = dlg.clone();
+                    let cancelled_copy = cancelled.clone();
+                    let copying_copy = copying.clone();
+                    let expected_tokens = snapshot.tokens;
+                    let preview_text = Rc::new(snapshot.text);
+                    confirm_copy_btn.connect_clicked(move |b| {
+                        if copying_copy.replace(true) {
+                            return;
+                        }
+                        b.set_sensitive(false);
+                        let me_v = me_copy.clone();
+                        let dlg_v = dlg_copy.clone();
+                        let cancelled_v = cancelled_copy.clone();
+                        let text_v = preview_text.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            let res = gio::spawn_blocking(move || sf::diag::verify_diag_unchanged(&expected_tokens)).await;
+                            if cancelled_v.get() {
+                                return;
+                            }
+                            let msg = match res {
+                                Ok(Ok(true)) => {
+                                    if let Some(display) = gtk::gdk::Display::default() {
+                                        display.clipboard().set_text(&text_v);
+                                        MSG_DIAG_COPIED
+                                    } else {
+                                        MSG_DIAG_CLIPBOARD_FAIL
+                                    }
+                                }
+                                Ok(Ok(false)) => MSG_DIAG_CHANGED,
+                                _ => MSG_DIAG_VERIFY_FAIL,
+                            };
+                            dlg_v.close();
+                            me_v.win.add_toast(adw::Toast::new(msg));
+                        });
+                    });
+                }
+
+                me_bg.diag_dialog.replace(Some(dlg.clone()));
+                dlg.present();
+            });
+        });
+    }
 
     // 關於: no update check (the package manager updates Linux).
     let p = page(&win, "關於", "help-about-symbolic");
@@ -982,6 +1327,7 @@ mod tests {
             (ws::VAL_RERANK_LEVEL, 3),
             (ws::VAL_CANDIDATE_VERTICAL, 2),
             (ws::VAL_CANDIDATE_FORWARD, 2),
+            (ws::VAL_BROWSER_FIRST_SYLLABLE, 2),
             (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
             (ws::VAL_CJK_SPACING, 2),
             (ws::VAL_SIMPLIFIED_OUTPUT, 2),
@@ -993,6 +1339,30 @@ mod tests {
         }
         assert!(!CJK_SPACING_NOTE.is_empty());
         assert!(!SIMPLIFIED_OUTPUT_NOTE.is_empty());
+        assert!(SIMPLIFIED_OUTPUT_NOTE.contains("Ctrl+Alt+G"));
+        assert!(!BROWSER_FIRST_SYLLABLE_NOTE.is_empty());
+        assert!(!BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT.is_empty());
+        assert!(!BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION.is_empty());
+        assert!(!ABBREVIATION_NOTE.is_empty());
+        assert!(!LEARNING_STATUS_NOTE.is_empty());
+        assert!(!DIAG_LOG_NOTE.is_empty());
+        let notes = [
+            BROWSER_FIRST_SYLLABLE_NOTE,
+            ABBREVIATION_NOTE,
+            LEARNING_STATUS_NOTE,
+            DIAG_LOG_NOTE,
+            SIMPLIFIED_OUTPUT_NOTE,
+        ];
+        for i in 0..notes.len() {
+            for j in (i + 1)..notes.len() {
+                assert_ne!(notes[i], notes[j], "notes {i} and {j} must be distinct");
+            }
+        }
+        assert!(
+            sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 0)
+                && sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 1)
+                && !sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 2)
+        );
         assert!(!CTRL_PUNCT_NOTE.is_empty());
         assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
         assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
@@ -1091,6 +1461,38 @@ mod tests {
         for ly in 0u8..=u8::MAX {
             let expected = if ly == 3 { SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN } else { SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT };
             assert_eq!(shift_enter_commit_only_note(ly), expected, "ly={ly}");
+        }
+    }
+
+    #[test]
+    fn browser_first_syllable_sensitivity_matrix_and_learning_status_texts() {
+        for ly in 0u8..=u8::MAX {
+            for pred in [false, true] {
+                let expected = if ly >= 2 {
+                    (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT))
+                } else if !pred {
+                    (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(browser_first_syllable_state(ly, pred), expected, "ly={ly} pred={pred}");
+            }
+        }
+
+        let statuses = [
+            sf::status::LearningStatus::Ok,
+            sf::status::LearningStatus::Unavailable,
+            sf::status::LearningStatus::CannotSave,
+            sf::status::LearningStatus::NotReady,
+            sf::status::LearningStatus::NotRunning,
+            sf::status::LearningStatus::UnsafeRuntime,
+        ];
+        let texts: Vec<&str> = statuses.iter().map(|&s| learning_status_text(s)).collect();
+        for (i, t) in texts.iter().enumerate() {
+            assert!(!t.is_empty(), "status {i} text must not be empty");
+            for j in (i + 1)..texts.len() {
+                assert_ne!(texts[i], texts[j], "status {i} and {j} texts must be distinct");
+            }
         }
     }
 

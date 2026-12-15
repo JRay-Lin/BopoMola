@@ -8,6 +8,8 @@
 //!     --test clear_engine -- --ignored --nocapture
 
 use bopomola_settings_file::clear::{clear_learning_with, ClearError};
+use bopomola_settings_file::diag::{fetch_diag_with, verify_diag_unchanged_with, DiagError};
+use bopomola_settings_file::status::{probe_learning_status_with, LearningStatus};
 use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, ServerMsg};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -190,6 +192,8 @@ fn socket_engine_normal_clear_removes_learning_file() {
     assert_non_dumpable(pid);
     assert_eq!(cfg.learning_status_flags & proto::LEARNING_STATUS_UNAVAILABLE, 0, "expected store-holding engine");
     assert!(learn_file.exists());
+    assert_eq!(probe_learning_status_with(Some(env.run.as_os_str()), euid()), LearningStatus::Ok);
+    assert_eq!(fetch_diag_with(Some(env.run.as_os_str()), euid()).err(), Some(DiagError::Empty));
 
     assert_eq!(
         clear_learning_with(Some(env.run.as_os_str()), Some(env.data.as_os_str()), None, euid()),
@@ -224,6 +228,7 @@ fn socket_engine_memory_only_refuses_and_preserves_disk() {
         0,
         "expected memory-only engine when engine.lock is pre-held"
     );
+    assert_eq!(probe_learning_status_with(Some(env.run.as_os_str()), euid()), LearningStatus::Unavailable);
 
     assert_eq!(
         clear_learning_with(Some(env.run.as_os_str()), Some(env.data.as_os_str()), None, euid()),
@@ -285,6 +290,30 @@ fn ibus_worker_clear_removes_learning_file_and_unlinks_socket_on_exit() {
     assert_non_dumpable(pid);
     assert_eq!(cfg.learning_status_flags & proto::LEARNING_STATUS_UNAVAILABLE, 0, "expected store-holding IBus worker");
     assert!(learn_file.exists());
+    assert_eq!(probe_learning_status_with(Some(env.run.as_os_str()), euid()), LearningStatus::Ok);
+    assert_eq!(fetch_diag_with(Some(env.run.as_os_str()), euid()).err(), Some(DiagError::Empty));
+
+    // Trigger a settings hot-reload so `fetch_diag_with` observes `event=settings_reload` on `ibus.sock`.
+    let conf_dir = env.config.join("bopomola");
+    std::fs::create_dir_all(&conf_dir).unwrap();
+    std::fs::set_permissions(&conf_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let conf_path = conf_dir.join("settings.conf");
+    std::fs::write(&conf_path, "DiagLog=1\nPrediction=0\n").unwrap();
+    std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let diag_deadline = Instant::now() + Duration::from_secs(8);
+    let snap = loop {
+        match fetch_diag_with(Some(env.run.as_os_str()), euid()) {
+            Ok(s) => break s,
+            Err(DiagError::Empty) if Instant::now() < diag_deadline => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => panic!("unexpected fetch_diag_with error on ibus.sock: {e:?}"),
+        }
+    };
+    assert!(snap.text.contains("event=settings_reload"), "expected settings_reload event in ibus.sock diag");
+    assert!(snap.tokens[0].is_some() && snap.tokens[1].is_none());
+    assert_eq!(
+        verify_diag_unchanged_with(Some(env.run.as_os_str()), euid(), &snap.tokens),
+        Ok(true)
+    );
 
     // Must succeed without `/proc/<pid>/root` EACCES false failure.
     assert_eq!(
@@ -303,4 +332,6 @@ fn ibus_worker_clear_removes_learning_file_and_unlinks_socket_on_exit() {
         assert!(status.success(), "expected clean --ibus-worker exit after bus close, got {status}");
     }
     assert!(!ctrl_sock.exists(), "ibus.sock must be unlinked on clean worker exit");
+    assert_eq!(probe_learning_status_with(Some(env.run.as_os_str()), euid()), LearningStatus::NotRunning);
+    assert_eq!(fetch_diag_with(Some(env.run.as_os_str()), euid()).err(), Some(DiagError::NoLiveEngine));
 }
