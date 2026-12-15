@@ -594,6 +594,11 @@ jobs:
             exit 1
           fi
 
+      # WIN-CODESIGN-1: PowerShell 7 AST parse (sign-windows.ps1, test-sign-windows.ps1, release.yml pwsh steps)
+      # and offline behavioral security tests (validation, masking, JDK @argfile, owner ACL, junction wipe, signtool parsing).
+      - name: Windows signing helper tests (PowerShell 7)
+        run: pwsh -NoProfile -File scripts/windows/test-sign-windows.ps1
+
       # Build only: the core also compiles for the 32-bit x86 and the ARM64 Windows targets (no tests run).
       - name: Core builds for i686 and aarch64
         run: |
@@ -1811,6 +1816,10 @@ jobs:
       # name table OFL 1.1 embedding, OS/2 + head Bold normalization, fail-closed SHA-256 and cmap checks), synthetic SFNT fixture.
       - name: Setup title font subsetter (Python)
         run: python3 -m unittest tools/test_build_setup_font.py
+
+      # WIN-CODESIGN-1: offline static/YAML security regression checks for release.yml, ci.yml, and sign-windows.ps1.
+      - name: Windows signing workflow security checks (Python)
+        run: python3 -m unittest tools/test_sign_windows_workflow.py
 
   # docs/spec/release-and-ci.md: the Swift tests through the real core and model, on their own runner beside `shell`. They launch
   # no sandboxed build (the installer tests make their own throwaway bundles), so docs/spec/install-and-update.md §10.2's order does not bind

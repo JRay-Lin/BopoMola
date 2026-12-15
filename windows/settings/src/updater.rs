@@ -1365,11 +1365,16 @@ mod tests {
         );
 
         let build_windows = workflow_job(&release_yml, "build-windows");
-        let want_line = build_windows
+        assert!(
+            !build_windows.contains("name: windows-release"),
+            "job build-windows must not upload windows-release (sign-windows owns signed release assembly)"
+        );
+
+        let sign_windows = workflow_job(&release_yml, "sign-windows");
+        let want_line = sign_windows
             .lines()
-            // The x64 step's own list is built from `$expectedReleaseFiles`; the one with literal names is the ARM64 step's.
             .find(|l| l.trim_start().starts_with(r#"$wantReleaseFiles = @(""#))
-            .expect("job build-windows must list the release files in a literal $wantReleaseFiles");
+            .expect("job sign-windows must list the release files in a literal $wantReleaseFiles");
         for name in ["x64.msi", "x64-setup.exe", "arm64.msi", "arm64-setup.exe"] {
             for suffix in ["", ".sha256"] {
                 let item = format!(r#""bopomola-$v-{name}{suffix}""#);
@@ -1378,12 +1383,12 @@ mod tests {
         }
         assert_eq!(want_line.matches(r#""bopomola-$v-"#).count(), 8, "$wantReleaseFiles must list exactly 8 names");
         assert!(
-            build_windows.contains("$actualReleaseFiles.Count -ne 8"),
-            "job build-windows must require exactly 8 release files"
+            sign_windows.contains("$actualReleaseFiles.Count -ne 8"),
+            "job sign-windows must require exactly 8 release files"
         );
         assert!(
-            build_windows.contains("check-setup.ps1 -Arch arm64"),
-            "job build-windows must check the ARM64 setup.exe"
+            sign_windows.contains("check-setup.ps1 -Arch arm64"),
+            "job sign-windows must check the ARM64 setup.exe"
         );
     }
 
