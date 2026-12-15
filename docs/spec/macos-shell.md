@@ -102,6 +102,10 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 - 換鍵盤排列仍是同步、從檔案建（舊引擎會用舊排列解讀按鍵）：建置進行中或有結果在等的話，那個結果作廢（等著的當場交給建置器的佇列，進行中的完成後交給它；都在下一次建置開始之前釋放），同步建置用當下的遮罩。其餘設定（開關、強度、方向、聊天／書面）都不重建，直接送給現有的引擎。
 - 引擎 handle 的呼叫（按鍵、設定、重排、`share`）都在主執行緒；背景只呼叫 §1.1 列的那幾個，且在引擎交回主執行緒之前沒有別的執行緒碰它。
 - 沒人要的建好引擎（過期的結果、切換時等著換上而被取代的）不在主執行緒釋放（`shanjie_engine_free` 約 4.5–18 ms，會讓切換的呼叫超過 5 ms）：`PackBuilder.dispose` 把它交給建置器佇列（序列佇列，所以在下一次建置開始之前就釋放，存活引擎仍最多兩個），呼叫端交出之後不再碰它；佇列上的工作直接釋放 handle（`BuiltEngine.release`），不靠最後一個參照在哪個執行緒消失，恰好釋放一次。被換下的舊引擎照契約在換上那一步於主執行緒釋放。
+- **記憶體回收（系統壓力＋60 秒閒置計時器，`SEC-3B-02`、`SEC-3B-08`）**：
+  - `main.swift` 的 `DispatchSource.makeMemoryPressureSource([.warning, .critical], queue: .main)` 與 `Shell` 的 60 秒閒置計時器（`idleTrimMS = 60_000`，以可注入的 `idleTrimSchedule` 與環繞世代號 `idleTrimGen &+= 1` 排程）皆觸發 `Shell.trimMemory()`。
+  - 組字結束（`composing` 由 `true` 轉 `false`）或 `Session.deactivate()` 結束時 `!shell.composing` 皆掛上閒置計時器；開始打字（`composing = true`）立即遞增 `idleTrimGen` 取消舊計時器。計時器到期時僅在 `idleTrimGen == gen && !composing && !hasActiveBackgroundWork`（無 `rerankRunning`、`rerankPending`、`predJobComing`、`predWaiting`、`buildInFlight` 或未安裝 `ready`）才呼叫 `trimMemory()`。
+  - `Shell.trimMemory()` 呼叫 `engine.trimMemory()`、在 `!composing` 時清空 `lineCache`／`levelCache`／`hintAnchor`、在 `!simplifiedOutputOn` 時將三態 OpenCC 轉換器 `SimplifiedConverterState` 由 `.loaded` 釋放回 `.unloaded`（缺檔或損毀的 `.failed` 維持單次失敗，不重試讀檔也不洗 log），最後呼叫 `onTrimMemory?()`（於 `main.swift` 接至 `SettingsWindowController.releaseIfClosed()`）。驗證：`TrimMemoryTests`（含 `HeldTimers` 60 秒觸發、重打取消、背景工作中略過、OpenCC 釋放／重載／單次失敗、`SettingsWindowLifecycle` 弱參照釋放）。
 
 ### 2.2 組字擁有者
 
@@ -417,7 +421,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 在輸入法自己的程序裡開一個 `NSWindow`（`SettingsWindowController`），內容是 SwiftUI。標題「善解設定」。從輸入選單的「善解設定…」開（`MenuEntry.Action.openSettings`）；SwiftUI 的 `Settings` scene 從 macOS 14 起無法從輸入選單打開，第三方輸入法也沒有公開的方法把設定放進「系統設定」，所以走自己的視窗。
 
-- 同時只開一個（`isReleasedWhenClosed = false`，再點選單就把已開的帶到前面）；`SettingsModel` 在第一次開窗時才建。
+- 同時只開一個（`isReleasedWhenClosed = false`，再點選單就把已開的帶到前面）；`SettingsModel` 在第一次開窗時透過 `ShanjieKit` 內的 `SettingsWindowLifecycle` 建立。關窗後**絕不**在 `windowWillClose(_:)` 內同步釋放視窗、`contentView` 或 `model`（避免 AppKit 拆窗／sheet 競態，`SEC-3B-02`）；改於 `windowWillClose(_:)` 尾端經 `DispatchQueue.main.async` 非同步排程、並由 `Shell.onTrimMemory` 呼叫 `SettingsWindowController.releaseIfClosed()`，經 `SettingsWindowLifecycle.releaseIfClosed(isVisible:importPanelOpen:releaseWindow:)` 確認 `!isVisible && !importPanelOpen && model?.shuangpinImportBusy != true` 後才清空 `window.delegate`／`contentView`、`window = nil` 與 `model = nil`（保留 `navigation` 的上次分頁與 `appLabels`，再次開啟時重建 `SettingsModel` 與視窗）。
 - 樣式 `[.titled, .closable, .fullSizeContentView]`，`titlebarAppearsTransparent`，`isOpaque = false`、背景透明；層級 `.floating`。
 - **背景**：`NSVisualEffectView`（材質 `.popover`、`.behindWindow`、`state .active`）放在內容**後面**，填滿整個視窗並延伸到標題列底下；SwiftUI 的內容從標題列下面開始（上緣約束取 `NSWindow.frameRect(forContentRect:styleMask:)` 算出的標題列高，一般 32 pt；`host.safeAreaRegions = []`），`Form` 與左欄的 `List` 都 `.scrollContentBackground(.hidden)` 讓玻璃透出，兩欄質感相同。玻璃不包住內容，否則內容會套 vibrancy、文字變淡。材質 `.popover` 是看系統清單挑的，沒有量測；不用 Liquid Glass 是因為在設定視窗太透。
 - **帶到前面**：開窗時記下前景 App（不是自己才記），`NSApp.activate()`、`makeKeyAndOrderFront`，再 `orderFrontRegardless()`（`activate()` 從 macOS 14 起只是請求，實測被拒絕時視窗會留在前景 App 後面）；視窗因此一定在最前面，但不一定是 key window，點一下才是。不改成 `.regular`（會在 Dock 多一個圖示）。關窗時，只在輸入法仍是 active app 的情況下把焦點還給記下的 App（否則使用者已經去別處，不搶焦點）。`close()` 先丟掉記下的 App，讓更新程式要往前時不會先喚醒別的 App。

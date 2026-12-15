@@ -105,6 +105,11 @@ impl<J> Slots<J> {
     pub fn is_idle(&self) -> bool {
         self.queued.is_none() && self.running.is_none()
     }
+
+    /// No job is queued, running, or waiting to be applied (`SEC-3B-04`).
+    pub fn is_quiet(&self) -> bool {
+        self.queued.is_none() && self.running.is_none() && self.done.is_none()
+    }
 }
 
 #[cfg(test)]

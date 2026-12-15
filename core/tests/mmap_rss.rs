@@ -4,8 +4,9 @@
 //! measurements are free of parallel unit-test noise. On non-macOS targets (including iOS `cargo check --lib --tests`), all
 //! macOS-only FFI is strictly gated with `#[cfg(target_os = "macos")]`.
 
-use core::engine::{Engine, Layout, LEXICON_BIN_FILE, PREDIDX_BIN_FILE};
+use core::engine::{Engine, Key, KeyKind, Layout, LEXICON_BIN_FILE, PREDIDX_BIN_FILE};
 use core::lm::Profile;
+use core::tinylm::{RerankLevel, TinyLm};
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -113,26 +114,51 @@ fn engine_startup_and_profile_switch_rss_hygiene() {
         #[cfg(target_os = "macos")]
         let (rss_formal, fp_formal) = macos_rusage_bytes();
 
+        // Actually run TinyLm rerank on an ambiguous sentence (Chat profile, Aggressive level so
+        // TinyLm forward pass executes and populates Scratch + WeightScratchSlot).
+        eng.set_profile(Profile::Chat).expect("Engine::set_profile(Chat)");
+        let _ = eng.set_rerank(true).expect("Engine::set_rerank(true)");
+        let _ = eng.set_rerank_level(RerankLevel::Aggressive).expect("Engine::set_rerank_level");
+        // Type ㄓㄜˋ ㄍㄜ˙ ㄕˋ ㄑㄧㄥˊ (5 k 4 e k 7 g 4 f / 6) -> ambiguous Chinese sentence.
+        for ch in ['5', 'k', '4', 'e', 'k', '7', 'g', '4', 'f', '/', '6'] {
+            let _ = eng.key(Key::ch(ch, 0)).expect("Engine::key");
+        }
+        let job = eng.take_rerank_job().expect("expected RerankJob after typing sentence");
+        let rr = job.run();
+        let _ = eng.apply_rerank(rr).expect("Engine::apply_rerank");
+        #[cfg(target_os = "macos")]
+        let (rss_rerank, fp_rerank) = macos_rusage_bytes();
+
+        // Clear composition and trim_memory() to measure post-trim idle RSS & phys_footprint.
+        let _ = eng.key(Key::new(KeyKind::Esc)).expect("Engine::key(Esc)");
+        eng.trim_memory();
+        #[cfg(target_os = "macos")]
+        let (rss_trim, fp_trim) = macos_rusage_bytes();
+
         #[cfg(target_os = "macos")]
         {
             let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
             eprintln!(
-                "e2e_rss_mib: init={:.2} after_new={:.2} after_load_lm={:.2} after_tinylm={:.2} after_colloq={:.2} after_formal_tri={:.2}",
+                "e2e_rss_mib: init={:.2} after_new={:.2} after_load_lm={:.2} after_tinylm={:.2} after_colloq={:.2} after_formal_tri={:.2} after_rerank={:.2} after_trim={:.2}",
                 mib(rss0),
                 mib(rss_lex),
                 mib(rss_lm),
                 mib(rss_tl),
                 mib(rss_colloq),
                 mib(rss_formal),
+                mib(rss_rerank),
+                mib(rss_trim),
             );
             eprintln!(
-                "e2e_phys_footprint_mib: init={:.2} after_new={:.2} after_load_lm={:.2} after_tinylm={:.2} after_colloq={:.2} after_formal_tri={:.2}",
+                "e2e_phys_footprint_mib: init={:.2} after_new={:.2} after_load_lm={:.2} after_tinylm={:.2} after_colloq={:.2} after_formal_tri={:.2} after_rerank={:.2} after_trim={:.2}",
                 mib(fp0),
                 mib(fp_lex),
                 mib(fp_lm),
                 mib(fp_tl),
                 mib(fp_colloq),
                 mib(fp_formal),
+                mib(fp_rerank),
+                mib(fp_trim),
             );
             // `tinylm.sjtl` (29.5 MiB on disk): only ~0.8 MiB 1D/scale heap should stay resident, never 29.5 MiB.
             assert!(
@@ -155,6 +181,13 @@ fn engine_startup_and_profile_switch_rss_hygiene() {
                 mib(rss_colloq),
                 mib(rss_formal),
             );
+            // Mode A streaming TinyLM rerank: bounded WeightScratch + Scratch (never +130 MiB VMA + slabs).
+            assert!(
+                rss_rerank.saturating_sub(rss_formal) < (35 << 20),
+                "TinyLM rerank leaked excessive RSS: before={:.2} MiB after={:.2} MiB",
+                mib(rss_formal),
+                mib(rss_rerank),
+            );
         }
         return;
     }
@@ -175,4 +208,100 @@ fn engine_startup_and_profile_switch_rss_hygiene() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+/// `SEC-3B-09`: verifies `TinyLm::load(...).is_file_backed()` (0-VMA `BlockFile`) and that
+/// externally truncating a loaded `tinylm.sjtl` causes `shanjie_rerank_run` to fail closed with
+/// FFI code `4` (`SHANJIE_ERR_INTERNAL`) and leak zero partial output on `apply`.
+#[test]
+fn tinylm_file_backed_and_external_truncation_returns_ffi_code_4() {
+    use core::ffi::*;
+    use std::ffi::CString;
+    use std::ptr;
+
+    let root = repo_root();
+    let lm_path = root.join("data/lm/bigram.sjlm");
+    let tl_path = root.join("data/lm/tinylm.sjtl");
+    if !lm_path.exists() || !tl_path.exists() {
+        return;
+    }
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!("shanjie-tinylm-trunc-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let copy_tl = tmp.join("tinylm.sjtl");
+    std::fs::copy(&tl_path, &copy_tl).unwrap();
+
+    // 1. Direct `TinyLm::load` must report file-backed (0-VMA BlockFile).
+    let loaded = TinyLm::load(&copy_tl).expect("TinyLm::load");
+    assert!(loaded.is_file_backed(), "TinyLm::load must be file-backed");
+    drop(loaded);
+
+    // 2. Load via FFI, confirm normal rerank succeeds, then truncate the file externally on Unix
+    //    and confirm `shanjie_rerank_run` fails closed with code `4` and `apply` leaks nothing.
+    let lex_c = CString::new(root.join("data/lexicon").to_str().unwrap()).unwrap();
+    let lm_c = CString::new(lm_path.to_str().unwrap()).unwrap();
+    let tl_c = CString::new(copy_tl.to_str().unwrap()).unwrap();
+
+    let mut e: *mut ShanjieEngine = ptr::null_mut();
+    assert_eq!(unsafe { shanjie_engine_new(lex_c.as_ptr(), 0, &mut e) }, 0);
+    assert!(!e.is_null());
+    assert_eq!(unsafe { shanjie_engine_load_lm(e, lm_c.as_ptr()) }, 0);
+    assert_eq!(unsafe { shanjie_engine_load_tinylm(e, tl_c.as_ptr()) }, 0);
+
+    let mut out: *mut ShanjieOutput = ptr::null_mut();
+    assert_eq!(unsafe { shanjie_engine_set_rerank(e, 1, &mut out) }, 0);
+    unsafe { shanjie_output_free(out) };
+    out = ptr::null_mut();
+    assert_eq!(unsafe { shanjie_engine_set_rerank_level(e, 2, &mut out) }, 0);
+    unsafe { shanjie_output_free(out) };
+
+    let c_key = |ch: char| ShanjieKey { kind: 1, ch: ch as u32, modifiers: 0 };
+    // Type ㄨㄛˇ ㄗㄞˋ ㄐㄧㄚ (ji3y94ru8 ) -> triggers TinyLM forward pass.
+    for ch in ['j', 'i', '3', 'y', '9', '4', 'r', 'u', '8', ' '] {
+        let mut o: *mut ShanjieOutput = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, c_key(ch), &mut o) }, 0);
+        unsafe { shanjie_output_free(o) };
+    }
+    let mut job: *mut ShanjieRerankJob = ptr::null_mut();
+    assert_eq!(unsafe { shanjie_engine_rerank_take(e, &mut job) }, 0);
+    assert!(!job.is_null(), "expected RerankJob before truncation");
+
+    // Normal run succeeds before truncation.
+    assert_eq!(unsafe { shanjie_rerank_run(job) }, 0, "rerank before truncation must succeed");
+
+    #[cfg(unix)]
+    {
+        // Truncate the backing file externally while the engine holds its BlockFile descriptor.
+        std::fs::OpenOptions::new().write(true).open(&copy_tl).unwrap().set_len(128).unwrap();
+
+        // Re-running the job (or running a fresh job) must hit positioned-I/O EOF -> IO_PANIC_MSG -> FFI code 4.
+        let rc = unsafe { shanjie_rerank_run(job) };
+        assert_eq!(rc, 4, "externally truncated tinylm.sjtl must fail closed with FFI code 4 (got {rc})");
+
+        // Fresh job after truncation must also fail closed with code 4 and leak zero result on apply.
+        let mut reset_o: *mut ShanjieOutput = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_reset(e, 1, &mut reset_o) }, 0);
+        unsafe { shanjie_output_free(reset_o) };
+        for ch in ['j', 'i', '3', 'y', '9', '4', 'r', 'u', '8', ' '] {
+            let mut o: *mut ShanjieOutput = ptr::null_mut();
+            assert_eq!(unsafe { shanjie_engine_key(e, c_key(ch), &mut o) }, 0);
+            unsafe { shanjie_output_free(o) };
+        }
+        let mut job2: *mut ShanjieRerankJob = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_rerank_take(e, &mut job2) }, 0);
+        assert!(!job2.is_null(), "expected RerankJob after truncation");
+        assert_eq!(unsafe { shanjie_rerank_run(job2) }, 4, "fresh job on truncated tinylm.sjtl must return 4");
+        let mut apply_o: *mut ShanjieOutput = ptr::null_mut();
+        let apply_rc = unsafe { shanjie_engine_rerank_apply(e, job2, &mut apply_o) };
+        assert_ne!(apply_rc, 0, "apply after failed rerank must not produce a change");
+        assert!(apply_o.is_null(), "apply after failed rerank must leave *out NULL (zero leak)");
+        unsafe { shanjie_rerank_free(job2) };
+    }
+
+    unsafe {
+        shanjie_rerank_free(job);
+        shanjie_engine_free(e);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

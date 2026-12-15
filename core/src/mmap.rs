@@ -309,6 +309,7 @@ impl Drop for OwnedSection {
 /// The caller validates headers, invariants, and any file SHA-256 through `&StagedMapped`, then consumes it via `seal(self) -> Mapped`.
 /// Rust's move semantics guarantee at compile time that no `&[u8]` derived from `StagedMapped` can outlive `seal()`, and that the long-lived
 /// `Mapped` returned afterwards retains no open file descriptor or section handle.
+#[allow(dead_code)]
 pub(crate) struct StagedMapped {
     ptr: *mut c_void,
     len: usize,
@@ -320,6 +321,7 @@ pub(crate) struct StagedMapped {
     section: OwnedSection,
 }
 
+#[allow(dead_code)]
 impl StagedMapped {
     /// `open_bounded` without a cap (test-only uncapped helper): with no cap `TooLarge` can only mean past `isize::MAX`.
     ///
@@ -496,6 +498,7 @@ impl Drop for StagedMapped {
 /// If the file is truncated or rewritten in place while it is mapped, reading a page past the new end is a SIGBUS. The install
 /// paths never do that: scripts/install-ime.sh, the installer and the Homebrew cask replace the whole bundle by rename; the Windows
 /// installer stops the host before it replaces a file.
+#[allow(dead_code)]
 pub(crate) struct Mapped {
     ptr: *mut c_void,
     len: usize,
@@ -1199,6 +1202,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn assert_sealed_cold(label: &str, bytes: &[u8]) {
         assert!(!bytes.is_empty(), "{label}: empty mapping");
         #[cfg(target_os = "macos")]
@@ -1502,7 +1506,7 @@ mod tests {
         assert_eq!(lm.classes_is_block_cached(), Some(true), "synth classes.sjc must be block-cached");
         assert_eq!(lm.kn_is_block_cached(), Some(true), "synth kn.sjkn must be block-cached");
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "synth trigram-chat.sjt3 must be block-cached");
-        assert_sealed_cold("synth tinylm.sjtl (after load_paired)", tl.raw_bytes());
+        assert!(tl.is_file_backed(), "synth tinylm.sjtl must be file-backed (0-VMA BlockFile)");
 
         // 7: deferred trigram.sjt3 via Lm::ensure_tri(Formal)
         assert!(lm.tri_deferred_pending(crate::lm::Profile::Formal));
@@ -1546,7 +1550,7 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         assert_linux_zero_vmas_for(
-            "synth 8 block-cached assets",
+            "synth 9 0-VMA assets",
             &[
                 "lexicon-core.sjlx",
                 "bigram.sjlm",
@@ -1557,6 +1561,7 @@ mod tests {
                 "trigram.sjt3",
                 "colloquial.sjlm",
                 "predidx-core.sjpi",
+                "tinylm.sjtl",
             ],
         );
 
@@ -1620,7 +1625,7 @@ mod tests {
         assert_eq!(lm.classes_is_block_cached(), Some(true), "real classes.sjc must be block-cached");
         assert_eq!(lm.kn_is_block_cached(), Some(true), "real kn.sjkn must be block-cached");
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "real trigram-chat.sjt3 must be block-cached");
-        assert_sealed_cold("real tinylm.sjtl (after load_paired)", tl.raw_bytes());
+        assert!(tl.is_file_backed(), "real tinylm.sjtl must be file-backed (0-VMA BlockFile)");
 
         lm.ensure_tri(crate::lm::Profile::Formal).unwrap();
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Formal), Some(true), "real trigram.sjt3 (deferred ensure_tri) must be block-cached");
@@ -1657,7 +1662,7 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         assert_linux_zero_vmas_for(
-            "real 8 block-cached assets",
+            "real 9 0-VMA assets",
             &[
                 "lexicon-core.sjlx",
                 "bigram.sjlm",
@@ -1668,6 +1673,7 @@ mod tests {
                 "trigram.sjt3",
                 "colloquial.sjlm",
                 "predidx-core.sjpi",
+                "tinylm.sjtl",
             ],
         );
 
@@ -1754,8 +1760,8 @@ mod tests {
         let fds_loaded = unix_open_fd_count();
         let delta = fds_loaded.saturating_sub(fds_baseline);
         assert!(
-            delta <= 8,
-            "steady-state FD delta for full engine load must be <= 8 (got {delta}: baseline={fds_baseline}, loaded={fds_loaded})"
+            delta <= 9,
+            "steady-state FD delta for full engine load must be <= 9 (got {delta}: baseline={fds_baseline}, loaded={fds_loaded})"
         );
 
         let shared = eng.share().expect("engine with LM loaded must produce Shared");

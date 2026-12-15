@@ -193,6 +193,41 @@ pub(crate) fn shuangpin_payload(s: &shanjie_win_proto::settings::Settings) -> en
     }
 }
 
+/// Returns freed glibc heap pages back to the OS (`SEC-3B-07`). No-op on non-glibc targets.
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free heap pages to the OS.
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
+    }
+}
+
+/// Starts the process's single `Once`-guarded idle memory-trim thread (`SEC-3B-07`).
+/// Shared by both `--ibus-worker` and `--socket` via `load_and_install` (zero duplicate loop in `serve.rs`).
+fn spawn_idle_trim_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().spawn(|| {
+            let mut last_trimmed_activity: Option<u64> = None;
+            loop {
+                crate::guard::run((), || {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let last = engine::last_activity_secs();
+                    if engine::now_secs().saturating_sub(last) >= 60
+                        && last_trimmed_activity != Some(last)
+                        && engine::trim_memory(false)
+                    {
+                        trim_allocator();
+                        last_trimmed_activity = Some(last);
+                    }
+                });
+            }
+        });
+    });
+}
+
 /// Loads, sets the rerank threads, opens learning under the lock, installs, and starts the settings watcher (LINUX-C2S §2.2 item 5,
 /// §2.3; LINUX-MT-2). Also the `--socket` entry's loading thread (LINUX-C4 §2.1 item 1). `s` and `stamp` come from `config::load()`
 /// read by the caller: on IBus, `run` reads them before any engine object can exist (LINUX-C8: `SCHEME2` is set from them first).
@@ -255,6 +290,8 @@ pub(crate) fn load_and_install(
     LAYOUT.store(s.layout, Ordering::Release);
     SHIFT_ENTER_COMMIT_ONLY.store(extras.shift_enter_commit_only, Ordering::Release);
     engine::install_with_learning(e, &s, learning);
+    trim_allocator();
+    spawn_idle_trim_thread();
     // Keys stop being NotReady here. 0 ms when the models were ready before the worker joined the bus.
     let ready_at = *READY_AT.get_or_init(Instant::now);
     if let Some(restarted) = restarted {

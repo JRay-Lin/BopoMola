@@ -446,6 +446,34 @@ public final class SettingsModel: ObservableObject {
     }
 }
 
+/// Owns `SettingsModel` across the settings window's show/close lifecycle (`SEC-3B-02`).
+/// Never releases the window or model synchronously inside `windowWillClose(_:)`; callers invoke
+/// `releaseIfClosed(...)` asynchronously after close or from `Shell.onTrimMemory`.
+@MainActor
+public final class SettingsWindowLifecycle {
+    public private(set) var model: SettingsModel?
+
+    public init() {}
+
+    public func model(for shell: Shell) -> SettingsModel {
+        if let model { return model }
+        let created = SettingsModel(shell: shell)
+        model = created
+        return created
+    }
+
+    /// Releases the closed window and drops `model` iff the window is not visible, no import
+    /// sheet is open, and no background Double Pinyin import is in flight (`SEC-3B-02`).
+    /// Returns `true` when release ran.
+    @discardableResult
+    public func releaseIfClosed(isVisible: Bool, importPanelOpen: Bool, releaseWindow: () -> Void) -> Bool {
+        guard !isVisible, !importPanelOpen, model?.shuangpinImportBusy != true else { return false }
+        releaseWindow()
+        model = nil
+        return true
+    }
+}
+
 /// The settings window's height (docs/spec/macos-shell.md §9.2): one fixed comfortable size, clamped into the screen so a
 /// small display never gets a window taller than its usable area.
 public enum SettingsLayout {

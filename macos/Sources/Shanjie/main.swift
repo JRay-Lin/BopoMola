@@ -477,6 +477,7 @@ func runServer() -> Never {
     let settings = SettingsWindowController(shell: App.shell)
     App.shell?.onOpenSettings = { settings.show() }
     App.shell?.onOpenCandidateSettings = { settings.show(page: .candidates) }  // docs/spec/english-mixed.md §10.3
+    App.shell?.onTrimMemory = { settings.releaseIfClosed() }  // SEC-3B-02, SEC-3B-08
     updates.closeSettings = { settings.close() }
     // SEC-3A-07: reclaim cached working memory and rebuildable caches on macOS memory pressure
     // warnings/critical events (only in the long-lived IMK server, never in install/--selftest).

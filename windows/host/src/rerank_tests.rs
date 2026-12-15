@@ -3552,3 +3552,193 @@ fn shift_enter_commit_only_end_to_end_across_layouts_schemes_and_hot_reload() {
     finished(end_owner);
     s.end(&[end_owner]);
 }
+
+/// `SEC-3B-04`: Deterministic TOCTOU interleaving tests calling `trim_memory(true)` specifically
+/// AFTER `ensure_simplified_loaded()` returns and BEFORE `update_in_place_field`,
+/// `apply_settings_in_place_with_payload`, and `install_rebuilt_with_payload` acquire `SHARED`:
+/// every path must leave `SIMPLIFIED` in `Loaded` and `wire()` must convert commits to Simplified.
+#[test]
+fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    engine::init_data_dir(root);
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.simplified_output = false;
+    engine::apply_settings_in_place(&base);
+
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // 螺旋手裡劍
+    let a = owner(460);
+
+    // 1. Interleave `trim_memory(true)` inside `update_in_place_field` AFTER `ensure_simplified_loaded()`
+    //    and BEFORE `SHARED` lock acquisition.
+    check(engine::trim_memory(true), "baseline forced trim runs");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded when simplified_output=false");
+    probe::set_before_update_in_place_lock(|| {
+        assert!(probe::simplified_is_loaded(), "ensure_simplified_loaded() ran before hook");
+        assert!(engine::trim_memory(true), "interleaved trim_memory(true) ran before SHARED");
+        assert!(probe::simplified_is_unloaded(), "interleaved trim evicted SIMPLIFIED during gap");
+    });
+    engine::update_in_place_field(|st| st.simplified_output = true);
+    check(probe::simplified_is_loaded(), "update_in_place_field post-SHARED recheck reloaded SIMPLIFIED");
+    let _ = type_keys(a, ACG_KEYS);
+    let out1 = key(a, kind(ENTER));
+    check(out1.commit == w("螺旋手里剑"), "wire() converts commit after update_in_place_field TOCTOU");
+    engine::release(a);
+
+    // 2. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
+    //    `apply_settings_in_place_with_payload` acquires `SHARED`.
+    engine::apply_settings_in_place(&base);
+    check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED while off");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before apply_settings_in_place");
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) evicts SIMPLIFIED before apply_settings_in_place");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED evicted before apply_settings_in_place");
+    let mut on_cfg = base.clone();
+    on_cfg.simplified_output = true;
+    engine::apply_settings_in_place_with_payload(&on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
+    check(probe::simplified_is_loaded(), "apply_settings_in_place_with_payload reloaded SIMPLIFIED");
+    let _ = type_keys(a, ACG_KEYS);
+    let out2 = key(a, kind(ENTER));
+    check(out2.commit == w("螺旋手里剑"), "wire() converts commit after apply_settings_in_place TOCTOU");
+    engine::release(a);
+
+    // 3. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
+    //    `install_rebuilt_with_payload` acquires `SHARED`.
+    engine::apply_settings_in_place(&base);
+    check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED before install_rebuilt");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before install_rebuilt");
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) evicts SIMPLIFIED before install_rebuilt");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED evicted before install_rebuilt");
+    let rebuilt = engine::rebuild_from_shared(&shared, root, &on_cfg).need("rebuild for TOCTOU test");
+    engine::install_rebuilt_with_payload(rebuilt, &on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
+    check(probe::simplified_is_loaded(), "install_rebuilt_with_payload reloaded SIMPLIFIED");
+    let _ = type_keys(a, ACG_KEYS);
+    let out3 = key(a, kind(ENTER));
+    check(out3.commit == w("螺旋手里剑"), "wire() converts commit after install_rebuilt TOCTOU");
+    engine::release(a);
+
+    // Restore baseline cleanly.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(461);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// `SEC-3B-04`, `SEC-3B-06`, `SEC-3B-07`: verifies `trim_memory(false)` guards (`try_lock`,
+/// `owner`, `composing`, `pending_eng`, `RR::is_quiet()`, `PRED::is_quiet()`), monotonic
+/// `LAST_ACTIVITY_SECS` with non-owner `poll()` isolation, and `release()` `pending_eng == None`
+/// non-trim vs `pending_eng == Some` OS trim.
+#[test]
+fn trim_memory_guards_quiet_activity_and_release_os_trim() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = true;
+    cfg.simplified_output = false;
+    engine::apply_settings_in_place(&cfg);
+    engine::init_data_dir(root);
+
+    let a = owner(462);
+    let other = owner(463);
+
+    // 1. Completely idle: `trim_memory(false)` runs and returns `true`, unloading SIMPLIFIED when off.
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "SIMPLIFIED loaded before idle trim");
+    check(probe::rr_quiet() && probe::pred_quiet(), "RR and PRED are quiet when idle");
+    check(engine::trim_memory(false), "idle trim_memory(false) runs when completely quiet");
+    check(probe::simplified_is_unloaded(), "idle trim unloaded SIMPLIFIED when simplified_output=false");
+
+    // 2. While `SHARED` is held, `trim_memory(false)` returns `false` without blocking (`try_lock`).
+    {
+        let _hold = probe::hold();
+        check(!engine::trim_memory(false), "trim_memory(false) returns false on SHARED WouldBlock");
+    }
+
+    // 3. While `RR` and `PRED` have `done` jobs (`is_idle() == true`, `is_quiet() == false`),
+    //    `trim_memory(false)` skips (`false`).
+    let _ = type_sentence(a);
+    finished(a);
+    wait_for("PRED finished alongside RR", || probe::pred_has_done(a));
+    check(probe::idle() && probe::pred_idle(), "is_idle() stays true while done jobs wait");
+    check(!probe::rr_quiet() && !probe::pred_quiet(), "is_quiet() is false while done jobs wait");
+    check(!engine::trim_memory(false), "trim_memory(false) skips while owner/composing/done jobs active");
+
+    // 4. Monotonic `LAST_ACTIVITY_SECS`: non-owner `poll()`, `pick()`, `set_ascii()`, `release()`
+    //    MUST NOT overwrite `LAST_ACTIVITY_SECS`, while owner `poll()` DOES update it (`SEC-3B-06`).
+    let t0 = engine::now_secs();
+    let sentinel = t0.saturating_add(999_999);
+    probe::set_last_activity_secs(sentinel);
+    let _ = engine::poll(other, 0);
+    check(engine::last_activity_secs() == sentinel, "non-owner poll() does not touch LAST_ACTIVITY_SECS");
+    let _ = engine::pick(other, 0);
+    check(engine::last_activity_secs() == sentinel, "non-owner pick() does not touch LAST_ACTIVITY_SECS");
+    let _ = engine::set_ascii(other, true);
+    check(engine::last_activity_secs() == sentinel, "non-owner set_ascii() does not touch LAST_ACTIVITY_SECS");
+    engine::release(other);
+    check(engine::last_activity_secs() == sentinel, "non-owner release() does not touch LAST_ACTIVITY_SECS");
+
+    let _ = engine::poll(a, 0);
+    let after_owner_poll = engine::last_activity_secs();
+    check(after_owner_poll != sentinel && after_owner_poll >= t0 && after_owner_poll <= engine::now_secs(), "owner poll() updates monotonic LAST_ACTIVITY_SECS");
+
+    // 5. `release()` with `pending_eng == None` MUST NOT call `trim_os_after_engine_drop(true)` (`SEC-3B-06`, `SEC-3B-07`).
+    let os_trims_before_plain_release = probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst);
+    check(!probe::has_pending_eng(), "no pending engine before plain release");
+    engine::release(a);
+    idle();
+    pred_idle();
+    check(
+        probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst) == os_trims_before_plain_release,
+        "release() with pending_eng == None does NOT trigger OS trim",
+    );
+
+    // 6. `release()` with `pending_eng == Some` promotes & drops the displaced engine, triggering OS trim once.
+    let _ = type_keys(a, "s u 3");
+    let mut parked_cfg = cfg.clone();
+    parked_cfg.pack_quotes = true;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for parked release test");
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng(), "rebuilt engine parked behind composition");
+    check(!engine::trim_memory(false), "trim_memory(false) skips while pending_eng is parked");
+
+    let os_trims_before_promote = probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst);
+    engine::release(a);
+    idle();
+    pred_idle();
+    check(!probe::has_pending_eng(), "pending_eng promoted on release");
+    check(
+        probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst) == os_trims_before_promote + 1,
+        "release() with pending_eng == Some triggers OS trim exactly once after drop",
+    );
+
+    // Restore baseline cleanly.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(464);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}

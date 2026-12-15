@@ -776,14 +776,43 @@ public final class Shell {
     private let resources: URL
     private let simplifiedOutputStore: SimplifiedOutputStore
     private(set) var simplifiedOutputOn: Bool
-    private lazy var simplifiedConverter: SimplifiedConverter? = {
-        do {
-            return try SimplifiedConverter(resources: resources)
-        } catch {
-            Log.shell.error("could not load Simplified Chinese output tables")
+    private enum SimplifiedConverterState {
+        case unloaded
+        case loaded(SimplifiedConverter)
+        case failed
+    }
+    private var simplifiedConverterState: SimplifiedConverterState = .unloaded
+    /// Test hook: number of times `SimplifiedConverter(resources:)` was attempted (`SEC-3B-08`).
+    private(set) var simplifiedLoadAttempts = 0
+    /// Test hooks for `SimplifiedConverterState` transitions (`SEC-3B-08`).
+    var isSimplifiedConverterLoaded: Bool {
+        if case .loaded = simplifiedConverterState { return true }
+        return false
+    }
+    var isSimplifiedConverterFailed: Bool {
+        if case .failed = simplifiedConverterState { return true }
+        return false
+    }
+
+    private func loadSimplifiedConverter() -> SimplifiedConverter? {
+        switch simplifiedConverterState {
+        case .loaded(let converter):
+            return converter
+        case .failed:
             return nil
+        case .unloaded:
+            simplifiedLoadAttempts += 1
+            do {
+                let converter = try SimplifiedConverter(resources: resources)
+                simplifiedConverterState = .loaded(converter)
+                return converter
+            } catch {
+                Log.shell.error("could not load Simplified Chinese output tables")
+                simplifiedConverterState = .failed
+                return nil
+            }
         }
-    }()
+    }
     /// s3e: the converted system punctuation table, `nil` when unavailable (the core keeps its own).
     private let punctuation: String?
     /// s3f: Apple's punctuation names; empty when unavailable (candidates show without names).
@@ -1084,6 +1113,39 @@ public final class Shell {
     var predSchedule: (Int, @escaping @MainActor @Sendable () -> Void) -> Void = { ms, fire in
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { MainActor.assumeIsolated { fire() } }
     }
+    /// Idle trim delay (ms) after composition ends or a session deactivates (`SEC-3B-08`), and its injectable timer.
+    var idleTrimMS = 60_000
+    var idleTrimSchedule: (Int, @escaping @MainActor @Sendable () -> Void) -> Void = { ms, fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { MainActor.assumeIsolated { fire() } }
+    }
+    private var idleTrimGen: Int = 0
+    private var idleTrimArmed = false
+    /// Whether any background rerank, async prediction, or pack-switch build is active or awaiting install (`SEC-3B-08`).
+    private var hasActiveBackgroundWork: Bool {
+        rerankRunning != nil || rerankPending != nil || predJobComing || predWaiting || buildInFlight || ready != nil
+    }
+
+    func armIdleTrim() {
+        idleTrimGen &+= 1
+        idleTrimArmed = true
+        let gen = idleTrimGen
+        idleTrimSchedule(idleTrimMS) { [weak self] in
+            guard let self, self.idleTrimGen == gen else { return }
+            self.idleTrimArmed = false
+            guard !self.composing, !self.hasActiveBackgroundWork else { return }
+            self.trimMemory()
+        }
+    }
+
+    func ensureIdleTrimArmed() {
+        guard !idleTrimArmed, !composing else { return }
+        armIdleTrim()
+    }
+
+    func cancelIdleTrim() {
+        idleTrimGen &+= 1
+        idleTrimArmed = false
+    }
     /// The waiting state: set when an output took a new job, ended by a row (or window, or hint) in an output, by an output that took none while nothing is owed
     /// any more, by the timer, and by anything that draws or hides the panel. While it is set the row on screen is the previous one and clicks on it send nothing.
     private(set) var predWaitGen = 0
@@ -1228,9 +1290,17 @@ public final class Shell {
     /// The owning session. "Still valid" means this weak reference is not nil; an address
     /// (ObjectIdentifier) is never used, as a freed controller's address can be reused.
     weak var owner: Session?
-    /// Whether the composition (as last applied to a client) is non-empty. Its end lets a finished pack build take over (`scheduleInstall`).
+    /// Whether the composition (as last applied to a client) is non-empty. Its end lets a finished pack build take over (`scheduleInstall`)
+    /// and arms the idle memory trim timer (`SEC-3B-08`).
     var composing = false {
-        didSet { if !composing && oldValue { scheduleInstall() } }
+        didSet {
+            if !composing && oldValue {
+                scheduleInstall()
+                armIdleTrim()
+            } else if composing {
+                cancelIdleTrim()
+            }
+        }
     }
     /// The last `lineRect` answer and the preedit and cursor it was asked for. Asking the client is a
     /// synchronous IPC on the key path, so a pure selection move (same preedit and cursor) reuses it.
@@ -1564,15 +1634,29 @@ public final class Shell {
         discardOrphan()
     }
 
-    /// Reclaim cached working memory and rebuildable caches under OS memory pressure
-    /// (`docs/spec/c-abi.md` §4.3, §5.4, `SEC-3A-07`). Non-destructive: preserves active
+    /// Set by the app to reclaim shell-level caches and closed windows at the end of `trimMemory()` (`SEC-3B-02`, `SEC-3B-08`).
+    public var onTrimMemory: (() -> Void)?
+
+    /// Reclaim cached working memory and rebuildable caches under OS memory pressure or idle trim
+    /// (`docs/spec/c-abi.md` §4.3, §5.4, `SEC-3A-07`, `SEC-3B-08`). Non-destructive: preserves active
     /// composition, user context, candidate/prediction windows, learner, and pending jobs.
     public func trimMemory() {
-        guard let engine else { return }
-        let code = engine.trimMemory()
-        if code != 0 {
-            Log.shell.error("shanjie_engine_trim_memory failed, code \(code)")
+        cancelIdleTrim()
+        if let engine {
+            let code = engine.trimMemory()
+            if code != 0 {
+                Log.shell.error("shanjie_engine_trim_memory failed, code \(code)")
+            }
         }
+        if !composing {
+            lineCache = nil
+            levelCache = nil
+            hintAnchor = nil
+        }
+        if !simplifiedOutputOn, case .loaded = simplifiedConverterState {
+            simplifiedConverterState = .unloaded
+        }
+        onTrimMemory?()
     }
 
     /// The clear with its confirmation window (docs/spec/learning.md §10), for the menu and the settings window.
@@ -1664,7 +1748,7 @@ public final class Shell {
     }
 
     func setSimplifiedOutput(_ on: Bool) {
-        if on { _ = simplifiedConverter }
+        if on { _ = loadSimplifiedConverter() }
         simplifiedOutputOn = on
         simplifiedOutputStore.simplifiedOutput = on
         changed()
@@ -1672,7 +1756,7 @@ public final class Shell {
 
     func convertCommit(_ text: String) -> String {
         guard simplifiedOutputOn else { return text }
-        return simplifiedConverter?.convert(text) ?? text
+        return loadSimplifiedConverter()?.convert(text) ?? text
     }
 
     /// The menu's choice (docs/spec/prediction.md §6): stored, and sent to the engine; the snapshot is for the caller to show.
@@ -2837,6 +2921,7 @@ public final class Session {
         // Never send the composition into a field that has just turned secure.
         if shell.composing { finish(mode: shell.isSecureInput() ? 1 : 0) }
         shell.hideCandidates()
+        if !shell.composing { shell.ensureIdleTrimArmed() }
     }
 
     public func commitComposition() {

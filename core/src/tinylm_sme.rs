@@ -56,11 +56,13 @@ fn panel_n_pad(n: usize) -> Option<usize> {
 }
 
 /// Byte size of the prepacked `[n_panels, k, 64]` int8 panel, checked for overflow.
+#[allow(dead_code)]
 fn panel_bytes(n: usize, k: usize) -> Option<usize> {
     panel_n_pad(n)?.checked_mul(k)
 }
 
 /// Number of `f32` elements to allocate in `PurgeableSlab` for the prepacked int8 panel (§3.5).
+#[cfg(test)]
 pub(super) fn panel_slab_f32_len(n: usize, k: usize) -> Option<usize> {
     let bytes = panel_bytes(n, k)?;
     debug_assert_eq!(bytes % 4, 0);
@@ -70,6 +72,7 @@ pub(super) fn panel_slab_f32_len(n: usize, k: usize) -> Option<usize> {
 /// Packs row-major int8 weights `q` (`[n, k]`) into the `[n_panels, k, 64]` SME panel stored
 /// inside a `PurgeableSlab`'s `&mut [f32]` using safe `f32::from_bits` (zero `unsafe`, §3.5 / F7).
 /// Padded columns `n..n_pad` are explicitly written as `0` on every restore.
+#[cfg(test)]
 pub(super) fn pack_q8_panel_into_slab(q: &[u8], n: usize, k: usize, dst_f32: &mut [f32]) {
     let n_pad = panel_n_pad(n).expect("pack_q8_panel: n_pad overflow");
     let total_bytes = n_pad.checked_mul(k).expect("pack_q8_panel: byte length overflow");
@@ -118,6 +121,7 @@ pub(super) fn pack_q8_panel_into_slab(q: &[u8], n: usize, k: usize, dst_f32: &mu
 
 /// Named read-only byte view of a pinned `PurgeableSlab` holding a packed int8 SME panel (§3.5, F7).
 /// The returned slice's lifetime is bound strictly to `guard`.
+#[cfg(test)]
 pub(super) fn slab_as_bytes<'a>(guard: &'a super::purgeable::PinGuard<'_>) -> &'a [u8] {
     let words: &'a [f32] = guard;
     let byte_len = words.len().checked_mul(4).expect("slab_as_bytes: byte length overflow");
@@ -312,6 +316,7 @@ extern "C" {
 /// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `panel.len() == n_pad * k`.
 /// - `m == 0` / `n == 0` / `k == 0` return before entering assembly (`smstart` never runs).
 /// - `.as_ptr()` / `.as_mut_ptr()` appear strictly on the single `unsafe` assembly call lines (F7).
+#[allow(dead_code)]
 pub(super) fn gemm_q8_panel(
     a: &[f32],
     panel: &[u8],
@@ -397,28 +402,40 @@ pub(super) fn gemm_q8_panel(
     SmeStatus::from_asm_rc(rc)
 }
 
-/// Computes `c (m × n) += a (m × k) · B^T` directly from the mapped file bytes `&raw[at..at + n*k]`
-/// and `scales` (length `n`), without a purgeable slab (§3.5 fallback when `slab.pin()` returns `None`).
+/// Streaming chunk height (rows of Q8 `emb` read per positioned-I/O call), rounded down to a
+/// multiple of `PANEL_COLS` (`64`) so every panel stays 64-column aligned (`SEC-3B-01`).
+pub(super) fn stream_chunk_rows(k: usize) -> usize {
+    let raw = ((1usize << 20) / k.max(1)).clamp(PANEL_COLS, 32 * PANEL_COLS);
+    (raw / PANEL_COLS) * PANEL_COLS
+}
+
+/// Computes `c (m × n) += a (m × k) · B^T` by streaming Q8 rows into caller-owned `q_buf` in
+/// `PANEL_COLS`-aligned chunks (`<= 1 MiB` for `d <= 2048`, `SEC-3B-01`), then invoking the exact
+/// fixed-order `shanjie_sme_panel_fmopa` kernel (0 ULP bit-identical to `gemm_q8_panel`/`gemm_q8_direct`).
 ///
 /// Preconditions (checked in release per F3):
-/// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `at + n * k <= raw.len()`.
-pub(super) fn gemm_q8_direct(
+/// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `q_buf.len() >= stream_chunk_rows(k) * k`.
+pub(super) fn gemm_q8_direct_stream<F>(
     a: &[f32],
-    raw: &[u8],
-    at: usize,
+    q_buf: &mut [u8],
+    mut read_q8_rows: F,
     scales: &[f32],
     c: &mut [f32],
     (m, k, n): (usize, usize, usize),
-) -> SmeStatus {
-    let nk = n.checked_mul(k).expect("sme gemm_q8_direct: n * k overflow");
-    let end = at.checked_add(nk).expect("sme gemm_q8_direct: at + n * k overflow");
-    let n_pad = panel_n_pad(n).expect("sme gemm_q8_direct: n_pad overflow");
+) -> SmeStatus
+where
+    F: FnMut(usize, usize, &mut [u8]),
+{
+    let _nk = n.checked_mul(k).expect("sme gemm_q8_direct_stream: n * k overflow");
+    let n_pad = panel_n_pad(n).expect("sme gemm_q8_direct_stream: n_pad overflow");
+    let chunk_rows = stream_chunk_rows(k);
+    let chunk_bytes = chunk_rows.checked_mul(k).expect("sme gemm_q8_direct_stream: chunk_rows * k overflow");
     assert!(
         m.checked_mul(k) == Some(a.len())
             && m.checked_mul(n) == Some(c.len())
             && scales.len() == n
-            && end <= raw.len(),
-        "sme gemm_q8_direct: matrix lengths do not match"
+            && q_buf.len() >= chunk_bytes,
+        "sme gemm_q8_direct_stream: matrix lengths do not match"
     );
     if m == 0 || n == 0 {
         return SmeStatus::Ok;
@@ -431,44 +448,92 @@ pub(super) fn gemm_q8_direct(
         return SmeStatus::UnsupportedSvl;
     }
 
-    let q_slice = &raw[at..end];
     let a_pack = pack_a_16(a, m, k);
     let mut b_panel = vec![0f32; k.checked_mul(PANEL_COLS).expect("sme panel overflow")];
 
-    for j0 in (0..n).step_by(PANEL_COLS) {
-        let valid = (n - j0).min(PANEL_COLS);
-        b_panel.fill(0.0);
-        for col in 0..valid {
-            let row = &q_slice[(j0 + col) * k..(j0 + col + 1) * k];
-            let sc = scales[j0 + col];
-            for p in 0..k {
-                b_panel[p * PANEL_COLS + col] = (row[p] as i8 as f32) * sc;
+    for chunk_start in (0..n).step_by(chunk_rows) {
+        let cur_rows = (n - chunk_start).min(chunk_rows);
+        let cur_bytes = cur_rows * k;
+        let dst = &mut q_buf[..cur_bytes];
+        read_q8_rows(chunk_start, cur_rows, dst);
+
+        for local_j0 in (0..cur_rows).step_by(PANEL_COLS) {
+            let j0 = chunk_start + local_j0;
+            let valid = (cur_rows - local_j0).min(PANEL_COLS);
+            b_panel.fill(0.0);
+            for col in 0..valid {
+                let row = &dst[(local_j0 + col) * k..(local_j0 + col + 1) * k];
+                let sc = scales[j0 + col];
+                for p in 0..k {
+                    b_panel[p * PANEL_COLS + col] = (row[p] as i8 as f32) * sc;
+                }
             }
-        }
-        // SAFETY: `sme_available()` confirmed FEAT_SME, FEAT_SME2, and SVL == 64; `panel_q8` is
-        // null so the kernel runs one pre-filled f32 panel at column offset `j0` (`j0 < n`);
-        // `scales` is never dereferenced in this mode; `c` accesses are strictly predicated
-        // against actual `n`.
-        let rc = super::with_signals_blocked(|| unsafe {
-            shanjie_sme_panel_fmopa(&PanelFmopaArgs {
-                a_pack: a_pack.as_ptr(),
-                panel_q8: std::ptr::null(),
-                scales: std::ptr::null(),
-                b_f32: b_panel.as_mut_ptr(),
-                c: c.as_mut_ptr(),
-                m,
-                k,
-                n,
-                n_pad,
-                j0_start: j0,
-            })
-        });
-        let st = SmeStatus::from_asm_rc(rc);
-        if st != SmeStatus::Ok {
-            return st;
+            // SAFETY: `sme_available()` confirmed FEAT_SME, FEAT_SME2, and SVL == 64; `panel_q8` is
+            // null so the kernel runs one pre-filled f32 panel at column offset `j0` (`j0 < n`);
+            // `scales` is never dereferenced in this mode; `c` accesses are strictly predicated
+            // against actual `n`.
+            let rc = super::with_signals_blocked(|| unsafe {
+                shanjie_sme_panel_fmopa(&PanelFmopaArgs {
+                    a_pack: a_pack.as_ptr(),
+                    panel_q8: std::ptr::null(),
+                    scales: std::ptr::null(),
+                    b_f32: b_panel.as_mut_ptr(),
+                    c: c.as_mut_ptr(),
+                    m,
+                    k,
+                    n,
+                    n_pad,
+                    j0_start: j0,
+                })
+            });
+            let st = SmeStatus::from_asm_rc(rc);
+            if st != SmeStatus::Ok {
+                return st;
+            }
         }
     }
     SmeStatus::Ok
+}
+
+/// Computes `c (m × n) += a (m × k) · B^T` directly from the byte slice `&raw[at..at + n*k]`
+/// and `scales` (length `n`) by delegating to `gemm_q8_direct_stream` (kept as a thin wrapper for
+/// existing unit tests).
+///
+/// Preconditions (checked in release per F3):
+/// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `at + n * k <= raw.len()`.
+#[allow(dead_code)]
+pub(super) fn gemm_q8_direct(
+    a: &[f32],
+    raw: &[u8],
+    at: usize,
+    scales: &[f32],
+    c: &mut [f32],
+    (m, k, n): (usize, usize, usize),
+) -> SmeStatus {
+    let nk = n.checked_mul(k).expect("sme gemm_q8_direct: n * k overflow");
+    let end = at.checked_add(nk).expect("sme gemm_q8_direct: at + n * k overflow");
+    let _n_pad = panel_n_pad(n).expect("sme gemm_q8_direct: n_pad overflow");
+    assert!(
+        m.checked_mul(k) == Some(a.len())
+            && m.checked_mul(n) == Some(c.len())
+            && scales.len() == n
+            && end <= raw.len(),
+        "sme gemm_q8_direct: matrix lengths do not match"
+    );
+    let q_slice = &raw[at..end];
+    let chunk_bytes = stream_chunk_rows(k).checked_mul(k).expect("sme gemm_q8_direct: chunk_rows * k overflow");
+    let mut q_buf = vec![0u8; chunk_bytes];
+    gemm_q8_direct_stream(
+        a,
+        &mut q_buf,
+        |row0, rows, dst| {
+            let start = row0 * k;
+            dst.copy_from_slice(&q_slice[start..start + rows * k]);
+        },
+        scales,
+        c,
+        (m, k, n),
+    )
 }
 
 /// Computes `c (m × n) += a (m × k) · b^T` for `Weights::F32` (`b` is `[n, k]` row-major) using
