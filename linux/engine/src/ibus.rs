@@ -62,6 +62,24 @@ type SimplifiedWriteMeta = Option<(ObjectServer, OwnedObjectPath)>;
 static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<bool, SimplifiedWriteMeta>> = OnceLock::new();
 /// Bounded registry of engine objects with buffered `NotReady` keys awaiting the single sequential drain thread (leaf lock L7; `SEC-01`).
 static REPLAY_REG: Mutex<ReplayRegistry<ObjectServer, OwnedObjectPath>> = Mutex::new(ReplayRegistry::new());
+/// Shared timestamp captured once right when `engine::install_with_learning` completes so background and foreground
+/// replay paths judge `BUF_TTL` against the same readiness instant.
+static READY_AT: OnceLock<Instant> = OnceLock::new();
+
+fn replay_now() -> Instant {
+    READY_AT.get().copied().unwrap_or_else(Instant::now)
+}
+
+fn drain_pending_replays(pending: Vec<(ObjectServer, OwnedObjectPath)>, ready_at: Instant) {
+    for (server, path) in pending {
+        zbus::block_on(async {
+            let Ok(r) = server.interface::<_, Engine>(ObjectPath::from(&path)).await else { return };
+            let mut g = r.get_mut().await;
+            let _busy = Busy::enter();
+            g.replay_notready(r.signal_emitter(), ready_at).await;
+        });
+    }
+}
 
 fn scheme2() -> bool {
     SCHEME2.load(Ordering::Acquire)
@@ -238,26 +256,30 @@ pub(crate) fn load_and_install(
     SHIFT_ENTER_COMMIT_ONLY.store(extras.shift_enter_commit_only, Ordering::Release);
     engine::install_with_learning(e, &s, learning);
     // Keys stop being NotReady here. 0 ms when the models were ready before the worker joined the bus.
+    let ready_at = *READY_AT.get_or_init(Instant::now);
     if let Some(restarted) = restarted {
-        let ready_at = Instant::now();
         record(rl::ready_line(JOINED.get().map_or(0, |j| j.elapsed().as_millis()), restarted));
         // SEC-01: acquire leaf lock L7 strictly after `engine::install_with_learning` released `SHARED` (L3);
         // spawn at most ONE thread to drain buffered objects sequentially (eliminates thread-DoS and Busy contention).
-        // Judge TTL against `ready_at` so objects later in the sequential queue are not dropped by drain latency.
+        // If OS thread creation fails, fall back inline on this load thread so accepted keys are never stranded.
         let pending = REPLAY_REG.lock().unwrap_or_else(|e| e.into_inner()).mark_ready_and_take();
         if !pending.is_empty() {
-            let _ = std::thread::Builder::new().spawn(move || {
-                crate::guard::run((), || {
-                    for (server, path) in pending {
-                        zbus::block_on(async {
-                            let Ok(r) = server.interface::<_, Engine>(ObjectPath::from(&path)).await else { return };
-                            let mut g = r.get_mut().await;
-                            let _busy = Busy::enter();
-                            g.replay_notready(r.signal_emitter(), ready_at).await;
-                        });
-                    }
+            let slot = std::sync::Arc::new(Mutex::new(Some(pending)));
+            let worker_slot = std::sync::Arc::clone(&slot);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    crate::guard::run((), || {
+                        if let Some(batch) = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            drain_pending_replays(batch, ready_at);
+                        }
+                    })
                 })
-            });
+                .is_err()
+            {
+                if let Some(batch) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    drain_pending_replays(batch, ready_at);
+                }
+            }
         }
     }
     if let Some(path) = config::path() {
@@ -289,6 +311,9 @@ pub(crate) fn load_and_install(
                                     if let Ok(iface) = server.interface::<_, Engine>(ObjectPath::from(&obj_path)).await {
                                         let mut g = iface.get_mut().await;
                                         let _busy = Busy::enter();
+                                        if g.destroyed {
+                                            return;
+                                        }
                                         g.registered_simplified = Some(applied);
                                         let _ = Engine::update_property(
                                             iface.signal_emitter(),
@@ -423,10 +448,12 @@ fn reselect_after_restart(conn: &zbus::blocking::Connection, joined: Instant) {
         |at| match t::reselect_wait(at, joined.elapsed()) {
             Some(d) => {
                 std::thread::sleep(d);
-                Some(u64::try_from(joined.elapsed().as_millis()).unwrap_or(u64::MAX))
+                let after = joined.elapsed();
+                (after <= t::RESELECT_CAP).then(|| u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
             }
             None => None,
         },
+        || u64::try_from(joined.elapsed().as_millis()).unwrap_or(u64::MAX),
         || t::first_created_ms(&CREATED_MS),
         || FOCUSED.load(Ordering::Acquire),
         || read_global_engine(conn),
@@ -766,24 +793,41 @@ impl Engine {
             return;
         };
         const REPLAY_BUDGET: Duration = Duration::from_secs(3);
+        const BUSY_BACKOFF: Duration = Duration::from_millis(5);
         let started = Instant::now();
-        for k in batch.as_slice() {
-            if self.destroyed || self.gate.passthrough() || started.elapsed() >= REPLAY_BUDGET {
-                break;
-            }
-            let Some((a, toggled)) = self.send_key(|| Some(*k)) else {
-                break;
-            };
-            match a {
-                Answer::Out(o) => {
-                    let _ = self.apply(em, &o).await;
-                    if toggled {
-                        self.update_full_width(em).await;
-                    }
+        'keys: for k in batch.as_slice() {
+            loop {
+                if self.destroyed || !engine::ready() || self.gate.passthrough() || self.english || started.elapsed() >= REPLAY_BUDGET {
+                    break 'keys;
                 }
-                Answer::NotReady | Answer::Busy => {
-                    self.last_char_kind = LastCharKind::Unknown;
-                    break;
+                let Some((a, toggled)) = self.send_key(|| Some(*k)) else {
+                    break 'keys;
+                };
+                match a {
+                    Answer::Out(o) => {
+                        let _ = self.apply(em, &o).await;
+                        if toggled {
+                            self.update_full_width(em).await;
+                        }
+                        break;
+                    }
+                    Answer::Busy => {
+                        // Transient `SHARED.try_lock()` contention (e.g. concurrent `ClearLearning` on `ibus.sock`):
+                        // retry the same key within `REPLAY_BUDGET` without dropping or duplicating applied keys.
+                        let Some(rem) = REPLAY_BUDGET.checked_sub(started.elapsed()) else {
+                            self.last_char_kind = LastCharKind::Unknown;
+                            break 'keys;
+                        };
+                        if rem.is_zero() {
+                            self.last_char_kind = LastCharKind::Unknown;
+                            break 'keys;
+                        }
+                        std::thread::sleep(BUSY_BACKOFF.min(rem));
+                    }
+                    Answer::NotReady => {
+                        self.last_char_kind = LastCharKind::Unknown;
+                        break 'keys;
+                    }
                 }
             }
         }
@@ -1089,7 +1133,7 @@ impl Engine {
         self.sync_engine_properties(&em).await;
         if engine::ready() {
             if !self.notready_buf.is_empty() {
-                self.replay_notready(&em, Instant::now()).await;
+                self.replay_notready(&em, replay_now()).await;
             } else if self.notready_buf.is_abandoned() {
                 self.notready_buf.reset_ready();
             }
@@ -1169,7 +1213,7 @@ impl Engine {
                 PushOutcome::Buffered => match replay_register(self.server.clone(), self.path.clone()) {
                     RegisterOutcome::Registered => return true,
                     RegisterOutcome::AlreadyReady => {
-                        self.replay_notready(&em, Instant::now()).await;
+                        self.replay_notready(&em, replay_now()).await;
                         return true;
                     }
                     RegisterOutcome::Full => {
@@ -1194,7 +1238,7 @@ impl Engine {
         }
         // Close the race where `engine::ready()` became true after the top check above: replay FIFO before the new key.
         if !self.notready_buf.is_empty() {
-            self.replay_notready(&em, Instant::now()).await;
+            self.replay_notready(&em, replay_now()).await;
         } else if self.notready_buf.is_abandoned() {
             self.notready_buf.reset_ready();
         }
@@ -1268,6 +1312,9 @@ impl Engine {
 
     async fn candidate_clicked(&mut self, index: u32, _button: u32, _state: u32, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         self.clear_notready();
         if self.gate.passthrough() {
             return;
@@ -1285,6 +1332,9 @@ impl Engine {
 
     async fn focus_in(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         FOCUSED.store(true, Ordering::Release);
         self.clear_notready();
         note_first(self.owner.ctx, First::FocusIn);
@@ -1294,6 +1344,9 @@ impl Engine {
     }
     async fn focus_out(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         // IBus commits the shown preedit itself (PREEDIT_COMMIT); the engine only clears its state. Chinese/English stays.
         engine::release(self.owner);
         self.gate.composition_ended();
@@ -1309,11 +1362,17 @@ impl Engine {
     }
     async fn reset(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         // Clear any shown preedit immediately (PREEDIT_COMMIT only covers focus_out, not Reset).
         self.drop_composition(&em).await;
     }
     async fn enable(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         self.clear_notready();
         note_first(self.owner.ctx, First::Enable);
         self.english = false;
@@ -1331,6 +1390,9 @@ impl Engine {
     async fn page_down(&mut self) {}
     async fn cursor_up(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         // Only with the candidate window open, and never under PasswordOrPin (`send_key`).
         let kind = if self.window_vertical { keys::KIND_UP } else { keys::KIND_LEFT };
         let open = self.window_open;
@@ -1340,6 +1402,9 @@ impl Engine {
     }
     async fn cursor_down(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         let kind = if self.window_vertical { keys::KIND_DOWN } else { keys::KIND_RIGHT };
         let open = self.window_open;
         if let Some((a, _)) = self.send_key(|| open.then_some(Key { kind, ch: 0, modifiers: 0 })) {
@@ -1349,6 +1414,9 @@ impl Engine {
     /// A click on `InputMode` (toggle Chinese/English), `FullWidth` (key scheme 2 only), or `SimplifiedOutput` (non-blocking reloader persistence).
     async fn property_activate(&mut self, name: &str, state: u32, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         self.clear_notready();
         if self.gate.passthrough() {
             return;
@@ -1385,6 +1453,9 @@ impl Engine {
     #[zbus(property)]
     async fn set_content_type(&mut self, v: (u32, u32), #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
+        if self.destroyed {
+            return;
+        }
         self.clear_notready();
         self.content_type = v;
         if self.gate.set_content_type(v.0, v.1, self.composing) {

@@ -65,6 +65,8 @@ pub fn allow_key(keyval: u32, keycode: u32, state: u32, buf_empty: bool, layout:
         keys::KIND_CHAR => {
             if buf_empty && matches!(layout, 2 | 3) && matches!(k.ch, 0x30..=0x39) {
                 None
+            } else if buf_empty && layout == 3 && matches!(k.ch, 0x2D | 0x3D) {
+                None
             } else {
                 Some(k)
             }
@@ -335,6 +337,15 @@ mod tests {
                 let k = allow_key(u32::from(ch), code, 0, false, layout).expect("digit when non-empty");
                 assert_eq!((k.kind, k.ch), (keys::KIND_CHAR, u32::from(ch)));
             }
+        }
+
+        // Layout 3 (Hanyu Pinyin): '-' (0x2D, keycode 12) and '=' (0x3D, keycode 13) pass through on empty buffer
+        // (core's empty-composition Pinyin path does not handle them), but remain allowed mid-composition and in Zhuyin.
+        for (sym, code) in [(u32::from('-'), 12), (u32::from('='), 13)] {
+            assert!(allow_key(sym, code, 0, true, 3).is_none(), "layout 3 empty must pass through {sym:#x}");
+            assert!(allow_key(sym, code, 0, false, 3).is_some(), "layout 3 non-empty must allow {sym:#x}");
+            assert!(allow_key(sym, code, 0, true, 0).is_some(), "layout 0 empty must allow {sym:#x}");
+            assert!(allow_key(sym, code, 0, true, 1).is_some(), "layout 1 empty must allow {sym:#x}");
         }
 
         // Disallowed modifiers and mouse buttons rejected (SEC-03).

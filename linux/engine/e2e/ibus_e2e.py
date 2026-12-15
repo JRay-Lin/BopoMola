@@ -1614,7 +1614,7 @@ def _stderr_has_typed_text(path):
 
 
 def notready_replay_client():
-    """Subprocess check (§3.2 item 1): NotReady buffering & async replay with BOPOMOLA_TEST_LOAD_DELAY_MS=2500."""
+    """Subprocess check (§3.2 item 1): NotReady buffering & async replay with BOPOMOLA_TEST_LOAD_DELAY_MS=2000."""
     c = Client("bopomola-e2e-nr-replay", settle_s=0.15)
     _wait_bus_name(c.bus.get_connection(), "org.freedesktop.IBus.Bopomola", 5.0)
     pump(0.1)
@@ -1677,6 +1677,7 @@ def notready_sigkill_client():
     sup, old_worker = sups[0], workers[0]
     c.commits.clear()
     c.preedit = ""
+    t_kill = time.monotonic()
     os.kill(old_worker, signal.SIGKILL)
     new = wait_for(lambda: [w for w in children(sup) if w != old_worker], 5)
     check("delayed SIGKILL: new worker spawned within 5 s", len(new) == 1, repr(new))
@@ -1699,10 +1700,11 @@ def notready_sigkill_client():
     check("delayed SIGKILL: remaining k4g4 + Return handled",
           rest_handled == [True] * 4 and ret_handled is True, repr((rest_handled, ret_handled)))
     replayed = wait_for(lambda: c.commits == ["測試"] and bool(_ready_ms_from_stderr(stderr_path, restarted=1)), 15)
+    elapsed_s = time.monotonic() - t_kill
     ready_ms = _ready_ms_from_stderr(stderr_path, restarted=1)
-    check("delayed SIGKILL: commits 測試 after restarted worker loads (ready ms >= 2000)",
-          replayed and bool(ready_ms) and ready_ms[-1] >= 2000,
-          repr((replayed, c.commits, ready_ms)))
+    check("delayed SIGKILL: commits 測試 after restarted worker loads (elapsed >= 2.0 s)",
+          replayed and bool(ready_ms) and elapsed_s >= 2.0,
+          repr((replayed, c.commits, ready_ms, round(elapsed_s, 3))))
     return 0 if failures == 0 else 1
 
 
@@ -1753,13 +1755,15 @@ def notready_buf_steps():
         if not wait_sock(bus):
             check("nr1 daemon started", False, bus)
         else:
+            t_spawn = time.monotonic()
             rc = subprocess.run([sys.executable, os.path.abspath(__file__), "--notready-replay"], env=d_env, timeout=60).returncode
+            elapsed_s = time.monotonic() - t_spawn
             daemon.terminate()
             daemon.wait(timeout=5)
             ready_ms = _ready_ms_from_stderr(err, restarted=0)
-            check("NotReady buffering & async replay subprocess passed with ready ms >= 2000 and R2 clean",
-                  rc == 0 and bool(ready_ms) and ready_ms[0] >= 2000 and not _stderr_has_typed_text(err),
-                  repr((rc, ready_ms, _stderr_has_typed_text(err))))
+            check("NotReady buffering & async replay subprocess passed with elapsed >= 2.0 s and R2 clean",
+                  rc == 0 and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+                  repr((rc, ready_ms, round(elapsed_s, 3), _stderr_has_typed_text(err))))
     finally:
         if daemon is not None and daemon.poll() is None:
             daemon.kill()
@@ -1847,6 +1851,7 @@ def notready_buf_steps():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         assert wait_sock(bus), "nr3 daemon socket missing"
+        t_spawn = time.monotonic()
         with open(err, "wb") as errf:
             worker = subprocess.Popen([engine_bin, "--ibus-worker"], env=w_env, stdout=subprocess.DEVNULL, stderr=errf)
         conn = Gio.DBusConnection.new_for_address_sync(
@@ -1906,6 +1911,7 @@ def notready_buf_steps():
         ctrl_handled = [dbus_press(conn, paths[6], k) for k in list(HK4G4) + ["Return"]]
 
         ctrl_committed = wait_for(lambda: commits_by_path.get(paths[6]) == ["測試"], 15)
+        elapsed_s = time.monotonic() - t_spawn
         pump(0.5)
         leaked = {i: sig_log.get(paths[i], []) for i in range(6) if sig_log.get(paths[i])}
         ready_ms = _ready_ms_from_stderr(err, restarted=0)
@@ -1913,8 +1919,8 @@ def notready_buf_steps():
               joined and all(b == [True, True, True] for b in buf_ok)
               and inv_ctrl_c is False and inv_ctrl_alt_g is False and inv_alt_l is False
               and ctrl_handled == [True] * 6 and ctrl_committed and not leaked
-              and bool(ready_ms) and ready_ms[0] >= 2000 and not _stderr_has_typed_text(err),
-              repr((joined, buf_ok, inv_ctrl_c, inv_ctrl_alt_g, inv_alt_l, ctrl_handled, ctrl_committed, leaked, ready_ms)))
+              and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+              repr((joined, buf_ok, inv_ctrl_c, inv_ctrl_alt_g, inv_alt_l, ctrl_handled, ctrl_committed, leaked, ready_ms, round(elapsed_s, 3))))
     finally:
         if conn is not None:
             try:
@@ -1944,6 +1950,7 @@ def notready_buf_steps():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         assert wait_sock(bus), "nr4 daemon socket missing"
+        t_spawn = time.monotonic()
         with open(err, "wb") as errf:
             worker = subprocess.Popen([engine_bin, "--ibus-worker"], env=w_env, stdout=subprocess.DEVNULL, stderr=errf)
         conn = Gio.DBusConnection.new_for_address_sync(
@@ -1954,6 +1961,7 @@ def notready_buf_steps():
         joined = _wait_bus_name(conn, "org.freedesktop.IBus.Bopomola", 5.0)
         all_sigs = {}
         commits_by_path = {}
+        commit_order = []
         destroyed_paths = set()
         post_destroy_sigs = {}
 
@@ -1965,6 +1973,7 @@ def notready_buf_steps():
                 txt = _unpack_ibus_text(params)
                 if txt is not None:
                     commits_by_path.setdefault(path, []).append(txt)
+                    commit_order.append(path)
 
         for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText", "HideLookupTable"):
             conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, on_sig_20)
@@ -1993,12 +2002,14 @@ def notready_buf_steps():
 
         surviving = paths[4:16]
         all_replayed = wait_for(lambda: all(commits_by_path.get(p) == ["測試"] for p in surviving), 15)
+        elapsed_s = time.monotonic() - t_spawn
         pump(0.5)
 
         cap_1_16_ok = all(row == [True] * 6 for row in handled_matrix[:16])
         cap_17_20_full = all(row == [False] * 6 for row in handled_matrix[16:])
         destroyed_clean = all(not post_destroy_sigs.get(p) for p in paths[:4])
         overflow_clean = all(not commits_by_path.get(p) and not all_sigs.get(p) for p in paths[16:])
+        order_ok = commit_order == surviving
         alive = worker.poll() is None
         ready_ms = _ready_ms_from_stderr(err, restarted=0)
 
@@ -2007,9 +2018,9 @@ def notready_buf_steps():
               repr((joined, handled_matrix[:2], handled_matrix[15:18])))
         check("direct D-Bus Service::destroy: destroyed objects 1-4 emit zero post-Destroy signals",
               destroyed_clean, repr(post_destroy_sigs))
-        check("direct D-Bus sequential drain: surviving objects 5-16 all commit 測試, 17-20 silent, worker alive",
-              all_replayed and overflow_clean and alive and bool(ready_ms) and ready_ms[0] >= 2000 and not _stderr_has_typed_text(err),
-              repr((all_replayed, {p: commits_by_path.get(p) for p in surviving}, overflow_clean, alive, ready_ms)))
+        check("direct D-Bus sequential drain: surviving objects 5-16 commit 測試 in order, 17-20 silent, worker alive",
+              all_replayed and order_ok and overflow_clean and alive and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+              repr((all_replayed, order_ok, commit_order, {p: commits_by_path.get(p) for p in surviving}, overflow_clean, alive, ready_ms, round(elapsed_s, 3))))
     finally:
         if conn is not None:
             try:

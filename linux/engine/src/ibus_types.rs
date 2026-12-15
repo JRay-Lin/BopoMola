@@ -368,7 +368,7 @@ impl Seen {
 
 /// Milliseconds after joining the bus at which a restarted worker checks (elapsed time); nothing runs after the last one.
 pub const RESELECT_AT_MS: [u64; 8] = [0, 250, 500, 1000, 2000, 3000, 4000, 5000];
-const RESELECT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+pub const RESELECT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
 /// Grace period after the first `CreateEngine` before a 1-shot no-`FocusIn` reconnect may run (LINUX-M6-ISSUE-348; `SEC-07`).
 pub const FOCUS_RECONNECT_GRACE_MS: u64 = 1000;
 /// Sentinel value meaning no `CreateEngine` has been observed yet (`SEC-07`).
@@ -437,17 +437,22 @@ pub fn journal_datagram(line: &str) -> String {
 ///    `SetGlobalEngine` on `Seen::Ours | Seen::Unset` and returns immediately, or retries on `Seen::Unknown` within the 5 s cap.
 pub fn reselect_rounds_with_focus(
     mut wait: impl FnMut(std::time::Duration) -> Option<u64>,
+    now_ms: impl Fn() -> u64,
     created_ms: impl Fn() -> Option<u64>,
     focused: impl Fn() -> bool,
     mut read: impl FnMut() -> Seen,
     mut call: impl FnMut() -> CallOutcome,
     mut record: impl FnMut(String),
 ) {
+    let cap_ms = RESELECT_CAP.as_millis() as u64;
     for (i, ms) in RESELECT_AT_MS.iter().enumerate() {
         let round = i + 1;
         let Some(elapsed_ms) = wait(std::time::Duration::from_millis(*ms)) else {
             return;
         };
+        if elapsed_ms > cap_ms {
+            return;
+        }
         match created_ms() {
             Some(_) if focused() => {
                 record(reselect_line(round, None, &CallOutcome::None, true));
@@ -455,7 +460,7 @@ pub fn reselect_rounds_with_focus(
             }
             None => {
                 let seen = read();
-                let outcome = if seen == Seen::Unset { call() } else { CallOutcome::None };
+                let outcome = if seen == Seen::Unset && now_ms() <= cap_ms { call() } else { CallOutcome::None };
                 record(reselect_line(round, Some(seen), &outcome, created_ms().is_some()));
                 if seen == Seen::Other {
                     return;
@@ -467,7 +472,7 @@ pub fn reselect_rounds_with_focus(
                     continue;
                 }
                 let seen = read();
-                if focused() {
+                if focused() || now_ms() > cap_ms {
                     record(reselect_line(round, Some(seen), &CallOutcome::None, true));
                     return;
                 }
@@ -496,6 +501,7 @@ pub fn reselect_rounds(
 ) {
     reselect_rounds_with_focus(
         |at| wait(at).then_some(at.as_millis() as u64),
+        || 0,
         || created().then_some(0),
         || true,
         read,
@@ -893,6 +899,7 @@ mod tests {
         let lines = RefCell::new(Vec::new());
         reselect_rounds_with_focus(
             |at| Some(at.as_millis() as u64),
+            || 0,
             || Some(5),
             || true,
             || panic!("must not read when already created and focused"),
@@ -915,11 +922,15 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let lines = RefCell::new(Vec::new());
         let cur_round = Cell::new(0usize);
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
             |at| {
                 cur_round.set(cur_round.get() + 1);
-                Some(at.as_millis() as u64)
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
             },
+            || clock.get(),
             || Some(5), // c_ms = 5 -> Round 4 (1000 < 1005) waits; Round 5 (2000 >= 1005) fires
             || false,
             || {
@@ -947,8 +958,14 @@ mod tests {
         let focused = Cell::new(false);
         let calls = Cell::new(0usize);
         let lines = RefCell::new(Vec::new());
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
-            |at| Some(at.as_millis() as u64),
+            |at| {
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
+            },
+            || clock.get(),
             || Some(5),
             || focused.get(),
             || {
@@ -974,8 +991,14 @@ mod tests {
         use std::cell::{Cell, RefCell};
         let calls = Cell::new(0usize);
         let lines = RefCell::new(Vec::new());
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
-            |at| Some(at.as_millis() as u64),
+            |at| {
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
+            },
+            || clock.get(),
             || Some(5),
             || false,
             || Seen::Other,
@@ -998,8 +1021,14 @@ mod tests {
         let calls = Cell::new(0usize);
         let lines = RefCell::new(Vec::new());
         // Created at 4500 ms -> grace expires at 5500 ms, past the 5 s cap.
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
-            |at| Some(at.as_millis() as u64),
+            |at| {
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
+            },
+            || clock.get(),
             || Some(4500),
             || false,
             || panic!("grace never expired before 5 s cap"),
@@ -1021,11 +1050,15 @@ mod tests {
         let round = Cell::new(0usize);
         let calls = Cell::new(0usize);
         let lines = RefCell::new(Vec::new());
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
             |at| {
                 round.set(round.get() + 1);
-                Some(at.as_millis() as u64)
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
             },
+            || clock.get(),
             || Some(5),
             || round.get() >= 3, // FocusIn arrives at round 3 (500 ms), before grace (1005 ms)
             || panic!("focused before grace expired; must not read"),
@@ -1067,11 +1100,15 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let cur_round = Cell::new(0usize);
         let lines = RefCell::new(Vec::new());
+        let clock = Cell::new(0u64);
         reselect_rounds_with_focus(
             |at| {
                 cur_round.set(cur_round.get() + 1);
-                Some(at.as_millis() as u64)
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
             },
+            || clock.get(),
             || Some(5),
             || false,
             || {
@@ -1094,6 +1131,40 @@ mod tests {
             lines[5],
             "bopomola-engine: reselect round 6 global=unset call=org.freedesktop.DBus.Error.NoReply created=true"
         );
+        assert!(lines.iter().all(|l| is_valid_reselect_line(l)));
+    }
+
+    #[test]
+    fn focus_reconnect_post_read_past_5s_cap_aborts_without_calling() {
+        use std::cell::{Cell, RefCell};
+        let clock = Cell::new(0u64);
+        let calls = Cell::new(0usize);
+        let lines = RefCell::new(Vec::new());
+        // Created at 3900 ms -> grace expires at 4900 ms; Round 8 (5000 ms) reads GlobalEngine,
+        // which takes 500 ms (clock advances to 5500 ms > 5000 ms cap) -> must NOT call SetGlobalEngine.
+        reselect_rounds_with_focus(
+            |at| {
+                let ms = at.as_millis() as u64;
+                clock.set(ms);
+                Some(ms)
+            },
+            || clock.get(),
+            || Some(3900),
+            || false,
+            || {
+                clock.set(clock.get() + 500);
+                Seen::Ours
+            },
+            || {
+                calls.set(calls.get() + 1);
+                CallOutcome::Ok
+            },
+            |l| lines.borrow_mut().push(l),
+        );
+        assert_eq!(calls.get(), 0);
+        let lines = lines.into_inner();
+        assert_eq!(lines.len(), RESELECT_AT_MS.len());
+        assert_eq!(lines[7], "bopomola-engine: reselect round 8 global=ours call=none created=true");
         assert!(lines.iter().all(|l| is_valid_reselect_line(l)));
     }
 }
