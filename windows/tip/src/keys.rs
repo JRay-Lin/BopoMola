@@ -1029,4 +1029,23 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn may_eat_backtick_leader_in_flypy_and_pinyin() {
+        let p = plain();
+        let bt = map_key(0xC0, p, false).expect("plain backtick maps");
+        for layout in [2u8, 3] {
+            for key_scheme in [0u8, 1] {
+                let cfg = ClientConfig { key_scheme, layout, ..ClientConfig::default() };
+                assert!(may_eat(&cfg, false, false, bt), "layout {layout} scheme {key_scheme} must eat empty plain `");
+            }
+            let ms_cfg = ClientConfig { key_scheme: 1, layout, ..ClientConfig::default() };
+            let mac_cfg = ClientConfig { key_scheme: 0, layout, ..ClientConfig::default() };
+            for vk in [0xDBu32, 0xDD, 0xDC, 0xDE] {
+                let k = map_key(vk, p, false).expect("plain symbol maps");
+                assert!(!may_eat(&ms_cfg, false, false, k), "layout {layout} scheme 1 refuses empty vk {vk:#x}");
+                assert!(may_eat(&mac_cfg, false, false, k), "layout {layout} scheme 0 eats empty vk {vk:#x}");
+            }
+        }
+    }
 }

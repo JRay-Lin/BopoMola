@@ -3130,6 +3130,17 @@ mod tests {
             // SAFETY: live engine owned by this test.
             check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 1, o)) }, "Flypy set_ascii(1) succeeds");
         };
+        let prep_backtick_leader = |e| {
+            prep_empty(e);
+            let out = send_key(e, chr('`'));
+            check(out.handled && out.preedit == "`" && out.candidate_selected < 0, "Flypy empty ` opens backtick leader");
+        };
+        let prep_punct_window = |e| {
+            prep_empty(e);
+            let _ = send_key(e, chr('`'));
+            let out = send_key(e, chr('['));
+            check(out.handled && !out.candidates.is_empty() && out.candidate_selected >= 0, "Flypy ` + [ opens punctuation window");
+        };
 
         for s in configs {
             // SAFETY: exclusive access to `e`.
@@ -3168,6 +3179,10 @@ mod tests {
             ];
             if s.english {
                 states.push(("en_run", &prep_en_run, true, false));
+            }
+            if s.key_scheme == 1 || (s.effective_half_punct_mask() & (1 << 21)) == 0 {
+                states.push(("backtick_leader", &prep_backtick_leader, true, false));
+                states.push(("punct_window", &prep_punct_window, true, true));
             }
 
             for (name, prepare, composing, window) in states {
@@ -3290,6 +3305,17 @@ mod tests {
             let o = send_key(e, kind(DOWN));
             check(o.candidate_selected == 1 && !o.candidates.is_empty(), "Pinyin Down moves selection to 1");
         };
+        let prep_backtick_leader = |e| {
+            prep_empty(e);
+            let out = send_key(e, chr('`'));
+            check(out.handled && out.preedit == "`" && out.candidate_selected < 0, "Pinyin empty ` opens backtick leader");
+        };
+        let prep_punct_window = |e| {
+            prep_empty(e);
+            let _ = send_key(e, chr('`'));
+            let out = send_key(e, chr('['));
+            check(out.handled && !out.candidates.is_empty() && out.candidate_selected >= 0, "Pinyin ` + [ opens punctuation window");
+        };
 
         for s in configs {
             // SAFETY: exclusive access to `e`.
@@ -3319,12 +3345,16 @@ mod tests {
             let enter_commit = send_key(e, kind(ENTER));
             check(enter_commit.handled && enter_commit.commit == "nihao" && enter_commit.preedit.is_empty(), "Pinyin nihao + Enter commits raw nihao");
 
-            let states: [(&str, &dyn Fn(*mut ShanjieEngine), bool, bool); 4] = [
+            let mut states: Vec<(&str, &dyn Fn(*mut ShanjieEngine), bool, bool)> = vec![
                 ("empty", &prep_empty, false, false),
                 ("initial", &prep_initial, true, true),
                 ("composition", &prep_comp, true, true),
                 ("window_moved", &prep_moved, true, true),
             ];
+            if s.key_scheme == 1 || (s.effective_half_punct_mask() & (1 << 21)) == 0 {
+                states.push(("backtick_leader", &prep_backtick_leader, true, false));
+                states.push(("punct_window", &prep_punct_window, true, true));
+            }
 
             for (name, prepare, composing, window) in states {
                 for &vk in &vks {
@@ -3522,5 +3552,75 @@ mod tests {
         check(affects_anything(&a, &b), "shift_enter_commit_only change affects host");
         a.shift_enter_commit_only = true;
         check(!affects_anything(&a, &b), "unchanged shift_enter_commit_only is a no-op");
+    }
+
+    #[test]
+    fn flypy_and_pinyin_windows_punct_table_candidates() {
+        struct RawEngine(*mut ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `shanjie_engine_new` and is uniquely owned here.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+
+        let lexicon = CString::new(repo_root().join("data").join("lexicon").to_str().need("utf8 path")).need("cstring");
+        for layout in [2u32, 3] {
+            let mut raw: *mut ShanjieEngine = ptr::null_mut();
+            // SAFETY: `lexicon` points to `data/lexicon`; `raw` is owned by `RawEngine`.
+            let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), layout, &mut raw) };
+            check(rc == 0 && !raw.is_null(), "Flypy/Pinyin engine initializes");
+            let eng = RawEngine(raw);
+            let e = eng.0;
+            // SAFETY: exclusive access to `e` in this test.
+            let ok = unsafe {
+                apply_windows_punctuation_raw(e) && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+            };
+            check(ok, "apply_windows_punctuation_raw succeeds on Flypy/Pinyin");
+
+            let open_and_pick = |e, seq: &str, target: &str| {
+                // SAFETY: live engine owned by this test.
+                check(unsafe { reset(e) }, "reset succeeds");
+                let mut last = None;
+                for k in parse_keys(seq) {
+                    last = Some(send_key(e, k));
+                }
+                let out = last.need("non-empty key sequence");
+                check(out.candidate_selected == 0 && !out.candidates.is_empty(), "backtick leader opens punctuation window");
+                let pos = out.candidates.iter().position(|c| c == target).need("target present in WINDOWS_PUNCT_TABLE row");
+                let digit = char::from_digit((pos + 1) as u32, 10).need("target within page 1");
+                let committed = send_key(e, chr(digit));
+                check(committed.handled && committed.commit == target && committed.preedit.is_empty(), "digit picks target cleanly");
+            };
+
+            // Key scheme 1: backtick leader + WINDOWS_PUNCT_TABLE.
+            // SAFETY: exclusive access to `e`.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o)) }, "scheme 1 succeeds");
+            for (seq, target) in [
+                ("` .", "\u{2026}\u{2026}"),
+                ("` '", "\u{2014}\u{2014}"),
+                ("` S+`", "\u{2014}\u{2014}"),
+                ("` [", "「"),
+                ("` [", "『"),
+                ("` [", "【"),
+                ("` [", "《"),
+            ] {
+                open_and_pick(e, seq, target);
+            }
+
+            // Key scheme 0: backtick leader + WINDOWS_PUNCT_TABLE.
+            // SAFETY: exclusive access to `e`.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o)) }, "scheme 0 succeeds");
+            for (seq, target) in [
+                ("` .", "\u{2026}\u{2026}"),
+                ("` \\", "\u{2014}\u{2014}"),
+                ("` [", "「"),
+                ("` [", "『"),
+                ("` [", "【"),
+                ("` [", "《"),
+            ] {
+                open_and_pick(e, seq, target);
+            }
+        }
     }
 }
