@@ -2536,8 +2536,8 @@ jobs:
       LINUX_VERSION: ${{ needs.build-linux.outputs.version }}
       LINUX_DATA_VERSION: ${{ needs.build-linux.outputs.data-version }}
       UNSIGNED_SUMS_SHA256: ${{ needs.build-linux.outputs.unsigned-sums-sha256 }}
-      # Fail-closed placeholder until Slice 2 commits packaging/linux/bopomola-archive-keyring.asc and its 40-hex primary FPR.
-      EXPECTED_LINUX_GPG_PRIMARY_FPR: REPLACE_WITH_PRODUCTION_PRIMARY_FPR_IN_SLICE_2
+      # Pinned 40-hex primary [C] Ed25519 fingerprint matching packaging/linux/bopomola-archive-keyring.asc.
+      EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
     outputs:
       version: ${{ steps.s0.outputs.version }}
       data-version: ${{ steps.s0.outputs.data-version }}
@@ -2578,7 +2578,7 @@ jobs:
           set -euo pipefail
           K="packaging/linux/bopomola-archive-keyring.asc"
           [ -f "$K" ] && [ ! -L "$K" ] \
-            || { echo "error: $K is missing or not a regular file (fail-closed until Slice 2 commits production keyring)" >&2; exit 1; }
+            || { echo "error: $K is missing or not a regular file" >&2; exit 1; }
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"
 
       - name: "Step S0d: Install repo signing and packaging tools"
@@ -2713,7 +2713,7 @@ jobs:
       LINUX_DATA_VERSION: ${{ needs.sign-linux.outputs.data-version }}
       REPO_SUMS_SHA256: ${{ needs.sign-linux.outputs.repo-sums-sha256 }}
       RELEASE_ASSETS_SUMS_SHA256: ${{ needs.sign-linux.outputs.release-assets-sums-sha256 }}
-      EXPECTED_LINUX_GPG_PRIMARY_FPR: REPLACE_WITH_PRODUCTION_PRIMARY_FPR_IN_SLICE_2
+      EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -2766,7 +2766,7 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       LINUX_VERSION: ${{ needs.sign-linux.outputs.version }}
       REPO_SUMS_SHA256: ${{ needs.sign-linux.outputs.repo-sums-sha256 }}
-      EXPECTED_LINUX_GPG_PRIMARY_FPR: REPLACE_WITH_PRODUCTION_PRIMARY_FPR_IN_SLICE_2
+      EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
     steps:
       - name: Require release tag and version parity
         run: |
