@@ -255,13 +255,15 @@ impl RerankJob {
     /// The small model's not-transposed products go to the job's row-split pool when it has one (docs/spec/semantic-rerank.md §2.4): the same
     /// bits as on one thread.
     pub fn run(&self) -> RerankResult {
-        // docs/spec/prediction.md §3.3 step 8: no longer pending once it has run, on every way out (a panic included).
+        // docs/spec/prediction.md §3.3 step 8: no longer pending once it has run, on every way out (a panic included). A job may run again
+        // (`shanjie_rerank_run`); every run counts itself while it runs, so the first run's release does not let the row take the model.
         struct Ran<'a>(&'a crate::tinylm::RerankPending);
         impl Drop for Ran<'_> {
             fn drop(&mut self) {
                 self.0.release();
             }
         }
+        let _active = crate::tinylm::RerankPending::new(&self.model);
         let _ran = Ran(&self.pending);
         crate::tinylm::rowpool::scope(self.pool, || self.run_scoped())
     }
@@ -508,6 +510,7 @@ struct PQuery {
     /// The text the start's span shows now: an item that spells it is no prediction (docs/spec/prediction.md §3.3 step 1). Empty for a cut.
     shown: String,
     /// The left context and the display before the start: what the small model reads in front of an item (docs/spec/prediction.md §3.3 step 8).
+    /// Empty when the plan cannot order the row with the model (the same condition as `need_weights` in `plan_pred`).
     before: String,
     /// Whether a record of the learner can match this start (`PREDICT_SCAN` instead of `PREDICT_MAX`); decides whether items are weighed.
     gate: bool,
@@ -6625,7 +6628,7 @@ impl Engine {
                 Some(word) => PCall::English(word, v),
                 None => PCall::General(v),
             };
-            let before = format!("{model_left}{before}");
+            let before = if need_weights { format!("{model_left}{before}") } else { String::new() };
             Some(PQuery { group, start: s, key, shown, before, gate, weights, call, units, mode, limit, max_chars })
         };
         // Path starts are strictly increasing (every token is at least one position wide), so no start repeats.
@@ -6656,7 +6659,7 @@ impl Engine {
                         // An abbreviation's cuts (up to `ABBR_MAX_CUTS`) never copy weights: the job scores their items as offered.
                         let (gate, weights) = self.pred_gate(learned, &key, &units, mode_c, today, false);
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
-                        let before = format!("{model_left}{before}");
+                        let before = if need_weights { format!("{model_left}{before}") } else { String::new() };
                         qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, weights, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
                     }
                 }
