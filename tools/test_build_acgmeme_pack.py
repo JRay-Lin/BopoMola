@@ -62,6 +62,13 @@ class AcgmemePackBuilderTests(unittest.TestCase):
                     f.write(f"測試{ch}台詞\t作品\t2025\t來源\t收錄人\t\n")
                 with self.assertRaises(SystemExit, msg=f"failed to reject U+{ord(ch):04X}"):
                     bam.read_list(lst)
+        # Comment-line bidi/control character also rejected (Trojan Source defense-in-depth)
+        with tempfile.TemporaryDirectory() as d:
+            lst = os.path.join(d, "comment_bidi.tsv")
+            with open(lst, "w", encoding="utf-8") as f:
+                f.write("# 註解含\u202e雙向控制\n測試台詞\t作品\t2025\t來源\t收錄人\t\n")
+            with self.assertRaises(SystemExit):
+                bam.read_list(lst)
         # CR line ending also rejected
         with tempfile.TemporaryDirectory() as d:
             lst = os.path.join(d, "cr.tsv")
@@ -146,12 +153,19 @@ class AcgmemePackBuilderTests(unittest.TestCase):
         man_path = os.path.join(ROOT, "data", "packs", bam.MANIFEST_FILE)
         self.assertTrue(os.path.isfile(add_path), f"missing {add_path}")
         self.assertTrue(os.path.isfile(man_path), f"missing {man_path}")
-        with open(add_path, encoding="utf-8", newline="") as f:
-            add_text = f.read()
+        with open(add_path, "rb") as f:
+            add_bytes = f.read()
+        add_text = add_bytes.decode("utf-8")
         with open(man_path, encoding="utf-8") as f:
             man = json.load(f)
-        self.assertEqual(hashlib.sha256(add_text.encode("utf-8")).hexdigest(), man["add_sha256"])
-        self.assertEqual(man["version"], man["add_sha256"][:8])
+        add_sha = hashlib.sha256(add_bytes).hexdigest()
+        self.assertEqual(add_sha, man["add_sha256"])
+        self.assertEqual(man["version"], add_sha[:8])
+        self.assertIn("files", man)
+        self.assertEqual(
+            man["files"][bam.PACK_FILE],
+            {"bytes": len(add_bytes), "lines": man["rows"], "sha256": add_sha},
+        )
         self.assertEqual(bqp.sha256_file(bam.LIST), man["list_sha256"])
         self.assertEqual(bqp.shipped_lm_sha(), man["decode_models_sha256"])
         for fn in bam.OTHER_PACK_FILES:

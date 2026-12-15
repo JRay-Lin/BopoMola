@@ -82,6 +82,7 @@ def read_list(path):
         raise SystemExit(f"{path}: CR (U+000D) is not allowed; use LF line endings")
     lines = raw.split("\n")
     for n, line in enumerate(lines, 1):
+        check_clean_text(line.replace("\t", " "), f"{path}:{n}")
         if line.startswith("#") or not line.strip():
             continue
         fields = line.split("\t")
@@ -89,8 +90,6 @@ def read_list(path):
             raise SystemExit(f"{path}:{n}: bad row (need quote, work, year, source, contributor)")
         if len(fields) > 6:
             raise SystemExit(f"{path}:{n}: too many tab columns ({len(fields)} > 6)")
-        for idx, val in enumerate(fields, 1):
-            check_clean_text(val, f"{path}:{n}:col{idx}")
         flds = [x.strip() for x in fields] + [""] * (6 - len(fields))
         clauses = bqp.split_clauses(flds[0])
         reads = [r.strip() for r in flds[5].split("｜")] if flds[5] else []
@@ -223,7 +222,8 @@ def build(list_path=LIST, packs_dir=PACKS, decode=None, readings=bap.make_readin
     missed = sorted((w, r, prof, off, on) for (w, r), v in firsts.items() for prof, (off, on) in v.items() if on != w)
 
     text = "".join(rows)
-    add_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    add_bytes = text.encode("utf-8")
+    add_sha = hashlib.sha256(add_bytes).hexdigest()
     other_packs_sha = {}
     for fn in OTHER_PACK_FILES:
         p = os.path.join(packs_dir, fn)
@@ -232,6 +232,13 @@ def build(list_path=LIST, packs_dir=PACKS, decode=None, readings=bap.make_readin
     manifest = {
         "version": add_sha[:8],
         "add_sha256": add_sha,
+        "files": {
+            PACK_FILE: {
+                "bytes": len(add_bytes),
+                "lines": len(rows),
+                "sha256": add_sha,
+            },
+        },
         "quotes_listed": len(quotes),
         "quotes_checked": len(checked),
         "quotes_unchecked": len(quotes) - len(checked),
@@ -277,6 +284,13 @@ def report_text(manifest, quotes, checked, skipped, unread, check, dropped, same
     return "".join(out)
 
 
+def write_atomic(path, content):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build the offline acgmeme word pack (bit 256).")
     ap.add_argument("--list", default=LIST)
@@ -289,13 +303,9 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     os.makedirs(a.report, exist_ok=True)
     for name, body in files.items():
-        with open(os.path.join(a.out, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(body)
-    with open(os.path.join(a.out, MANIFEST_FILE), "w", encoding="utf-8", newline="\n") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    with open(os.path.join(a.report, "report.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(report)
+        write_atomic(os.path.join(a.out, name), body)
+    write_atomic(os.path.join(a.out, MANIFEST_FILE), json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(os.path.join(a.report, "report.txt"), report)
     print(f"acgmeme pack {manifest['version']}: {manifest['clauses']} clauses, {manifest['rows']} rows, dropped {manifest['dropped_by_lexicon_rule']}")
 
 

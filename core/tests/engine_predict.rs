@@ -69,11 +69,11 @@ fn shared() -> &'static Shared {
         Shared { lex, lm: Arc::new(lm), capped }
     })
 }
-/// The `PACKS` environment variable (any comma list of `acg`, `quotes`, `it`, `meme`, `beauty`, `medical`, `legal`, `astro`, the pack files' names without `-add.tsv`) as a directory and a mask; `None` when unset.
+/// The `PACKS` environment variable (any comma list of `acg`, `quotes`, `it`, `meme`, `beauty`, `medical`, `legal`, `astro`, `acgmeme`, the pack files' names without `-add.tsv`) as a directory and a mask; `None` when unset.
 fn packs_from_env() -> Option<(PathBuf, u32)> {
     let v = std::env::var("PACKS").ok()?;
     let mask = v.split(',').fold(0, |m, n| {
-        m | PACK_FILES.iter().find(|(_, f)| f.strip_suffix("-add.tsv") == Some(n)).unwrap_or_else(|| panic!("PACKS takes acg, quotes, it, meme, beauty, medical, legal, astro or a comma list of them, not {n:?}")).0
+        m | PACK_FILES.iter().find(|(_, f)| f.strip_suffix("-add.tsv") == Some(n)).unwrap_or_else(|| panic!("PACKS takes acg, quotes, it, meme, beauty, medical, legal, astro, acgmeme or a comma list of them, not {n:?}")).0
     });
     Some((std::env::var("PACKS_DIR").map_or_else(|_| root().join("data/packs"), PathBuf::from), mask))
 }

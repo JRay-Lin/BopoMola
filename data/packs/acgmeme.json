@@ -1,6 +1,13 @@
 {
   "version": "5174dbc3",
   "add_sha256": "5174dbc327bfb64d182c873d65883dd1f167e446c8a4331ff38d83771cc2a587",
+  "files": {
+    "acgmeme-add.tsv": {
+      "bytes": 11891,
+      "lines": 125,
+      "sha256": "5174dbc327bfb64d182c873d65883dd1f167e446c8a4331ff38d83771cc2a587"
+    }
+  },
   "quotes_listed": 96,
   "quotes_checked": 96,
   "quotes_unchecked": 0,
