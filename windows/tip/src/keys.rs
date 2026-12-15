@@ -157,8 +157,8 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
 /// - plain (`modifiers == 0`) character keys:
-///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'` and punctuation (`key_scheme == 0`: `, . ; / \` `[` `]` `` ` `` `'`; `key_scheme == 1`: `, . ; /`)
-///     are eaten while `'0'..='9'`, `'-'`, `'='`, and (in scheme 1) `MS_PLAIN_PUNCT` pass through;
+///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'`, `, . ; /`, and `` ` `` (backtick punctuation leader in both `key_scheme == 0` and `1`),
+///     plus (`key_scheme == 0` only) `[` `]` `\` `'`, are eaten while `'0'..='9'`, `'-'`, `'='`, and (in scheme 1) `MS_PLAIN_PUNCT` pass through;
 ///   - `key_scheme == 0` (Mac, Zhuyin): every mapped key on Standard (`layout == 0`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`, where
 ///     `5` and `6` are neither Zhuyin, tone, nor `PLAIN_PUNCT`, so the core passes them through);
 ///   - `key_scheme == 1` (MS, Zhuyin): passes through `MS_PLAIN_PUNCT` (`[ ] \ ' =`) when not Zhuyin/tone on the layout (ETen keeps `'` `=` as Zhuyin; ETen `5` `6` still pass through); plain `` ` `` enters the rule 2b backtick leader and is eaten on both Zhuyin layouts;
@@ -195,8 +195,8 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
         0 => {
             if flypy_or_pinyin {
                 return ch.is_ascii_lowercase()
-                    || matches!(ch, ',' | '.' | ';' | '/')
-                    || (!ms && matches!(ch, '`' | '[' | ']' | '\\' | '\''));
+                    || matches!(ch, ',' | '.' | ';' | '/' | '`')
+                    || (!ms && matches!(ch, '[' | ']' | '\\' | '\''));
             }
             if eten && (ch == '5' || ch == '6') {
                 return false;

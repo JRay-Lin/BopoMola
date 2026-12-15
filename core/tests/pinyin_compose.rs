@@ -349,14 +349,19 @@ fn mac_and_ms_punctuation_and_composing_precedence() {
     assert!(o.handled && o.commit.is_empty() && o.first as usize == PAGE_SIZE, "scheme 1 composing `=` pages");
     let o = ch(&mut e, '-');
     assert!(o.handled && o.commit.is_empty() && o.first == 0, "scheme 1 composing `-` pages back");
-    // Scheme 1 while composing: `Shift+1` and plain `[` commit via `ms_punct_of` with `handled == true`; plain `` ` `` is eaten (matching `Layout::Flypy`).
+    // Scheme 1 while composing: `Shift+1` and plain `[` commit via `ms_punct_of` with `handled == true`; plain `` ` `` opens the backtick leader.
     let o = e.key(Key::ch('1', MOD_SHIFT)).unwrap();
     assert!(o.handled && o.commit.ends_with('!') && o.preedit.is_empty(), "scheme 1 Shift+1 commits with handled=true: {:?}", o.commit);
     typ(&mut e, "nihao");
-    let o_bt = ch(&mut e, '`');
-    assert!(o_bt.handled && o_bt.commit.is_empty() && o_bt.preedit == "nihao", "scheme 1 plain backtick eaten while composing: {:?}", o_bt.commit);
     let o = ch(&mut e, '[');
     assert!(o.handled && o.commit == "你好[" && o.preedit.is_empty(), "scheme 1 plain `[` commits with handled=true: {:?}", o.commit);
+    typ(&mut e, "nihao");
+    let o_bt = ch(&mut e, '`');
+    assert!(o_bt.handled && o_bt.commit.is_empty() && o_bt.preedit == "nihao`" && o_bt.candidates.is_empty(), "scheme 1 plain backtick opens leader while composing: {:?}", o_bt.preedit);
+    let o_esc = special(&mut e, KeyKind::Esc);
+    assert!(o_esc.handled && o_esc.commit.is_empty() && o_esc.preedit == "nihao" && !o_esc.candidates.is_empty(), "Esc cancels leader and restores composition");
+    let o_esc2 = special(&mut e, KeyKind::Esc);
+    assert!(o_esc2.handled && o_esc2.preedit.is_empty());
 }
 
 #[test]
@@ -839,9 +844,9 @@ fn punct_layout_3_keys_separator_half_punct_and_schemes_in_pinyin() {
         ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "\u{2014}\u{2014}"), ('=', "＋"), ('[', "『"),
         (']', "』"), ('\\', "｜"), (';', "："), ('\'', "\u{FF02}"), (',', "《"), ('.', "》"), ('/', "？"),
     ];
-    const PLAIN_KEYS: [(char, &str); 9] = [
+    const PLAIN_KEYS: [(char, &str); 8] = [
         (',', "，"), ('.', "。"), (';', "；"), ('/', "／"),
-        ('`', "·"), ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
+        ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
     ];
 
     for scheme in [0u32, 2] {
@@ -869,6 +874,20 @@ fn punct_layout_3_keys_separator_half_punct_and_schemes_in_pinyin() {
                 assert!(o.handled && o.commit == format!("{best}{want}") && o.preedit.is_empty(), "scheme {scheme} comp {c}");
             }
         }
+        // Plain '`' opens the punctuation leader when half_punct bit 21 is off, then '`' + '`' commits '·'.
+        let mut e = engine();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_punct_layout(3).unwrap();
+        let lead = ch(&mut e, '`');
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "`");
+        let o = ch(&mut e, '`');
+        assert!(o.handled && o.commit == "·" && o.preedit.is_empty(), "scheme {scheme} empty ` + `");
+
+        let best = typ(&mut e, "nihao").candidates[0].clone();
+        let lead = ch(&mut e, '`');
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "nihao`");
+        let o = ch(&mut e, '`');
+        assert!(o.handled && o.commit == format!("{best}·") && o.preedit.is_empty(), "scheme {scheme} comp ` + `");
         // Plain '-' / '=' pass through on empty and page candidates while composing; Ctrl+\ gives 、.
         let mut e = engine();
         e.set_key_scheme(scheme).unwrap();

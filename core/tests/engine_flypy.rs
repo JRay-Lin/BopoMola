@@ -3333,9 +3333,9 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
         ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "\u{2014}\u{2014}"), ('=', "＋"), ('[', "『"),
         (']', "』"), ('\\', "｜"), (';', "："), ('\'', "\u{FF02}"), (',', "《"), ('.', "》"), ('/', "？"),
     ];
-    const PLAIN_KEYS: [(char, &str); 9] = [
+    const PLAIN_KEYS: [(char, &str); 8] = [
         (',', "，"), ('.', "。"), (';', "；"), ('/', "／"),
-        ('`', "·"), ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
+        ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
     ];
 
     for scheme in [0u32, 2] {
@@ -3361,6 +3361,20 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
             let o = e.key(plain(ch)).unwrap();
             assert!(o.handled && o.commit == format!("你好{want}") && o.preedit.is_empty(), "scheme {scheme} comp {ch}");
         }
+        // Plain '`' opens the punctuation leader when half_punct bit 21 is off, then '`' + '`' commits '·'.
+        let mut e = flypy();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_punct_layout(3).unwrap();
+        let lead = e.key(plain('`')).unwrap();
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "`");
+        let o = e.key(plain('`')).unwrap();
+        assert!(o.handled && o.commit == "·" && o.preedit.is_empty(), "scheme {scheme} empty ` + `");
+
+        typ(&mut e, "nihk");
+        let lead = e.key(plain('`')).unwrap();
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "你好`");
+        let o = e.key(plain('`')).unwrap();
+        assert!(o.handled && o.commit == "你好·" && o.preedit.is_empty(), "scheme {scheme} comp ` + `");
         // Plain '-' / '=' pass through on empty and page candidates while composing; Ctrl+\ gives 、.
         let mut e = flypy();
         e.set_key_scheme(scheme).unwrap();
@@ -3442,5 +3456,7 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
     latched.set_key_scheme(0).unwrap();
     typ(&mut latched, "nihk");
     latched.set_key_scheme(1).unwrap();
+    let lead = latched.key(plain('`')).unwrap();
+    assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "你好`");
     assert_eq!(latched.key(plain('`')).unwrap().commit, "你好·");
 }
