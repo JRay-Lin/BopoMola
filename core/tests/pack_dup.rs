@@ -1,7 +1,7 @@
 //! PACK-DUP (docs/spec/lexicon-and-packs.md §1.1): two enabled packs whose files share a (reading, word) build; the pack read first keeps its
 //! row (`PACK_OOV` first, then `PACK_FILES` order) and the later row is dropped from the pack text before the layer is built.
 
-use core::engine::{load_lexicon_packs_detailed, read_packs_detailed, read_packs_split, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEDICAL, PACK_MEME, PACK_OOV};
+use core::engine::{load_lexicon_packs_detailed, read_packs_detailed, read_packs_split, PACK_ACG, PACK_ACGMEME, PACK_ALL, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEDICAL, PACK_MEME, PACK_OOV};
 use core::{Error, Lexicon};
 use std::path::{Path, PathBuf};
 
@@ -166,14 +166,29 @@ fn one_pack_reads_as_its_file() {
     }
 }
 
-/// §3.1: the shipped packs share no (reading, word), so for every one of the 128 masks the text and the prefix are the plain join's, and the
-/// prefix is what the `PACK_OOV` packs alone read.
+/// §3.1: the first seven shipped packs (`0..128`) share no (reading, word), and `PACK_ACGMEME` shares none with any of the eight earlier packs
+/// (`PACK_ALL & !PACK_ASTRO` checks `acg..legal + acgmeme`; `PACK_ALL & !PACK_ACG` checks `quotes..astro + acgmeme`, since `astro` intentionally
+/// shares three `allow_pin_dup` rows with `acg` per docs/spec/lexicon-and-packs.md §12). All nine packs together (`PACK_ALL`) still build via
+/// PACK-DUP with zero rows dropped from `acgmeme-add.tsv`.
 #[test]
 fn every_mask_of_the_shipped_packs_reads_as_the_plain_join() {
     let dir = root().join("data/packs");
-    for mask in 0..128u32 {
+    let extra = [
+        PACK_ASTRO,
+        PACK_ACGMEME,
+        PACK_ACG | PACK_ACGMEME,
+        PACK_ASTRO | PACK_ACGMEME,
+        PACK_ALL & !PACK_ASTRO,
+        PACK_ALL & !PACK_ACG,
+    ];
+    for mask in (0..128u32).chain(extra) {
         let (text, oov_len) = read_packs_split(&dir, mask).unwrap();
         assert!((text.clone(), oov_len) == plain_join(&dir, mask), "mask {mask}: the deduped text differs from the plain join");
         assert_eq!(&text[..oov_len], read_packs_detailed(&dir, mask & PACK_OOV).unwrap(), "mask {mask}: the prefix");
     }
+    let (all_text, all_oov) = read_packs_split(&dir, PACK_ALL).unwrap();
+    assert_eq!(&all_text[..all_oov], read_packs_detailed(&dir, PACK_OOV).unwrap(), "PACK_ALL: the prefix");
+    let acgmeme_text = std::fs::read_to_string(dir.join("acgmeme-add.tsv")).unwrap();
+    assert!(all_text.ends_with(&acgmeme_text), "PACK_ALL: acgmeme-add.tsv had rows dropped by PACK-DUP");
+    load_lexicon_packs_detailed(&root().join("data/lexicon"), Some((&dir, PACK_ALL))).unwrap();
 }
