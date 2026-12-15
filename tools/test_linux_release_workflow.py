@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 
@@ -23,12 +24,21 @@ LINUX_PKGS_YML_PATH = REPO_ROOT / ".github" / "workflows" / "linux-packages.yml"
 CI_YML_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 DISTROS_JSON_PATH = REPO_ROOT / "packaging" / "linux" / "distros.json"
+KEYRING_ASC_PATH = REPO_ROOT / "packaging" / "linux" / "bopomola-archive-keyring.asc"
 BUILD_SH_PATH = REPO_ROOT / "packaging" / "linux" / "build.sh"
 REPO_BUILD_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-build.sh"
 REPO_VERIFY_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-verify.sh"
 REPO_PUBLISH_R2_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-publish-r2.sh"
+SITE_INSTALL_HTML_PATH = REPO_ROOT / "site" / "install.html"
+README_MD_PATH = REPO_ROOT / "README.md"
+README_EN_MD_PATH = REPO_ROOT / "README.en.md"
+LINUX_SPEC_MD_PATH = REPO_ROOT / "docs" / "spec" / "linux.md"
 
+EXPECTED_PRODUCTION_PRIMARY_FPR = "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
+EXPECTED_PRODUCTION_UID = "BopoMola Package Signing <noreply@bopomola.dev>"
 FULL_SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+FPR_40_HEX_RE = re.compile(r"^[0-9A-F]{40}$")
+REMOTE_GPGKEY_RE = re.compile(r"gpgkey\s*=\s*https?://", re.IGNORECASE)
 
 
 def load_yaml(path: pathlib.Path) -> dict:
@@ -85,6 +95,73 @@ def load_embedded_python(script_path: pathlib.Path) -> types.ModuleType:
     mod.__file__ = str(script_path)
     exec(compile(py_src, str(script_path), "exec"), mod.__dict__)
     return mod
+
+
+def parse_public_keyring_colons(keyring_path: pathlib.Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix="kr-show-") as tmp:
+        gnupg_home = pathlib.Path(tmp) / "gnupg"
+        gnupg_home.mkdir(mode=0o700)
+        env = {"PATH": os.environ["PATH"], "HOME": str(gnupg_home), "GNUPGHOME": str(gnupg_home)}
+        try:
+            proc = subprocess.run(
+                [
+                    "gpg",
+                    "--batch",
+                    "--no-tty",
+                    "--show-keys",
+                    "--with-colons",
+                    "--with-fingerprint",
+                    str(keyring_path),
+                ],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False, capture_output=True)
+
+    pubs: list[dict] = []
+    subs: list[dict] = []
+    uids: list[dict] = []
+    secret_records: list[str] = []
+    current_key: dict | None = None
+
+    for line in proc.stdout.splitlines():
+        fields = line.split(":")
+        rec = fields[0]
+        if rec in ("sec", "ssb"):
+            secret_records.append(line)
+        elif rec == "pub":
+            current_key = {
+                "validity": fields[1],
+                "algo": fields[3],
+                "expiry": fields[6],
+                "caps": fields[11],
+                "fpr": None,
+            }
+            pubs.append(current_key)
+        elif rec == "sub":
+            current_key = {
+                "validity": fields[1],
+                "algo": fields[3],
+                "expiry": fields[6],
+                "caps": fields[11],
+                "fpr": None,
+            }
+            subs.append(current_key)
+        elif rec == "fpr":
+            if current_key is not None and current_key["fpr"] is None:
+                current_key["fpr"] = fields[9]
+        elif rec == "uid":
+            uids.append({"validity": fields[1], "uid": fields[9]})
+
+    return {
+        "pubs": pubs,
+        "subs": subs,
+        "uids": uids,
+        "secret_records": secret_records,
+    }
 
 
 class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
@@ -272,16 +349,27 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         for ustep in sl_upload_steps:
             self.assertEqual((ustep.get("with") or {}).get("retention-days"), 7)
 
-        # 3. verify-linux-repo: NO environment, ZERO secrets, identical EXPECTED_LINUX_GPG_PRIMARY_FPR
+        # 3. verify-linux-repo: NO environment, ZERO secrets, identical pinned EXPECTED_LINUX_GPG_PRIMARY_FPR
         vl = jobs["verify-linux-repo"]
         self.assertEqual(normalize_needs(vl), ["sign-linux"])
         self.assertNotIn("environment", vl)
         self.assertNotIn("secrets.", json.dumps(vl))
         self.assertEqual(vl.get("permissions"), {"contents": "read"})
-        self.assertEqual(
-            (vl.get("env") or {}).get("EXPECTED_LINUX_GPG_PRIMARY_FPR"),
-            (sl.get("env") or {}).get("EXPECTED_LINUX_GPG_PRIMARY_FPR"),
-        )
+        keyring_info = parse_public_keyring_colons(KEYRING_ASC_PATH)
+        self.assertEqual(len(keyring_info["pubs"]), 1)
+        committed_primary_fpr = keyring_info["pubs"][0]["fpr"]
+        self.assertEqual(committed_primary_fpr, EXPECTED_PRODUCTION_PRIMARY_FPR)
+        self.assertRegex(committed_primary_fpr, FPR_40_HEX_RE)
+        for jname in ("sign-linux", "verify-linux-repo", "publish-linux-repo"):
+            pinned_fpr = (jobs[jname].get("env") or {}).get("EXPECTED_LINUX_GPG_PRIMARY_FPR")
+            self.assertEqual(
+                pinned_fpr,
+                committed_primary_fpr,
+                f"release.{jname} must pin EXPECTED_LINUX_GPG_PRIMARY_FPR to committed keyring FPR",
+            )
+            self.assertRegex(str(pinned_fpr), FPR_40_HEX_RE)
+        release_yml_raw = RELEASE_YML_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("REPLACE_WITH_", release_yml_raw, "release.yml must not contain REPLACE_WITH_ placeholders")
         vl_dump = json.dumps(vl)
         self.assertIn("repo-verify.sh", vl_dump)
         self.assertNotIn("--test-keyring", vl_dump)
@@ -938,6 +1026,88 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         ):
             self.assertIn(tok, self.repo_publish_src, f"repo-publish-r2.sh missing {tok!r}")
 
+    # ---- Committed production public keyring cryptographic validation ----
+    def test_committed_linux_archive_keyring(self) -> None:
+        self.assertIsNotNone(shutil.which("gpg"), "gpg must be installed on PATH")
+        self.assertTrue(KEYRING_ASC_PATH.is_file(), f"missing {KEYRING_ASC_PATH}")
+        self.assertFalse(KEYRING_ASC_PATH.is_symlink(), f"{KEYRING_ASC_PATH} must be a regular file")
+
+        raw = KEYRING_ASC_PATH.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "keyring must not have UTF-8 BOM")
+        self.assertNotIn(b"\r", raw, "keyring must be LF-only")
+        self.assertNotIn(b"PRIVATE KEY", raw, "keyring must never contain private key material")
+        self.assertIn(b"-----BEGIN PGP PUBLIC KEY BLOCK-----", raw)
+        self.assertIn(b"-----END PGP PUBLIC KEY BLOCK-----", raw)
+
+        info = parse_public_keyring_colons(KEYRING_ASC_PATH)
+        self.assertEqual(info["secret_records"], [], "committed keyring must have zero sec:/ssb: records")
+
+        self.assertEqual(len(info["pubs"]), 1, "committed keyring must contain exactly 1 primary public key")
+        pub = info["pubs"][0]
+        self.assertEqual(pub["algo"], "22", "primary key must be Ed25519 (OpenPGP algo 22)")
+        self.assertNotIn(pub["validity"], {"e", "r", "d", "i"}, f"primary key invalid/expired/revoked: {pub}")
+        now_ts = int(time.time())
+        if pub["expiry"]:
+            self.assertGreater(int(pub["expiry"]), now_ts, "primary key is expired")
+        self.assertEqual(pub["fpr"], EXPECTED_PRODUCTION_PRIMARY_FPR)
+        pub_own_caps = {ch for ch in pub["caps"] if ch.islower()}
+        self.assertEqual(pub_own_caps, {"c"}, f"primary key must be certify-only ([C]), got caps={pub['caps']!r}")
+
+        valid_uids = [u["uid"] for u in info["uids"] if u["validity"] not in {"e", "r", "d", "i"}]
+        self.assertTrue(
+            any(EXPECTED_PRODUCTION_UID in u for u in valid_uids),
+            f"expected UID containing {EXPECTED_PRODUCTION_UID!r}, got {valid_uids!r}",
+        )
+
+        valid_sign_subs = []
+        for sub in info["subs"]:
+            if sub["validity"] in {"e", "r", "d", "i"}:
+                continue
+            if sub["expiry"] and int(sub["expiry"]) <= now_ts:
+                continue
+            sub_own_caps = {ch for ch in sub["caps"] if ch.islower()}
+            if sub["algo"] == "22" and sub_own_caps == {"s"}:
+                valid_sign_subs.append(sub)
+        self.assertGreaterEqual(
+            len(valid_sign_subs),
+            1,
+            f"keyring must contain at least one valid non-expired Ed25519 sign-only (s) subkey, got {info['subs']!r}",
+        )
+
+    # ---- Docs parity & SEC-02 local-only GPG key enforcement ----
+    def test_linux_install_docs_parity_and_sec02(self) -> None:
+        user_docs = (SITE_INSTALL_HTML_PATH, README_MD_PATH, README_EN_MD_PATH)
+        required_user_tokens = (
+            "https://pkg.bopomola.dev",
+            EXPECTED_PRODUCTION_PRIMARY_FPR,
+            "Signed-By: /usr/share/keyrings/bopomola.asc",
+            "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola",
+            "repo_gpgcheck=1",
+            "gpgcheck=1",
+        )
+        for doc_path in user_docs:
+            text = doc_path.read_text(encoding="utf-8")
+            for tok in required_user_tokens:
+                self.assertIn(tok, text, f"{doc_path.relative_to(REPO_ROOT)} missing required token {tok!r}")
+            self.assertNotIn("gpgkey=https://", text, f"SEC-02 violation in {doc_path.relative_to(REPO_ROOT)}")
+            self.assertNotIn("gpgkey=http://", text, f"SEC-02 violation in {doc_path.relative_to(REPO_ROOT)}")
+            self.assertIsNone(
+                REMOTE_GPGKEY_RE.search(text),
+                f"SEC-02 violation (remote gpgkey) in {doc_path.relative_to(REPO_ROOT)}",
+            )
+
+        spec_text = LINUX_SPEC_MD_PATH.read_text(encoding="utf-8")
+        for tok in (
+            "https://pkg.bopomola.dev",
+            EXPECTED_PRODUCTION_PRIMARY_FPR,
+            "/usr/share/keyrings/bopomola.asc",
+            "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola",
+        ):
+            self.assertIn(tok, spec_text, f"docs/spec/linux.md missing required token {tok!r}")
+        self.assertNotIn("gpgkey=https://", spec_text, "SEC-02 violation in docs/spec/linux.md")
+        self.assertNotIn("gpgkey=http://", spec_text, "SEC-02 violation in docs/spec/linux.md")
+        self.assertIsNone(REMOTE_GPGKEY_RE.search(spec_text), "SEC-02 violation (remote gpgkey) in docs/spec/linux.md")
+
     # ---- Bash syntax, executable bits, LF-only, no UTF-8 BOM ----
     def test_shell_syntax_and_file_hygiene(self) -> None:
         scripts = (BUILD_SH_PATH, REPO_BUILD_SH_PATH, REPO_VERIFY_SH_PATH, REPO_PUBLISH_R2_SH_PATH)
@@ -947,7 +1117,16 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             chk = subprocess.run(["bash", "-n", str(sp)], capture_output=True, text=True)
             self.assertEqual(chk.returncode, 0, f"bash -n failed for {sp.name}: {chk.stderr}")
 
-        for path in (*scripts, RELEASE_YML_PATH, LINUX_PKGS_YML_PATH, CI_YML_PATH, MAKEFILE_PATH, DISTROS_JSON_PATH, pathlib.Path(__file__).resolve()):
+        for path in (
+            *scripts,
+            RELEASE_YML_PATH,
+            LINUX_PKGS_YML_PATH,
+            CI_YML_PATH,
+            MAKEFILE_PATH,
+            DISTROS_JSON_PATH,
+            KEYRING_ASC_PATH,
+            pathlib.Path(__file__).resolve(),
+        ):
             raw = path.read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{path.name} must not have UTF-8 BOM")
             self.assertNotIn(b"\r", raw, f"{path.name} must be LF-only")

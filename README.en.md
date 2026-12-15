@@ -18,6 +18,7 @@
   <a href="https://github.com/Nanako0129/BopoMola/releases/latest"><img src="https://img.shields.io/github/v/release/Nanako0129/BopoMola?style=flat-square&color=B83B28&label=Release" alt="GitHub Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
+  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/Try%20Online-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="Try Online at bopomola.dev/try"></a>
 </p>
@@ -34,7 +35,7 @@
   <a href="#sponsor">Sponsor</a>
 </p>
 
-**BopoMola (善解輸入法)** (formerly `shanjie`) is an open-source Traditional Chinese input method (Standard/Eten Bopomofo, Double Pinyin, and toneless continuous Hanyu Pinyin) for macOS and Windows focused on picking the right homophone on the first pass.
+**BopoMola (善解輸入法)** (formerly `shanjie`) is an open-source Traditional Chinese input method (Standard/Eten Bopomofo, Double Pinyin, and toneless continuous Hanyu Pinyin) for macOS, Windows, and Linux focused on picking the right homophone on the first pass.
 
 On every keystroke, BopoMola decodes the entire sentence locally using text already committed before the cursor. When you pause or commit, a compact on-device language model reranks the top candidates in the background. Other than checking for updates, BopoMola does not connect to the internet.
 
@@ -166,6 +167,63 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**; 
 - **ARM64**: Download `bopomola-<version>-arm64-setup.exe` from the same page and run it. For bulk deployment, use `bopomola-<version>-arm64.msi` with `msiexec /i bopomola-<version>-arm64.msi /qn`. On an ARM64 PC use the `arm64` files: the x64 installer shows a notice on ARM64 and exits.
 - **Using & updating**: Press `Win + Space` to select **善解輸入法 (BopoMola)**. Left-click the taskbar **解 / 英** icon to toggle Chinese/English, right-click for quick switches and settings, or open **善解輸入法設定** from the Start menu. Updating on Windows is manual by running a newer installer; settings and selection memory are preserved. Full Windows guide: [bopomola.dev/install#windows](https://bopomola.dev/install#windows).
 
+### Linux
+
+Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, and **Fedora 44 / 45** (`x86_64` and `arm64`/`aarch64`), with both **IBus** (GNOME) and **fcitx5** (KDE Plasma, etc.) frontends. Official APT and DNF repositories are hosted at [pkg.bopomola.dev](https://pkg.bopomola.dev) and signed with an offline Ed25519 primary key whose fingerprint is `4B8BB98026FF13EF7843713890B6CBC9051F9E24`. Full Linux guide: [bopomola.dev/install#linux](https://bopomola.dev/install#linux).
+
+**Ubuntu / Debian (official APT repository)**:
+
+```sh
+# 1. Download the signing key and verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24
+curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /usr/share/keyrings/bopomola.asc >/dev/null
+sudo chmod 0644 /usr/share/keyrings/bopomola.asc
+gpg --show-keys --with-fingerprint /usr/share/keyrings/bopomola.asc
+
+# 2. Add the deb822 repository source
+cat <<EOF | sudo tee /etc/apt/sources.list.d/bopomola.sources >/dev/null
+Types: deb
+URIs: https://pkg.bopomola.dev/apt
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: main
+By-Hash: force
+Signed-By: /usr/share/keyrings/bopomola.asc
+EOF
+
+# 3. Install (also install bopomola-fcitx5 for fcitx5)
+sudo apt update && sudo apt install bopomola-engine bopomola-settings
+# sudo apt install bopomola-fcitx5
+```
+
+Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall with `sudo apt purge 'bopomola-*'` and remove `/etc/apt/sources.list.d/bopomola.sources`, `/usr/share/keyrings/bopomola.asc`, and user data directories (`~/.config/bopomola`, `~/.local/share/bopomola`, `~/.cache/bopomola`).
+
+**Fedora 44 / 45 (official DNF repository)**:
+
+```sh
+# 1. Download the signing key and verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24
+curl -fsSL https://pkg.bopomola.dev/gpg.asc | sudo tee /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola >/dev/null
+sudo chmod 0644 /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+gpg --show-keys --with-fingerprint /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+
+# 2. Add the repository with local-only key pinning and package + metadata signature checks
+sudo tee /etc/yum.repos.d/bopomola.repo >/dev/null <<'EOF'
+[bopomola]
+name=BopoMola
+baseurl=https://pkg.bopomola.dev/rpm/fedora/$releasever/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+EOF
+
+# 3. Install (also install bopomola-fcitx5 for fcitx5)
+sudo dnf install bopomola-engine bopomola-settings
+# sudo dnf install bopomola-fcitx5
+```
+
+Upgrade with `sudo dnf upgrade`. Uninstall with `sudo dnf remove 'bopomola-*'` and remove `/etc/yum.repos.d/bopomola.repo`, `/etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola`, and user data directories (`~/.config/bopomola`, `~/.local/share/bopomola`, `~/.cache/bopomola`).
+
+**Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages, and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings`.
+
 ---
 
 ## Official Distribution Channels
@@ -173,6 +231,7 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**; 
 Official builds are distributed only through:
 
 - This GitHub repository's [Releases](https://github.com/Nanako0129/BopoMola/releases/latest)
+- Official Linux APT/DNF repository at [pkg.bopomola.dev](https://pkg.bopomola.dev)
 - Homebrew cask `nanako0129/tap/bopomola`
 - [bopomola.dev](https://bopomola.dev)
 
