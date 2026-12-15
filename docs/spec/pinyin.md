@@ -37,8 +37,8 @@
 | 按鍵 | 結果 |
 |---|---|
 | a–z（無修飾鍵） | 開始組字 |
-| `key_scheme == 0`／`2`（Mac／新酷音）標點鍵 | 沿用 `flypy_punct`：單按 `, . ; /` 出全形（`，。；／`）；`` ` [ ] \ ' `` 與 `Shift+符號` 先看 `half_punct_of`（命中半形遮罩則優先輸出單一 ASCII，例如半形遮罩 bit 6 開啟時 `Shift+6` 出 `^` 而非 `……`），未命中再依 `punct_layout` 輸出（`punct_layout = 3` 時全 21 個 `Shift+符號` 與 5 個單按非注音符號皆送出拼音／雙拼標點，含 `……` U+2026×2、`——` U+2014×2、`＂` U+FF02、`《`／`》`、`、`）；`Ctrl+\`、`Option`／`Option+Shift` 規則 1o 立即送出；單按 `=` 一律直通（與半形設定位元 22 反灰一致） |
-| `key_scheme == 1`（微軟）標點鍵 | 單按 `, . ; /` 出全形；`Ctrl+符號`（`MS_CTRL_PUNCT`）與 `Ctrl+Shift+符號`（`MS_CTRL_SHIFT_PUNCT`）立即送出全形（`set_ctrl_punct` 開著時 `key_scheme == 0`／`2` 也一樣，`docs/spec/keys-and-composition.md` §4.1.1）；`Shift+符號` 與單按 `` ` [ ] \ ' = `` 直通 |
+| `key_scheme == 0`／`2`（Mac／新酷音）標點鍵 | 沿用 `flypy_punct` 與反引號前導方案 B：單按 `` ` `` 於 `half_punct` 位元 `21` **關閉**時開啟 `PunctPopup::Leader`（見 §3.2 後「反引號前導與標點候選（`PunctPopup`）」；位元 `21` 開啟時維持立即送出半形 `` ` ``）；其餘標點單按 `, . ; /` 出全形（`，。；／`），`[ ] \ '` 與 `Shift+符號` 先看 `half_punct_of`（命中半形遮罩則優先輸出單一 ASCII），未命中再依 `punct_layout` 輸出（`punct_layout = 3` 時全 21 個 `Shift+符號` 與 5 個單按非注音符號皆送出拼音／雙拼標點，含 `……` U+2026×2、`——` U+2014×2、`＂` U+FF02、`《`／`》`、`、`）；`Ctrl+\`、`Option`／`Option+Shift` 規則 1o 立即送出；單按 `=` 一律直通（與半形設定位元 22 反灰一致） |
+| `key_scheme == 1`（微軟）標點鍵 | 單按 `` ` ``（`modifiers == 0`）開啟 `PunctPopup::Leader`（接 42 鍵 `ms_backtick_of` 開標點候選或送出；詳見下節）；單按 `, . ; /` 出全形；`Ctrl+符號`（`MS_CTRL_PUNCT`）與 `Ctrl+Shift+符號`（`MS_CTRL_SHIFT_PUNCT`）立即送出全形（`set_ctrl_punct` 開著時 `key_scheme == 0`／`2` 也一樣，`docs/spec/keys-and-composition.md` §4.1.1）；`Shift+符號` 與單按 `[ ] \ ' =` 直通 |
 | 其他鍵（數字、空白、Enter、Backspace、方向鍵、Shift+字母、不支援修飾鍵等）與 ASCII 狀態 | 直通（`handled` 0） |
 
 ### 3.2 組字中
@@ -56,9 +56,15 @@
 | Option+Backspace（按鍵習慣 0，候選窗未鎖存習慣 1） | 字母段有未解碼的尾端時先刪尾端，其餘情況依首選解碼的最後一個詞刪除對應字母。沒有解碼結果時移除最後一段未轉換字母。沒有字母時刪最後一個已選詞並修剪待學段落。刪空時結束組字，不送出 |
 | Esc | 丟掉整個組字，不送出 |
 | ←／↑、→／↓（無修飾鍵） | 反白往前／往後一個（可跨頁） |
-| 其餘標點鍵 | `key_scheme == 0`／`2` 走 `flypy_punct`（含 `punct_layout = 3` 與 `half_punct_of`；規則 1o 吃掉；`set_ctrl_punct` 開著時 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT` 照 `key_scheme == 1`）；`key_scheme == 1` 走 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT`、`, . ; /` 與 `ms_punct_of`（使 `Shift+符號` 與單按 `[ ] \` 以 `handled` 1 送出「已選字＋第一句＋標點」，單按 `` ` `` 吃掉，與 `Layout::Flypy` 及 Windows IMM32 `may_eat` 一致） |
+| 其餘標點鍵 | 單按 `` ` ``（`modifiers == 0`、非 ASCII 狀態）於 `key_scheme == 1` 或（`key_scheme == 0`／`2` 且 `half_punct` 位元 `21` 關閉）下開啟 `PunctPopup::Leader`（不清空進行中已選字／字母／中文候選，詳見下節）；`key_scheme == 0`／`2` 其餘鍵走 `flypy_punct`（含 `punct_layout = 3` 與 `half_punct_of`；規則 1o 吃掉；`set_ctrl_punct` 開著時 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT` 照 `key_scheme == 1`）；`key_scheme == 1` 其餘鍵走 `MS_CTRL_PUNCT`／`MS_CTRL_SHIFT_PUNCT`、`, . ; /` 與 `ms_punct_of`（使 `Shift+符號` 與單按 `[ ] \` 以 `handled` 1 送出「已選字＋第一句＋標點」，與 `Layout::Flypy` 及 Windows IMM32 `may_eat` 一致） |
 | ASCII 狀態下的可印字元（`0x21..=0x7E`，無修飾鍵） | 送出已選字＋原始字母，再直通（`handled` 0） |
 | 其他不支援修飾鍵（Command／Control／Option／Caps Lock） | 直通，組字不變 |
+
+### 3.3 反引號前導與標點候選（`PunctPopup`）
+
+- 透過 `Layout::Flypy` 與共用的 `PunctPopup` 狀態機（`docs/spec/keys-and-composition.md` §2.3、§8.3），雙拼與漢語拼音共用同一套方案 B（Scheme B）流程：`dispatch_pinyin` 先檢查 `self.punct_popup.is_some()` 並轉交 `dispatch_punct_popup`（早於 `with_pinyin` `mem::take`），維持進行中的 `picked`、`letters`、`cands` 與 `sel` 原封不動。
+- **顯示與輸出**：`pinyin_view` 於 `preedit` 尾端附加 `` ` ``（`Leader`）或 `mark`（`Window`），並將 `active_span_utf16_*` 指向該尾碼；`Window` 時從 `cands_view(cands)` 輸出候選清單、選取索引、欄數（支援橫／直排展開）、首項與總數，並在 `apply_rerank` 中禁止於 `PunctPopup` 開啟期間改寫詞窗。
+- **選取、取消與重設**：習慣 0/2 下按 `Ctrl+\` 於 `Leader` 與 `Window` 皆立即清除彈窗並送出 `pinyin_best_text + "、"`；其餘後續鍵依鎖存之 `ms` 查 `ms_backtick_of`（習慣 1，42 鍵）或 `flypy_punct_with_origin`（習慣 0/2），再依 `punct_candidates_for`（含 `DEFAULT_PUNCT`、`MS_DEFAULT_PUNCT`、`CHEWING_DOWN_ROWS`、`half_punct_full` 與 `set_punctuation`）決定清單長度 `> 1` 開 `PunctPopup::Window` 或 `<= 1` 直接以 `pinyin_best_text + mark`（學習＋送出）結束；`Leader` 下按 `Enter`／`Shift+Enter` 同樣送出 `pinyin_best_text + "`"`（與漢語拼音其餘標點送出前綴一致，不同於 `reset(Commit)` 依 `preedit` 原樣送出之 `raw + "`"`）；`Window` 內 `1`–`9`（含 `KEYPAD`）／`Space`／`Enter`／`Shift+Enter`（`!ms`）／`pick` 送出、`Esc`／`Backspace`／`Option+Backspace`（習慣 0）／`Shift+Enter`（`ms`）關窗還原原拼音組字與候選、其餘未處理的無修飾與 `Shift` 鍵（含字母、`0` 與其他標點）在各按鍵習慣下皆吃掉不動；`reset(Commit)` 送出原始 `raw + 尾碼`、`reset(CommitFinished)` 捨棄尾碼並按既有邏輯修剪未完成拼音、`reset(Discard)` 全清；`set_ascii(true)` 只清 `punct_popup` 而保留進行中拼音組字；任何 `set_key_scheme` 切換皆清除 `PunctPopup::Leader`，而保留已鎖存 `ms` 之 `PunctPopup::Window`。
 
 ## 4. 輸出、生命週期與非同步語意重排
 
@@ -66,9 +72,9 @@
 - **未載入語言模型（純詞庫）**：`pattern_index()` 回傳 `None`，原始字母照常組字（無候選），`Space` 吃掉、`Enter` 送出原始字母。
 - **非同步語意重排（`rerank_take`／`rerank_apply`）**：
   - `pinyin_refresh` 先呼叫 `invalidate()` 並清空 `self.path`，只跑純 n-gram 解碼（按鍵路徑不阻塞於 TinyLM），保存前 `<= TOPK`（8）條不重複整句於 `PinyinState::rerank_pool`、設定 `self.path`；當 `jobs_on()` 成立、`rerank_pool.len() >= 2` 且未被 `learn_guard` 攔下（攔下時遞增 `guard_skips`）時，建立標準單段 `RerankJob`（前文由 `base + picked` 依 `model.left_len()`／`context_key` 計算）。
-  - `apply_rerank` 在 `Layout::Pinyin` 下於 `sel == 0 && has_cands()`（頁首第 0 項）放行，檢查 `generation` 與 `holds` 後將中選句（包含索引 `4..8`）旋轉至 `rerank_pool[0]`，保留其 `SentenceData` 供後續選字記憶比對，並重建去重後的候選清單 `cands`。
+  - `apply_rerank` 在 `Layout::Pinyin` 下於 `punct_popup.is_none() && sel == 0 && has_cands()`（未開反引號前導／標點窗且於頁首第 0 項）放行，檢查 `generation` 與 `holds` 後將中選句（包含索引 `4..8`）旋轉至 `rerank_pool[0]`，保留其 `SentenceData` 供後續選字記憶比對，並重建去重後的候選清單 `cands`。
 - **設定與生命週期保護**：
-  - `Engine::composition_empty()` 包含 `self.pinyin.is_empty()`，確保連續按鍵期間保留 `left` 與 `paused`。
+  - `Engine::composition_empty()` 包含 `self.pinyin.is_empty()` 與 `self.punct_popup.is_none()`，確保前導／標點候選期間保留 `left` 與 `paused`。
   - `Engine::plan_pred()` 對 `Layout::Pinyin` 直接提早返回（`take_pred_job()` 一律為 `None`），避免組字中開啟預測或長度上限時切片越界。
   - `Engine::refresh()` 轉發至 `pinyin_refresh_current()`，確保組字中切換 `set_rerank`、`set_rerank_level`、`set_demote`、`set_profile` 等設定立即重算並重建／撤銷重排工作。
   - `Engine::page(delta)` 保留 `delta != -1 && delta != 1` 驗證（C ABI 回 2）。

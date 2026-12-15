@@ -264,9 +264,12 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   into the composition in S2, eaten with window kept open in S3); plain backtick (`` ` ``, modifiers 0, outside ASCII mode) follows rule 2b
 //   and opens a leader showing underlined `` ` `` at the cursor (dropping an unfinished syllable in S1 including `drun_is_s1()`, eaten no-op in S3),
 //   where any of the 42 measured follow-up keys (11 plain symbols `` ` - = [ ] \ ; ' , . / `` -> `‵－＝［］＼；、，。／`, 10 plain digits `0..9` -> `０..９`,
-//   and 21 Shift+<symbol/digit> -> `～！＠＃＄％︿＆＊（）＿＋｛｝｜：＂＜＞？`) inserts the full-width unit into the composition, `Enter`/`Shift+Enter`
-//   commits the composition including literal `` ` ``, `Esc`/`Backspace` cancels only the leader, rule 1m drops the leader and inserts its mark, and other
-//   non-modifier keys (Space/Tab/arrows/letters) are eaten no-op; Space and the tone keys in S2 type a space or tone mark unit (with an unfinished
+//   and 21 Shift+<symbol/digit> -> `～！＠＃＄％︿＆＊（）＿＋｛｝｜：＂＜＞？`) inserts the full-width unit into the composition (under Flypy/Pinyin, `layout` 2/3,
+//   entering the leader first settles any open Flypy English run into a confirmed token, plain `` ` `` also opens the backtick leader in schemes 0/2 when half_punct bit 21 is off,
+//   Ctrl+\ in schemes 0/2 commits prefix + `、` directly from both Leader and Window, and any other follow-up key whose active punctuation candidate list has > 1 entries
+//   opens a temporary PunctPopup window appended to `preedit` before committing `prefix + chosen`, while <= 1 entries commits immediately; regular punctuation keys still
+//   commit immediately), `Enter`/`Shift+Enter` commits the composition including literal `` ` `` (for Pinyin, best decoded Chinese + `` ` ``, matching Pinyin punctuation commits, while `reset(Commit)` commits raw preedit + suffix), `Esc`/`Backspace` (and Option+Backspace in scheme 0) cancels only the
+//   leader/popup, rule 1m drops the leader/popup and inserts/commits its mark, and other unhandled non-modifier/Shift keys (Space/Tab/arrows/letters/`0`/other punctuation) are eaten no-op in both Leader and PunctPopup::Window across all schemes; Space and the tone keys in S2 type a space or tone mark unit (with an unfinished
 //   syllable they complete it, rule 10); Tab does nothing; rule 1m maps the 6 measured `Ctrl+<symbol>` keys (`Ctrl+,` `，`, `Ctrl+.` `。`, `Ctrl+;` `；`,
 //   `Ctrl+'` `、`, `Ctrl+[` `【`, `Ctrl+]` `】`) and 5 measured `Ctrl+Shift+<symbol>` keys (`Ctrl+Shift+1` `！`, `Ctrl+Shift+/` `？`, `Ctrl+Shift+;` `：`,
 //   `Ctrl+Shift+[` `｛`, `Ctrl+Shift+]` `｝`) to full-width marks in the composition, while `Ctrl+\` and all other `Ctrl`/`Ctrl+Shift` keys pass through (rule 1);
@@ -294,7 +297,7 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   current setting. So a window that is already open keeps its scheme for every key, also for the keys it closes under and lets go on (Ctrl+, Ctrl+.
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
-//   2 (docs/spec/keys-and-composition.md §4.1.2) is scheme 0 with libchewing's habits added, for the Linux shells; switching to 0 or 2 drops the scheme 1 leader and tone hold. Everything under
+//   2 (docs/spec/keys-and-composition.md §4.1.2) is scheme 0 with libchewing's habits added, for the Linux shells; switching to 0 or 2 drops the scheme 1 backtick_leader and pend_tone, any key_scheme change drops an active Flypy/Pinyin PunctPopup::Leader, and any open PunctPopup::Window remains latched to its opening scheme. Everything under
 //   scheme 2 that differs from 0: (a) with no unfinished syllable and no window open, the plain backtick (`` ` ``), Control+0 and Control+1 (outside the ASCII state) open the symbol menu, a
 //   window of candidates of its own: the first level is the entries of the file `chewing-symbols.dat` in the data folder (libchewing-data's symbols.dat: 22 entries, each a symbol or a category), choosing a
 //   category (digit, Enter, mouse pick) opens its symbols as the second level, choosing a symbol inserts it at the cursor as a punctuation unit (reading starts with the punctuation prefix, so it is
@@ -303,7 +306,7 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   (b) Shift+Space toggles the full-width state (`set_full_width`, `full_width`) when nothing is unfinished and no run, row or digit run is open, also in the ASCII state; with a window open it is eaten; with an
 //   unfinished syllable it is the Space that closes it. With the state on: Space on an empty composition sends U+3000; Shift+letter is the full-width capital (sent at once, or a unit of the composition); in the
 //   ASCII state every printable character (and Space) settles the open run and goes in as a full-width unit. (c) With `set_punct_layout(2)` the punctuation keys are libchewing's (docs/spec/keys-and-composition.md §8.1)
-//   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The Flypy and Pinyin layouts keep scheme 0's rules apart from layout 2 and 3's keys.
+//   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The Flypy and Pinyin layouts keep scheme 0's rules apart from layout 2 and 3's keys (plus `CHEWING_DOWN_ROWS` in the `PunctPopup` backtick leader under layout 2 when no custom table is installed).
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // full-width (docs/spec/keys-and-composition.md §4.1.2): set_full_width 0 or 1 (2 otherwise, state unchanged), default 0, like set_candidate_vertical in its codes and its snapshot (handled 1, commit "";
 //   nothing shown changes); 1 when engine or out is NULL. The state changes keys only under key scheme 2 (above); it survives reset and commit like set_ascii. The shell, which keeps the state per owner,
@@ -329,7 +332,7 @@ int32_t shanjie_engine_page(ShanjieEngine *engine, int32_t delta, ShanjieOutput 
 //   (ETen's ' stays a Zhuyin key). Rules 1 and 1o, the ASCII state, an open English or digit run and the punctuation candidates are untouched.
 //   2 is libchewing's, read only under key_scheme 2 (under 0 and 1 it is 0): Shift + the 21 symbol keys give U+FF5E, U+FF01, U+FF20, U+FF03, U+FF04, U+FF05, U+FE3F, U+FF06, U+FF0A, U+FF08, U+FF09, U+2014 (for -), U+FF0B,
 //   U+300E, U+300F, U+FF5C, U+FF1A, U+FF1B (for '), U+FF0C, U+3002, U+FF1F (for ` 1 2 3 4 5 6 7 8 9 0 - = [ ] \ ; ' , . /), and the plain keys = [ ] \ ' give U+FF1D, U+300C, U+300D, U+FF3C, U+3001 (the plain backtick opens the symbol menu).
-//   Down on a mark opens the list of libchewing's 55-row table (the first row whose marks include it), the typed mark first; a mark it has no row for, or a table installed with set_punctuation, lists as under 0.
+//   Down on a mark (and follow-up keys in Flypy/Pinyin backtick leader under layout 2) opens the list of libchewing's 55-row table (the first row whose marks include it), the typed mark first; a mark it has no row for, or a table installed with set_punctuation, lists as under 0.
 //   3 is Pinyin/Shuangpin's, active only under layout 2 (Flypy/Shuangpin) or 3 (Pinyin) with key_scheme != 1 (on Zhuyin layouts it falls back to 0 under key_scheme 0 and to 2 under key_scheme 2):
 //   Shift+,/. give 《/》 (U+300A/U+300B), Shift+6 gives …… (U+2026 x 2), Shift+- gives —— (U+2014 x 2), Shift+' gives ＂ (U+FF02), plain ' and \ both give 、 (U+3001; Pinyin composing ' stays syllable separator),
 //   and Shift+2..5/7/8 give ＠＃＄％＆＊; partial half-width punctuation (`set_half_punct`) still outputs a single ASCII character when a bit is set.
@@ -344,8 +347,8 @@ int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, 
 //   bits 21..26 (unshifted keycap, only where not a Zhuyin or tone key of the layout): 21 `, 22 = (ETen stays ㄦ), 23 [, 24 ], 25 \, 26 ' (ETen stays ㄘ)
 //   Return codes and snapshot as shanjie_engine_set_punct_layout: 0 on success (handled 1, commit "", display unchanged;
 //   the next key reads it), 1 when engine or out is NULL, 2 when any bit outside SHANJIE_HALF_PUNCT_ALL_MASK is set
-//   (state unchanged, *out NULL), 4 internal error. Applies under key_scheme 0 (Mac); under key_scheme 1 (MS), rule 2m handles all 27 symbol keys as half-width ASCII directly. Rules 1 and 1o and the ASCII state are untouched; Down on a unit
-//   inserted by this mask under key_scheme 0 offers its half-width and full-width alternatives.
+//   (state unchanged, *out NULL), 4 internal error. Applies under key_scheme 0/2 (Mac/Chewing); under key_scheme 1 (MS), rule 2m handles all 27 symbol keys as half-width ASCII directly. Rules 1 and 1o and the ASCII state are untouched; Down on a unit
+//   inserted by this mask under key_scheme 0/2 (and follow-up keys in the Flypy/Pinyin backtick leader when bit 21 is off) offers its half-width and full-width alternatives.
 int32_t shanjie_engine_set_half_punct(ShanjieEngine *engine, uint32_t mask, ShanjieOutput **out); // 27-bit mask; returns a snapshot
 // V3 (docs/spec/prediction.md §6): set_abbreviation 0 or 1 (2 otherwise, state unchanged), default 0, like
 //   set_prediction in its codes and its snapshot (handled 1, commit "" unless turning it on ends an English run, below); 1 when engine or out is NULL. With 1 (and the
