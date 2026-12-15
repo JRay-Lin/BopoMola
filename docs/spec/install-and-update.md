@@ -524,7 +524,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 
 - 觸發：推 `v*` tag（完整發佈），或在 main 上 `workflow_dispatch`（乾跑，§7.5）。其他 ref 在 gate、sign、publish 都被拒絕。
 - 資產：`bopomola-<版本>-macos.zip` 與 `.sha256`（輸入法）；`bopomola-<版本>-macos-installer.zip` 與 `.sha256`（安裝程式）；main 上的 `appcast.xml`；main 上的 `windows-update.txt`（Windows 版的更新清單，`docs/spec/windows-tip.md` §7「清單的發佈端」）；tap 裡的 cask。
-- job 順序：`gate`（要求這個 tag 的 `docs/releases/<tag>.md` 存在且非空；要求這個 commit 在 main 上的 `ci.yml` push run 是 `success`，`scripts/check-ci-gate.sh`）→ `build`（無 secret，唯讀 token）→ `sign`（進 `release` Environment）→ `publish`（只有 tag）；Windows 那條是 `build-windows` → `sign-windows-feed`（進 `release` Environment，只引用 `SPARKLE_PRIVATE_KEY`）→ `verify-windows-feed`（沒有 secret），兩條都接到 `publish`。
+- job 順序：`gate`（要求這個 tag 的 `docs/releases/<tag>.md` 存在且非空；要求這個 commit 在 main 上的 `ci.yml` push run 是 `success`，`scripts/check-ci-gate.sh`）→ `build`（無 secret，唯讀 token）→ `sign`（進 `release` Environment）→ `publish`（只有 tag）；Windows 那條是 `build-jsign`（無 secret、`permissions: {}`）與 `build-windows`（無 secret、`windows-unsigned-staging`）→ `sign-windows`（進 `release` Environment，序列簽章並產出 `windows-release` 與 `sums-sha256`）→ `sign-windows-feed`（進 `release` Environment，只引用 `SPARKLE_PRIVATE_KEY`）→ `verify-windows-feed`（沒有 secret），兩條都接到 `publish`。
 - `build`：以 `SHANJIE_RELEASE_BUILD=1`、`BUNDLE_ID=com.nyanako.inputmethod.shanjie` 呼叫 `build-app.sh`（ad-hoc，沒有 runtime）；再用 `build-installer.sh` 組出**未簽章的安裝程式骨架**（除了輸入法 zip 都在），好讓 `sign` 不跑任何 repo 的程式；兩者用 tar 上傳（tar 保留模式與符號連結，`upload-artifact` 不保留）。
 - `check-ci-gate.sh`：對這個 commit 的 `ci.yml` push run（`head_sha`、`main`、`push`）輪詢到 `completed`；run 還不存在最多寬限 `CI_GATE_GRACE`（預設 300 秒，tag 可能比 CI 先到）；進行中最多等 `CI_GATE_TIMEOUT`（預設 6600 秒＝110 分：覆蓋 `ci.yml` 最長的路徑 `changes` 5 分接 `windows-msi` 90 分共 95 分，並保留 15 分排隊緩衝；gate job 上限 120 分）；API 連續三次讀不到就失敗；失敗訊息附復原方法。**只改 `appcast.xml` 的 commit**（對唯一的父 commit 只改了 `appcast.xml`；它是 publish 工作以 `GITHUB_TOKEN` 寫到 main 的 feed，這種 push 不會觸發 `ci.yml`）往回跳過，最多 20 個，用第一個別的 commit 的 CI 結果——`appcast.xml` 是沒有任何建置或測試讀的資料。`CI_GATE_GH` 可替換 `gh`（`scripts/test-check-ci-gate.sh` 用替身測）。
 
@@ -562,7 +562,7 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 
 ### 7.5 乾跑
 
-只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 macOS 的 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。Windows 那條也跑：`build-windows` 的 `0.0.0` 安裝檔（x64 與 ARM64，`windows-release`），以及 `sign-windows-feed` 用正式金鑰簽的一份版本為字面值 `0.0.0` 的 `windows-update.txt`（`windows-feed`，保留一天、不寫 main），由 `verify-windows-feed` 用用戶端的程式驗過。`0.0.0` 不會讓任何已安裝的 Windows 版跳出通知（用戶端只認嚴格較新的版本）；最壞是有人拿它重放、讓使用者看到「已是最新」，這個風險接受。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
+只能從 main 觸發（`workflow_dispatch`）：版本寫死 `0.0.0`（關於頁顯示「開發版」）；跑完 gate、build、sign、公證、`verify()`、`verify_sparkle()`、金鑰成對檢查；不簽 macOS 的 feed、不發佈任何東西。簽章、公證後的兩個 zip 以 `actions/upload-artifact` 保留一天（`signed`），給虛擬機與實機驗收 Developer ID 版用。Windows 那條也跑：`build-jsign` 與 `build-windows` 交給 `sign-windows` 產出已簽章的 `0.0.0` 安裝檔（x64 與 ARM64，`windows-release`），以及 `sign-windows-feed` 用正式金鑰簽的一份版本為字面值 `0.0.0` 的 `windows-update.txt`（`windows-feed`，保留一天、不寫 main），由 `verify-windows-feed` 用用戶端的程式驗過。`0.0.0` 不會讓任何已安裝的 Windows 版跳出通知（用戶端只認嚴格較新的版本）；最壞是有人拿它重放、讓使用者看到「已是最新」，這個風險接受。`0.0.0` 的安裝程式遇到已裝的 0.4.x 只啟用、不複製（不降版），所以驗收這個版本用解出的 zip 加 `install-ime.sh`（它不比版本）。
 
 ### 7.6 金鑰輪換與外洩
 

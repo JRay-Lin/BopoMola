@@ -52,6 +52,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     linux/fcitx5/* | linux/fcitx5-client/include/*) run=true; linux=true; linux_fcitx5_old=true ;;
     linux/*) run=true; linux=true ;;
     windows/proto/* | windows/host/* | windows/tip/*) run=true; win=true; win_msi=true; linux=true ;;
+    scripts/windows/sign-windows.ps1 | scripts/windows/test-sign-windows.ps1) run=true; win=true; win_msi=true; python=true ;;
     windows/* | scripts/windows/*) run=true; win=true; win_msi=true ;;
     core/*) run=true; core=true; mac_app=true; win=true; linux=true; python=true ;;
     cli/*) run=true; core=true; mac_app=true; win=true; python=true ;;

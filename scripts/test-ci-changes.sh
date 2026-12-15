@@ -71,6 +71,9 @@ check "true false false true true true false false" windows/tip/src/lib.rs
 # Windows-only crates & scripts (not read by Linux): windows + windows-msi only; no core/macOS/Linux/Python.
 check "true false false true true false false false" windows/settings/src/lib.rs
 check "true false false true true false false false" scripts/windows/build-msi.ps1
+# Windows signing scripts: also run python (tools/test_sign_windows_workflow.py checks them against release.yml).
+check "true false false true true false false true" scripts/windows/sign-windows.ps1
+check "true false false true true false false true" scripts/windows/test-sign-windows.ps1
 
 # Cross-surface union:
 check "true false true true true false false false" macos/Sources/ShanjieKit/Shell.swift windows/settings/src/lib.rs
@@ -102,6 +105,7 @@ check "true true true true true true false true" windows/tip/src/lib.rs data/lex
 check "$ALL" Cargo.lock
 check "$ALL" Cargo.toml
 check "$ALL" .github/workflows/ci.yml
+check "$ALL" .github/workflows/release.yml
 check "$ALL" scripts/build-app.sh
 check "$ALL" scripts/fetch-models.sh
 check "$ALL" LICENSES/x

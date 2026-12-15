@@ -1,19 +1,23 @@
 name: Release
 
 # docs/spec/release-and-ci.md, modeled on syrtis's release.yml.
-#   push of a v* tag   gate, build + sign (macOS: sign + notarize + verify + Sparkle key pair + EdDSA feed)
-#                      and build-windows (unsigned Windows x64 and ARM64 MSI + setup.exe, each with its
-#                      .sha256, verified by check-msi.ps1 and check-setup.ps1),
+#   push of a v* tag   gate, build + sign (macOS: sign + notarize + verify + Sparkle key pair + EdDSA feed),
+#                      build-jsign (isolated secret-less Maven build of ebourg/jsign pinned by SHA-256),
+#                      build-windows (unsigned Windows x64 and ARM64 binaries, 12-PE precheck, throwaway MSI check,
+#                      clean staging artifact `windows-unsigned-staging`),
+#                      sign-windows (serialized step-isolated Authenticode signing of 12 PEs, 2 MSIs, and 2 setup.exe
+#                      plus full post-sign verification and `windows-release` artifact),
 #                      sign-windows-feed + verify-windows-feed (windows-update.txt, the Windows update manifest,
 #                      signed with the Sparkle key and checked with the Windows client's own parser),
-#                      publish (GitHub release with macOS signed zips and the unsigned Windows installers (x64 and
+#                      publish (GitHub release with macOS signed zips and signed Windows installers (x64 and
 #                      ARM64, MSI + setup.exe each),
 #                      appcast.xml on main, windows-update.txt on main, then the Homebrew cask in Nanako0129/homebrew-tap)
-#   workflow_dispatch  dry run on main: gate, build, sign (no macOS feed signed), build-windows (version 0.0.0), and
-#                      sign-windows-feed + verify-windows-feed (a windows-update.txt for the literal version 0.0.0);
-#                      publishes nothing (macOS signed zips stay a one-day artifact `signed`, Windows unsigned
-#                      installers (x64 and ARM64) a one-day artifact `windows-release`, and the 0.0.0 manifest a one-day
-#                      artifact `windows-feed`, for the VM and device checks of docs/spec/install-and-update.md §10.4)
+#   workflow_dispatch  dry run on main: gate, build, sign (no macOS feed signed), build-jsign, build-windows +
+#                      sign-windows (version 0.0.0), and sign-windows-feed + verify-windows-feed (a windows-update.txt
+#                      for the literal version 0.0.0); publishes nothing (macOS signed zips stay a one-day artifact
+#                      `signed`, signed Windows installers (x64 and ARM64) a one-day artifact `windows-release`, and
+#                      the 0.0.0 manifest a one-day artifact `windows-feed`, for the VM and device checks of
+#                      docs/spec/install-and-update.md §10.4)
 on:
   push:
     tags: ["v*"]
@@ -26,17 +30,20 @@ permissions: {}
 # secrets:
 #   secrets    DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8,
 #              SPARKLE_PRIVATE_KEY (the EdDSA seed of the update feed, docs/spec/install-and-update.md),
-#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap)
-#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID
-# `sign`, `sign-windows-feed`, and `publish` enter it. An Environment secret reaches a job only where the job
-# references it: `sign` references only the macOS signing material and the Sparkle key, `sign-windows-feed` only
-# the Sparkle key (with zero `actions/checkout` and zero repository code), and `publish` only the tap key.
-# `build`, `build-windows`, and `verify-windows-feed` run the toolchains with zero secrets.
-# `publish` depends on `[build, sign, build-windows, sign-windows-feed, verify-windows-feed]` so the GitHub
-# release atomically attaches both macOS signed zips and the unsigned Windows installers (x64 and ARM64, MSI +
-# self-made setup.exe each, docs/spec/windows-tip.md §8), and windows-update.txt names exactly the x64 setup.exe
-# published (its manifest carries sha256_x64 only; the client's sha256_arm64 is optional and not filled yet).
-# The SignPath Windows signing pipeline has been removed; it is to be added back once signing is available.
+#              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap),
+#              WIN_SIGN_EMAIL, WIN_SIGN_TOTP_SECRET, optional WIN_SIGN_CARD
+#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID,
+#              WIN_SIGN_CERT_SHA1, WIN_SIGN_STORETYPE, WIN_SIGN_TSA_URLS
+# `sign`, `sign-windows`, `sign-windows-feed`, and `publish` enter it. An Environment secret reaches a job only where
+# the job references it: `sign` references only the macOS signing material and the Sparkle key, `sign-windows` only
+# the Windows signing credentials inside its three signing steps (never during prep, packing, offline setup build,
+# cache wipe, or verification), `sign-windows-feed` only the Sparkle key (with zero `actions/checkout` and zero
+# repository code), and `publish` only the tap key.
+# `build`, `build-jsign`, `build-windows`, and `verify-windows-feed` run the toolchains with zero secrets.
+# `publish` depends on `[build, sign, sign-windows, sign-windows-feed, verify-windows-feed]` so the GitHub
+# release atomically attaches both macOS signed zips and the signed Windows installers (x64 and ARM64, MSI +
+# self-made setup.exe each, docs/spec/windows-tip.md §8), and windows-update.txt names exactly the signed x64
+# setup.exe published (its manifest carries sha256_x64 only; the client's sha256_arm64 is optional and not filled yet).
 # The login keychain of any machine is never involved.
 #
 # Trust model (docs/spec/install-and-update.md §1.3): with
@@ -700,7 +707,7 @@ jobs:
   # vX.Y.Z's manifest for `publish`; a dry run signs the literal version 0.0.0 and keeps it as an artifact only
   # (docs/spec/install-and-update.md §7.6).
   sign-windows-feed:
-    needs: [build, build-windows]
+    needs: [build, sign-windows]
     runs-on: macos-26
     timeout-minutes: 20
     environment: release
@@ -710,8 +717,12 @@ jobs:
       manifest-sha256: ${{ steps.verify.outputs.manifest-sha256 }}
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+      WIN_VERSION: ${{ needs.sign-windows.outputs.version }}
+      WIN_SUMS_SHA256: ${{ needs.sign-windows.outputs.sums-sha256 }}
+      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
       WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
+      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe
       # The client's PROD_PUBKEY_B64 and the app's SUPublicEDKey (windows/settings/src/updater.rs tests that both match).
       FEED_PUBLIC_KEY: cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=
     steps:
@@ -734,7 +745,7 @@ jobs:
           name: windows-release
           path: ${{ runner.temp }}/windows-release
 
-      # No secret in scope. The version: build's output, equal to the tag without its v and to build-windows's (a dry run:
+      # No secret in scope. The version: build's output, equal to the tag without its v and to sign-windows's (a dry run:
       # the literal 0.0.0). sha256_x64: computed here from the setup.exe, which must also match its .sha256 byte for byte.
       # feed_body is the only code that writes the body; windows/settings/check-feed-body.sh (run by verify-windows-feed)
       # extracts it from this file by its two marker lines and feeds it hostile values.
@@ -757,16 +768,29 @@ jobs:
             mv -- "$out.tmp" "$out"
           }
           # feed_body:end
-          [ "$WIN_VERSION" = "$VERSION" ] || fail "build ($VERSION) and build-windows ($WIN_VERSION) disagree on the version"
+          [ "$WIN_VERSION" = "$VERSION" ] || fail "build ($VERSION) and sign-windows ($WIN_VERSION) disagree on the version"
+          [[ "$WIN_SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "WIN_SUMS_SHA256 is not 64 lowercase hex digits"
           case "$GITHUB_EVENT_NAME" in
             push) [ "$GITHUB_REF_NAME" = "v$VERSION" ] || fail "the version $VERSION is not the tag $GITHUB_REF_NAME without its v" ;;
             workflow_dispatch) [ "$VERSION" = 0.0.0 ] || fail "a dry run signs only the literal version 0.0.0, not $VERSION" ;;
             *) fail "no manifest for $GITHUB_EVENT_NAME" ;;
           esac
           W="$RUNNER_TEMP/windows-release"
-          for f in "$WIN_X64_SETUP" "$WIN_X64_SETUP.sha256"; do
+          EXPECTED_WIN=(
+            "$WIN_ARM64_SETUP" "$WIN_ARM64_SETUP.sha256"
+            "$WIN_ARM64_MSI" "$WIN_ARM64_MSI.sha256"
+            "$WIN_X64_SETUP" "$WIN_X64_SETUP.sha256"
+            "$WIN_X64_MSI" "$WIN_X64_MSI.sha256"
+          )
+          ACTUAL_WIN=$(cd "$W" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+          WANT_WIN=$(printf '%s\n' "${EXPECTED_WIN[@]}" | LC_ALL=C sort)
+          [ "$ACTUAL_WIN" = "$WANT_WIN" ] || fail "unexpected windows-release artifact contents: $ACTUAL_WIN"
+          for f in "${EXPECTED_WIN[@]}"; do
             [ -f "$W/$f" ] && [ ! -L "$W/$f" ] || fail "$f is not a regular file in the windows-release artifact"
           done
+          GOT_SUMS=$(cat "$W/$WIN_ARM64_SETUP.sha256" "$W/$WIN_ARM64_MSI.sha256" "$W/$WIN_X64_SETUP.sha256" "$W/$WIN_X64_MSI.sha256" | shasum -a 256 | cut -d ' ' -f 1)
+          [ "$GOT_SUMS" = "$WIN_SUMS_SHA256" ] || fail "windows-release checksums digest ($GOT_SUMS) does not match sign-windows ($WIN_SUMS_SHA256)"
+          (cd "$W" && shasum -a 256 -c "$WIN_X64_SETUP.sha256")
           SHA=$(shasum -a 256 "$W/$WIN_X64_SETUP" | cut -d ' ' -f 1)
           printf '%s  %s\n' "$SHA" "$WIN_X64_SETUP" | cmp -s - "$W/$WIN_X64_SETUP.sha256" \
             || fail "$WIN_X64_SETUP does not match its .sha256"
@@ -860,14 +884,19 @@ jobs:
   # sha256_x64 against this run's build output and setup.exe, and the body snippet of sign-windows-feed against hostile
   # values. `publish` depends on it.
   verify-windows-feed:
-    needs: [build, sign-windows-feed]
+    needs: [build, sign-windows, sign-windows-feed]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      WIN_VERSION: ${{ needs.sign-windows.outputs.version }}
+      WIN_SUMS_SHA256: ${{ needs.sign-windows.outputs.sums-sha256 }}
+      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
       WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
+      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe
       FEED_SHA256: ${{ needs.sign-windows-feed.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -896,13 +925,30 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "error: $*" >&2; exit 1; }
+          [ "$WIN_VERSION" = "$VERSION" ] || fail "build ($VERSION) and sign-windows ($WIN_VERSION) disagree on the version"
+          [[ "$WIN_SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "WIN_SUMS_SHA256 is not 64 lowercase hex digits"
           D="$RUNNER_TEMP/windows-feed"
           F="$D/windows-update.txt"
           [ "$(find "$D" -mindepth 1 -printf '%P\n')" = windows-update.txt ] || fail "the windows-feed artifact is not exactly windows-update.txt"
           [ -f "$F" ] && [ ! -L "$F" ] || fail "windows-update.txt is not a regular file"
           [ "$(sha256sum "$F" | cut -d ' ' -f 1)" = "$FEED_SHA256" ] || fail "windows-update.txt is not the file sign-windows-feed signed"
-          SETUP="$RUNNER_TEMP/windows-release/$WIN_X64_SETUP"
-          [ -f "$SETUP" ] && [ ! -L "$SETUP" ] || fail "$WIN_X64_SETUP is not a regular file"
+          W="$RUNNER_TEMP/windows-release"
+          EXPECTED_WIN=(
+            "$WIN_ARM64_SETUP" "$WIN_ARM64_SETUP.sha256"
+            "$WIN_ARM64_MSI" "$WIN_ARM64_MSI.sha256"
+            "$WIN_X64_SETUP" "$WIN_X64_SETUP.sha256"
+            "$WIN_X64_MSI" "$WIN_X64_MSI.sha256"
+          )
+          ACTUAL_WIN=$(find "$W" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          WANT_WIN=$(printf '%s\n' "${EXPECTED_WIN[@]}" | LC_ALL=C sort)
+          [ "$ACTUAL_WIN" = "$WANT_WIN" ] || fail "unexpected windows-release artifact contents: $ACTUAL_WIN"
+          for wf in "${EXPECTED_WIN[@]}"; do
+            [ -f "$W/$wf" ] && [ ! -L "$W/$wf" ] || fail "$wf is not a regular file in windows-release"
+          done
+          GOT_SUMS=$(cat "$W/$WIN_ARM64_SETUP.sha256" "$W/$WIN_ARM64_MSI.sha256" "$W/$WIN_X64_SETUP.sha256" "$W/$WIN_X64_MSI.sha256" | shasum -a 256 | cut -d ' ' -f 1)
+          [ "$GOT_SUMS" = "$WIN_SUMS_SHA256" ] || fail "windows-release checksums digest ($GOT_SUMS) does not match sign-windows ($WIN_SUMS_SHA256)"
+          (cd "$W" && shasum -a 256 -c "$WIN_X64_SETUP.sha256")
+          SETUP="$W/$WIN_X64_SETUP"
           SHA=$(sha256sum "$SETUP" | cut -d ' ' -f 1)
           LOG="$RUNNER_TEMP/verify-feed.log"
           rc=0
@@ -918,7 +964,7 @@ jobs:
   # tap (docs/spec/release-and-ci.md). Tags only; a dry run never gets here. Rerunning it with the same artifact
   # finishes a release whose manifest write or cask bump failed.
   publish:
-    needs: [build, sign, build-windows, sign-windows-feed, verify-windows-feed]
+    needs: [build, sign, sign-windows, sign-windows-feed, verify-windows-feed]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
@@ -926,7 +972,8 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+      WIN_VERSION: ${{ needs.sign-windows.outputs.version }}
+      WIN_SUMS_SHA256: ${{ needs.sign-windows.outputs.sums-sha256 }}
       ZIP: bopomola-${{ needs.build.outputs.version }}-macos.zip
       IZIP: bopomola-${{ needs.build.outputs.version }}-macos-installer.zip
       WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
@@ -961,7 +1008,7 @@ jobs:
           name: signed
           path: ${{ runner.temp }}/signed
 
-      # Downloaded into an isolated directory first so the unprivileged `build-windows` artifact
+      # Downloaded into an isolated directory first so the `sign-windows` artifact
       # can never overwrite `signed/appcast.xml` or the signed macOS zips.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1042,7 +1089,7 @@ jobs:
           echo "tagged=$TAGGED" >> "$GITHUB_OUTPUT"
 
       # A rerun of this job (same artifacts) finds the release already there: creation is skipped
-      # when all macOS zips and unsigned Windows installers (x64 and ARM64, MSI + setup.exe each) are attached and every .sha256 asset is
+      # when all macOS zips and signed Windows installers (x64 and ARM64, MSI + setup.exe each) are attached and every .sha256 asset is
       # identical; anything else fails, so the cask and release checksums never diverge.
       - name: Create the GitHub release
         env:
@@ -1051,16 +1098,19 @@ jobs:
         run: |
           set -euo pipefail
           [ "$WIN_VERSION" = "$VERSION" ] \
-            || { echo "error: version mismatch between build ($VERSION) and build-windows ($WIN_VERSION)" >&2; exit 1; }
+            || { echo "error: version mismatch between build ($VERSION) and sign-windows ($WIN_VERSION)" >&2; exit 1; }
+          [[ "$WIN_SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "error: WIN_SUMS_SHA256 is not 64 lowercase hex digits" >&2; exit 1; }
           MAC_ASSETS=("$ZIP" "$IZIP")
           WIN_ASSETS=("$WIN_X64_MSI" "$WIN_X64_SETUP" "$WIN_ARM64_MSI" "$WIN_ARM64_SETUP")
           ASSETS=("${MAC_ASSETS[@]}" "${WIN_ASSETS[@]}")
 
           for a in "${MAC_ASSETS[@]}"; do shasum -a 256 -c "$a.sha256"; done
 
-          # Validate the unprivileged windows-release artifact in isolation before staging into
+          # Validate the `windows-release` artifact in isolation before staging into
           # $RUNNER_TEMP/signed: exact 8 expected regular files, strict ASCII LF-only .sha256 format,
-          # verified SHA-256 digests, and zero filename overlap with signed macOS files or appcast.xml.
+          # verified sums-sha256 handoff from `sign-windows`, verified SHA-256 digests, and zero filename overlap
+          # with signed macOS files or appcast.xml.
           WIN_DIR="$RUNNER_TEMP/windows-release"
           EXPECTED_WIN=()
           for w in "${WIN_ASSETS[@]}"; do EXPECTED_WIN+=("$w" "$w.sha256"); done
@@ -1080,6 +1130,11 @@ jobs:
               || ! LC_ALL=C grep -qxE "$EXPECTED_RE" "$WIN_DIR/$w.sha256"; then
               echo "error: malformed checksum file $w.sha256" >&2; exit 1
             fi
+          done
+          GOT_SUMS=$(cat "$WIN_DIR/$WIN_ARM64_SETUP.sha256" "$WIN_DIR/$WIN_ARM64_MSI.sha256" "$WIN_DIR/$WIN_X64_SETUP.sha256" "$WIN_DIR/$WIN_X64_MSI.sha256" | shasum -a 256 | cut -d ' ' -f 1)
+          [ "$GOT_SUMS" = "$WIN_SUMS_SHA256" ] \
+            || { echo "error: windows-release checksums digest ($GOT_SUMS) does not match sign-windows ($WIN_SUMS_SHA256)" >&2; exit 1; }
+          for w in "${WIN_ASSETS[@]}"; do
             (cd "$WIN_DIR" && shasum -a 256 -c "$w.sha256")
             [ ! -e "$w" ] && [ ! -e "$w.sha256" ] \
               || { echo "error: filename clash with signed artifact for $w" >&2; exit 1; }
@@ -1234,12 +1289,68 @@ jobs:
             commit -q -m "bopomola $VERSION"
           git push -q origin HEAD
 
-  # ---- Windows unsigned release build ----
-  # `build-windows` builds and checks unsigned x64 and ARM64 MSI + setup.exe installers (uploaded as `windows-release`
-  # for `publish`, docs/spec/windows-tip.md §8) with ZERO secrets, NO
-  # `environment: release`, and `permissions: contents: read`. Only `outputs.version` is consumed downstream
-  # (`sign-windows-feed`, `publish`); the other outputs and the `windows-unsigned-binaries` artifact are kept
-  # as the hand-off for a signing pipeline to be added back later.
+  # ---- Isolated secret-less ebourg/jsign build (SEC-08) ----
+  # Builds the pinned ebourg/jsign shaded JAR on ubuntu-latest with zero permissions and zero secrets,
+  # isolating Maven Central completely from the Windows signing credentials.
+  build-jsign:
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      jar-sha256: ${{ steps.build.outputs.jar-sha256 }}
+    steps:
+      - name: Checkout ebourg/jsign at pinned commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ebourg/jsign
+          ref: 524d7dcdb5e6ece2eb6318cb392683fb6a5828ba
+          submodules: false
+          persist-credentials: false
+
+      - name: Setup pinned Temurin JDK 21.0.7
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.7'
+
+      - name: Build and verify jsign.jar
+        id: build
+        env:
+          JSIGN_EXPECTED_COMMIT: 524d7dcdb5e6ece2eb6318cb392683fb6a5828ba
+          JSIGN_EXPECTED_SHA256: 9741050bb510536500d0eda6056f0b08c3aa047d10a7eab7e5f6e4214ac60b40
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          [ "$HEAD_SHA" = "$JSIGN_EXPECTED_COMMIT" ] \
+            || { echo "error: jsign HEAD is $HEAD_SHA, expected $JSIGN_EXPECTED_COMMIT" >&2; exit 1; }
+          mvn -B -ntp clean package -pl jsign -am -DskipTests -Dmaven.javadoc.skip=true -Dproject.build.outputTimestamp=2026-07-16T08:44:33Z
+          BUILT="jsign/target/jsign-8.0-SNAPSHOT.jar"
+          [ -f "$BUILT" ] && [ ! -L "$BUILT" ] || { echo "error: $BUILT is missing or not a regular file" >&2; exit 1; }
+          OUT_DIR="$RUNNER_TEMP/jsign-out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          cp -- "$BUILT" "$OUT_DIR/jsign.jar"
+          ACTUAL_SHA=$(sha256sum "$OUT_DIR/jsign.jar" | cut -d ' ' -f 1)
+          echo "jsign.jar SHA-256: $ACTUAL_SHA"
+          [[ "$JSIGN_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "error: invalid JSIGN_EXPECTED_SHA256" >&2; exit 1; }
+          [ "$ACTUAL_SHA" = "$JSIGN_EXPECTED_SHA256" ] \
+            || { echo "error: jsign.jar SHA-256 mismatch: got $ACTUAL_SHA, expected $JSIGN_EXPECTED_SHA256" >&2; exit 1; }
+          echo "jar-sha256=$ACTUAL_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload jsign.jar artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jsign-jar
+          path: ${{ runner.temp }}/jsign-out/jsign.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---- Windows unsigned staging build (SEC-05) ----
+  # `build-windows` builds x64 and ARM64 binaries, validates all 12 self-built PEs and throwaway unsigned
+  # MSIs before `environment: release` approval is consumed, and uploads ONLY `windows-unsigned-staging`
+  # with ZERO secrets, NO `environment: release`, and `permissions: contents: read`.
   build-windows:
     needs: gate
     runs-on: windows-2025
@@ -1252,17 +1363,12 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       product-name: ${{ steps.build.outputs.product-name }}
-      binaries-artifact-id: ${{ steps.upload-binaries.outputs.artifact-id }}
-      sha256-tip: ${{ steps.precheck.outputs.sha256-tip }}
-      sha256-tip32: ${{ steps.precheck.outputs.sha256-tip32 }}
-      sha256-host: ${{ steps.precheck.outputs.sha256-host }}
-      sha256-settings: ${{ steps.precheck.outputs.sha256-settings }}
-      sha256-ca: ${{ steps.precheck.outputs.sha256-ca }}
-      sha256-maintain: ${{ steps.precheck.outputs.sha256-maintain }}
+      staging-sums-sha256: ${{ steps.stage.outputs.staging-sums-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          submodules: false
 
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
@@ -1303,7 +1409,7 @@ jobs:
           rustup target add i686-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build unsigned Windows installers (x64)
+      - name: Build unsigned Windows binaries and throwaway MSI check (x64)
         id: build
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
@@ -1325,10 +1431,6 @@ jobs:
           $env:SHANJIE_PRODUCT_NAME = $productName
           "product-name=$productName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          $releaseDir = 'build/win/release'
-          if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
-          New-Item -ItemType Directory -Force $releaseDir | Out-Null
-
           $stageDir = 'build/win/stage-x64'
           if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
 
@@ -1336,8 +1438,7 @@ jobs:
           ./scripts/windows/build-msi.ps1 binaries -Out $stageDir
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries exited with $LASTEXITCODE" }
 
-          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
-          $msiStage = Join-Path $stageDir $msiName
+          $msiStage = Join-Path $stageDir "throwaway-$($env:SHANJIE_VERSION)-x64.msi"
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi exited with $LASTEXITCODE" }
@@ -1346,63 +1447,6 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 exited with $LASTEXITCODE" }
 
-          $setupName = "bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe"
-          $setupStage = Join-Path $stageDir $setupName
-          $global:LASTEXITCODE = 0
-          ./scripts/windows/build-msi.ps1 setup -Msi $msiStage -Out $setupStage
-          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup exited with $LASTEXITCODE" }
-
-          $global:LASTEXITCODE = 0
-          ./scripts/windows/check-setup.ps1 -Setup $setupStage -Msi $msiStage -ExpectedVersion $env:SHANJIE_VERSION
-          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 exited with $LASTEXITCODE" }
-
-          # Copy only the final x64 installers into build/win/release (keeping *.work and *.check folders inside stage-x64).
-          $expectedReleaseFiles = [Collections.Generic.List[string]]::new()
-          foreach ($item in @(@($msiStage, $msiName), @($setupStage, $setupName))) {
-            $src = $item[0]
-            $name = $item[1]
-            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
-              throw "error: installer filename '$name' contains disallowed characters"
-            }
-            $dst = Join-Path $releaseDir $name
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-            if ((Get-Item -LiteralPath $dst).Length -le 0) {
-              throw "error: installer '$name' is empty"
-            }
-            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
-            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
-              throw "error: invalid SHA-256 '$sha' for '$name'"
-            }
-            # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest).
-            $line = "$sha  $name`n"
-            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
-            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
-            Write-Host "$sha  $name"
-            $expectedReleaseFiles.Add($name)
-            $expectedReleaseFiles.Add("$name.sha256")
-          }
-
-          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          $wantReleaseFiles = @($expectedReleaseFiles | Sort-Object)
-          if ($actualReleaseFiles.Count -ne 4 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
-            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
-          }
-
-          # Preserve the exact 6 x64-installer PEs (including stage-x64's 32-bit WOW64 shanjie_tip32.dll) in build/win/unsigned-pe
-          # for precheck (outputs.sha256-tip32 covers stage-x64 only) and a future signing pipeline; ARM64's 6 PEs (including its
-          # own rebuilt shanjie_tip32.dll) are statically gated by check-msi.ps1 -Arch arm64 below.
-          $peOut = 'build/win/unsigned-pe'
-          if (Test-Path -LiteralPath $peOut) { Remove-Item -LiteralPath $peOut -Recurse -Force }
-          New-Item -ItemType Directory -Force $peOut | Out-Null
-          $x64Bin = 'build/win/stage-x64/bin'
-          foreach ($pe in @('shanjie_tip.dll', 'shanjie_tip32.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll')) {
-            Copy-Item -LiteralPath (Join-Path $x64Bin $pe) -Destination (Join-Path $peOut $pe) -Force
-          }
-
-      # The ARM64 MSI and setup.exe, built the way ci.yml's windows-msi shard (arch arm64) builds them: one matched MSVC ARM64/ARM64EC
-      # toolset (link.exe, cvtres.exe, libcmt.lib, libvcruntime.lib) and one matched Windows SDK (ucrt\arm64\libucrt.lib,
-      # um\arm64\kernel32.lib, um\arm64\softintrin.lib) must be on the runner, then both aarch64 and arm64ec targets.
-      # Its own stage dir keeps the cargo target dir apart from the x64 one.
       - name: Preflight and target for arm64
         run: |
           Set-StrictMode -Version Latest
@@ -1412,12 +1456,7 @@ jobs:
           rustup target add aarch64-pc-windows-msvc arm64ec-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Same binaries -> msi -> check-msi.ps1 -> setup -> check-setup.ps1 chain as x64 (-Arch arm64, Variant A, same version and
-      # identity). check-msi.ps1 -Arch arm64 statically gates all 6 ARM64 MSI PEs (including single-file merged ARM64X
-      # shanjie_tip.dll with dual-view CHPE/DVRT checks and ARM64's rebuilt 32-bit WOW64 shanjie_tip32.dll: PE machine 14C/AA64,
-      # SafeSEH, CRT, network DLL ban, exports, and SjMark* rejection), so the marker rule of the pre-sign gate holds for these
-      # PEs too. Adds the MSI, the setup.exe and their .sha256 to build/win/release.
-      - name: Build unsigned Windows ARM64 installers
+      - name: Build unsigned Windows binaries and throwaway MSI check (arm64)
         id: build-arm64
         env:
           SHANJIE_VERSION: ${{ steps.version.outputs.version }}
@@ -1425,7 +1464,6 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $releaseDir = 'build/win/release'
           $stageDir = 'build/win/stage-arm64'
           if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
 
@@ -1433,8 +1471,7 @@ jobs:
           ./scripts/windows/build-msi.ps1 binaries -Arch arm64 -Out $stageDir
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries (arm64) exited with $LASTEXITCODE" }
 
-          $msiName = "bopomola-$($env:SHANJIE_VERSION)-arm64.msi"
-          $msiStage = Join-Path $stageDir $msiName
+          $msiStage = Join-Path $stageDir "throwaway-$($env:SHANJIE_VERSION)-arm64.msi"
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi (arm64) exited with $LASTEXITCODE" }
@@ -1443,46 +1480,7 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Arch arm64 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 (arm64) exited with $LASTEXITCODE" }
 
-          $setupName = "bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
-          $setupStage = Join-Path $stageDir $setupName
-          $global:LASTEXITCODE = 0
-          ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msiStage -Out $setupStage
-          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup (arm64) exited with $LASTEXITCODE" }
-
-          $global:LASTEXITCODE = 0
-          ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $setupStage -Msi $msiStage -ExpectedVersion $env:SHANJIE_VERSION
-          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 (arm64) exited with $LASTEXITCODE" }
-
-          foreach ($item in @(@($msiStage, $msiName), @($setupStage, $setupName))) {
-            $src = $item[0]
-            $name = $item[1]
-            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
-              throw "error: installer filename '$name' contains disallowed characters"
-            }
-            $dst = Join-Path $releaseDir $name
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-            if ((Get-Item -LiteralPath $dst).Length -le 0) {
-              throw "error: installer '$name' is empty"
-            }
-            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
-            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
-              throw "error: invalid SHA-256 '$sha' for '$name'"
-            }
-            # Strictly ASCII-only, no BOM, LF-only (`shasum -a 256 -c` compatible on ubuntu-latest), as for the x64 files.
-            $line = "$sha  $name`n"
-            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
-            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
-            Write-Host "$sha  $name"
-          }
-
-          $v = $env:SHANJIE_VERSION
-          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", "bopomola-$v-arm64.msi", "bopomola-$v-arm64.msi.sha256", "bopomola-$v-arm64-setup.exe", "bopomola-$v-arm64-setup.exe.sha256") | Sort-Object
-          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if ($actualReleaseFiles.Count -ne 8 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
-            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
-          }
-
-      - name: Pre-sign binary gate and SHA-256
+      - name: Pre-sign binary gate (all 12 PEs for x64 and arm64)
         id: precheck
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -1490,12 +1488,11 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          $dir = [IO.Path]::GetFullPath('build/win/unsigned-pe', (Get-Location).Path)
-          $expected = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll') | Sort-Object
-          $actual = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
-          if (($actual -join ',') -cne ($expected -join ',')) {
-            throw "unexpected unsigned-pe directory contents: $($actual -join ', ')"
-          }
+          $expectedBin = @(
+            'bigram.sjli', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
+            'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll'
+          ) | Sort-Object
+          $expectedPes = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll') | Sort-Object
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
           if (-not $dumpbin) { throw 'dumpbin.exe not found' }
@@ -1517,106 +1514,6 @@ jobs:
             throw "unexpected PRODUCT_NAME '$wantProduct'"
           }
 
-          foreach ($name in $expected) {
-            $p = Join-Path $dir $name
-            $isTip = ($name -ceq 'shanjie_tip.dll' -or $name -ceq 'shanjie_tip32.dll')
-            $hdrs = Dump '/headers' $p
-            $wantMach = if ($name -ceq 'shanjie_tip32.dll') { '14C' } else { '8664' }
-            $mLines = @($hdrs | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+machine\b' })
-            if ($mLines.Count -ne 1 -or -not ($mLines[0] -match '^\s*([0-9A-Fa-f]+)\s+machine\b') -or $Matches[1].ToUpperInvariant() -cne $wantMach) {
-              throw "$name PE machine header mismatch (expected $wantMach)"
-            }
-            $deps = Dump '/dependents' $p
-            $imports = Dump '/imports' $p
-            $exports = Dump '/exports' $p
-            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$name imports CRT DLL" }
-            if ($deps -match '(?i)delay load' -or $imports -match '(?i)delay load') { throw "$name has delay-load imports" }
-            if ($exports -match '\sSjMarkTiming(\s|$)') { throw "$name exports SjMarkTiming" }
-            if ($exports -match '\sSjMarkUpdateTest(\s|$)') { throw "$name exports SjMarkUpdateTest" }
-            if ($exports -match '\sSjMarkTestFail(\s|$)') { throw "$name exports SjMarkTestFail" }
-            $dlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            foreach ($line in @($deps) + @($imports)) {
-              if ($line -match '(?i)^\s+(\S+\.dll)$') { $null = $dlls.Add($Matches[1].Trim().ToLowerInvariant()) }
-            }
-            if ($dlls.Count -eq 0) { throw "$($name): no import list read" }
-            foreach ($d in $dlls) {
-              if ($name -ceq 'shanjie-settings.exe' -and $d -eq 'winhttp.dll') { continue }
-              if ($forbiddenNet -contains $d -or $d -match '^api-ms-win-.*winhttp' -or $d -match '^api-ms-win-net-') {
-                throw "$name imports forbidden network DLL $d"
-              }
-            }
-            if ($isTip -or $name -ceq 'shanjie-host.exe') {
-              if ($dlls.Contains('comctl32.dll')) { throw "$name imports forbidden UI DLL comctl32.dll" }
-              if ($imports -match '(?i)\bShellExecute(?:Ex)?[AW]\b') { throw "$name imports forbidden ShellExecute*" }
-            }
-            if ($isTip) {
-              if (-not ($hdrs -match 'Dynamic base') -or -not ($hdrs -match 'NX compatible')) {
-                throw "$name missing /DYNAMICBASE or /NXCOMPAT"
-              }
-              if ($name -ceq 'shanjie_tip.dll') {
-                if (-not ($hdrs -match 'High entropy virtual addresses')) { throw 'shanjie_tip.dll missing /HIGHENTROPYVA' }
-              } else {
-                if ($hdrs -match '(?i)No structured exception handler') { throw 'shanjie_tip32.dll has IMAGE_DLLCHARACTERISTICS_NO_SEH' }
-                $loadCfg = Dump '/loadconfig' $p
-                $sehLine = @($loadCfg | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+Safe Exception Handler Count\b' })
-                $sehOk = $false
-                if ($sehLine.Count -ge 1 -and ($sehLine[0] -match '^\s*([0-9A-Fa-f]+)\s+Safe Exception Handler Count\b')) {
-                  $sehOk = ([Convert]::ToInt64($Matches[1], 16) -gt 0)
-                }
-                if (-not $sehOk) { throw 'shanjie_tip32.dll lacks non-empty SafeSEH table (/SAFESEH)' }
-              }
-              if (-not $dlls.Contains('d2d1.dll')) { throw "$name does not statically import d2d1.dll" }
-              if (-not $dlls.Contains('dwrite.dll')) { throw "$name does not statically import dwrite.dll" }
-              $expNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-              foreach ($line in $exports) {
-                if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s|$)') {
-                  $sym = $Matches[1]
-                  $null = $expNames.Add($sym)
-                  if ($sym -match '^_Dll.*@\d+$') { throw "$name exports decorated stdcall COM symbol $sym" }
-                  if ($sym -match '(?i)^shanjie_') { throw "$name exports forbidden core symbol $sym" }
-                }
-              }
-              foreach ($comSym in 'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer') {
-                if (-not $expNames.Contains($comSym)) { throw "$name missing exact undecorated COM export $comSym" }
-              }
-            }
-            if ($name -ceq 'shanjie-maintain.exe') {
-              foreach ($d in $dlls) {
-                $okCoreApi = ($d -match '^api-ms-win-core-') -and ($d -notmatch '^api-ms-win-crt-|^api-ms-win-net-|^api-ms-win-.*winhttp')
-                if ($s1Allowed -notcontains $d -and -not $okCoreApi) { throw "shanjie-maintain.exe imports disallowed DLL $d (S1)" }
-              }
-            }
-            if ($name -ceq 'installer-ca.dll') {
-              foreach ($d in $dlls) {
-                if ($caAllowed -notcontains $d -and $d -notmatch '^api-ms-win-') { throw "installer-ca.dll imports disallowed DLL $d" }
-              }
-              foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings', 'DeleteMemory') {
-                if (-not ($exports -match "\s$sym(\s|$)")) { throw "installer-ca.dll missing export $sym" }
-              }
-            } else {
-              if (-not ($exports -match '\sSjMarkReleaseIds(\s|$)')) { throw "$name missing SjMarkReleaseIds export" }
-            }
-            if ($name -ceq 'shanjie-host.exe' -or $name -ceq 'shanjie-settings.exe' -or $name -ceq 'shanjie-maintain.exe') {
-              if (-not ($hdrs -match 'subsystem \(Windows GUI\)')) { throw "$name is not Windows GUI subsystem" }
-              if ($name -ceq 'shanjie-maintain.exe') {
-                if (-not ($hdrs -match 'Dynamic base') -or -not ($hdrs -match 'High entropy virtual addresses') -or -not ($hdrs -match 'NX compatible')) {
-                  throw 'shanjie-maintain.exe missing ASLR/DEP flags'
-                }
-              }
-            }
-            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
-            $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
-            $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
-            if ($vi.ProductName -cne $wantProduct) { throw "$name ProductName is '$($vi.ProductName)', expected '$wantProduct'" }
-            if ($vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
-              throw "$name version mismatch: PV='$($vi.ProductVersion)' FV='$($vi.FileVersion)' NumF=$numF NumP=$numP want=$($env:VERSION)"
-            }
-            if ($isTip -and ($vi.OriginalFilename -cne $name -or $vi.InternalName -cne $name)) {
-              throw "$name OriginalFilename/InternalName mismatch: orig='$($vi.OriginalFilename)' internal='$($vi.InternalName)' want='$name'"
-            }
-          }
-
-          # Verify RT_MANIFEST ID 1 on shanjie-settings.exe and shanjie-maintain.exe, plus absence of RT_RCDATA ID 101 on shanjie-maintain.exe.
           Add-Type -TypeDefinition @'
           using System;
           using System.Runtime.InteropServices;
@@ -1646,52 +1543,763 @@ jobs:
               }
           }
           '@
-          foreach ($relExe in 'shanjie-settings.exe', 'shanjie-maintain.exe') {
-            $mb = [RelResourceReader]::Read((Join-Path $dir $relExe), 1, 24)
-            if (-not $mb) { throw "$relExe missing RT_MANIFEST ID 1" }
-            [xml]$mx = [Text.Encoding]::UTF8.GetString($mb).TrimStart([char]0xFEFF)
-            $exec = @($mx.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
-            if ($exec.Count -ne 1 -or $exec[0].GetAttribute('level') -cne 'asInvoker' -or $exec[0].GetAttribute('uiAccess') -cne 'false') {
-              throw "$relExe manifest does not specify asInvoker/false"
+
+          foreach ($archSpec in @(
+            @{ Arch = 'x64';   Dir = 'build/win/stage-x64/bin';   Mach = '8664' },
+            @{ Arch = 'arm64'; Dir = 'build/win/stage-arm64/bin'; Mach = 'AA64' }
+          )) {
+            $arch = $archSpec.Arch
+            $dir = [IO.Path]::GetFullPath($archSpec.Dir, (Get-Location).Path)
+            $actualBin = @(Get-ChildItem -LiteralPath $dir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+            if (($actualBin -join ',') -cne ($expectedBin -join ',')) {
+              throw "unexpected $arch bin directory contents: $($actualBin -join ', ')"
             }
-            if (@($mx.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")).Count -lt 1) {
-              throw "$relExe manifest missing Common-Controls 6.0.0.0"
-            }
-            if ($relExe -ceq 'shanjie-maintain.exe') {
-              $dpiNodes = @($mx.SelectNodes("//*[local-name()='dpiAwareness']"))
-              if ($dpiNodes.Count -ne 1 -or $dpiNodes[0].InnerText.Trim() -cne 'PerMonitorV2') {
-                throw 'shanjie-maintain.exe manifest missing PerMonitorV2'
+            foreach ($name in $expectedPes) {
+              $p = Join-Path $dir $name
+              $label = "${arch}/${name}"
+              $isTip = ($name -ceq 'shanjie_tip.dll' -or $name -ceq 'shanjie_tip32.dll')
+              $hdrs = Dump '/headers' $p
+              $wantMach = if ($name -ceq 'shanjie_tip32.dll') { '14C' } else { $archSpec.Mach }
+              $mLines = @($hdrs | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+machine\b' })
+              if ($mLines.Count -ne 1 -or -not ($mLines[0] -match '^\s*([0-9A-Fa-f]+)\s+machine\b') -or $Matches[1].ToUpperInvariant() -cne $wantMach) {
+                throw "$label PE machine header mismatch (expected $wantMach)"
               }
-              if ($null -ne [RelResourceReader]::Read((Join-Path $dir $relExe), 101, 10)) {
-                throw 'shanjie-maintain.exe must NOT embed RT_RCDATA ID 101'
+              $deps = Dump '/dependents' $p
+              $imports = Dump '/imports' $p
+              $exports = Dump '/exports' $p
+              if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$label imports CRT DLL" }
+              if ($deps -match '(?i)delay load' -or $imports -match '(?i)delay load') { throw "$label has delay-load imports" }
+              if ($exports -match '\sSjMarkTiming(\s|$)') { throw "$label exports SjMarkTiming" }
+              if ($exports -match '\sSjMarkUpdateTest(\s|$)') { throw "$label exports SjMarkUpdateTest" }
+              if ($exports -match '\sSjMarkTestFail(\s|$)') { throw "$label exports SjMarkTestFail" }
+              $dlls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+              foreach ($line in @($deps) + @($imports)) {
+                if ($line -match '(?i)^\s+(\S+\.dll)$') { $null = $dlls.Add($Matches[1].Trim().ToLowerInvariant()) }
+              }
+              if ($dlls.Count -eq 0) { throw "${label}: no import list read" }
+              foreach ($d in $dlls) {
+                if ($name -ceq 'shanjie-settings.exe' -and $d -eq 'winhttp.dll') { continue }
+                if ($forbiddenNet -contains $d -or $d -match '^api-ms-win-.*winhttp' -or $d -match '^api-ms-win-net-') {
+                  throw "$label imports forbidden network DLL $d"
+                }
+              }
+              if ($isTip -or $name -ceq 'shanjie-host.exe') {
+                if ($dlls.Contains('comctl32.dll')) { throw "$label imports forbidden UI DLL comctl32.dll" }
+                if ($imports -match '(?i)\bShellExecute(?:Ex)?[AW]\b') { throw "$label imports forbidden ShellExecute*" }
+              }
+              if ($isTip) {
+                if (-not ($hdrs -match 'Dynamic base') -or -not ($hdrs -match 'NX compatible')) {
+                  throw "$label missing /DYNAMICBASE or /NXCOMPAT"
+                }
+                if ($name -ceq 'shanjie_tip.dll') {
+                  if (-not ($hdrs -match 'High entropy virtual addresses')) { throw "$label missing /HIGHENTROPYVA" }
+                } else {
+                  if ($hdrs -match '(?i)No structured exception handler') { throw "$label has IMAGE_DLLCHARACTERISTICS_NO_SEH" }
+                  $loadCfg = Dump '/loadconfig' $p
+                  $sehLine = @($loadCfg | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+)\s+Safe Exception Handler Count\b' })
+                  $sehOk = $false
+                  if ($sehLine.Count -ge 1 -and ($sehLine[0] -match '^\s*([0-9A-Fa-f]+)\s+Safe Exception Handler Count\b')) {
+                    $sehOk = ([Convert]::ToInt64($Matches[1], 16) -gt 0)
+                  }
+                  if (-not $sehOk) { throw "$label lacks non-empty SafeSEH table (/SAFESEH)" }
+                }
+                if (-not $dlls.Contains('d2d1.dll')) { throw "$label does not statically import d2d1.dll" }
+                if (-not $dlls.Contains('dwrite.dll')) { throw "$label does not statically import dwrite.dll" }
+                $expNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($line in $exports) {
+                  if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s|$)') {
+                    $sym = $Matches[1]
+                    $null = $expNames.Add($sym)
+                    if ($sym -match '^_Dll.*@\d+$') { throw "$label exports decorated stdcall COM symbol $sym" }
+                    if ($sym -match '(?i)^shanjie_') { throw "$label exports forbidden core symbol $sym" }
+                  }
+                }
+                foreach ($comSym in 'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer') {
+                  if (-not $expNames.Contains($comSym)) { throw "$label missing exact undecorated COM export $comSym" }
+                }
+              }
+              if ($name -ceq 'shanjie-maintain.exe') {
+                foreach ($d in $dlls) {
+                  $okCoreApi = ($d -match '^api-ms-win-core-') -and ($d -notmatch '^api-ms-win-crt-|^api-ms-win-net-|^api-ms-win-.*winhttp')
+                  if ($s1Allowed -notcontains $d -and -not $okCoreApi) { throw "$label imports disallowed DLL $d (S1)" }
+                }
+              }
+              if ($name -ceq 'installer-ca.dll') {
+                foreach ($d in $dlls) {
+                  if ($caAllowed -notcontains $d -and $d -notmatch '^api-ms-win-') { throw "$label imports disallowed DLL $d" }
+                }
+                foreach ($sym in 'AskKeep', 'KillHost', 'DeleteSettings', 'DeleteMemory') {
+                  if (-not ($exports -match "\s$sym(\s|$)")) { throw "$label missing export $sym" }
+                }
+              } else {
+                if (-not ($exports -match '\sSjMarkReleaseIds(\s|$)')) { throw "$label missing SjMarkReleaseIds export" }
+              }
+              if ($name -ceq 'shanjie-host.exe' -or $name -ceq 'shanjie-settings.exe' -or $name -ceq 'shanjie-maintain.exe') {
+                if (-not ($hdrs -match 'subsystem \(Windows GUI\)')) { throw "$label is not Windows GUI subsystem" }
+                if ($name -ceq 'shanjie-maintain.exe') {
+                  if (-not ($hdrs -match 'Dynamic base') -or -not ($hdrs -match 'High entropy virtual addresses') -or -not ($hdrs -match 'NX compatible')) {
+                    throw "$label missing ASLR/DEP flags"
+                  }
+                }
+              }
+              $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
+              $numF = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+              $numP = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+              if ($vi.ProductName -cne $wantProduct) { throw "$label ProductName is '$($vi.ProductName)', expected '$wantProduct'" }
+              if ($vi.ProductVersion -cne $env:VERSION -or $vi.FileVersion -cne $env:VERSION -or $numF -cne $env:VERSION -or $numP -cne $env:VERSION) {
+                throw "$label version mismatch: PV='$($vi.ProductVersion)' FV='$($vi.FileVersion)' NumF=$numF NumP=$numP want=$($env:VERSION)"
+              }
+              if ($isTip -and ($vi.OriginalFilename -cne $name -or $vi.InternalName -cne $name)) {
+                throw "$label OriginalFilename/InternalName mismatch: orig='$($vi.OriginalFilename)' internal='$($vi.InternalName)' want='$name'"
               }
             }
+
+            foreach ($relExe in 'shanjie-settings.exe', 'shanjie-maintain.exe') {
+              $mb = [RelResourceReader]::Read((Join-Path $dir $relExe), 1, 24)
+              if (-not $mb) { throw "${arch}/${relExe} missing RT_MANIFEST ID 1" }
+              [xml]$mx = [Text.Encoding]::UTF8.GetString($mb).TrimStart([char]0xFEFF)
+              $exec = @($mx.SelectNodes("//*[local-name()='requestedExecutionLevel']"))
+              if ($exec.Count -ne 1 -or $exec[0].GetAttribute('level') -cne 'asInvoker' -or $exec[0].GetAttribute('uiAccess') -cne 'false') {
+                throw "${arch}/${relExe} manifest does not specify asInvoker/false"
+              }
+              if (@($mx.SelectNodes("//*[local-name()='assemblyIdentity' and @name='Microsoft.Windows.Common-Controls' and @version='6.0.0.0']")).Count -lt 1) {
+                throw "${arch}/${relExe} manifest missing Common-Controls 6.0.0.0"
+              }
+              if ($relExe -ceq 'shanjie-maintain.exe') {
+                $dpiNodes = @($mx.SelectNodes("//*[local-name()='dpiAwareness']"))
+                if ($dpiNodes.Count -ne 1 -or $dpiNodes[0].InnerText.Trim() -cne 'PerMonitorV2') {
+                  throw "${arch}/shanjie-maintain.exe manifest missing PerMonitorV2"
+                }
+                if ($null -ne [RelResourceReader]::Read((Join-Path $dir $relExe), 101, 10)) {
+                  throw "${arch}/shanjie-maintain.exe must NOT embed RT_RCDATA ID 101"
+                }
+              }
+            }
+          }
+          Write-Host 'Pre-sign binary gate passed for all 12 PEs (x64 + arm64)'
+
+      - name: Stage unsigned inputs and staging-sums.sha256
+        id: stage
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $stagingRoot = [IO.Path]::GetFullPath('build/win/unsigned-staging', (Get-Location).Path)
+          if (Test-Path -LiteralPath $stagingRoot) { Remove-Item -LiteralPath $stagingRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force $stagingRoot | Out-Null
+
+          foreach ($arch in @('x64', 'arm64')) {
+            $srcBase = "build/win/stage-$arch"
+            $dstBase = Join-Path $stagingRoot $arch
+            New-Item -ItemType Directory -Force $dstBase | Out-Null
+            Copy-Item -LiteralPath (Join-Path $srcBase 'bin') -Destination (Join-Path $dstBase 'bin') -Recurse -Force
+            Copy-Item -LiteralPath (Join-Path $srcBase 'winui') -Destination (Join-Path $dstBase 'winui') -Recurse -Force
           }
 
-          $map = @{
-            'sha256-tip'      = 'shanjie_tip.dll'
-            'sha256-tip32'    = 'shanjie_tip32.dll'
-            'sha256-host'     = 'shanjie-host.exe'
-            'sha256-settings' = 'shanjie-settings.exe'
-            'sha256-maintain' = 'shanjie-maintain.exe'
-            'sha256-ca'       = 'installer-ca.dll'
+          $allEntries = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Force)
+          foreach ($entry in $allEntries) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw "error: reparse point forbidden in staging directory: $($entry.FullName)"
+            }
           }
-          foreach ($k in $map.Keys) {
-            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $map[$k])).Hash.ToLowerInvariant()
-            Write-Host "$h  $($map[$k])"
-            "$k=$h" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $prefixLen = $stagingRoot.TrimEnd('\', '/').Length + 1
+          $files = @(
+            $allEntries | Where-Object { -not $_.PSIsContainer } | ForEach-Object {
+              $rel = ($_.FullName.Substring($prefixLen) -replace '\\', '/')
+              if ($rel -cnotmatch '^(x64|arm64)/(bin|winui)/[A-Za-z0-9._/-]+$' -or $rel -cmatch '(^|/)\.\.(/|$)' -or $rel.Contains('//')) {
+                throw "error: disallowed staged relative path '$rel'"
+              }
+              [pscustomobject]@{ Rel = $rel; Full = $_.FullName }
+            } | Sort-Object -Property Rel -CaseSensitive
+          )
+          $lines = [Collections.Generic.List[string]]::new()
+          foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.Full).Hash.ToLowerInvariant()
+            if ($h -cnotmatch '^[0-9a-f]{64}$') { throw "error: invalid SHA-256 '$h' for $($f.Rel)" }
+            $lines.Add("$h  $($f.Rel)")
           }
+          $sumsPath = Join-Path $stagingRoot 'staging-sums.sha256'
+          $sumsContent = ($lines -join "`n") + "`n"
+          [IO.File]::WriteAllBytes($sumsPath, [Text.Encoding]::ASCII.GetBytes($sumsContent))
+          $sumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumsPath).Hash.ToLowerInvariant()
+          Write-Host "Staged $($files.Count) files; staging-sums.sha256 SHA-256: $sumsSha"
+          "staging-sums-sha256=$sumsSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload unsigned Windows binaries
-        id: upload-binaries
+      - name: Upload unsigned Windows staging artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-unsigned-binaries
-          path: build/win/unsigned-pe
+          name: windows-unsigned-staging
+          path: build/win/unsigned-staging
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload unsigned Windows release installers
+  # ---- Serialized step-isolated Windows Authenticode signing (SEC-01..SEC-10) ----
+  # Discrete step isolation: signing secrets are ONLY mounted in Steps S1, S2, and S3 (never during Prep,
+  # MSI packing, offline setup.exe compilation, cache wipe, or post-sign verification).
+  sign-windows:
+    needs: [build-jsign, build-windows]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    environment: release
+    concurrency:
+      group: sign-windows-release
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.prep.outputs.version }}
+      sums-sha256: ${{ steps.verify-and-stage.outputs.sums-sha256 }}
+    steps:
+      # Step P0: Ref, version, product-name, toolchains, staging verification, and owner-only cache (NO secrets).
+      - name: "Step P0a: Require release ref, version, and product-name"
+        id: prep
+        env:
+          WIN_VERSION: ${{ needs.build-windows.outputs.version }}
+          WIN_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $refPair = "$($env:GITHUB_EVENT_NAME):$($env:GITHUB_REF)"
+          if ($refPair -cnotmatch '^(push:refs/tags/v.+|workflow_dispatch:refs/heads/main)$') {
+            throw "error: sign-windows refused for $refPair"
+          }
+          $ver = $env:WIN_VERSION
+          if (-not $ver -or $ver -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "error: invalid WIN_VERSION '$ver'"
+          }
+          if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) {
+            throw "error: version $ver exceeds MSI limits 255.255.65535"
+          }
+          if ($env:GITHUB_EVENT_NAME -ceq 'push') {
+            if ("v$ver" -cne $env:GITHUB_REF_NAME) {
+              throw "error: WIN_VERSION v$ver does not equal GITHUB_REF_NAME $($env:GITHUB_REF_NAME)"
+            }
+          } else {
+            if ($ver -cne '0.0.0') {
+              throw "error: workflow_dispatch dry run requires literal version 0.0.0, got $ver"
+            }
+          }
+          $allowedProductNames = @('善解', '善解輸入法')
+          if ($env:WIN_PRODUCT_NAME -isnot [string] -or $allowedProductNames -cnotcontains $env:WIN_PRODUCT_NAME) {
+            throw "error: WIN_PRODUCT_NAME '$($env:WIN_PRODUCT_NAME)' is not in allowlist"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: "Step P0b: Checkout repository"
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: "Step P0c: Verify product-name parity with shanjie.wxs"
+        env:
+          WIN_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          [xml]$wxsXml = Get-Content -LiteralPath 'windows/installer/shanjie.wxs' -Raw -Encoding UTF8
+          $wxsNs = [Xml.XmlNamespaceManager]::new($wxsXml.NameTable)
+          $wxsNs.AddNamespace('w', 'http://schemas.microsoft.com/wix/2006/wi')
+          $prodNodes = @($wxsXml.SelectNodes('/w:Wix/w:Product', $wxsNs))
+          if ($prodNodes.Count -ne 1) {
+            throw "error: expected 1 /Wix/Product element in windows/installer/shanjie.wxs, found $($prodNodes.Count)"
+          }
+          $wxsProduct = $prodNodes[0].GetAttribute('Name')
+          $allowedProductNames = @('善解', '善解輸入法')
+          if ($wxsProduct -isnot [string] -or $allowedProductNames -cnotcontains $wxsProduct -or $wxsProduct -cne $env:WIN_PRODUCT_NAME) {
+            throw "error: shanjie.wxs Product/@Name '$wxsProduct' does not match WIN_PRODUCT_NAME '$($env:WIN_PRODUCT_NAME)'"
+          }
+
+      - name: "Step P0d: Setup pinned Temurin JDK 21.0.7"
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.7'
+
+      - name: "Step P0e: Setup pinned Rust 1.99.1"
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-pc-windows-msvc
+
+      - name: "Step P0f: Fetch the language model"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
+      - name: "Step P0g: Pre-fetch Cargo crates and pre-build shanjie-eval"
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo fetch exited with $LASTEXITCODE" }
+          cargo build --release --locked -p cli --bin shanjie-eval
+          if ($LASTEXITCODE -ne 0) { throw "cargo build shanjie-eval exited with $LASTEXITCODE" }
+
+      - name: "Step P0h: Download jsign-jar"
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: jsign-jar
+          path: ${{ runner.temp }}/jsign-jar
+
+      - name: "Step P0i: Download windows-unsigned-staging"
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-unsigned-staging
+          path: build/win/unsigned-staging
+
+      - name: "Step P0j: Verify jsign.jar, verify staging manifest, and initialize owner-only cache"
+        env:
+          JSIGN_EXPECTED_SHA256: 9741050bb510536500d0eda6056f0b08c3aa047d10a7eab7e5f6e4214ac60b40
+          JSIGN_BUILD_SHA256: ${{ needs.build-jsign.outputs.jar-sha256 }}
+          STAGING_SUMS_SHA256: ${{ needs.build-windows.outputs.staging-sums-sha256 }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          # 1. Verify jsign-jar artifact contains ONLY regular non-symlink jsign.jar matching both digests.
+          $jarDir = Join-Path $env:RUNNER_TEMP 'jsign-jar'
+          $jarItems = @(Get-ChildItem -LiteralPath $jarDir -Recurse -Force)
+          if ($jarItems.Count -ne 1 -or $jarItems[0].PSIsContainer -or $jarItems[0].Name -cne 'jsign.jar') {
+            throw "error: jsign-jar artifact must contain only jsign.jar (found $($jarItems.Count) items)"
+          }
+          if (($jarItems[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'error: jsign.jar must not be a reparse point'
+          }
+          $jarSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $jarItems[0].FullName).Hash.ToLowerInvariant()
+          if ($env:JSIGN_EXPECTED_SHA256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'error: invalid JSIGN_EXPECTED_SHA256'
+          }
+          if ($jarSha -cne $env:JSIGN_EXPECTED_SHA256 -or $jarSha -cne $env:JSIGN_BUILD_SHA256) {
+            throw "error: jsign.jar SHA-256 mismatch (actual=$jarSha expected=$($env:JSIGN_EXPECTED_SHA256) build=$($env:JSIGN_BUILD_SHA256))"
+          }
+          Write-Host "Verified jsign.jar SHA-256: $jarSha"
+
+          # 2. Strictly verify windows-unsigned-staging against staging-sums.sha256.
+          if ($env:STAGING_SUMS_SHA256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'error: STAGING_SUMS_SHA256 is not 64 lowercase hex digits'
+          }
+          $stagingRoot = [IO.Path]::GetFullPath('build/win/unsigned-staging', (Get-Location).Path)
+          $allEntries = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Force)
+          foreach ($entry in $allEntries) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              throw "error: reparse point forbidden in staging directory: $($entry.FullName)"
+            }
+          }
+          $sumsPath = Join-Path $stagingRoot 'staging-sums.sha256'
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw 'error: staging-sums.sha256 missing from windows-unsigned-staging'
+          }
+          $actualSumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumsPath).Hash.ToLowerInvariant()
+          if ($actualSumsSha -cne $env:STAGING_SUMS_SHA256) {
+            throw "error: staging-sums.sha256 SHA-256 mismatch (actual=$actualSumsSha expected=$($env:STAGING_SUMS_SHA256))"
+          }
+          $sumsBytes = [IO.File]::ReadAllBytes($sumsPath)
+          if ($sumsBytes -contains 13 -or $sumsBytes -contains 0) {
+            throw 'error: staging-sums.sha256 must be LF-only without CR or NUL'
+          }
+          $sumsText = [Text.Encoding]::ASCII.GetString($sumsBytes)
+          if (-not $sumsText.EndsWith("`n")) {
+            throw 'error: staging-sums.sha256 must end with LF'
+          }
+          $expectedMap = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+          foreach ($line in $sumsText.TrimEnd("`n").Split("`n")) {
+            if ($line -cnotmatch '^([0-9a-f]{64})  ((x64|arm64)/(bin|winui)/[A-Za-z0-9._/-]+)$') {
+              throw "error: malformed staging-sums.sha256 line: '$line'"
+            }
+            $h = $Matches[1]
+            $rel = $Matches[2]
+            if ($rel -cmatch '(^|/)\.\.(/|$)' -or $rel.Contains('//') -or $rel.EndsWith('/')) {
+              throw "error: disallowed path in staging-sums.sha256: '$rel'"
+            }
+            if (-not $expectedMap.TryAdd($rel, $h)) {
+              throw "error: duplicate entry in staging-sums.sha256: '$rel'"
+            }
+          }
+
+          $prefixLen = $stagingRoot.TrimEnd('\', '/').Length + 1
+          $actualSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          foreach ($entry in ($allEntries | Where-Object { -not $_.PSIsContainer })) {
+            $rel = ($entry.FullName.Substring($prefixLen) -replace '\\', '/')
+            if ($rel -ceq 'staging-sums.sha256') { continue }
+            if (-not $expectedMap.ContainsKey($rel)) {
+              throw "error: unexpected file in windows-unsigned-staging: '$rel'"
+            }
+            if (-not $actualSet.Add($rel)) {
+              throw "error: duplicate staged file: '$rel'"
+            }
+            $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $entry.FullName).Hash.ToLowerInvariant()
+            if ($gotHash -cne $expectedMap[$rel]) {
+              throw "error: SHA-256 mismatch for staged file '$rel' (got=$gotHash want=$($expectedMap[$rel]))"
+            }
+          }
+          if ($actualSet.Count -ne $expectedMap.Count) {
+            throw "error: staging file count mismatch (actual=$($actualSet.Count) expected=$($expectedMap.Count))"
+          }
+          $wantBinNames = @(
+            'bigram.sjli', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
+            'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll'
+          ) | Sort-Object
+          foreach ($arch in @('x64', 'arm64')) {
+            $binDir = Join-Path $stagingRoot "$arch\bin"
+            $gotBinNames = @(Get-ChildItem -LiteralPath $binDir -Recurse -Force | ForEach-Object { $_.Name } | Sort-Object)
+            if ($gotBinNames.Count -ne 9 -or ($gotBinNames -join ',') -cne ($wantBinNames -join ',')) {
+              throw "error: unexpected $arch/bin contents in staging: $($gotBinNames -join ', ')"
+            }
+          }
+          Write-Host "Verified $($actualSet.Count) staged files against staging-sums.sha256"
+
+          # 3. Create owner-only signing cache directory.
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode InitCache -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache')
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 -Mode InitCache exited with $LASTEXITCODE" }
+
+      # Step S1: Sign & verify all 12 self-built PEs (secrets in step env ONLY).
+      - name: "Step S1: Sign and verify 12 PEs (x64 and arm64)"
+        env:
+          WIN_SIGN_EMAIL: ${{ secrets.WIN_SIGN_EMAIL }}
+          WIN_SIGN_TOTP_SECRET: ${{ secrets.WIN_SIGN_TOTP_SECRET }}
+          WIN_SIGN_CARD: ${{ secrets.WIN_SIGN_CARD }}
+          WIN_SIGN_CERT_SHA1: ${{ vars.WIN_SIGN_CERT_SHA1 }}
+          WIN_SIGN_STORETYPE: ${{ vars.WIN_SIGN_STORETYPE }}
+          WIN_SIGN_TSA_URLS: ${{ vars.WIN_SIGN_TSA_URLS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Step S1 start (UTC): $([DateTime]::UtcNow.ToString('o'))"
+          $peNames = @('shanjie_tip.dll', 'shanjie_tip32.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll')
+          $peFiles = [Collections.Generic.List[string]]::new()
+          foreach ($arch in @('x64', 'arm64')) {
+            foreach ($pe in $peNames) {
+              $peFiles.Add("build/win/unsigned-staging/$arch/bin/$pe")
+            }
+          }
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode SignFiles `
+            -JsignJar (Join-Path $env:RUNNER_TEMP 'jsign-jar\jsign.jar') `
+            -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache') `
+            -Files $peFiles.ToArray()
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 (Step S1) exited with $LASTEXITCODE" }
+          Write-Host "Step S1 end (UTC): $([DateTime]::UtcNow.ToString('o'))"
+
+      # Step B1: Pack signed PEs into x64 & ARM64 MSIs (NO secrets).
+      - name: "Step B1: Pack signed PEs into x64 and ARM64 MSIs"
+        env:
+          SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $msiDir = 'build/win/signed-msi'
+          if (Test-Path -LiteralPath $msiDir) { Remove-Item -LiteralPath $msiDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $msiDir | Out-Null
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 msi -Arch x64 `
+            -Bin 'build/win/unsigned-staging/x64/bin' `
+            -WinuiPayload 'build/win/unsigned-staging/x64/winui' `
+            -Out "$msiDir/bopomola-$($env:SHANJIE_VERSION)-x64.msi" -Variant A
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi (x64) exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 msi -Arch arm64 `
+            -Bin 'build/win/unsigned-staging/arm64/bin' `
+            -WinuiPayload 'build/win/unsigned-staging/arm64/winui' `
+            -Out "$msiDir/bopomola-$($env:SHANJIE_VERSION)-arm64.msi" -Variant A
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 msi (arm64) exited with $LASTEXITCODE" }
+
+      # Step S2: Sign & verify both MSIs (secrets in step env ONLY).
+      - name: "Step S2: Sign and verify 2 MSIs (x64 and arm64)"
+        env:
+          SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          WIN_SIGN_EMAIL: ${{ secrets.WIN_SIGN_EMAIL }}
+          WIN_SIGN_TOTP_SECRET: ${{ secrets.WIN_SIGN_TOTP_SECRET }}
+          WIN_SIGN_CARD: ${{ secrets.WIN_SIGN_CARD }}
+          WIN_SIGN_CERT_SHA1: ${{ vars.WIN_SIGN_CERT_SHA1 }}
+          WIN_SIGN_STORETYPE: ${{ vars.WIN_SIGN_STORETYPE }}
+          WIN_SIGN_TSA_URLS: ${{ vars.WIN_SIGN_TSA_URLS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $msiFiles = @(
+            "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-x64.msi",
+            "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-arm64.msi"
+          )
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode SignFiles `
+            -JsignJar (Join-Path $env:RUNNER_TEMP 'jsign-jar\jsign.jar') `
+            -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache') `
+            -Files $msiFiles
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 (Step S2) exited with $LASTEXITCODE" }
+
+      # Step B2: Build x64 & ARM64 setup.exe offline embedding signed MSIs (NO secrets, CARGO_NET_OFFLINE=true).
+      - name: "Step B2: Build x64 and ARM64 setup.exe embedding signed MSIs (offline)"
+        env:
+          SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $setupDir = 'build/win/signed-setup'
+          if (Test-Path -LiteralPath $setupDir) { Remove-Item -LiteralPath $setupDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $setupDir | Out-Null
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Arch x64 `
+            -Msi "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-x64.msi" `
+            -Out "$setupDir/bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup (x64) exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/build-msi.ps1 setup -Arch arm64 `
+            -Msi "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-arm64.msi" `
+            -Out "$setupDir/bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 setup (arm64) exited with $LASTEXITCODE" }
+
+      # Step S3: Sign & verify both setup.exe and wipe cache on exit (secrets in step env ONLY).
+      - name: "Step S3: Sign and verify 2 setup.exe (x64 and arm64)"
+        env:
+          SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          WIN_SIGN_EMAIL: ${{ secrets.WIN_SIGN_EMAIL }}
+          WIN_SIGN_TOTP_SECRET: ${{ secrets.WIN_SIGN_TOTP_SECRET }}
+          WIN_SIGN_CARD: ${{ secrets.WIN_SIGN_CARD }}
+          WIN_SIGN_CERT_SHA1: ${{ vars.WIN_SIGN_CERT_SHA1 }}
+          WIN_SIGN_STORETYPE: ${{ vars.WIN_SIGN_STORETYPE }}
+          WIN_SIGN_TSA_URLS: ${{ vars.WIN_SIGN_TSA_URLS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $setupFiles = @(
+            "build/win/signed-setup/bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe",
+            "build/win/signed-setup/bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
+          )
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode SignFiles -WipeCacheOnExit `
+            -JsignJar (Join-Path $env:RUNNER_TEMP 'jsign-jar\jsign.jar') `
+            -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache') `
+            -Files $setupFiles
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 (Step S3) exited with $LASTEXITCODE" }
+          Write-Host "Step S3 end (UTC): $([DateTime]::UtcNow.ToString('o'))"
+
+      # Step W0: Mandatory wipe of all 7 candidate signing cache paths (SEC-04, NO secrets).
+      - name: "Step W0: Wipe all 7 candidate signing cache paths"
+        if: always()
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode WipeCache -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache')
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 -Mode WipeCache exited with $LASTEXITCODE" }
+
+      # Step V1: Post-sign MSI, extracted PE/WinUI/data, and setup.exe gate + stage 8 files (SEC-06, NO secrets).
+      - name: "Step V1: Post-sign packaging, extraction, and signature gate"
+        id: verify-and-stage
+        env:
+          SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          WIN_SIGN_CERT_SHA1: ${{ vars.WIN_SIGN_CERT_SHA1 }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $v = $env:SHANJIE_VERSION
+          $stagingRoot = [IO.Path]::GetFullPath('build/win/unsigned-staging', (Get-Location).Path)
+          $stagingSums = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+          foreach ($line in [IO.File]::ReadAllLines((Join-Path $stagingRoot 'staging-sums.sha256'))) {
+            if ($line -cmatch '^([0-9a-f]{64})  (.+)$') {
+              $stagingSums[$Matches[2]] = $Matches[1]
+            }
+          }
+
+          $x64Msi = "build/win/signed-msi/bopomola-$v-x64.msi"
+          $arm64Msi = "build/win/signed-msi/bopomola-$v-arm64.msi"
+          $x64Setup = "build/win/signed-setup/bopomola-$v-x64-setup.exe"
+          $arm64Setup = "build/win/signed-setup/bopomola-$v-arm64-setup.exe"
+
+          foreach ($spec in @(
+            @{ Arch = 'x64';   Msi = $x64Msi;   Work = 'build/win/verify-x64' },
+            @{ Arch = 'arm64'; Msi = $arm64Msi; Work = 'build/win/verify-arm64' }
+          )) {
+            $arch = $spec.Arch
+            $msiWork = [IO.Path]::GetFullPath($spec.Work, (Get-Location).Path)
+            $global:LASTEXITCODE = 0
+            ./scripts/windows/check-msi.ps1 -Arch $arch -Msi $spec.Msi -Work $msiWork
+            if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 ($arch) exited with $LASTEXITCODE" }
+
+            [xml]$doc = [IO.File]::ReadAllText((Join-Path $msiWork 'decompiled.wxs'))
+            $ns = [Xml.XmlNamespaceManager]::new($doc.NameTable)
+            $ns.AddNamespace('w', 'http://schemas.microsoft.com/wix/2006/wi')
+            $extractDir = Join-Path $msiWork 'x'
+
+            $extractedFiles = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($fNode in @($doc.SelectNodes('//w:File', $ns))) {
+              $dirs = [Collections.Generic.List[Xml.XmlNode]]::new()
+              for ($p = $fNode.ParentNode; $p -is [Xml.XmlElement]; $p = $p.ParentNode) {
+                if ($p.LocalName -ceq 'Directory') { $dirs.Insert(0, $p) }
+              }
+              $at = -1
+              for ($i = 0; $i -lt $dirs.Count; $i++) {
+                $idAttr = $dirs[$i].Attributes['Id']
+                if ($idAttr -and $idAttr.Value -ceq 'InstallDir') { $at = $i }
+              }
+              if ($at -lt 0) { continue }
+              $fName = $fNode.Attributes['Name'].Value
+              $rel = (@($dirs | Select-Object -Skip ($at + 1) | ForEach-Object { $_.Attributes['Name'].Value }) + $fName) -join '\'
+              $srcAttr = if ($fNode.Attributes['Source']) { $fNode.Attributes['Source'].Value } elseif ($fNode.Attributes['SourceFile']) { $fNode.Attributes['SourceFile'].Value } else { $null }
+              if (-not $srcAttr) { throw "error: extracted file node missing Source for $arch/$rel" }
+              $resolved = if ([IO.Path]::IsPathRooted($srcAttr)) { $srcAttr } else { Join-Path $extractDir ($srcAttr -replace '^SourceDir\\', '') }
+              $extractedFiles[$rel] = $resolved
+            }
+
+            $toVerify = [Collections.Generic.List[string]]::new()
+            foreach ($pe in @('shanjie_tip.dll', 'shanjie_tip32.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe')) {
+              if (-not $extractedFiles.ContainsKey($pe)) {
+                throw "error: extracted $arch MSI missing PE $pe"
+              }
+              $extPath = $extractedFiles[$pe]
+              $signedSrc = Join-Path $stagingRoot "$arch\bin\$pe"
+              $extSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extPath).Hash.ToLowerInvariant()
+              $srcSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $signedSrc).Hash.ToLowerInvariant()
+              if ($extSha -cne $srcSha) {
+                throw "error: extracted $arch/$pe SHA-256 ($extSha) differs from signed bin ($srcSha)"
+              }
+              $toVerify.Add($extPath)
+            }
+
+            $caNodes = @($doc.SelectNodes("//w:Binary[@Id='InstallerCa']", $ns))
+            if ($caNodes.Count -ne 1) {
+              throw "error: expected 1 Binary[@Id='InstallerCa'] in $arch decompiled.wxs, found $($caNodes.Count)"
+            }
+            $caSrcAttr = if ($caNodes[0].Attributes['Source']) { $caNodes[0].Attributes['Source'].Value } elseif ($caNodes[0].Attributes['SourceFile']) { $caNodes[0].Attributes['SourceFile'].Value } else { $null }
+            if (-not $caSrcAttr) { throw "error: Binary[@Id='InstallerCa'] missing SourceFile in $arch decompiled.wxs" }
+            $caExtracted = if ([IO.Path]::IsPathRooted($caSrcAttr)) { $caSrcAttr } else { Join-Path $extractDir ($caSrcAttr -replace '^SourceDir\\', '') }
+            $caSignedSrc = Join-Path $stagingRoot "$arch\bin\installer-ca.dll"
+            $caExtSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $caExtracted).Hash.ToLowerInvariant()
+            $caSrcSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $caSignedSrc).Hash.ToLowerInvariant()
+            if ($caExtSha -cne $caSrcSha) {
+              throw "error: extracted $arch Binary/InstallerCa SHA-256 ($caExtSha) differs from signed installer-ca.dll ($caSrcSha)"
+            }
+            $caTempDll = Join-Path $msiWork 'installer-ca-verify.dll'
+            Copy-Item -LiteralPath $caExtracted -Destination $caTempDll -Force
+            $toVerify.Add($caTempDll)
+
+            $global:LASTEXITCODE = 0
+            ./scripts/windows/sign-windows.ps1 -Mode VerifyFiles -Files $toVerify.ToArray()
+            if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 -Mode VerifyFiles ($arch extracted PEs) exited with $LASTEXITCODE" }
+
+            # Verify extracted data binaries and Microsoft-signed WinUI 3 payload still match staging-sums.sha256 byte-for-byte.
+            foreach ($dataPair in @(
+              @{ MsiRel = 'data\lexicon\lexicon-core.sjlx'; StgKey = "$arch/bin/lexicon-core.sjlx" },
+              @{ MsiRel = 'data\lexicon\predidx-core.sjpi'; StgKey = "$arch/bin/predidx-core.sjpi" },
+              @{ MsiRel = 'data\lm\bigram.sjli';            StgKey = "$arch/bin/bigram.sjli" }
+            )) {
+              if (-not $extractedFiles.ContainsKey($dataPair.MsiRel)) {
+                throw "error: extracted $arch MSI missing data file $($dataPair.MsiRel)"
+              }
+              $gotDataSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extractedFiles[$dataPair.MsiRel]).Hash.ToLowerInvariant()
+              if ($gotDataSha -cne $stagingSums[$dataPair.StgKey]) {
+                throw "error: extracted $arch $($dataPair.MsiRel) SHA-256 changed ($gotDataSha != $($stagingSums[$dataPair.StgKey]))"
+              }
+            }
+            $winuiPrefix = "$arch/winui/"
+            $winuiChecked = 0
+            foreach ($k in $stagingSums.Keys) {
+              if (-not $k.StartsWith($winuiPrefix, [StringComparison]::Ordinal)) { continue }
+              $winuiRel = ($k.Substring($winuiPrefix.Length)) -replace '/', '\'
+              if (-not $extractedFiles.ContainsKey($winuiRel)) {
+                throw "error: extracted $arch MSI missing WinUI file $winuiRel"
+              }
+              $gotWinuiSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $extractedFiles[$winuiRel]).Hash.ToLowerInvariant()
+              if ($gotWinuiSha -cne $stagingSums[$k]) {
+                throw "error: extracted $arch WinUI file $winuiRel SHA-256 changed ($gotWinuiSha != $($stagingSums[$k]))"
+              }
+              $winuiChecked++
+            }
+            if ($winuiChecked -lt 1) {
+              throw "error: verified 0 WinUI files for $arch"
+            }
+            Write-Host "Verified $arch extracted MSI: 6 signed PEs, 3 untouched data binaries, and $winuiChecked untouched WinUI files"
+          }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Arch x64 -Setup $x64Setup -Msi $x64Msi -ExpectedVersion $v
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 (x64) exited with $LASTEXITCODE" }
+
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/check-setup.ps1 -Arch arm64 -Setup $arm64Setup -Msi $arm64Msi -ExpectedVersion $v
+          if ($LASTEXITCODE -ne 0) { throw "check-setup.ps1 (arm64) exited with $LASTEXITCODE" }
+
+          # Stage the exact 4 signed release installers + 4 ASCII LF-only .sha256 files.
+          $releaseDir = 'build/win/release'
+          if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $releaseDir | Out-Null
+
+          $releaseItems = @(
+            @($x64Msi,     "bopomola-$v-x64.msi"),
+            @($x64Setup,   "bopomola-$v-x64-setup.exe"),
+            @($arm64Msi,   "bopomola-$v-arm64.msi"),
+            @($arm64Setup, "bopomola-$v-arm64-setup.exe")
+          )
+          $finalSignVerify = [Collections.Generic.List[string]]::new()
+          foreach ($item in $releaseItems) {
+            $src = $item[0]
+            $name = $item[1]
+            if ($name -cnotmatch '^[A-Za-z0-9._-]+$') {
+              throw "error: installer filename '$name' contains disallowed characters"
+            }
+            $dst = Join-Path $releaseDir $name
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            if ((Get-Item -LiteralPath $dst).Length -le 0) {
+              throw "error: installer '$name' is empty"
+            }
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($sha -cnotmatch '^[0-9a-f]{64}$') {
+              throw "error: invalid SHA-256 '$sha' for '$name'"
+            }
+            $line = "$sha  $name`n"
+            $shaDst = [IO.Path]::GetFullPath("$dst.sha256", (Get-Location).Path)
+            [IO.File]::WriteAllBytes($shaDst, [Text.Encoding]::ASCII.GetBytes($line))
+            Write-Host "$sha  $name"
+            $finalSignVerify.Add($dst)
+          }
+
+          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", "bopomola-$v-arm64.msi", "bopomola-$v-arm64.msi.sha256", "bopomola-$v-arm64-setup.exe", "bopomola-$v-arm64-setup.exe.sha256") | Sort-Object
+          $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
+          if ($actualReleaseFiles.Count -ne 8 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
+            throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
+          }
+
+          # Re-run Verify-SignedFile on all 4 final staged release files.
+          $global:LASTEXITCODE = 0
+          ./scripts/windows/sign-windows.ps1 -Mode VerifyFiles -Files $finalSignVerify.ToArray()
+          if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 -Mode VerifyFiles (final release) exited with $LASTEXITCODE" }
+
+          # Compute sums-sha256 over the fixed-order concatenation of the 4 .sha256 files.
+          $sumOrder = @(
+            "bopomola-$v-arm64-setup.exe.sha256",
+            "bopomola-$v-arm64.msi.sha256",
+            "bopomola-$v-x64-setup.exe.sha256",
+            "bopomola-$v-x64.msi.sha256"
+          )
+          $ms = [IO.MemoryStream]::new()
+          $sha256 = [Security.Cryptography.SHA256]::Create()
+          try {
+            foreach ($sf in $sumOrder) {
+              $b = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath((Join-Path $releaseDir $sf), (Get-Location).Path))
+              $ms.Write($b, 0, $b.Length)
+            }
+            $sumsSha = ([BitConverter]::ToString($sha256.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant()
+          } finally {
+            $sha256.Dispose()
+            $ms.Dispose()
+          }
+          Write-Host "windows-release sums-sha256: $sumsSha"
+          "sums-sha256=$sumsSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload signed Windows release installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-release
