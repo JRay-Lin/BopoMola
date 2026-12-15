@@ -150,7 +150,8 @@
 <pre><code>tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &amp;&amp;
   gpg --show-keys --with-fingerprint "$tmp" &amp;&amp;
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &amp;&amp;
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &amp;&amp;
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&amp;&amp;want{f=$10; want=0} END{exit !(p==1 &amp;&amp; !bad &amp;&amp; f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &amp;&amp;
   sudo install -D -m 0644 "$tmp" /usr/share/keyrings/bopomola.asc
 rm -f "$tmp"</code></pre>
 <p>2. 建立 deb822 來源設定檔 <code>/etc/apt/sources.list.d/bopomola.sources</code>：</p>
@@ -166,17 +167,21 @@ EOF</code></pre>
 <pre><code>sudo apt update &amp;&amp; sudo apt install bopomola-engine bopomola-settings
 # 若使用 fcitx5：
 # sudo apt install bopomola-fcitx5</code></pre>
-<p>更新：<code>sudo apt update &amp;&amp; sudo apt upgrade</code>。解除安裝並移除套件庫與本機使用者資料（若自訂 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code> 亦會一併清除）：</p>
+<p>更新：<code>sudo apt update &amp;&amp; sudo apt upgrade</code>。解除安裝並移除套件庫與本機使用者資料（僅採用絕對路徑的 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code>，未設或相對路徑時改清預設的 <code>~/.config</code>、<code>~/.local/share</code>、<code>~/.cache</code>）：</p>
 <pre><code>sudo apt purge 'bopomola-*'
 sudo rm -f /etc/apt/sources.list.d/bopomola.sources /usr/share/keyrings/bopomola.asc
-rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"</code></pre>
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done</code></pre>
 
 <h3>Fedora 44／45（官方 DNF 套件庫）</h3>
 <p>1. 下載官方簽章公鑰至暫存檔，顯示並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）通過後再安裝至本機（下載或驗證失敗時不會覆寫既有金鑰）：</p>
 <pre><code>tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &amp;&amp;
   gpg --show-keys --with-fingerprint "$tmp" &amp;&amp;
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &amp;&amp;
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &amp;&amp;
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&amp;&amp;want{f=$10; want=0} END{exit !(p==1 &amp;&amp; !bad &amp;&amp; f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &amp;&amp;
   sudo install -D -m 0644 "$tmp" /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 rm -f "$tmp"</code></pre>
 <p>2. 建立套件庫設定檔 <code>/etc/yum.repos.d/bopomola.repo</code>（固定使用本機金鑰檔並同時驗證套件與套件庫中繼資料簽章）：</p>
@@ -193,10 +198,13 @@ EOF</code></pre>
 <pre><code>sudo dnf install bopomola-engine bopomola-settings
 # 若使用 fcitx5：
 # sudo dnf install bopomola-fcitx5</code></pre>
-<p>更新：<code>sudo dnf upgrade</code>。解除安裝並移除套件庫與本機使用者資料（若自訂 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code> 亦會一併清除）：</p>
+<p>更新：<code>sudo dnf upgrade</code>。解除安裝並移除套件庫與本機使用者資料（僅採用絕對路徑的 <code>XDG_CONFIG_HOME</code>／<code>XDG_DATA_HOME</code>／<code>XDG_CACHE_HOME</code>，未設或相對路徑時改清預設的 <code>~/.config</code>、<code>~/.local/share</code>、<code>~/.cache</code>）：</p>
 <pre><code>sudo dnf remove 'bopomola-*'
 sudo rm -f /etc/yum.repos.d/bopomola.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
-rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"</code></pre>
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done</code></pre>
 
 <h3>第一次使用與手動下載（Linux）</h3>
 <ul>

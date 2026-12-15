@@ -153,7 +153,8 @@ brew install --cask nanako0129/tap/bopomola
 tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
   gpg --show-keys --with-fingerprint "$tmp" &&
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
   sudo install -D -m 0644 "$tmp" /usr/share/keyrings/bopomola.asc
 rm -f "$tmp"
 
@@ -172,7 +173,16 @@ sudo apt update && sudo apt install bopomola-engine bopomola-settings
 # sudo apt install bopomola-fcitx5
 ```
 
-更新：`sudo apt update && sudo apt upgrade`。解除安裝：`sudo apt purge 'bopomola-*'` 並移除 `/etc/apt/sources.list.d/bopomola.sources`、`/usr/share/keyrings/bopomola.asc` 與使用者資料 `rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`（未自訂 XDG 時即 `~/.config/bopomola`、`~/.local/share/bopomola`、`~/.cache/bopomola`）。
+更新：`sudo apt update && sudo apt upgrade`。解除安裝（移除套件、套件庫與本機使用者資料；僅採用絕對路徑的 XDG 變數，未設或相對路徑時清預設的 `~/.config`、`~/.local/share`、`~/.cache`）：
+
+```bash
+sudo apt purge 'bopomola-*'
+sudo rm -f /etc/apt/sources.list.d/bopomola.sources /usr/share/keyrings/bopomola.asc
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
+```
 
 **Fedora 44／45（官方 DNF 套件庫）**：
 
@@ -181,7 +191,8 @@ sudo apt update && sudo apt install bopomola-engine bopomola-settings
 tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
   gpg --show-keys --with-fingerprint "$tmp" &&
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
   sudo install -D -m 0644 "$tmp" /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 rm -f "$tmp"
 
@@ -201,7 +212,16 @@ sudo dnf install bopomola-engine bopomola-settings
 # sudo dnf install bopomola-fcitx5
 ```
 
-更新：`sudo dnf upgrade`。解除安裝：`sudo dnf remove 'bopomola-*'` 並移除 `/etc/yum.repos.d/bopomola.repo`、`/etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola` 與使用者資料 `rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`（未自訂 XDG 時即 `~/.config/bopomola`、`~/.local/share/bopomola`、`~/.cache/bopomola`）。
+更新：`sudo dnf upgrade`。解除安裝（移除套件、套件庫與本機使用者資料；僅採用絕對路徑的 XDG 變數，未設或相對路徑時清預設的 `~/.config`、`~/.local/share`、`~/.cache`）：
+
+```bash
+sudo dnf remove 'bopomola-*'
+sudo rm -f /etc/yum.repos.d/bopomola.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
+```
 
 **手動下載（GitHub Releases）**：亦可從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載對應發行版與架構的 `bopomola-<版本>-linux-<發行版>-<架構>.tar.gz`、共用 `bopomola-data` 套件與 `bopomola-linux-<版本>-SHA256SUMS{,.asc}`，並以上述同一把公鑰驗證後安裝。裝好後重新登入桌面（或執行 `ibus restart`），在 GNOME「設定 → 鍵盤 → 輸入來源」或 fcitx5 設定工具加入善解輸入法，從應用程式啟動器開啟「善解設定」（或執行 `/usr/libexec/bopomola/bopomola-settings`）。
 

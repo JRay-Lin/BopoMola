@@ -178,7 +178,8 @@ Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, and **Fedora 44 /
 tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
   gpg --show-keys --with-fingerprint "$tmp" &&
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
   sudo install -D -m 0644 "$tmp" /usr/share/keyrings/bopomola.asc
 rm -f "$tmp"
 
@@ -197,7 +198,16 @@ sudo apt update && sudo apt install bopomola-engine bopomola-settings
 # sudo apt install bopomola-fcitx5
 ```
 
-Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall with `sudo apt purge 'bopomola-*'` and remove `/etc/apt/sources.list.d/bopomola.sources`, `/usr/share/keyrings/bopomola.asc`, and user data directories (`rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`, which default to `~/.config/bopomola`, `~/.local/share/bopomola`, and `~/.cache/bopomola` when XDG variables are unset).
+Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall (removes packages, repository config, keyring, and user data; honors only absolute XDG paths and falls back to `~/.config`, `~/.local/share`, and `~/.cache` otherwise):
+
+```sh
+sudo apt purge 'bopomola-*'
+sudo rm -f /etc/apt/sources.list.d/bopomola.sources /usr/share/keyrings/bopomola.asc
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
+```
 
 **Fedora 44 / 45 (official DNF repository)**:
 
@@ -206,7 +216,8 @@ Upgrade with `sudo apt update && sudo apt upgrade`. Uninstall with `sudo apt pur
 tmp="$(mktemp)"
 curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
   gpg --show-keys --with-fingerprint "$tmp" &&
-  gpg --batch --show-keys --with-colons --with-fingerprint "$tmp" | grep -qx 'fpr:::::::::4B8BB98026FF13EF7843713890B6CBC9051F9E24:' &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
   sudo install -D -m 0644 "$tmp" /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 rm -f "$tmp"
 
@@ -226,7 +237,16 @@ sudo dnf install bopomola-engine bopomola-settings
 # sudo dnf install bopomola-fcitx5
 ```
 
-Upgrade with `sudo dnf upgrade`. Uninstall with `sudo dnf remove 'bopomola-*'` and remove `/etc/yum.repos.d/bopomola.repo`, `/etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola`, and user data directories (`rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/bopomola" "${XDG_DATA_HOME:-$HOME/.local/share}/bopomola" "${XDG_CACHE_HOME:-$HOME/.cache}/bopomola"`, which default to `~/.config/bopomola`, `~/.local/share/bopomola`, and `~/.cache/bopomola` when XDG variables are unset).
+Upgrade with `sudo dnf upgrade`. Uninstall (removes packages, repository config, keyring, and user data; honors only absolute XDG paths and falls back to `~/.config`, `~/.local/share`, and `~/.cache` otherwise):
+
+```sh
+sudo dnf remove 'bopomola-*'
+sudo rm -f /etc/yum.repos.d/bopomola.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
+case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac
+case "${XDG_DATA_HOME:-}" in /*) d="$XDG_DATA_HOME" ;; *) d="$HOME/.local/share" ;; esac
+case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; esac
+for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
+```
 
 **Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages, and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings`.
 
