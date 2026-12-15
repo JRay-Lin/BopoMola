@@ -789,6 +789,10 @@ typedef struct ShanjiePredJob ShanjiePredJob;
 //   it inside the call. 2 for any other value (state unchanged), 1 when engine is NULL. Changes nothing the row has now (no output): a row that is
 //   owed stays owed and a job already taken stays valid, whichever way the setting is turned.
 int32_t shanjie_engine_set_pred_async(ShanjieEngine *engine, uint32_t on);
+// set_pred_model: on 1 a row planned for a job (set_pred_async 1) may be ordered by the small model inside shanjie_pred_run (docs/spec/prediction.md
+//   §3.3 step 8); 0 (the default) leaves it as step 7 made it. 2 for any other value (state unchanged), 1 when engine is NULL. Read when a row is
+//   planned (no output).
+int32_t shanjie_engine_set_pred_model(ShanjieEngine *engine, uint32_t on);
 // pred_take: hands out the job of the last plan, once; 0 with *job NULL when there is none (nothing was planned, the row needed no query, the job
 //   was taken, or the row was cleared, computed or planned again since). 1 when engine or job is NULL (*job is set to NULL first whenever job is
 //   non-NULL); 4 internal (the engine is reset in discard mode, *job NULL). Every job handed out must be freed exactly once with shanjie_pred_free.
@@ -820,7 +824,8 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   the state the last call left, then go on as without set_pred_async; the job in hand is then stale. So do the settings that change what the row reads while keeping the
 //   row (set_english, set_abbreviation, set_candidate_length_cap, set_left_context, learning_open / clear, set_today, load_lm, load_tinylm, ...). Pass-through keys (rule 1
 //   modifiers, Page Up and Down outside a vertical window) and the keys the engine eats (rule 1o) leave it owed. Every call that clears the row (set_prediction, set_profile,
-//   set_demote, set_rerank, set_fuzzy, a commit, ...) ends it. The row's content, order and learning are those of the synchronous mode.
+//   set_demote, set_rerank, set_fuzzy, a commit, ...) ends it. The row's content and learning are those of the synchronous mode, and so is its order without
+//   set_pred_model and for a row a catch-up computes; with set_pred_model a job may order the row's unlearned items by the small model (docs/spec/prediction.md §3.3 step 8).
 // Logging: a job and its result hold typed text. Never log them or their pointers (the rules at the top).
 
 // Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the

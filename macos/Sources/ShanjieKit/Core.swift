@@ -186,6 +186,8 @@ final class CoreEngine {
     /// docs/spec/prediction.md §12.2: whether `key`, `pick` and the rerank apply leave the prediction row to a job (the core's default is off, which computes it inside
     /// the call). Sent to every engine `Shell.setUp` makes, with the value of the preference read when the engine was built. The C code.
     func setPredAsync(_ on: Bool) -> Int32 { shanjie_engine_set_pred_async(handle, on ? 1 : 0) }
+    /// docs/spec/prediction.md §3.3 step 8: whether the small model orders a row left to a job (the core's default is off). Sent with `setPredAsync(true)` only. The C code.
+    func setPredModel(_ on: Bool) -> Int32 { shanjie_engine_set_pred_model(handle, on ? 1 : 0) }
 
     /// docs/spec/prediction.md §12.3: whether the prediction row is owed (planned, not applied, caught up or cleared). `nil` on a non-zero code (logged; then
     /// nothing is owed as far as the shell knows).

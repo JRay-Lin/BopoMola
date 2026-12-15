@@ -30,6 +30,9 @@
 //! row instead of computing it in the call. `now` takes the job after every key and every `apply_rerank`, runs and applies it before anything is recorded (the background thread is always in
 //! time); `drop` takes it and never applies it (never in time: only the catch-ups of the keys that read the row remain). Both must leave `--rowstats` byte for byte as `--pred` alone has
 //! it; the tag reads `+pred+async:now` or `+pred+async:drop` so a run is never taken for another.
+//! `--pred-model` (needs one of the two) also turns on `Engine::set_pred_model`, as the macOS shell does: with `now` the rows are ordered by the small model
+//! (docs/spec/prediction.md §3.3 step 8), so `--rowstats` differs in order from `--pred` alone; with `drop` the jobs never run and only the key path is
+//! timed. The tag adds `+predmodel`.
 //!
 //! The engine is the App's: with the small model on, `data/lm/colloquial.sjlm` is loaded when the file exists (`Shell.build()` always loads it
 //! after the small model), `--colloquial FILE` loads that table instead and `--no-colloquial` leaves it out. Loaded, the models line and the
@@ -103,6 +106,7 @@ fn run() -> Result<(), String> {
     // docs/spec/decoder.md §4.8: `--no-word-boost` and `--word-boost V` (both evaluation only).
     let (mut word_boost, mut word_boost_value) = (true, None::<f64>);
     let mut pred = false;
+    let mut pred_model = false;
     let (mut learn_file, mut guard) = (None::<String>, true);
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
@@ -155,6 +159,7 @@ fn run() -> Result<(), String> {
                 }
                 cfg.pred_async = if a == "--pred-async-now" { PredAsync::Now } else { PredAsync::Drop };
             }
+            "--pred-model" => pred_model = true,
             "--key-times" => key_times = Some(val()?),
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
@@ -200,6 +205,9 @@ fn run() -> Result<(), String> {
     }
     if cfg.pred_async != PredAsync::Off && !pred {
         return Err("--pred-async-now and --pred-async-drop need --pred".into());
+    }
+    if pred_model && cfg.pred_async == PredAsync::Off {
+        return Err("--pred-model needs --pred-async-now or --pred-async-drop".into());
     }
     let profile = match profile_name.as_str() {
         "chat" => Profile::Chat,
@@ -311,10 +319,13 @@ fn run() -> Result<(), String> {
     if pred {
         e.set_prediction(true).map_err(|_| "set_prediction failed")?;
         e.set_pred_async(cfg.pred_async != PredAsync::Off);
+        e.set_pred_model(pred_model);
     }
     let pred_tag = match (pred, cfg.pred_async) {
         (false, _) => "+nopred",
         (true, PredAsync::Off) => "+pred",
+        (true, PredAsync::Now) if pred_model => "+pred+async:now+predmodel",
+        (true, PredAsync::Drop) if pred_model => "+pred+async:drop+predmodel",
         (true, PredAsync::Now) => "+pred+async:now",
         (true, PredAsync::Drop) => "+pred+async:drop",
     };

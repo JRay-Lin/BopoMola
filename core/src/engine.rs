@@ -213,6 +213,9 @@ pub struct RerankJob {
     /// docs/spec/semantic-rerank.md §2.4: the engine's row-split pool when the job was made (`Engine::set_rerank_pool`; `None`: one thread),
     /// copied here because the job never reads the engine again. `run` puts it in its thread's scope.
     pool: Option<&'static crate::tinylm::rowpool::Pool>,
+    /// docs/spec/prediction.md §3.3 step 8: counts this job in `model`'s pending rerank jobs from the moment it is made until it has run (or is
+    /// dropped unrun), so the prediction row leaves the model alone meanwhile. Holds no text.
+    pending: crate::tinylm::RerankPending,
 }
 
 /// One stretch's choice: index into the job's paths, and that path when it is not the first.
@@ -252,6 +255,16 @@ impl RerankJob {
     /// The small model's not-transposed products go to the job's row-split pool when it has one (docs/spec/semantic-rerank.md §2.4): the same
     /// bits as on one thread.
     pub fn run(&self) -> RerankResult {
+        // docs/spec/prediction.md §3.3 step 8: no longer pending once it has run, on every way out (a panic included). A job may run again
+        // (`shanjie_rerank_run`); every run counts itself while it runs, so the first run's release does not let the row take the model.
+        struct Ran<'a>(&'a crate::tinylm::RerankPending);
+        impl Drop for Ran<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _active = crate::tinylm::RerankPending::new(&self.model);
+        let _ran = Ran(&self.pending);
         crate::tinylm::rowpool::scope(self.pool, || self.run_scoped())
     }
 
@@ -395,6 +408,90 @@ enum PGroup {
     Mid,
 }
 
+/// docs/spec/prediction.md §3.3 step 8: the items no record weighs keep their places behind the learned ones and are ordered among themselves by the
+/// small model's log10 P per character (`scores`, made by the job; stable: equal values keep the order of step 7). A row with an English item
+/// (§3.5), fewer than two unlearned items, or an item the job did not score is left as step 7 made it.
+fn order_pred_by_model(all: &mut Vec<Pred>, scores: &HashMap<(usize, String), f64>) {
+    let learned = all.iter().take_while(|p| p.weight > 0.0).count();
+    if all.len() - learned < 2 || all.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
+        return;
+    }
+    let Some(v) = all[learned..].iter().map(|p| scores.get(&(p.start, p.word.clone())).copied()).collect::<Option<Vec<f64>>>() else { return };
+    let mut tail: Vec<(f64, Pred)> = v.into_iter().zip(all.drain(learned..)).collect();
+    tail.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.extend(tail.into_iter().map(|(_, p)| p));
+}
+
+/// docs/spec/prediction.md §3.3 steps 2 to 7 on what the queries returned, each item weighed by `weight` (0 for a start whose gate is shut): the row
+/// before step 8. `finish_pred` weighs with the learner; the job (`PredJob::score_hits`) with the weights the plan copied (`PQuery::weights`), the
+/// same numbers, to score only the items that end up in the row.
+fn assemble_row(qs: &[PQuery], hits: &[Vec<PHit>], weight: &dyn Fn(&PQuery, &PHit) -> f64) -> Vec<Pred> {
+    // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
+    let weigh = |q: &PQuery, i: usize, h: &PHit| -> Option<Pred> {
+        let weight = weight(q, h);
+        (i < PREDICT_MAX || weight > 0.0).then(|| Pred { word: h.word.clone(), reading: h.reading.clone(), start: q.start, key: q.key.clone(), weight })
+    };
+    let items = |q: &PQuery, hits: &[PHit]| -> Vec<Pred> {
+        hits.iter().enumerate().filter_map(|(i, h)| weigh(q, i, h)).filter(|p| p.word != q.shown).collect()
+    };
+    let (mut long, mut cursor_items, mut mid_items) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cuts: HashMap<String, (Pred, &PHit)> = HashMap::new();
+    for (q, hits) in qs.iter().zip(hits) {
+        match q.group {
+            PGroup::Long => long.extend(items(q, hits)),
+            PGroup::Cursor => cursor_items.extend(items(q, hits)),
+            PGroup::Mid => mid_items.extend(items(q, hits)),
+            // docs/spec/prediction.md §6: the abbreviation's cuts merge, a word kept once, a successor-class hit before a plain one, then by score.
+            PGroup::Cut => {
+                for (i, h) in hits.iter().enumerate() {
+                    if let Some(p) = weigh(q, i, h).filter(|p| !p.word.is_empty()) {
+                        if cuts.get(&h.word).is_none_or(|o| cut_better(h, o.1)) {
+                            cuts.insert(h.word.clone(), (p, h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut mixed: Vec<(Pred, &PHit)> = cuts.into_values().collect();
+    mixed.sort_by(|a, b| cut_order(a.1, b.1));
+    cursor_items.extend(mixed.into_iter().map(|(p, _)| p));
+    // Step 4: L keeps the first position of a word and the largest weight of its copies.
+    let mut best: HashMap<String, f64> = HashMap::new();
+    for p in &long {
+        let w = best.entry(p.word.clone()).or_insert(0.0);
+        *w = w.max(p.weight);
+    }
+    let mut words = HashSet::new();
+    long.retain(|p| words.insert(p.word.clone()));
+    long.iter_mut().for_each(|p| p.weight = best[&p.word]);
+    // Step 5: learned items are exempt from the cap of 3 positions; the order inside head and tail is L's, and the
+    // stable sort below puts the learned ones first, so a partition gives the same row as "learned, then L[0..3]".
+    let (head, tail): (Vec<_>, Vec<_>) = long.into_iter().enumerate().partition(|(i, p)| p.weight > 0.0 || *i < PREDICT_LONG_CAP);
+    let (head, tail) = (head.into_iter().map(|x| x.1), tail.into_iter().map(|x| x.1));
+    let mut all: Vec<Pred> = head.chain(cursor_items).chain(tail).chain(mid_items).collect();
+    all.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // step 6: stable
+    let mut words = HashSet::new();
+    all.retain(|p| words.insert(p.word.clone())); // step 7
+    all.truncate(PREDICT_MAX);
+    all
+}
+
+/// docs/spec/prediction.md §6: of two cuts' hits for one word the one kept: a successor-class hit before a plain one, then the higher score.
+fn cut_better(h: &PHit, o: &PHit) -> bool {
+    (h.is_succ && !o.is_succ) || (h.is_succ == o.is_succ && h.score > o.score)
+}
+
+/// docs/spec/prediction.md §6: the order of the merged cuts: successor-class hits first, then by score, shorter words, reading, word.
+fn cut_order(a: &PHit, b: &PHit) -> std::cmp::Ordering {
+    b.is_succ
+        .cmp(&a.is_succ)
+        .then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| a.word.chars().count().cmp(&b.word.chars().count()))
+        .then_with(|| a.reading.join("-").cmp(&b.reading.join("-")))
+        .then_with(|| a.word.cmp(&b.word))
+}
+
 /// What a query calls: the general `predict_capped` (with the history word), the digit context's `predict_digits_capped` (with its history word), or
 /// `predict_english_capped` for the English token `word` (its follower list is found again in the job's table) and the history word.
 enum PCall {
@@ -412,8 +509,14 @@ struct PQuery {
     key: String,
     /// The text the start's span shows now: an item that spells it is no prediction (docs/spec/prediction.md §3.3 step 1). Empty for a cut.
     shown: String,
+    /// The left context and the display before the start: what the small model reads in front of an item (docs/spec/prediction.md §3.3 step 8).
+    /// Empty when the plan cannot order the row with the model (the same condition as `need_weights` in `plan_pred`).
+    before: String,
     /// Whether a record of the learner can match this start (`PREDICT_SCAN` instead of `PREDICT_MAX`); decides whether items are weighed.
     gate: bool,
+    /// docs/spec/prediction.md §3.3 step 8: every weight `learned_weight` can give an item of this start, as (reading, word, weight), so the job can
+    /// run steps 2 to 7 itself (`assemble_row`). Empty when the gate is shut; `None` when the gate opened without the record scan (`scan_gate` off).
+    weights: Option<Vec<(Vec<String>, String, f64)>>,
     call: PCall,
     units: Vec<Unit>,
     mode: Mode,
@@ -424,6 +527,8 @@ struct PQuery {
 /// The queries of one plan, in the order `recompute_pred` runs them: long starts, the cursor start, positions inside words.
 struct PredPlan {
     qs: Vec<PQuery>,
+    /// docs/spec/prediction.md §3.3 step 8: the small model when the plan decided the row is ordered by it; `None` otherwise.
+    model: Option<Arc<TinyLm>>,
 }
 
 /// One entry a `predict_*_capped` call returned. `score` and `is_succ` mean something for a general query only: the cuts of the abbreviation composer
@@ -446,6 +551,8 @@ pub struct PredJob {
     etable: Option<Arc<EnglishTable>>,
     ecache: Option<Arc<EnWords>>,
     plan: Arc<PredPlan>,
+    /// The engine's current `pred_gen`: a job that is already stale skips the small model (docs/spec/prediction.md §12.3).
+    live: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The output of `PredJob::run`, for `Engine::apply_pred_job`. Holds input text, so no `Debug`.
@@ -453,15 +560,32 @@ pub struct PredResult {
     generation: u64,
     plan: Arc<PredPlan>,
     hits: Vec<Vec<PHit>>,
+    /// docs/spec/prediction.md §3.3 step 8: the small model's log10 P per character of every hit, by (start, word); `None` when the plan did not
+    /// ask for it, the job was stale before scoring, or the model returned an error.
+    model: Option<HashMap<(usize, String), f64>>,
     /// Measurement only: the time of each query's `predict_*_capped` call, for the probe's records.
     #[cfg(feature = "pred-probe")]
     nanos: Vec<u64>,
+}
+
+impl PredResult {
+    /// Test hook (docs/spec/prediction.md §3.3 step 8): whether the job ran the small model on its hits. Reads only.
+    pub fn model_scored(&self) -> bool {
+        self.model.is_some()
+    }
 }
 
 impl PredJob {
     /// docs/spec/prediction.md §12.1: every query's `predict_*_capped`, its entries handed back as they came. Touches no engine; the prediction index was
     /// built when the job was planned, so this never builds it.
     pub fn run(&self) -> PredResult {
+        self.run_hooked(&mut |_| {})
+    }
+
+    /// Test hook (docs/spec/prediction.md §3.3 step 8): `run`, calling `before_start(i)` before the small model may score the i-th start (in
+    /// `score_hits`, before its checks), so a test can plan a rerank job or a newer row between two starts.
+    #[doc(hidden)]
+    pub fn run_hooked(&self, before_start: &mut dyn FnMut(usize)) -> PredResult {
         let idx = self.st.capped.predict_index(&self.st.lm);
         let lm = &self.st.lm;
         let hit3 = |(word, _, reading): (String, f64, Vec<String>)| PHit { word, score: 0.0, is_succ: false, reading };
@@ -489,7 +613,92 @@ impl PredJob {
             nanos.push(started.elapsed().as_nanos() as u64);
             hits.push(h);
         }
-        PredResult { generation: self.generation, plan: self.plan.clone(), hits, #[cfg(feature = "pred-probe")] nanos }
+        let model = self.score_hits(&hits, before_start);
+        PredResult { generation: self.generation, plan: self.plan.clone(), hits, model, #[cfg(feature = "pred-probe")] nanos }
+    }
+
+    /// docs/spec/prediction.md §3.3 step 8, on this thread: the words each start can put in the row scored once under that start's text, through the
+    /// rerank jobs' shared-prefix path (`TinyLm::ll_pred`, keyed with `key_for_len` for the start's longest word) on this thread in the row's own
+    /// scratch. A start offers
+    /// at most `PREDICT_MAX` words: its query's first ones (the abbreviation's cuts merged first, as step 3 merges them), without the text it shows.
+    /// Checked before every start: once the engine has planned a newer row (the result would be dropped anyway) the rest is skipped, so typing fast
+    /// spends no inference on stale rows.
+    fn score_hits(&self, hits: &[Vec<PHit>], before_start: &mut dyn FnMut(usize)) -> Option<HashMap<(usize, String), f64>> {
+        let tl = self.plan.model.as_ref()?;
+        let mut by_start: Vec<(usize, &str, Vec<&str>)> = Vec::new();
+        let mut cuts: Vec<&PHit> = Vec::new();
+        let mut cut_at: Option<(usize, &str)> = None;
+        for (q, h) in self.plan.qs.iter().zip(hits) {
+            // Only the first `PREDICT_MAX` hits can be unlearned items of the row (step 2 keeps a later hit only for its weight), and learned items are
+            // not reordered, so the rest need no score.
+            let first = h.iter().take(PREDICT_MAX).filter(|x| !x.word.is_empty() && x.word != q.shown);
+            if q.group == PGroup::Cut {
+                cut_at = Some((q.start, q.before.as_str()));
+                for x in first {
+                    match cuts.iter().position(|o| o.word == x.word) {
+                        Some(i) if cut_better(x, cuts[i]) => cuts[i] = x,
+                        Some(_) => {}
+                        None => cuts.push(x),
+                    }
+                }
+                continue;
+            }
+            let i = match by_start.iter().position(|(st, ..)| *st == q.start) {
+                Some(i) => i,
+                None => {
+                    by_start.push((q.start, q.before.as_str(), Vec::new()));
+                    by_start.len() - 1
+                }
+            };
+            for x in first {
+                if !by_start[i].2.contains(&x.word.as_str()) {
+                    by_start[i].2.push(x.word.as_str());
+                }
+            }
+        }
+        if let Some((st, before)) = cut_at {
+            cuts.sort_by(|a, b| cut_order(a, b));
+            by_start.push((st, before, cuts.into_iter().take(PREDICT_MAX).map(|x| x.word.as_str()).collect()));
+        }
+        // Steps 2 to 7 here when every start's weights are known (`PQuery::weights`): only the unlearned items of the row that `finish_pred` will
+        // make are scored (each start keeps the key length of every word it offers, so the scores are those of scoring them all), and a row with
+        // fewer than two of them, or an English item, runs no model (step 8 would leave it).
+        let keep: Option<HashSet<(usize, String)>> = if self.plan.qs.iter().all(|q| q.weights.is_some()) {
+            let weight = |q: &PQuery, h: &PHit| {
+                q.weights.as_ref().and_then(|t| t.iter().find(|(r, w, _)| *r == h.reading && *w == h.word)).map_or(0.0, |x| x.2)
+            };
+            let row = assemble_row(&self.plan.qs, hits, &weight);
+            let learned = row.iter().take_while(|p| p.weight > 0.0).count();
+            if row.len() - learned < 2 || row.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX)) {
+                return None;
+            }
+            Some(row.into_iter().skip(learned).map(|p| (p.start, p.word)).collect())
+        } else {
+            None
+        };
+        let mut out = HashMap::new();
+        let starts = by_start.into_iter().filter_map(|(st, before, words)| {
+            let n = words.iter().map(|w| w.chars().count()).max().unwrap_or(1);
+            let words: Vec<&str> = match &keep {
+                Some(k) => words.into_iter().filter(|w| k.contains(&(st, w.to_string()))).collect(),
+                None => words,
+            };
+            (!words.is_empty()).then_some((st, before, words, n))
+        });
+        for (i, (st, before, words, n)) in starts.enumerate() {
+            before_start(i);
+            // A newer row was planned, or a rerank job is planned, waiting or running (it has the model first): the row keeps step 7's order.
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != self.generation || tl.rerank_pending() {
+                return None;
+            }
+            let key = tl.key_for_len(before, n);
+            // On this thread only (no rerank pool) and in the row's own scratch; `None` when another row job holds it.
+            let ll = crate::tinylm::rowpool::scope(None, || tl.ll_pred(&words, &key))?.ok()?;
+            for (w, v) in words.into_iter().zip(ll) {
+                out.insert((st, w.to_string()), v / w.chars().count().max(1) as f64);
+            }
+        }
+        Some(out)
     }
 
     /// Test hook (the FFI panic test): every query's context key and shown text, so an injected panic payload carries input text.
@@ -1572,8 +1781,12 @@ pub struct Engine {
     pred_dirty: bool,
     /// docs/spec/prediction.md §12: the row is planned on the key path and computed elsewhere (`set_pred_async`, default off).
     pred_async: bool,
+    /// docs/spec/prediction.md §3.3 step 8: the small model may order a row planned for another thread (`set_pred_model`, default off).
+    pred_model: bool,
     /// docs/spec/prediction.md §12.3: renewed (from the process-wide counter, like `generation`) whenever something the row reads changes or the row is cleared, planned or applied.
     pred_gen: u64,
+    /// `pred_gen` shared with the jobs in flight, so a stale job skips the small model (`PredJob::score_hits`).
+    pred_live: Arc<std::sync::atomic::AtomicU64>,
     /// docs/spec/prediction.md §12.3: a job was planned for the current `pred_gen` and the row has not been applied, caught up or cleared since. While set, `pred` is empty and `pred_sel` is `None`.
     pred_owed: bool,
     /// The job of the last plan, until `take_pred_job` or the next change.
@@ -2942,7 +3155,9 @@ impl Engine {
             scan_gate: true,
             pred_dirty: false,
             pred_async: false,
+            pred_model: false,
             pred_gen: next_generation(),
+            pred_live: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pred_owed: false,
             pred_job: None,
             pred_catch_ups: 0,
@@ -3375,6 +3590,13 @@ impl Engine {
         self.pred_async = on;
     }
 
+    /// docs/spec/prediction.md §3.3 step 8: whether a row planned for another thread (`set_pred_async`) may be ordered by the small model (default off:
+    /// the row is step 7's, as it always was). A shell turns it on only where it measured the job (the macOS shell). It changes nothing the row has
+    /// now: it is read when a row is planned.
+    pub fn set_pred_model(&mut self, on: bool) {
+        self.pred_model = on;
+    }
+
     /// The job of the last plan, once. `None` when the last row needed none (it is empty, an English run's, or was computed inside the call) or the job was taken.
     pub fn take_pred_job(&mut self) -> Option<PredJob> {
         self.pred_job.take()
@@ -3400,6 +3622,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
         self.finish_pred(r);
         self.handled().map(Some)
     }
@@ -3540,6 +3763,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn read_learner(&self) -> Option<&Learner> {
@@ -6200,6 +6424,7 @@ impl Engine {
         self.pred_owed = false;
         self.pred_job = None;
         self.pred_gen = next_generation();
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// docs/spec/macos-shell.md §8.6.4: the output value of a prediction row, 2 when the setting is vertical and
@@ -6262,7 +6487,7 @@ impl Engine {
     /// Empty while off, without a model (except open non-ASCII letters-only English runs, which compute `run_row()` without a
     /// model, docs/spec/prediction.md §3.5), when the cursor is not at the end, or when the candidate window is open.
     fn recompute_pred(&mut self) {
-        if let Some(job) = self.plan_pred() {
+        if let Some(job) = self.plan_pred(false) {
             let r = job.run();
             self.finish_pred(r);
         }
@@ -6274,7 +6499,7 @@ impl Engine {
         if !self.pred_async {
             return self.recompute_pred();
         }
-        if let Some(job) = self.plan_pred() {
+        if let Some(job) = self.plan_pred(true) {
             self.pred_owed = true;
             self.pred_job = Some(job);
         }
@@ -6296,7 +6521,9 @@ impl Engine {
 
     /// docs/spec/prediction.md §12.1, the plan: everything `recompute_pred` does on the main thread, up to the `predict_*_capped` calls. Clears the row
     /// first (as it always did) and returns the queries as a job, or `None` when there is none to run: the row is then final (empty, or an English run's).
-    fn plan_pred(&mut self) -> Option<PredJob> {
+    /// `background`: the job goes to another thread (`refresh_pred` with `set_pred_async`), the only case the small model may order the row (§3.3
+    /// step 8); a row computed on the key path (`recompute_pred`, `catch_up_pred`) never runs it.
+    fn plan_pred(&mut self, background: bool) -> Option<PredJob> {
         self.clear_pred();
         if self.layout == Layout::Pinyin {
             return None;
@@ -6353,6 +6580,13 @@ impl Engine {
         let disp: Vec<char> = self.display.chars().collect();
         let off = |i: usize| (0..i).map(|j| self.token_width(j)).sum::<usize>().min(disp.len());
         let learned = self.learning_read && !self.learner.is_empty();
+        let today = self.today();
+        // docs/spec/prediction.md §3.3 step 8: the weights are copied into the plan only when the small model may order this row; every other plan
+        // (synchronous mode, the hosts without `set_pred_model`, a row computed on the key path) keeps the gate's early exit and copies nothing.
+        let need_weights = background && self.pred_async && self.pred_model && self.jobs_on();
+        // docs/spec/semantic-rerank.md §5.2: the text the small model reads in front of an item, as the rerank jobs take it (`left_full` for a model
+        // declaring a left length, else `left`).
+        let model_left = if self.tinylm.as_ref().is_some_and(|m| m.left_len().is_some()) { self.left_full.as_str() } else { self.left.as_str() };
         // One start's query, made now (the gate reads the learner, which only the main thread changes); `None` where the start gives no row.
         let query = |s: usize, group: PGroup| -> Option<PQuery> {
             #[cfg(feature = "pred-probe")]
@@ -6386,9 +6620,7 @@ impl Engine {
             let shown: String = disp[off(s)..off(n)].iter().collect();
             // A start no record can match scans 9 and weighs nothing: its row is the slice-1 one, cheaper.
             // New-word records are no context record (docs/spec/learning.md §8.3): they never open the wider scan.
-            let gate = learned
-                && (!self.scan_gate
-                    || self.learner.records().iter().any(|r| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode)));
+            let (gate, weights) = self.pred_gate(learned, &key, &units, mode, today, need_weights);
             let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
             let max_chars = self.cand_len_cap.then_some(units.len());
             let call = match english {
@@ -6396,7 +6628,8 @@ impl Engine {
                 Some(word) => PCall::English(word, v),
                 None => PCall::General(v),
             };
-            Some(PQuery { group, start: s, key, shown, gate, call, units, mode, limit, max_chars })
+            let before = if need_weights { format!("{model_left}{before}") } else { String::new() };
+            Some(PQuery { group, start: s, key, shown, before, gate, weights, call, units, mode, limit, max_chars })
         };
         // Path starts are strictly increasing (every token is at least one position wide), so no start repeats.
         let mut qs: Vec<PQuery> = long_starts.into_iter().filter_map(|s| query(s, PGroup::Long)).collect();
@@ -6423,13 +6656,11 @@ impl Engine {
                         let units: Vec<Unit> = cut.iter().map(|c| Unit { chars: c.chars().collect(), done: false, tone: None }).collect();
                         let mode_c = if units.len() > 1 { Mode::PA } else { Mode::P };
                         let max_chars = self.cand_len_cap.then_some(units.len());
-                        let gate = learned
-                            && (!self.scan_gate
-                                || self.learner.records().iter().any(|r| {
-                                    r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(&units, &r.reading, mode_c)
-                                }));
+                        // An abbreviation's cuts (up to `ABBR_MAX_CUTS`) never copy weights: the job scores their items as offered.
+                        let (gate, weights) = self.pred_gate(learned, &key, &units, mode_c, today, false);
                         let limit = if gate { PREDICT_SCAN } else { PREDICT_MAX };
-                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), gate, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
+                        let before = if need_weights { format!("{model_left}{before}") } else { String::new() };
+                        qs.push(PQuery { group: PGroup::Cut, start: n, key: key.clone(), shown: String::new(), before, gate, weights, call: PCall::General(v.clone()), units, mode: mode_c, limit, max_chars });
                     }
                 }
             }
@@ -6441,11 +6672,60 @@ impl Engine {
         if qs.is_empty() {
             return None;
         }
-        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs }) })
+        // docs/spec/prediction.md §3.3 step 8: the small model orders the row only in a job planned for another thread (§12; it must not run on the
+        // thread that handles keys) of a shell that turned it on (`set_pred_model`), with the correction on, no query in an English word's or a digit's context, and every start's text empty or ending
+        // in Han (after English or a digit the model has no Han context to go on).
+        let model = self
+            .tinylm
+            .clone()
+            .filter(|_| background && self.pred_async && self.pred_model && self.jobs_on())
+            .filter(|_| !qs.iter().any(|q| matches!(q.call, PCall::English(..) | PCall::Digits(..))))
+            .filter(|_| qs.iter().all(|q| q.before.chars().last().is_none_or(is_han)));
+        self.pred_live.store(self.pred_gen, std::sync::atomic::Ordering::Relaxed);
+        Some(PredJob { generation: self.pred_gen, st, cfg, dtable, dcache, etable, ecache, plan: Arc::new(PredPlan { qs, model }), live: self.pred_live.clone() })
+    }
+
+    /// docs/spec/prediction.md §3.3 steps 2 and 8, one start's gate: whether a record of the learner can match it (a record outside the new-word and
+    /// English contexts whose reading matches the units; every record when `scan_gate` is off). Without `need` (the plan's row is not ordered by the
+    /// small model, or the start is an abbreviation's cut) this is the gate as it always was, stopping at the first match, and no weights. With it,
+    /// the learner's distinct readings are scanned instead (`Learner::by_reading`, each reading tested once), and the weights are the learner's answer
+    /// under the start's key for each matching reading: what `learned_weight` gives an item. `None` for the weights when the gate opened without a scan (`scan_gate` off).
+    fn pred_gate(&self, learned: bool, key: &str, units: &[Unit], mode: Mode, today: i64, need: bool) -> (bool, Option<Vec<(Vec<String>, String, f64)>>) {
+        let matches = |r: &crate::learn::Record| r.context != NEWWORD && !r.context.starts_with(EN_PREFIX) && reading_matches_in(units, &r.reading, mode);
+        if !need {
+            return (learned && (!self.scan_gate || self.learner.records().iter().any(matches)), None);
+        }
+        if !learned {
+            return (false, Some(Vec::new()));
+        }
+        if !self.scan_gate {
+            return (true, None);
+        }
+        // Over the learner's index, each distinct reading once: the same readings as a pass over every record, without testing a reading per record.
+        let recs = self.learner.records();
+        let readings: Vec<&[String]> = self
+            .learner
+            .by_reading()
+            .filter(|(rd, ix)| reading_matches_in(units, rd, mode) && ix.iter().any(|&i| matches(&recs[i])))
+            .map(|(rd, _)| rd)
+            .collect();
+        if readings.is_empty() {
+            return (false, Some(Vec::new()));
+        }
+        let rk = record_key(key.to_string(), None);
+        let mut table = Vec::new();
+        for rd in readings {
+            let (lv, hits) = self.learner.lookup(&rk, rd, today);
+            if lv != Level::Global {
+                table.extend(hits.into_iter().map(|(w, x)| (rd.to_vec(), w.to_string(), x)));
+            }
+        }
+        (true, Some(table))
     }
 
     /// docs/spec/prediction.md §12.1, the apply: steps 2 to 7 of docs/spec/prediction.md §3.3 on what the queries returned, which set `self.pred`.
-    /// Everything that reads the learner stays here, so the job carries none of it.
+    /// The row's order is decided here, with the learner (`learned_weight`); the job may have run the same steps on the plan's copy of the weights
+    /// (`PQuery::weights`) only to choose what to score.
     fn finish_pred(&mut self, r: PredResult) {
         let today = self.today();
         #[cfg(feature = "pred-probe")]
@@ -6457,63 +6737,14 @@ impl Engine {
             };
             self.pred_probe_push(kind, nanos, q.gate, q.group == PGroup::Cut || q.mode == Mode::PA);
         }
-        // Step 2: keep the slice-1 window and anything learned; the index counts before step 3 filters.
-        let weigh = |q: &PQuery, i: usize, h: &PHit| -> Option<Pred> {
-            let weight = if q.gate { self.learned_weight(&q.key, None, &h.reading, &h.word, today) } else { 0.0 };
-            (i < PREDICT_MAX || weight > 0.0).then(|| Pred { word: h.word.clone(), reading: h.reading.clone(), start: q.start, key: q.key.clone(), weight })
-        };
-        let items = |q: &PQuery, hits: &[PHit]| -> Vec<Pred> {
-            hits.iter().enumerate().filter_map(|(i, h)| weigh(q, i, h)).filter(|p| p.word != q.shown).collect()
-        };
-        let (mut long, mut cursor_items, mut mid_items) = (Vec::new(), Vec::new(), Vec::new());
-        let mut cuts: HashMap<String, (Pred, f64, bool)> = HashMap::new();
-        for (q, hits) in r.plan.qs.iter().zip(&r.hits) {
-            match q.group {
-                PGroup::Long => long.extend(items(q, hits)),
-                PGroup::Cursor => cursor_items.extend(items(q, hits)),
-                PGroup::Mid => mid_items.extend(items(q, hits)),
-                // docs/spec/prediction.md §6: the abbreviation's cuts merge, a word kept once, a successor-class hit before a plain one, then by score.
-                PGroup::Cut => {
-                    for (i, h) in hits.iter().enumerate() {
-                        if let Some(p) = weigh(q, i, h).filter(|p| !p.word.is_empty()) {
-                            let better = |o: &(Pred, f64, bool)| (h.is_succ && !o.2) || (h.is_succ == o.2 && h.score > o.1);
-                            if cuts.get(&h.word).is_none_or(better) {
-                                cuts.insert(h.word.clone(), (p, h.score, h.is_succ));
-                            }
-                        }
-                    }
-                }
-            }
+        let weight = |q: &PQuery, h: &PHit| if q.gate { self.learned_weight(&q.key, None, &h.reading, &h.word, today) } else { 0.0 };
+        let mut all = assemble_row(&r.plan.qs, &r.hits, &weight);
+        if let Some(m) = &r.model {
+            order_pred_by_model(&mut all, m);
         }
-        let mut mixed: Vec<(Pred, f64, bool)> = cuts.into_values().collect();
-        mixed.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.0.word.chars().count().cmp(&b.0.word.chars().count()))
-                .then_with(|| a.0.reading.join("-").cmp(&b.0.reading.join("-")))
-                .then_with(|| a.0.word.cmp(&b.0.word))
-        });
-        cursor_items.extend(mixed.into_iter().map(|(p, _, _)| p));
-        // Step 4: L keeps the first position of a word and the largest weight of its copies.
-        let mut best: HashMap<String, f64> = HashMap::new();
-        for p in &long {
-            let w = best.entry(p.word.clone()).or_insert(0.0);
-            *w = w.max(p.weight);
-        }
-        let mut words = HashSet::new();
-        long.retain(|p| words.insert(p.word.clone()));
-        long.iter_mut().for_each(|p| p.weight = best[&p.word]);
-        // Step 5: learned items are exempt from the cap of 3 positions; the order inside head and tail is L's, and the
-        // stable sort below puts the learned ones first, so a partition gives the same row as "learned, then L[0..3]".
-        let (head, tail): (Vec<_>, Vec<_>) = long.into_iter().enumerate().partition(|(i, p)| p.weight > 0.0 || *i < PREDICT_LONG_CAP);
-        let (head, tail) = (head.into_iter().map(|x| x.1), tail.into_iter().map(|x| x.1));
-        let mut all: Vec<Pred> = head.chain(cursor_items).chain(tail).chain(mid_items).collect();
-        all.sort_by(|a, b| b.weight.total_cmp(&a.weight)); // step 6: stable
-        let mut words = HashSet::new();
-        all.retain(|p| words.insert(p.word.clone())); // step 7
-        all.truncate(PREDICT_MAX);
         self.pred = all;
     }
+
 
     /// Weight of `word` for `reading` under context `key` (sentence-start key: `next` is the syllable after the word, `None` for a
     /// predicted word, which ends at the cursor) at the exact or last-character level; the global level
@@ -7147,6 +7378,7 @@ impl Engine {
                 left,
                 stretches,
                 pool: self.rerank_pool,
+                pending: crate::tinylm::RerankPending::new(model),
             });
         }
         Ok(())
@@ -9201,6 +9433,7 @@ impl Engine {
                                     left: job_left,
                                     stretches,
                                     pool: self.rerank_pool,
+                                    pending: crate::tinylm::RerankPending::new(model),
                                 });
                             }
                         }
@@ -12310,9 +12543,11 @@ mod pool_recur_tests {
         assert_eq!(pool_lists(&cands, &ng, Vec::new, &manual, None, None).0, [false; 4]);
     }
     fn job(s: Stretch, params: (f64, f64, f64)) -> RerankJob {
+        let model = toy();
         RerankJob {
             generation: 1,
-            model: toy(),
+            pending: crate::tinylm::RerankPending::new(&model),
+            model,
             params,
             colloquial: None,
             level: RerankLevel::Standard,
@@ -12487,7 +12722,7 @@ mod pool_recur_tests {
     fn a_job_holds_no_recurrence_set() {
         fn job_fields(j: RerankJob) {
             // `pool` is a reference to the process's thread pool (docs/spec/semantic-rerank.md §2.4): it holds no text of any kind.
-            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches, pool } = j;
+            let RerankJob { generation, model, params, colloquial, level, eps_sinit, left, stretches, pool, pending } = j;
             let _: (
                 u64,
                 Arc<TinyLm>,
@@ -12499,6 +12734,8 @@ mod pool_recur_tests {
                 Vec<Stretch>,
                 Option<&'static crate::tinylm::rowpool::Pool>,
             ) = (generation, model, params, colloquial, level, eps_sinit, left, stretches, pool);
+            // `pending` counts the job in its model; it holds the model and a flag, no text.
+            let _: crate::tinylm::RerankPending = pending;
         }
         fn stretch_fields(s: Stretch) {
             let Stretch { at, paths, ng, bonus, order, masked, broken_curated, b, layer, gap } = s;

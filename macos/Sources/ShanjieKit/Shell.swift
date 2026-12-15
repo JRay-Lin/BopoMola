@@ -2169,6 +2169,13 @@ public final class Shell {
             predictionAsyncOn = false
             Log.shell.error("shanjie_engine_set_pred_async failed, code \(asyncCode)")
         }
+        // docs/spec/prediction.md §3.3 step 8: the small model orders the background row (measured on this shell only); off with the background mode.
+        if predictionAsyncOn {
+            let modelCode = e.setPredModel(true)
+            if modelCode != 0 {
+                Log.shell.error("shanjie_engine_set_pred_model failed, code \(modelCode)")
+            }
+        }
         predLog.configure(enabled: predictionAsyncStore.predictionTimingLog == true, file: predictionAsyncStore.predictionTimingLogFile)
         predLog.mode(!predictionOn ? "off" : predictionAsyncOn ? "background" : "sync")
         // A rebuilt engine (layout, word pack) starts with the core's default, so this is sent every time (docs/spec/prediction.md §6).

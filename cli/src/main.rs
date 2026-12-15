@@ -2042,6 +2042,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 /// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
+    let mut tinylm = None::<PathBuf>;
     let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -2060,6 +2061,8 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App (§3.3 step 8).
+            "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
             _ => return Err("unknown argument".into()),
         }
     }
@@ -2067,7 +2070,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     if predidx_bin.is_some() && lexicon_bin.is_none() {
         return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
     }
-    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin)] {
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin), ("--tinylm", &tinylm)] {
         if p.as_deref().is_some_and(|p| !p.is_file()) {
             return Err(format!("{flag}: file not found"));
         }
@@ -2087,7 +2090,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lmidx_bin(lmidx_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
+    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
         Err(why) => format!("{err}: {}", fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
         Ok(_) => err,
     })?;
@@ -2097,6 +2100,9 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     eprintln!("digits: source={}", e.digits_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
+    let pred_tiny_async = tinylm.is_some();
+    e.set_pred_async(pred_tiny_async);
+    e.set_pred_model(pred_tiny_async);
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
         e.reset(ResetMode::Discard);
@@ -2106,7 +2112,18 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             let keys = cli::replay::keys_of(syl).ok_or_else(|| format!("row {}: a token has no key", r_idx + 1))?;
             for k in keys {
                 k_idx += 1;
-                let o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                let mut o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                // With --tinylm the row is the background mode's (docs/spec/prediction.md §3.3 step 8 runs only there): the key's rerank job is dropped
+                // unapplied, as this dump always left it (so the items are those without --tinylm; dropped, it is no longer pending), then the row's
+                // job is taken, run and applied, and the row it brings is the key's row: the order a row gets once the rerank is done.
+                if pred_tiny_async {
+                    drop(e.take_rerank_job());
+                    if let Some(job) = e.take_pred_job() {
+                        if let Some(done) = e.apply_pred_job(job.run()).map_err(|_| "engine error on apply_pred_job".to_string())? {
+                            (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+                        }
+                    }
+                }
                 if o.selected.is_some() {
                     return Err(format!("row {}: key {} opened a candidate window", r_idx + 1, k_idx));
                 }

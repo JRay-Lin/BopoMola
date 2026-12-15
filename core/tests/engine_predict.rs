@@ -988,6 +988,32 @@ fn timing_typing76_keys_with_taught_picks_and_50k_abbreviation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The two 50k passes above in the macOS shell's mode with the small model's order (`time_typing76_with`'s `model`): the plan copies the learner's
+/// weights for the job (docs/spec/prediction.md §3.3 step 8), which the key path pays for.
+#[test]
+#[ignore]
+fn timing_typing76_keys_with_taught_picks_and_50k_model_order() {
+    timing_50k_model_order(false);
+}
+
+#[test]
+#[ignore]
+fn timing_typing76_keys_with_taught_picks_and_50k_model_order_abbreviation() {
+    timing_50k_model_order(true);
+}
+
+fn timing_50k_model_order(abbr: bool) {
+    let dir = tmp_dir(if abbr { "timing-taught50k-model-abbr" } else { "timing-taught50k-model" });
+    let taught = teach_typing76_picks(&dir);
+    let (store, mut records, _) = LearnStore::open(&dir).unwrap();
+    records.extend(synthetic_records(core::learn::CAPACITY - taught));
+    store.save(&records).unwrap();
+    drop(store);
+    println!("taught records: {taught}, total {}", records.len());
+    time_typing76_with(Some(&dir), abbr, false, true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn synthetic_records(count: usize) -> Vec<Record> {
     let text = std::fs::read_to_string(root().join("eval/dev/user-typing.txt")).unwrap();
     let mut readings: Vec<Vec<String>> = Vec::new();
@@ -1053,7 +1079,7 @@ fn abbreviation_keys(e: &mut Engine, sent: &str, reading: &str, mut each: impl F
 }
 
 fn time_typing76_in(dir: Option<&Path>, abbr: bool) {
-    time_typing76_with(dir, abbr, false);
+    time_typing76_with(dir, abbr, false, false);
 }
 
 /// The same pass with the English-mixing switch on and the digit table loaded (docs/spec/english-mixed.md §13.1): the keys of
@@ -1061,7 +1087,7 @@ fn time_typing76_in(dir: Option<&Path>, abbr: bool) {
 #[test]
 #[ignore]
 fn timing_typing76_keys_digits() {
-    time_typing76_with(None, false, true);
+    time_typing76_with(None, false, true, false);
 }
 
 #[test]
@@ -1074,7 +1100,7 @@ fn timing_typing76_keys_with_taught_picks_and_50k_digits() {
     store.save(&records).unwrap();
     drop(store);
     println!("taught records: {taught}, total {}", records.len());
-    time_typing76_with(Some(&dir), false, true);
+    time_typing76_with(Some(&dir), false, true, false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1190,7 +1216,9 @@ fn timing_reversed_keys() {
     assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
-fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
+/// `model`: the macOS shell's background mode with the small model's order (`set_pred_async`, `set_pred_model`, the correction on): each key's jobs are
+/// taken and dropped untimed, as the shell hands them to its runners, so only the key path is timed (docs/spec/prediction.md §3.3 step 8).
+fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool, model: bool) {
     let s = shared();
     // `PACKS` (docs/spec/lexicon-and-packs.md §4.1): the lexicon must hold the base plus the named packs, not fall back to the pack-less one.
     if let Some(p) = packs_from_env() {
@@ -1208,7 +1236,7 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
     for line in text.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split('|').collect();
         let (left, reading) = (f[0], f[2]);
-        let mut e = engine();
+        let mut e = if model { model_engine(true, true) } else { engine() };
         if digits {
             e.set_digit_table(Some(digit_table()));
             e.set_english(true).unwrap();
@@ -1227,6 +1255,10 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
             let t = Instant::now();
             let o = e.key(k).unwrap();
             let d = t.elapsed();
+            if model {
+                drop(e.take_pred_job());
+                drop(e.take_rerank_job());
+            }
             times.push(d);
             slow.push((d, rows, ki, k.kind));
             raw.push((0, rows, ki, d));
@@ -1254,7 +1286,8 @@ fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool) {
     }
     println!("keys over 16 ms: {}", times.iter().filter(|d| **d > Duration::from_millis(16)).count());
     println!(
-        "typing76{}{}{}: rows {rows} keys {} p50 {:.3} ms p95 {:.3} ms max {:.3} ms",
+        "typing76{}{}{}{}: rows {rows} keys {} p50 {:.3} ms p95 {:.3} ms max {:.3} ms",
+        if model { " + model order" } else { "" },
         if dir.is_some() { " + store" } else { "" },
         if abbr { " + abbreviation" } else { "" },
         if digits { " + digits" } else { "" },
@@ -3495,4 +3528,149 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
     let o = e.key(kind(KeyKind::Down)).unwrap();
     assert!(o.preedit == "eke" && o.selected.is_some(), "premise: Down lists the row over the raw keys");
     assert!((o.active_span_utf16_start, o.active_span_utf16_len) == (0, 3), "{:?}", (o.active_span_utf16_start, o.active_span_utf16_len));
+}
+
+// ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
+
+/// The test engine with the shipped small model loaded, the semantic correction `rerank` (on in the App by default) and the background mode `async_on`
+/// with the model's order (`set_pred_model`; both on in the macOS shell, §12.2).
+fn model_engine(rerank: bool, async_on: bool) -> Engine {
+    let mut e = engine();
+    e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
+    e.set_rerank(rerank).unwrap();
+    e.set_pred_async(async_on);
+    e.set_pred_model(async_on);
+    e
+}
+
+/// The output once the key's job (if any) is taken, run and applied, its row put in as `Engine::key` puts one (§12.1).
+fn settle(e: &mut Engine, mut o: Output) -> Output {
+    if let Some(job) = e.take_pred_job() {
+        if let Some(done) = e.apply_pred_job(job.run()).unwrap() {
+            (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+        }
+    }
+    o
+}
+
+#[test]
+fn the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on() {
+    let (_, plain) = build("我想喝一杯", &[], "ㄋ");
+    let plain = row(&plain);
+    let (_, sync_on) = build_in(model_engine(true, false), "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&sync_on), plain, "the synchronous mode never runs the model on the row");
+    let (mut e, o) = build_in(model_engine(false, true), "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "correction off: the row of step 7");
+    let mut model_off = model_engine(true, true);
+    model_off.set_pred_model(false);
+    let (mut e, o) = build_in(model_off, "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "the background mode without set_pred_model (the Windows and Linux hosts): the row of step 7");
+    let mut demote_off = model_engine(true, true);
+    demote_off.set_demote(false).unwrap();
+    let (mut e, o) = build_in(demote_off, "我想喝一杯", &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), plain, "set_demote(false) stops the rerank jobs, and the model's order with them: the row of step 7");
+    let (mut e, o) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
+    let on = row(&settle(&mut e, o));
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(&on), sorted(&plain), "the same items; only the order changes");
+    assert_ne!(on, plain, "the model reorders this row: {plain:?}");
+    // On the 通語 SJ-LM-7-9.7M files step 7 gives [你, 那, 拿, 牛奶, 奶茶, ...]; after 一杯 the model puts the drinks in front of the function words.
+    let at = |w: &str| on.iter().position(|x| x == w).unwrap_or_else(|| panic!("{w} not in {on:?}"));
+    for drink in ["牛奶", "奶茶"] {
+        for other in ["你", "那", "拿"] {
+            assert!(at(drink) < at(other), "{drink} before {other}: {on:?}");
+        }
+    }
+    // A key that reads an owed row computes it itself (§12.4) on the thread that handles keys, so without the model: the row of step 7.
+    let (mut e, _) = build_in(model_engine(true, true), "我想喝一杯", &[], "ㄋ");
+    drop(e.take_pred_job());
+    let before = e.pred_catch_ups();
+    let entered = e.key(kind(KeyKind::Tab)).unwrap();
+    assert_eq!(e.pred_catch_ups(), before + 1, "premise: Tab computed the owed row itself");
+    assert_eq!(row(&entered), plain, "the caught-up row is step 7's: the model never runs on the key path");
+}
+
+/// §3.3 step 8 reads the left text the rerank jobs read (`left_full` for a model declaring a left length), not the 2 characters of `left`: the row is
+/// ordered by the model's log10 P per character under `key_for_len` of the whole left text.
+#[test]
+fn the_small_model_reads_the_whole_left_text() {
+    let left = "我想喝一杯";
+    let (_, plain) = build(left, &[], "ㄋ");
+    let plain = row(&plain);
+    let (mut e, o) = build_in(model_engine(true, true), left, &[], "ㄋ");
+    let on = row(&settle(&mut e, o));
+    let tl = core::tinylm::TinyLm::load(&root().join("data/lm/tinylm.sjtl")).unwrap();
+    assert!(tl.left_len().is_some(), "premise: the shipped model declares a left length");
+    let n = plain.iter().map(|w| w.chars().count()).max().unwrap();
+    let words: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let ll = tl.ll_pred(&words, &tl.key_for_len(left, n)).expect("the row scratch is free").unwrap();
+    let mut want: Vec<(f64, &String)> = ll.iter().zip(&plain).map(|(v, w)| (v / w.chars().count() as f64, w)).collect();
+    want.sort_by(|a, b| b.0.total_cmp(&a.0));
+    assert_eq!(on, want.into_iter().map(|(_, w)| w.clone()).collect::<Vec<_>>());
+}
+
+/// docs/spec/english-mixed.md §7.6: the row behind a digit is the digit context's, which the model has no Han context for. The job leaves the row as
+/// step 7 made it (a digit-context query never runs the model, whatever the text before the start holds).
+#[test]
+fn the_small_model_leaves_the_row_behind_a_digit_alone() {
+    // English mixing on with the digit table: the digit keys open a digit run (as core/tests/engine_digits.rs types them).
+    let digits_on = |async_on: bool| {
+        let mut e = model_engine(true, async_on);
+        e.set_digit_table(Some(digit_table()));
+        e.set_english(true).unwrap();
+        e.set_left_context("下午");
+        e
+    };
+    let mut s = digits_on(false);
+    let so = s.key(digit(3)).unwrap();
+    assert!(row(&so).len() >= 2 && row(&so).contains(&"點".to_string()), "premise: the digit row: {:?}", row(&so));
+    let mut a = digits_on(true);
+    let o = a.key(digit(3)).unwrap();
+    let r = a.take_pred_job().expect("premise: a job is planned").run();
+    assert!(!r.model_scored(), "no model behind a digit");
+    let done = a.apply_pred_job(r).unwrap().expect("the job's row");
+    assert_eq!(row(&done), row(&so), "the row of step 7: {:?}", row(&o));
+}
+
+/// §12.3: a job the engine has planned a newer row since skips the model (its result would be dropped anyway).
+#[test]
+fn a_stale_job_skips_the_small_model() {
+    let mut e = model_engine(true, true);
+    e.set_left_context("我想喝一杯");
+    typ(&mut e, &[], "ㄋ");
+    let old = e.take_pred_job().expect("premise: a job");
+    typ(&mut e, &[], "ㄞ");
+    let new = e.take_pred_job().expect("premise: a newer job");
+    assert!(!old.run().model_scored(), "the stale job skips the model");
+    assert!(new.run().model_scored(), "the live job runs it");
+}
+
+#[test]
+fn a_learned_item_stays_in_front_of_the_model_order() {
+    let mut e = model_engine(true, true);
+    e.set_learning(true);
+    e.set_left_context("我想喝一杯");
+    let o = typ(&mut e, &[], "ㄋ");
+    let base = row(&settle(&mut e, o));
+    let pick = base.last().unwrap().clone();
+    assert_ne!(base[0], pick, "precondition: {base:?}");
+    enter_on(&mut e, &pick);
+    e.key(kind(KeyKind::Enter)).unwrap();
+    assert_eq!(e.key(kind(KeyKind::Enter)).unwrap().commit, pick);
+    e.set_left_context("我想喝一杯");
+    let o = typ(&mut e, &[], "ㄋ");
+    let again = row(&settle(&mut e, o));
+    let mut want = vec![pick.clone()];
+    want.extend(base.iter().filter(|w| **w != pick).cloned());
+    assert_eq!(again, want, "the learned item first, the others in the model's order");
+    // The job above ran steps 2 to 7 itself with the plan's weights and scored only the row's unlearned items; without the record scan it has no
+    // weights and scores every item it was offered: the same row.
+    let _ = e.set_scan_gate(false);
+    e.set_left_context("我想喝一杯");
+    let o = typ(&mut e, &[], "ㄋ");
+    assert_eq!(row(&settle(&mut e, o)), want, "no weights in the job (scan_gate off): the same row");
 }
