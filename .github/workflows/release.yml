@@ -701,14 +701,15 @@ jobs:
   # The Windows update manifest windows-update.txt (docs/spec/windows-tip.md §7, WIN-W9; contract WIN-UPDFEED), signed with
   # the Sparkle key: the Windows client (windows/settings/src/updater.rs) verifies it with the same public key, kept apart from
   # the macOS feed by its first line `format=shanjie-windows-update-v1`. Runs no repository code: no checkout, no scripts/, no
-  # cargo; the artifact's setup.exe is only hashed, never executed or signed, and no string from any artifact reaches the
-  # body. The body is three lines built from literals, the checked version and the hash this job computes; the key goes to
-  # Sparkle's own sign_update (2.10.0, the tarball `sign` pins) on stdin and is never written or passed in argv. Tags sign
+  # cargo, and no network downloads; the artifact's setup.exe is only hashed, never executed or signed, and no string from any
+  # artifact reaches the body. The body is three lines built from literals, the checked version and the hash this job computes;
+  # the 32-byte Ed25519 seed is popped from the step env before spawning OpenSSL 3, wrapped as RFC 8410 PKCS#8 DER inside an
+  # anonymous RAM-only memfd (zeroed and closed in `finally`), and never written to disk or passed in argv. Tags sign
   # vX.Y.Z's manifest for `publish`; a dry run signs the literal version 0.0.0 and keeps it as an artifact only
   # (docs/spec/install-and-update.md §7.6).
   sign-windows-feed:
     needs: [build, sign-windows]
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
     permissions:
@@ -797,57 +798,144 @@ jobs:
           mkdir "$RUNNER_TEMP/feed-body"
           feed_body "$VERSION" "$SHA" "$RUNNER_TEMP/feed-body/body.txt"
 
-      # The only step with the key, in a fresh mktemp -d folder: first the public key derived from it must be the
-      # client's (the same Swift as `sign`'s key-pair check; the key on stdin, only the public half out), then the body is
-      # checked once more against the exact three-line pattern, then sign_update -p signs that .txt (a .txt is signed as
-      # is, never rewritten; the cmp below proves it) and prints only the signature.
+      # The only step with the key, in a fresh mktemp -d folder: a single isolated python3 -I pops SPARKLE_PRIVATE_KEY from
+      # os.environ before spawning OpenSSL 3, wraps the 32-byte Ed25519 seed as RFC 8410 PKCS#8 DER inside an anonymous
+      # RAM-only memfd (zeroed and closed in finally; never written to disk, /dev/shm, or argv), checks the derived public
+      # key against FEED_PUBLIC_KEY, re-checks the exact three-line manifest body, and signs it via `openssl pkeyutl -sign -rawin`.
       - name: Sign the manifest
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           umask 077
-          fail() { echo "error: $*" >&2; exit 1; }
           W=$(mktemp -d "$RUNNER_TEMP/sign-feed.XXXXXX")
           cd "$W"
-          cat > edpub.swift <<'SWIFT'
-          import CryptoKit
-          import Foundation
-          // generate_keys exports a new key as the base64 of its 32-byte Ed25519 seed.
-          let line = (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces)
-          guard let seed = Data(base64Encoded: line), seed.count == 32,
-                let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else {
-              FileHandle.standardError.write(Data("error: SPARKLE_PRIVATE_KEY is not the base64 of a 32-byte Ed25519 seed\n".utf8))
-              exit(1)
-          }
-          print(key.publicKey.rawRepresentation.base64EncodedString())
-          SWIFT
-          FROM_SECRET=$(printf '%s\n' "$SPARKLE_PRIVATE_KEY" | swift edpub.swift)
-          [ "$FROM_SECRET" = "$FEED_PUBLIC_KEY" ] || fail "SPARKLE_PRIVATE_KEY does not belong to $FEED_PUBLIC_KEY"
-          curl -fsSL --retry 3 -o Sparkle-2.10.0.tar.xz \
-            https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
-          echo "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c  Sparkle-2.10.0.tar.xz" | shasum -a 256 -c -
-          mkdir sparkle
-          tar -xJf Sparkle-2.10.0.tar.xz -C sparkle
-          SIGN="$W/sparkle/bin/sign_update"
-          [ -x "$SIGN" ] || fail "sign_update is not in Sparkle-2.10.0.tar.xz"
-          cp "$RUNNER_TEMP/feed-body/body.txt" body.txt
-          cp body.txt body.ref
-          python3 -I -c 'import re, sys; sys.exit(re.fullmatch(rb"format=shanjie-windows-update-v1\nversion=\d+\.\d+\.\d+\nsha256_x64=[0-9a-f]{64}\n", open(sys.argv[1], "rb").read()) is None)' body.txt \
-            || fail "the manifest body is not exactly the three lines"
-          SIG=$(printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$SIGN" --ed-key-file - -p "$W/body.txt")
-          unset SPARKLE_PRIVATE_KEY
-          cmp -s body.txt body.ref || fail "sign_update changed the body"
-          [[ "$SIG" =~ ^[A-Za-z0-9+/]{86}==$ ]] || fail "sign_update did not print one 88-character signature"
-          mkdir "$RUNNER_TEMP/windows-feed"
-          { cat body.txt; printf 'ed25519=%s\n' "$SIG"; } > "$RUNNER_TEMP/windows-feed/windows-update.txt"
+          python3 -I - <<'PY'
+          import base64
+          import os
+          import re
+          import subprocess
+          import sys
 
-      # No secret in scope: CryptoKit checks the manifest's signature over its first three lines with the public key, the
-      # way the client will (the client's own parser runs in verify-windows-feed).
-      - name: Verify the signature with CryptoKit
+          PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+          SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+          BODY_RE = re.compile(
+              rb"format=shanjie-windows-update-v1\nversion=\d+\.\d+\.\d+\nsha256_x64=[0-9a-f]{64}\n"
+          )
+          SIG_RE = re.compile(r"^[A-Za-z0-9+/]{86}==$")
+
+          def fail(msg: str) -> None:
+              sys.stderr.write(f"error: {msg}\n")
+              sys.exit(1)
+
+          def decode_b64_exact(text: str, want_len: int) -> bytes:
+              raw = base64.b64decode(text, validate=True)
+              if len(raw) != want_len or base64.b64encode(raw).decode("ascii") != text:
+                  raise ValueError("non-canonical base64")
+              return raw
+
+          # Pop secret immediately so child openssl processes never inherit it in /proc/<pid>/environ.
+          raw_secret = os.environ.pop("SPARKLE_PRIVATE_KEY", "").strip()
+          try:
+              seed = decode_b64_exact(raw_secret, 32)
+              pkcs8_der = PKCS8_PREFIX + seed
+          except Exception:
+              fail("SPARKLE_PRIVATE_KEY is not the base64 of a 32-byte Ed25519 seed")
+          finally:
+              raw_secret = ""
+
+          feed_pubkey = os.environ.get("FEED_PUBLIC_KEY", "").strip()
+          try:
+              decode_b64_exact(feed_pubkey, 32)
+          except Exception:
+              fail("FEED_PUBLIC_KEY is not the base64 of a 32-byte Ed25519 public key")
+
+          runner_temp = os.environ.get("RUNNER_TEMP", "")
+          if not runner_temp:
+              fail("RUNNER_TEMP is not set")
+
+          body_src = os.path.join(runner_temp, "feed-body", "body.txt")
+          with open(body_src, "rb") as f:
+              body = f.read()
+          if BODY_RE.fullmatch(body) is None:
+              fail("the manifest body is not exactly the three lines")
+
+          with open("body.txt", "wb") as f:
+              f.write(body)
+          with open("body.ref", "wb") as f:
+              f.write(body)
+
+          fd = os.memfd_create("ed25519", os.MFD_CLOEXEC)
+          try:
+              written = 0
+              while written < len(pkcs8_der):
+                  n = os.write(fd, pkcs8_der[written:])
+                  if n <= 0:
+                      fail("failed to write key material to memfd")
+                  written += n
+              os.lseek(fd, 0, os.SEEK_SET)
+              key_path = f"/proc/self/fd/{fd}"
+
+              try:
+                  pub_res = subprocess.run(
+                      ["openssl", "pkey", "-inform", "DER", "-in", key_path, "-pubout", "-outform", "DER"],
+                      pass_fds=(fd,),
+                      capture_output=True,
+                      check=True,
+                  )
+              except subprocess.CalledProcessError:
+                  fail("openssl failed to derive Ed25519 public key")
+
+              spki = pub_res.stdout
+              if len(spki) != 44 or spki[:12] != SPKI_PREFIX:
+                  fail("openssl returned unexpected Ed25519 SPKI DER")
+              from_secret = base64.b64encode(spki[12:]).decode("ascii")
+              if from_secret != feed_pubkey:
+                  fail(f"SPARKLE_PRIVATE_KEY does not belong to {feed_pubkey}")
+
+              os.lseek(fd, 0, os.SEEK_SET)
+              try:
+                  sig_res = subprocess.run(
+                      ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-keyform", "DER", "-in", "body.txt"],
+                      pass_fds=(fd,),
+                      capture_output=True,
+                      check=True,
+                  )
+              except subprocess.CalledProcessError:
+                  fail("openssl failed to sign manifest body")
+          finally:
+              try:
+                  os.lseek(fd, 0, os.SEEK_SET)
+                  os.write(fd, b"\x00" * 48)
+              except OSError:
+                  pass
+              os.close(fd)
+
+          with open("body.txt", "rb") as f1, open("body.ref", "rb") as f2:
+              if f1.read() != f2.read():
+                  fail("openssl changed the body")
+
+          sig_raw = sig_res.stdout
+          if len(sig_raw) != 64:
+              fail("openssl did not produce a 64-byte Ed25519 signature")
+          sig_b64 = base64.b64encode(sig_raw).decode("ascii")
+          if SIG_RE.fullmatch(sig_b64) is None:
+              fail("openssl did not produce one 88-character base64 signature")
+
+          out_dir = os.path.join(runner_temp, "windows-feed")
+          os.makedirs(out_dir, mode=0o700, exist_ok=False)
+          out_path = os.path.join(out_dir, "windows-update.txt")
+          with open(out_path, "wb") as f:
+              f.write(body + b"ed25519=" + sig_b64.encode("ascii") + b"\n")
+          PY
+
+      # No secret in scope: OpenSSL 3 checks the manifest's signature over its first three lines with the public key, the
+      # way the client will (the client's own pure-Rust verifier runs in verify-windows-feed).
+      - name: Verify the signature with OpenSSL
         id: verify
         run: |
           set -euo pipefail
+          umask 077
           fail() { echo "error: $*" >&2; exit 1; }
           M="$RUNNER_TEMP/windows-feed/windows-update.txt"
           V=$(mktemp -d "$RUNNER_TEMP/verify-feed.XXXXXX")
@@ -856,19 +944,31 @@ jobs:
           cmp -s "$V/body.txt" "$RUNNER_TEMP/feed-body/body.txt" || fail "windows-update.txt does not start with the built body"
           SIG=$(tail -n 1 "$M")
           [[ "$SIG" =~ ^ed25519=[A-Za-z0-9+/]{86}==$ ]] || fail "the last line is not ed25519=<signature>"
-          cat > "$V/verify.swift" <<'SWIFT'
-          import CryptoKit
-          import Foundation
-          let a = CommandLine.arguments
-          guard a.count == 4, let pk = Data(base64Encoded: a[1]), let sig = Data(base64Encoded: a[3]),
-                let body = FileManager.default.contents(atPath: a[2]),
-                let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pk),
-                key.isValidSignature(sig, for: body) else {
-              FileHandle.standardError.write(Data("error: the signature does not verify with the public key\n".utf8))
-              exit(1)
-          }
-          SWIFT
-          (cd "$V" && swift verify.swift "$FEED_PUBLIC_KEY" "$V/body.txt" "${SIG#ed25519=}")
+          python3 -I - "$FEED_PUBLIC_KEY" "${SIG#ed25519=}" "$V/pub.der" "$V/sig.bin" <<'PY'
+          import base64
+          import sys
+
+          SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+          def decode_b64_exact(text: str, want_len: int) -> bytes:
+              raw = base64.b64decode(text, validate=True)
+              if len(raw) != want_len or base64.b64encode(raw).decode("ascii") != text:
+                  raise ValueError("non-canonical base64")
+              return raw
+
+          pk_b64, sig_b64, pub_out, sig_out = sys.argv[1:5]
+          try:
+              pk = decode_b64_exact(pk_b64, 32)
+              sig = decode_b64_exact(sig_b64, 64)
+          except Exception:
+              sys.stderr.write("error: invalid base64 public key or signature\n")
+              sys.exit(1)
+          with open(pub_out, "wb") as f:
+              f.write(SPKI_PREFIX + pk)
+          with open(sig_out, "wb") as f:
+              f.write(sig)
+          PY
+          openssl pkeyutl -verify -rawin -pubin -inkey "$V/pub.der" -keyform DER -in "$V/body.txt" -sigfile "$V/sig.bin"
           cat "$M"
           echo "manifest-sha256=$(shasum -a 256 "$M" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
