@@ -8,6 +8,8 @@ import json
 import os
 import pathlib
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -435,14 +437,17 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         for forbidden in ("actions/checkout", "Sparkle-2.10.0.tar.xz", "sign_update", "curl ", "swift "):
             self.assertNotIn(forbidden, job_dump, f"sign-windows-feed must not contain {forbidden!r}")
 
+        self.assertNotIn("secrets.", json.dumps(self.release.get("env") or {}))
+        self.assertNotIn("secrets.", json.dumps(job.get("env") or {}))
+
         secret_steps = [s.get("name") for s in steps if "secrets." in json.dumps(s)]
         self.assertEqual(secret_steps, ["Require the feed key", "Sign the manifest"])
         for s in steps:
             if s.get("name") in secret_steps:
                 self.assertEqual(
-                    set((s.get("env") or {}).keys()),
-                    {"SPARKLE_PRIVATE_KEY"},
-                    f"step {s.get('name')!r} must reference only SPARKLE_PRIVATE_KEY",
+                    s.get("env") or {},
+                    {"SPARKLE_PRIVATE_KEY": "${{ secrets.SPARKLE_PRIVATE_KEY }}"},
+                    f"step {s.get('name')!r} must bind only SPARKLE_PRIVATE_KEY to secrets.SPARKLE_PRIVATE_KEY",
                 )
 
         sign_step = next(s for s in steps if s.get("name") == "Sign the manifest")
@@ -461,6 +466,12 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         self.assertIn("set -euo pipefail", verify_run)
         self.assertIn("openssl pkeyutl -verify -rawin -pubin", verify_run)
         self.assertNotIn("secrets.", json.dumps(verify_step))
+
+        # Independent downstream verifier job must have no environment and zero secrets.
+        verify_job = self.release["jobs"]["verify-windows-feed"]
+        self.assertEqual(verify_job.get("runs-on"), "ubuntu-24.04")
+        self.assertNotIn("environment", verify_job)
+        self.assertNotIn("secrets.", json.dumps(verify_job))
 
     def test_sign_windows_feed_ed25519_rfc8032_and_workflow_roundtrip(self) -> None:
         job = self.release["jobs"]["sign-windows-feed"]
@@ -574,9 +585,9 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 {**base_env, "RUNNER_TEMP": str(v100_dir), "FEED_PUBLIC_KEY": v100_pub, "GITHUB_OUTPUT": str(v100_out)},
             )
             self.assertEqual(res.returncode, 0, f"V100 verify failed: {res.stderr}")
-            self.assertIn(
-                f"manifest-sha256={hashlib.sha256(v100_manifest.encode('ascii')).hexdigest()}",
-                v100_out.read_text(encoding="ascii"),
+            self.assertEqual(
+                v100_out.read_text(encoding="ascii").splitlines(),
+                [f"manifest-sha256={hashlib.sha256(v100_manifest.encode('ascii')).hexdigest()}"],
             )
 
             # (c) End-to-end extracted `Sign the manifest` -> `Verify the signature with OpenSSL` with FEED_TEST_SEED (updater.rs:1049).
@@ -605,13 +616,20 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
             (e2e_dir / "feed-body").mkdir(parents=True)
             (e2e_dir / "feed-body" / "body.txt").write_text(valid_body, encoding="ascii")
 
-            # Wrap openssl to also assert SPARKLE_PRIVATE_KEY is NOT present in child env.
+            # Wrap openssl to assert SPARKLE_PRIVATE_KEY is completely unset (not even empty) in child env
+            # and record every openssl subcommand invoked.
             wrap_bin = pathlib.Path(tmp) / "wrap-bin"
             wrap_bin.mkdir()
-            real_openssl = subprocess.run(["which", "openssl"], capture_output=True, text=True, check=True).stdout.strip()
+            real_openssl = shutil.which("openssl")
+            self.assertIsNotNone(real_openssl, "openssl must be on PATH")
+            assert real_openssl is not None
+            call_log = e2e_dir / "openssl-calls.log"
             wrapper = wrap_bin / "openssl"
             wrapper.write_text(
-                f"#!/bin/sh\nif [ -n \"${{SPARKLE_PRIVATE_KEY:-}}\" ]; then echo LEAK >&2; exit 99; fi\nexec '{real_openssl}' \"$@\"\n",
+                "#!/bin/sh\n"
+                'if [ "${SPARKLE_PRIVATE_KEY+x}" = x ]; then echo LEAK >&2; exit 99; fi\n'
+                f'printf "%s\\n" "$1" >> {shlex.quote(str(call_log))}\n'
+                f'exec {shlex.quote(real_openssl)} "$@"\n',
                 encoding="ascii",
             )
             wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
@@ -627,6 +645,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 },
             )
             self.assertEqual(res.returncode, 0, f"e2e sign failed: {res.stderr}")
+            self.assertEqual(call_log.read_text(encoding="ascii").splitlines(), ["pkey", "pkeyutl"])
             manifest_path = e2e_dir / "windows-feed" / "windows-update.txt"
             manifest_text = manifest_path.read_text(encoding="ascii")
             self.assertTrue(manifest_text.startswith(valid_body))
@@ -639,9 +658,9 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 {**base_env, "RUNNER_TEMP": str(e2e_dir), "FEED_PUBLIC_KEY": feed_pub_b64, "GITHUB_OUTPUT": str(e2e_out)},
             )
             self.assertEqual(res.returncode, 0, f"e2e verify failed: {res.stderr}")
-            self.assertIn(
-                f"manifest-sha256={hashlib.sha256(manifest_text.encode('ascii')).hexdigest()}",
-                e2e_out.read_text(encoding="ascii"),
+            self.assertEqual(
+                e2e_out.read_text(encoding="ascii").splitlines(),
+                [f"manifest-sha256={hashlib.sha256(manifest_text.encode('ascii')).hexdigest()}"],
             )
 
             # (d) Negative tests through extracted workflow scripts.
@@ -655,6 +674,8 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                     {**base_env, "RUNNER_TEMP": str(neg_dir), "FEED_PUBLIC_KEY": feed_pub_b64, "SPARKLE_PRIVATE_KEY": feed_seed_b64},
                 )
                 self.assertNotEqual(r.returncode, 0, f"non-manifest {tag} must be rejected")
+                self.assertFalse((neg_dir / "windows-feed" / "windows-update.txt").exists())
+                self.assertNotIn(feed_seed_b64, r.stderr + r.stdout)
 
             # 2. Reject non-canonical base64 padding bits in SPARKLE_PRIVATE_KEY (and never echo secret).
             # Pick a char with low 2 padding bits non-zero (index % 4 != 0).
@@ -669,6 +690,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 {**base_env, "RUNNER_TEMP": str(neg_pad), "FEED_PUBLIC_KEY": feed_pub_b64, "SPARKLE_PRIVATE_KEY": bad_pad_seed},
             )
             self.assertNotEqual(r.returncode, 0, "non-canonical base64 seed must fail")
+            self.assertFalse((neg_pad / "windows-feed" / "windows-update.txt").exists())
             self.assertNotIn(bad_pad_seed, r.stderr + r.stdout)
 
             # 3. Reject 31-byte seed.
@@ -681,6 +703,8 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 {**base_env, "RUNNER_TEMP": str(neg_short), "FEED_PUBLIC_KEY": feed_pub_b64, "SPARKLE_PRIVATE_KEY": short_seed_b64},
             )
             self.assertNotEqual(r.returncode, 0, "31-byte seed must fail")
+            self.assertFalse((neg_short / "windows-feed" / "windows-update.txt").exists())
+            self.assertNotIn(short_seed_b64, r.stderr + r.stdout)
 
             # 4. Reject pubkey mismatch.
             neg_pk = pathlib.Path(tmp) / "neg-pk"
@@ -691,57 +715,87 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 {**base_env, "RUNNER_TEMP": str(neg_pk), "FEED_PUBLIC_KEY": v100_pub, "SPARKLE_PRIVATE_KEY": feed_seed_b64},
             )
             self.assertNotEqual(r.returncode, 0, "pubkey mismatch must fail")
+            self.assertFalse((neg_pk / "windows-feed" / "windows-update.txt").exists())
+            self.assertNotIn(feed_seed_b64, r.stderr + r.stdout)
 
-            # 5. Propagate openssl non-zero exit cleanly.
-            fail_bin = pathlib.Path(tmp) / "fail-bin"
-            fail_bin.mkdir()
-            fake_openssl = fail_bin / "openssl"
-            fake_openssl.write_text("#!/bin/sh\nexit 17\n", encoding="ascii")
-            fake_openssl.chmod(fake_openssl.stat().st_mode | stat.S_IXUSR)
-            neg_ssl = pathlib.Path(tmp) / "neg-ssl"
-            (neg_ssl / "feed-body").mkdir(parents=True)
-            (neg_ssl / "feed-body" / "body.txt").write_text(valid_body, encoding="ascii")
+            # 5. Propagate openssl non-zero exit cleanly on BOTH pkey derivation and pkeyutl signing.
+            fail_pkey_bin = pathlib.Path(tmp) / "fail-pkey-bin"
+            fail_pkey_bin.mkdir()
+            fake_pkey = fail_pkey_bin / "openssl"
+            fake_pkey.write_text("#!/bin/sh\nexit 17\n", encoding="ascii")
+            fake_pkey.chmod(fake_pkey.stat().st_mode | stat.S_IXUSR)
+            neg_ssl_pkey = pathlib.Path(tmp) / "neg-ssl-pkey"
+            (neg_ssl_pkey / "feed-body").mkdir(parents=True)
+            (neg_ssl_pkey / "feed-body" / "body.txt").write_text(valid_body, encoding="ascii")
             r = run_bash(
                 sign_run,
                 {
                     **base_env,
-                    "PATH": f"{fail_bin}:{os.environ['PATH']}",
-                    "RUNNER_TEMP": str(neg_ssl),
+                    "PATH": f"{fail_pkey_bin}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": str(neg_ssl_pkey),
                     "FEED_PUBLIC_KEY": feed_pub_b64,
                     "SPARKLE_PRIVATE_KEY": feed_seed_b64,
                 },
             )
-            self.assertNotEqual(r.returncode, 0, "openssl failure must fail signing step")
+            self.assertNotEqual(r.returncode, 0, "openssl pkey failure must fail signing step")
+            self.assertIn("openssl failed to derive Ed25519 public key", r.stderr)
+            self.assertFalse((neg_ssl_pkey / "windows-feed" / "windows-update.txt").exists())
+            self.assertNotIn(feed_seed_b64, r.stderr + r.stdout)
 
-            # 6. Reject tampered signature and non-canonical signature padding in Verify step.
+            fail_sign_bin = pathlib.Path(tmp) / "fail-sign-bin"
+            fail_sign_bin.mkdir()
+            fake_sign = fail_sign_bin / "openssl"
+            fake_sign.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "pkeyutl" ]; then exit 19; fi\n'
+                f'exec {shlex.quote(real_openssl)} "$@"\n',
+                encoding="ascii",
+            )
+            fake_sign.chmod(fake_sign.stat().st_mode | stat.S_IXUSR)
+            neg_ssl_sign = pathlib.Path(tmp) / "neg-ssl-sign"
+            (neg_ssl_sign / "feed-body").mkdir(parents=True)
+            (neg_ssl_sign / "feed-body" / "body.txt").write_text(valid_body, encoding="ascii")
+            r = run_bash(
+                sign_run,
+                {
+                    **base_env,
+                    "PATH": f"{fail_sign_bin}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": str(neg_ssl_sign),
+                    "FEED_PUBLIC_KEY": feed_pub_b64,
+                    "SPARKLE_PRIVATE_KEY": feed_seed_b64,
+                },
+            )
+            self.assertNotEqual(r.returncode, 0, "openssl pkeyutl -sign failure must fail signing step")
+            self.assertIn("openssl failed to sign manifest body", r.stderr)
+            self.assertFalse((neg_ssl_sign / "windows-feed" / "windows-update.txt").exists())
+            self.assertNotIn(feed_seed_b64, r.stderr + r.stdout)
+
+            # 6. Reject tampered signature, non-canonical signature padding, and tampered body in Verify step,
+            # leaving GITHUB_OUTPUT empty on every failure.
             sig_line = manifest_text.splitlines()[-1].removeprefix("ed25519=")
             tampered_sig = ("A" if sig_line[0] != "A" else "B") + sig_line[1:]
-            tamper_dir = pathlib.Path(tmp) / "neg-tamper"
-            (tamper_dir / "feed-body").mkdir(parents=True)
-            (tamper_dir / "windows-feed").mkdir(parents=True)
-            (tamper_dir / "feed-body" / "body.txt").write_text(valid_body, encoding="ascii")
-            (tamper_dir / "windows-feed" / "windows-update.txt").write_text(
-                valid_body + f"ed25519={tampered_sig}\n", encoding="ascii"
-            )
-            t_out = tamper_dir / "out.txt"
-            t_out.write_text("", encoding="ascii")
-            r = run_bash(
-                verify_run,
-                {**base_env, "RUNNER_TEMP": str(tamper_dir), "FEED_PUBLIC_KEY": feed_pub_b64, "GITHUB_OUTPUT": str(t_out)},
-            )
-            self.assertNotEqual(r.returncode, 0, "tampered signature must fail verify")
-
-            # Non-canonical padding bit on 64-byte signature (86 chars + "==", last data char low 4 bits must be 0).
+            tampered_body = valid_body.replace("version=0.0.0\n", "version=0.0.1\n")
             sig_last_idx = alphabet.index(sig_line[-3])
             bad_pad_sig = sig_line[:-3] + alphabet[(sig_last_idx & ~0xF) | 0x1] + "=="
-            (tamper_dir / "windows-feed" / "windows-update.txt").write_text(
-                valid_body + f"ed25519={bad_pad_sig}\n", encoding="ascii"
-            )
-            r = run_bash(
-                verify_run,
-                {**base_env, "RUNNER_TEMP": str(tamper_dir), "FEED_PUBLIC_KEY": feed_pub_b64, "GITHUB_OUTPUT": str(t_out)},
-            )
-            self.assertNotEqual(r.returncode, 0, "non-canonical signature padding must fail verify")
+            for case_name, ref_body, signed_manifest in (
+                ("tampered-sig", valid_body, valid_body + f"ed25519={tampered_sig}\n"),
+                ("bad-pad-sig", valid_body, valid_body + f"ed25519={bad_pad_sig}\n"),
+                ("body-mismatch", valid_body, tampered_body + f"ed25519={sig_line}\n"),
+                ("tampered-body", tampered_body, tampered_body + f"ed25519={sig_line}\n"),
+            ):
+                tamper_dir = pathlib.Path(tmp) / f"neg-{case_name}"
+                (tamper_dir / "feed-body").mkdir(parents=True)
+                (tamper_dir / "windows-feed").mkdir(parents=True)
+                (tamper_dir / "feed-body" / "body.txt").write_text(ref_body, encoding="ascii")
+                (tamper_dir / "windows-feed" / "windows-update.txt").write_text(signed_manifest, encoding="ascii")
+                t_out = tamper_dir / "out.txt"
+                t_out.write_text("", encoding="ascii")
+                r = run_bash(
+                    verify_run,
+                    {**base_env, "RUNNER_TEMP": str(tamper_dir), "FEED_PUBLIC_KEY": feed_pub_b64, "GITHUB_OUTPUT": str(t_out)},
+                )
+                self.assertNotEqual(r.returncode, 0, f"{case_name} must fail verify")
+                self.assertEqual(t_out.read_text(encoding="ascii"), "", f"{case_name} must leave GITHUB_OUTPUT empty")
 
     # ---- Encoding / BOM / LF / ASCII hygiene ----
     def test_file_encoding_and_line_endings(self) -> None:
