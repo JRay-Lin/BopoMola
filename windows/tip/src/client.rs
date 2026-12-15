@@ -97,6 +97,8 @@ pub(crate) fn sanitize_mismatched_config(mut cfg: ClientConfig) -> ClientConfig 
     // PROTO 15 fields degraded safely on build_hash mismatch (WIN-PARITY-1).
     cfg.ctrl_punct = false;
     cfg.space_behavior = 0;
+    // PROTO 16 field degraded safely on build_hash mismatch (WIN-PARITY-2).
+    cfg.simplified_output = false;
     cfg
 }
 
@@ -2707,6 +2709,7 @@ mod guard_tests {
             candidate_size: 2,
             ctrl_punct: true,
             space_behavior: 1,
+            simplified_output: true,
             ..ClientConfig::default()
         };
         let sanitized = sanitize_mismatched_config(cfg);
@@ -2724,6 +2727,7 @@ mod guard_tests {
         assert_eq!(sanitized.candidate_size, 0);
         assert!(!sanitized.ctrl_punct);
         assert_eq!(sanitized.space_behavior, 0);
+        assert!(!sanitized.simplified_output);
         assert_eq!(sanitized.key_scheme, 0);
         assert_eq!(sanitized.layout, 1);
         assert_eq!(sanitized.config_gen, 42);

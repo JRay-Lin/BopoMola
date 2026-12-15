@@ -562,11 +562,15 @@ mod win_impl {
                         pairs.push((first, second));
                         i += 2;
                     }
+                    // Issue #439: also drop 善解's own processes, matched by PID because
+                    // INSTALLMESSAGE_FILESINUSE may report a PID instead of an image name.
+                    let own_pids = crate::sys_win::own_process_pids(progress::OWN_PROCESS_NAMES);
                     let others = progress::filter_files_in_use(
                         &pairs,
                         ctx.self_pid,
                         ctx.callbacks.self_exe_name,
                         ctx.callbacks.self_window_title,
+                        &own_pids,
                     );
                     ctx.files_in_use.handle(
                         ctx.callbacks.quiet,

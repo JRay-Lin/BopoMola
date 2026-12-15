@@ -309,3 +309,72 @@ fn r2_learning_write_private_and_clear_emit_nothing() {
     assert!(!contains(&dbg, LEARN_DIR_MARKER), "learning dir path leaked to debug output");
     assert!(!contains(&dbg, "learning.tsv"), "learning filename leaked to debug output");
 }
+
+/// WIN-PARITY-2 (F4): OpenCC table load failure and Simplified commit emit zero paths, filenames,
+/// or converted text to stdout, stderr, `OutputDebugString`, or `diag::export()`.
+const OPENCC_DIR_MARKER: &str = "R2OPENCC4A91";
+
+#[test]
+fn child_opencc_simplified_r2_flow() {
+    if !is_child("child_opencc_simplified_r2_flow") {
+        return;
+    }
+    use crate::engine::{self, Owner};
+    use crate::simplified::SimplifiedConverter;
+    use crate::testkit::{kind, parse_keys, repo_root, restore_test_baseline, w, ENTER};
+
+    debug_string(RAN);
+    guard::install_hook();
+    crate::testkit::installed();
+    restore_test_baseline();
+    crate::diag::init(true);
+
+    // 1. Corrupt OpenCC directory load failure: emits static ASCII diag event only, zero path/filename leak.
+    let bad_dir = std::env::temp_dir().join(format!("shanjie-{OPENCC_DIR_MARKER}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    std::fs::create_dir_all(bad_dir.join("data").join("opencc")).unwrap();
+    std::fs::write(bad_dir.join("data").join("opencc").join("TSPhrases.txt"), "invalid_no_tab\n").unwrap();
+    std::fs::write(bad_dir.join("data").join("opencc").join("TSCharacters.txt"), "乾\t干\n").unwrap();
+    assert!(SimplifiedConverter::load_from_install_dir(&bad_dir).is_err());
+    crate::diag::record_opencc_load_failed();
+    let _ = std::fs::remove_dir_all(&bad_dir);
+
+    // 2. Real Simplified commit flow: preedit Traditional -> commit Simplified.
+    engine::init_data_dir(repo_root());
+    engine::ensure_simplified_loaded();
+    engine::update_in_place_field(|s| s.simplified_output = true);
+    let owner = Owner { conn: 1 << 42, ctx: 1 };
+    for k in parse_keys("x j i 6 v m 0 6 g . 3 x u 3 r u 0 4") {
+        let _ = engine::key(owner, k);
+    }
+    if let engine::Answer::Out(committed) = engine::key(owner, kind(ENTER)) {
+        assert_eq!(committed.commit, w("螺旋手里剑"));
+    } else {
+        panic!("expected Answer::Out on Enter");
+    }
+    engine::release(owner);
+    restore_test_baseline();
+
+    let (_, _, diag_u16) = crate::diag::export();
+    let diag_s = String::from_utf16_lossy(&diag_u16);
+    assert!(diag_s.contains("event=opencc_load ok=0"), "diag contains static opencc_load event");
+    assert!(!diag_s.contains(OPENCC_DIR_MARKER), "diag leaked OpenCC dir marker");
+    assert!(!diag_s.contains("TSPhrases") && !diag_s.contains("TSCharacters"), "diag leaked OpenCC filenames");
+    assert!(!diag_s.contains("螺旋") && !diag_s.contains("手里剑"), "diag leaked converted commit text");
+}
+
+#[test]
+fn r2_opencc_simplified_never_leaks_paths_or_text() {
+    let (ok, out, err) = run_child("child_opencc_simplified_r2_flow");
+    assert!(ok && out.contains("1 passed"), "OpenCC R2 child failed");
+    for forbidden in [OPENCC_DIR_MARKER, "TSPhrases", "TSCharacters", "螺旋", "手里剑"] {
+        assert!(!out.contains(forbidden) && !err.contains(forbidden), "forbidden marker {forbidden} leaked to stdout/stderr");
+    }
+
+    let (exit, dbg) = run_under_debugger("child_opencc_simplified_r2_flow");
+    assert!(exit == 0, "OpenCC R2 child failed under debugger");
+    assert!(contains(&dbg, RAN), "OpenCC R2 child actually ran under debugger");
+    for forbidden in [OPENCC_DIR_MARKER, "TSPhrases", "TSCharacters", "螺旋", "手里剑"] {
+        assert!(!contains(&dbg, forbidden), "forbidden marker {forbidden} leaked to OutputDebugString");
+    }
+}

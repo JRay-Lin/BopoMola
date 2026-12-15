@@ -160,10 +160,14 @@ public:
         fullWidthAction_ = std::make_unique<FullWidthAction>(this);
         fullWidthRegistered_ =
             instance_->userInterfaceManager().registerAction("bopomola-fullwidth", fullWidthAction_.get());
+        simplifiedAction_ = std::make_unique<SimplifiedAction>(this);
+        simplifiedRegistered_ =
+            instance_->userInterfaceManager().registerAction("bopomola-simplified", simplifiedAction_.get());
         watch(fcitx::EventType::InputContextFocusIn, [this](fcitx::InputContext *ic, BopomolaState *st) {
             const std::string &prog = ic->program();
             bopomola_focus_in(client_.get(), st->ctx, bytes(prog), prog.size());
             syncFullWidthAction(ic);
+            syncSimplifiedAction(ic);
         });
         watch(fcitx::EventType::InputContextFocusOut, [this](fcitx::InputContext *ic, BopomolaState *st) { drop(ic, st); });
         // Into a password field mid-composition: dropped at once, nothing committed (§2.2 item 5).
@@ -174,6 +178,11 @@ public:
     }
 
     ~BopomolaEngine() override {
+        if (simplifiedRegistered_ && simplifiedAction_) {
+            instance_->userInterfaceManager().unregisterAction(simplifiedAction_.get());
+            simplifiedRegistered_ = false;
+        }
+        simplifiedAction_.reset();
         if (fullWidthRegistered_ && fullWidthAction_) {
             instance_->userInterfaceManager().unregisterAction(fullWidthAction_.get());
             fullWidthRegistered_ = false;
@@ -205,6 +214,7 @@ public:
         const std::string &prog = ic->program();
         bopomola_focus_in(client_.get(), st->ctx, bytes(prog), prog.size());
         syncFullWidthAction(ic);
+        syncSimplifiedAction(ic);
     }
 
     void deactivate(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
@@ -218,6 +228,9 @@ public:
         if (fullWidthAction_) {
             ic->statusArea().removeAction(fullWidthAction_.get());
         }
+        if (simplifiedAction_) {
+            ic->statusArea().removeAction(simplifiedAction_.get());
+        }
     }
 
     void reset(const fcitx::InputMethodEntry &, fcitx::InputContextEvent &event) override {
@@ -229,6 +242,7 @@ public:
             drop(ic, st);
         }
         syncFullWidthAction(ic);
+        syncSimplifiedAction(ic);
     }
 
     std::string subMode(const fcitx::InputMethodEntry &, fcitx::InputContext &ic) override { return mode(ic); }
@@ -286,6 +300,39 @@ private:
                 return;
             }
             engine_->toggleFullWidth(ic);
+        }
+
+    private:
+        BopomolaEngine *engine_;
+    };
+
+    class SimplifiedAction final : public fcitx::Action {
+    public:
+        explicit SimplifiedAction(BopomolaEngine *engine) : engine_(engine) { setCheckable(true); }
+
+        std::string shortText(fcitx::InputContext *ic) const override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return "繁";
+            }
+            return engine_->isSimplified() ? "簡" : "繁";
+        }
+
+        std::string longText(fcitx::InputContext *) const override { return "簡體中文輸出"; }
+
+        std::string icon(fcitx::InputContext *) const override { return ""; }
+
+        bool isChecked(fcitx::InputContext *ic) const override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return false;
+            }
+            return engine_->isSimplified();
+        }
+
+        void activate(fcitx::InputContext *ic) override {
+            if (!ic || !engine_ || !engine_->owns(ic)) {
+                return;
+            }
+            engine_->toggleSimplified(ic);
         }
 
     private:
@@ -361,6 +408,37 @@ private:
         }
     }
 
+    bool isSimplified() const { return bopomola_simplified_output(client_.get()); }
+
+    void toggleSimplified(fcitx::InputContext *ic) {
+        if (!owns(ic)) {
+            return;
+        }
+        auto *st = ic->propertyFor(&factory_);
+        if (!st) {
+            return;
+        }
+        const std::string &prog = ic->program();
+        uint32_t flags =
+            bopomola_toggle_simplified_output(client_.get(), st->ctx, caps(ic), bytes(prog), prog.size());
+        apply(ic, st, flags, nullptr);
+    }
+
+    void syncSimplifiedAction(fcitx::InputContext *ic) {
+        if (!ic || !simplifiedRegistered_ || !simplifiedAction_) {
+            return;
+        }
+        if (!owns(ic) || !ic->propertyFor(&factory_)) {
+            ic->statusArea().removeAction(simplifiedAction_.get());
+            return;
+        }
+        const auto &actions = ic->statusArea().actions(fcitx::StatusGroup::InputMethod);
+        if (std::find(actions.begin(), actions.end(), simplifiedAction_.get()) == actions.end()) {
+            ic->statusArea().addAction(fcitx::StatusGroup::InputMethod, simplifiedAction_.get());
+        }
+        simplifiedAction_->update(ic);
+    }
+
     std::string mode(fcitx::InputContext &ic) {
         return bopomola_ascii(ic.propertyFor(&factory_)->ctx) ? "英" : "中";
     }
@@ -371,6 +449,9 @@ private:
         clearPanel(ic);
         if (flags & BOPOMOLA_FULL_WIDTH) {
             syncFullWidthAction(ic);
+        }
+        if (flags & BOPOMOLA_SIMPLIFIED) {
+            syncSimplifiedAction(ic);
         }
     }
 
@@ -409,6 +490,9 @@ private:
         }
         if (flags & BOPOMOLA_FULL_WIDTH) {
             syncFullWidthAction(ic);
+        }
+        if (flags & BOPOMOLA_SIMPLIFIED) {
+            syncSimplifiedAction(ic);
         }
         if (flags & BOPOMOLA_REAP) {
             armReap();
@@ -529,13 +613,17 @@ private:
             last_sent_ = next;
             instance_->inputContextManager().foreach([this, key_scheme_crossed_s2](fcitx::InputContext *ic) {
                 if (owns(ic)) {
+                    uint32_t rflags = 0;
                     if (key_scheme_crossed_s2) {
                         if (auto *st = ic->propertyFor(&factory_)) {
                             commitShownAndClear(ic);
-                            bopomola_release(client_.get(), st->ctx);
+                            rflags = bopomola_release(client_.get(), st->ctx);
                         }
                     }
                     syncFullWidthAction(ic);
+                    if (rflags & BOPOMOLA_SIMPLIFIED) {
+                        syncSimplifiedAction(ic);
+                    }
                 }
                 return true;
             });
@@ -552,8 +640,10 @@ private:
     // Destroyed before `client_` so every context's handle is freed while the client is still alive.
     fcitx::FactoryFor<BopomolaState> factory_;
     bool fullWidthRegistered_ = false;
+    bool simplifiedRegistered_ = false;
     // Last: destroyed first (after explicit unregisterAction in ~BopomolaEngine), strictly before `factory_` and `client_`.
     std::unique_ptr<FullWidthAction> fullWidthAction_;
+    std::unique_ptr<SimplifiedAction> simplifiedAction_;
 };
 
 class BopomolaFactory final : public fcitx::AddonFactory {

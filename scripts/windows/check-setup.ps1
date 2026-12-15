@@ -89,6 +89,26 @@ foreach ($d in ($seenDlls | Sort-Object)) {
         Fail 'Imports' "imports disallowed DLL $d (outside S1 allowlist)"
     }
 }
+$setupGdi32Symbols = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$inGdi32Section = $false
+foreach ($line in $imports) {
+    if ($line -match '(?i)^\s+(\S+\.dll)\s*$') {
+        $inGdi32Section = ($Matches[1].Trim().ToLowerInvariant() -eq 'gdi32.dll')
+        continue
+    }
+    if ($line -match '^\s*Summary\s*$') {
+        $inGdi32Section = $false
+        continue
+    }
+    if ($inGdi32Section -and $line -match '^\s+(?:[0-9A-Fa-f]+\s+)+([A-Za-z_?@][^\s]*)\s*$') {
+        $null = $setupGdi32Symbols.Add($Matches[1])
+    }
+}
+foreach ($sym in @('AddFontMemResourceEx', 'RemoveFontMemResourceEx')) {
+    if (-not $setupGdi32Symbols.Contains($sym)) {
+        Fail 'Imports' "setup executable does not import gdi32.dll!$sym"
+    }
+}
 
 # ---- [Headers] machine for -Arch, GUI subsystem, ASLR, High-Entropy VA, DEP ----
 Section 'Headers'

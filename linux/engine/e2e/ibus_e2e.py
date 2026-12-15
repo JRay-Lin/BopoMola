@@ -45,6 +45,7 @@ gi.require_version("IBus", "1.0")
 from gi.repository import Gio, GLib, IBus  # noqa: E402
 
 SHIFT = IBus.ModifierType.SHIFT_MASK
+CTRL = IBus.ModifierType.CONTROL_MASK
 RELEASE = IBus.ModifierType.RELEASE_MASK
 
 # US keycap -> (evdev code, unshifted keysym, shifted keysym)
@@ -80,6 +81,7 @@ SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME", ""), "bopomola", "sett
 HK4G4 = "hk4g4"  # 測試
 NIHAO = "su3cl3"  # 你好
 DIANNAO = "2u04sl3"  # 電腦
+FANFU = "z03zj4"  # 反覆 (TSPhrases.txt: 反覆 -> 反复; TSCharacters.txt alone maps 覆 -> 覆)
 
 
 def pump(seconds=0.05):
@@ -156,13 +158,13 @@ class Client:
             self.attr_types.add(int(attrs.get(i).get_attr_type()))
             i += 1
 
-    def press(self, key, shift=False):
+    def press(self, key, shift=False, ctrl=False):
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = SHIFT if shift else 0
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
         handled = self.ic.process_key_event(sym, code, state)
         self.ic.process_key_event(sym, code, state | RELEASE)
         pump()
@@ -571,6 +573,401 @@ def c2_steps(c, version):
         check("attributes: underline and hint on IBus %d.%d.%d" % version, {1, 4} <= c.attr_types, repr(c.attr_types))
     else:
         check("attributes: the underline only on IBus %d.%d.%d" % version, c.attr_types == {1}, repr(c.attr_types))
+
+
+def cjk_spacing_steps(c):
+    """LINUX-PARITY-2: verify CjkSpacing=1 hot-reload, mixed-English & English-mode spacing,
+    SEC-3 (Return release, >20 ms tick wait, ShiftToggle=0 bare Shift_L+'A'), Space no double-space,
+    PURPOSE_TERMINAL and HINT_PRIVATE suppression, PrivateOnly -> Normal no-leak, and CjkSpacing=0 restore."""
+
+    def mixed_commit():
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def toggle_mode_prop(want_symbol):
+        n_upd = len(c.mode_updates)
+        c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+        return wait_for(lambda: len(c.mode_updates) > n_upd and f"'{want_symbol}'" in c.last_mode(), 3)
+
+    check("IBus InputPurpose.TERMINAL matches cjk_spacing.rs", int(IBus.InputPurpose.TERMINAL) == 10,
+          repr(int(IBus.InputPurpose.TERMINAL)))
+
+    # Hot-reload CjkSpacing=1 (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CjkSpacing=1\nShiftToggle=1\nShiftSide=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("CjkSpacing=1 hot-reload spaces mixed-English commit (測試 GPT)", got_mixed == "測試 GPT", repr(got_mixed))
+
+    # SEC-3: Return press+release + >20 ms tick wait + right-Shift tap + 'a' -> " a", 'b' passes, right-Shift + 測試 -> " 測試".
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")  # sends Return press AND Return release
+    first_commit = list(c.commits)
+    pump(0.05)  # > 20 ms tick wait (15 ms timer snapshots must preserve Han)
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    handled_a = c.press("a")
+    commit_a = list(c.commits)
+    c.commits.clear()
+    handled_b = c.press("b")
+    commit_b = list(c.commits)
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    commit_zh = list(c.commits)
+    check("CjkSpacing: Return release + >20 ms tick + Shift-tap + a commits ' a', b passes, next Chinese commits ' 測試'",
+          first_commit == ["測試"] and handled_a is True and commit_a == [" a"]
+          and handled_b is False and commit_b == [] and commit_zh == [" 測試"],
+          repr((first_commit, handled_a, commit_a, handled_b, commit_b, commit_zh)))
+
+    # Space in English mode sets Other -> next Chinese commit has NO double space.
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.press("a")
+    c.commits.clear()
+    handled_sp = c.press("space")
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    check("CjkSpacing: Space in English mode prevents double space before Chinese",
+          handled_sp is False and c.commits == ["測試"], repr((handled_sp, c.commits)))
+
+    # SEC-3: ShiftToggle=0 -> bare Shift_L press before 'A' must NOT wipe Han.
+    write_settings("CjkSpacing=1\nShiftToggle=0\n")
+    t0 = time.time()
+    shift_off = False
+    while time.time() - t0 < 6:
+        n_upd = len(c.mode_updates)
+        c.shift_tap("R")
+        if not wait_for(lambda: any("'InputMode'" in u for u in c.mode_updates[n_upd:]), 0.3):
+            shift_off = True
+            break
+        if "'英'" in c.last_mode():
+            toggle_mode_prop("中")
+    check("CjkSpacing: ShiftToggle=0 hot-reloaded", shift_off)
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    pump(0.05)
+    ok_en = toggle_mode_prop("英")
+    c.commits.clear()
+    c.shift_event("L", False)
+    handled_cap_a = c.press("a", shift=True)
+    commit_cap_a = list(c.commits)
+    c.shift_event("L", True)
+    ok_zh = toggle_mode_prop("中")
+    check("CjkSpacing (ShiftToggle=0): bare Shift_L + 'A' after Chinese commits ' A'",
+          ok_en and ok_zh and handled_cap_a is True and commit_cap_a == [" A"],
+          repr((ok_en, ok_zh, handled_cap_a, commit_cap_a)))
+
+    # PURPOSE_TERMINAL (10) suppresses both commit spacing and English-mode spacing.
+    c.content(int(IBus.InputPurpose.TERMINAL), 0)
+    term_mixed = mixed_commit()
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_term_a = c.press("a")
+    commit_term_a = list(c.commits)
+    toggle_mode_prop("中")
+    c.content(0, 0)
+    check("CjkSpacing: PURPOSE_TERMINAL suppresses commit and English spacing",
+          term_mixed == "測試GPT" and handled_term_a is False and commit_term_a == [],
+          repr((term_mixed, handled_term_a, commit_term_a)))
+
+    # HINT_PRIVATE suppresses spacing AND PrivateOnly -> Normal leaks nothing (SEC-2).
+    c.content(0, int(IBus.InputHints.PRIVATE))
+    priv_mixed = mixed_commit()
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_priv_a = c.press("a")
+    commit_priv_a = list(c.commits)
+    c.content(0, 0)
+    toggle_mode_prop("中")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    after_priv = list(c.commits)
+    check("CjkSpacing: HINT_PRIVATE suppresses spacing and PrivateOnly -> Normal has no leak",
+          priv_mixed == "測試GPT" and handled_priv_a is False and commit_priv_a == [] and after_priv == ["測試"],
+          repr((priv_mixed, handled_priv_a, commit_priv_a, after_priv)))
+
+    # Restore CjkSpacing=0.
+    write_settings("CjkSpacing=0\n")
+    t0 = time.time()
+    restored = mixed_commit()
+    while time.time() - t0 < 6 and restored != "測試GPT":
+        pump(0.25)
+        restored = mixed_commit()
+    check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
+    c.commits.clear()
+
+
+def space_and_ctrl_punct_steps(c):
+    """LINUX-PARITY-3: verify CtrlPunct=1/0 (rule-1m inserts into preedit under Zhuyin Layout=0 and commits on Return)
+    and SpaceBehavior=1/2/0 hot-reload under Linux default KeyScheme=2 + Layout=0."""
+
+    def ctrl_punct_probe(key, shift=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled = c.press(key, shift=shift, ctrl=True)
+        if not handled:
+            c.commits.clear()
+            return False, "", ""
+        pre_before = c.preedit
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return True, pre_before, got
+
+    def hk4g4_space_probe(with_return=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        n_ev = len(c.events)
+        c.type(HK4G4)
+        c.press("space")
+        committed_sp = "".join(c.commits)
+        pre_sp = c.preedit
+        cand_open = any(e[0] == "table" and e[1] and e[4] for e in c.events[n_ev:])
+        committed_ret = ""
+        if with_return:
+            c.press("Return")
+            committed_ret = "".join(c.commits)
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return committed_sp, pre_sp, cand_open, committed_ret
+
+    # CtrlPunct=1 hot-reload (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CtrlPunct=1\nSpaceBehavior=0\n")
+    t0 = time.time()
+    res_comma = ctrl_punct_probe(",")
+    while time.time() - t0 < 6 and res_comma != (True, "，", "，"):
+        pump(0.25)
+        res_comma = ctrl_punct_probe(",")
+    check("CtrlPunct=1 hot-reload: Ctrl+, inserts ， into preedit and Return commits ，",
+          res_comma == (True, "，", "，"), repr(res_comma))
+    res_semi = ctrl_punct_probe(";")
+    check("CtrlPunct=1: Ctrl+; + Return commits ；", res_semi == (True, "；", "；"), repr(res_semi))
+    res_colon = ctrl_punct_probe(";", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+; + Return commits ：", res_colon == (True, "：", "："), repr(res_colon))
+    res_excl = ctrl_punct_probe("1", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+1 + Return commits ！", res_excl == (True, "！", "！"), repr(res_excl))
+
+    # CtrlPunct=0 + SpaceBehavior=1 hot-reload: Ctrl+, passes through; hk4g4 + Space commits "測試 " with no candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=1\n")
+    t0 = time.time()
+    sb1 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb1[0] == "測試 " and sb1[1] == "" and not sb1[2]):
+        pump(0.25)
+        sb1 = hk4g4_space_probe()
+    check("SpaceBehavior=1 hot-reload: hk4g4 + Space commits '測試 ' with no candidate window",
+          sb1[0] == "測試 " and sb1[1] == "" and not sb1[2], repr(sb1))
+    res_off = ctrl_punct_probe(",")
+    check("CtrlPunct=0 restored via hot-reload: Ctrl+, passes through",
+          res_off == (False, "", ""), repr(res_off))
+
+    # SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit "測試 " (no candidate window), Return commits "測試 ".
+    write_settings("CtrlPunct=0\nSpaceBehavior=2\n")
+    t0 = time.time()
+    sb2 = hk4g4_space_probe(with_return=True)
+    while time.time() - t0 < 6 and not (sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 "):
+        pump(0.25)
+        sb2 = hk4g4_space_probe(with_return=True)
+    check("SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit '測試 ' then Return commits '測試 '",
+          sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 ", repr(sb2))
+
+    # Restore SpaceBehavior=0 (clean Linux defaults): hk4g4 + Space opens candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=0\n")
+    t0 = time.time()
+    sb0 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb0[0] == "" and sb0[2]):
+        pump(0.25)
+        sb0 = hk4g4_space_probe()
+    check("SpaceBehavior=0 restored via hot-reload: hk4g4 + Space opens candidate window",
+          sb0[0] == "" and sb0[2], repr(sb0))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
+def simplified_output_steps(c):
+    """LINUX-PARITY-4: verify SimplifiedOutput property registration, hot-reload commit-only OpenCC conversion
+    (character + TSPhrases phrase + Traditional preedit/candidates/learning), CjkSpacing + SimplifiedOutput,
+    non-blocking PropertyActivate persistence, PASSWORD rejection, and restore."""
+
+    def mixed_commit():
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def read_settings_text():
+        try:
+            with open(SETTINGS, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    # 1. SimplifiedOutput property registered in RegisterProperties (default 繁).
+    check("SimplifiedOutput (繁) registered in RegisterProperties",
+          any("'SimplifiedOutput'" in r and "'繁'" in r for r in c.mode_registers),
+          repr(c.mode_registers[-2:]))
+
+    # 2. SimplifiedOutput=1 hot-reload converts hk4g4 + Return commit to 测试 while preedit & candidates stay Traditional.
+    write_settings("SimplifiedOutput=1\n")
+    t0 = time.time()
+    got_hk = hk4g4_commit(c)
+    while time.time() - t0 < 6 and got_hk != "测试":
+        pump(0.25)
+        got_hk = hk4g4_commit(c)
+    check("SimplifiedOutput=1 hot-reload converts hk4g4 + Return commit to 测试", got_hk == "测试", repr(got_hk))
+
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    pre_hk = c.preedit
+    c.press("Down")
+    cands_hk = list(c.table)
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 keeps hk4g4 preedit and candidates Traditional",
+          pre_hk == "測試" and bool(cands_hk)
+          and any("測" in w or "試" in w for w in cands_hk)
+          and all("测" not in w and "试" not in w for w in cands_hk),
+          repr((pre_hk, cands_hk[:5])))
+
+    # 3. OpenCC TSPhrases phrase conversion: 反覆 (z03zj4) -> 反复 while preedit & candidates stay Traditional.
+    c.press("Escape")
+    c.commits.clear()
+    c.type(FANFU)
+    pre_ff = c.preedit
+    c.press("Down")
+    cands_ff = list(c.table)
+    c.press("Escape")
+    c.press("Return")
+    commit_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 OpenCC TSPhrases converts 反覆 -> 反复 while preedit/candidates stay Traditional",
+          pre_ff == "反覆" and bool(cands_ff)
+          and any("覆" in w or "復" in w for w in cands_ff)
+          and all("复" not in w for w in cands_ff)
+          and commit_ff == "反复",
+          repr((pre_ff, cands_ff[:5], commit_ff)))
+
+    # 4. Learning memory stays Traditional when picking 反復 under SimplifiedOutput=1 (commits 反复, learns 反復).
+    # Under Prediction=1, Page 1 may hold prediction items before lexicon candidates, so page forward if needed.
+    c.commits.clear()
+    c.type(FANFU)
+    c.press("Down")
+    shown_ff = list(c.table)
+    for _ in range(4):
+        if "反復" in shown_ff[:9]:
+            break
+        c.press("Page_Down")
+        shown_ff = list(c.table)
+    idx_ff = shown_ff[:9].index("反復") if "反復" in shown_ff[:9] else None
+    if idx_ff is not None:
+        c.press(str(idx_ff + 1))
+    c.press("Return")
+    got_pick_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    learn_bytes = open(LEARN_FILE, "rb").read() if os.path.exists(LEARN_FILE) else b""
+    check("SimplifiedOutput=1 keeps learning.tsv Traditional on candidate pick",
+          idx_ff is not None and got_pick_ff == "反复"
+          and "反復".encode("utf-8") in learn_bytes
+          and "反复".encode("utf-8") not in learn_bytes,
+          repr((shown_ff[:5], idx_ff, got_pick_ff)))
+
+    # 5. CjkSpacing=1 + SimplifiedOutput=1 commits spaced simplified text (测试 GPT).
+    write_settings("CjkSpacing=1\nSimplifiedOutput=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "测试 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("CjkSpacing=1 + SimplifiedOutput=1 commits spaced simplified text (测试 GPT)",
+          got_mixed == "测试 GPT", repr(got_mixed))
+
+    # 6. PropertyActivate("SimplifiedOutput", UNCHECKED) toggles off asynchronously, emits UpdateProperty (繁), persists, takes effect.
+    n_upd = len(c.mode_updates)
+    t_act = time.time()
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.UNCHECKED))
+    act_off_took = time.time() - t_act
+    upd_off = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_off = read_settings_text()
+    hk_off = hk4g4_commit(c)
+    check("PropertyActivate(SimplifiedOutput, 0) non-blocking, updates to 繁, persists SimplifiedOutput=0, commits 測試",
+          act_off_took < 0.5 and upd_off and "SimplifiedOutput=0" in conf_off and hk_off == "測試",
+          repr((round(act_off_took, 3), upd_off, conf_off, hk_off)))
+
+    # 7. PropertyActivate("SimplifiedOutput", CHECKED) toggles on asynchronously, emits UpdateProperty (簡), persists, takes effect.
+    n_upd = len(c.mode_updates)
+    t_act = time.time()
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.CHECKED))
+    act_on_took = time.time() - t_act
+    upd_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_on = read_settings_text()
+    hk_on = hk4g4_commit(c)
+    check("PropertyActivate(SimplifiedOutput, 1) non-blocking, updates to 簡, persists SimplifiedOutput=1, commits 测试",
+          act_on_took < 0.5 and upd_on and "SimplifiedOutput=1" in conf_on and hk_on == "测试",
+          repr((round(act_on_took, 3), upd_on, conf_on, hk_on)))
+
+    # 8. PASSWORD rejects PropertyActivate("SimplifiedOutput") without mutating settings.conf or emitting UpdateProperty.
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    before_conf = snapshot(SETTINGS)
+    n_upd = len(c.mode_updates)
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.UNCHECKED))
+    pump(0.5)
+    check("PASSWORD rejects PropertyActivate(SimplifiedOutput) without mutating settings.conf",
+          snapshot(SETTINGS) == before_conf and not any("'SimplifiedOutput'" in u for u in c.mode_updates[n_upd:]),
+          repr((snapshot(SETTINGS) == before_conf, c.mode_updates[n_upd:])))
+    c.content(0, 0)
+
+    # 9. Restore SimplifiedOutput=0 & CjkSpacing=0.
+    write_settings("CjkSpacing=0\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    restored = hk4g4_commit(c)
+    while time.time() - t0 < 6 and restored != "測試":
+        pump(0.25)
+        restored = hk4g4_commit(c)
+    check("SimplifiedOutput=0 restored via hot-reload (hk4g4 commits 測試)", restored == "測試", repr(restored))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
 
 
 def busy_check():
@@ -1155,6 +1552,9 @@ def main():
           period[:3] == ["。", "．", "〉"] and "…" in period, repr(period))
 
     c2_steps(c, version)
+    cjk_spacing_steps(c)
+    space_and_ctrl_punct_steps(c)
+    simplified_output_steps(c)
     ibus_ctrl_socket_steps(c)
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.

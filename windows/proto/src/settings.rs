@@ -46,6 +46,7 @@ pub const VAL_ENGLISH_RAW_PREEDIT: &str = "EnglishRawPreedit";
 pub const VAL_SHIFT_TOGGLE: &str = "ShiftToggle";
 pub const VAL_SHIFT_SIDE: &str = "ShiftSide";
 pub const VAL_CJK_SPACING: &str = "CjkSpacing";
+pub const VAL_SIMPLIFIED_OUTPUT: &str = "SimplifiedOutput";
 pub const VAL_DEMOTE_SENSITIVE: &str = "DemoteSensitive";
 pub const VAL_RERANK: &str = "Rerank";
 pub const VAL_RERANK_LEVEL: &str = "RerankLevel";
@@ -182,6 +183,7 @@ pub struct Settings {
     /// 0 both / 1 right / 2 left (default 0).
     pub shift_side: u8,
     pub cjk_spacing: bool,
+    pub simplified_output: bool,
     pub demote_sensitive: bool,
     pub rerank: bool,
     /// 0 conservative / 1 standard / 2 aggressive (default 1).
@@ -238,6 +240,7 @@ impl Default for Settings {
             shift_toggle: true,
             shift_side: 0,
             cjk_spacing: false,
+            simplified_output: false,
             demote_sensitive: true,
             rerank: true,
             rerank_level: 1,
@@ -405,6 +408,7 @@ impl Settings {
             shift_toggle: clamp_bool(get(VAL_SHIFT_TOGGLE), def.shift_toggle),
             shift_side: clamp_enum(get(VAL_SHIFT_SIDE), 2, def.shift_side),
             cjk_spacing: clamp_bool(get(VAL_CJK_SPACING), def.cjk_spacing),
+            simplified_output: clamp_bool(get(VAL_SIMPLIFIED_OUTPUT), def.simplified_output),
             demote_sensitive: clamp_bool(get(VAL_DEMOTE_SENSITIVE), def.demote_sensitive),
             rerank: clamp_bool(get(VAL_RERANK), def.rerank),
             rerank_level: clamp_enum(get(VAL_RERANK_LEVEL), 2, def.rerank_level),
@@ -481,6 +485,7 @@ impl Settings {
             candidate_size: self.candidate_size.min(CANDIDATE_SIZE_MAX),
             ctrl_punct: self.ctrl_punct,
             space_behavior: self.space_behavior.min(SPACE_BEHAVIOR_MAX),
+            simplified_output: self.simplified_output,
         }
     }
 
@@ -537,6 +542,7 @@ mod tests {
         assert!(s.shift_toggle);
         assert_eq!(s.shift_side, 0);
         assert!(!s.cjk_spacing);
+        assert!(!s.simplified_output);
         assert!(s.demote_sensitive);
         assert!(s.rerank);
         assert_eq!(s.rerank_level, 1);
@@ -941,5 +947,24 @@ mod tests {
         let mut oob = Settings::default();
         oob.space_behavior = 9;
         assert_eq!(oob.to_client_config(1, 0, 0).space_behavior, SPACE_BEHAVIOR_MAX);
+    }
+
+    #[test]
+    fn simplified_output_parses_clamps_projects_and_affects_client_config() {
+        let def = Settings::default();
+        assert!(!def.simplified_output);
+        assert!(!def.to_client_config(1, 0, 0).simplified_output);
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SIMPLIFIED_OUTPUT, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.simplified_output, want, "simplified_output raw={raw}");
+            assert_eq!(s.to_client_config(1, 0, 0).simplified_output, want);
+            assert_eq!(s.affects_client_config(&def), want);
+            assert_eq!(s.affects_w1_anything(&def), want);
+            assert!(!s.affects_w1_engine_setter(&def));
+            assert!(!s.affects_w1_packs(&def));
+        }
     }
 }

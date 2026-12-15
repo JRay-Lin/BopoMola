@@ -42,6 +42,7 @@ CAP_SENSITIVE = 1 << 36
 CAP_CLIENT_SIDE_PANEL = 1 << 39
 BASE_CAPS = CAP_PREEDIT | CAP_FORMATTED_PREEDIT | CAP_CLIENT_SIDE_PANEL
 SHIFT = 1
+CTRL = 1 << 2
 
 ROWS = [("1234567890-=", 2, "!@#$%^&*()_+"), ("qwertyuiop[]", 16, "QWERTYUIOP{}"), ("asdfghjkl;'`", 30, 'ASDFGHJKL:"~'), ("zxcvbnm,./", 44, "ZXCVBNM<>?")]
 KEYS = {}
@@ -93,6 +94,7 @@ class Client:
         self.commits = []
         self.preedit = ""
         self.cands = []
+        self.cand_labels = []
         BUS.signal_subscribe(None, IC_IFACE, None, self.path, None, Gio.DBusSignalFlags.NONE, self._signal)
         self.caps(0)
         call(self.path, IC_IFACE, "FocusIn")
@@ -108,6 +110,7 @@ class Client:
             # The candidates are the one a(ss) argument (label, text).
             lists = [x for x in v if isinstance(x, list) and x and isinstance(x[0], tuple) and isinstance(x[0][1], str)]
             self.cands = [t for _, t in lists[0]] if lists else []
+            self.cand_labels = [lbl for lbl, _ in lists[0]] if lists else []
 
     def focus_in(self):
         call(self.path, IC_IFACE, "FocusIn")
@@ -121,14 +124,14 @@ class Client:
         call(self.path, IC_IFACE, "SetCapability", GLib.Variant("(t)", (BASE_CAPS | extra,)))
         pump(0.1)
 
-    def press(self, key, shift=False):
+    def press(self, key, shift=False, ctrl=False):
         """(handled, seconds the D-Bus call took) of one key press (the release follows)."""
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = SHIFT if shift else 0
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0)
         t0 = time.time()
         handled = call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (sym, code + 8, state, False, 0)), "(b)").unpack()[0]
         took = time.time() - t0
@@ -138,6 +141,12 @@ class Client:
 
     def type(self, keys):
         return [self.press(k)[0] for k in keys]
+
+    def shift_tap_right(self):
+        """Lone right-Shift tap (keysym 0xFFE2, evdev KEY_RIGHTSHIFT 54 -> X keycode 62)."""
+        call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (0xFFE2, 54 + 8, 0, False, 0)), "(b)")
+        call(self.path, IC_IFACE, "ProcessKeyEvent", GLib.Variant("(uuubu)", (0xFFE2, 54 + 8, SHIFT, True, 0)), "(b)")
+        pump(0.05)
 
     def wait_ready(self, limit=90):
         deadline = time.time() + limit
@@ -329,6 +338,7 @@ class KimpanelMock:
     """Minimal mock of org.kde.impanel on the private session bus for testing fcitx5 StatusArea actions."""
 
     PROP_KEY = "/Fcitx/bopomola-fullwidth"
+    SIMPLIFIED_KEY = "/Fcitx/bopomola-simplified"
 
     def __init__(self):
         self.props = {}
@@ -392,27 +402,42 @@ class KimpanelMock:
         BUS.emit_signal(None, "/org/kde/impanel", "org.kde.impanel", "PanelCreated", None)
         pump(0.15)
 
-    def trigger_full_width(self):
+    def trigger_key(self, prop_key):
         BUS.emit_signal(
             None,
             "/org/kde/impanel",
             "org.kde.impanel",
             "TriggerProperty",
-            GLib.Variant("(s)", (self.PROP_KEY,)),
+            GLib.Variant("(s)", (prop_key,)),
         )
         # kimpanel defers TriggerProperty dispatch by ~30 ms; pump generously for the round-trip and UpdateProperty.
         pump(0.2)
 
+    def trigger_full_width(self):
+        self.trigger_key(self.PROP_KEY)
+
+    def trigger_simplified(self):
+        self.trigger_key(self.SIMPLIFIED_KEY)
+
     def label(self):
         return self.props.get(self.PROP_KEY)
 
-    def wait_label(self, expected, limit=3.0):
+    def simplified_label(self):
+        return self.props.get(self.SIMPLIFIED_KEY)
+
+    def wait_prop(self, prop_key, expected, limit=3.0):
         deadline = time.time() + limit
         while time.time() < deadline:
-            if self.label() == expected:
+            if self.props.get(prop_key) == expected:
                 return True
             pump(0.05)
-        return self.label() == expected
+        return self.props.get(prop_key) == expected
+
+    def wait_label(self, expected, limit=3.0):
+        return self.wait_prop(self.PROP_KEY, expected, limit)
+
+    def wait_simplified_label(self, expected, limit=3.0):
+        return self.wait_prop(self.SIMPLIFIED_KEY, expected, limit)
 
 
 def full_width_checks(panel, c):
@@ -461,10 +486,18 @@ def full_width_checks(panel, c):
     c.commits.clear()
 
     # CAP_PASSWORD rejects TriggerProperty toggle.
+    # fcitx5 hides the IM status property while CAP_PASSWORD is active, so flush + pump before
+    # clearing CAP_PASSWORD to ensure TriggerProperty ran under CAP_PASSWORD without flipping to 半.
     c.caps(CAP_PASSWORD)
     panel.trigger_full_width()
+    BUS.flush_sync(None)
+    alive()
+    pump(0.35)
+    pw_label = panel.label()
     c.caps(0)
-    check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle", panel.wait_label("全"), repr(panel.props))
+    check("FullWidth: CAP_PASSWORD rejects TriggerProperty toggle",
+          pw_label != "半" and panel.wait_label("全"),
+          repr((pw_label, panel.props)))
 
     # Composing (h) rejects TriggerProperty toggle without disturbing preedit or committing.
     c.commits.clear()
@@ -517,6 +550,337 @@ def full_width_checks(panel, c):
               repr((handled_fw_sp, c.commits)))
         c.press("Space", shift=True)
         check("FullWidth: restored to 半 after reload check", panel.wait_label("半"), repr(panel.props))
+    c.commits.clear()
+
+
+def write_settings_conf(text):
+    os.makedirs(os.path.dirname(SETTINGS_CONF), mode=0o700, exist_ok=True)
+    tmp = SETTINGS_CONF + ".e2e"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS_CONF)
+
+
+def cjk_spacing_checks(c):
+    """LINUX-PARITY-2: verify CjkSpacing=1 hot-reload in kate (mixed commit + right-Shift 'a' -> ' a' + 'b' pass
+    + right-Shift 測試 -> ' 測試' + Space no double-space), konsole exclusion, CAP_SENSITIVE suppression & no-leak,
+    and CjkSpacing=0 restore."""
+
+    def mixed_commit(cli):
+        cli.commits.clear()
+        cli.type("hk4g4")
+        cli.press("g", shift=True)
+        cli.press("p", shift=True)
+        cli.press("t", shift=True)
+        cli.press("Return")
+        got = "".join(cli.commits)
+        cli.press("Escape")
+        cli.commits.clear()
+        return got
+
+    c.focus_in()
+    write_settings_conf(
+        "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=1\nShiftToggle=1\nShiftSide=0\n"
+    )
+    deadline = time.time() + 10.0
+    got_mixed = mixed_commit(c)
+    while time.time() < deadline and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit(c)
+    check("CjkSpacing=1 hot-reload in kate spaces mixed-English commit (測試 GPT)", got_mixed == "測試 GPT", repr(got_mixed))
+
+    # kate: 測試 + right-Shift + a -> " a" (eaten) + b (pass) + right-Shift + 測試 -> " 測試".
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    first_zh = list(c.commits)
+    c.shift_tap_right()
+    c.commits.clear()
+    handled_a, _ = c.press("a")
+    commit_a = list(c.commits)
+    c.commits.clear()
+    handled_b, _ = c.press("b")
+    commit_b = list(c.commits)
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    second_zh = list(c.commits)
+    check("CjkSpacing in kate: 測試 -> RShift -> a commits ' a' (eaten), b passes, RShift -> 測試 commits ' 測試'",
+          first_zh == ["測試"] and handled_a is True and commit_a == [" a"]
+          and handled_b is False and commit_b == [] and second_zh == [" 測試"],
+          repr((first_zh, handled_a, commit_a, handled_b, commit_b, second_zh)))
+
+    # Space in English mode prevents double space.
+    c.shift_tap_right()
+    c.commits.clear()
+    c.press("a")
+    c.commits.clear()
+    handled_sp, _ = c.press("Space")
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    check("CjkSpacing in kate: Space in English mode prevents double space",
+          handled_sp is False and c.commits == ["測試"], repr((handled_sp, c.commits)))
+    c.commits.clear()
+
+    # konsole is excluded from both commit and English-mode spacing.
+    c.focus_out()
+    k = Client("konsole")
+    konsole_mixed = mixed_commit(k)
+    k.commits.clear()
+    k.type("hk4g4")
+    k.press("Return")
+    k.shift_tap_right()
+    k.commits.clear()
+    handled_ka, _ = k.press("a")
+    commit_ka = list(k.commits)
+    k.shift_tap_right()
+    k.focus_out()
+    check("CjkSpacing: konsole suppresses commit and English spacing",
+          konsole_mixed == "測試GPT" and handled_ka is False and commit_ka == [],
+          repr((konsole_mixed, handled_ka, commit_ka)))
+
+    # CAP_SENSITIVE suppresses spacing and PrivateOnly -> Normal has no leak (SEC-2).
+    c.focus_in()
+    c.caps(CAP_SENSITIVE)
+    sens_mixed = mixed_commit(c)
+    c.shift_tap_right()
+    c.commits.clear()
+    handled_sa, _ = c.press("a")
+    commit_sa = list(c.commits)
+    c.caps(0)
+    c.shift_tap_right()
+    c.commits.clear()
+    c.type("hk4g4")
+    c.press("Return")
+    after_sens = list(c.commits)
+    check("CjkSpacing: CAP_SENSITIVE suppresses spacing and PrivateOnly -> Normal has no leak",
+          sens_mixed == "測試GPT" and handled_sa is False and commit_sa == [] and after_sens == ["測試"],
+          repr((sens_mixed, handled_sa, commit_sa, after_sens)))
+
+    # Restore CjkSpacing=0 and ShiftToggle=0 (Linux defaults).
+    write_settings_conf(
+        "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+    )
+    deadline = time.time() + 10.0
+    restored = mixed_commit(c)
+    while time.time() < deadline and restored != "測試GPT":
+        pump(0.25)
+        restored = mixed_commit(c)
+    check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
+    c.commits.clear()
+
+
+def space_and_ctrl_punct_checks(c):
+    """LINUX-PARITY-3: verify CtrlPunct=1/0 (idle Ctrl+, / Ctrl+Shift+; insert into preedit and commit on Return,
+    idle plain Ctrl+; stays passthrough for fcitx5 clipboard, mid-composition hk4g4 + Ctrl+; + Return commits 測試；)
+    and SpaceBehavior=1/2/0 hot-reload under Linux default KeyScheme=2 + Layout=0."""
+
+    base_conf = "KeyScheme=2\nPrediction=1\nRerank=1\nCandidateVertical=1\nCjkSpacing=0\nShiftToggle=0\n"
+
+    def ctrl_punct_probe(key, shift=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled, _ = c.press(key, shift=shift, ctrl=True)
+        if not handled:
+            c.commits.clear()
+            return False, "", ""
+        pre_before = c.preedit
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return True, pre_before, got
+
+    def hk4g4_space_probe(with_return=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.cands.clear()
+        c.cand_labels.clear()
+        c.type("hk4g4")
+        c.press("Space")
+        committed_sp = "".join(c.commits)
+        pre_sp = c.preedit
+        cand_open = c.cand_labels[:1] == ["1"] and bool(c.cands)
+        committed_ret = ""
+        if with_return:
+            c.press("Return")
+            committed_ret = "".join(c.commits)
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return committed_sp, pre_sp, cand_open, committed_ret
+
+    c.focus_in()
+    write_settings_conf(base_conf + "CtrlPunct=1\nSpaceBehavior=0\n")
+    deadline = time.time() + 10.0
+    res_comma = ctrl_punct_probe(",")
+    while time.time() < deadline and res_comma != (True, "，", "，"):
+        pump(0.25)
+        res_comma = ctrl_punct_probe(",")
+    check("CtrlPunct=1 hot-reload: idle Ctrl+, + Return commits ，",
+          res_comma == (True, "，", "，"), repr(res_comma))
+
+    # Idle Ctrl+Shift+; reaches core and commits ： (proves addon.rs:1410 fix).
+    res_colon = ctrl_punct_probe(";", shift=True)
+    check("CtrlPunct=1: idle Ctrl+Shift+; + Return commits ：",
+          res_colon == (True, "：", "："), repr(res_colon))
+
+    # Idle plain Ctrl+; still passes through locally (handled=False) for fcitx5 clipboard.
+    c.press("Escape")
+    c.commits.clear()
+    handled_idle_semi, _ = c.press(";", ctrl=True)
+    check("CtrlPunct=1: idle plain Ctrl+; passes through for fcitx5 clipboard",
+          handled_idle_semi is False and c.commits == [] and c.preedit == "",
+          repr((handled_idle_semi, c.commits, c.preedit)))
+
+    # Mid-composition hk4g4 + Ctrl+; + Return commits 測試；.
+    c.press("Escape")
+    c.commits.clear()
+    c.type("hk4g4")
+    handled_mid_semi, _ = c.press(";", ctrl=True)
+    pre_mid = c.preedit
+    c.press("Return")
+    got_mid = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("CtrlPunct=1: mid-composition hk4g4 + Ctrl+; + Return commits 測試；",
+          handled_mid_semi is True and pre_mid == "測試；" and got_mid == "測試；",
+          repr((handled_mid_semi, pre_mid, got_mid)))
+
+    # CtrlPunct=0 + SpaceBehavior=1 hot-reload: hk4g4 + Space commits "測試 " with no candidate window; Ctrl+, passes through.
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=1\n")
+    deadline = time.time() + 10.0
+    sb1 = hk4g4_space_probe()
+    while time.time() < deadline and not (sb1[0] == "測試 " and sb1[1] == "" and not sb1[2]):
+        pump(0.25)
+        sb1 = hk4g4_space_probe()
+    check("SpaceBehavior=1 hot-reload: hk4g4 + Space commits '測試 ' with no candidate window",
+          sb1[0] == "測試 " and sb1[1] == "" and not sb1[2], repr(sb1))
+    res_off = ctrl_punct_probe(",")
+    check("CtrlPunct=0 restored via hot-reload: Ctrl+, passes through",
+          res_off == (False, "", ""), repr(res_off))
+
+    # SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit "測試 " then Return commits "測試 ".
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=2\n")
+    deadline = time.time() + 10.0
+    sb2 = hk4g4_space_probe(with_return=True)
+    while time.time() < deadline and not (sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 "):
+        pump(0.25)
+        sb2 = hk4g4_space_probe(with_return=True)
+    check("SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit '測試 ' then Return commits '測試 '",
+          sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 ", repr(sb2))
+
+    # Restore SpaceBehavior=0 (clean Linux defaults): hk4g4 + Space opens candidate window.
+    write_settings_conf(base_conf + "CtrlPunct=0\nSpaceBehavior=0\n")
+    deadline = time.time() + 10.0
+    sb0 = hk4g4_space_probe()
+    while time.time() < deadline and not (sb0[0] == "" and sb0[2]):
+        pump(0.25)
+        sb0 = hk4g4_space_probe()
+    check("SpaceBehavior=0 restored via hot-reload: hk4g4 + Space opens candidate window",
+          sb0[0] == "" and sb0[2], repr(sb0))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
+def simplified_output_checks(c, panel):
+    """LINUX-PARITY-4: verify kimpanel /Fcitx/bopomola-simplified registration, TriggerProperty persistence & hot-reload
+    commit conversion (with Traditional preedit/candidates and OpenCC TSPhrases), CAP_PASSWORD rejection, and restore."""
+
+    def hk4g4_commit():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("hk4g4")
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    c.focus_in()
+    panel.panel_created()
+    check("SimplifiedOutput: /Fcitx/bopomola-simplified registered with 繁",
+          panel.wait_simplified_label("繁"), repr(panel.props))
+
+    # TriggerProperty toggles 繁 -> 簡 and persists SimplifiedOutput=1 to settings.conf.
+    panel.trigger_simplified()
+    ok_lbl_on = panel.wait_simplified_label("簡")
+    ok_disk_on, conf_on = wait_conf(lambda d: d.get("SimplifiedOutput") == "1")
+    check("SimplifiedOutput: TriggerProperty toggles to 簡 and writes SimplifiedOutput=1",
+          ok_lbl_on and ok_disk_on, repr((ok_lbl_on, ok_disk_on, conf_on, panel.props)))
+
+    # Wait for engine hot-reload (<= 10 s slack) so hk4g4 + Return commits 测试.
+    deadline = time.time() + 10.0
+    got_on = hk4g4_commit()
+    while time.time() < deadline and got_on != "测试":
+        pump(0.25)
+        got_on = hk4g4_commit()
+    check("SimplifiedOutput=1 hot-reload: hk4g4 + Return commits 测试", got_on == "测试", repr(got_on))
+
+    # Preedit & candidate list stay Traditional under SimplifiedOutput=1.
+    c.press("Escape")
+    c.commits.clear()
+    c.cands.clear()
+    c.type("hk4g4")
+    pre_hk = c.preedit
+    c.press("Down")
+    cands_hk = list(c.cands)
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 keeps preedit and candidates Traditional",
+          pre_hk == "測試" and bool(cands_hk)
+          and any("測" in w or "試" in w for w in cands_hk)
+          and all("测" not in w and "试" not in w for w in cands_hk),
+          repr((pre_hk, cands_hk[:5])))
+
+    # OpenCC TSPhrases phrase conversion: 反覆 (z03zj4) -> 反复 while preedit stays 反覆.
+    c.press("Escape")
+    c.commits.clear()
+    c.type("z03zj4")
+    pre_ff = c.preedit
+    c.press("Return")
+    got_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 OpenCC TSPhrases converts 反覆 -> 反复 with Traditional preedit",
+          pre_ff == "反覆" and got_ff == "反复", repr((pre_ff, got_ff)))
+
+    # CAP_PASSWORD rejects TriggerProperty without changing settings.conf or flipping back to 繁.
+    c.caps(CAP_PASSWORD)
+    panel.trigger_simplified()
+    BUS.flush_sync(None)
+    alive()
+    pump(0.35)
+    conf_pw = parse_conf(SETTINGS_CONF)
+    c.caps(0)
+    check("SimplifiedOutput: CAP_PASSWORD rejects TriggerProperty without changing settings.conf",
+          (conf_pw or {}).get("SimplifiedOutput") == "1" and panel.wait_simplified_label("簡"),
+          repr((conf_pw, panel.props)))
+
+    # TriggerProperty back restores 繁 + SimplifiedOutput=0 + 測試.
+    panel.trigger_simplified()
+    ok_lbl_off = panel.wait_simplified_label("繁")
+    ok_disk_off, conf_off = wait_conf(lambda d: d.get("SimplifiedOutput") == "0")
+    deadline = time.time() + 10.0
+    got_off = hk4g4_commit()
+    while time.time() < deadline and got_off != "測試":
+        pump(0.25)
+        got_off = hk4g4_commit()
+    check("SimplifiedOutput: TriggerProperty restores 繁, SimplifiedOutput=0, and 測試 commit",
+          ok_lbl_off and ok_disk_off and got_off == "測試",
+          repr((ok_lbl_off, ok_disk_off, conf_off, got_off, panel.props)))
+    c.press("Escape")
     c.commits.clear()
 
 
@@ -602,6 +966,9 @@ def main():
     c.commits.clear()
 
     full_width_checks(panel, c)
+    cjk_spacing_checks(c)
+    space_and_ctrl_punct_checks(c)
+    simplified_output_checks(c, panel)
 
     # The engine killed: the next key passes through and fcitx5 lives; then typing comes back.
     pids = engines()

@@ -248,4 +248,40 @@ mod tests {
         // KP_Enter stays KIND_ENTER (3), not KIND_KEYPAD.
         assert_eq!(map_key(0xff8d, 96, 0, false).map(|k| k.kind), Some(3));
     }
+
+    #[test]
+    fn ctrl_punct_eleven_keys_and_plain_space_map_cleanly() {
+        // 6 Ctrl+<symbol> rule-1m keys: , . ; ' [ ] -> ， 。 ； 、 【 】
+        let ctrl_six = [
+            (u32::from(','), 51, ','),
+            (u32::from('.'), 52, '.'),
+            (u32::from(';'), 39, ';'),
+            (u32::from('\''), 40, '\''),
+            (u32::from('['), 26, '['),
+            (u32::from(']'), 27, ']'),
+        ];
+        for (sym, code, cap) in ctrl_six {
+            assert_eq!(ch(sym, code, IBUS_CONTROL_MASK), Some((KIND_CHAR, cap, MOD_CONTROL)), "Ctrl+{cap}");
+        }
+        // 5 Ctrl+Shift+<symbol> rule-1m keys: 1 / ; [ ] -> ！ ？ ： ｛ ｝
+        let ctrl_shift_five = [
+            (u32::from('!'), 2, '1'),
+            (u32::from('?'), 53, '/'),
+            (u32::from(':'), 39, ';'),
+            (u32::from('{'), 26, '['),
+            (u32::from('}'), 27, ']'),
+        ];
+        for (sym, code, cap) in ctrl_shift_five {
+            assert_eq!(
+                ch(sym, code, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK),
+                Some((KIND_CHAR, cap, MOD_CONTROL | MOD_SHIFT)),
+                "Ctrl+Shift+{cap}"
+            );
+        }
+        // Ctrl+\ stays its own rule-2 keycap with MOD_CONTROL.
+        assert_eq!(ch(u32::from('\\'), 43, IBUS_CONTROL_MASK), Some((KIND_CHAR, '\\', MOD_CONTROL)));
+        // Plain Space maps to KIND_SPACE (2) with ch == 0 and modifiers == 0.
+        let sp = map_key(0x0020, 57, 0, false).expect("plain Space");
+        assert_eq!((sp.kind, sp.ch, sp.modifiers), (2, 0, 0));
+    }
 }

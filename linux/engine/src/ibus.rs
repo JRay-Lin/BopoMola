@@ -19,14 +19,17 @@
 use crate::engine::{self, Answer, LearnAuth};
 use crate::profile::{AppIdentity, ClientPolicy};
 use crate::rerank::Owner;
+use bopomola_engine::cjk_spacing::{self, LastCharKind};
 use bopomola_engine::privacy::Gate;
 use bopomola_engine::restartlog::{self as rl, Answered, Diag, First};
 use bopomola_engine::shift_keys::{Seen, ShiftKeys};
 use bopomola_engine::shift_tap::side_allowed;
 use bopomola_engine::watchdog::{self, Busy};
 use bopomola_engine::startup::{self, Prepared};
-use bopomola_engine::{config, ibus_types as t, keys, socket};
+use bopomola_engine::{config, ibus_types as t, keys, reload, socket};
+use bopomola_settings_file as sf;
 use shanjie_core::ffi as core_ffi;
+use shanjie_win_proto::settings as ws;
 use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, Key, Out, PollResult, ServerMsg};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -47,9 +50,18 @@ const CONN: u64 = 1;
 static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
 /// Key scheme 2 is in force (read from the settings file before any engine object exists): only then is the full-width property registered.
 static SCHEME2: AtomicBool = AtomicBool::new(false);
+/// Simplified Chinese output is in force (read from the settings file before any engine object exists; updated on hot-reload).
+static SIMPLIFIED: AtomicBool = AtomicBool::new(false);
+/// Non-blocking channel from IBus `PropertyActivate("SimplifiedOutput")` to the reloader thread (`SEC-01`).
+type SimplifiedWriteReq = (bool, Option<(ObjectServer, OwnedObjectPath)>);
+static SIMPLIFIED_WRITER: OnceLock<reload::WriteChannel<SimplifiedWriteReq>> = OnceLock::new();
 
 fn scheme2() -> bool {
     SCHEME2.load(Ordering::Acquire)
+}
+
+fn simplified() -> bool {
+    SIMPLIFIED.load(Ordering::Acquire)
 }
 
 /// `FocusId` (LINUX-C2S §2.1 item 4, probe P2). Stays false: with it true ibus-daemon serves every input context with one engine
@@ -149,6 +161,11 @@ pub(crate) fn load_and_install(
     restarted: Option<bool>,
 ) {
     let dir = data_root();
+    // SEC-07: pin `<data_root>` unconditionally before startup load & install; lazily load OpenCC tables strictly outside `SHARED`.
+    engine::init_data_dir(&dir);
+    if s.simplified_output {
+        engine::ensure_simplified_loaded();
+    }
     let payload = shuangpin_payload(&s);
     // LINUX-MT-2 (docs/spec/linux.md §2): on 4 or more CPUs the engine that gets installed (the one warm-up returns, which may be a
     // reloaded one) runs its small-model products on 4 threads; the value is read back and printed, which the E2E checks. A rebuild
@@ -195,17 +212,60 @@ pub(crate) fn load_and_install(
         record(rl::ready_line(JOINED.get().map_or(0, |j| j.elapsed().as_millis()), restarted));
     }
     if let Some(path) = config::path() {
-        let _ = std::thread::Builder::new().spawn(move || {
-            crate::guard::run((), || {
-                let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
-                bopomola_engine::reload::watch(&path, stamp, |next| {
-                    // LINUX-C8: the full-width property follows the key scheme the engine runs with after the reload (shown from the
-                    // next FocusIn/Enable/key on; a failed rebuild keeps the old scheme).
-                    r.apply(next);
-                    SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+        if restarted.is_some() {
+            let ch = reload::WriteChannel::new();
+            let ch_worker = ch.clone();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    crate::guard::run((), || {
+                        let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
+                        let apply_snapshot = |next: ws::Settings| {
+                            // LINUX-C8 / SEC-03: keep both `SCHEME2` and `SIMPLIFIED` synced with the live engine on every reload.
+                            r.apply(next);
+                            SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                            SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                        };
+                        reload::watch_with_writes(
+                            &path,
+                            stamp,
+                            ch_worker,
+                            |desired: bool| sf::write(&[(ws::VAL_SIMPLIFIED_OUTPUT, u32::from(desired))]),
+                            apply_snapshot,
+                            |meta: Option<(ObjectServer, OwnedObjectPath)>| {
+                                let Some((server, obj_path)) = meta else { return };
+                                let applied = simplified();
+                                zbus::block_on(async {
+                                    if let Ok(iface) = server.interface::<_, Engine>(ObjectPath::from(&obj_path)).await {
+                                        let mut g = iface.get_mut().await;
+                                        let _busy = Busy::enter();
+                                        g.registered_simplified = Some(applied);
+                                        let _ = Engine::update_property(
+                                            iface.signal_emitter(),
+                                            t::simplified_output_property(applied),
+                                        )
+                                        .await;
+                                    }
+                                });
+                            },
+                        )
+                    })
                 })
-            })
-        });
+                .is_ok()
+            {
+                let _ = SIMPLIFIED_WRITER.set(ch);
+            }
+        } else {
+            let _ = std::thread::Builder::new().spawn(move || {
+                crate::guard::run((), || {
+                    let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
+                    reload::watch(&path, stamp, |next| {
+                        r.apply(next);
+                        SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                        SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
+                    })
+                })
+            });
+        }
     }
 }
 
@@ -419,6 +479,7 @@ pub fn run(restarted: bool) -> i32 {
     // is set before any engine object exists.
     let (s, stamp) = config::load();
     SCHEME2.store(s.key_scheme == 2, Ordering::Release);
+    SIMPLIFIED.store(s.simplified_output, Ordering::Release);
     // Synchronously bind `ibus.sock` before spawning model loading; RAII guard unlinks it on every exit path (including bus-join return 4).
     // Any bind failure (RuntimeDir, Unsafe, Busy) logs a fixed line and lets the IBus input method continue serving normally.
     let _ctrl_guard = match socket::bind_named(
@@ -513,7 +574,9 @@ impl Factory {
             composing: false,
             full_width: false,
             registered_scheme2: None,
+            registered_simplified: None,
             shift: ShiftKeys::default(),
+            last_char_kind: LastCharKind::Unknown,
             last_preedit: None,
             table_shown: false,
             passive_shown: false,
@@ -569,8 +632,12 @@ struct Engine {
     full_width: bool,
     /// Which key-scheme property layout (`SCHEME2`) was last registered on this object; re-registered on mismatch after hot-reload.
     registered_scheme2: Option<bool>,
+    /// Which `SimplifiedOutput` state was last announced on this object; synced via `UpdateProperty` on mismatch after external hot-reload.
+    registered_simplified: Option<bool>,
     /// Which Shift keys are down, for the single-Shift tap.
     shift: ShiftKeys,
+    /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
+    last_char_kind: LastCharKind,
     /// The last preedit sent (text, cursor, active span): an unchanged one is not sent again, so a prediction snapshot does not redraw it.
     last_preedit: Option<(Vec<u16>, u32, u32, u32)>,
     /// A lookup table is on screen; only then is a `HideLookupTable` sent after a key.
@@ -587,10 +654,26 @@ struct Engine {
 }
 
 impl Engine {
-    async fn apply(&mut self, em: &SignalEmitter<'_>, o: &Out) {
-        if !o.commit.is_empty() {
-            let _ = Engine::commit_text(em, t::text(&t::utf16(&o.commit), false)).await;
+    /// Samples `(spacing_on, blocked)` for `CjkSpacing` before `gate.composition_ended()`.
+    fn cjk_spacing_state(&self) -> (bool, bool) {
+        let spacing_on = engine::ready() && engine::client_config().cjk_spacing;
+        let blocked = self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0);
+        (spacing_on, blocked)
+    }
+
+    async fn apply(&mut self, em: &SignalEmitter<'_>, o: &Out) -> (bool, bool) {
+        let (spacing_on, blocked_before_end) = self.cjk_spacing_state();
+        if o.core_error || !spacing_on || blocked_before_end {
+            self.last_char_kind = LastCharKind::Unknown;
+            if !o.commit.is_empty() {
+                let _ = Engine::commit_text(em, t::text(&t::utf16(&o.commit), false)).await;
+            }
+        } else if !o.commit.is_empty() {
+            let commit = cjk_spacing::apply_commit_str(&t::utf16(&o.commit), true, false, &mut self.last_char_kind);
+            let _ = Engine::commit_text(em, t::text(&commit, false)).await;
         }
+        // Else (`o.commit.is_empty() && spacing_on && !blocked_before_end && !o.core_error`):
+        // preserve `self.last_char_kind` so 15 ms `tick()` snapshots and empty `toggle()` do not wipe `Han`.
         let shown = (o.preedit.clone(), o.cursor_utf16, o.active_span_utf16_start, o.active_span_utf16_len);
         if !o.commit.is_empty() || self.last_preedit.as_ref() != Some(&shown) {
             if o.preedit.is_empty() {
@@ -625,6 +708,7 @@ impl Engine {
         } else {
             self.hide_table(em).await;
         }
+        (spacing_on, blocked_before_end)
     }
 
     /// Hide the table if one is shown and forget the passive row.
@@ -651,6 +735,7 @@ impl Engine {
         self.pending = false;
         self.last_preedit = None;
         self.shift.reset();
+        self.last_char_kind = LastCharKind::Unknown;
         self.passive_shown = false;
         self.hold_until = None;
         self.table_shown = false;
@@ -693,21 +778,29 @@ impl Engine {
         Some((a, toggled))
     }
 
-    /// Registers `[InputMode, FullWidth]` under key scheme 2 or `[InputMode]` otherwise in one `PropList`.
+    /// Registers `[InputMode, FullWidth, SimplifiedOutput]` under key scheme 2 or `[InputMode, SimplifiedOutput]` otherwise in one `PropList`.
     async fn register_engine_properties(&mut self, em: &SignalEmitter<'_>) {
         let s2 = scheme2();
+        let simp = simplified();
         if !s2 {
             self.full_width = false;
         }
         self.registered_scheme2 = Some(s2);
-        let props = t::engine_properties(self.english, s2.then_some(self.full_width));
+        self.registered_simplified = Some(simp);
+        let props = t::engine_properties(self.english, s2.then_some(self.full_width), simp);
         let _ = Engine::register_properties(em, props).await;
     }
 
-    /// Re-registers properties if a hot reload moved `KeyScheme` into or out of 2 since this object last registered them.
-    async fn sync_scheme_properties(&mut self, em: &SignalEmitter<'_>) {
-        if self.registered_scheme2 != Some(scheme2()) {
+    /// Re-registers properties if a hot reload moved `KeyScheme` into or out of 2, or pushes `UpdateProperty` if
+    /// `SimplifiedOutput` changed externally since this object last announced it.
+    async fn sync_engine_properties(&mut self, em: &SignalEmitter<'_>) {
+        let s2 = scheme2();
+        let simp = simplified();
+        if self.registered_scheme2 != Some(s2) {
             self.register_engine_properties(em).await;
+        } else if self.registered_simplified != Some(simp) {
+            self.registered_simplified = Some(simp);
+            let _ = Engine::update_property(em, t::simplified_output_property(simp)).await;
         }
     }
 
@@ -721,12 +814,15 @@ impl Engine {
     async fn answer(&mut self, em: &SignalEmitter<'_>, a: Answer) -> bool {
         match a {
             Answer::Out(o) => {
-                self.apply(em, &o).await;
+                let _ = self.apply(em, &o).await;
                 self.ensure_timer();
                 o.handled
             }
             // Not loaded yet, or the engine lock is busy: the key goes to the app.
-            Answer::NotReady | Answer::Busy => false,
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
+                false
+            }
         }
     }
 
@@ -741,9 +837,16 @@ impl Engine {
         // The 15 ms timer stops by itself: the core's answer says nothing is pending any more.
         self.hold_until = None;
         let auth = self.auth();
-        if let Answer::Out(o) = engine::set_ascii_with_auth(self.owner, self.english, auth) {
-            if !o.took_over {
-                self.apply(em, &o).await;
+        match engine::set_ascii_with_auth(self.owner, self.english, auth) {
+            Answer::Out(o) => {
+                if !o.took_over {
+                    let _ = self.apply(em, &o).await;
+                } else if self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0) {
+                    self.last_char_kind = LastCharKind::Unknown;
+                }
+            }
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
             }
         }
         if !self.composing {
@@ -767,7 +870,7 @@ impl Engine {
         if let PollResult::Snapshot { snap, out } = p.what {
             self.acked = snap;
             if !out.took_over {
-                self.apply(em, &out).await;
+                let _ = self.apply(em, &out).await;
             }
         }
         if self.hold_until.is_some_and(|t| Instant::now() >= t) {
@@ -812,7 +915,7 @@ impl Engine {
         if self.gate.passthrough() {
             return false;
         }
-        self.sync_scheme_properties(&em).await;
+        self.sync_engine_properties(&em).await;
         // Single Shift (default off): only once the models and settings are installed (before `engine::ready()`,
         // `client_config()` returns Windows' default with `shift_toggle: true`). The app always gets the Shift key too.
         if engine::ready() {
@@ -830,21 +933,75 @@ impl Engine {
                 }
             }
         }
+        // Key releases (e.g. `Return` release after a Chinese commit) and bare `Shift_L`/`Shift_R`
+        // (when `ShiftToggle=0`) pass straight through without wiping `last_char_kind`.
+        if state & keys::IBUS_RELEASE_MASK != 0
+            || (cjk_spacing::is_shift_keysym(keyval) && !cjk_spacing::has_non_shift_mod(state))
+        {
+            return false;
+        }
         let (english, composing, window_open) = (self.english, self.composing, self.window_open);
+        if english && !composing {
+            // English with nothing composed: the app gets every key except when `CjkSpacing` inserts a space
+            // before a strict ASCII alnum right after `Han` (docs/spec/english-mixed.md §9).
+            let (spacing_on, blocked) = self.cjk_spacing_state();
+            if !spacing_on || blocked {
+                self.last_char_kind = LastCharKind::Unknown;
+                return false;
+            }
+            if self.last_char_kind == LastCharKind::Han {
+                if let Some(ch) = cjk_spacing::strict_ascii_alnum(keyval, state) {
+                    let text = cjk_spacing::spaced_ascii_str(ch, false, &mut self.last_char_kind);
+                    let _ = Engine::commit_text(&em, t::text(&text, false)).await;
+                    return true;
+                }
+            }
+            self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+            return false;
+        }
         let Some((a, toggled)) = self.send_key(|| {
             if english {
-                // English with nothing composed: the app gets every key, the core never sees it (docs/spec/keys-and-composition.md §9.2).
-                if !composing {
-                    return None;
-                }
                 keys::map_key_english(keyval, keycode, state, window_open)
             } else {
                 keys::map_key(keyval, keycode, state, window_open)
             }
         }) else {
+            self.last_char_kind = LastCharKind::Unknown;
             return false;
         };
-        let handled = self.answer(&em, a).await;
+        let handled = match a {
+            Answer::Out(o) => {
+                let (spacing_on, blocked_before_end) = self.apply(&em, &o).await;
+                self.ensure_timer();
+                if o.handled {
+                    true
+                } else if !spacing_on
+                    || blocked_before_end
+                    || o.core_error
+                    || !o.preedit.is_empty()
+                    || o.candidate_selected >= 0
+                {
+                    self.last_char_kind = LastCharKind::Unknown;
+                    false
+                } else if self.last_char_kind == LastCharKind::Han {
+                    if let Some(ch) = cjk_spacing::strict_ascii_alnum(keyval, state) {
+                        let text = cjk_spacing::spaced_ascii_str(ch, false, &mut self.last_char_kind);
+                        let _ = Engine::commit_text(&em, t::text(&text, false)).await;
+                        true
+                    } else {
+                        self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+                        false
+                    }
+                } else {
+                    self.last_char_kind = cjk_spacing::passthrough_next_kind(keyval, state);
+                    false
+                }
+            }
+            Answer::NotReady | Answer::Busy => {
+                self.last_char_kind = LastCharKind::Unknown;
+                false
+            }
+        };
         if toggled {
             self.update_full_width(&em).await;
         }
@@ -870,6 +1027,7 @@ impl Engine {
     async fn focus_in(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
         note_first(self.owner.ctx, First::FocusIn);
+        self.last_char_kind = LastCharKind::Unknown;
         // A panel that started after `Enable` has not seen the properties: a focus in is the point engines announce them again.
         self.register_engine_properties(&em).await;
     }
@@ -897,6 +1055,7 @@ impl Engine {
         let _busy = Busy::enter();
         note_first(self.owner.ctx, First::Enable);
         self.english = false;
+        self.last_char_kind = LastCharKind::Unknown;
         self.register_engine_properties(&em).await;
     }
     async fn disable(&mut self, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
@@ -925,18 +1084,28 @@ impl Engine {
             let _ = self.answer(&em, a).await;
         }
     }
-    /// A click on `InputMode` (toggle Chinese/English) or `FullWidth` (key scheme 2 only).
+    /// A click on `InputMode` (toggle Chinese/English), `FullWidth` (key scheme 2 only), or `SimplifiedOutput` (non-blocking reloader persistence).
     async fn property_activate(&mut self, name: &str, state: u32, #[zbus(signal_emitter)] em: SignalEmitter<'_>) {
         let _busy = Busy::enter();
         if self.gate.passthrough() {
             return;
         }
-        self.sync_scheme_properties(&em).await;
+        self.sync_engine_properties(&em).await;
         match t::property_activate(name, state, scheme2()) {
             Some(t::PropertyActivate::InputMode) => self.toggle(&em).await,
             Some(t::PropertyActivate::FullWidth(fw)) => {
                 self.full_width = fw;
                 self.update_full_width(&em).await;
+            }
+            Some(t::PropertyActivate::SimplifiedOutput(next)) => {
+                // SEC-01: never block D-Bus under `Busy`; snap back without writing if engine not ready or reloader unavailable.
+                let Some(writer) = SIMPLIFIED_WRITER.get().filter(|_| engine::ready()) else {
+                    let cur = simplified();
+                    self.registered_simplified = Some(cur);
+                    let _ = Engine::update_property(&em, t::simplified_output_property(cur)).await;
+                    return;
+                };
+                writer.enqueue((next, Some((self.server.clone(), self.path.clone()))));
             }
             None => {}
         }
@@ -956,6 +1125,8 @@ impl Engine {
         self.content_type = v;
         if self.gate.set_content_type(v.0, v.1, self.composing) {
             self.drop_composition(&em).await;
+        } else if self.gate.blocks_cjk_spacing() || cjk_spacing::is_terminal_purpose(self.content_type.0) {
+            self.last_char_kind = LastCharKind::Unknown;
         }
     }
     /// False: ibus-daemon uses FocusIn/FocusOut and one engine object per input context (`FOCUS_ID`).

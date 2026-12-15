@@ -1479,6 +1479,9 @@ struct Replay {
     pend: [Option<char>; 3],
     shadow: [Option<Shadow>; 3],
     typed: String,
+    /// docs/spec/english-mixed.md §16.1: the unfinished syllable's counts (`pend_dup`, `pend_rev`), as typing these keys counts them.
+    dup: u32,
+    rev: bool,
 }
 
 /// A shadow entry: the keycap and its arrival rank (see `Engine::shadow_key`).
@@ -4528,6 +4531,7 @@ impl Engine {
         } else {
             let flushed = self.digit_flush()?; // docs/spec/english-mixed.md §1.1, §11: the buffered digits become tokens
             self.clear_shadow(); // docs/spec/english-mixed.md §1.2: the two are exclusive
+            self.close_english_row_window();
             return self.settle_with(flushed);
         }
         self.handled()
@@ -4585,6 +4589,7 @@ impl Engine {
         if !on {
             let flushed = self.digit_flush()?; // docs/spec/english-mixed.md §1.1, §11: the buffered digits become tokens
             self.clear_shadow();
+            self.close_english_row_window();
             return self.settle_with(flushed);
         }
         self.sync_shadow();
@@ -4941,6 +4946,9 @@ impl Engine {
         let mut r = Replay::default();
         for ch in keys.chars() {
             if let Some((col, sym)) = Layout::Standard.symbol_of(ch) {
+                let later = r.pend[col + 1..].iter().any(Option::is_some);
+                r.dup += u32::from(r.shadow[col].is_some_and(|(key, _)| key == ch));
+                r.rev |= r.pend[col].is_none() && later && self.english_key_order && self.english_reversal_guard;
                 r.shadow[col] = Some(Self::shadow_entry(&r.shadow, ch));
                 r.pend[col] = Some(sym);
                 if r.typed.len() < ENGLISH_RECORD_MAX {
@@ -5460,10 +5468,40 @@ impl Engine {
         self.handled()
     }
 
-    /// docs/spec/prediction.md §3.5: an English completion of the run's row is chosen. The run becomes the English token of that word; nothing is sent,
-    /// nothing is learned.
+    /// docs/spec/prediction.md §3.5, §5: an English completion of the run's row is chosen (either from the row directly or
+    /// from the candidate window opened by Down on the open run). The run/token becomes the English token of that word;
+    /// nothing is sent, nothing is learned.
     fn apply_word_pred(&mut self, p: Pred) -> Result<Output, EngineError> {
         if self.run.is_empty() {
+            let tok = p.start;
+            if !(tok < self.syls.len() && self.cursor == tok + 1 && english_of(&self.syls[tok]).is_some()) {
+                return self.handled();
+            }
+            // CORE-ISSUE445: chosen from the candidate window after Down ended the run as a token at `tok`.
+            self.syls[tok] = format!("{PUNCT_PREFIX}{}", p.word);
+            self.fixed.retain(|f| !(f.start < tok + 1 && tok < f.end));
+            self.fixed.push(Fixed {
+                start: tok,
+                end: tok + 1,
+                word: p.word,
+                pre: None,
+                key: None,
+                pick_keys: Vec::new(),
+                zh: None,
+                frozen: false,
+                split_off: false,
+                displaced_new: Vec::new(),
+                mixed: MixedMark::default(),
+                own: None,
+                whole: None,
+                from_half_punct: false,
+            });
+            self.fixed.sort_by_key(|f| f.start);
+            self.space_english = true;
+            self.clear_pend();
+            self.clear_pred();
+            self.pred_dirty = false;
+            self.refresh()?;
             return self.handled();
         }
         self.run.clear();
@@ -5475,17 +5513,50 @@ impl Engine {
         Ok(self.view(true, commit))
     }
 
-    /// docs/spec/prediction.md §3.5: an item of the run's row is chosen. The run closes, U becomes an English token, the row's syllables go in behind it and
-    /// are decoded as if they had been typed (docs/spec/decoder.md §4.7); nothing is sent. With learning on the pick is marked for the commit (docs/spec/learning.md §4.3).
+    /// docs/spec/prediction.md §3.5, §5: an item of the run's row is chosen (either from the row directly or from the
+    /// candidate window opened by Down on the open run). The run closes, U becomes an English token, the row's syllables
+    /// go in behind it and are decoded as if they had been typed (docs/spec/decoder.md §4.7); nothing is sent. With
+    /// learning on the pick is marked for the commit (docs/spec/learning.md §4.3).
     fn apply_mixed_pred(&mut self, p: Pred) -> Result<Output, EngineError> {
-        if self.run.is_empty() {
-            return self.handled(); // the row is the open run's: without one there is nothing to choose
-        }
-        let u = std::mem::take(&mut self.run);
-        self.run_rev = false;
-        self.revert_point = None;
-        self.clear_pred();
-        let mut commit = self.put_english(format!("{PUNCT_PREFIX}{u}"), u.clone(), None)?;
+        let mut commit = if self.run.is_empty() {
+            let tok = p.start;
+            let Some(u) = (tok < self.syls.len() && self.cursor == tok + 1)
+                .then(|| english_of(&self.syls[tok]))
+                .flatten()
+                .map(str::to_string)
+            else {
+                return self.handled(); // the row is the open run's (or its Down window's): without one there is nothing to choose
+            };
+            // CORE-ISSUE445: chosen from the candidate window after Down ended the run as a token at `tok`.
+            self.fixed.retain(|f| !(f.start < tok + 1 && tok < f.end));
+            self.fixed.push(Fixed {
+                start: tok,
+                end: tok + 1,
+                word: u,
+                pre: None,
+                key: None,
+                pick_keys: Vec::new(),
+                zh: None,
+                frozen: false,
+                split_off: false,
+                displaced_new: Vec::new(),
+                mixed: MixedMark::default(),
+                own: None,
+                whole: None,
+                from_half_punct: false,
+            });
+            self.fixed.sort_by_key(|f| f.start);
+            self.space_english = true;
+            self.clear_pend();
+            self.clear_pred();
+            String::new()
+        } else {
+            let u = std::mem::take(&mut self.run);
+            self.run_rev = false;
+            self.revert_point = None;
+            self.clear_pred();
+            self.put_english(format!("{PUNCT_PREFIX}{u}"), u, None)?
+        };
         let k = p.reading.len();
         for syl in p.reading {
             // ponytail: a composition that reached `MAX_SYLLABLES` on the way was sent whole; what is left of the word starts the next one unfixed.
@@ -5583,9 +5654,10 @@ impl Engine {
     }
 
     /// A key while the run is open (docs/spec/english-mixed.md §4.1, §4.2, §4.3, §4.5): letters and the Zhuyin keys that are not letters
-    /// go on it, a tone key goes on it or splits it, Backspace and Esc take it off, Space ends it and is eaten, every other key ends it
-    /// and is then handled as it would be. Esc on a run a revert opened puts the Zhuyin replay of its characters in its place.
-    fn run_key(&mut self, k: Key) -> Result<Output, EngineError> {
+    /// go on it, a tone key goes on it or splits it, Backspace and Esc take it off, Space ends it and is eaten, Down under Standard
+    /// layout with a non-empty passive prediction row ends it and opens the merged candidate window (docs/spec/prediction.md §5), and every
+    /// other key ends it and is then handled as it would be. Esc on a run a revert opened puts the Zhuyin replay of its characters in its place.
+    fn run_key(&mut self, k: Key, old: Vec<Pred>) -> Result<Output, EngineError> {
         let m = k.modifiers;
         if self.english_reversal_guard && k.kind == KeyKind::Char && m == 0 {
             if let Some(o) = self.tone_early(k.ch)? {
@@ -5655,8 +5727,28 @@ impl Engine {
                 let commit = self.end_run()?;
                 Ok(self.view(true, commit))
             }
+            KeyKind::Down if m == 0 && self.layout == Layout::Standard && !old.is_empty() => {
+                self.end_run_open_candidates(old)
+            }
             _ => self.end_run_then(k),
         }
+    }
+
+    /// CORE-ISSUE445 (docs/spec/prediction.md §5, docs/spec/english-mixed.md §4.2): under Standard layout, Down on an
+    /// open English run with a non-empty prediction row ends the run into an English token and opens the candidate
+    /// window carrying `[rows..., deduped english_writings..., zh?]` with item 0 selected.
+    fn end_run_open_candidates(&mut self, mut rows: Vec<Pred>) -> Result<Output, EngineError> {
+        let commit = self.end_run()?;
+        self.pred_dirty = false;
+        if self.cursor == 0 || english_of(&self.syls[self.cursor - 1]).is_none() {
+            return Ok(self.view(true, commit));
+        }
+        let touching = self.cursor - 1;
+        for p in &mut rows {
+            p.start = touching;
+        }
+        self.open_english_run_candidates(touching, rows);
+        Ok(self.view(true, commit))
     }
 
     /// Ends the run, then handles `k` on what is left; what ending sent goes first in this output. Enter that ended a run which
@@ -6774,14 +6866,18 @@ impl Engine {
         Some(f(st.capped.predict_index(&st.lm), &st.lm, st.lm.scoring(self.profile)))
     }
 
+    /// docs/spec/english-mixed.md §17: the unfinished syllable is shown as its raw keys. A full record may have dropped later keys, so it
+    /// shows (and commits) the Zhuyin instead of that truncated string.
+    fn raw_preedit_shown(&self) -> bool {
+        self.english_raw_preedit && self.shadow_on() && !self.pend_plain && !self.typed.is_empty() && self.typed.len() < ENGLISH_RECORD_MAX
+    }
+
     /// What sits at the cursor in `shown`: the open English run, the raw keys of the unfinished syllable (raw preedit), or its
     /// Zhuyin. `active_span` measures the unfinished part with this same string.
     fn unfinished(&self) -> String {
         if !self.run.is_empty() {
             self.run.clone() // docs/spec/english-mixed.md §4.1: the English run sits at the cursor
-        } else if self.english_raw_preedit && self.shadow_on() && !self.pend_plain
-            && !self.typed.is_empty() && self.typed.len() < ENGLISH_RECORD_MAX {
-            // A full record may have dropped later keys; do not display or commit that truncated string.
+        } else if self.raw_preedit_shown() {
             let mut raw = self.typed.clone();
             if let Some(tone) = self.pend_tone {
                 raw.push(TONE_KEYS_STANDARD[tone - 1]);
@@ -10066,7 +10162,7 @@ impl Engine {
         if !self.run.is_empty() {
             // docs/spec/keys-and-composition.md §4.1.4: the Space that left the entered row ends the run under the original rules too.
             self.space_hold = row_space;
-            let r = self.run_key(k);
+            let r = self.run_key(k, old);
             self.space_hold = false;
             return r;
         }
@@ -10263,6 +10359,20 @@ impl Engine {
                 if self.pend_tone.take().is_some() {
                     self.pred_dirty = true;
                     return self.handled();
+                }
+                // docs/spec/english-mixed.md §17: with the raw keys shown, Backspace takes the last key shown; what is left is the Zhuyin
+                // replay of the other keys, as if only they had been typed (columns, shadow, record and the §16.1 counts).
+                if self.raw_preedit_shown() && self.pend_prev.is_empty() {
+                    let mut keys = self.typed.clone();
+                    keys.pop();
+                    if let Some(r) = self.replay(&keys).filter(|r| r.done.is_empty()) {
+                        (self.pend, self.shadow_key, self.typed, self.pend_dup, self.pend_rev) = (r.pend, r.shadow, r.typed, r.dup, r.rev);
+                        if self.pend.iter().all(Option::is_none) {
+                            self.clear_shadow(); // the syllable is gone
+                        }
+                        self.pred_dirty = true;
+                        return self.handled();
+                    }
                 }
                 // Row 11: the last symbol in display order (final, then medial, then initial), as Apple Zhuyin and
                 // McBopomofo do (measured 2026-10-06: ㄉㄨㄟ, ㄅ replaces ㄉ, then Backspace gives ㄅㄨ, then ㄅ).
@@ -11433,6 +11543,43 @@ impl Engine {
         }
     }
 
+    /// Close an open candidate window carrying English-run row items when English mixing turns off or abbreviation turns on.
+    fn close_english_row_window(&mut self) {
+        if self.cands.as_ref().is_some_and(|c| c.rows.iter().any(|p| p.key == EN_WORD_KEY || p.key.starts_with(EN_PREFIX))) {
+            self.cands = None;
+        }
+    }
+
+    /// CORE-ISSUE445: assemble `[rows..., deduped english_writings..., zh?]` for the English token at `touching`.
+    fn english_run_cand_list(&self, touching: usize, rows: &[Pred]) -> Option<(Vec<(String, usize)>, Option<String>)> {
+        let raw_word = self.syls.get(touching).and_then(|s| english_of(s))?;
+        let f = self.fixed.iter().find(|f| f.start == touching);
+        let mut list: Vec<(String, usize)> = rows.iter().map(|p| (p.word.clone(), 1)).collect();
+        for w in Self::english_writings(f.map_or(raw_word, |f| f.word.as_str())) {
+            if !list.iter().any(|(existing, _)| *existing == w) {
+                list.push((w, 1));
+            }
+        }
+        let zh = f
+            .and_then(|f| f.zh.clone())
+            .and_then(|syl| self.lex.entries(std::slice::from_ref(&syl)).first().map(|(w, _)| (w.to_string(), syl)));
+        let zh_syl = if let Some((word, syl)) = zh {
+            list.push((word, 1));
+            Some(syl)
+        } else {
+            None
+        };
+        Some((list, zh_syl))
+    }
+
+    fn open_english_run_candidates(&mut self, touching: usize, rows: Vec<Pred>) {
+        let Some((list, zh)) = self.english_run_cand_list(touching, &rows) else { return };
+        let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+        c.rows = rows;
+        c.zh = zh;
+        self.cands = Some(c);
+    }
+
     /// Opens the window on `window_list_for`; an empty list opens nothing (and the row is gone, as before the prediction row).
     fn open_with_rows(&mut self, rows: Vec<Pred>) {
         self.open_with_rows_for(rows, None, None);
@@ -11624,15 +11771,33 @@ impl Engine {
             return Ok(()); // a short word's English item (docs/spec/english-mixed.md §6) has nothing to forget
         }
         if c.sel < c.rows.len() {
+            if c.rows[c.sel].key == EN_WORD_KEY {
+                return Ok(()); // an English completion has no record: nothing to forget (docs/spec/prediction.md §3.5)
+            }
             // docs/spec/prediction.md §5: a row item forgets as in the entered row (docs/spec/prediction.md §4.4): re-decode, recompute the row
             // (its keys and its "not the shown word" filter follow the new decoding), then the window stays open on the
             // rebuilt list, selected on the same word if it is still there.
             let reading = c.rows[c.sel].reading.clone();
+            let is_en_mixed = c.rows[c.sel].key.starts_with(EN_PREFIX);
             self.note_forgot(&reading);
             self.forget_entry(&reading, &word);
             self.refresh()?;
             self.cap_freeze()?; // before the rows are built from the decode
             let Some(mut c) = self.cands.take() else { return Ok(()) };
+            if is_en_mixed && self.cursor > 0 {
+                if let Some(raw) = english_of(&self.syls[self.cursor - 1]).map(str::to_string) {
+                    let touching = self.cursor - 1;
+                    let new_rows = self.run_row_for(&raw, touching);
+                    if let Some((list, zh)) = self.english_run_cand_list(touching, &new_rows) {
+                        c.rows = new_rows;
+                        c.list = list;
+                        c.zh = zh;
+                        c.sel = c.list.iter().position(|(w, _)| *w == word).unwrap_or(0);
+                        self.cands = Some(c.reclamped());
+                    }
+                    return Ok(());
+                }
+            }
             // docs/spec/english-mixed.md §7.7: the items the window had behind the row that are not the lexicon's (the other reading of the digit keys,
             // and after digit tokens the digit and its full-width form) stay its last items; `dalt` still says what the last one is.
             let after_digit_token = self.avail() == 0 && self.cursor > 0 && digit_of(&self.syls[self.cursor - 1]).is_some();
@@ -11728,9 +11893,17 @@ impl Engine {
         let syls = &self.syls;
         let n = reading.len();
         let spots: Vec<usize> = if new { (0..(syls.len() + 1).saturating_sub(n)).filter(|&p| syls[p..p + n] == *reading).collect() } else { Vec::new() };
+        let mixed = self.mixed.as_deref();
         for f in self.fixed.iter_mut() {
             if (f.word == word && syls[f.start..f.end] == *reading) || spots.iter().any(|&p| f.start < p + n && p < f.end) {
                 f.pre = None;
+            }
+            // docs/spec/learning.md §9.1: forgetting a mixed word also clears matching pending `^en:` learns in the same composition.
+            if f.mixed.picked > 0
+                && syls.get(f.end..f.end + f.mixed.picked) == Some(reading)
+                && syls.get(f.start).and_then(|s| english_of(s)).and_then(|e| mixed?.get(e, reading)) == Some(word)
+            {
+                f.mixed.picked = 0;
             }
         }
         self.learner.forget(reading, word);
@@ -13564,6 +13737,67 @@ mod map_reads_tests {
         assert!(e.composition_empty());
         assert_eq!(e.syls.capacity(), 0);
         assert_eq!(e.display.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod raw_backspace_tests {
+    use super::*;
+
+    fn engine(key_order: bool, guard: bool) -> Engine {
+        let lex = Lexicon::parse("ㄋㄧˇ 你 -1\nㄍㄜ 歌 -1\nㄇㄛ 摸 -1\n").unwrap();
+        let mut e = Engine::with_lexicon(Arc::new(lex), Layout::Standard);
+        e.set_english(true).unwrap();
+        e.set_english_overwrite(false).unwrap();
+        e.set_english_key_order(key_order).unwrap();
+        e.set_english_reversal_guard(guard).unwrap();
+        e.set_english_raw_preedit(true).unwrap();
+        e
+    }
+
+    fn typed(key_order: bool, guard: bool, keys: &str) -> Engine {
+        let mut e = engine(key_order, guard);
+        for c in keys.chars() {
+            e.key(Key::ch(c, 0)).unwrap();
+        }
+        e
+    }
+
+    type State = ([Option<char>; 3], [Option<Shadow>; 3], String, u32, bool, bool);
+    fn state(e: &Engine) -> State {
+        (e.pend, e.shadow_key, e.typed.clone(), e.pend_dup, e.pend_rev, e.pend_plain)
+    }
+
+    /// docs/spec/english-mixed.md §17: each Backspace on the raw keys leaves the state typing the keys before it makes: columns, shadow
+    /// with its ranks, record and the §16.1 counts (`pend_dup` from a key over its own key, `pend_rev` from a key before a filled column
+    /// with the reversal guard on).
+    #[test]
+    fn backspace_on_raw_keys_is_typing_the_keys_before_it() {
+        let mut checked = 0;
+        for (key_order, guard) in [(false, false), (true, true), (true, false)] {
+            for script in ["swift", "hello", "git", "eke", "sss", "usus", "ukus"] {
+                let mut e = typed(key_order, guard, script);
+                if !e.raw_preedit_shown() {
+                    continue; // the keys reverted to English on the way (key order without the guard)
+                }
+                checked += 1;
+                for n in (0..script.len()).rev() {
+                    e.key(Key::new(KeyKind::Backspace)).unwrap();
+                    let want = typed(key_order, guard, &script[..n]);
+                    assert!(state(&e) == state(&want), "{script:?} cut to {n}, key order {key_order}, guard {guard}");
+                    assert!(e.shown() == want.shown());
+                }
+                assert!(e.pend.iter().all(Option::is_none) && e.typed.is_empty());
+            }
+        }
+        assert!(checked >= 18, "premise: the scripts stay unfinished syllables ({checked})");
+        // The counts are really rebuilt, not reset: `sss` counts two repeats, `usus` a reversal with the guard on.
+        let mut e = typed(false, false, "ssss");
+        e.key(Key::new(KeyKind::Backspace)).unwrap();
+        assert!(e.pend_dup == 2);
+        let mut e = typed(true, true, "usuu");
+        e.key(Key::new(KeyKind::Backspace)).unwrap();
+        assert!(e.pend_rev && e.typed == "usu");
     }
 }
 

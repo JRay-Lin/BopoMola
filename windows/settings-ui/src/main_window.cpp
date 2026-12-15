@@ -595,10 +595,10 @@ void MainWindow::UpdateDynamicControls() {
     if (m_ctrls.engRawPreeditSubtitle) {
         if (msScheme) {
             m_ctrls.engRawPreeditSubtitle.Text(
-                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。離開輸入欄位時送出畫面上的文字（微軟注音按鍵習慣下按 Enter 不送出未完成音節；切回 Mac 時按 Enter 亦可送出）。");
+                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。離開輸入欄位時送出畫面上的文字（微軟注音按鍵習慣下按 Enter 不送出未完成音節；切回 Mac 時按 Enter 亦可送出）。");
         } else {
             m_ctrls.engRawPreeditSubtitle.Text(
-                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。");
+                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。Enter 或離開輸入欄位時送出畫面上的文字。");
         }
     }
     setToggleEnabled(m_ctrls.engKeyOrderToggle, stdLayout && s.english);
@@ -1770,6 +1770,12 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         310,
         s.cjk_spacing,
         "CjkSpacing"));
+    root.Children().Append(MakeBoolToggleCard(
+        L"簡體中文輸出",
+        L"送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。",
+        334,
+        s.simplified_output,
+        "SimplifiedOutput"));
 
     // Section: 候選詞排序與語意
     root.Children().Append(MakeSectionHeader(L"候選詞排序與語意"));

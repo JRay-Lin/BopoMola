@@ -26,6 +26,9 @@ mod pred;
 mod profile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod rerank;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod simplified;
 // The pipe I/O, the token checks and the timing file are the text service's own modules, shared by path (one copy of each).
 #[cfg(windows)]
 mod learn_lock;

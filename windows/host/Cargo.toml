@@ -20,6 +20,9 @@ shanjie-win-proto = { path = "../proto" }
 [target.'cfg(not(windows))'.dev-dependencies]
 shanjie_core = { package = "core", path = "../../core" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # The core's package is named `core`, which shadows `::core` paths emitted by the windows macros: renamed (docs/spec/windows-tip.md §3.1).
 shanjie_core = { package = "core", path = "../../core" }

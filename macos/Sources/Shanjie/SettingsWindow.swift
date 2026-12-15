@@ -480,6 +480,14 @@ struct SettingsPageForm: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .disabled(!model.spaceBehaviorEnabled)
+                    Toggle("Shift + Enter 只確認組字", isOn: Binding(
+                        get: { model.shiftEnterCommitOnly },
+                        set: { model.setShiftEnterCommitOnly($0) }
+                    ))
+                    Text(model.layout == .pinyin
+                        ? "關閉時，按下會保留組字。開啟後，會把已選字和還沒轉換的拼音字母輸入到 App。組字區空白時，按鍵照常交給 App。"
+                        : "關閉時，確認組字後，App 仍可能換行。開啟後，善解會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("聊天／書面") {
                     Picker("切換方式", selection: Binding(get: { model.profileMode }, set: { model.setProfileMode($0) })) {

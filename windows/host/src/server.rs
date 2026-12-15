@@ -396,6 +396,10 @@ pub fn run(launch: Launch) -> ! {
     timing::record(timing::EV_RERANK_SETTING, u64::from(initial.settings.rerank), initial.rerank_source);
     diag::init(initial.settings.diag_log);
     diag::set_startup_priority(prio.prio_class, prio.mem_prio, prio.mem_ok, prio.eco_ctrl, prio.eco_state, prio.eco_err);
+    engine::init_data_dir(&dir);
+    if initial.settings.simplified_output {
+        engine::ensure_simplified_loaded();
+    }
 
     // SHUANGPIN-SCHEME-2: the custom Double Pinyin file is read once here, before any lock exists; both loads carry it.
     let shuangpin = engine::load_shuangpin_payload(&initial.settings);
@@ -681,6 +685,7 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
         | MenuAction::SetLayoutEten
         | MenuAction::SetLayoutFlypy
         | MenuAction::SetLayoutPinyin
+        | MenuAction::ToggleSimplifiedOutput
         | MenuAction::ToggleDemoteSensitive
         | MenuAction::TogglePrediction
         | MenuAction::ToggleAbbreviation
@@ -717,6 +722,12 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
                 }
                 MenuAction::SetLayoutPinyin => {
                     let _ = settings_reg::write_dword(settings::VAL_LAYOUT, 3);
+                }
+                MenuAction::ToggleSimplifiedOutput => {
+                    let next = !cfg.simplified_output;
+                    if settings_reg::write_dword(settings::VAL_SIMPLIFIED_OUTPUT, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.simplified_output = next);
+                    }
                 }
                 MenuAction::ToggleDemoteSensitive => {
                     let next = !cfg.demote_sensitive;
