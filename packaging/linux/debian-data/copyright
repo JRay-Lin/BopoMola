@@ -11,9 +11,16 @@ Files: *
 Copyright: BopoMola contributors; Wikipedia, Wiktionary and Fandom contributors; CC-CEDICT contributors (MDBG); the other sources named in LICENSES/CC-BY-SA-4.0-attribution.txt
 License: CC-BY-SA-4.0
 Comment: The models (data/lm), the lexicon files and the word packs that CC-BY-SA-4.0-attribution.txt lists. The beauty pack
- (data/packs/beauty-*) and the anime meme quote pack (data/packs/acgmeme-*) are CC0; the medical, law and IT+AI packs
- also use data under the Open Government Data License v1 (https://data.gov.tw/license); some lexicon rows use headwords
- of the Ministry of Education's dictionaries under CC BY-ND 3.0 Taiwan (MOE-dict-revised-terms.txt, MOE-dict-concised-terms.txt).
+ (data/packs/beauty-*) is CC0; the medical, law and IT+AI packs also use data under the Open Government Data License v1
+ (https://data.gov.tw/license); some lexicon rows use headwords of the Ministry of Education's dictionaries under
+ CC BY-ND 3.0 Taiwan (MOE-dict-revised-terms.txt, MOE-dict-concised-terms.txt).
+
+Files: data/packs/acgmeme-*
+Copyright: BopoMola contributors; the quoted lines remain the work of their original rights holders
+License: CC0-1.0
+Comment: The optional anime meme quote pack (short quote clauses and readings only). MyGO!!!!! / Ave Mujica
+ candidate quotes were found with the help of miyago9267/mygo-searcher by @miyago9267; none of its data files or
+ code are copied. The courtesy note is also in LICENSES/CC-BY-SA-4.0-attribution.txt.
 
 Files: data/lexicon/mcbpmf-data.txt
 Copyright: The McBopomofo authors
@@ -35,6 +42,10 @@ License: various
 License: CC-BY-SA-4.0
  Creative Commons Attribution-ShareAlike 4.0 International,
  https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
+License: CC0-1.0
+ Creative Commons CC0 1.0 Universal, https://creativecommons.org/publicdomain/zero/1.0/legalcode ;
+ on Debian systems the full text is in /usr/share/common-licenses/CC0-1.0.
 
 License: MIT
  The full text with its copyright line is in
