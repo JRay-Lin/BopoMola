@@ -346,8 +346,13 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         ]
         sl_uploads = [(s.get("with") or {}).get("name") for s in sl_upload_steps]
         self.assertEqual(sl_uploads, ["linux-repo-signed", "linux-release-assets"])
+        # Production-signed artifacts: 7 days only for a tag release (re-running publish-linux-repo without re-signing),
+        # 1 day for everything else, i.e. the dry run (LINUX-DRYRUN-RETENTION). Compared verbatim: rewording it means updating this.
         for ustep in sl_upload_steps:
-            self.assertEqual((ustep.get("with") or {}).get("retention-days"), 7)
+            self.assertEqual(
+                (ustep.get("with") or {}).get("retention-days"),
+                "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}",
+            )
 
         # 3. verify-linux-repo: NO environment, ZERO secrets, identical pinned EXPECTED_LINUX_GPG_PRIMARY_FPR
         vl = jobs["verify-linux-repo"]

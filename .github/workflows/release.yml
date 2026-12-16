@@ -2691,7 +2691,9 @@ jobs:
           name: linux-repo-signed
           path: ${{ runner.temp }}/repo-out
           if-no-files-found: error
-          retention-days: 7
+          # 7 days only for a tag release (push of v*), so publish-linux-repo can be re-run from these same signed bytes; the
+          # dry run's production-signed output stays downloadable for 1 day (docs/spec/linux.md §9.1, LINUX-DRYRUN-RETENTION).
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
       - name: "Step Upload: linux-release-assets"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2699,7 +2701,7 @@ jobs:
           name: linux-release-assets
           path: ${{ runner.temp }}/release-out
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ---- Independent secret-less Linux repo & asset verification (LINUX-C9b; NO environment, ZERO secrets) ----
   verify-linux-repo:
