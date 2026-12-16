@@ -3,6 +3,7 @@
 # published. Each subcommand runs either on the runner ("host") or inside the distribution's container, mounted at /w:
 #
 #   host-env                       (host) prints VERSION, DATA_VERSION, SOURCE_DATE_EPOCH, RUST_VERSION, RUSTUP_VERSION, RUSTUP_SHA256 lines for $GITHUB_ENV
+#   data-floor                     (host/container) prints the engine bound bopomola-data carries for $VERSION (data_floor)
 #   check-os-release <distro> [f]  (container/host) asserts /etc/os-release VERSION_CODENAME/VERSION_ID matches distros.json suite/releasever
 #   host-source <w>                (host) git archive HEAD (without eval/, macos/, site/) to <w>/bopomola-src.tar.gz, extracted to <w>/src
 #   host-lock <w>                  (host) after vendoring: both Cargo.lock files unchanged, crates.io with checksum, local crates repo-internal only
@@ -32,6 +33,14 @@ rust_env() { export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="/opt/car
 # The data ABI (§2.2 item 6): N, and for N >= 2 the engine version below which an engine is refused ("X~").
 abi() { awk '!/^#/ && NF {print $1; exit}' "$HERE/data-abi"; }
 abi_floor() { awk '!/^#/ && NF {print $2; exit}' "$HERE/data-abi"; }
+# The engine bound bopomola-data carries (Breaks/Conflicts and its expected fields). The release dry run builds the literal 0.0.0,
+# which sorts below every release (so a leaked dry-run repo is never an upgrade); its data package therefore uses 0.0.0~, which the
+# 0.0.0 engine clears. Every other build, tags included, uses data-abi's bound. host_env refuses a 0.0.0 tag (LINUX-DRYRUN-ABI2).
+# Callers capture it first (`f="$(data_floor)" || exit 1`): a failure inside $(...) in a command's argument would be ignored.
+data_floor() {
+  [ -n "${VERSION:-}" ] || fail "VERSION must be set for the bopomola-data engine bound (pass -e VERSION to the container)"
+  if [ "$VERSION" = 0.0.0 ]; then echo '0.0.0~'; else abi_floor; fi
+}
 check_abi() {
   local n floor; n="$(abi)"; floor="$(abi_floor)"
   [[ "$n" =~ ^[1-9][0-9]*$ ]] || fail "packaging/linux/data-abi: the first field is not a positive integer"
@@ -99,6 +108,9 @@ host_env() {
   elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
     v="${GITHUB_REF#refs/tags/v}"
     [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "tag v$v is not vMAJOR.MINOR.PATCH"
+    # 0.0.0 is the dry run's sentinel (data_floor relaxes the data package's bound for it), and dpkg/rpm compare 0.0.00 or 00.0.0
+    # equal to it while every guard compares the string: a tag may not be all zeros or carry a leading zero.
+    if [[ "$v" =~ ^0+\.0+\.0+$ || ".$v" =~ \.0[0-9] ]]; then fail "tag v$v: all-zero or leading-zero versions are refused"; fi
   elif [ "$(abi)" -ge 2 ]; then
     v="$(abi_floor)git$(utc_ymd "$sde").$sha"
   else
@@ -262,8 +274,8 @@ engine() {
 }
 
 spec_fill() {  # spec_fill <spec> <version>
-  local conflicts=""
-  if [ "$(abi)" -ge 2 ]; then conflicts="Conflicts:      bopomola-engine < $(abi_floor)"; fi
+  local conflicts="" floor
+  if [ "$(abi)" -ge 2 ]; then floor="$(data_floor)" || exit 1; conflicts="Conflicts:      bopomola-engine < $floor"; fi
   # Values through the environment: awk -v would interpret backslashes and some awks refuse a newline in it.
   V="$2" A="$(abi)" C="$conflicts" CL="$(rpm_changelog "$2")" awk '
     { gsub(/@VERSION@/, ENVIRON["V"]); gsub(/@DATA_ABI@/, ENVIRON["A"]) }
@@ -340,7 +352,10 @@ data_deb() {
   cp -R "$REPO/packaging/linux/debian-data" "$b/debian"
   deb_changelog bopomola-data "$v" > "$b/debian/changelog"
   sed -i "s/@DATA_ABI@/$(abi)/" "$b/debian/control"
-  if [ "$(abi)" -ge 2 ]; then sed -i "/^Provides:/a Breaks: bopomola-engine (<< $(abi_floor))" "$b/debian/control"; fi
+  if [ "$(abi)" -ge 2 ]; then
+    local floor; floor="$(data_floor)" || exit 1
+    sed -i "/^Provides:/a Breaks: bopomola-engine (<< $floor)" "$b/debian/control"
+  fi
   ! grep -q '@[A-Z_]*@' "$b/debian/control" || fail "a placeholder is left in debian/control"
   (cd "$b" && dpkg-buildpackage -A -uc -us)
   cp /build/bopomola-data_*.deb "$out/"
@@ -543,10 +558,11 @@ expected_fields() {
   local fmt="$1" name="$2"
   check_abi
   if [ "$name" = bopomola-data ] && [ "$(abi)" -ge 2 ]; then
+    local floor; floor="$(data_floor)" || exit 1
     if [ "$fmt" = deb ]; then
-      echo "Breaks: bopomola-engine (<< $(abi_floor))"
+      echo "Breaks: bopomola-engine (<< $floor)"
     else
-      echo "conflicts: bopomola-engine < $(abi_floor)"
+      echo "conflicts: bopomola-engine < $floor"
     fi
   fi
   sed "s/@DATA_ABI@/$(abi)/; s/@ABI_FLOOR@/$(abi_floor)/" "$HERE/expected/$fmt/$name.fields"
@@ -608,6 +624,7 @@ lint() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   host-env) host_env ;;
+  data-floor) check_abi; data_floor ;;
   check-os-release) check_os_release "$@" ;;
   host-source) host_source "$@" ;;
   host-lock) host_lock "$@" ;;

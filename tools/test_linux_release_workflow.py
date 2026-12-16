@@ -504,6 +504,48 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             )
             self.assertNotEqual(rb.returncode, 0, f"expected refusal for {extra}")
 
+        # 4b. Tags that are all zeros (the dry run's 0.0.0 sentinel) or carry a leading zero (dpkg/rpm compare 0.0.00 equal to
+        # 0.0.0 while the 0.0.0 guards compare strings) are refused, under both events that can build a tag ref (LINUX-DRYRUN-ABI2).
+        for event in ("push", "workflow_dispatch"):
+            for tag in ("v0.0.0", "v0.0.00", "v00.0.0", "v1.03.0"):
+                rz = subprocess.run(
+                    ["bash", str(BUILD_SH_PATH), "host-env"],
+                    env={**base_env, "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/tags/{tag}"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(rz.returncode, 0, f"expected refusal for {event} {tag}")
+                self.assertIn("all-zero or leading-zero", rz.stderr)
+            for tag, want in (("v1.3.0", "1.3.0"), ("v10.0.0", "10.0.0"), ("v0.0.1", "0.0.1")):
+                ro = subprocess.run(
+                    ["bash", str(BUILD_SH_PATH), "host-env"],
+                    env={**base_env, "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/tags/{tag}"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(ro.returncode, 0, ro.stderr)
+                self.assertIn(f"VERSION={want}\n", ro.stdout)
+
+        # 4c. The engine bound bopomola-data carries: data-abi's bound, except 0.0.0~ for the 0.0.0 dry run; VERSION is required.
+        def data_floor(version: str | None) -> subprocess.CompletedProcess:
+            env = dict(base_env)
+            if version is not None:
+                env["VERSION"] = version
+            return subprocess.run(["bash", str(BUILD_SH_PATH), "data-floor"], env=env, capture_output=True, text=True)
+
+        if abi[0] != "1":
+            for version in ("1.3.0", f"{abi[1]}git20261217.abcdef0"):
+                rf = data_floor(version)
+                self.assertEqual(rf.returncode, 0, rf.stderr)
+                self.assertEqual(rf.stdout, f"{abi[1]}\n")
+            rf = data_floor("0.0.0")
+            self.assertEqual(rf.returncode, 0, rf.stderr)
+            self.assertEqual(rf.stdout, "0.0.0~\n")
+        for missing in (None, ""):
+            rf = data_floor(missing)
+            self.assertNotEqual(rf.returncode, 0, f"data-floor ran with VERSION={missing!r}")
+            self.assertIn("VERSION must be set", rf.stderr)
+
         # 5. check-os-release matches and mismatches
         with tempfile.TemporaryDirectory(prefix="os-rel-test-") as tmp:
             tp = pathlib.Path(tmp)
