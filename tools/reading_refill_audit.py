@@ -1103,8 +1103,13 @@ def main():
         bad = [b for b in archived if b not in heads or batch_sha(os.path.join(a.batches, b)) != heads[b]] + [b for b in heads if b not in archived]
         if bad:                                     # 票從存檔讀，表頭的批次雜湊照抄：存檔裡的批次與表頭的 # batch 列要一一對上、雜湊相同，不寫出抄來的雜湊
             sys.exit(f"s2: the batch archive and the table header differ for {' '.join(sorted(set(bad)))}")
-        if a.report and os.path.realpath(a.report) in {os.path.realpath(a.table), os.path.realpath(a.out or a.table)}:
-            sys.exit("s2: --report must not be the table it reads or writes")
+        real = os.path.realpath
+        inputs_ro = {real(p) for p in (a.held, a.cap) if p}                # 只讀的輸入：held、cap、盲核存檔裡的每個檔
+        inputs_ro |= {real(os.path.join(d, n)) for d, _, ns in os.walk(a.batches) for n in ns}
+        if a.out and real(a.out) in inputs_ro:      # --out 等於 --table 是預設的寫回，照常
+            sys.exit("s2: --out must not be one of the files s2 reads (--held, --cap or the batch archive)")
+        if a.report and real(a.report) in inputs_ro | {real(a.table), real(a.out or a.table)}:
+            sys.exit("s2: --report must not be the table or any file s2 reads or writes")
         s1lines = text.split("\n")
         s1lines = s1lines[:s1lines.index(S2_MARK)] if S2_MARK in s1lines else s1lines
         s1rows = {(p[1], p[2]): p[5] for p in (l.split("\t") for l in s1lines if not l.startswith("#")) if len(p) == 7 and p[0] == "char"}
