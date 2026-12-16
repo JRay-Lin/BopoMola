@@ -1,4 +1,5 @@
 import AppKit
+import CShanjie
 import XCTest
 @testable import ShanjieKit
 
@@ -10,9 +11,16 @@ import XCTest
 final class PredictionAsyncTests: XCTestCase {
     static let chatApp = "com.apple.MobileSMS"
     private var resources: URL!
+    /// The rerank free counters of the rigs, released once the test is over.
+    private var counters: [FreeCounter] = []
 
     override func setUp() async throws {
         resources = try XCTUnwrap(TestData.resources())
+    }
+
+    override func tearDown() async throws {
+        counters.forEach { $0.release() }
+        counters = []
     }
 
     private struct Rig {
@@ -196,6 +204,217 @@ final class PredictionAsyncTests: XCTestCase {
         }
         XCTAssertTrue(rig(log: false).shell.predLog.lines.isEmpty, "off unless the preference says so")
         XCTAssertEqual(rig(async: false).shell.predLog.lines.first, "mode\tsync")
+    }
+
+    // MARK: held back while a rerank job runs (docs/spec/macos-shell.md §14.2, PROP-3AB-RERANK-PRED)
+
+    /// Counts the prediction jobs freed (and frees them for real).
+    final class PredFrees: @unchecked Sendable {
+        private let lock = NSLock()
+        private var n = 0
+        var free: @Sendable (OpaquePointer) -> Void { { [self] in lock.lock(); n += 1; lock.unlock(); shanjie_pred_free($0) } }
+        var freed: Int { lock.lock(); defer { lock.unlock() }; return n }
+    }
+
+    private struct RerankRig {
+        var shell: Shell
+        var c: Controller?
+        var preds: HeldPredRunner
+        var reranks: HeldRerankRunner
+        var timers: HeldTimers
+        var rerankFrees: FreeCounter
+        var predFrees: PredFrees
+        var controller: Controller { c! }
+    }
+
+    /// The background row ordered by the small model, and rerank on: both runners held by the test.
+    private func rerankRig(async: Bool = true) -> RerankRig {
+        let preds = HeldPredRunner(), reranks = HeldRerankRunner(), timers = HeldTimers(), rerankFrees = FreeCounter(), predFrees = PredFrees()
+        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
+                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(true), rerankRunner: reranks,
+                          profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
+                          predictionAsyncStore: MemoryPredictionAsyncStore(async, timingLog: true), predRunner: preds)
+        XCTAssertNotNil(shell.engine)
+        shell.rerankFree = rerankFrees.free
+        shell.predFree = predFrees.free
+        shell.predSchedule = { ms, fire in timers.schedule(ms, fire) }
+        counters.append(rerankFrees)
+        let c = Controller(shell, bundle: Self.chatApp)
+        c.session.activate()
+        return RerankRig(shell: shell, c: c, preds: preds, reranks: reranks, timers: timers, rerankFrees: rerankFrees, predFrees: predFrees)
+    }
+
+    /// Every job taken was freed once nothing is held: the rerank jobs (taken == freed, none twice) and the row's jobs.
+    private func balanced(_ r: RerankRig, file: StaticString = #filePath, line: UInt = #line) {
+        r.reranks.drain()
+        r.preds.drain()
+        XCTAssertEqual(r.rerankFrees.freed, r.shell.rerankTaken, "rerank: taken == freed", file: file, line: line)
+        XCTAssertEqual(r.rerankFrees.doubleFrees, 0, file: file, line: line)
+        XCTAssertFalse(r.shell.hasDeferredPred, "nothing held back", file: file, line: line)
+    }
+
+    /// 期中報告明天要交 keeps its n-gram first (code 5): the row's job taken with the last key is held back while the rerank runs, then goes to the runner once,
+    /// and the row is drawn once, with no flicker.
+    func testPredJobDeferredWhileRerankActiveAndFlushedWithModelOnNoChange() {
+        let r = rerankRig()
+        XCTAssertTrue(r.shell.predictionModelOn)
+        r.controller.type(NoChangeRow.standardKeys)
+        XCTAssertEqual(r.reranks.held.count, 1, "premise: a rerank job runs")
+        XCTAssertTrue(r.shell.hasDeferredPred, "the row's job waits for the rerank")
+        XCTAssertFalse(r.shell.hasQueuedPred, "nothing queued behind a running row job")
+        r.preds.drain()  // jobs taken before any rerank, stale
+        let received = r.preds.received
+        r.reranks.drain()
+        XCTAssertEqual(r.controller.client.marked, NoChangeRow.text)
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        XCTAssertEqual(r.preds.received, received + 1, "flushed once, when no rerank is left")
+        r.preds.drain()
+        XCTAssertTrue(r.controller.panel.visible && !r.controller.panel.items.isEmpty && r.controller.panel.selected == -1, "the row is drawn")
+        XCTAssertEqual(r.shell.predLog.flickers, 0)
+        balanced(r)
+        XCTAssertEqual(r.predFrees.freed, r.shell.predTaken, "row: taken == freed")
+    }
+
+    /// 我等一下在過去 → 再: the rerank changes the composition, so the job held back for the old text is freed without running and only the job of the rerank's
+    /// output runs; the row is drawn once.
+    func testDeferredPredJobReplacedWithoutRunningWhenRerankChangesDisplay() {
+        let r = rerankRig()
+        r.controller.type(RerankRow.standardKeys)
+        XCTAssertTrue(r.shell.hasDeferredPred)
+        r.preds.drain()
+        let received = r.preds.received, taken = r.shell.predTaken
+        r.reranks.drain()
+        XCTAssertEqual(r.controller.client.marked, RerankRow.reranked)
+        XCTAssertGreaterThan(r.shell.predTaken, taken, "the rerank's output left a new row job")
+        XCTAssertEqual(r.preds.received, received + 1, "only that one runs: the old text's job never reaches the runner")
+        r.preds.drain()
+        XCTAssertTrue(r.controller.panel.visible && !r.controller.panel.items.isEmpty)
+        XCTAssertEqual(r.shell.predLog.flickers, 0)
+        balanced(r)
+        XCTAssertEqual(r.predFrees.freed, r.shell.predTaken)
+    }
+
+    /// SEC-F1: the wait's timer fires while the job is held back, then a key the core eats (it still owes the row): the held-back job stays and is drawn once the
+    /// rerank is done: one timeout hide, no flicker.
+    func testDeferredPredJobSurvivesTimeoutPlusEatenKey() {
+        let r = rerankRig()
+        let head = Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ ㄇㄧㄥˊ ㄊㄧㄢ ㄧㄠˋ", eten: false), last = Layouts.keys("ㄐㄧㄠ", eten: false)
+        XCTAssertEqual(head + last, NoChangeRow.standardKeys)
+        r.controller.type(head)
+        r.reranks.drain()
+        r.preds.drain()
+        XCTAssertTrue(r.shell.rowShown, "premise: a row is drawn")
+        r.controller.type(last)
+        XCTAssertEqual(r.reranks.held.count, 1, "premise: the last syllable's rerank runs")
+        XCTAssertTrue(r.shell.hasDeferredPred)
+        r.timers.fireLast()
+        XCTAssertFalse(r.shell.predWaiting)
+        XCTAssertEqual(r.shell.predLog.timeoutHides, 1)
+        r.controller.type("s")  // an unfinished symbol: a newer row job, held back too
+        let taken = r.shell.predTaken
+        r.controller.type("a", flags: [.option])  // eaten behind the unfinished symbol
+        XCTAssertEqual(r.shell.predTaken, taken, "the eaten key left no new job")
+        XCTAssertEqual(r.shell.engine?.predPending(), true, "the core still owes the row")
+        XCTAssertTrue(r.shell.hasDeferredPred, "so the held-back job stays")
+        let received = r.preds.received
+        r.reranks.drain()
+        // The last syllable's unfinished symbols had no rerank coming, so their job went to the runner at once and may still run: the held-back job queues behind it.
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        XCTAssertTrue(r.shell.hasQueuedPred || r.preds.received == received + 1, "handed on once the rerank is done")
+        r.preds.drain()
+        XCTAssertTrue(r.controller.panel.visible && !r.controller.panel.items.isEmpty, "the held-back job draws the row")
+        XCTAssertEqual(r.shell.predLog.timeoutHides, 1)
+        XCTAssertEqual(r.shell.predLog.flickers, 0)
+        balanced(r)
+    }
+
+    /// SEC-F2, SEC-F3, SEC-F5: a rerank error flushes the held-back job; switching rerank off, Esc, a rebuilt engine and a session that is gone drop it unrun; a failed
+    /// row take after a taken rerank job leaves every rerank job freed once; with the background mode off the model does not order the row and nothing is held back.
+    func testDeferredPredJobLifecycleOnErrorToggleOrphanAndReset() {
+        // (a) the rerank fails (code 4): the job goes to the runner all the same.
+        var r = rerankRig()
+        r.controller.type(NoChangeRow.standardKeys)
+        r.preds.drain()
+        var received = r.preds.received
+        while !r.reranks.held.isEmpty { r.reranks.complete(code: 4) }
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        XCTAssertEqual(r.preds.received, received + 1, "an error does not strand the row")
+        balanced(r)
+
+        // (b) rerank switched off while the job is held: dropped (freed), never run; the core computes the row again for the switch.
+        r = rerankRig()
+        r.controller.type(NoChangeRow.standardKeys)
+        r.preds.drain()
+        received = r.preds.received
+        var freed = r.predFrees.freed
+        r.controller.session.applyRerank(false)
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        XCTAssertGreaterThan(r.predFrees.freed, freed, "the held-back job was freed")
+        XCTAssertLessThanOrEqual(r.preds.received, received + 1, "at most the switch's own job runs, not the held-back one")
+        balanced(r)
+
+        // (c) Esc clears the composition: nothing owed, the held-back job goes.
+        r = rerankRig()
+        r.controller.type(NoChangeRow.standardKeys)
+        r.controller.press(Keys.esc)
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        balanced(r)
+
+        // (d) a rebuilt engine drops it.
+        r = rerankRig()
+        r.controller.type(NoChangeRow.standardKeys)
+        r.controller.session.selectLayout(.eten)
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        balanced(r)
+
+        // (e) the owning session is gone mid-composition: freed at once, before the rerank completes.
+        r = rerankRig()
+        r.controller.type(NoChangeRow.standardKeys)
+        XCTAssertTrue(r.shell.hasDeferredPred)
+        freed = r.predFrees.freed
+        r.c = nil  // the session's deinit discards the orphan composition
+        XCTAssertFalse(r.shell.hasDeferredPred, "the gone owner's job holds its text: freed at once")
+        XCTAssertGreaterThan(r.predFrees.freed, freed)
+        XCTAssertEqual(r.reranks.held.count, 1, "before the rerank completes")
+        r.reranks.drain()
+        r.preds.drain()
+        XCTAssertEqual(r.rerankFrees.freed, r.shell.rerankTaken)
+
+        // (f) the row's take fails after a rerank job was taken: that job is freed once and counted.
+        r = rerankRig()
+        r.controller.type(Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ", eten: false))
+        r.reranks.drain()
+        r.preds.drain()
+        r.shell.predTake = { _, _ in (nil, 4) }
+        r.controller.type(Layouts.keys("ㄇㄧㄥˊ ㄊㄧㄢ", eten: false))
+        XCTAssertTrue(r.controller.client.marked.isEmpty, "a failed take is handled like a failed key")
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        balanced(r)
+
+        // (g) background mode off: the model does not order the row, nothing is ever held back.
+        let off = rerankRig(async: false)
+        XCTAssertFalse(off.shell.predictionModelOn)
+        off.controller.type(NoChangeRow.standardKeys)
+        XCTAssertFalse(off.shell.hasDeferredPred)
+        balanced(off)
+    }
+
+    /// A key with no rerank job coming (an unfinished symbol, or a confident syllable the core makes no job for) hands its row job to the runner at once.
+    func testIntraSyllableAndConfidentSyllableDispatchPredImmediately() {
+        let r = rerankRig()
+        r.controller.type("su3")
+        r.reranks.drain()
+        r.preds.drain()
+        let received = r.preds.received, taken = r.shell.predTaken
+        r.controller.type("s")
+        XCTAssertTrue(r.reranks.held.isEmpty, "premise: no rerank job")
+        XCTAssertGreaterThan(r.shell.predTaken, taken, "premise: the key left a row job")
+        XCTAssertFalse(r.shell.hasDeferredPred)
+        XCTAssertEqual(r.preds.received, received + 1, "dispatched at once")
+        balanced(r)
     }
 
     /// A stale job of an engine that was rebuilt is not applied (the shell compares engines), and the timer of a wait that ended does nothing.

@@ -496,7 +496,14 @@ fn the_warm_up_frees_the_job_its_keys_leave() {
     let core = Direct::with(0, true);
     // SAFETY: a live engine of this test, used on this thread only.
     check(unsafe { engine::warm_with(core.0, &engine::WARM_KEYS) }, "the warm-up resets");
-    check(s.takes() == 1 && s.frees() == 1, "the warm-up's job was handed out and freed");
+    // The shipped warm-up keys are confident no-ops for the shipped model, so the core may make no job for them (docs/spec/semantic-rerank.md §6.1).
+    check(s.takes() == s.frees() && s.takes() <= 1, "the warm-up's job, if any, was handed out and freed");
+    check(core.settle().is_none(), "no job is left in the engine");
+    // Keys that do leave a job (SENTENCE: a rerank is pending after its last key): the warm-up takes it and frees it, unrun.
+    let before = s.takes();
+    // SAFETY: as above.
+    check(unsafe { engine::warm_with(core.0, &parse_keys(SENTENCE)) }, "the warm-up resets");
+    check(s.takes() == before + 1 && s.frees() == s.takes(), "the job the keys left was handed out and freed");
     check(core.settle().is_none(), "no job is left in the engine");
     let o = core.key(kind(ENTER));
     check(o.commit.is_empty() && o.preedit.is_empty(), "nothing is composed or committed after the warm-up");

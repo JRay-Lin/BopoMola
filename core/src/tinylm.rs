@@ -3987,6 +3987,37 @@ impl TinyLm {
         Ok((colloquial::guarded_pick_penalized(&ng[..n], &ll, &col, cell, plain, masked, &term, broken), Some(ll)))
     }
 
+    /// PROP-3AB-RERANK-PRED (docs/spec/semantic-rerank.md §6.1): whether `rerank_inner` (`colloquial` `None`, with `params`) or
+    /// `rerank_colloquial_inner` (`Some((co, words))`, at `level`) is sure to return `Ok((0, None))` without the forward pass for a stretch with
+    /// n-gram scores `ng`, SINIT weights `b` and candidates of `char_lens` characters, so the engine need not make a job for it. The same `n`,
+    /// gate and `eff_tau` as those two functions; `false` (make the job) for invalid `params` and for a candidate longer than ctx - 1 (`TooLong`
+    /// stays the job's). The comparison is the functions' own `ng[0] - ng[1] >= eff_tau`: a NaN gap or any non-zero (or NaN) weight is never a
+    /// skip, and tau = +inf skips only a gap of +inf (as `rerank_inner` does).
+    pub(crate) fn stretch_skips_confident(
+        &self, ng: &[f64], b: &[f64], char_lens: &[usize], params: (f64, f64, f64), colloquial: Option<(&Colloquial, &[Vec<&str>])>,
+        level: RerankLevel,
+    ) -> bool {
+        if !valid_params(params) {
+            return false;
+        }
+        let n = match colloquial {
+            Some((_, words)) => ng.len().min(char_lens.len()).min(words.len()).min(TOPK),
+            None => ng.len().min(char_lens.len()).min(TOPK),
+        };
+        if n < 2 {
+            return true;
+        }
+        if char_lens[..n].iter().any(|&len| len > self.ctx - 1) {
+            return false;
+        }
+        let eff_tau = match colloquial {
+            Some((co, words)) if words[..n].iter().all(|w| co.col(w).is_finite()) => colloquial::cell(level).1,
+            Some(_) => self.params(Profile::Chat, level).1,
+            None => params.1,
+        };
+        b.iter().take(n).all(|&x| x == 0.0) && ng[0] - ng[1] >= eff_tau
+    }
+
     /// LL of each (k, c): the sum over the characters of c of log10 P(c_i | [BOS] + k + c_<i), as `tinylm.ll_many`
     /// (characters outside the table are UNK; the oldest characters of k are dropped when [BOS] + k + c exceeds the context, so the
     /// model sees the last min(|k|, ctx - 1 - |c|) characters of k;
@@ -5537,9 +5568,9 @@ mod tests {
         assert!(m.rerank(&[0.0, -1.5, -3.0], &cands, "", chat, &[false, true, false], &Default::default()).unwrap().1.is_some());
     }
 
-    #[test]
-    fn rerank_colloquial_skip_eff_tau_too_long_sinit_and_with_ll() {
-        let dir = std::env::temp_dir().join(format!("shanjie-tinylm-colloq-skip-{}", std::process::id()));
+    /// A four-word colloquial table: "a" and "b" score finite at the start, any other word -inf (d = 0).
+    fn tiny_colloquial(tag: &str) -> Colloquial {
+        let dir = std::env::temp_dir().join(format!("shanjie-tinylm-colloq-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let sjlm = dir.join("tiny.sjlm");
         let mut bytes = b"SJLM0001".to_vec();
@@ -5574,7 +5605,12 @@ mod tests {
         std::fs::write(&sjlm, &bytes).unwrap();
         let co = Colloquial::load(&sjlm, "", &b""[..], None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        co
+    }
 
+    #[test]
+    fn rerank_colloquial_skip_eff_tau_too_long_sinit_and_with_ll() {
+        let co = tiny_colloquial("skip");
         let mut m = TinyLm::parse(&random_file(false)).unwrap();
         // Make plain.tau (4.0) differ from colloquial::cell(Standard).1 (2.0).
         m.chat[RerankLevel::Standard as usize].1 = 4.0;
@@ -5602,6 +5638,53 @@ mod tests {
         assert_eq!(m.rerank_colloquial(&[0.0, -10.0], &[cands[0], &long], &words_finite, "", &co, RerankLevel::Standard, &[], &Default::default()).unwrap_err(), TinyLmError::TooLong);
         let learn = Learning { layer: SinitLayer::Fine, scale: 1.0, b: vec![0.0, 1.0] };
         assert!(m.rerank_colloquial(&[0.0, -5.0], &cands, &words_finite, "", &co, RerankLevel::Standard, &[], &learn).unwrap().1.is_some());
+    }
+
+    /// PROP-3AB-RERANK-PRED: `stretch_skips_confident` says "skip" exactly when `rerank` / `rerank_colloquial` return `Ok((0, None))` (no forward pass),
+    /// over gaps at and around tau, NaN and infinite scores, tau = +inf, non-zero / NaN / short / past-n weights, non-finite col and fewer words than
+    /// scores; and it never says "skip" for a `TooLong` candidate or invalid params.
+    #[test]
+    fn stretch_skips_confident_matches_rerank_inner() {
+        let co = tiny_colloquial("parity");
+        let mut m = TinyLm::parse(&random_file(false)).unwrap();
+        m.chat[RerankLevel::Standard as usize].1 = 4.0; // plain tau 4.0, the colloquial cell's tau 2.0
+        let owned = test_cands(3);
+        let cands: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let lens: Vec<usize> = cands.iter().map(|c| c.chars().count()).collect();
+        let chat = m.params(Profile::Chat, RerankLevel::Standard);
+        let ngs: [&[f64]; 10] = [
+            &[0.0, -2.0, -3.0], &[0.0, -(2.0 - 1e-9), -3.0], &[0.0, -4.0, -5.0], &[0.0, -(4.0 - 1e-9), -5.0], &[0.0, -10.0, -11.0],
+            &[f64::NAN, -5.0, -6.0], &[0.0, f64::NAN, -6.0], &[0.0, f64::NEG_INFINITY, -6.0], &[0.0], &[0.0, -10.0],
+        ];
+        let bs: [&[f64]; 7] = [&[], &[0.0, 0.0, 0.0], &[1.0, 0.0, 0.0], &[0.0, 0.5, 0.0], &[0.0, 0.0, f64::NAN], &[0.0, 0.0, 0.0, 1.0], &[0.0]];
+        let (finite, nonfinite, short) = ([vec!["a"], vec!["b"], vec!["a"]], [vec!["a"], vec!["unk"], vec!["b"]], [vec!["a"]]);
+        let wordsets: [&[Vec<&str>]; 3] = [&finite, &nonfinite, &short];
+        let mut skips = 0;
+        for ng in ngs {
+            for b in bs {
+                let learn = Learning { layer: SinitLayer::Fine, scale: 1.0, b: b.to_vec() };
+                for params in [chat, (0.7, f64::INFINITY, 0.0), (0.7, 0.0, 0.0)] {
+                    let want = matches!(m.rerank(ng, &cands, "", params, &[], &learn), Ok((0, None)));
+                    assert_eq!(m.stretch_skips_confident(ng, b, &lens, params, None, RerankLevel::Standard), want, "plain {ng:?} {b:?} {params:?}");
+                    skips += usize::from(want);
+                }
+                for words in wordsets {
+                    let want = matches!(m.rerank_colloquial(ng, &cands, words, "", &co, RerankLevel::Standard, &[], &learn), Ok((0, None)));
+                    let got = m.stretch_skips_confident(ng, b, &lens, chat, Some((&co, words)), RerankLevel::Standard);
+                    assert_eq!(got, want, "colloquial {ng:?} {b:?} {words:?}");
+                    skips += usize::from(want);
+                }
+            }
+        }
+        assert!(skips > 20, "the grid has skips to compare: {skips}");
+        // TooLong and invalid params are the job's: never a skip, even when confident.
+        let long = "\u{4e00}".repeat(m.ctx);
+        let too_long = [2, long.chars().count()];
+        assert!(!m.stretch_skips_confident(&[0.0, -10.0], &[], &too_long, chat, None, RerankLevel::Standard));
+        assert!(!m.stretch_skips_confident(&[0.0, -10.0], &[], &too_long, chat, Some((&co, &finite[..2])), RerankLevel::Standard));
+        for bad in [(f64::NAN, 2.0, 0.0), (0.7, f64::NAN, 0.0), (0.7, 2.0, -0.25), (0.7, 2.0, MAX_DELTA + 1.0)] {
+            assert!(!m.stretch_skips_confident(&[0.0, -10.0], &[], &lens, bad, None, RerankLevel::Standard), "{bad:?}");
+        }
     }
 
     // ---- item C (docs/spec/semantic-rerank.md §2.2-§2.4, §10): the mapped int8 weights, the portable tiles and the B1 slabs ----

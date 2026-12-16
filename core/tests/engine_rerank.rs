@@ -552,16 +552,21 @@ fn a_job_applies_once_and_outlives_the_engine() {
     assert!(job.run().picks() != vec![0]);
 }
 
-/// Every stretch keeps its first: no output, no change.
+/// Every stretch keeps its first: no output, no change. alpha 0 with tau infinite runs the model and keeps the first (the gate never skips);
+/// tau 0 (`keep_model`) makes every stretch a confident no-op, for which no job is made at all (PROP-3AB-RERANK-PRED, docs/spec/semantic-rerank.md §6.1).
 #[test]
 fn all_first_picks_change_nothing() {
     let syls = row(12);
-    let mut e = engine_with(Some(&keep_model()));
+    let mut e = engine_with(Some(&sjtl_for(0.0, f64::INFINITY, Some(&lm_path()))));
     let shown = type_syls(&mut e, &syls).preedit;
     let r = e.take_rerank_job().expect("a job (the stretch has candidates)").run();
     assert_eq!(r.picks(), vec![0]);
     assert!(e.apply_rerank(r).unwrap().is_none());
     assert!(e.key(k(KeyKind::Left)).unwrap().preedit == shown);
+
+    let mut keep = engine_with(Some(&keep_model()));
+    assert_eq!(type_syls(&mut keep, &syls).preedit, shown, "the same n-gram display");
+    assert!(keep.take_rerank_job().is_none(), "tau 0: every stretch is a confident no-op, no job");
 }
 
 /// Two free stretches around a fixed word are both reranked with their own ends and keys (docs/spec/semantic-rerank.md §6.1); the fixed word stays.
@@ -1241,13 +1246,11 @@ fn confident_skip_on_first_stretch_still_feeds_before_to_later_stretch() {
     assert_eq!(skip_res.keys(), noskip_res.keys());
     assert_eq!(skip_res.picks(), noskip_res.picks());
 
-    // Also verify `keep_model()` (`tau = 0.0`): stretch 0 skips and still feeds stretch 1's key on row 16.
+    // PROP-3AB-RERANK-PRED (docs/spec/semantic-rerank.md §6.1): with `keep_model()` (`tau = 0.0`) both stretches of row 16 are confident no-ops, so no
+    // job is made at all (no `RerankPending`: it lives in the job); the mixed job above (one confident, one not) keeps both stretches.
     let syls16 = row(16);
     let mut keep_e = engine_with(Some(&keep_model()));
     fix_word(&mut keep_e, &syls16, 4, "打");
-    let keep_job = keep_e.take_rerank_job().expect("a two-stretch job");
-    let c16 = keep_job.candidates();
-    let keep_res = keep_job.run();
-    assert_eq!(keep_res.picks(), vec![0, 0]);
-    assert_eq!(keep_res.keys()[1], context_key(&format!("{}打", c16[0][0])));
+    assert!(keep_e.take_rerank_job().is_none(), "all stretches statically confident (tau = 0.0): no RerankJob created");
+    assert_eq!(skip_res.picks().len(), 2, "the mixed job keeps both stretches");
 }
