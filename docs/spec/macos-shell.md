@@ -582,6 +582,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 - **佇列**：`QueuePredRunner`，序列佇列 `com.nyanako.inputmethod.shanjie.prediction`，QoS `.userInteractive`（不和語意校正共用佇列，免得預測列排在重排後面）。執行中的工作保留，排隊的只留最新一份，做完用 `DispatchQueue.main.async` 回主執行緒（`PredJob.run` 之後才 `apply`，同 `RerankJob` 的不變式 2）。測試傳 `PredRunner` 的替身，由測試手動完成。
 - **套用**：`Shell.predFinished` 在主執行緒檢查 session 仍是 owner、引擎仍是同一個（弱引用用 `===` 比），再 `shanjie_engine_pred_apply`：回 0 就 `apply(o)` 重畫（組字區與列照一般輸出的規則，列屬於這份工作取走時的那一鍵）；回 5 什麼都不做，也不結束等待（畫面由讓它過期的那個呼叫的輸出決定）；其他碼照 `fail` 處理。
 - 換引擎（`build`、`installIfReady`）時丟掉排隊的工作並結束等待；執行中的工作回來時引擎已經不同，不套用。
+- **重排進行中先留著（`predDeferred`）**：會意排序開著（`set_pred_model` 回 0，`predictionModelOn`）而且語意校正開著時，`Session.apply(_:)` 先取重排工作（只取、計入 `rerankTaken`，面板決定後才交給重排佇列），再取預測列的工作；同一個 session 與引擎有重排工作剛取到、執行中或排隊中時，預測列的工作不交給佇列，先留在殼裡（只留最新一份，舊的直接釋放不執行；排在執行中工作後面的那份也作廢）。重排做完（`rerankFinished`，含錯誤碼與開關已關）時，若沒有下一份重排要跑、session 仍是 owner、引擎沒換，就交給佇列；重排套用回 0 改了組字區時，那次輸出取到的新工作取代舊的，舊的從不執行。等待中的舊列照 §14.3 留著；之後只畫一次列。留著的工作在這些時候丟掉：沒有取到新工作而且核心已不欠列的輸出（例如 Esc）、`fail`、語意校正關掉（核心會清列重算）、換引擎、owner 已不在的 `discardOrphan`。會意排序沒開或語意校正關著時照舊立刻交給佇列。
 
 ### 14.3 等待中的舊列
 

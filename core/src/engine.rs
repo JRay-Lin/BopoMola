@@ -190,6 +190,23 @@ struct Stretch {
     gap: String,
 }
 
+/// PROP-3AB-RERANK-PRED (docs/spec/semantic-rerank.md §6.1): whether `RerankJob::run` is sure to keep the stretch's first path without running the
+/// small model and with no side effect: the pool is in the decoder's order (a reordered pool scores `ng + bonus` with another anchor) and
+/// `TinyLm::stretch_skips_confident` holds for its scores, SINIT weights and candidates.
+fn stretch_is_confident_noop(
+    s: &Stretch, model: &TinyLm, params: (f64, f64, f64), colloquial: Option<&Colloquial>, level: RerankLevel,
+) -> bool {
+    if !s.order.is_empty() {
+        return false;
+    }
+    let char_lens: Vec<usize> = s.paths.iter().map(|p| p.iter().map(|w| w.0.chars().count()).sum()).collect();
+    let words: Vec<Vec<&str>> = match colloquial {
+        Some(_) => s.paths.iter().map(|p| p.iter().map(|w| w.0.as_str()).collect()).collect(),
+        None => Vec::new(),
+    };
+    model.stretch_skips_confident(&s.ng, &s.b, &char_lens, params, colloquial.map(|co| (co, words.as_slice())), level)
+}
+
 /// What the small model has to rerank after one change of the composition (docs/spec/semantic-rerank.md §6.1): only owned data and the model, never
 /// a borrow of the engine, so it can run on another thread and outlive the engine. Holds input text, so no `Debug`.
 pub struct RerankJob {
@@ -7370,6 +7387,10 @@ impl Engine {
             // The conditions of docs/spec/semantic-rerank.md §4: a table is loaded, and `colloquial::applies` (chat, the
             // measured small model; any strength, docs/spec/semantic-rerank.md §4.4).
             let colloquial = self.colloquial.clone().filter(|_| colloquial::applies(self.profile, model));
+            // PROP-3AB-RERANK-PRED: a job whose every stretch is a confident no-op is not made (no `RerankPending`, the row may use the model).
+            if stretches.iter().all(|s| stretch_is_confident_noop(s, model, params, colloquial.as_deref(), self.rerank_level)) {
+                return Ok(());
+            }
             self.rerank_job = Some(RerankJob {
                 generation: self.generation,
                 model: model.clone(),

@@ -1072,6 +1072,12 @@ public final class Shell {
     }
     private var predRunning: RunningPred?
     private var predQueued: PendingPred?
+    /// docs/spec/macos-shell.md §14.2 (PROP-3AB-RERANK-PRED): the latest job taken while a rerank job of the same session and engine runs or waits, held
+    /// back so the row is ordered by the small model once (the row's model step skips while a rerank job is pending). Started when the rerank finishes;
+    /// replaced (freed unrun) by a newer job, dropped with the composition, the engine, the owner or the rerank switch.
+    private var predDeferred: PendingPred?
+    /// Whether the current engine accepted `set_pred_model(true)` (only with the background mode): only then is a job held back for a rerank.
+    private(set) var predictionModelOn = false
     /// Jobs handed to the runner so far (test hook, like `rerankTaken`).
     private(set) var predTaken = 0
     /// `CoreEngine.predTake`, `PredJob.apply(on:)` and the free: the tests replace them like `rerankTake`, `rerankApply` and `rerankFree`.
@@ -1094,7 +1100,7 @@ public final class Shell {
     /// docs/spec/macos-shell.md §14.5: set when an output hid the row while a job was still coming, so that the job's apply that draws it again is counted a flicker.
     var flickerArmed = false
     /// Jobs taken from the core; the tests compare it with the frees.
-    private(set) var rerankTaken = 0
+    fileprivate(set) var rerankTaken = 0
     /// Frees a job; every wrapper calls it once from its deinit. The tests count here.
     var rerankFree: @Sendable (OpaquePointer) -> Void = { shanjie_rerank_free($0) }
     /// `CoreEngine.rerankTake`; the tests replace it to see a non-zero take handled.
@@ -1820,7 +1826,10 @@ public final class Shell {
 #if SHANJIE_TIMING
         if !on, let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 5) }
 #endif
-        if !on { rerankPending = nil }
+        if !on {
+            rerankPending = nil
+            predDeferred = nil  // stale: the core clears the row and computes it again for the switch
+        }
         defer { changed() }
         return engine?.setRerank(on)
     }
@@ -1838,7 +1847,6 @@ public final class Shell {
 
     /// docs/spec/semantic-rerank.md §8.1: a job taken for `session` from `engine` runs now, or waits if another is running (only the latest waits).
     func enqueueRerank(_ job: RerankJob, session: Session, engine: CoreEngine) {
-        rerankTaken += 1
         let pending = PendingRerank(job: job, session: session, engine: engine)
 #if SHANJIE_TIMING
         if rerankRunning != nil, let replaced = rerankPending { Timing.end(replaced.job.timingSeq, 3) }
@@ -1868,6 +1876,7 @@ public final class Shell {
                 rerankPending = nil
                 startRerank(next)
             }
+            flushDeferredPredIfReady()
         }
         guard code == 0 else {
 #if SHANJIE_TIMING
@@ -1917,11 +1926,44 @@ public final class Shell {
 
     // MARK: the prediction row's jobs (docs/spec/macos-shell.md §14)
 
-    /// A job taken for `session` from `engine` runs now, or waits if another is running (only the latest waits), like `enqueueRerank`.
-    func enqueuePred(_ job: PredJob, session: Session, engine: CoreEngine, seq: Int) {
+    /// A job taken for `session` from `engine` runs now, or waits if another is running (only the latest waits), like `enqueueRerank`. With the model ordering
+    /// the row, a job taken while a rerank job of this session and engine is coming (`deferForRerank`: just taken, not yet enqueued) or running is held back
+    /// (`predDeferred`) until the rerank finishes; an older queued job is superseded.
+    func enqueuePred(_ job: PredJob, session: Session, engine: CoreEngine, seq: Int, deferForRerank: Bool = false) {
         predTaken += 1
         let pending = PendingPred(job: job, session: session, engine: engine, seq: seq)
+        if rerankOn && predictionModelOn && (deferForRerank || hasActiveRerank(session: session, engine: engine)) {
+            predDeferred = pending
+            predQueued = nil
+        } else {
+            predDeferred = nil
+            dispatchPred(pending)
+        }
+    }
+
+    /// Whether a rerank job of `session` for `engine` runs or waits for the runner.
+    func hasActiveRerank(session: Session, engine: CoreEngine) -> Bool {
+        func mine(_ s: Session?, _ e: CoreEngine?) -> Bool { s === session && e === engine }
+        return rerankRunning.map { mine($0.session, $0.engine) } ?? false || rerankPending.map { mine($0.session, $0.engine) } ?? false
+    }
+
+    private func dispatchPred(_ pending: PendingPred) {
         if predRunning != nil { predQueued = pending } else { startPred(pending) }
+    }
+
+    func clearDeferredPred() { predDeferred = nil }
+
+    /// The held-back job goes to the runner once no rerank of its session and engine is coming; dropped when its session no longer owns the composition or its
+    /// engine is not the current one.
+    private func flushDeferredPredIfReady() {
+        guard let deferred = predDeferred else { return }
+        guard let session = deferred.session, session === owner, let engine = deferred.engine, engine === self.engine else {
+            predDeferred = nil
+            return
+        }
+        guard !(rerankOn && predictionModelOn && hasActiveRerank(session: session, engine: engine)) else { return }
+        predDeferred = nil
+        dispatchPred(deferred)
     }
 
     private func startPred(_ p: PendingPred) {
@@ -1954,12 +1996,13 @@ public final class Shell {
     /// A rebuilt or swapped engine: the one waiting job is the old engine's and goes; one running is not applied (`predFinished` finds another engine).
     private func dropPredJobs() {
         predQueued = nil
+        predDeferred = nil
         predWaiting = false
         predWaitGen += 1
     }
 
-    /// Whether any job of the prediction row is with the runner or waiting for it (`flicker` is defined on it).
-    var predJobComing: Bool { predRunning != nil || predQueued != nil }
+    /// Whether any job of the prediction row is with the runner, waiting for it or held back for a rerank (`flicker` is defined on it).
+    var predJobComing: Bool { predRunning != nil || predQueued != nil || predDeferred != nil }
 
     /// An output took a new job: the wait (re)starts for `seq`, with a timer of `predWaitMS`. The previous row stays drawn meanwhile (`Session.apply`).
     func beginPredWait(seq: Int) {
@@ -2111,6 +2154,7 @@ public final class Shell {
 #endif
         rerankPending = nil  // the old engine's; one still running is not applied (its engine is gone)
         dropPredJobs()
+        predictionModelOn = false
         loadedPackMask = 0
         engineRequested = nil
         engineAllLoaded = false
@@ -2163,6 +2207,7 @@ public final class Shell {
         // docs/spec/macos-shell.md §14.1: the row in the background, from the diagnostic preference as it reads now (absent means on), every engine: the core starts
         // synchronous. The timing log's switch is read here too, and its first line says which of the three ways this engine computes the row.
         let asyncOn = predictionAsyncStore.predictionAsync ?? true
+        predictionModelOn = false
         predictionAsyncOn = asyncOn
         let asyncCode = e.setPredAsync(asyncOn)
         if asyncCode != 0 {
@@ -2172,6 +2217,7 @@ public final class Shell {
         // docs/spec/prediction.md §3.3 step 8: the small model orders the background row (measured on this shell only); off with the background mode.
         if predictionAsyncOn {
             let modelCode = e.setPredModel(true)
+            predictionModelOn = modelCode == 0
             if modelCode != 0 {
                 Log.shell.error("shanjie_engine_set_pred_model failed, code \(modelCode)")
             }
@@ -2404,6 +2450,7 @@ public final class Shell {
     /// Test hooks: whether a rerank job waits for the runner, and whether a prediction job is queued behind the running one.
     var hasPendingRerank: Bool { rerankPending != nil }
     var hasQueuedPred: Bool { predQueued != nil }
+    var hasDeferredPred: Bool { predDeferred != nil }
 
     // MARK: pack switches (docs/spec/macos-shell.md §2.1, docs/spec/lexicon-and-packs.md §4.1–§4.3)
 
@@ -2473,6 +2520,7 @@ public final class Shell {
         rerankLevels = 0
         rerankPending = nil
         dropPredJobs()
+        predictionModelOn = false
         guard let e = CoreEngine.adopt(result.takeEngine()) else { return }
         setUp(e, result)
         installNanos.append(DispatchTime.now().uptimeNanoseconds - start)
@@ -2555,6 +2603,7 @@ public final class Shell {
         }
         composing = false
         hideCandidates()
+        dropPredJobs()  // the gone owner's jobs hold its text (docs/spec/privacy.md §5.2)
     }
 }
 
@@ -3073,7 +3122,7 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §14.2: the job the output just applied left, if any (only with the background mode on), goes to the prediction runner. A non-zero take
     /// is handled like apply's 4.
-    private func takePred(seq: Int) -> PredTake {
+    private func takePred(seq: Int, deferForRerank: Bool) -> PredTake {
         guard shell.predictionAsyncOn, let engine = shell.engine else { return .none }
         let (job, code) = shell.predTake(engine, shell.predFree)
         if code != 0 {
@@ -3081,23 +3130,24 @@ public final class Session {
             return .failed
         }
         guard let job else { return .none }
-        shell.enqueuePred(job, session: self, engine: engine, seq: seq)
+        shell.enqueuePred(job, session: self, engine: engine, seq: seq, deferForRerank: deferForRerank)
         return .took
     }
 
-    /// docs/spec/semantic-rerank.md §8.1: the job the output just applied left, if any, goes to the shell's runner. A non-zero take is handled like
-    /// apply's 4: composition and panel cleared, only the code logged.
-    private func takeRerank() {
-        guard let engine = shell.engine else { return }
+    private enum RerankTake { case none, took(RerankJob), failed }
+
+    /// docs/spec/semantic-rerank.md §8.1: the job the output just applied left, if any, taken (counted at once, so every free has its take); `apply` hands it to
+    /// the shell's runner after the panel. A non-zero take is handled like apply's 4: composition and panel cleared, only the code logged.
+    private func takeRerank() -> RerankTake {
+        guard let engine = shell.engine else { return .none }
         let (job, code) = shell.rerankTake(engine, shell.rerankFree)
         if code != 0 {
             _ = fail(code)
-        } else if let job {
-#if SHANJIE_TIMING
-            job.timingSeq = Timing.took()
-#endif
-            shell.enqueueRerank(job, session: self, engine: engine)
+            return .failed
         }
+        guard let job else { return .none }
+        shell.rerankTaken += 1
+        return .took(job)
     }
 
     /// The menu's 這個 App 用聊天設定 (docs/spec/macos-shell.md §5.3): the opposite of this client's profile is stored for its
@@ -3232,8 +3282,19 @@ public final class Session {
         shell.predLog.marked(seq)
         // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
         // decided, because the decision depends on whether one is coming.
-        let took = takePred(seq: seq)
+        // PROP-3AB-RERANK-PRED: the rerank job is taken first, so a row job taken with it is held back until it has run (`Shell.enqueuePred`).
+        let rerank = takeRerank()
+        var rerankJob: RerankJob?
+        switch rerank {
+        case .failed: return
+        case .took(let job): rerankJob = job
+        case .none: break
+        }
+        let deferForRerank = rerankJob != nil || shell.engine.map { shell.hasActiveRerank(session: self, engine: $0) } == true
+        let took = takePred(seq: seq, deferForRerank: deferForRerank)
         if took == .failed { return }
+        // Nothing owed any more (a clearing key, a window, a hint, a synchronous row): a held-back job is stale.
+        if took == .none && shell.engine?.predPending() != true { shell.clearDeferredPred() }
         // docs/spec/english-mixed.md §4.6: an open English run in Chinese mode has no candidates, so the hint takes the window's place.
         let hint = o.candidates.isEmpty && o.englishRunLength > 0 && !shell.engineAscii
         // docs/spec/macos-shell.md §14.3: waiting for a row, an output without one leaves the previous row drawn (inert) when it took a new job, and when it took none
@@ -3278,7 +3339,12 @@ public final class Session {
             }
         }
         if took == .took { shell.beginPredWait(seq: seq) }
-        takeRerank()
+        if let rerankJob, let engine = shell.engine {
+#if SHANJIE_TIMING
+            rerankJob.timingSeq = Timing.took()
+#endif
+            shell.enqueueRerank(rerankJob, session: self, engine: engine)
+        }
     }
 
     /// docs/spec/prediction.md §9.2, §9.4: a passive prediction row for the first syllable, in a browser, is not shown.
@@ -3316,6 +3382,7 @@ public final class Session {
         clearMarkedText()
         shell.composing = false
         shell.hideCandidates()
+        shell.clearDeferredPred()
         return false
     }
 
