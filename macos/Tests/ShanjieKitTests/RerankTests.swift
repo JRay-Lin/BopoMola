@@ -319,7 +319,9 @@ final class RerankTests: XCTestCase {
             runner.complete()
             XCTAssertEqual(frees.freed, shell.rerankTaken)
 
-            // run's 4
+            // run's 4. Without the sentence the switch committed as left context: repeated, every stretch is a confident no-op and no job is made
+            // (docs/spec/semantic-rerank.md §6.1).
+            c.client.selectedOverride = NSRange(location: NSNotFound, length: 0)
             c.type(RerankRow.etenKeys)
             runner.complete(code: 4)
             runner.drain()
@@ -726,7 +728,9 @@ final class RerankTests: XCTestCase {
         XCTAssertEqual(r.runner.received, 2)
         r.runner.drain()
         XCTAssertEqual(r.c.client.calls.count, calls, "a late result changes nothing")
-        // not stuck: the next key's job reaches the runner
+        // not stuck: the next key's job reaches the runner. Without the committed sentence as left context: repeated, its recurrence makes every stretch
+        // a confident no-op, for which the core makes no job (docs/spec/semantic-rerank.md §6.1).
+        r.c.client.selectedOverride = NSRange(location: NSNotFound, length: 0)
         r.c.type(RerankRow.standardKeys)
         XCTAssertEqual(r.runner.received, 3, "the running flag was cleared by the late completion")
         XCTAssertEqual(r.runner.held.count, 1)

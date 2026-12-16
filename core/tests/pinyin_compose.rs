@@ -264,9 +264,13 @@ fn the_ascii_state() {
 fn async_rerank_job_no_pred_and_reset() {
     let mut e = engine();
     e.set_pred_async(true);
+    // 我們明天: the n-gram margin is over the shipped tau, a confident no-op: no job (PROP-3AB-RERANK-PRED, docs/spec/semantic-rerank.md §6.1).
     typ(&mut e, "womenmingtian");
+    assert!(e.take_rerank_job().is_none(), "a confident pinyin sentence makes no RerankJob");
+    e.reset(ResetMode::Discard);
+    typ(&mut e, "wodengyixiazaiguoqu");
     assert!(e.take_pred_job().is_none() && !e.pred_pending());
-    // With tinylm + rerank + demote on and >= 2 candidate sentences, Pinyin emits an async rerank job.
+    // With tinylm + rerank + demote on and >= 2 candidate sentences under tau apart, Pinyin emits an async rerank job.
     let job = e.take_rerank_job();
     assert!(job.is_some(), "expected async RerankJob for multi-candidate pinyin sentence");
     if let Some(j) = job {
@@ -274,7 +278,7 @@ fn async_rerank_job_no_pred_and_reset() {
         let _ = e.apply_rerank(res).unwrap();
     }
     let o = e.reset(ResetMode::Commit);
-    assert_eq!(o.commit, "womenmingtian");
+    assert_eq!(o.commit, "wodengyixiazaiguoqu");
     typ(&mut e, "ni");
     let o = e.reset(ResetMode::Discard);
     assert!(o.commit.is_empty() && o.preedit.is_empty());
@@ -521,7 +525,8 @@ fn mid_composition_prediction_and_cap_do_not_panic() {
 #[test]
 fn mid_composition_rerank_profile_demote_refresh() {
     let mut e = engine();
-    let o0 = typ(&mut e, "womenmingtian");
+    // A sentence whose n-gram margin is under tau in both profiles (我們明天 is a confident no-op: no job, docs/spec/semantic-rerank.md §6.1).
+    let o0 = typ(&mut e, "wodengyixiazaiguoqu");
     let ngram_top = o0.candidates[0].clone();
     assert!(e.take_rerank_job().is_some());
     // Turning demote off mid-composition re-decodes and suppresses RerankJob.

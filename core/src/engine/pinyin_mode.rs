@@ -905,6 +905,10 @@ impl Engine {
                     layer: SinitLayer::default(),
                     gap: String::new(),
                 }];
+                // PROP-3AB-RERANK-PRED: no job for a confident no-op stretch (no `RerankPending`, the row may use the model).
+                if super::stretch_is_confident_noop(&stretches[0], &model, params, colloquial.as_deref(), self.rerank_level) {
+                    return;
+                }
                 self.rerank_job = Some(RerankJob {
                     generation: self.generation,
                     pending: crate::tinylm::RerankPending::new(&model),
