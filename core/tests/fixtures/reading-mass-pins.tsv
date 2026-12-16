@@ -1,5 +1,5 @@
 # The pairs the reading-mass rule (core/src/reading.rs `ReadingDecode::with_mass`, variant T3b of the reading-counts B research, minimum deduction 1) sets
-# on the shipping lexicon: `character TAB reading TAB t`, t before the `LAMBDA * max(t, -CAP)` step. 137 rows; every other pair of the dump equals the
+# on the shipping lexicon: `character TAB reading TAB t`, t before the `LAMBDA * max(t, -CAP)` step. 142 rows; every other pair of the dump equals the
 # table without the rule (core/tests/reading_mass.rs).
 #
 # Made from the evaluation CLI's reading-table dump of the table before the rule (`shanjie-eval --lm data/lm/bigram.sjlm --profile chat --packs acg
@@ -8,6 +8,7 @@
 # debd0a548f9f66769395cb66f97f5ee4db900977f86f99878577647312aae821): the rows of T3b that differ from T0, in T0's order, text as T3b has it.
 偺	ㄗㄢˊ	-2.132741597014144
 傀	ㄍㄨㄟ	-3.6815282027564686
+傣	ㄊㄞˋ	-1.5401747266936847
 僥	ㄧㄠˊ	-3.8801347478146138
 剖	ㄆㄛˇ	-4.4542757043676104
 剿	ㄔㄠ	-3.3701402193692016
@@ -22,6 +23,7 @@
 哦	ㄛ	-2.4321690333746417
 啁	ㄗㄡ	-2.5287578309152487
 喏	ㄖㄜˇ	-2.6921113884245185
+嘌	ㄅㄧㄠ	-1.5401747266936847
 嘲	ㄓㄠ	-2.8877938725416348
 噁	ㄨˋ	-4.016345017497847
 噓	ㄕ	-4.101733020427434
@@ -99,6 +101,7 @@
 繆	ㄇㄧㄡˋ	-1.7322010435499824
 羥	ㄎㄥ	-1.5401747266936847
 羰	ㄊㄢˋ	-1.5401747266936847
+胜	ㄕㄥ	-1.5401747266936847
 脘	ㄨㄢˇ	-1.9635830063414
 茲	ㄘˊ	-3.1918917174719525
 荼	ㄕㄨ	-1.944373065977643
@@ -107,6 +110,7 @@
 莞	ㄍㄨㄢ	-3.0330232121925746
 莞	ㄨㄢ	-3.0330232121925746
 莩	ㄈㄨˊ	-1.8348990852336884
+菔	ㄅㄛˊ	-1.5401747266936847
 蓼	ㄌㄧㄠˇ	-1.0675500685852721
 蕈	ㄐㄩㄣˋ	-2.0088679583954767
 薜	ㄅㄛˋ	-1.8348990852336884
@@ -142,4 +146,5 @@
 鵠	ㄍㄨˇ	-1.4772498724692928
 鶩	ㄇㄨˋ	-4.196405690734886
 鶻	ㄍㄨˊ	-2.3919629125948028
+鶿	ㄘˊ	-2.1327416013182217
 齦	ㄎㄣˇ	-3.4285455499911413

@@ -165,9 +165,9 @@
  },
  "files": {
   "names-add.tsv": {
-   "bytes": 688283,
-   "lines": 8554,
-   "sha256": "4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02"
+   "bytes": 688369,
+   "lines": 8555,
+   "sha256": "ce1830d0971f7bfba581e5e0b5c8cd64e890d3da7779076142d83906c0be074f"
   },
   "names-sources.tsv": {
    "bytes": 486861,
@@ -602,7 +602,7 @@
    "sha256": "ee539b46ad7de069645d977628a92f8bd444a4f9e3ba1b4ba3a59a488f00a16d"
   }
  },
- "rows": 8554,
+ "rows": 8555,
  "skipped_subcategories": [
   "Category:台灣各公司人物"
  ],
@@ -620,7 +620,7 @@
   "store": 243
  },
  "unresolved_collision_readings": 0,
- "version": "nsiac22bfd4-moe115.115-4af62525",
+ "version": "nsiac22bfd4-moe115.115-ce1830d0",
  "wiki_revisions": {
   "max": 95852924,
   "min": 700780,

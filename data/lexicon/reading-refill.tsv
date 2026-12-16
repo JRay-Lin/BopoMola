@@ -2,7 +2,13 @@
 # input moedict-revised-json ea767109dfb04f838900b7462ebf6977f344f592e1dd745a204cbe3327ef8fe3
 # input concised-zip 5bab99dac44ad7a6ccdcf481e770e8aca05ede7445c4cc25b8199e0e5df64cf2
 # input mcbpmf-data.txt 25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553
-# input generator tools/reading_refill_audit.py c1cc0eda7f5f75aae3aa578f3b0109b85ef5aad469fb1686cf88950d85253b96
+# input overlay-add.tsv-without-refill e39ae03bd197f3b5708f6555d55eb186e9755bc91721d4245b726eb117c8250f
+# input sandhi-add.tsv 50855a26f60d3a54b7c91120ab1625b9ab48cf31c58672472687774b1fcb73ee
+# input names-add.tsv-without-refill 4af62525d2e2c0b6ef1b3fd65677f43b768b8cd5f632e3c9479b5c81760f2e02
+# input tw-conv.tsv e08823edb35307c6366e680d680283df72bdaf374ae0f5cce9a548f7bcf20c8b
+# input generator fc2226e33bbd49715d7f1b6f0cbd6b869eee2e9fd006c8a90cb6aa82a8b1c323
+# input held 09801a78a375a14bcbb1bb885d25d019ef58fafd969adc301d9bfb89e8945651
+# input cap 58df37733a049cb2317848268b9c1cf0604c2048c6d048a5498e617b0852f65b
 # batch C01 3458e083d3eff6105e0f11b3d30aee74e25d5015fa85c6737ec21ace7d9692e3
 # batch C02 0036ac34efcd6ad66301f8f72b8bbb235a2760fcac79def07e5cff125549adf7
 # batch C03 045a00f46ba8d56d14ecfeafe3fbeeaa1739791ca75716de966d43229cb41ee3
@@ -504,3 +510,1251 @@ char	閼	ㄩˋ	reject	yes	重編本 辭典詞條:閼與 疊加層用例 閘門:G
 char	顫	ㄔㄢˋ	reject	yes	重編本 辭典詞條:亂顫 基底用例 疊加層用例 閘門:G7 盲核:C10 複核	
 char	鳥	ㄉㄧㄠˇ	reject	yes	重編本 辭典詞條:了鳥 疊加層用例 閘門:G7 盲核:C11	
 char	麼	ㄇㄚ˙	reject	yes	重編本 辭典詞條:好麼 疊加層用例 閘門:G7 盲核:C11 複核	
+# S2
+char	些	ㄙㄨㄛˋ	reject	yes	簡編本 重編本 辭典詞條:楚些 疊加層用例 盲核:C02 複核	
+char	佛	ㄈㄨˊ	reject	yes	簡編本 重編本 辭典詞條:仿佛 基底用例 閘門:TW 盲核:C02 複核	
+char	儋	ㄉㄢ	primary	yes	簡編本 重編本 辭典詞條:儋石 疊加層用例 盲核:C02 複核	
+char	午	ㄏㄨㄛ˙	reject	yes	簡編本 重編本 辭典詞條:日頭常晌午 疊加層用例 閘門:G4 盲核:C02 複核	
+char	卣	ㄧㄡˇ	primary	yes	簡編本 重編本 盲核:C02 複核	-7.90389322
+char	台	ㄧˊ	reject	yes	簡編本 重編本 閘門:TW 盲核:C02 複核	
+char	哧	ㄔ	primary	yes	簡編本 重編本 辭典詞條:吭哧 基底用例 疊加層用例 盲核:C02 複核	-7.30183323
+char	唑	ㄗㄨㄛˋ	primary	yes	簡編本 辭典詞條:潘他唑新 疊加層用例 盲核:C02 複核	
+char	喱	ㄌㄧˇ	reject	yes	簡編本 重編本 盲核:C02 複核	
+char	嗲	ㄉㄧㄝ	primary	yes	簡編本 重編本 辭典詞條:沙嗲 基底用例 疊加層用例 盲核:C02 複核	
+char	噴	ㄆㄣˋ	held	yes	簡編本 重編本 辭典詞條:噴香 疊加層用例 閘門:G5 盲核:C03 複核	
+char	垌	ㄉㄨㄥˋ	primary	yes	簡編本 重編本 盲核:C03 複核	
+char	埡	ㄧㄚˋ	primary	yes	簡編本 辭典詞條:埡口 疊加層用例 盲核:C03 複核	
+char	堀	ㄎㄨ	primary	yes	簡編本 重編本 辭典詞條:堀堁 疊加層用例 盲核:C03 複核	-7.90389322
+char	墘	ㄑㄧㄢˊ	primary	yes	簡編本 重編本 基底用例 疊加層用例 盲核:C03 複核	-7.60286322
+char	女	ㄋㄩˋ	reject	yes	簡編本 重編本 盲核:C03 複核	
+char	屘	ㄇㄢ	reject	yes	簡編本 重編本 閘門:G4 盲核:C03 複核	
+char	慓	ㄆㄧㄠˋ	reject	yes	簡編本 重編本 辭典詞條:慓悍 基底用例 盲核:C03 複核	
+char	懨	ㄧㄢ	primary	yes	簡編本 重編本 辭典詞條:悶懨懨 基底用例 疊加層用例 盲核:C04 複核	-6.80000001
+char	拗	ㄠˇ	held	yes	簡編本 重編本 辭典詞條:拗曲作直 疊加層用例 閘門:G7 盲核:C04 複核	
+char	排	ㄆㄞˇ	reject	yes	簡編本 重編本 辭典詞條:排子車 基底用例 閘門:G4 盲核:C04 複核	
+char	摽	ㄅㄧㄠˋ	reject	yes	簡編本 重編本 盲核:C04 複核	
+char	昵	ㄋㄧˋ	primary	yes	簡編本 重編本 辭典詞條:密昵 基底用例 盲核:C04 複核	
+char	暖	ㄒㄩㄢ	reject	yes	簡編本 重編本 辭典詞條:暖姝 疊加層用例 盲核:C04 複核	
+char	歪	ㄨㄞˇ	reject	yes	簡編本 重編本 盲核:C05 複核	
+char	滫	ㄒㄧㄡˇ	reject	yes	簡編本 重編本 辭典詞條:滫瀡 疊加層用例 盲核:C05 複核	
+char	澇	ㄌㄠˋ	primary	yes	簡編本 重編本 辭典詞條:內澇 疊加層用例 盲核:C06 複核	
+char	牾	ㄨˇ	primary	yes	簡編本 重編本 辭典詞條:抵牾 基底用例 疊加層用例 盲核:C06 複核	
+char	砝	ㄈㄚˇ	primary	yes	簡編本 重編本 辭典詞條:砝碼 盲核:C06 複核	
+char	絻	ㄨㄣˋ	reject	yes	簡編本 重編本 盲核:C07 複核	
+char	繃	ㄅㄥˇ	reject	yes	簡編本 重編本 辭典詞條:繃臉 疊加層用例 閘門:G4 盲核:C07 複核	
+char	諕	ㄒㄧㄚˋ	reject	yes	簡編本 重編本 辭典詞條:瞞神諕鬼 疊加層用例 盲核:C09 複核	
+char	跖	ㄓˊ	primary	yes	簡編本 重編本 辭典詞條:柳盜跖 疊加層用例 盲核:C09 複核	
+char	鉚	ㄇㄠˇ	primary	yes	簡編本 重編本 辭典詞條:鉚接 基底用例 疊加層用例 盲核:C10 複核	
+char	餑	ㄅㄛ	primary	yes	簡編本 重編本 辭典詞條:餑餑 疊加層用例 盲核:C10 複核	-7.60286322
+char	饃	ㄇㄛˊ	primary	yes	簡編本 重編本 辭典詞條:饃頭 疊加層用例 盲核:C10 複核	
+char	鯇	ㄏㄨㄢˋ	primary	yes	簡編本 重編本 盲核:C11 複核	
+char	鯰	ㄋㄧㄢˊ	primary	yes	簡編本 重編本 辭典詞條:鯰魚 盲核:C11 複核	
+char	乣	ㄉㄧㄡ	reject	yes	重編本 辭典詞條:乣軍 疊加層用例 盲核:C02 複核	
+char	佛	ㄅㄧˋ	reject	yes	重編本 辭典詞條:佛肸 疊加層用例 閘門:TW 盲核:C02 複核	
+char	佛	ㄈㄡˊ	reject	yes	辭典詞條:眾生皆有佛性 疊加層用例 閘門:TW 盲核:C02 複核	
+char	俇	ㄨㄤˇ	reject	yes	重編本 辭典詞條:俇俇 疊加層用例 盲核:C02 複核	
+char	偢	ㄔㄡˇ	reject	yes	重編本 辭典詞條:不偢不倸 疊加層用例 盲核:C02 複核	
+char	傣	ㄉㄞˇ	primary	yes	重編本 辭典詞條:傣族 基底用例 疊加層用例 盲核:C02 複核	
+char	僗	ㄌㄠˊ	reject	yes	重編本 辭典詞條:僗什子 疊加層用例 盲核:C02 複核	
+char	儱	ㄌㄨㄥˇ	reject	yes	重編本 辭典詞條:儱侗 疊加層用例 盲核:C02 複核	
+char	冊	ㄔㄞˇ	reject	yes	重編本 辭典詞條:樣冊子 疊加層用例 盲核:C02 複核	
+char	刓	ㄨㄢˊ	reject	yes	重編本 辭典詞條:刓團 疊加層用例 盲核:C02 複核	
+char	刷	ㄕㄨㄚˋ	reject	yes	重編本 辭典詞條:刷白 疊加層用例 盲核:C02 複核	
+char	匼	ㄢˇ	reject	yes	重編本 辭典詞條:匼匝 疊加層用例 盲核:C02 複核	
+char	叉	ㄔㄚˇ	reject	yes	重編本 辭典詞條:叉劈 疊加層用例 盲核:C01 複核	
+char	吰	ㄏㄨㄥˊ	reject	yes	重編本 辭典詞條:噌吰 疊加層用例 盲核:C02 複核	
+char	呥	ㄖㄢˊ	reject	yes	重編本 辭典詞條:呥呥 疊加層用例 盲核:C02 複核	
+char	呫	ㄔㄜˋ	reject	yes	重編本 辭典詞條:呫呫 疊加層用例 盲核:C02 複核	
+char	呲	ㄘ	primary	yes	重編本 辭典詞條:呲牙 疊加層用例 盲核:C02 複核	
+char	咭	ㄐㄧ	reject	yes	重編本 辭典詞條:咭力骨碌 基底用例 疊加層用例 盲核:C02 複核	
+char	哱	ㄆㄛˋ	reject	yes	重編本 辭典詞條:哱囉 疊加層用例 盲核:C02 複核	
+char	啑	ㄐㄧㄝˊ	reject	yes	重編本 辭典詞條:啑血 疊加層用例 盲核:C02 複核	
+char	啑	ㄕㄚˋ	reject	yes	重編本 辭典詞條:啑喋 疊加層用例 盲核:C02 複核	
+char	嗒	ㄉㄚ˙	reject	yes	辭典詞條:吧嗒 疊加層用例 盲核:C02 複核	
+char	嘌	ㄆㄧㄠ	primary	yes	重編本 辭典詞條:嘌呤 基底用例 疊加層用例 盲核:C02 複核	
+char	噆	ㄗㄢˇ	reject	yes	重編本 辭典詞條:唵噆 疊加層用例 盲核:C03 複核	
+char	噌	ㄔㄥ	reject	yes	重編本 辭典詞條:噌吰 疊加層用例 盲核:C03 複核	
+char	噞	ㄧㄢˇ	reject	yes	重編本 辭典詞條:噞喁 疊加層用例 盲核:C03 複核	
+char	嚾	ㄏㄨㄢ	reject	yes	重編本 辭典詞條:嚾呼 疊加層用例 盲核:C03 複核	
+char	坱	ㄧㄤˇ	reject	yes	重編本 辭典詞條:坱圠 疊加層用例 盲核:C03 複核	
+char	垸	ㄏㄨㄢˊ	primary	yes	重編本 辭典詞條:垸子 疊加層用例 盲核:C03 複核	
+char	堄	ㄋㄧˊ	reject	yes	重編本 辭典詞條:埤堄 疊加層用例 盲核:C03 複核	
+char	堶	ㄊㄨㄛˊ	reject	yes	重編本 辭典詞條:拋堶 疊加層用例 盲核:C03 複核	
+char	姏	ㄇㄢˊ	reject	yes	重編本 辭典詞條:姏母 疊加層用例 盲核:C03 複核	
+char	娙	ㄒㄧㄥˊ	reject	yes	重編本 辭典詞條:娙娥 疊加層用例 盲核:C03 複核	
+char	婑	ㄨㄛˇ	reject	yes	重編本 辭典詞條:婑媠 疊加層用例 盲核:C03 複核	
+char	婠	ㄨㄢ	reject	yes	重編本 辭典詞條:婠妠 疊加層用例 盲核:C03 複核	
+char	媞	ㄊㄧˊ	reject	yes	重編本 辭典詞條:媞媞 疊加層用例 盲核:C03 複核	
+char	崱	ㄗㄜˋ	reject	yes	重編本 辭典詞條:屴崱 疊加層用例 盲核:C03 複核	
+char	嵷	ㄗㄨㄥ	reject	yes	重編本 辭典詞條:巃嵷 疊加層用例 盲核:C03 複核	
+char	嵽	ㄉㄧㄝˊ	reject	yes	重編本 辭典詞條:嵽嵲 疊加層用例 盲核:C03 複核	
+char	差	ㄔㄞˋ	reject	yes	重編本 辭典詞條:少差 疊加層用例 盲核:C01 複核	
+char	廁	ㄙ˙	reject	yes	辭典詞條:毛廁 疊加層用例 盲核:C03 複核	
+char	廌	ㄓˋ	reject	yes	重編本 辭典詞條:廌史 疊加層用例 盲核:C03 複核	
+char	廥	ㄎㄨㄞˋ	reject	yes	重編本 辭典詞條:帑廥 疊加層用例 盲核:C03 複核	
+char	忕	ㄊㄞˋ	reject	yes	重編本 辭典詞條:心奓體忕 疊加層用例 盲核:C03 複核	
+char	惓	ㄑㄩㄢˊ	reject	yes	重編本 辭典詞條:惓惓 疊加層用例 盲核:C03 複核	
+char	愓	ㄕㄤ	reject	yes	重編本 辭典詞條:愓愓 疊加層用例 盲核:C03 複核	
+char	慺	ㄌㄡˊ	reject	yes	重編本 辭典詞條:慺慺 疊加層用例 盲核:C03 複核	
+char	憃	ㄔㄨㄥ	reject	yes	重編本 辭典詞條:憃愚 疊加層用例 盲核:C03 複核	
+char	懁	ㄒㄩㄢ	reject	yes	重編本 辭典詞條:懁急 疊加層用例 盲核:C04 複核	
+char	懮	ㄧㄡˇ	reject	yes	重編本 辭典詞條:懮懮 疊加層用例 盲核:C04 複核	
+char	戧	ㄑㄧㄤˋ	primary	yes	重編本 辭典詞條:戧戧 疊加層用例 盲核:C04 複核	
+char	扺	ㄓˇ	reject	yes	重編本 辭典詞條:扺掌 疊加層用例 盲核:C04 複核	
+char	拗	ㄩˋ	reject	yes	重編本 辭典詞條:拗怒 疊加層用例 盲核:C04 複核	
+char	挃	ㄓˊ	reject	yes	重編本 辭典詞條:挃挃 疊加層用例 盲核:C04 複核	
+char	挲	ㄕㄚ˙	reject	yes	重編本 辭典詞條:挓挲 疊加層用例 盲核:C04 複核	
+char	挼	ㄋㄨㄛˊ	reject	yes	重編本 辭典詞條:挼挲 基底用例 疊加層用例 盲核:C04 複核	
+char	捵	ㄔㄣ	reject	yes	重編本 辭典詞條:捵練 基底用例 疊加層用例 盲核:C04 複核	
+char	搕	ㄎㄜ	reject	yes	重編本 辭典詞條:搕打 疊加層用例 盲核:C04 複核	
+char	撧	ㄐㄩㄝ	reject	yes	重編本 辭典詞條:撧人 疊加層用例 盲核:C04 複核	
+char	擇	ㄓㄞˊ	reject	yes	重編本 辭典詞條:擇不開 疊加層用例 盲核:C04 複核	
+char	枓	ㄓㄨˇ	reject	yes	重編本 辭典詞條:吉吉枓枓 疊加層用例 盲核:C05 複核	
+char	棽	ㄕㄣ	reject	yes	重編本 辭典詞條:棽棽 疊加層用例 盲核:C05 複核	
+char	榾	ㄍㄨˇ	reject	yes	重編本 辭典詞條:榾柮 疊加層用例 盲核:C05 複核	
+char	樀	ㄉㄧˊ	reject	yes	重編本 辭典詞條:樀樀 疊加層用例 盲核:C05 複核	
+char	欃	ㄔㄢˊ	reject	yes	重編本 辭典詞條:欃槍 疊加層用例 盲核:C05 複核	
+char	欑	ㄘㄨㄢˊ	reject	yes	重編本 辭典詞條:欑宮 疊加層用例 盲核:C05 複核	
+char	毌	ㄍㄨㄢˋ	reject	yes	重編本 辭典詞條:毌丘儉 疊加層用例 盲核:C05 複核	
+char	毣	ㄇㄠˋ	reject	yes	重編本 辭典詞條:毣毣 疊加層用例 盲核:C05 複核	
+char	毸	ㄙㄞ	reject	yes	重編本 辭典詞條:毰毸 疊加層用例 盲核:C05 複核	
+char	氉	ㄗㄠˋ	reject	yes	重編本 辭典詞條:打毷氉 疊加層用例 盲核:C05 複核	
+char	汸	ㄆㄤ	reject	yes	重編本 辭典詞條:汸汸 疊加層用例 盲核:C05 複核	
+char	泆	ㄧˋ	reject	yes	重編本 辭典詞條:驕奢淫泆 疊加層用例 盲核:C05 複核	
+char	泙	ㄆㄥ	reject	yes	重編本 辭典詞條:泙泙 疊加層用例 盲核:C05 複核	
+char	泛	ㄈㄥˇ	reject	yes	重編本 辭典詞條:泛駕 疊加層用例 閘門:TW 盲核:C05 複核	
+char	淜	ㄆㄥ	reject	yes	重編本 辭典詞條:淜滂 疊加層用例 盲核:C05 複核	
+char	淰	ㄋㄧㄢˇ	reject	yes	重編本 辭典詞條:淰淰 疊加層用例 盲核:C05 複核	
+char	湞	ㄓㄣ	primary	yes	重編本 辭典詞條:湞水 疊加層用例 盲核:C05 複核	
+char	湫	ㄐㄧㄠˇ	reject	yes	重編本 辭典詞條:湫隘 疊加層用例 盲核:C05 複核	
+char	潝	ㄒㄧˋ	reject	yes	重編本 辭典詞條:潝潝 疊加層用例 盲核:C06 複核	
+char	犵	ㄑㄧˋ	reject	yes	重編本 辭典詞條:犵狫族 疊加層用例 盲核:C06 複核	
+char	猇	ㄒㄧㄠ	reject	yes	重編本 辭典詞條:猇亭 疊加層用例 盲核:C06 複核	
+char	獝	ㄒㄩˋ	reject	yes	重編本 辭典詞條:獝狂 疊加層用例 盲核:C06 複核	
+char	琀	ㄏㄢˋ	reject	yes	重編本 辭典詞條:琀玉 疊加層用例 盲核:C06 複核	
+char	琶	ㄆㄚ˙	reject	yes	重編本 辭典詞條:反彈琵琶 疊加層用例 盲核:C06 複核	
+char	瓝	ㄅㄛˊ	reject	yes	重編本 辭典詞條:瓝槊 疊加層用例 盲核:C06 複核	
+char	甋	ㄉㄧˊ	reject	yes	重編本 辭典詞條:瓴甋 疊加層用例 盲核:C06 複核	
+char	畽	ㄊㄨㄢˇ	reject	yes	重編本 辭典詞條:町畽 疊加層用例 盲核:C06 複核	
+char	痶	ㄉㄧㄢˇ	reject	yes	重編本 辭典詞條:痶腳 疊加層用例 盲核:C06 複核	
+char	瘐	ㄩˇ	reject	yes	重編本 辭典詞條:瘐死 疊加層用例 盲核:C06 複核	
+char	瘙	ㄙㄠ	reject	yes	重編本 辭典詞條:瘙疹 基底用例 盲核:C06 複核	
+char	瘩	ㄉㄚ˙	reject	yes	重編本 辭典詞條:仇疙瘩 疊加層用例 盲核:C06 複核	
+char	盻	ㄒㄧˋ	reject	yes	重編本 辭典詞條:盻盻 疊加層用例 盲核:C06 複核	
+char	矲	ㄅㄚˋ	reject	yes	重編本 辭典詞條:矲矮 疊加層用例 盲核:C06 複核	
+char	碚	ㄅㄟˋ	primary	yes	重編本 辭典詞條:北碚 疊加層用例 盲核:C07 複核	
+char	磈	ㄎㄨㄟˇ	reject	yes	重編本 辭典詞條:磈磊 疊加層用例 盲核:C07 複核	
+char	礌	ㄌㄟˋ	reject	yes	重編本 辭典詞條:礌石 疊加層用例 盲核:C07 複核	
+char	秸	ㄐㄧㄝ	primary	yes	重編本 辭典詞條:差半車麥秸 疊加層用例 盲核:C07 複核	
+char	秸	ㄐㄧㄝ˙	reject	yes	辭典詞條:秫秸 疊加層用例 盲核:C07 複核	
+char	稨	ㄅㄧㄢˇ	reject	yes	重編本 辭典詞條:稨豆 疊加層用例 盲核:C07 複核	
+char	穾	ㄧㄠˇ	reject	yes	重編本 辭典詞條:穾奧 疊加層用例 盲核:C07 複核	
+char	箙	ㄈㄨˊ	reject	yes	重編本 辭典詞條:弩箙 疊加層用例 盲核:C07 複核	
+char	簀	ㄗㄜˊ	reject	yes	重編本 辭典詞條:易簀 疊加層用例 盲核:C07 複核	
+char	綈	ㄊㄧˊ	reject	yes	重編本 辭典詞條:弋綈 基底用例 疊加層用例 盲核:C07 複核	
+char	綝	ㄌㄧㄣˊ	reject	yes	重編本 辭典詞條:綝纚 疊加層用例 盲核:C07 複核	
+char	縰	ㄕˇ	reject	yes	重編本 辭典詞條:縰履 疊加層用例 盲核:C07 複核	
+char	繐	ㄙㄨㄟˋ	reject	yes	重編本 辭典詞條:繐帳 疊加層用例 盲核:C07 複核	
+char	繨	ㄉㄚ˙	reject	yes	重編本 辭典詞條:紇繨 疊加層用例 盲核:C07 複核	
+char	纚	ㄕˇ	reject	yes	重編本 辭典詞條:洋洋纚纚 疊加層用例 盲核:C07 複核	
+char	缿	ㄒㄧㄤˋ	reject	yes	重編本 辭典詞條:缿筩 疊加層用例 盲核:C07 複核	
+char	罦	ㄈㄨˊ	reject	yes	重編本 辭典詞條:罦罳 疊加層用例 盲核:C07 複核	
+char	羵	ㄈㄣˊ	reject	yes	重編本 辭典詞條:羵羊 疊加層用例 盲核:C07 複核	
+char	胵	ㄔ	reject	yes	重編本 辭典詞條:膍胵 疊加層用例 盲核:C07 複核	
+char	膻	ㄉㄢˋ	reject	yes	重編本 辭典詞條:膻中 疊加層用例 盲核:C08 複核	
+char	舕	ㄊㄢˋ	reject	yes	重編本 辭典詞條:舔舕 疊加層用例 盲核:C08 複核	
+char	茗	ㄇㄧㄥˇ	reject	yes	重編本 辭典詞條:啜茗 基底用例 疊加層用例 盲核:C08 複核	
+char	蒘	ㄖㄨˊ	reject	yes	重編本 辭典詞條:蘮蒘 疊加層用例 盲核:C08 複核	
+char	藸	ㄔㄨˊ	reject	yes	重編本 辭典詞條:荎藸 疊加層用例 盲核:C08 複核	
+char	蘹	ㄏㄨㄞˊ	reject	yes	重編本 辭典詞條:蘹香 疊加層用例 盲核:C08 複核	
+char	蛣	ㄐㄧㄝˊ	reject	yes	重編本 辭典詞條:蛣蜣 疊加層用例 盲核:C08 複核	
+char	蜼	ㄌㄟˇ	reject	yes	重編本 辭典詞條:蜼彝 疊加層用例 盲核:C08 複核	
+char	蝃	ㄉㄧˋ	reject	yes	重編本 辭典詞條:蝃蝀 疊加層用例 盲核:C08 複核	
+char	蝐	ㄇㄟˋ	reject	yes	重編本 辭典詞條:蝳蝐 疊加層用例 盲核:C08 複核	
+char	螲	ㄉㄧㄝˊ	reject	yes	重編本 辭典詞條:螲蟷 疊加層用例 盲核:C08 複核	
+char	襂	ㄕㄢ	reject	yes	重編本 辭典詞條:襂纚 疊加層用例 盲核:C09 複核	
+char	襏	ㄅㄛˊ	reject	yes	重編本 辭典詞條:襏襫 疊加層用例 盲核:C09 複核	
+char	觰	ㄓㄚ	reject	yes	重編本 辭典詞條:觰沙 疊加層用例 盲核:C09 複核	
+char	訰	ㄓㄨㄣˋ	reject	yes	重編本 辭典詞條:訰訰 疊加層用例 盲核:C09 複核	
+char	諔	ㄔㄨˋ	reject	yes	重編本 辭典詞條:諔詭 疊加層用例 盲核:C09 複核	
+char	譨	ㄋㄡˊ	reject	yes	重編本 辭典詞條:譨譨 疊加層用例 盲核:C09 複核	
+char	趠	ㄔㄠˋ	reject	yes	重編本 辭典詞條:騰趠 疊加層用例 盲核:C09 複核	
+char	趬	ㄑㄧㄠ	reject	yes	重編本 辭典詞條:輕趬 疊加層用例 盲核:C09 複核	
+char	趲	ㄗㄢˇ	reject	yes	重編本 辭典詞條:促趲 疊加層用例 盲核:C09 複核	
+char	跦	ㄓㄨ	reject	yes	重編本 辭典詞條:跦跦 疊加層用例 盲核:C09 複核	
+char	踠	ㄨㄢˇ	reject	yes	重編本 辭典詞條:攣踠 疊加層用例 盲核:C09 複核	
+char	蹜	ㄙㄨˋ	reject	yes	重編本 辭典詞條:蹜蹜 疊加層用例 盲核:C09 複核	
+char	躠	ㄙㄚˋ	reject	yes	重編本 辭典詞條:蹩躠 疊加層用例 盲核:C09 複核	
+char	逤	ㄕㄚ	reject	yes	重編本 辭典詞條:邏逤檀 疊加層用例 盲核:C09 複核	
+char	遜	ㄙㄨㄣˋ	reject	yes	重編本 辭典詞條:盎格魯撒克遜人 疊加層用例 盲核:C09 複核	
+char	酩	ㄇㄧㄥˇ	reject	yes	重編本 辭典詞條:酩子裡 疊加層用例 盲核:C09 複核	
+char	醭	ㄆㄨˊ	reject	yes	重編本 辭典詞條:白醭 疊加層用例 盲核:C09 複核	
+char	銗	ㄒㄧㄤˋ	reject	yes	重編本 辭典詞條:銗筩 疊加層用例 盲核:C10 複核	
+char	鋧	ㄒㄧㄢˇ	reject	yes	重編本 辭典詞條:銑鋧 疊加層用例 盲核:C10 複核	
+char	錁	ㄎㄜˋ	primary	yes	重編本 辭典詞條:錁子 疊加層用例 盲核:C10 複核	
+char	鐋	ㄊㄤ	reject	yes	重編本 辭典詞條:鐋鑼 疊加層用例 盲核:C10 複核	
+char	霿	ㄇㄥˊ	reject	yes	重編本 辭典詞條:霿淞 疊加層用例 盲核:C10 複核	
+char	鞴	ㄅㄟˋ	reject	yes	重編本 辭典詞條:好馬不鞴雙鞍 疊加層用例 盲核:C10 複核	
+char	韗	ㄩㄣˋ	reject	yes	重編本 辭典詞條:韗人 疊加層用例 盲核:C10 複核	
+char	韽	ㄢˋ	reject	yes	重編本 辭典詞條:韽韽 疊加層用例 盲核:C10 複核	
+char	飥	ㄊㄨㄛ	reject	yes	重編本 辭典詞條:巧婦做不得無麵餺飥 疊加層用例 盲核:C10 複核	
+char	髁	ㄎㄜ	primary	yes	重編本 辭典詞條:枕髁 疊加層用例 盲核:C10 複核	
+char	鮟	ㄢˋ	reject	yes	重編本 辭典詞條:鮟鱇 疊加層用例 盲核:C11 複核	
+char	鵔	ㄐㄩㄣˋ	reject	yes	重編本 辭典詞條:鵔鸃 疊加層用例 盲核:C11 複核	
+char	鵧	ㄆㄧㄥˊ	reject	yes	重編本 辭典詞條:鵧鷑 疊加層用例 盲核:C11 複核	
+char	鶒	ㄔˋ	reject	yes	重編本 辭典詞條:鸂鶒 疊加層用例 盲核:C11 複核	
+char	鷁	ㄧˋ	reject	yes	重編本 辭典詞條:彩鷁 疊加層用例 盲核:C11 複核	
+char	鷈	ㄊㄧˊ	primary	yes	重編本 辭典詞條:鷿鷈 疊加層用例 盲核:C11 複核	
+char	麌	ㄩˇ	reject	yes	重編本 辭典詞條:麌麌 疊加層用例 盲核:C11 複核	
+char	黮	ㄊㄢˇ	reject	yes	重編本 辭典詞條:黤黮 疊加層用例 盲核:C11 複核	
+char	齗	ㄧㄣˊ	reject	yes	重編本 辭典詞條:齗齗 疊加層用例 盲核:C11 複核	
+char	㓦	ㄅㄛˋ	reject	yes	重編本 辭典詞條:㓦劃 盲核:C02 複核	
+char	㟏	ㄏㄢ	reject	yes	重編本 辭典詞條:㟏岈 盲核:C02 複核	
+char	㥄	ㄌㄧㄥˊ	reject	yes	重編本 辭典詞條:㥄遽 盲核:C02 複核	
+char	㲯	ㄌㄢˊ	reject	yes	重編本 辭典詞條:㲯毿 盲核:C02 複核	
+char	㵝	ㄧˋ	reject	yes	重編本 辭典詞條:溶㵝 盲核:C02 複核	
+char	㶁	ㄍㄨㄛˊ	reject	yes	重編本 辭典詞條:㶁㶁 盲核:C02 複核	
+char	䁑	ㄕˋ	reject	yes	重編本 辭典詞條:睒䁑 盲核:C02 複核	
+char	䈰	ㄕㄠ	reject	yes	重編本 辭典詞條:䈰箕 盲核:C02 複核	
+char	䈾	ㄕㄠ	reject	yes	重編本 辭典詞條:䈾箕 盲核:C02 複核	
+char	䰀	ㄨㄛˇ	reject	yes	重編本 辭典詞條:䰀鬌 盲核:C02 複核	
+char	䰐	ㄌㄢˊ	reject	yes	重編本 辭典詞條:䰐鬖 盲核:C02 複核	
+char	䰰	ㄖㄨˊ	reject	yes	重編本 辭典詞條:䰰䰰 盲核:C02 複核	
+char	休	ㄒㄧㄡˇ	reject	yes	重編本 辭典詞條:休屠 盲核:C02 複核	
+char	佃	ㄊㄧㄢˊ	reject	yes	重編本 辭典詞條:佃獵 盲核:C02 複核	
+char	佰	ㄇㄛˋ	reject	yes	重編本 辭典詞條:田連仟佰 盲核:C02 複核	
+char	佷	ㄏㄣˇ	reject	yes	重編本 辭典詞條:佷用 盲核:C02 複核	
+char	傾	ㄎㄥ	reject	yes	重編本 辭典詞條:傾家 盲核:C02 複核	
+char	僆	ㄌㄧㄢˋ	reject	yes	重編本 辭典詞條:僆子 盲核:C02 複核	
+char	先	ㄒㄧㄢˋ	reject	yes	重編本 辭典詞條:先後 盲核:C02 複核	
+char	凹	ㄨㄚ	reject	yes	重編本 辭典詞條:山凹 盲核:C02 複核	
+char	厜	ㄔㄨㄟˊ	reject	yes	重編本 辭典詞條:厜㕒 盲核:C02 複核	
+char	反	ㄈㄢˋ	reject	yes	重編本 辭典詞條:反反 盲核:C01 複核	
+char	同	ㄊㄨㄥˋ	reject	yes	重編本 辭典詞條:在罈子胡同 閘門:TW 盲核:C02 複核	
+char	吷	ㄒㄩㄝˋ	reject	yes	重編本 辭典詞條:劍頭一吷 盲核:C02 複核	
+char	呝	ㄜˋ	reject	yes	重編本 辭典詞條:呝呝 盲核:C02 複核	
+char	哆	ㄔㄜˇ	reject	yes	重編本 辭典詞條:哆張 盲核:C02 複核	
+char	啵	ㄅㄛ˙	reject	yes	重編本 辭典詞條:嘚啵 盲核:C02 複核	
+char	喒	ㄗㄢˊ	reject	yes	重編本 辭典詞條:大剛喒 盲核:C02 複核	
+char	嗛	ㄑㄧㄢ	reject	yes	重編本 辭典詞條:嗛志 盲核:C02 複核	
+char	坏	ㄆㄟˊ	reject	yes	重編本 辭典詞條:坏土 盲核:C03 複核	
+char	堋	ㄆㄥˊ	reject	yes	重編本 辭典詞條:堋的 盲核:C03 複核	
+char	夭	ㄠˇ	reject	yes	重編本 辭典詞條:麛夭 盲核:C03 複核	
+char	奓	ㄓㄚ	reject	yes	重編本 辭典詞條:奓沙 盲核:C01 複核	
+char	奔	ㄅㄣˋ	reject	yes	重編本 辭典詞條:奔井投河 盲核:C03 複核	
+char	妨	ㄈㄤ	reject	yes	重編本 辭典詞條:望門妨 盲核:C03 複核	
+char	婐	ㄜˇ	reject	yes	重編本 辭典詞條:婐㛂 盲核:C03 複核	
+char	媕	ㄧㄢˇ	reject	yes	重編本 辭典詞條:媕婀 盲核:C03 複核	
+char	孌	ㄌㄨㄢˊ	reject	yes	重編本 辭典詞條:孌童 盲核:C03 複核	
+char	尺	ㄔˊ	reject	yes	重編本 辭典詞條:尺寸 盲核:C01 複核	
+char	屠	ㄔㄨˊ	reject	yes	重編本 辭典詞條:休屠 盲核:C03 複核	
+char	庉	ㄊㄨㄣˊ	reject	yes	重編本 辭典詞條:庉庉 盲核:C03 複核	
+char	庸	ㄩㄥˊ	reject	yes	重編本 辭典詞條:酬庸 盲核:C03 複核	
+char	廞	ㄑㄧㄣ	reject	yes	重編本 辭典詞條:廞塞 盲核:C03 複核	
+char	徼	ㄧㄠ	reject	yes	重編本 辭典詞條:徼福 盲核:C01 複核	
+char	懞	ㄇㄥˊ	reject	yes	重編本 辭典詞條:懞懂 盲核:C04 複核	
+char	戇	ㄍㄤˋ	reject	yes	重編本 辭典詞條:戇頭戇腦 盲核:C04 複核	
+char	戧	ㄑㄧㄤ	reject	yes	重編本 辭典詞條:央央戧戧 盲核:C04 複核	
+char	扃	ㄐㄩㄥˇ	reject	yes	重編本 辭典詞條:扃扃 盲核:C04 複核	
+char	扢	ㄒㄧˋ	reject	yes	重編本 辭典詞條:滑扢虀 盲核:C04 複核	
+char	抵	ㄓˇ	reject	yes	重編本 辭典詞條:揚眉抵掌 閘門:TW 盲核:C04 複核	
+char	拆	ㄔㄜˋ	reject	yes	重編本 辭典詞條:拆爛汙 盲核:C04 複核	
+char	拌	ㄆㄢˋ	reject	yes	重編本 辭典詞條:拌折 盲核:C04 複核	
+char	拍	ㄅㄛˊ	reject	yes	重編本 辭典詞條:豚拍 盲核:C04 複核	
+char	拶	ㄗㄚˊ	reject	yes	重編本 辭典詞條:拶滿 盲核:C04 複核	
+char	拾	ㄕ	reject	yes	重編本 辭典詞條:拾翻 盲核:C04 複核	
+char	振	ㄓㄣ	reject	yes	重編本 辭典詞條:振振 盲核:C04 複核	
+char	挲	ㄙㄚ˙	reject	yes	重編本 辭典詞條:摩挲 盲核:C04 複核	
+char	揃	ㄐㄧㄢˇ	reject	yes	重編本 辭典詞條:揃平 盲核:C04 複核	
+char	搭	ㄉㄚˊ	reject	yes	重編本 辭典詞條:煤搭 盲核:C04 複核	
+char	摣	ㄓㄚ	reject	yes	重編本 辭典詞條:摣頭 盲核:C04 複核	
+char	摩	ㄇㄚ	reject	yes	重編本 辭典詞條:摩挲 盲核:C04 複核	
+char	摵	ㄕㄜˋ	reject	yes	重編本 辭典詞條:摵摵 盲核:C04 複核	
+char	摺	ㄓㄜˇ	reject	yes	重編本 辭典詞條:摺子 盲核:C04 複核	
+char	摻	ㄘㄢˋ	reject	yes	重編本 辭典詞條:漁陽摻撾 盲核:C04 複核	
+char	擄	ㄌㄨㄛˇ	reject	yes	重編本 辭典詞條:揎拳擄袖 盲核:C04 複核	
+char	擉	ㄔㄨˋ	reject	yes	重編本 辭典詞條:擉鱉 盲核:C04 複核	
+char	數	ㄙㄨˋ	reject	yes	重編本 辭典詞條:數珠 盲核:C04 複核	
+char	斸	ㄓㄨˊ	reject	yes	重編本 辭典詞條:斤斸 盲核:C04 複核	
+char	杕	ㄉㄨㄛˋ	reject	yes	重編本 辭典詞條:毀舟為杕 盲核:C04 複核	
+char	杘	ㄔ	reject	yes	重編本 辭典詞條:墨杘 盲核:C04 複核	
+char	杠	ㄍㄤˋ	reject	yes	重編本 辭典詞條:杠人 盲核:C04 複核	
+char	杷	ㄆㄚ˙	reject	yes	重編本 辭典詞條:枇杷 盲核:C04 複核	
+char	柈	ㄆㄢˋ	reject	yes	重編本 辭典詞條:木柈子 盲核:C05 複核	
+char	檔	ㄉㄤˋ	reject	yes	重編本 辭典詞條:高檔 盲核:C05 複核	
+char	欬	ㄎㄜˊ	reject	yes	重編本 辭典詞條:欬唾成珠 盲核:C05 複核	
+char	殷	ㄧㄣˇ	reject	yes	重編本 辭典詞條:殷其靁 盲核:C05 複核	
+char	氂	ㄇㄠˊ	reject	yes	重編本 辭典詞條:奉氂纓 盲核:C05 複核	
+char	汙	ㄩˊ	reject	yes	重編本 辭典詞條:汙水 盲核:C05 複核	
+char	泜	ㄔˊ	reject	yes	重編本 辭典詞條:泜泜 盲核:C05 複核	
+char	淺	ㄐㄧㄢ	reject	yes	重編本 辭典詞條:淺淺 盲核:C05 複核	
+char	渾	ㄍㄨㄣˇ	reject	yes	重編本 辭典詞條:渾渾 盲核:C05 複核	
+char	瀑	ㄅㄠˋ	reject	yes	重編本 辭典詞條:瀑風 盲核:C06 複核	
+char	狶	ㄒㄧ	reject	yes	重編本 辭典詞條:監市履狶 盲核:C06 複核	
+char	猒	ㄧㄢˋ	reject	yes	重編本 辭典詞條:猒倦 盲核:C06 複核	
+char	猵	ㄆㄧㄢˋ	reject	yes	重編本 辭典詞條:猵狙 盲核:C06 複核	
+char	瓟	ㄅㄛˊ	reject	yes	重編本 辭典詞條:瓟瓜 盲核:C06 複核	
+char	甲	ㄐㄧㄚˋ	reject	yes	重編本 辭典詞條:甲魚 盲核:C06 複核	
+char	痆	ㄋㄧㄝˋ	reject	yes	重編本 辭典詞條:疤痆 盲核:C06 複核	
+char	眙	ㄧˊ	reject	yes	重編本 辭典詞條:盱眙 盲核:C06 複核	
+char	矼	ㄐㄧㄤ	reject	yes	重編本 辭典詞條:矼牙 盲核:C06 複核	
+char	砠	ㄐㄩ	reject	yes	重編本 辭典詞條:山砠 盲核:C06 複核	
+char	禬	ㄍㄨㄟˋ	reject	yes	重編本 辭典詞條:禬禳 盲核:C07 複核	
+char	穰	ㄖㄤˇ	reject	yes	重編本 辭典詞條:人稠物穰 盲核:C07 複核	
+char	箄	ㄅㄟ	reject	yes	重編本 辭典詞條:甑箄 盲核:C07 複核	
+char	簪	ㄗㄣ	reject	yes	重編本 辭典詞條:刈蓍遺簪 盲核:C07 複核	
+char	簳	ㄍㄢˇ	reject	yes	重編本 辭典詞條:簳麵杖 盲核:C07 複核	
+char	糈	ㄒㄩˇ	reject	yes	重編本 辭典詞條:厚糈 盲核:C07 複核	
+char	索	ㄙㄨㄛˊ	reject	yes	重編本 辭典詞條:索性 盲核:C07 複核	
+char	繻	ㄖㄨˊ	reject	yes	重編本 辭典詞條:終軍棄繻 盲核:C07 複核	
+char	胜	ㄕㄥ	primary	yes	重編本 辭典詞條:胜鍵 盲核:C07 複核	
+char	腡	ㄌㄨㄛˊ	primary	yes	重編本 辭典詞條:腡肌 盲核:C08 複核	
+char	腼	ㄇㄧㄢˇ	secondary	yes	重編本 辭典詞條:腼腆 盲核:C08 複核	
+char	膻	ㄕㄢ	primary	yes	重編本 辭典詞條:附膻逐穢 盲核:C08 複核	
+char	臷	ㄓˋ	reject	yes	重編本 辭典詞條:臷國 盲核:C08 複核	
+char	舡	ㄒㄧㄤ	reject	yes	重編本 辭典詞條:腳踏兩來舡 盲核:C08 複核	
+char	芴	ㄏㄨ	reject	yes	重編本 辭典詞條:芴漠 盲核:C08 複核	
+char	苴	ㄐㄩˇ	reject	yes	重編本 辭典詞條:芭苴 盲核:C08 複核	
+char	茆	ㄇㄠˊ	reject	yes	重編本 辭典詞條:茆店 盲核:C08 複核	
+char	萯	ㄅㄟˋ	reject	yes	重編本 辭典詞條:萯陽 盲核:C08 複核	
+char	蔂	ㄌㄟˊ	reject	yes	重編本 辭典詞條:蔂梩 盲核:C08 複核	
+char	蔽	ㄈㄨˊ	reject	yes	重編本 辭典詞條:蔽席 盲核:C08 複核	
+char	蚌	ㄅㄥˋ	reject	yes	重編本 辭典詞條:蛤蚌 盲核:C08 複核	
+char	蚺	ㄊㄧㄢˋ	reject	yes	重編本 辭典詞條:蚺䗊 盲核:C08 複核	
+char	蟺	ㄔㄢˊ	reject	yes	重編本 辭典詞條:蟺蜎 盲核:C08 複核	
+char	言	ㄧㄣˊ	reject	yes	重編本 辭典詞條:言言 盲核:C09 複核	
+char	豁	ㄏㄜˋ	reject	yes	重編本 辭典詞條:豁亮 盲核:C09 複核	
+char	趄	ㄑㄧㄝˋ	reject	yes	重編本 辭典詞條:磨趄子 盲核:C09 複核	
+char	避	ㄅㄟˋ	reject	yes	重編本 辭典詞條:離鄉避井 盲核:C09 複核	
+char	閬	ㄌㄤˋ	reject	yes	重編本 辭典詞條:瑤池閬苑 盲核:C10 複核	
+char	阤	ㄓˋ	reject	yes	重編本 辭典詞條:崩阤 盲核:C10 複核	
+char	陰	ㄧㄣˋ	reject	yes	重編本 辭典詞條:庇陰 盲核:C10 複核	
+char	零	ㄌㄧㄢˊ	reject	yes	重編本 辭典詞條:先零 盲核:C10 複核	
+char	靸	ㄊㄚ	reject	yes	重編本 辭典詞條:靸拉 盲核:C10 複核	
+char	鞔	ㄇㄢˊ	reject	yes	重編本 辭典詞條:鞔鼓 盲核:C10 複核	
+char	韝	ㄍㄡ	reject	yes	重編本 辭典詞條:韝上鷹 盲核:C10 複核	
+char	韣	ㄉㄨˊ	reject	yes	重編本 辭典詞條:弓韣 盲核:C10 複核	
+char	音	ㄧㄣˋ	reject	yes	重編本 辭典詞條:鹿死不擇音 盲核:C10 複核	
+char	颩	ㄉㄧㄡ	reject	yes	重編本 辭典詞條:抹抹颩颩 盲核:C10 複核	
+char	餦	ㄓㄤ	reject	yes	重編本 辭典詞條:餦餭 盲核:C10 複核	
+char	饆	ㄅㄧˋ	reject	yes	重編本 辭典詞條:饆饠 盲核:C10 複核	
+char	饠	ㄌㄨㄛˊ	reject	yes	重編本 辭典詞條:饆饠 盲核:C10 複核	
+char	骯	ㄎㄤˇ	reject	yes	重編本 辭典詞條:骯髒 盲核:C10 複核	
+char	髒	ㄗㄤˇ	reject	yes	重編本 辭典詞條:骯髒 盲核:C10 複核	
+char	髲	ㄅㄧˋ	reject	yes	重編本 辭典詞條:頭髲 盲核:C11 複核	
+char	鰵	ㄇㄧㄣˇ	reject	yes	重編本 辭典詞條:鰵魚肝油 盲核:C11 複核	
+char	鶂	ㄧˋ	reject	yes	重編本 辭典詞條:鶂鶂 盲核:C11 複核	
+char	鶿	ㄘˊ	primary	yes	重編本 辭典詞條:鸕鶿 盲核:C11 複核	
+char	麥	ㄇㄛˋ	reject	yes	重編本 辭典詞條:破麥破梨 盲核:C11 複核	
+char	齞	ㄧㄢˇ	reject	yes	重編本 辭典詞條:齞脣 盲核:C11 複核	
+char	齰	ㄗㄜˊ	reject	yes	重編本 辭典詞條:齰舌 盲核:C11 複核	
+char	𨉣	ㄏㄚ	reject	yes	重編本 辭典詞條:𨉣腰 盲核:C11 複核	
+char	婢	ㄅㄟˋ	reject	yes	重編本 基底用例 盲核:C03 複核	
+char	思	ㄙˋ	reject	yes	重編本 基底用例 盲核:C01 複核	
+char	懾	ㄕㄜˋ	reject	yes	重編本 基底用例 盲核:C04 複核	
+char	柁	ㄉㄨㄛˋ	reject	yes	重編本 基底用例 盲核:C05 複核	
+char	柏	ㄅㄞˇ	reject	yes	重編本 基底用例 盲核:C05 複核	
+char	械	ㄐㄧㄝˋ	reject	yes	重編本 基底用例 盲核:C05 複核	
+char	毹	ㄕㄨ	reject	yes	重編本 基底用例 疊加層用例 盲核:C05 複核	
+char	畿	ㄑㄧˊ	reject	yes	重編本 基底用例 盲核:C06 複核	
+char	禧	ㄒㄧˇ	reject	yes	重編本 基底用例 盲核:C07 複核	
+char	蝙	ㄅㄧㄢˇ	reject	yes	重編本 基底用例 盲核:C08 複核	
+char	逅	ㄍㄡˋ	reject	yes	重編本 基底用例 盲核:C09 複核	
+char	錒	ㄚ	primary	yes	重編本 疊加層用例 盲核:C10 複核	
+char	鑭	ㄌㄢˊ	primary	yes	重編本 疊加層用例 盲核:C10 複核	
+char	陳	ㄓㄣˋ	reject	yes	重編本 基底用例 盲核:C10 複核	
+char	頜	ㄍㄜˊ	reject	yes	重編本 基底用例 盲核:C10 複核	
+char	㵞	ㄔㄡˊ	reject	yes	重編本 盲核:C02 複核	
+char	㸌	ㄏㄨㄛˋ	reject	yes	重編本 盲核:C02 複核	
+char	䀢	ㄕㄨㄣˋ	reject	yes	重編本 盲核:C02 複核	
+char	䆿	ㄧˋ	reject	yes	重編本 盲核:C02 複核	
+char	䍡	ㄌㄨˋ	reject	yes	重編本 盲核:C02 複核	
+char	䏿	ㄑㄧˇ	reject	yes	重編本 盲核:C02 複核	
+char	䨲	ㄋㄡˊ	reject	yes	重編本 盲核:C02 複核	
+char	䫏	ㄑㄧ	reject	yes	重編本 盲核:C02 複核	
+char	三	ㄙㄚ	reject	yes	重編本 盲核:C02 複核	
+char	不	ㄈㄡ	reject	yes	重編本 盲核:C01 複核	
+char	不	ㄈㄨ	reject	yes	重編本 盲核:C01 複核	
+char	並	ㄅㄤˋ	reject	yes	重編本 盲核:C02 複核	
+char	丮	ㄐㄧˊ	reject	yes	重編本 盲核:C02 複核	
+char	丳	ㄔㄢˋ	reject	yes	重編本 盲核:C02 複核	
+char	乎	ㄏㄨˊ	reject	yes	重編本 盲核:C02 複核	
+char	乞	ㄑㄧˋ	reject	yes	重編本 盲核:C02 複核	
+char	亞	ㄧㄚ	reject	yes	重編本 盲核:C02 複核	
+char	亠	ㄊㄡˊ	secondary	yes	重編本 盲核:C02 複核	
+char	亨	ㄏㄥˊ	reject	yes	重編本 盲核:C01 複核	
+char	京	ㄩㄢˊ	reject	yes	重編本 盲核:C02 複核	
+char	亹	ㄇㄣˊ	reject	yes	重編本 盲核:C02 複核	
+char	仆	ㄈㄨˋ	reject	yes	重編本 盲核:C02 複核	
+char	份	ㄅㄧㄣ	reject	yes	重編本 盲核:C02 複核	
+char	休	ㄒㄩˇ	reject	yes	重編本 盲核:C02 複核	
+char	优	ㄧㄡ	reject	yes	重編本 盲核:C02 複核	
+char	估	ㄍㄨˇ	reject	yes	重編本 盲核:C02 複核	
+char	佗	ㄊㄚ	reject	yes	重編本 盲核:C02 複核	
+char	佗	ㄊㄨㄛ	reject	yes	重編本 盲核:C02 複核	
+char	佚	ㄉㄧㄝˊ	reject	yes	重編本 盲核:C02 複核	
+char	佰	ㄅㄛˊ	reject	yes	重編本 盲核:C02 複核	
+char	侞	ㄖㄨˊ	reject	yes	重編本 盲核:C02 複核	
+char	侻	ㄊㄨㄟˋ	reject	yes	重編本 盲核:C02 複核	
+char	俍	ㄌㄧㄤˊ	reject	yes	重編本 盲核:C02 複核	
+char	俺	ㄧㄢˋ	reject	yes	重編本 盲核:C02 複核	
+char	倞	ㄌㄧㄤˋ	reject	yes	重編本 盲核:C02 複核	
+char	倭	ㄨㄛˇ	reject	yes	重編本 盲核:C01 複核	
+char	值	ㄓˋ	reject	yes	重編本 盲核:C02 複核	
+char	偝	ㄅㄟˋ	reject	yes	重編本 盲核:C02 複核	
+char	偲	ㄙㄞ	reject	yes	重編本 盲核:C02 複核	
+char	傌	ㄇㄚˇ	reject	yes	重編本 盲核:C02 複核	
+char	傒	ㄒㄧˋ	reject	yes	重編本 盲核:C02 複核	
+char	傖	ㄔㄥˊ	reject	yes	重編本 盲核:C02 複核	
+char	僄	ㄆㄧㄠˋ	reject	yes	重編本 盲核:C02 複核	
+char	僓	ㄊㄨㄟˇ	reject	yes	重編本 盲核:C02 複核	
+char	僻	ㄅㄟˋ	reject	yes	重編本 盲核:C02 複核	
+char	僿	ㄕˋ	reject	yes	重編本 盲核:C02 複核	
+char	儉	ㄐㄧㄢˋ	reject	yes	重編本 盲核:C02 複核	
+char	儥	ㄩˋ	reject	yes	重編本 盲核:C02 複核	
+char	入	ㄖˋ	reject	yes	重編本 盲核:C02 複核	
+char	入	ㄖㄨˇ	reject	yes	重編本 盲核:C02 複核	
+char	其	ㄐㄧˋ	reject	yes	重編本 盲核:C02 複核	
+char	冫	ㄅㄧㄥ	secondary	yes	重編本 盲核:C02 複核	
+char	凔	ㄔㄨㄤˋ	reject	yes	重編本 盲核:C02 複核	
+char	凸	ㄉㄧㄝˊ	reject	yes	重編本 盲核:C01 複核	
+char	凹	ㄧㄠ	reject	yes	重編本 盲核:C02 複核	
+char	凹	ㄨㄚˋ	reject	yes	重編本 盲核:C02 複核	
+char	刉	ㄐㄧ	reject	yes	重編本 盲核:C02 複核	
+char	剝	ㄅㄠ	reject	yes	重編本 盲核:C02 複核	
+char	劁	ㄑㄧㄠˋ	reject	yes	重編本 盲核:C02 複核	
+char	劇	ㄐㄧˊ	reject	yes	重編本 盲核:C02 複核	
+char	劊	ㄍㄨㄟˋ	reject	yes	重編本 盲核:C02 複核	
+char	勷	ㄒㄧㄤ	reject	yes	重編本 盲核:C02 複核	
+char	勹	ㄅㄠ	secondary	yes	重編本 盲核:C02 複核	
+char	北	ㄅㄟˋ	reject	yes	重編本 盲核:C01 複核	
+char	區	ㄍㄡ	reject	yes	重編本 盲核:C02 複核	
+char	卓	ㄓㄨㄛ	reject	yes	重編本 盲核:C02 複核	
+char	厖	ㄇㄤˊ	reject	yes	重編本 盲核:C02 複核	
+char	原	ㄩㄢˋ	reject	yes	重編本 盲核:C02 複核	
+char	厲	ㄌㄞˋ	reject	yes	重編本 盲核:C02 複核	
+char	厹	ㄖㄡˊ	reject	yes	重編本 盲核:C02 複核	
+char	叢	ㄘㄨㄥ	reject	yes	重編本 盲核:C02 複核	
+char	台	ㄊㄞ	reject	yes	重編本 閘門:TW 盲核:C02 複核	
+char	吡	ㄆㄧˇ	reject	yes	重編本 盲核:C02 複核	
+char	含	ㄏㄢˋ	reject	yes	重編本 盲核:C02 複核	
+char	呔	ㄊㄞ˙	reject	yes	重編本 盲核:C02 複核	
+char	呺	ㄏㄠˊ	reject	yes	重編本 盲核:C02 複核	
+char	咇	ㄅㄧˇ	reject	yes	重編本 盲核:C01 複核	
+char	哺	ㄅㄨˋ	reject	yes	重編本 盲核:C02 複核	
+char	哺	ㄆㄨˇ	reject	yes	重編本 盲核:C02 複核	
+char	唇	ㄓㄣ	reject	yes	重編本 盲核:C02 複核	
+char	唈	ㄜˋ	reject	yes	重編本 盲核:C02 複核	
+char	唗	ㄉㄡ	reject	yes	重編本 盲核:C02 複核	
+char	唦	ㄕㄚ	reject	yes	重編本 盲核:C02 複核	
+char	唶	ㄐㄧˊ	reject	yes	重編本 盲核:C01 複核	
+char	啃	ㄎㄣˋ	reject	yes	重編本 盲核:C02 複核	
+char	啊	ㄛ	reject	yes	重編本 盲核:C02 複核	
+char	啢	ㄌㄧㄤˇ	reject	yes	重編本 盲核:C02 複核	
+char	啪	ㄆㄧㄚ	reject	yes	重編本 盲核:C02 複核	
+char	啻	ㄊㄧˋ	reject	yes	重編本 盲核:C02 複核	
+char	喌	ㄓㄨˋ	reject	yes	重編本 盲核:C02 複核	
+char	喒	ㄗㄚˊ	reject	yes	重編本 盲核:C02 複核	
+char	喔	ㄨ	reject	yes	重編本 盲核:C01 複核	
+char	喦	ㄋㄧㄝˋ	reject	yes	重編本 盲核:C02 複核	
+char	喦	ㄐㄧˊ	reject	yes	重編本 盲核:C02 複核	
+char	嗋	ㄒㄧㄝˊ	reject	yes	重編本 盲核:C02 複核	
+char	嗌	ㄞˋ	reject	yes	重編本 盲核:C02 複核	
+char	嗛	ㄒㄧㄢˊ	reject	yes	重編本 盲核:C02 複核	
+char	嘁	ㄗㄚˊ	reject	yes	重編本 盲核:C02 複核	
+char	嘍	ㄌㄡ˙	reject	yes	重編本 盲核:C02 複核	
+char	嘏	ㄐㄧㄚˇ	reject	yes	重編本 盲核:C03 複核	
+char	噀	ㄙㄨㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	噠	ㄉㄚ	reject	yes	重編本 盲核:C03 複核	
+char	噣	ㄓㄨㄛˊ	reject	yes	重編本 盲核:C03 複核	
+char	噦	ㄏㄨㄟˋ	reject	yes	重編本 盲核:C03 複核	
+char	噯	ㄞˇ	reject	yes	重編本 盲核:C03 複核	
+char	噴	ㄈㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	嚗	ㄅㄛ	reject	yes	重編本 盲核:C03 複核	
+char	嚜	ㄇㄜ˙	reject	yes	重編本 盲核:C03 複核	
+char	嚵	ㄔㄢˋ	reject	yes	重編本 盲核:C03 複核	
+char	囝	ㄩㄝˋ	reject	yes	重編本 盲核:C03 複核	
+char	圂	ㄏㄨㄢˋ	reject	yes	重編本 盲核:C03 複核	
+char	圩	ㄨㄟˊ	reject	yes	重編本 盲核:C03 複核	
+char	圳	ㄔㄡˊ	reject	yes	重編本 盲核:C03 複核	
+char	圻	ㄧㄣˊ	reject	yes	重編本 盲核:C03 複核	
+char	均	ㄩㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	坳	ㄠˋ	reject	yes	重編本 盲核:C03 複核	
+char	垌	ㄊㄨㄥˊ	reject	yes	重編本 盲核:C03 複核	
+char	垺	ㄈㄨˊ	reject	yes	重編本 盲核:C03 複核	
+char	埶	ㄕˋ	reject	yes	重編本 盲核:C03 複核	
+char	堇	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	堋	ㄅㄥˋ	reject	yes	重編本 盲核:C03 複核	
+char	堐	ㄞˊ	reject	yes	重編本 盲核:C03 複核	
+char	堡	ㄆㄨˋ	reject	yes	重編本 盲核:C03 複核	
+char	堤	ㄉㄧ	reject	yes	重編本 閘門:TW 盲核:C03 複核	
+char	堥	ㄇㄡˊ	reject	yes	重編本 盲核:C03 複核	
+char	塈	ㄒㄧˋ	reject	yes	重編本 盲核:C03 複核	
+char	塞	ㄙㄟ	reject	yes	重編本 盲核:C03 複核	
+char	塺	ㄇㄛˋ	reject	yes	重編本 盲核:C03 複核	
+char	墆	ㄉㄧㄝˊ	reject	yes	重編本 盲核:C03 複核	
+char	墉	ㄩㄥˊ	reject	yes	重編本 盲核:C03 複核	
+char	墐	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	墳	ㄈㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	壴	ㄓㄨˋ	reject	yes	重編本 盲核:C03 複核	
+char	妊	ㄖㄣˊ	reject	yes	重編本 盲核:C03 複核	
+char	妎	ㄒㄧˋ	reject	yes	重編本 盲核:C03 複核	
+char	妯	ㄓㄨˊ	reject	yes	重編本 盲核:C03 複核	
+char	始	ㄕˋ	reject	yes	重編本 盲核:C03 複核	
+char	婀	ㄜˇ	reject	yes	重編本 盲核:C03 複核	
+char	婼	ㄖㄨㄛˋ	reject	yes	重編本 盲核:C03 複核	
+char	媔	ㄇㄧㄢˇ	reject	yes	重編本 盲核:C03 複核	
+char	媮	ㄩˊ	reject	yes	重編本 盲核:C03 複核	
+char	嬬	ㄖㄨˊ	reject	yes	重編本 盲核:C03 複核	
+char	孫	ㄙㄨㄣˋ	reject	yes	重編本 盲核:C01 複核	
+char	守	ㄕㄡˋ	reject	yes	重編本 盲核:C03 複核	
+char	害	ㄏㄜˊ	reject	yes	重編本 盲核:C03 複核	
+char	尬	ㄐㄧㄝˋ	reject	yes	重編本 盲核:C03 複核	
+char	尰	ㄓㄨㄥˇ	reject	yes	重編本 盲核:C03 複核	
+char	尰	ㄔㄨㄥˋ	reject	yes	重編本 盲核:C03 複核	
+char	尷	ㄐㄧㄢ	reject	yes	重編本 盲核:C03 複核	
+char	岔	ㄔㄚˊ	reject	yes	重編本 盲核:C03 複核	
+char	岝	ㄗㄜˊ	reject	yes	重編本 盲核:C03 複核	
+char	岡	ㄍㄤˇ	reject	yes	重編本 盲核:C03 複核	
+char	峱	ㄋㄠˊ	reject	yes	重編本 盲核:C03 複核	
+char	崢	ㄔㄥˊ	reject	yes	重編本 盲核:C03 複核	
+char	嶄	ㄔㄢˊ	reject	yes	重編本 盲核:C03 複核	
+char	嶡	ㄐㄩㄝˊ	reject	yes	重編本 盲核:C03 複核	
+char	嶸	ㄏㄨㄥˊ	reject	yes	重編本 盲核:C03 複核	
+char	巽	ㄙㄨㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	帣	ㄐㄩㄢˇ	reject	yes	重編本 盲核:C03 複核	
+char	帴	ㄐㄧㄢˇ	reject	yes	重編本 盲核:C03 複核	
+char	帴	ㄘㄢˊ	reject	yes	重編本 盲核:C03 複核	
+char	幅	ㄅㄧ	reject	yes	重編本 盲核:C03 複核	
+char	幕	ㄇㄛˋ	reject	yes	重編本 盲核:C03 複核	
+char	幢	ㄓㄨㄤˋ	reject	yes	重編本 盲核:C03 複核	
+char	幨	ㄔㄢ	reject	yes	重編本 盲核:C03 複核	
+char	幺	ㄠ	reject	yes	重編本 盲核:C03 複核	
+char	庋	ㄍㄨㄟˇ	reject	yes	重編本 盲核:C03 複核	
+char	庬	ㄇㄤˊ	reject	yes	重編本 盲核:C03 複核	
+char	庬	ㄇㄥˇ	reject	yes	重編本 盲核:C03 複核	
+char	廁	ㄙˋ	reject	yes	重編本 盲核:C03 複核	
+char	廑	ㄑㄧㄣˊ	reject	yes	重編本 盲核:C01 複核	
+char	廜	ㄊㄨ	reject	yes	重編本 盲核:C03 複核	
+char	廨	ㄐㄧㄝˋ	reject	yes	重編本 盲核:C03 複核	
+char	弅	ㄈㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	彯	ㄆㄧㄠ	reject	yes	重編本 盲核:C03 複核	
+char	得	ㄉㄞˇ	reject	yes	重編本 盲核:C03 複核	
+char	徛	ㄐㄧˋ	reject	yes	重編本 盲核:C03 複核	
+char	御	ㄧㄚˋ	reject	yes	重編本 閘門:TW 盲核:C03 複核	
+char	徬	ㄅㄤˋ	reject	yes	重編本 盲核:C03 複核	
+char	忕	ㄕˋ	reject	yes	重編本 盲核:C03 複核	
+char	怬	ㄙˋ	reject	yes	重編本 盲核:C03 複核	
+char	恁	ㄋㄧㄣˊ	reject	yes	重編本 盲核:C03 複核	
+char	恣	ㄗ	reject	yes	重編本 盲核:C01 複核	
+char	悇	ㄊㄨˊ	reject	yes	重編本 盲核:C03 複核	
+char	悗	ㄇㄣˇ	reject	yes	重編本 盲核:C03 複核	
+char	惏	ㄌㄢˊ	reject	yes	重編本 盲核:C03 複核	
+char	惛	ㄇㄣˋ	reject	yes	重編本 盲核:C03 複核	
+char	惢	ㄙㄨㄛˇ	reject	yes	重編本 盲核:C03 複核	
+char	惺	ㄒㄧㄥˇ	reject	yes	重編本 盲核:C03 複核	
+char	愀	ㄐㄧㄡˇ	reject	yes	重編本 盲核:C03 複核	
+char	愖	ㄉㄢ	reject	yes	重編本 盲核:C03 複核	
+char	感	ㄏㄢˋ	reject	yes	重編本 盲核:C03 複核	
+char	愾	ㄒㄧˋ	reject	yes	重編本 盲核:C03 複核	
+char	慅	ㄘㄠˇ	reject	yes	重編本 盲核:C03 複核	
+char	慥	ㄘㄠˋ	reject	yes	重編本 盲核:C03 複核	
+char	慬	ㄑㄧㄣˊ	reject	yes	重編本 盲核:C03 複核	
+char	慵	ㄩㄥˊ	reject	yes	重編本 盲核:C03 複核	
+char	慺	ㄌㄩˇ	reject	yes	重編本 盲核:C03 複核	
+char	憍	ㄑㄧㄠˊ	reject	yes	重編本 盲核:C04 複核	
+char	憪	ㄒㄧㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	憱	ㄘㄨˋ	reject	yes	重編本 盲核:C04 複核	
+char	懅	ㄐㄩˋ	reject	yes	重編本 盲核:C04 複核	
+char	懋	ㄇㄡˋ	reject	yes	重編本 盲核:C04 複核	
+char	懫	ㄓˋ	reject	yes	重編本 盲核:C04 複核	
+char	懭	ㄎㄨㄤˇ	reject	yes	重編本 盲核:C04 複核	
+char	我	ㄜˇ	reject	yes	重編本 盲核:C04 複核	
+char	戚	ㄘㄨˋ	reject	yes	重編本 閘門:TW 盲核:C04 複核	
+char	戭	ㄧㄣˇ	reject	yes	重編本 盲核:C04 複核	
+char	扔	ㄖㄥˊ	reject	yes	重編本 盲核:C04 複核	
+char	扔	ㄖㄥˋ	reject	yes	重編本 盲核:C04 複核	
+char	把	ㄅㄞˇ	reject	yes	重編本 盲核:C04 複核	
+char	抌	ㄉㄢˇ	reject	yes	重編本 盲核:C04 複核	
+char	抓	ㄓㄠ	reject	yes	重編本 盲核:C04 複核	
+char	披	ㄆㄟ	reject	yes	重編本 盲核:C04 複核	
+char	抴	ㄧㄝˋ	reject	yes	重編本 盲核:C04 複核	
+char	抻	ㄔㄣ	reject	yes	重編本 盲核:C04 複核	
+char	拍	ㄆㄚ	reject	yes	重編本 盲核:C04 複核	
+char	拍	ㄆㄛˋ	reject	yes	重編本 盲核:C04 複核	
+char	招	ㄑㄧㄠˊ	reject	yes	重編本 盲核:C04 複核	
+char	挖	ㄨㄚˊ	reject	yes	重編本 盲核:C04 複核	
+char	挨	ㄞˊ	reject	yes	重編本 閘門:TW 盲核:C04 複核	
+char	挼	ㄏㄨㄟ	reject	yes	重編本 盲核:C04 複核	
+char	捔	ㄓㄨㄛˊ	reject	yes	重編本 盲核:C04 複核	
+char	捕	ㄅㄨˋ	reject	yes	重編本 盲核:C04 複核	
+char	捩	ㄌㄧˋ	reject	yes	重編本 盲核:C04 複核	
+char	捭	ㄅㄛˋ	reject	yes	重編本 盲核:C04 複核	
+char	捽	ㄗㄨㄛˊ	reject	yes	重編本 盲核:C04 複核	
+char	掞	ㄧㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	揄	ㄧㄡˊ	reject	yes	重編本 盲核:C04 複核	
+char	揆	ㄎㄨㄟˇ	reject	yes	重編本 盲核:C04 複核	
+char	揊	ㄅㄧˋ	reject	yes	重編本 盲核:C04 複核	
+char	揱	ㄒㄧㄠ	reject	yes	重編本 盲核:C04 複核	
+char	揳	ㄒㄧㄝ	reject	yes	重編本 盲核:C04 複核	
+char	揵	ㄐㄧㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	搨	ㄊㄚ	reject	yes	重編本 盲核:C04 複核	
+char	搫	ㄆㄛˊ	reject	yes	重編本 盲核:C04 複核	
+char	搷	ㄊㄧㄢˊ	reject	yes	重編本 盲核:C04 複核	
+char	摋	ㄙㄚˋ	reject	yes	重編本 盲核:C04 複核	
+char	摎	ㄐㄧㄡ	reject	yes	重編本 盲核:C04 複核	
+char	摸	ㄇㄠ	reject	yes	重編本 盲核:C04 複核	
+char	摻	ㄕㄢˇ	reject	yes	重編本 盲核:C04 複核	
+char	撖	ㄍㄢˇ	reject	yes	重編本 盲核:C04 複核	
+char	撜	ㄔㄥˊ	reject	yes	重編本 盲核:C04 複核	
+char	撢	ㄊㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	撮	ㄗㄨㄛˇ	reject	yes	重編本 盲核:C04 複核	
+char	撮	ㄗㄨㄛˊ	reject	yes	重編本 盲核:C04 複核	
+char	攕	ㄒㄧㄢ	reject	yes	重編本 盲核:C04 複核	
+char	攝	ㄋㄧㄝˋ	reject	yes	重編本 盲核:C04 複核	
+char	攣	ㄌㄧㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	攭	ㄌㄨㄛˇ	reject	yes	重編本 盲核:C04 複核	
+char	敦	ㄉㄨㄟ	reject	yes	重編本 盲核:C04 複核	
+char	敦	ㄉㄨㄣˋ	reject	yes	重編本 盲核:C04 複核	
+char	敺	ㄡ	reject	yes	重編本 盲核:C04 複核	
+char	斄	ㄌㄧˊ	reject	yes	重編本 盲核:C04 複核	
+char	斐	ㄈㄟ	reject	yes	重編本 盲核:C04 複核	
+char	斡	ㄍㄨㄢˇ	reject	yes	重編本 盲核:C04 複核	
+char	旝	ㄎㄨㄞˋ	reject	yes	重編本 盲核:C04 複核	
+char	昔	ㄘㄨㄛˋ	reject	yes	重編本 盲核:C04 複核	
+char	昫	ㄒㄩˇ	reject	yes	重編本 盲核:C04 複核	
+char	晻	ㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	晻	ㄧㄢˇ	reject	yes	重編本 盲核:C04 複核	
+char	暈	ㄧㄣˋ	reject	yes	重編本 盲核:C04 複核	
+char	暋	ㄇㄧㄣˇ	reject	yes	重編本 盲核:C04 複核	
+char	暍	ㄧㄝˋ	reject	yes	重編本 盲核:C04 複核	
+char	曼	ㄨㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	朓	ㄊㄧㄠˇ	reject	yes	重編本 盲核:C04 複核	
+char	期	ㄑㄧ	reject	yes	重編本 盲核:C04 複核	
+char	朱	ㄕㄨˊ	reject	yes	重編本 閘門:TW 盲核:C04 複核	
+char	机	ㄐㄧˇ	reject	yes	重編本 盲核:C04 複核	
+char	朾	ㄊㄧㄥ	reject	yes	重編本 盲核:C04 複核	
+char	杬	ㄨㄢˋ	reject	yes	重編本 盲核:C04 複核	
+char	杻	ㄋㄧㄡˇ	reject	yes	重編本 盲核:C05 複核	
+char	柑	ㄑㄧㄢˊ	reject	yes	重編本 盲核:C05 複核	
+char	柞	ㄗㄜˊ	reject	yes	重編本 盲核:C05 複核	
+char	柣	ㄉㄧㄝˊ	reject	yes	重編本 盲核:C05 複核	
+char	柵	ㄕㄢˋ	reject	yes	重編本 盲核:C05 複核	
+char	柷	ㄔㄨˋ	reject	yes	重編本 盲核:C05 複核	
+char	栟	ㄆㄧㄥˊ	reject	yes	重編本 盲核:C05 複核	
+char	栻	ㄕˋ	reject	yes	重編本 盲核:C05 複核	
+char	桁	ㄏㄤˋ	reject	yes	重編本 盲核:C05 複核	
+char	桯	ㄧㄥˊ	reject	yes	重編本 盲核:C05 複核	
+char	梜	ㄐㄧㄝˊ	reject	yes	重編本 盲核:C05 複核	
+char	梣	ㄔㄣˊ	reject	yes	重編本 盲核:C05 複核	
+char	梲	ㄊㄨㄛ	reject	yes	重編本 盲核:C05 複核	
+char	棓	ㄅㄤˋ	reject	yes	重編本 盲核:C05 複核	
+char	棣	ㄊㄧˋ	reject	yes	重編本 盲核:C05 複核	
+char	椅	ㄧ	reject	yes	重編本 盲核:C05 複核	
+char	椑	ㄆㄧˊ	reject	yes	重編本 盲核:C05 複核	
+char	楄	ㄆㄧㄢˊ	reject	yes	重編本 盲核:C05 複核	
+char	楗	ㄐㄩㄢˋ	reject	yes	重編本 盲核:C05 複核	
+char	楙	ㄇㄡˋ	reject	yes	重編本 盲核:C05 複核	
+char	楬	ㄑㄧㄚˋ	reject	yes	重編本 盲核:C05 複核	
+char	業	ㄋㄧㄝˋ	reject	yes	重編本 盲核:C05 複核	
+char	榑	ㄈㄨˊ	reject	yes	重編本 盲核:C05 複核	
+char	標	ㄆㄧㄠˇ	reject	yes	重編本 盲核:C05 複核	
+char	樠	ㄇㄢˊ	reject	yes	重編本 盲核:C05 複核	
+char	樣	ㄒㄧㄤˋ	reject	yes	重編本 盲核:C05 複核	
+char	樨	ㄒㄩ	reject	yes	重編本 盲核:C05 複核	
+char	樿	ㄕㄢˋ	reject	yes	重編本 盲核:C05 複核	
+char	橦	ㄔㄨㄥ	reject	yes	重編本 盲核:C05 複核	
+char	檜	ㄍㄨㄟˋ	reject	yes	重編本 盲核:C05 複核	
+char	檳	ㄅㄧㄥ	reject	yes	重編本 盲核:C05 複核	
+char	檽	ㄋㄡˋ	reject	yes	重編本 盲核:C05 複核	
+char	欙	ㄌㄟˇ	reject	yes	重編本 盲核:C05 複核	
+char	欭	ㄧㄣ	reject	yes	重編本 盲核:C05 複核	
+char	欶	ㄙㄡˋ	reject	yes	重編本 盲核:C05 複核	
+char	欻	ㄒㄩˋ	reject	yes	重編本 盲核:C05 複核	
+char	歋	ㄧㄝˊ	reject	yes	重編本 盲核:C05 複核	
+char	歐	ㄡˇ	reject	yes	重編本 盲核:C05 複核	
+char	歕	ㄆㄣˋ	reject	yes	重編本 盲核:C05 複核	
+char	歹	ㄜˋ	reject	yes	重編本 盲核:C05 複核	
+char	殈	ㄒㄩˋ	reject	yes	重編本 盲核:C05 複核	
+char	殟	ㄨㄚˋ	reject	yes	重編本 盲核:C05 複核	
+char	殣	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C05 複核	
+char	殹	ㄧ	reject	yes	重編本 盲核:C05 複核	
+char	毄	ㄐㄧˊ	reject	yes	重編本 盲核:C05 複核	
+char	毹	ㄩˊ	reject	yes	重編本 盲核:C05 複核	
+char	氎	ㄉㄧㄝˊ	reject	yes	重編本 盲核:C05 複核	
+char	氾	ㄈㄢˊ	reject	yes	重編本 盲核:C05 複核	
+char	汃	ㄆㄚˋ	reject	yes	重編本 盲核:C05 複核	
+char	汒	ㄇㄤˊ	reject	yes	重編本 盲核:C05 複核	
+char	汙	ㄨˋ	reject	yes	重編本 盲核:C05 複核	
+char	汙	ㄩ	reject	yes	重編本 盲核:C05 複核	
+char	沃	ㄨˋ	reject	yes	重編本 盲核:C05 複核	
+char	沆	ㄏㄤˊ	reject	yes	重編本 盲核:C05 複核	
+char	治	ㄔˊ	reject	yes	重編本 盲核:C05 複核	
+char	法	ㄈㄚ	reject	yes	重編本 盲核:C05 複核	
+char	泭	ㄈㄨˊ	reject	yes	重編本 盲核:C05 複核	
+char	洒	ㄘㄨㄟˇ	reject	yes	重編本 盲核:C05 複核	
+char	洙	ㄕㄨ	reject	yes	重編本 盲核:C05 複核	
+char	洼	ㄍㄨㄟ	reject	yes	重編本 盲核:C05 複核	
+char	浬	ㄌㄧˊ	reject	yes	重編本 盲核:C05 複核	
+char	浮	ㄈㄡˊ	reject	yes	重編本 盲核:C05 複核	
+char	涒	ㄩㄣ	reject	yes	重編本 盲核:C05 複核	
+char	涷	ㄉㄨㄥˋ	reject	yes	重編本 盲核:C05 複核	
+char	淠	ㄆㄟˋ	reject	yes	重編本 盲核:C05 複核	
+char	淢	ㄒㄩˋ	reject	yes	重編本 盲核:C05 複核	
+char	淰	ㄕㄣˇ	reject	yes	重編本 盲核:C05 複核	
+char	渃	ㄖㄨㄛˋ	reject	yes	重編本 盲核:C05 複核	
+char	湀	ㄍㄨㄟˇ	reject	yes	重編本 盲核:C05 複核	
+char	湛	ㄉㄢ	reject	yes	重編本 盲核:C05 複核	
+char	湨	ㄐㄩˊ	reject	yes	重編本 盲核:C05 複核	
+char	湩	ㄉㄨㄥˋ	reject	yes	重編本 盲核:C05 複核	
+char	溦	ㄨㄟ	reject	yes	重編本 盲核:C05 複核	
+char	滺	ㄧㄡ	reject	yes	重編本 盲核:C05 複核	
+char	漅	ㄔㄠˊ	reject	yes	重編本 盲核:C05 複核	
+char	漕	ㄗㄠˋ	reject	yes	重編本 盲核:C05 複核	
+char	潀	ㄓㄨㄥ	reject	yes	重編本 盲核:C05 複核	
+char	潎	ㄆㄧㄝ	reject	yes	重編本 盲核:C06 複核	
+char	潬	ㄊㄢ	reject	yes	重編本 盲核:C06 複核	
+char	澣	ㄨㄢˇ	reject	yes	重編本 盲核:C06 複核	
+char	澩	ㄒㄧㄠˋ	reject	yes	重編本 盲核:C06 複核	
+char	澳	ㄩˋ	reject	yes	重編本 盲核:C06 複核	
+char	濕	ㄒㄧˊ	reject	yes	重編本 盲核:C06 複核	
+char	濼	ㄅㄛˊ	reject	yes	重編本 盲核:C06 複核	
+char	濼	ㄆㄛˋ	reject	yes	重編本 盲核:C06 複核	
+char	瀹	ㄧㄠˋ	reject	yes	重編本 盲核:C06 複核	
+char	瀼	ㄖㄤˋ	reject	yes	重編本 盲核:C06 複核	
+char	灂	ㄐㄧㄠˋ	reject	yes	重編本 盲核:C06 複核	
+char	灺	ㄉㄨㄛˋ	reject	yes	重編本 盲核:C06 複核	
+char	炅	ㄍㄨㄟˋ	reject	yes	重編本 盲核:C06 複核	
+char	烕	ㄒㄩㄝˋ	reject	yes	重編本 盲核:C06 複核	
+char	焚	ㄈㄣˋ	reject	yes	重編本 盲核:C06 複核	
+char	焞	ㄔㄨㄣˊ	reject	yes	重編本 盲核:C06 複核	
+char	煆	ㄒㄧㄚˋ	reject	yes	重編本 盲核:C06 複核	
+char	煣	ㄖㄡˊ	reject	yes	重編本 盲核:C06 複核	
+char	熇	ㄎㄠˇ	reject	yes	重編本 盲核:C06 複核	
+char	熇	ㄏㄨˋ	reject	yes	重編本 盲核:C06 複核	
+char	熙	ㄧˊ	reject	yes	重編本 盲核:C06 複核	
+char	燾	ㄉㄠˋ	reject	yes	重編本 盲核:C06 複核	
+char	燿	ㄩㄝˋ	reject	yes	重編本 盲核:C06 複核	
+char	爁	ㄌㄢˇ	reject	yes	重編本 盲核:C06 複核	
+char	爆	ㄅㄛˊ	reject	yes	重編本 盲核:C06 複核	
+char	爚	ㄧㄠˋ	reject	yes	重編本 盲核:C06 複核	
+char	爻	ㄒㄧㄠˊ	reject	yes	重編本 盲核:C06 複核	
+char	牠	ㄊㄨㄛ	reject	yes	重編本 盲核:C06 複核	
+char	牡	ㄇㄡˇ	reject	yes	重編本 盲核:C06 複核	
+char	犍	ㄑㄧㄢˊ	reject	yes	重編本 盲核:C06 複核	
+char	犛	ㄇㄠˊ	reject	yes	重編本 盲核:C06 複核	
+char	犮	ㄅㄛˊ	reject	yes	重編本 盲核:C06 複核	
+char	犿	ㄈㄢ	reject	yes	重編本 盲核:C06 複核	
+char	狋	ㄧˊ	reject	yes	重編本 盲核:C06 複核	
+char	獃	ㄞˊ	reject	yes	重編本 盲核:C06 複核	
+char	獌	ㄨㄢˋ	reject	yes	重編本 盲核:C06 複核	
+char	獺	ㄊㄚˇ	reject	yes	重編本 盲核:C06 複核	
+char	王	ㄩˋ	reject	yes	重編本 盲核:C06 複核	
+char	玤	ㄅㄤˋ	reject	yes	重編本 盲核:C06 複核	
+char	玭	ㄆㄧㄢˊ	reject	yes	重編本 盲核:C06 複核	
+char	玭	ㄆㄧㄣˊ	reject	yes	重編本 盲核:C06 複核	
+char	瑒	ㄔㄤˋ	reject	yes	重編本 盲核:C06 複核	
+char	瑾	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C06 複核	
+char	璉	ㄌㄧㄢˇ	reject	yes	重編本 盲核:C06 複核	
+char	璊	ㄇㄣˊ	reject	yes	重編本 盲核:C06 複核	
+char	瓽	ㄉㄤˇ	reject	yes	重編本 盲核:C06 複核	
+char	甔	ㄉㄢˋ	reject	yes	重編本 盲核:C06 複核	
+char	甹	ㄆㄧㄥ	reject	yes	重編本 盲核:C06 複核	
+char	甾	ㄗㄞ	reject	yes	重編本 盲核:C06 複核	
+char	畝	ㄇㄡˇ	reject	yes	重編本 盲核:C06 複核	
+char	番	ㄆㄛˊ	reject	yes	重編本 盲核:C06 複核	
+char	畷	ㄓㄨㄛˊ	reject	yes	重編本 盲核:C06 複核	
+char	疏	ㄙㄨ	reject	yes	重編本 盲核:C06 複核	
+char	疧	ㄓ	reject	yes	重編本 盲核:C06 複核	
+char	痎	ㄐㄧㄝ	reject	yes	重編本 盲核:C06 複核	
+char	痒	ㄧㄤˊ	reject	yes	重編本 盲核:C06 複核	
+char	痴	ㄔˊ	reject	yes	重編本 閘門:TW 盲核:C06 複核	
+char	痾	ㄎㄜ	reject	yes	重編本 盲核:C06 複核	
+char	瘃	ㄓㄨˊ	reject	yes	重編本 盲核:C06 複核	
+char	瘈	ㄓˋ	reject	yes	重編本 盲核:C06 複核	
+char	瘣	ㄏㄨㄟˋ	reject	yes	重編本 盲核:C06 複核	
+char	瘥	ㄔㄞˋ	reject	yes	重編本 盲核:C06 複核	
+char	癤	ㄐㄧㄝ	reject	yes	重編本 盲核:C06 複核	
+char	皿	ㄇㄧㄥˇ	reject	yes	重編本 盲核:C06 複核	
+char	益	ㄧˊ	reject	yes	重編本 盲核:C06 複核	
+char	眝	ㄓㄨˋ	reject	yes	重編本 盲核:C06 複核	
+char	眯	ㄇㄧ	reject	yes	重編本 盲核:C06 複核	
+char	眲	ㄋㄜˋ	reject	yes	重編本 盲核:C06 複核	
+char	眽	ㄇㄞˋ	reject	yes	重編本 盲核:C06 複核	
+char	睄	ㄑㄧㄠˊ	reject	yes	重編本 盲核:C06 複核	
+char	睪	ㄧˋ	reject	yes	重編本 盲核:C06 複核	
+char	瞀	ㄇㄡˋ	reject	yes	重編本 盲核:C06 複核	
+char	瞑	ㄇㄧㄥˇ	reject	yes	重編本 盲核:C06 複核	
+char	瞶	ㄍㄨㄟˋ	reject	yes	重編本 盲核:C06 複核	
+char	矊	ㄇㄧㄢˇ	reject	yes	重編本 盲核:C06 複核	
+char	矕	ㄇㄢˊ	reject	yes	重編本 盲核:C06 複核	
+char	矜	ㄑㄧㄣˊ	reject	yes	重編本 盲核:C06 複核	
+char	矱	ㄨㄛˋ	reject	yes	重編本 盲核:C06 複核	
+char	硌	ㄍㄜˋ	reject	yes	重編本 盲核:C07 複核	
+char	碆	ㄆㄛˊ	reject	yes	重編本 盲核:C07 複核	
+char	碪	ㄎㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	磅	ㄅㄥˋ	reject	yes	重編本 盲核:C07 複核	
+char	磎	ㄒㄧ	reject	yes	重編本 盲核:C07 複核	
+char	磑	ㄞˊ	reject	yes	重編本 盲核:C07 複核	
+char	礛	ㄌㄢˊ	reject	yes	重編本 盲核:C07 複核	
+char	礩	ㄓˊ	reject	yes	重編本 盲核:C07 複核	
+char	示	ㄑㄧˊ	reject	yes	重編本 盲核:C07 複核	
+char	票	ㄆㄧㄠ	reject	yes	重編本 盲核:C07 複核	
+char	禜	ㄩㄥˋ	reject	yes	重編本 盲核:C07 複核	
+char	秎	ㄈㄣˊ	reject	yes	重編本 盲核:C07 複核	
+char	稍	ㄕㄠˋ	reject	yes	重編本 盲核:C07 複核	
+char	稟	ㄅㄧㄣ	reject	yes	重編本 盲核:C07 複核	
+char	穛	ㄓㄨㄛˊ	reject	yes	重編本 盲核:C07 複核	
+char	穢	ㄨㄟˋ	reject	yes	重編本 盲核:C07 複核	
+char	窨	ㄒㄩㄣ	reject	yes	重編本 盲核:C07 複核	
+char	竷	ㄎㄢˇ	reject	yes	重編本 盲核:C07 複核	
+char	笮	ㄓㄚˋ	reject	yes	重編本 盲核:C07 複核	
+char	箄	ㄆㄞˊ	reject	yes	重編本 盲核:C07 複核	
+char	箐	ㄑㄧㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	箑	ㄐㄧㄝˊ	reject	yes	重編本 盲核:C07 複核	
+char	篣	ㄆㄥˊ	reject	yes	重編本 盲核:C07 複核	
+char	篸	ㄗㄢ	reject	yes	重編本 盲核:C07 複核	
+char	篸	ㄗㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	篸	ㄘㄣ	reject	yes	重編本 盲核:C07 複核	
+char	篹	ㄓㄨㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	篹	ㄗㄨㄢˇ	reject	yes	重編本 盲核:C07 複核	
+char	篹	ㄙㄨㄢˇ	reject	yes	重編本 盲核:C07 複核	
+char	篻	ㄆㄧㄠˇ	reject	yes	重編本 盲核:C07 複核	
+char	篽	ㄩˋ	reject	yes	重編本 盲核:C07 複核	
+char	篿	ㄊㄨㄢˊ	reject	yes	重編本 盲核:C07 複核	
+char	簎	ㄘㄜˋ	reject	yes	重編本 盲核:C07 複核	
+char	簬	ㄉㄨˋ	reject	yes	重編本 盲核:C07 複核	
+char	簿	ㄅㄛˊ	reject	yes	重編本 盲核:C07 複核	
+char	籔	ㄕㄨˋ	reject	yes	重編本 盲核:C07 複核	
+char	籧	ㄐㄩˇ	reject	yes	重編本 盲核:C07 複核	
+char	籺	ㄒㄧˋ	reject	yes	重編本 盲核:C07 複核	
+char	粻	ㄓㄤ	reject	yes	重編本 盲核:C07 複核	
+char	粽	ㄓㄨㄥˋ	reject	yes	重編本 盲核:C07 複核	
+char	紀	ㄐㄧˇ	reject	yes	重編本 盲核:C07 複核	
+char	紑	ㄈㄡ	reject	yes	重編本 盲核:C07 複核	
+char	紒	ㄐㄧˋ	reject	yes	重編本 盲核:C07 複核	
+char	純	ㄓㄨㄣˇ	reject	yes	重編本 盲核:C07 複核	
+char	紖	ㄓㄣˋ	reject	yes	重編本 盲核:C07 複核	
+char	絇	ㄑㄩˊ	reject	yes	重編本 盲核:C07 複核	
+char	綅	ㄒㄧㄢ	reject	yes	重編本 盲核:C07 複核	
+char	綎	ㄊㄧㄥ	reject	yes	重編本 盲核:C07 複核	
+char	綝	ㄔㄣ	reject	yes	重編本 盲核:C07 複核	
+char	綞	ㄉㄨㄛˇ	reject	yes	重編本 盲核:C07 複核	
+char	綼	ㄅㄧˋ	reject	yes	重編本 盲核:C07 複核	
+char	緆	ㄒㄧˋ	reject	yes	重編本 盲核:C07 複核	
+char	緝	ㄑㄧ	reject	yes	重編本 盲核:C07 複核	
+char	緣	ㄩㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	緫	ㄗㄨㄥ	reject	yes	重編本 盲核:C07 複核	
+char	緶	ㄆㄧㄢˊ	reject	yes	重編本 盲核:C07 複核	
+char	縳	ㄔㄨㄢˊ	reject	yes	重編本 盲核:C07 複核	
+char	縹	ㄆㄧㄠˋ	reject	yes	重編本 盲核:C07 複核	
+char	繆	ㄌㄧㄠˊ	reject	yes	重編本 盲核:C07 複核	
+char	繜	ㄗㄨㄣˇ	reject	yes	重編本 盲核:C07 複核	
+char	繯	ㄏㄨㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	繰	ㄙㄠ	reject	yes	重編本 盲核:C07 複核	
+char	繴	ㄅㄧˋ	reject	yes	重編本 盲核:C07 複核	
+char	繵	ㄉㄢˋ	reject	yes	重編本 盲核:C07 複核	
+char	罜	ㄓㄨˋ	reject	yes	重編本 盲核:C07 複核	
+char	罞	ㄇㄥˊ	reject	yes	重編本 盲核:C07 複核	
+char	罾	ㄗㄥˋ	reject	yes	重編本 盲核:C07 複核	
+char	罿	ㄔㄨㄥ	reject	yes	重編本 盲核:C07 複核	
+char	羋	ㄇㄧˇ	reject	yes	重編本 盲核:C07 複核	
+char	羹	ㄌㄤˊ	reject	yes	重編本 盲核:C07 複核	
+char	翀	ㄔㄨㄥ	reject	yes	重編本 盲核:C07 複核	
+char	翜	ㄕㄚˋ	reject	yes	重編本 盲核:C07 複核	
+char	翢	ㄉㄠˋ	reject	yes	重編本 盲核:C07 複核	
+char	翢	ㄓㄡ	reject	yes	重編本 盲核:C07 複核	
+char	翳	ㄧ	reject	yes	重編本 盲核:C07 複核	
+char	翿	ㄊㄠˊ	reject	yes	重編本 盲核:C07 複核	
+char	耕	ㄐㄧㄥ	reject	yes	重編本 盲核:C07 複核	
+char	耤	ㄐㄧㄝˋ	reject	yes	重編本 盲核:C07 複核	
+char	肪	ㄈㄤ	reject	yes	重編本 盲核:C07 複核	
+char	肯	ㄎㄥˇ	reject	yes	重編本 盲核:C07 複核	
+char	肴	ㄒㄧㄠˊ	reject	yes	重編本 盲核:C07 複核	
+char	肵	ㄐㄧㄥˋ	reject	yes	重編本 盲核:C07 複核	
+char	肵	ㄑㄧˊ	reject	yes	重編本 盲核:C07 複核	
+char	胉	ㄆㄛˋ	reject	yes	重編本 盲核:C07 複核	
+char	胕	ㄈㄨ	reject	yes	重編本 盲核:C07 複核	
+char	胕	ㄈㄨˊ	reject	yes	重編本 盲核:C07 複核	
+char	胗	ㄓㄣˇ	reject	yes	重編本 盲核:C07 複核	
+char	脀	ㄓㄥ	reject	yes	重編本 盲核:C07 複核	
+char	脟	ㄌㄨㄢˇ	reject	yes	重編本 盲核:C07 複核	
+char	脧	ㄗㄨㄟ	reject	yes	重編本 盲核:C07 複核	
+char	脫	ㄊㄨㄟˋ	reject	yes	重編本 盲核:C07 複核	
+char	腌	ㄚ	reject	yes	重編本 盲核:C07 複核	
+char	腛	ㄨㄛˋ	reject	yes	重編本 盲核:C08 複核	
+char	腧	ㄕㄨˋ	secondary	yes	重編本 盲核:C08 複核	
+char	膏	ㄍㄠˋ	reject	yes	重編本 盲核:C08 複核	
+char	膦	ㄌㄧㄣˊ	reject	yes	重編本 盲核:C08 複核	
+char	膪	ㄔㄨㄞˋ	reject	yes	重編本 盲核:C08 複核	
+char	膷	ㄒㄧㄤ	reject	yes	重編本 盲核:C08 複核	
+char	膹	ㄈㄟˋ	reject	yes	重編本 盲核:C08 複核	
+char	臑	ㄋㄠˋ	reject	yes	重編本 盲核:C08 複核	
+char	臑	ㄦˊ	reject	yes	重編本 盲核:C08 複核	
+char	臛	ㄏㄨㄛˋ	reject	yes	重編本 盲核:C08 複核	
+char	臠	ㄌㄩㄢˇ	reject	yes	重編本 盲核:C08 複核	
+char	臢	ㄗㄚ	reject	yes	重編本 盲核:C08 複核	
+char	臿	ㄔㄚ	reject	yes	重編本 盲核:C08 複核	
+char	舳	ㄓㄡˊ	reject	yes	重編本 盲核:C08 複核	
+char	艘	ㄙㄡ	reject	yes	重編本 盲核:C08 複核	
+char	色	ㄕㄜˋ	reject	yes	重編本 盲核:C08 複核	
+char	艵	ㄆㄧㄥ	reject	yes	重編本 盲核:C08 複核	
+char	芎	ㄒㄩㄥ	reject	yes	重編本 盲核:C08 複核	
+char	芐	ㄏㄨˋ	reject	yes	重編本 盲核:C08 複核	
+char	芘	ㄆㄧˊ	reject	yes	重編本 盲核:C08 複核	
+char	芧	ㄓㄨˋ	reject	yes	重編本 盲核:C08 複核	
+char	芺	ㄧㄠ	reject	yes	重編本 盲核:C08 複核	
+char	苑	ㄩㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	苛	ㄏㄜˊ	reject	yes	重編本 盲核:C08 複核	
+char	茂	ㄇㄡˋ	reject	yes	重編本 盲核:C08 複核	
+char	茍	ㄐㄧˊ	reject	yes	重編本 盲核:C08 複核	
+char	茷	ㄆㄟˋ	reject	yes	重編本 盲核:C08 複核	
+char	荂	ㄏㄨㄚ	reject	yes	重編本 盲核:C08 複核	
+char	荍	ㄑㄧㄠˊ	reject	yes	重編本 盲核:C08 複核	
+char	莂	ㄅㄧㄝˊ	reject	yes	重編本 盲核:C08 複核	
+char	莏	ㄘㄨㄛ	reject	yes	重編本 盲核:C08 複核	
+char	莙	ㄐㄩㄣˋ	reject	yes	重編本 盲核:C08 複核	
+char	菀	ㄩㄢˋ	reject	yes	重編本 盲核:C08 複核	
+char	菑	ㄗㄞ	reject	yes	重編本 盲核:C08 複核	
+char	菔	ㄅㄛˊ	secondary	yes	重編本 盲核:C08 複核	
+char	菲	ㄈㄟˋ	reject	yes	重編本 盲核:C08 複核	
+char	菸	ㄩˊ	reject	yes	重編本 盲核:C08 複核	
+char	萁	ㄐㄧ	reject	yes	重編本 盲核:C08 複核	
+char	萭	ㄐㄩˇ	reject	yes	重編本 盲核:C08 複核	
+char	萷	ㄕㄠ	reject	yes	重編本 盲核:C08 複核	
+char	萷	ㄕㄨㄛˋ	reject	yes	重編本 盲核:C08 複核	
+char	葚	ㄖㄣˋ	reject	yes	重編本 盲核:C08 複核	
+char	葴	ㄓㄣ	reject	yes	重編本 盲核:C08 複核	
+char	蒯	ㄎㄨㄞˋ	reject	yes	重編本 盲核:C08 複核	
+char	蓩	ㄇㄠˋ	reject	yes	重編本 盲核:C08 複核	
+char	蓳	ㄐㄧㄣˇ	reject	yes	重編本 盲核:C08 複核	
+char	蔘	ㄙㄢ	reject	yes	重編本 盲核:C08 複核	
+char	蔡	ㄙㄚˋ	reject	yes	重編本 盲核:C08 複核	
+char	蔪	ㄐㄧㄢ	reject	yes	重編本 盲核:C08 複核	
+char	蔪	ㄕㄢ	reject	yes	重編本 盲核:C08 複核	
+char	蔬	ㄙㄨ	reject	yes	重編本 盲核:C08 複核	
+char	蕁	ㄊㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	蕈	ㄒㄧㄣˋ	reject	yes	重編本 盲核:C08 複核	
+char	蕝	ㄗㄨㄟˋ	reject	yes	重編本 盲核:C08 複核	
+char	薶	ㄨㄛ	reject	yes	重編本 盲核:C08 複核	
+char	藂	ㄘㄨㄥˊ	reject	yes	重編本 盲核:C08 複核	
+char	藃	ㄏㄠˋ	reject	yes	重編本 盲核:C08 複核	
+char	蘞	ㄌㄧㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	虜	ㄌㄨㄛˇ	reject	yes	重編本 盲核:C08 複核	
+char	虷	ㄏㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	蚴	ㄧㄡˇ	reject	yes	重編本 盲核:C08 複核	
+char	蛂	ㄅㄧㄝˊ	reject	yes	重編本 盲核:C08 複核	
+char	蜍	ㄩˊ	reject	yes	重編本 盲核:C08 複核	
+char	蜲	ㄨㄟ	reject	yes	重編本 盲核:C08 複核	
+char	蝍	ㄐㄧㄝˊ	reject	yes	重編本 盲核:C08 複核	
+char	蝹	ㄠˇ	reject	yes	重編本 盲核:C08 複核	
+char	螣	ㄊㄜˋ	reject	yes	重編本 盲核:C08 複核	
+char	螹	ㄑㄧㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	蟫	ㄊㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	蟹	ㄒㄧㄝˇ	reject	yes	重編本 盲核:C08 複核	
+char	蠖	ㄨㄛˋ	reject	yes	重編本 盲核:C08 複核	
+char	蠰	ㄕㄤˋ	reject	yes	重編本 盲核:C08 複核	
+char	蠰	ㄖㄤˇ	reject	yes	重編本 盲核:C08 複核	
+char	衃	ㄈㄡˊ	reject	yes	重編本 盲核:C08 複核	
+char	衋	ㄒㄧˋ	reject	yes	重編本 盲核:C08 複核	
+char	術	ㄙㄨㄟˋ	reject	yes	重編本 盲核:C08 複核	
+char	衙	ㄩˊ	reject	yes	重編本 盲核:C08 複核	
+char	衩	ㄔㄚˇ	reject	yes	重編本 盲核:C08 複核	
+char	衹	ㄓ	reject	yes	重編本 盲核:C08 複核	
+char	衾	ㄑㄧㄣˊ	reject	yes	重編本 盲核:C08 複核	
+char	袢	ㄈㄢˊ	reject	yes	重編本 盲核:C08 複核	
+char	袤	ㄇㄡˋ	reject	yes	重編本 盲核:C08 複核	
+char	袧	ㄍㄡ	reject	yes	重編本 盲核:C08 複核	
+char	袷	ㄐㄧㄝˊ	reject	yes	重編本 盲核:C08 複核	
+char	裖	ㄓㄣˇ	reject	yes	重編本 盲核:C08 複核	
+char	裧	ㄔㄢ	reject	yes	重編本 盲核:C09 複核	
+char	褪	ㄊㄨㄟˋ	reject	yes	重編本 盲核:C09 複核	
+char	襗	ㄗㄜˊ	reject	yes	重編本 盲核:C09 複核	
+char	襢	ㄓㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	襬	ㄅㄟ	reject	yes	重編本 盲核:C09 複核	
+char	襵	ㄓㄜˊ	reject	yes	重編本 盲核:C09 複核	
+char	襾	ㄒㄧㄚˋ	reject	yes	重編本 盲核:C09 複核	
+char	覕	ㄆㄧㄝ	reject	yes	重編本 盲核:C09 複核	
+char	觓	ㄑㄧㄡˊ	reject	yes	重編本 盲核:C09 複核	
+char	訄	ㄎㄠ	reject	yes	重編本 盲核:C09 複核	
+char	詄	ㄧˋ	reject	yes	重編本 盲核:C09 複核	
+char	詐	ㄓㄚˇ	reject	yes	重編本 盲核:C09 複核	
+char	誙	ㄎㄥ	reject	yes	重編本 盲核:C09 複核	
+char	諞	ㄆㄧㄢˇ	reject	yes	重編本 盲核:C09 複核	
+char	諼	ㄕㄨㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	謈	ㄅㄠˋ	reject	yes	重編本 盲核:C09 複核	
+char	謎	ㄇㄟˋ	reject	yes	重編本 盲核:C09 複核	
+char	謎	ㄇㄧˋ	reject	yes	重編本 盲核:C09 複核	
+char	謙	ㄑㄧㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	謯	ㄐㄧㄝ	reject	yes	重編本 盲核:C09 複核	
+char	謷	ㄠˋ	reject	yes	重編本 盲核:C09 複核	
+char	譇	ㄓㄚ	reject	yes	重編本 盲核:C09 複核	
+char	譕	ㄇㄛˊ	reject	yes	重編本 盲核:C09 複核	
+char	譣	ㄒㄧㄢˇ	reject	yes	重編本 盲核:C09 複核	
+char	貏	ㄅㄟˋ	reject	yes	重編本 盲核:C09 複核	
+char	貗	ㄌㄩˊ	reject	yes	重編本 盲核:C09 複核	
+char	貸	ㄊㄜˋ	reject	yes	重編本 盲核:C09 複核	
+char	費	ㄅㄧˋ	reject	yes	重編本 盲核:C09 複核	
+char	貿	ㄇㄡˋ	reject	yes	重編本 盲核:C09 複核	
+char	賁	ㄈㄣˋ	reject	yes	重編本 盲核:C09 複核	
+char	賓	ㄅㄧㄣˋ	reject	yes	重編本 盲核:C09 複核	
+char	賢	ㄒㄧㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	贛	ㄍㄨㄥˋ	reject	yes	重編本 盲核:C09 複核	
+char	赨	ㄊㄨㄥˊ	reject	yes	重編本 盲核:C09 複核	
+char	赶	ㄑㄧㄢˊ	reject	yes	重編本 盲核:C09 複核	
+char	趠	ㄓㄨㄛˊ	reject	yes	重編本 盲核:C09 複核	
+char	趷	ㄎㄜ	reject	yes	重編本 盲核:C09 複核	
+char	趼	ㄧㄢˊ	reject	yes	重編本 盲核:C09 複核	
+char	跇	ㄔˋ	reject	yes	重編本 盲核:C09 複核	
+char	跐	ㄘ	reject	yes	重編本 盲核:C09 複核	
+char	跐	ㄘㄞˇ	reject	yes	重編本 盲核:C09 複核	
+char	跖	ㄓㄜˋ	reject	yes	重編本 盲核:C09 複核	
+char	跢	ㄉㄨㄛˋ	reject	yes	重編本 盲核:C09 複核	
+char	踆	ㄘㄨㄣ	reject	yes	重編本 盲核:C09 複核	
+char	踖	ㄑㄩㄝˋ	reject	yes	重編本 盲核:C09 複核	
+char	踝	ㄏㄨㄚˋ	reject	yes	重編本 盲核:C09 複核	
+char	踫	ㄆㄥˋ	primary	yes	重編本 盲核:C09 複核	
+char	踳	ㄔㄨㄢˇ	reject	yes	重編本 盲核:C09 複核	
+char	踹	ㄕㄨㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	蹔	ㄗㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	躟	ㄖㄤˇ	reject	yes	重編本 盲核:C09 複核	
+char	軑	ㄉㄞˋ	reject	yes	重編本 盲核:C09 複核	
+char	軷	ㄅㄛˊ	reject	yes	重編本 盲核:C09 複核	
+char	轐	ㄅㄨˊ	reject	yes	重編本 盲核:C09 複核	
+char	轑	ㄌㄠˊ	reject	yes	重編本 盲核:C09 複核	
+char	迸	ㄅㄧㄥˇ	reject	yes	重編本 盲核:C09 複核	
+char	追	ㄉㄨㄟ	reject	yes	重編本 盲核:C09 複核	
+char	适	ㄎㄨㄛˋ	reject	yes	重編本 盲核:C09 複核	
+char	造	ㄘㄠˋ	reject	yes	重編本 盲核:C09 複核	
+char	逼	ㄅㄧˋ	reject	yes	重編本 盲核:C09 複核	
+char	遰	ㄉㄧˋ	reject	yes	重編本 盲核:C09 複核	
+char	遻	ㄜˋ	reject	yes	重編本 盲核:C09 複核	
+char	邪	ㄒㄩˊ	reject	yes	重編本 盲核:C09 複核	
+char	邪	ㄩˊ	reject	yes	重編本 盲核:C09 複核	
+char	鄑	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C09 複核	
+char	鄗	ㄑㄧㄠ	reject	yes	重編本 盲核:C09 複核	
+char	鄘	ㄩㄥˊ	reject	yes	重編本 盲核:C09 複核	
+char	鄤	ㄇㄢˋ	reject	yes	重編本 盲核:C09 複核	
+char	鄳	ㄇㄥˇ	reject	yes	重編本 盲核:C09 複核	
+char	鄳	ㄇㄧㄥˇ	reject	yes	重編本 盲核:C09 複核	
+char	鄺	ㄍㄨㄤˇ	reject	yes	重編本 盲核:C09 複核	
+char	酵	ㄐㄧㄠˋ	reject	yes	重編本 盲核:C09 複核	
+char	醋	ㄗㄨㄛˋ	reject	yes	重編本 盲核:C09 複核	
+char	醒	ㄒㄧㄥ	reject	yes	重編本 盲核:C09 複核	
+char	醭	ㄅㄨˊ	reject	yes	重編本 盲核:C09 複核	
+char	釃	ㄌㄧˊ	reject	yes	重編本 盲核:C09 複核	
+char	釃	ㄕ	reject	yes	重編本 盲核:C09 複核	
+char	釓	ㄍㄚ	reject	yes	重編本 盲核:C09 複核	
+char	釕	ㄌㄧㄠˋ	reject	yes	重編本 盲核:C09 複核	
+char	釤	ㄕㄢ	reject	yes	重編本 盲核:C10 複核	
+char	鈀	ㄅㄚ	reject	yes	重編本 盲核:C10 複核	
+char	鈃	ㄒㄧㄥˊ	reject	yes	重編本 盲核:C10 複核	
+char	鈒	ㄙㄜˋ	reject	yes	重編本 盲核:C10 複核	
+char	鈔	ㄔㄠˋ	reject	yes	重編本 盲核:C10 複核	
+char	鈚	ㄆㄧ	reject	yes	重編本 盲核:C10 複核	
+char	鈧	ㄎㄤ	reject	yes	重編本 盲核:C10 複核	
+char	鈿	ㄊㄧㄢˊ	reject	yes	重編本 盲核:C10 複核	
+char	鉈	ㄊㄚ	reject	yes	重編本 盲核:C10 複核	
+char	鉛	ㄧㄢˊ	reject	yes	重編本 盲核:C10 複核	
+char	鉲	ㄎㄚˇ	reject	yes	重編本 盲核:C10 複核	
+char	鉳	ㄅㄟˇ	reject	yes	重編本 盲核:C10 複核	
+char	鉺	ㄦˋ	reject	yes	重編本 盲核:C10 複核	
+char	鉿	ㄏㄚ	primary	yes	重編本 盲核:C10 複核	
+char	鋌	ㄉㄧㄥˋ	reject	yes	重編本 盲核:C10 複核	
+char	鋟	ㄑㄧㄢ	reject	yes	重編本 盲核:C10 複核	
+char	鋟	ㄑㄧㄣˇ	reject	yes	重編本 盲核:C10 複核	
+char	錞	ㄉㄨㄟˋ	reject	yes	重編本 盲核:C10 複核	
+char	錟	ㄒㄧㄢ	reject	yes	重編本 盲核:C10 複核	
+char	錢	ㄐㄧㄢˇ	reject	yes	重編本 盲核:C10 複核	
+char	錣	ㄓㄨㄟˋ	reject	yes	重編本 盲核:C10 複核	
+char	鍉	ㄉㄧˊ	reject	yes	重編本 盲核:C10 複核	
+char	鍉	ㄔˊ	reject	yes	重編本 盲核:C10 複核	
+char	鍑	ㄈㄨˊ	reject	yes	重編本 盲核:C10 複核	
+char	鎗	ㄔㄥ	reject	yes	重編本 盲核:C10 複核	
+char	鎘	ㄌㄧˋ	reject	yes	重編本 盲核:C10 複核	
+char	鎝	ㄙㄚˋ	reject	yes	重編本 盲核:C10 複核	
+char	鎞	ㄆㄧ	reject	yes	重編本 盲核:C10 複核	
+char	鎩	ㄕㄞˋ	reject	yes	重編本 盲核:C10 複核	
+char	鏊	ㄠˋ	reject	yes	重編本 盲核:C10 複核	
+char	鏑	ㄉㄧ	reject	yes	重編本 盲核:C10 複核	
+char	鏙	ㄘㄨㄟˇ	reject	yes	重編本 盲核:C10 複核	
+char	鏞	ㄩㄥˊ	reject	yes	重編本 盲核:C10 複核	
+char	鐒	ㄌㄠˇ	reject	yes	重編本 盲核:C10 複核	
+char	鑲	ㄖㄤˊ	reject	yes	重編本 盲核:C10 複核	
+char	閆	ㄧㄢˊ	primary	yes	重編本 盲核:C10 複核	
+char	闇	ㄢ	reject	yes	重編本 盲核:C10 複核	
+char	闖	ㄔㄣˋ	reject	yes	重編本 盲核:C10 複核	
+char	闞	ㄎㄢˇ	reject	yes	重編本 盲核:C10 複核	
+char	闟	ㄊㄚˋ	reject	yes	重編本 盲核:C10 複核	
+char	闟	ㄒㄧˋ	reject	yes	重編本 盲核:C10 複核	
+char	阨	ㄞˋ	reject	yes	重編本 盲核:C10 複核	
+char	阽	ㄧㄢˊ	reject	yes	重編本 盲核:C10 複核	
+char	隕	ㄩㄢˊ	reject	yes	重編本 盲核:C10 複核	
+char	隘	ㄜˋ	reject	yes	重編本 盲核:C10 複核	
+char	隩	ㄠˋ	reject	yes	重編本 盲核:C10 複核	
+char	雀	ㄑㄧㄠ	reject	yes	重編本 盲核:C10 複核	
+char	雖	ㄙㄨㄟˊ	reject	yes	重編本 盲核:C10 複核	
+char	雘	ㄨㄛˋ	reject	yes	重編本 盲核:C10 複核	
+char	雙	ㄕㄨㄤˋ	reject	yes	重編本 盲核:C10 複核	
+char	雩	ㄩˋ	reject	yes	重編本 盲核:C10 複核	
+char	雹	ㄅㄛˊ	reject	yes	重編本 盲核:C10 複核	
+char	需	ㄖㄨˊ	reject	yes	重編本 盲核:C10 複核	
+char	霸	ㄆㄛˋ	reject	yes	重編本 盲核:C10 複核	
+char	非	ㄈㄟˇ	reject	yes	重編本 盲核:C10 複核	
+char	鞄	ㄅㄠ	reject	yes	重編本 盲核:C10 複核	
+char	鞘	ㄕㄠ	reject	yes	重編本 盲核:C10 複核	
+char	鞙	ㄐㄩㄢ	reject	yes	重編本 盲核:C10 複核	
+char	鞞	ㄅㄟ	reject	yes	重編本 盲核:C10 複核	
+char	鞪	ㄇㄡˊ	reject	yes	重編本 盲核:C10 複核	
+char	韁	ㄍㄤ	reject	yes	重編本 盲核:C10 複核	
+char	韄	ㄏㄨˋ	reject	yes	重編本 盲核:C10 複核	
+char	頁	ㄒㄧㄝˊ	reject	yes	重編本 盲核:C10 複核	
+char	頄	ㄎㄨㄟˊ	reject	yes	重編本 盲核:C10 複核	
+char	頦	ㄎㄜˊ	reject	yes	重編本 盲核:C10 複核	
+char	額	ㄜˋ	reject	yes	重編本 盲核:C10 複核	
+char	顠	ㄆㄧㄠˇ	reject	yes	重編本 盲核:C10 複核	
+char	顢	ㄇㄢ	reject	yes	重編本 盲核:C10 複核	
+char	顣	ㄘㄨˋ	reject	yes	重編本 盲核:C10 複核	
+char	颩	ㄘㄨㄛ	reject	yes	重編本 盲核:C10 複核	
+char	餚	ㄒㄧㄠˊ	reject	yes	重編本 盲核:C10 複核	
+char	餤	ㄉㄢˋ	reject	yes	重編本 盲核:C10 複核	
+char	餫	ㄩㄣˋ	reject	yes	重編本 盲核:C10 複核	
+char	餲	ㄞˋ	reject	yes	重編本 盲核:C10 複核	
+char	餳	ㄊㄤˊ	reject	yes	重編本 盲核:C10 複核	
+char	餾	ㄌㄧㄡˊ	reject	yes	重編本 盲核:C10 複核	
+char	饉	ㄐㄧㄣˋ	reject	yes	重編本 盲核:C10 複核	
+char	饎	ㄒㄧ	reject	yes	重編本 盲核:C10 複核	
+char	饡	ㄗㄞˋ	reject	yes	重編本 盲核:C10 複核	
+char	馲	ㄌㄨㄛˋ	reject	yes	重編本 盲核:C10 複核	
+char	馲	ㄓㄜˊ	reject	yes	重編本 盲核:C10 複核	
+char	駔	ㄗㄨˋ	reject	yes	重編本 盲核:C10 複核	
+char	駺	ㄌㄤˊ	reject	yes	重編本 盲核:C10 複核	
+char	騫	ㄐㄧㄢˇ	reject	yes	重編本 盲核:C10 複核	
+char	驏	ㄓㄢˋ	reject	yes	重編本 盲核:C10 複核	
+char	驔	ㄉㄧㄢˋ	reject	yes	重編本 盲核:C10 複核	
+char	髊	ㄗˋ	reject	yes	重編本 盲核:C10 複核	
+char	髊	ㄘ	reject	yes	重編本 盲核:C10 複核	
+char	髐	ㄒㄧㄠ	reject	yes	重編本 盲核:C10 複核	
+char	髟	ㄕㄢ	reject	yes	重編本 盲核:C11 複核	
+char	髳	ㄇㄥˊ	reject	yes	重編本 盲核:C11 複核	
+char	鬌	ㄉㄨㄛˋ	reject	yes	重編本 盲核:C11 複核	
+char	鬫	ㄏㄢˇ	reject	yes	重編本 盲核:C11 複核	
+char	鬵	ㄒㄧㄣˊ	reject	yes	重編本 盲核:C11 複核	
+char	鬻	ㄓㄨˋ	reject	yes	重編本 盲核:C11 複核	
+char	魬	ㄅㄢˋ	reject	yes	重編本 盲核:C11 複核	
+char	鮡	ㄓㄠˋ	reject	yes	重編本 盲核:C11 複核	
+char	鮸	ㄨㄢˇ	reject	yes	重編本 盲核:C11 複核	
+char	鯈	ㄧㄡˊ	reject	yes	重編本 盲核:C11 複核	
+char	鰿	ㄐㄧˊ	reject	yes	重編本 盲核:C11 複核	
+char	鳦	ㄧˋ	reject	yes	重編本 盲核:C11 複核	
+char	鳽	ㄧㄢˊ	reject	yes	重編本 盲核:C11 複核	
+char	鵀	ㄖㄣˊ	reject	yes	重編本 盲核:C11 複核	
+char	鵌	ㄊㄨˊ	reject	yes	重編本 盲核:C11 複核	
+char	鶱	ㄒㄧㄢ	reject	yes	重編本 盲核:C11 複核	
+char	鷊	ㄧˋ	reject	yes	重編本 盲核:C11 複核	
+char	鷚	ㄌㄧㄡˋ	primary	yes	重編本 盲核:C11 複核	-7.90389322
+char	鷩	ㄅㄧㄝ	reject	yes	重編本 盲核:C11 複核	
+char	鸏	ㄇㄤˊ	reject	yes	重編本 盲核:C11 複核	
+char	鸏	ㄇㄥˇ	reject	yes	重編本 盲核:C11 複核	
+char	鸒	ㄩˋ	reject	yes	重編本 盲核:C11 複核	
+char	鹽	ㄧㄢˋ	reject	yes	重編本 盲核:C11 複核	
+char	麮	ㄑㄩˇ	reject	yes	重編本 盲核:C11 複核	
+char	黕	ㄉㄢˇ	reject	yes	重編本 盲核:C11 複核	
+char	黦	ㄧㄝˋ	reject	yes	重編本 盲核:C11 複核	
+char	黭	ㄢˇ	reject	yes	重編本 盲核:C11 複核	
+char	鼆	ㄇㄥˇ	reject	yes	重編本 盲核:C11 複核	
+char	齭	ㄔㄨˇ	reject	yes	重編本 盲核:C11 複核	
+char	齵	ㄡˊ	reject	yes	重編本 盲核:C11 複核	
+char	𦌊	ㄙㄨˋ	reject	yes	重編本 盲核:C11 複核	
+char	丼	ㄉㄨㄥˋ	reject	yes	基底用例 盲核:C02 複核	
+char	刈	ㄍㄜ	reject	yes	基底用例 盲核:C02 複核	
+char	刈	ㄍㄨㄚˋ	reject	yes	基底用例 盲核:C02 複核	
+char	勒	ㄦˇ	reject	yes	基底用例 盲核:C02 複核	
+char	咖	ㄍㄚ	reject	yes	基底用例 盲核:C02 複核	
+char	哭	ㄎㄠˋ	reject	yes	基底用例 盲核:C02 複核	
+char	噌	ㄗㄥ	reject	yes	基底用例 盲核:C03 複核	
+char	垃	ㄌㄚ	reject	yes	基底用例 疊加層用例 盲核:C03 複核	
+char	堙	ㄧㄢ	reject	yes	基底用例 盲核:C03 複核	
+char	墜	ㄉㄨㄛˋ	reject	yes	基底用例 盲核:C03 複核	
+char	尻	ㄎㄚˇ	reject	yes	基底用例 疊加層用例 盲核:C03 複核	
+char	山	ㄕ	reject	yes	基底用例 盲核:C03 複核	
+char	川	ㄔㄥ	reject	yes	基底用例 疊加層用例 盲核:C03 複核	
+char	川	ㄘㄥ	reject	yes	基底用例 盲核:C03 複核	
+char	巾	ㄐㄩㄣ	reject	yes	基底用例 盲核:C03 複核	
+char	幀	ㄓㄣ	reject	yes	疊加層用例 盲核:C03 複核	
+char	愈	ㄩㄝˋ	reject	yes	基底用例 疊加層用例 閘門:TW 盲核:C03 複核	
+char	拴	ㄕㄨㄞ	reject	yes	基底用例 盲核:C04 複核	
+char	挑	ㄊㄠ	reject	yes	基底用例 盲核:C04 複核	
+char	捩	ㄌㄟˋ	reject	yes	基底用例 盲核:C04 複核	
+char	捺	ㄋㄞˋ	reject	yes	基底用例 盲核:C04 複核	
+char	揩	ㄎㄚ	reject	yes	基底用例 盲核:C04 複核	
+char	摻	ㄘㄢ	reject	yes	基底用例 盲核:C04 複核	
+char	擇	ㄓㄜˊ	reject	yes	基底用例 盲核:C04 複核	
+char	暖	ㄖㄨㄢˇ	reject	yes	基底用例 盲核:C04 複核	
+char	月	ㄖㄡˋ	reject	yes	基底用例 盲核:C04 複核	
+char	橫	ㄏㄨㄥˋ	reject	yes	基底用例 盲核:C05 複核	
+char	涮	ㄕㄨㄚ	reject	yes	基底用例 疊加層用例 盲核:C05 複核	
+char	炙	ㄐㄧㄡˇ	reject	yes	基底用例 盲核:C06 複核	
+char	焢	ㄎㄨㄥˋ	reject	yes	基底用例 盲核:C06 複核	
+char	狙	ㄔㄨˊ	reject	yes	基底用例 盲核:C06 複核	
+char	疪	ㄘ	reject	yes	基底用例 盲核:C06 複核	
+char	禠	ㄔˇ	reject	yes	基底用例 盲核:C07 複核	
+char	競	ㄐㄧㄣˋ	reject	yes	基底用例 盲核:C07 複核	
+char	粘	ㄓㄢ	reject	yes	基底用例 盲核:C07 複核	
+char	縐	ㄓㄨˋ	reject	yes	基底用例 盲核:C07 複核	
+char	羡	ㄒㄧㄢˋ	reject	yes	基底用例 盲核:C07 複核	
+char	芛	ㄧˋ	reject	yes	基底用例 盲核:C08 複核	
+char	菠	ㄆㄛ	reject	yes	基底用例 盲核:C08 複核	
+char	著	ㄊㄧㄝ	reject	yes	基底用例 疊加層用例 盲核:C08 複核	
+char	蔪	ㄓㄢˇ	reject	yes	基底用例 盲核:C08 複核	
+char	蜡	ㄌㄚˋ	reject	yes	疊加層用例 盲核:C08 複核	
+char	螄	ㄕ	reject	yes	基底用例 疊加層用例 盲核:C08 複核	
+char	衰	ㄙㄨㄟ	reject	yes	基底用例 盲核:C08 複核	
+char	趖	ㄘㄨㄛˋ	reject	yes	基底用例 盲核:C09 複核	
+char	踉	ㄌㄤˊ	reject	yes	基底用例 盲核:C09 複核	
+char	踹	ㄔㄨㄢˋ	reject	yes	基底用例 盲核:C09 複核	
+char	躍	ㄧㄠˋ	reject	yes	基底用例 疊加層用例 盲核:C09 複核	
+char	里	ㄧˇ	reject	yes	基底用例 閘門:TW 盲核:C09 複核	
+char	鴞	ㄜˋ	reject	yes	基底用例 盲核:C11 複核	
+char	齊	ㄐㄧˇ	reject	yes	基底用例 盲核:C11 複核	
+twin	旱澇	ㄏㄢˋ ㄌㄠˋ	twin	no	簡編本 辭典詞條:旱澇	
+twin	款曲	ㄎㄨㄢˇ ㄑㄩ	twin	no	簡編本 辭典詞條:款曲	
+twin	混亂	ㄏㄨㄣˋ ㄌㄨㄢˋ	twin	no	簡編本 辭典詞條:混亂	
+twin	渾濁	ㄏㄨㄣˊ ㄓㄨㄛˊ	twin	no	簡編本 辭典詞條:渾濁	
+twin	湮滅	ㄧㄣ ㄇㄧㄝˋ	twin	no	簡編本 辭典詞條:湮滅	
+twin	疙瘩	ㄍㄜ ㄉㄚˊ	twin	no	簡編本 辭典詞條:疙瘩	
+twin	疙瘩	ㄍㄜ ㄉㄚ˙	twin	no	簡編本 辭典詞條:疙瘩	
+twin	痙攣	ㄐㄧㄥˋ ㄌㄨㄢˊ	twin	no	簡編本 辭典詞條:痙攣	
+twin	砝碼	ㄈㄚˇ ㄇㄚˇ	twin	no	簡編本 辭典詞條:砝碼	
+twin	簽署	ㄑㄧㄢ ㄕㄨˋ	twin	no	簡編本 辭典詞條:簽署	
+twin	糾葛	ㄐㄧㄡ ㄍㄜˊ	twin	no	簡編本 辭典詞條:糾葛	
+twin	累贅	ㄌㄟˇ ㄓㄨㄟˋ	twin	no	簡編本 辭典詞條:累贅	
+twin	繡花枕頭	ㄒㄧㄡˋ ㄏㄨㄚ ㄓㄣˇ ㄊㄡ˙	twin	no	簡編本 辭典詞條:繡花枕頭	
+twin	臃腫	ㄩㄥ ㄓㄨㄥˇ	twin	no	簡編本 辭典詞條:臃腫	
+twin	與會	ㄩˋ ㄏㄨㄟˋ	twin	no	簡編本 辭典詞條:與會	
+twin	落魄	ㄌㄨㄛˋ ㄊㄨㄛˋ	twin	no	簡編本 辭典詞條:落魄	
+twin	葫蘆	ㄏㄨˊ ㄌㄨ˙	twin	no	簡編本 辭典詞條:葫蘆	
+twin	道行	ㄉㄠˋ ㄒㄧㄥˋ	twin	no	簡編本 辭典詞條:道行	
+twin	邋遢	ㄌㄚ ㄊㄚˋ	twin	no	簡編本 辭典詞條:邋遢	
+twin	邋遢	ㄌㄚ ㄊㄚ˙	twin	no	簡編本 辭典詞條:邋遢	
+twin	雞皮疙瘩	ㄐㄧ ㄆㄧˊ ㄍㄜ ㄉㄚˊ	twin	no	簡編本 辭典詞條:雞皮疙瘩	
+twin	雞皮疙瘩	ㄐㄧ ㄆㄧˊ ㄍㄜ ㄉㄚ˙	twin	no	簡編本 辭典詞條:雞皮疙瘩	
+twin	魚拓	ㄩˊ ㄊㄚˋ	twin	no	簡編本 辭典詞條:魚拓	
+twin	鯰魚	ㄋㄧㄢˊ ㄩˊ	twin	no	簡編本 辭典詞條:鯰魚	
+twin	捷運港墘站	ㄐㄧㄝˊ ㄩㄣˋ ㄍㄤˇ ㄑㄧㄢˊ ㄓㄢˋ	twin	no	簡編本 盲核:C03	
+twin	新堀江	ㄒㄧㄣ ㄎㄨ ㄐㄧㄤ	twin	no	簡編本 盲核:C03	
+twin	水鷚	ㄕㄨㄟˇ ㄌㄧㄡˋ	twin	no	重編本 盲核:C11	
+twin	海鸕鶿	ㄏㄞˇ ㄌㄨˊ ㄘˊ	twin	no	重編本 盲核:C11	
+twin	港墘	ㄍㄤˇ ㄑㄧㄢˊ	twin	no	簡編本 盲核:C03	
+twin	港墘站	ㄍㄤˇ ㄑㄧㄢˊ ㄓㄢˋ	twin	no	簡編本 盲核:C03	
+twin	道頓堀	ㄉㄠˋ ㄉㄨㄣˋ ㄎㄨ	twin	no	簡編本 盲核:C03	
+twin	鸕鶿	ㄌㄨˊ ㄘˊ	twin	no	重編本 盲核:C11	
+twin	鸕鶿科	ㄌㄨˊ ㄘˊ ㄎㄜ	twin	no	重編本 盲核:C11	
+twin	肉燥	ㄖㄡˋ ㄙㄠˋ	twin	no	重編本 辭典詞條:肉燥	
+twin	睚眥	ㄧㄚˊ ㄗˋ	twin	no	重編本 辭典詞條:睚眥	
+twin	酢漿草	ㄘㄨˋ ㄐㄧㄤ ㄘㄠˇ	twin	no	重編本 辭典詞條:酢漿草	
+twin	薴烯	ㄋㄧㄥˊ ㄒㄧ	twin	no	重編本 辭典詞條:薺薴	
+twin	京都念慈菴	ㄐㄧㄥ ㄉㄨ ㄋㄧㄢˋ ㄘˊ ㄢ	twin	no	重編本	
+twin	秘魯	ㄅㄧˋ ㄌㄨˇ	twin	no	簡編本	
+twin	祕魯	ㄅㄧˋ ㄌㄨˇ	twin	no	重編本 辭典詞條:祕魯	
+twin	肉燥飯	ㄖㄡˋ ㄙㄠˋ ㄈㄢˋ	twin	no	重編本 辭典詞條:肉燥	

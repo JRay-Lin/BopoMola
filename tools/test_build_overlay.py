@@ -14,6 +14,16 @@ SCORES = {2: -7.0, 3: -7.04116568, 4: -6.6, 5: -6.17843815}
 SYLLABLES = {"ㄐㄧㄚˇ", "ㄧˇ", "ㄅㄧㄥˇ", "ㄉㄧㄥ", "ㄨˋ", "ㄧ", "ㄧˋ", "ㄒㄧㄡ", "ㄍㄜ"}
 
 
+def char_only_refill(tc):
+    """Builds on mocked dumps lack most overlay words, so a twin row of the committed reading-refill.tsv would stop them (its word is not there):
+    point B.REFILL at a copy without the twin rows for the test. Twin rows are covered by RefillRows and ShippedOverlay."""
+    d = tempfile.mkdtemp(); tc.addCleanup(__import__("shutil").rmtree, d)
+    p = os.path.join(d, "reading-refill.tsv")
+    with open(B.REFILL, encoding="utf-8") as f, open(p, "w", encoding="utf-8") as g:
+        g.write("".join(l for l in f if not l.startswith("twin\t")))
+    patch = mock.patch.object(B, "REFILL", p); patch.start(); tc.addCleanup(patch.stop)
+
+
 def manual(text, taken=frozenset(), encoding="utf-8", tag="manual", refill=None, fixed=frozenset()):
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "m.tsv")
@@ -214,6 +224,7 @@ class OtherLayersAndMoedictSupplement(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory(); self.addCleanup(self.d.cleanup)
+        char_only_refill(self)
 
     def test_tails_only_keeps_the_moedict_rows_in_place(self):
         base = ime.Lexicon(B.BASE)
@@ -264,6 +275,9 @@ class OtherLayersAndMoedictSupplement(unittest.TestCase):
 
 class Supplement(unittest.TestCase):
     """docs/spec/lexicon-and-packs.md §2.14 `補詞`: supplement() on synthetic title pools and counts over the committed base; the real dumps, CC-CEDICT and corpora are not read."""
+    def setUp(self):
+        char_only_refill(self)
+
     @classmethod
     def setUpClass(cls):
         cls.base = ime.Lexicon(B.BASE)
@@ -467,6 +481,9 @@ class Supplement(unittest.TestCase):
 
 class BuildFlags(unittest.TestCase):
     """build() on synthetic dumps over the committed base: the default output is the old method's, the new flags change only what they say."""
+    def setUp(self):
+        char_only_refill(self)
+
     @classmethod
     def setUpClass(cls):
         cls.base = ime.Lexicon(B.BASE)
@@ -1008,17 +1025,17 @@ class RefillRows(unittest.TestCase):
 
     def test_a_secondary_reading_is_capped_at_the_floor_and_a_primary_takes_the_best_score(self):
         self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t\n", self.FIXED), ["ㄧˇ\t甲\t-6.8\trefill\n"])
-        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t\n", self.FIXED), ["ㄧˇ\t甲\t-5.0\trefill-pred\n"], "a primary stays in the prediction list")
+        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t\n", self.FIXED), ["ㄧˇ\t甲\t-5.0\trefill\n"], "a primary of a character the lexicon has stays out of the prediction list too")
         low = {("ㄐㄧㄚˇ", "甲"): -7.6}
         self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t\n", low), ["ㄧˇ\t甲\t-7.6\trefill\n"], "never above the character's best")
 
     def test_the_score_cap_column_lowers_the_score_only(self):
         self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t-7.12574196\n", self.FIXED), ["ㄧˇ\t甲\t-7.12574196\trefill\n"])
-        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t-6.5\n", self.FIXED), ["ㄧˇ\t甲\t-6.5\trefill-pred\n"])
+        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t-6.5\n", self.FIXED), ["ㄧˇ\t甲\t-6.5\trefill\n"])
         self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t-6.5\n", self.FIXED), ["ㄧˇ\t甲\t-6.8\trefill\n"], "a cap above the score changes nothing")
 
     def test_an_overlay_single_counts_as_the_characters_score(self):
-        self.assertEqual(refill("char\t乙\tㄧˋ\tprimary\tyes\t盲核:1\t\n", {}, earlier=["ㄧˇ\t乙\t-5.5\tmanual\n"]), ["ㄧˋ\t乙\t-5.5\trefill-pred\n"])
+        self.assertEqual(refill("char\t乙\tㄧˋ\tprimary\tyes\t盲核:1\t\n", {}, earlier=["ㄧˇ\t乙\t-5.5\tmanual\n"]), ["ㄧˋ\t乙\t-5.5\trefill\n"])
 
     def test_a_character_the_lexicon_lacks_takes_the_new_character_score(self):
         self.assertEqual(refill("char\t丁\tㄉㄧㄥ\tsecondary\tyes\tUnihan\t\n", self.FIXED), [f"ㄉㄧㄥ\t丁\t{B.REFILL_NEW_CHAR!r}\trefill-pred\n"], "the only reading of a new character is predicted, whatever the policy says")
@@ -1028,9 +1045,9 @@ class RefillRows(unittest.TestCase):
         self.assertEqual(refill("char\t甲\tㄧˇ\theld\tyes\t簡編本 閘門:G7\t\n", self.FIXED), [], "a held row is a record only too")
 
     def test_a_twin_copies_the_score_of_the_reading_it_differs_from_in_one_place(self):
-        self.assertEqual(refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", self.FIXED), ["ㄐㄧㄚˇ-ㄧˋ\t甲乙\t-7.2\trefill-pred\n"])
-        self.assertEqual(refill("twin\t乙甲\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", {}, earlier=[self.WIKT]), ["ㄐㄧㄚˇ-ㄧˋ\t乙甲\t-7.0\trefill-pred\n"],
-                         "a generated overlay word: the twin is tagged refill-pred, not wikt, so rebuild_tails drops and remakes it")
+        self.assertEqual(refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", self.FIXED), ["ㄐㄧㄚˇ-ㄧˋ\t甲乙\t-7.2\trefill\n"])
+        self.assertEqual(refill("twin\t乙甲\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", {}, earlier=[self.WIKT]), ["ㄐㄧㄚˇ-ㄧˋ\t乙甲\t-7.0\trefill\n"],
+                         "a generated overlay word: the twin is tagged refill, not wikt, so rebuild_tails drops and remakes it")
 
     def test_a_twin_with_the_one_sandhi_gets_its_sandhi_row(self):
         rows = refill("twin\t一休哥\tㄧ ㄒㄧㄡ ㄍㄜ\ttwin\tno\tx\t\n", {("ㄧ-ㄒㄧㄡ-ㄐㄧㄚˇ", "一休哥"): -7.0})
@@ -1045,7 +1062,7 @@ class RefillRows(unittest.TestCase):
         for text, what in (("char\t甲\tㄧˇ\tsecondary\tyes\n", "five fields"),
                            ("char\t甲\tㄧˇ\tsecondary\tyes\tx\n", "six fields"),
                            ("char\t甲\tㄧˇ\theld\tyes\tx 閘門:G7\t-7.3\n", "a cap on a row that writes nothing"),
-                           ("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\tx\t-7.3\n", "a cap on a twin"),
+                           ("char\t甲\tㄧˇ\theld\tyes\tx\t-7.3\n", "a cap on a held row"),
                            ("char\t甲\tㄧˇ\tsecondary\tyes\tx\t7.3\n", "a cap that is no negative decimal"),
                            ("char\t甲\tㄧˇ\ttwin\tyes\tx\t\n", "a policy of the other kind"),
                            ("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tyes\tx\t\n", "a twin marked clean"),
@@ -1067,8 +1084,17 @@ class RefillRows(unittest.TestCase):
             refill("char\t甲\tㄧˇ\tsecondary\tyes\tx\t\nchar\t甲\tㄧˇ\tprimary\tyes\tx\t\n", self.FIXED)
         with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: '甲乙' already has the reading ㄐㄧㄚˇ-ㄧˇ"):
             refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˇ\ttwin\tno\tx\t\n", self.FIXED)
-        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: twin '甲乙' ㄧˇ ㄐㄧㄚˇ differs from every reading"):
-            refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t\n", self.FIXED)
+
+    def test_a_twin_off_by_two_takes_the_nearest_readings_best_score_and_a_cap(self):
+        """S2 (§2.15): a dictionary reading or a multi-place swap may differ in two places; the score is the best of the readings fewest places away."""
+        fixed = {("ㄐㄧㄚˇ-ㄧˇ", "甲乙"): -7.2, ("ㄐㄧㄚˇ-ㄐㄧㄚˇ", "甲乙"): -6.5}
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t\n", fixed), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-6.5\trefill\n"],
+                         "ㄐㄧㄚˇ ㄐㄧㄚˇ is one place away, ㄐㄧㄚˇ ㄧˇ two: the score comes from the nearer one")
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t\n", {("ㄐㄧㄚˇ-ㄧˇ", "甲乙"): -7.2}), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-7.2\trefill\n"],
+                         "two places away from the only reading: that reading's score")
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t-7.30000000\n", fixed), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-7.3\trefill\n"], "a twin takes its cap")
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: bad refill row", msg="reject rows carry no cap"):
+            refill("char\t甲\tㄧˇ\treject\tyes\tx\t-7.3\n", self.FIXED)
 
     def test_tail_rows_puts_refill_rows_last_and_only_with_a_path(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1097,6 +1123,9 @@ class LateRemovals(unittest.TestCase):
     """docs/spec/lexicon-and-packs.md §2.3: whole-word Simplified forms written with characters Taiwan also uses (松散, with overlay-twin-keep.tsv
     exempting valid Taiwan words like 系上 and 挨到), and the reviewed drop list of typo forms (好高鶩遠). Neither was caught before: the sentence
     test only counts S and marker characters, and no table pairs 鶩 with 騖."""
+    def setUp(self):
+        char_only_refill(self)
+
     def test_phrase_twin(self):
         phrase = {"松散": "鬆散", "系上": "繫上", "挨到": "捱到", "干涉": "干涉", "花卷": "花捲", "谷城": "穀城", "面條": "麵條"}
         words, heads, keep = {"鬆散", "繫上", "捱到", "干涉", "花捲", "麵條"}, {"面條"}, {"系上", "挨到"}
