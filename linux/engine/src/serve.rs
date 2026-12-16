@@ -160,6 +160,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                     fw_cfg_gen = cfg.config_gen;
                 }
                 let fw_in = layout_ok && full_width.contains(&ctx);
+                crate::ibus::spawn_idle_trim_thread();
                 let (mut a, fw) = engine::key_with_full_width(
                     Owner { conn, ctx },
                     core_key,

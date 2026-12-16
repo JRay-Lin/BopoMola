@@ -1132,7 +1132,10 @@ public final class Shell {
         idleTrimSchedule(idleTrimMS) { [weak self] in
             guard let self, self.idleTrimGen == gen else { return }
             self.idleTrimArmed = false
-            guard !self.composing, !self.hasActiveBackgroundWork else { return }
+            guard !self.composing else { return }  // the composition's end arms it again
+            // Background work that blocks the trim ends with no arming of its own (a pack build's install, a rerank or prediction apply):
+            // wait another delay instead of dropping this trim.
+            guard !self.hasActiveBackgroundWork else { return self.armIdleTrim() }
             self.trimMemory()
         }
     }

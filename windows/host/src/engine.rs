@@ -645,7 +645,12 @@ fn config_cache() -> &'static RwLock<ConfigCache> {
 
 /// Refreshes `CONFIG_CACHE` from `Shared` (MUST be called strictly under `SHARED`).
 fn sync_config_cache(g: &Shared) {
-    SIMPLIFIED_OUTPUT.store(g.client_config.simplified_output, Ordering::Release);
+    let was = SIMPLIFIED_OUTPUT.swap(g.client_config.simplified_output, Ordering::AcqRel);
+    if was && !g.client_config.simplified_output {
+        // Turning Simplified output off counts as activity: the idle-trim loops skip an activity stamp they already trimmed (one
+        // that kept OpenCC while it was on), and this new stamp gives the next idle trim its chance to unload it (`SEC-3B-04`).
+        touch_activity();
+    }
     let mut cache = config_cache().write().unwrap_or_else(|_| exit(EXIT_POISONED));
     cache.client_config = g.client_config;
     cache.profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
@@ -1977,7 +1982,13 @@ fn wire_with(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bo
 
 fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool) -> Out {
     let simplified_on = SIMPLIFIED_OUTPUT.load(Ordering::Acquire);
-    let conv = if simplified_on { SIMPLIFIED.get() } else { None };
+    let mut conv = if simplified_on { SIMPLIFIED.get() } else { None };
+    // Runs outside `SHARED`. A trim can evict the converter between a settings path's preload and its commit of
+    // `simplified_output == true`; until that path's post-commit reload lands, a commit here loads the tables itself rather than
+    // send unconverted text. A failed load stays the existing Traditional fallback (`SEC-3B-04`).
+    if conv.is_none() && simplified_on && out.as_ref().is_some_and(|o| !o.commit.is_empty()) && SIMPLIFIED.ensure_loaded() {
+        conv = SIMPLIFIED.get();
+    }
     wire_with(config_gen, took_over, out, pending, pred_pending, simplified_on, conv.as_deref())
 }
 
@@ -2955,6 +2966,12 @@ pub mod probe {
 
     pub fn simplified_is_unloaded() -> bool {
         SIMPLIFIED.is_unloaded()
+    }
+
+    /// Unloads the converter whatever `simplified_output` says: the state a trim leaves between a settings path's commit of
+    /// `simplified_output == true` and its post-commit reload.
+    pub fn evict_simplified() {
+        drop(SIMPLIFIED.unload_if_loaded());
     }
 
     pub fn set_last_activity_secs(secs: u64) {

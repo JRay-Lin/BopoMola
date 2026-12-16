@@ -3592,6 +3592,14 @@ fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     let _ = type_keys(a, ACG_KEYS);
     let out1 = key(a, kind(ENTER));
     check(out1.commit == w("螺旋手里剑"), "wire() converts commit after update_in_place_field TOCTOU");
+    // A trim that evicted the converter after the commit published `simplified_output == true` but before the post-commit
+    // reload: a commit in that gap loads the tables itself instead of sending Traditional text.
+    probe::evict_simplified();
+    check(probe::simplified_is_unloaded(), "converter evicted while simplified_output is on");
+    let _ = type_keys(a, ACG_KEYS);
+    let out1b = key(a, kind(ENTER));
+    check(out1b.commit == w("螺旋手里剑"), "wire() loads the evicted converter and converts the commit");
+    check(probe::simplified_is_loaded(), "the commit left the converter loaded");
     engine::release(a);
 
     // 2. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
@@ -3628,6 +3636,17 @@ fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     let out3 = key(a, kind(ENTER));
     check(out3.commit == w("螺旋手里剑"), "wire() converts commit after install_rebuilt TOCTOU");
     engine::release(a);
+
+    // 4. Turning Simplified output off is new activity (the idle-trim loops then get a stamp they have not trimmed, and unload
+    //    OpenCC); turning it on is not.
+    const STAMP: u64 = 1_000_000_000;
+    probe::set_last_activity_secs(STAMP);
+    engine::update_in_place_field(|st| st.simplified_output = false);
+    let touched = engine::last_activity_secs();
+    check(touched != STAMP && touched <= engine::now_secs(), "turning Simplified off touched activity");
+    probe::set_last_activity_secs(STAMP);
+    engine::update_in_place_field(|st| st.simplified_output = true);
+    check(engine::last_activity_secs() == STAMP, "turning Simplified on left activity alone");
 
     // Restore baseline cleanly.
     let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");

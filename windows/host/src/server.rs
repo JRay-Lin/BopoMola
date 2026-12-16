@@ -457,9 +457,12 @@ fn run_memory_trim_loop() -> ! {
                 let wait = unsafe { WaitForSingleObject(handle.0, IDLE_TRIM_POLL_MS) };
                 match wait {
                     WAIT_OBJECT_0 => {
+                        // Read before the trim: activity after it (keys typed while the working set is emptied) rebuilds caches
+                        // and must keep its own idle trim. An activity between this read and the trim only costs a redundant one.
+                        let covered = engine::last_activity_secs();
                         let _ = engine::trim_memory(true);
                         engine::trim_process_working_set();
-                        last_trimmed_activity = Some(engine::last_activity_secs());
+                        last_trimmed_activity = Some(covered);
                         std::thread::sleep(LOW_MEM_COOLDOWN);
                     }
                     WAIT_TIMEOUT => {

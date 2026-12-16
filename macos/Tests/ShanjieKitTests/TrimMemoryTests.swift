@@ -233,6 +233,35 @@ final class TrimMemoryTests: XCTestCase {
         XCTAssertEqual(onTrimCalls, 1)
     }
 
+    /// (c2) A timer that background work blocked arms the next one, so the trim runs once the work is over, with no new
+    /// composition end or deactivate (`SEC-3B-08`).
+    func testIdleTrimRearmsWhileBackgroundWorkBlocks() {
+        let packBuilder = HeldPackBuilder()
+        let idleTimers = HeldTimers()
+        let shell = makeShell(packBuilder: packBuilder)
+        shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
+        var onTrimCalls = 0
+        shell.onTrimMemory = { onTrimCalls += 1 }
+
+        let c = Controller(shell)
+        c.session.activate()
+        shell.setQuotePack(true)
+        XCTAssertEqual(packBuilder.pending, 1)
+        c.session.deactivate()
+        XCTAssertEqual(idleTimers.pending.count, 1)
+
+        idleTimers.fireLast()  // the build is still in flight
+        XCTAssertEqual(onTrimCalls, 0)
+        XCTAssertEqual(idleTimers.pending.count, 1, "the blocked timer armed the next one")
+        XCTAssertEqual(idleTimers.pending.last?.ms, 60_000)
+
+        packBuilder.deliver()
+        XCTAssertTrue(spin { !shell.hasReady })
+        packBuilder.flushDisposed()
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 1)
+    }
+
     /// (d) `SimplifiedConverterState` releases on `trimMemory()` when `!simplifiedOutputOn`,
     /// reloads when re-enabled, and stays single-shot `.failed` on missing OpenCC resources (`SEC-3B-08`).
     func testSimplifiedConverterStateReleaseReloadAndSingleShotFailure() throws {

@@ -8318,10 +8318,10 @@ mod tests {
 
     /// `SEC-3B-01` + `SEC-3B-05`: 0-ULP bit-for-bit parity of Mode A streaming `mul_logits` across
     /// `Backend::Plain`, Apple `RouteA`, and Apple `Sme` for both zero and non-zero pre-filled `c`
-    /// (including `-0.0` entries) across `m in {1, 2, 17, 65}` on a multi-chunk vocabulary (`V = 1200`).
+    /// (including `-0.0` entries) across `m in {1, 2, 17, 65}` on a vocabulary (`V = 2186`) past one SME chunk (`stream_chunk_rows(512)` = 2048 rows): SME reads a second, 138-row chunk and Route A (512-column chunks) ends on a 138-column tail, the tail width of the shipped `V = 10378`. A much narrower Route A tail is not in this class: `V = 2051` (3 columns) differs by 2-5 ULP on M6 (`docs/spec/semantic-rerank.md` §2.4).
     #[test]
     fn mode_a_mul_logits_zero_ulp_parity_zero_and_nonzero_c() {
-        let (n_layer, n_head, d, ctx, v) = (1usize, 8usize, 512usize, 16usize, 1200usize);
+        let (n_layer, n_head, d, ctx, v) = (1usize, 8usize, 512usize, 16usize, 2186usize);
         let bytes = random_file_dims(Store::Int8, n_layer, n_head, d, ctx, v);
         let m_plain = TinyLm::parse(&bytes).unwrap();
         let (at, scales) = match &m_plain.emb.w {

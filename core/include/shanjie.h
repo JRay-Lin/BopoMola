@@ -67,7 +67,8 @@
  *    of one of those texts or variant-order.tsv that differs from the file in data_dir fails with 3 (never the texts instead).
  *    The texts must stay: their sizes are compared, and shanjie_engine_load_lm and the reading table read them. While anything still holds the mapping
  *    (the engine, or a handle that can outlive it: ShanjieShared, ShanjiePredJob, ShanjieRerankJob when it carries the colloquial
- *    term), it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
+ *    term), it must not be truncated or rewritten in place; replace it as the data files above (rename on Unix, after release on
+ *    Windows). No function or parameter changes.
  *  - data_dir may hold predidx-core.sjpi (the prediction index's always-on lexicon part precompiled,
  *    docs/spec/prediction-index-binary.md): when it is not there, shanjie_engine_load_lm builds that part as before; when it is
  *    there, shanjie_engine_load_lm validates it via a temporary mapping (`TempMapped`), then unmaps it and reads it on demand
@@ -714,13 +715,16 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   the n-gram keeps working. 1 for a NULL engine or path, 2 for a path that is not UTF-8. Does not change the rerank setting
 //   (set_rerank) or the current display. The file is validated via a temporary read-only mapping (`TempMapped`), then unmapped
 //   and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA; docs/spec/models.md §2.2): while the
-//   small model lives (this engine, and any ShanjieShared or engine built from it) it must not be truncated or rewritten in place
-//   (replace it by rename, or after freeing them). Nothing is written to disk; weight slices stream into a bounded reusable
-//   `WeightScratchSlot` (docs/spec/semantic-rerank.md §2.4).
+//   small model lives (this engine, and any ShanjieShared or engine built from it, and any rerank or prediction job not yet freed)
+//   it must not be truncated or rewritten in place. On Unix replace it by a rename on the same file system; on Windows the open
+//   handle (FILE_SHARE_READ) refuses a rename over the file, so replace it only after all of them are freed
+//   (docs/spec/windows-tip.md). Nothing is written to disk; weight slices stream into a bounded reusable `WeightScratchSlot`
+//   (docs/spec/semantic-rerank.md §2.4).
 int32_t shanjie_engine_load_tinylm(ShanjieEngine *engine, const char *path);
 // load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), validated through a temporary
 //   read-only mapping (`TempMapped`) then unmapped and read via `BlockFile` + the shared 4 KiB `BlockCache`
-//   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename).
+//   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename on Unix, after
+//   release on Windows).
 //   The engine takes the word sets of its k term
 //   from the lexicon it was created with (built from mcbpmf-data.txt, overlay-add.tsv and the pack rows it was created with; those files are not read
 //   again). May be

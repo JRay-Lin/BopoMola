@@ -213,9 +213,44 @@ pub fn update_composing_ctx(
     }
 }
 
+/// Calls `send` again while `busy` says its answer is the engine's `Busy` (the key was refused before it reached the core, so a
+/// retry applies it once), sleeping `backoff` between tries, for at most `budget`; then returns the last answer (IBus `send_key`).
+pub fn retry_busy<A, T>(
+    budget: std::time::Duration,
+    backoff: std::time::Duration,
+    busy: impl Fn(&A) -> bool,
+    mut send: impl FnMut() -> (A, T),
+) -> (A, T) {
+    let started = std::time::Instant::now();
+    loop {
+        let r = send();
+        if !busy(&r.0) || started.elapsed() + backoff > budget {
+            return r;
+        }
+        std::thread::sleep(backoff);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_busy_retries_until_a_real_answer_and_gives_up_at_the_budget() {
+        use std::time::{Duration, Instant};
+        let mut calls = 0;
+        let (a, n) = retry_busy(Duration::from_millis(200), Duration::from_millis(1), |a: &&str| *a == "busy", || {
+            calls += 1;
+            (if calls < 3 { "busy" } else { "out" }, calls)
+        });
+        assert!(a == "out" && n == 3, "two Busy answers are retried, the third answer is returned");
+
+        let started = Instant::now();
+        let (a, _) = retry_busy(Duration::from_millis(30), Duration::from_millis(2), |a: &&str| *a == "busy", || ("busy", ()));
+        let took = started.elapsed();
+        assert_eq!(a, "busy", "a lasting Busy is returned as Busy");
+        assert!(took >= Duration::from_millis(20) && took < Duration::from_millis(500), "gives up near the budget, took {took:?}");
+    }
 
     #[test]
     fn english_mid_composition_sends_the_layouts_character_without_shift() {

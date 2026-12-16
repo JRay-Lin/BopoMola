@@ -119,8 +119,8 @@ fn engine_startup_and_profile_switch_rss_hygiene() {
         eng.set_profile(Profile::Chat).expect("Engine::set_profile(Chat)");
         let _ = eng.set_rerank(true).expect("Engine::set_rerank(true)");
         let _ = eng.set_rerank_level(RerankLevel::Aggressive).expect("Engine::set_rerank_level");
-        // Type ㄓㄜˋ ㄍㄜ˙ ㄕˋ ㄑㄧㄥˊ (5 k 4 e k 7 g 4 f / 6) -> ambiguous Chinese sentence.
-        for ch in ['5', 'k', '4', 'e', 'k', '7', 'g', '4', 'f', '/', '6'] {
+        // Type ㄓㄜˋ ㄍㄜ˙ ㄕˋ ㄑㄧㄥˊ (5 k 4 e k 7 g 4 f u / 6) -> ambiguous Chinese sentence.
+        for ch in ['5', 'k', '4', 'e', 'k', '7', 'g', '4', 'f', 'u', '/', '6'] {
             let _ = eng.key(Key::ch(ch, 0)).expect("Engine::key");
         }
         let job = eng.take_rerank_job().expect("expected RerankJob after typing sentence");
