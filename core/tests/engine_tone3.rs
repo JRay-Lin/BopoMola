@@ -313,17 +313,18 @@ fn a_manual_word_first_through_sandhi_is_protected() {
 }
 
 /// Contract tone3-sandhi §2 C, §5: with the small model and the rerank on, a stretch whose n-gram first is a sandhi word goes to the rerank (it is no fuzzy path):
-/// a job holds it and `fuzzy_skips` stays 0.
+/// a job holds it and `fuzzy_skips` stays 0. 我等一 (n-gram margin under the shipped tau) rather than 我想, which is a confident no-op the engine makes no job
+/// for (PROP-3AB-RERANK-PRED, docs/spec/semantic-rerank.md §6.1).
 #[test]
 fn a_sandhi_first_path_is_reranked_not_skipped() {
     let mut e = app(true);
     e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
     e.set_rerank(true).unwrap();
-    let o = keys(&mut e, &["ㄨㄛˊ", "ㄒㄧㄤˇ"]);
-    assert_eq!(o.preedit, "我想", "premise: the n-gram first is read through sandhi (ㄨㄛˊ has no other reading)");
+    let o = keys(&mut e, &["ㄨㄛˊ", "ㄉㄥˇ", "ㄧ"]);
+    assert_eq!(o.preedit, "我等一", "premise: the n-gram first is read through sandhi (ㄨㄛˊ has no other reading)");
     assert_eq!(e.fuzzy_skips(), 0);
     let job = e.take_rerank_job().expect("a rerank job");
-    assert!(job.candidates().iter().any(|c| c.first().is_some_and(|f| f == "我想")), "the stretch is in the job, 我想 first");
+    assert!(job.candidates().iter().any(|c| c.first().is_some_and(|f| f == "我等一")), "the stretch is in the job, 我等一 first");
 }
 
 /// Every unaccepted second-tone syllable of the shipped lexicon (the App's packs): Xˊ for each one-syllable reading Xˇ, without a one-syllable entry itself.

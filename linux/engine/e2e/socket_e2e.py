@@ -139,6 +139,10 @@ def peer_pid(s):
     return struct.unpack("i", s.getsockopt(0, 2, 4))[0]  # SOL_LOCAL, LOCAL_PEERPID
 
 
+# eval/dev/acgmeme/examples.txt row 3: first only with the acgmeme pack (bit 256) under the App's default packs.
+ACGMEME_QUOTE_READING = "ㄌㄧㄡˊ ㄓㄜ˙ ㄖㄣˊ ㄌㄟˋ ㄉㄜ˙ ㄒㄧㄝˇ ㄇㄚ"
+
+
 class Engine:
     """One engine on a runtime folder of its own."""
 
@@ -733,10 +737,10 @@ def parity_w2_checks():
     finally:
         sp.stop()
 
-    # 2. PackMedical=1, PackLegal=1, PackAstro=1, and EnglishRawPreedit=1 on standard layout engine.
+    # 2. PackMedical=1, PackLegal=1, PackAstro=1, PackAcgmeme=1, and EnglishRawPreedit=1 on standard layout engine.
     d_pk = os.path.join(TMP, "data-w2-packs")
     os.makedirs(d_pk)
-    pk = Engine("w2-packs", d_pk, settings="PackMedical=1\nPackLegal=1\nPackAstro=1\nEnglishRawPreedit=1\n")
+    pk = Engine("w2-packs", d_pk, settings="PackMedical=1\nPackLegal=1\nPackAstro=1\nPackAcgmeme=1\nEnglishRawPreedit=1\n")
     try:
         s = pk.wait_ready()
         if not s:
@@ -745,8 +749,8 @@ def parity_w2_checks():
         t = Typist(s)
         conf_path = os.path.join(pk.config, "bopomola", "settings.conf")
         cfg = t.get_config()
-        check("PackMedical=1, PackLegal=1, PackAstro=1 load bits 32, 64, 128 in ClientConfig.loaded_packs_mask",
-              cfg is not None and (cfg[2] & 32) != 0 and (cfg[2] & 64) != 0 and (cfg[2] & 128) != 0, repr(cfg))
+        check("PackMedical=1, PackLegal=1, PackAstro=1, PackAcgmeme=1 load bits 32, 64, 128, 256 in ClientConfig.loaded_packs_mask",
+              cfg is not None and (cfg[2] & 32) != 0 and (cfg[2] & 64) != 0 and (cfg[2] & 128) != 0 and (cfg[2] & 256) != 0, repr(cfg))
 
         # Verify actual medical, legal, and astro pack words decode on the engine.
         med_out = t.sentence("ㄅㄧㄥˋ ㄌㄧˋ ㄓㄞ ㄧㄠˋ", learn=False)
@@ -755,6 +759,8 @@ def parity_w2_checks():
         check("PackMedical=1 decodes medical pack term 病歷摘要", med_out == "病歷摘要", repr(med_out))
         check("PackLegal=1 decodes legal pack term 罪刑法定", leg_out == "罪刑法定", repr(leg_out))
         check("PackAstro=1 decodes astro pack term 大阿爾克那", ast_out == "大阿爾克那", repr(ast_out))
+        acg_out = t.sentence(ACGMEME_QUOTE_READING, learn=False)
+        check("PackAcgmeme=1 decodes acgmeme pack quote 流著人類的血嗎", acg_out == "流著人類的血嗎", repr(acg_out))
 
         # EnglishRawPreedit=1 shows raw ASCII keycap 'h' instead of zhuyin 'ㄘ' for an incomplete syllable.
         o_raw = t.key(KIND_CHAR, ord("h"), learn=False)
@@ -762,13 +768,15 @@ def parity_w2_checks():
         check("EnglishRawPreedit=1 shows raw keycap 'h' in preedit for unfinished syllable",
               o_raw is not None and o_raw[2] == "h", repr(o_raw))
 
-        # Hot-reload off: PackMedical=0, PackLegal=0, PackAstro=0, EnglishRawPreedit=0.
-        write_atomic(conf_path, "PackMedical=0\nPackLegal=0\nPackAstro=0\nEnglishRawPreedit=0\n")
-        ok_off, cfg_off = wait_until(lambda: (lambda c: (c is not None and (c[2] & (32 | 64 | 128)) == 0, c))(t.get_config()))
+        # Hot-reload off: PackMedical=0, PackLegal=0, PackAstro=0, PackAcgmeme=0, EnglishRawPreedit=0.
+        write_atomic(conf_path, "PackMedical=0\nPackLegal=0\nPackAstro=0\nPackAcgmeme=0\nEnglishRawPreedit=0\n")
+        ok_off, cfg_off = wait_until(lambda: (lambda c: (c is not None and (c[2] & (32 | 64 | 128 | 256)) == 0, c))(t.get_config()))
         o_bopo = t.key(KIND_CHAR, ord("h"), learn=False)
         t.key(KIND_ESC, 0, learn=False)
-        check("Hot-reload PackMedical=0 PackLegal=0 PackAstro=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
+        check("Hot-reload PackMedical=0 PackLegal=0 PackAstro=0 PackAcgmeme=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
               ok_off and o_bopo is not None and o_bopo[2] == "ㄘ", repr((cfg_off, o_bopo)))
+        acg_off = t.sentence(ACGMEME_QUOTE_READING, learn=False)
+        check("Hot-reload PackAcgmeme=0 no longer decodes the acgmeme quote 流著人類的血嗎", acg_off is not None and len(acg_off) == 7 and acg_off != "流著人類的血嗎", repr(acg_off))
         t.s.close()
     finally:
         pk.stop()

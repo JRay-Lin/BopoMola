@@ -168,6 +168,9 @@ final class TimingTests: XCTestCase {
         XCTAssertEqual(reasons(rebuilt), [4, 4])
         e += rebuilt
         runner.drain()
+        // Without the sentence the switch committed as left context: repeated, every stretch is a confident no-op and no job is made
+        // (docs/spec/semantic-rerank.md §6.1).
+        c.client.selectedOverride = NSRange(location: NSNotFound, length: 0)
         c.type(RerankRow.etenKeys)
         runner.complete()
         e += Timing.shared.drain()
