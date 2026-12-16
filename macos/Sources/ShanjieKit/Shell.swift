@@ -465,6 +465,19 @@ public final class MemoryAstroPackStore: AstroPackStore {
     public init(_ astroPack: Bool? = nil) { self.astroPack = astroPack }
 }
 
+/// Where the "動畫迷因台詞" switch is kept (docs/spec/lexicon-and-packs.md §4.2): `nil` means never chosen, which is **off**, like `AstroPackStore`.
+@MainActor
+public protocol AcgmemePackStore: AnyObject {
+    var acgmemePack: Bool? { get set }
+}
+
+/// The in-memory AcgmemePackStore.
+@MainActor
+public final class MemoryAcgmemePackStore: AcgmemePackStore {
+    public var acgmemePack: Bool?
+    public init(_ acgmemePack: Bool? = nil) { self.acgmemePack = acgmemePack }
+}
+
 /// Where the candidate glass tint slider is kept (docs/spec/macos-shell.md §8.7): 0...1,
 /// `nil` means never set, which is 0 (no tint). Same arrangement as `DemoteStore`.
 @MainActor
@@ -861,8 +874,11 @@ public final class Shell {
     /// The law and regulation pack (default off, docs/spec/lexicon-and-packs.md §4.2): a bit of the same packs mask, so a change builds another engine. Before the astro pack in the settings order.
     private(set) var legalPackOn = false
     private let astroPackStore: AstroPackStore
-    /// The astrology and divination pack (default off, docs/spec/lexicon-and-packs.md §4.2): a bit of the same packs mask, so a change builds another engine. Last in the settings order.
+    /// The astrology and divination pack (default off, docs/spec/lexicon-and-packs.md §4.2): a bit of the same packs mask, so a change builds another engine. Before the anime meme quote pack in the settings order.
     private(set) var astroPackOn = false
+    private let acgmemePackStore: AcgmemePackStore
+    /// The anime meme quote pack (default off, docs/spec/lexicon-and-packs.md §4.2, §13): a bit of the same packs mask, so a change builds another engine. Last in the settings order.
+    private(set) var acgmemePackOn = false
     /// The packs in the settings order: mask bit, file in the packs directory, menu title. `packMask`, the missing-file check and the menu line all read this.
     private static let packTable: [(bit: UInt32, file: String, title: String)] = [
         (CoreEngine.packACG, "acg-add.tsv", MenuEntry.Text.acgPack),
@@ -873,10 +889,11 @@ public final class Shell {
         (CoreEngine.packMedical, "medical-add.tsv", MenuEntry.Text.medicalPack),
         (CoreEngine.packLegal, "legal-add.tsv", MenuEntry.Text.legalPack),
         (CoreEngine.packAstro, "astro-add.tsv", MenuEntry.Text.astroPack),
+        (CoreEngine.packAcgmeme, "acgmeme-add.tsv", MenuEntry.Text.acgmemePack),
     ]
     /// The mask `build()` passes to `shanjie_engine_new_packs`: one bit per switch that is on. The quote switch never chosen is off and the
-    /// IT, beauty and meme switches never chosen are on and the medical, legal and astro ones are off, so an app that never touched any builds with the ACG, IT, meme and beauty bits (29).
-    var packMask: UInt32 { (acgPackOn ? CoreEngine.packACG : 0) | (quotePackOn ? CoreEngine.packQuotes : 0) | (itPackOn ? CoreEngine.packIT : 0) | (memePackOn ? CoreEngine.packMeme : 0) | (beautyPackOn ? CoreEngine.packBeauty : 0) | (medicalPackOn ? CoreEngine.packMedical : 0) | (legalPackOn ? CoreEngine.packLegal : 0) | (astroPackOn ? CoreEngine.packAstro : 0) }
+    /// IT, beauty and meme switches never chosen are on and the medical, legal, astro and anime meme quote ones are off, so an app that never touched any builds with the ACG, IT, meme and beauty bits (29).
+    var packMask: UInt32 { (acgPackOn ? CoreEngine.packACG : 0) | (quotePackOn ? CoreEngine.packQuotes : 0) | (itPackOn ? CoreEngine.packIT : 0) | (memePackOn ? CoreEngine.packMeme : 0) | (beautyPackOn ? CoreEngine.packBeauty : 0) | (medicalPackOn ? CoreEngine.packMedical : 0) | (legalPackOn ? CoreEngine.packLegal : 0) | (astroPackOn ? CoreEngine.packAstro : 0) | (acgmemePackOn ? CoreEngine.packAcgmeme : 0) }
     /// The pack bits the current engine was really built with (docs/spec/lexicon-and-packs.md §4.2, §4.3): `packMask` when that build worked, less the bits
     /// whose file is missing (the core loads nothing for them); 0 after the pack-less retry and 0 with no engine. The menu's 已開啟的詞包 section reads this, never the stored choices.
     private(set) var loadedPackMask: UInt32 = 0
@@ -1283,6 +1300,7 @@ public final class Shell {
     /// `medicalPackStore`: the medical and drug-name pack switch (docs/spec/lexicon-and-packs.md §4.2). Defaults to an in-memory store like `memePackStore`; the app passes its own.
     /// `legalPackStore`: the law and regulation pack switch (docs/spec/lexicon-and-packs.md §4.2). Defaults to an in-memory store like `medicalPackStore`; the app passes its own.
     /// `astroPackStore`: the astrology and divination pack switch (docs/spec/lexicon-and-packs.md §4.2). Defaults to an in-memory store like `legalPackStore`; the app passes its own.
+    /// `acgmemePackStore`: the anime meme quote pack switch (docs/spec/lexicon-and-packs.md §4.2, §13). Defaults to an in-memory store like `astroPackStore`; the app passes its own.
     /// `glassTintStore`: the candidate glass tint (docs/spec/macos-shell.md §8.7). Required, like `demoteStore`.
     /// `candidateOrientationStore`: the candidate window's orientation (docs/spec/macos-shell.md §8.6.1). Required, like `glassTintStore`.
     /// `rerankStore`: the 語意校正 switch (docs/spec/semantic-rerank.md §8.2). Required, like `predictionStore`.
@@ -1330,6 +1348,7 @@ public final class Shell {
                 medicalPackStore: MedicalPackStore = MemoryMedicalPackStore(),
                 legalPackStore: LegalPackStore = MemoryLegalPackStore(),
                 astroPackStore: AstroPackStore = MemoryAstroPackStore(),
+                acgmemePackStore: AcgmemePackStore = MemoryAcgmemePackStore(),
                 shiftToggleStore: ShiftToggleStore = MemoryShiftToggleStore(),
                 shiftHint: ShiftHintPanel? = nil,
                 englishNoticeStore: EnglishNoticeStore = MemoryEnglishNoticeStore(),
@@ -1430,6 +1449,8 @@ public final class Shell {
         legalPackOn = legalPackStore.legalPack ?? false
         self.astroPackStore = astroPackStore
         astroPackOn = astroPackStore.astroPack ?? false
+        self.acgmemePackStore = acgmemePackStore
+        acgmemePackOn = acgmemePackStore.acgmemePack ?? false
         // The preference is read before the one engine is built (about 240 MB): building first
         // and switching after would build twice.
         mode = layoutStore.layout.flatMap(InputMode.init(rawValue:)) ?? .standard
@@ -2069,6 +2090,16 @@ public final class Shell {
         packsChanged()
         changed()
         Log.shell.debug("astro pack switched")
+    }
+
+    /// The settings switch (docs/spec/lexicon-and-packs.md §4.2): the same as `setAstroPack` for the anime meme quote pack.
+    func setAcgmemePack(_ on: Bool) {
+        guard on != acgmemePackOn else { return }
+        acgmemePackOn = on
+        acgmemePackStore.acgmemePack = on
+        packsChanged()
+        changed()
+        Log.shell.debug("acgmeme pack switched")
     }
 
     /// Whether the core's ASCII state is available, so that it keeps a composition through a switch to English (its `ascii_on()`): the
