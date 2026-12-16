@@ -11,9 +11,9 @@ Files: *
 Copyright: BopoMola contributors; Wikipedia, Wiktionary and Fandom contributors; CC-CEDICT contributors (MDBG); the other sources named in LICENSES/CC-BY-SA-4.0-attribution.txt
 License: CC-BY-SA-4.0
 Comment: The models (data/lm), the lexicon files and the word packs that CC-BY-SA-4.0-attribution.txt lists. The beauty pack
- (data/packs/beauty-*) is CC0; the medical, law and IT+AI packs also use data under the Open Government Data License v1
- (https://data.gov.tw/license); some lexicon rows use headwords of the Ministry of Education's dictionaries under
- CC BY-ND 3.0 Taiwan (MOE-dict-revised-terms.txt, MOE-dict-concised-terms.txt).
+ (data/packs/beauty-*) and the anime meme quote pack (data/packs/acgmeme-*) are CC0; the medical, law and IT+AI packs
+ also use data under the Open Government Data License v1 (https://data.gov.tw/license); some lexicon rows use headwords
+ of the Ministry of Education's dictionaries under CC BY-ND 3.0 Taiwan (MOE-dict-revised-terms.txt, MOE-dict-concised-terms.txt).
 
 Files: data/lexicon/mcbpmf-data.txt
 Copyright: The McBopomofo authors

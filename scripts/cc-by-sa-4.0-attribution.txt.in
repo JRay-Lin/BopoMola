@@ -191,6 +191,12 @@ packs/astro-add.tsv, packs/astro-boost.tsv, packs/astro-sources.tsv and packs/as
   Taiwanese web forum (counted only, no original text); (3) a hand-written list of classical and modern terminology by the project (CC0).
   Attribution: Wikipedia contributors.
 
+packs/acgmeme-add.tsv and packs/acgmeme.json: the optional anime meme quote word pack (short quote clauses and readings only, no scripts,
+  subtitles or images), released by the project under CC0 1.0; the quoted lines remain the work of their original rights holders. Courtesy
+  note: MyGO!!!!! / Ave Mujica candidate quotes were found with the help of miyago9267/mygo-searcher by @miyago9267
+  ( https://github.com/miyago9267/mygo-searcher ); none of its data files or code are copied, and every line was checked independently.
+  SpongeBob SquarePants candidate lines came from community submissions and were checked against the Taiwanese dub.
+
 chewing-symbols.dat: the symbol menu of key scheme 2, taken without change from libchewing-data (misc/symbols.dat, https://codeberg.org/chewing/libchewing-data ,
   commit f02d98c29aff9e0c471becad15b665d53aedcc77), licensed under the Creative Commons Attribution 4.0 International license (CC BY 4.0,
   https://creativecommons.org/licenses/by/4.0/ ; text: libchewing-data-CC-BY-4.0.txt). Attribution: the Chewing project contributors (libchewing-data).
