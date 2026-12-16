@@ -1513,9 +1513,10 @@ final class ShellTests: XCTestCase {
     }
 
     private func packShell(acg: MemoryAcgPackStore, it: MemoryItPackStore, beauty: MemoryBeautyPackStore = MemoryBeautyPackStore(false), meme: MemoryMemePackStore = MemoryMemePackStore(false),
-                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore(), astro: MemoryAstroPackStore = MemoryAstroPackStore()) -> Shell {
+                           quote: MemoryQuotePackStore = MemoryQuotePackStore(), medical: MemoryMedicalPackStore = MemoryMedicalPackStore(), legal: MemoryLegalPackStore = MemoryLegalPackStore(), astro: MemoryAstroPackStore = MemoryAstroPackStore(),
+                           acgmeme: MemoryAcgmemePackStore = MemoryAcgmemePackStore()) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro)
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: acg, quotePackStore: quote, glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), itPackStore: it, beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro, acgmemePackStore: acgmeme)
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the medical pack is off until chosen (unlike the beauty and meme packs): an app that never touched any switch builds with mask 29, the pack's file
@@ -1600,6 +1601,35 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(typed(), "風水渙", "on: the bundled boost row puts 風水渙 first")
         shell.setAstroPack(false)
         XCTAssertEqual(typed(), "風水換", "off again")
+    }
+
+    /// docs/spec/lexicon-and-packs.md §4.2, §13: the anime meme quote pack is off until chosen and leaves the unset preference untouched; with the
+    /// shipped data/packs/acgmeme-add.tsv (linked, not a fixture) the switch types one of its quotes, and off again it does not.
+    func testAcgmemePackIsOffUntilChosenAndTheShippedFileTypesItsQuote() throws {
+        try TestData.addBundledPack(to: resources)
+        try FileManager.default.createSymbolicLink(at: resources.appendingPathComponent("packs/acgmeme-add.tsv"),
+                                                   withDestinationURL: TestData.repo.appendingPathComponent("data/packs/acgmeme-add.tsv"))
+        let acgmeme = MemoryAcgmemePackStore()
+        let shell = packShell(acg: MemoryAcgPackStore(), it: MemoryItPackStore(), beauty: MemoryBeautyPackStore(), meme: MemoryMemePackStore(), acgmeme: acgmeme)
+        XCTAssertNotNil(shell.engine)
+        XCTAssertFalse(shell.acgmemePackOn)
+        XCTAssertEqual(shell.packMask, 29, "ACG, IT, meme and beauty; no acgmeme bit")
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packAcgmeme, 0)
+        XCTAssertNil(acgmeme.acgmemePack, "never written by reading it")
+        let typed = { () -> String in
+            let c = Controller(shell)
+            c.session.activate()
+            c.type(TestData.acgmemeShippedKeys)
+            return c.client.marked
+        }
+        XCTAssertNotEqual(typed(), TestData.acgmemeShippedQuote, "off: the default packs do not put the quote first")
+        shell.setAcgmemePack(true)
+        XCTAssertEqual(acgmeme.acgmemePack, true)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packAcgmeme, CoreEngine.packAcgmeme)
+        XCTAssertEqual(typed(), TestData.acgmemeShippedQuote, "on: the shipped pack row puts the quote first")
+        shell.setAcgmemePack(false)
+        XCTAssertEqual(shell.loadedPackMask & CoreEngine.packAcgmeme, 0)
+        XCTAssertNotEqual(typed(), TestData.acgmemeShippedQuote, "off again")
     }
 
     /// docs/spec/lexicon-and-packs.md §4.2: the switch writes the preference, the mask and the typed result follow, and a new shell built on the same store (a restart) starts with it.

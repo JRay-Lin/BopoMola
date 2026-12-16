@@ -3333,9 +3333,9 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
         ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "\u{2014}\u{2014}"), ('=', "＋"), ('[', "『"),
         (']', "』"), ('\\', "｜"), (';', "："), ('\'', "\u{FF02}"), (',', "《"), ('.', "》"), ('/', "？"),
     ];
-    const PLAIN_KEYS: [(char, &str); 9] = [
+    const PLAIN_KEYS: [(char, &str); 8] = [
         (',', "，"), ('.', "。"), (';', "；"), ('/', "／"),
-        ('`', "·"), ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
+        ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
     ];
 
     for scheme in [0u32, 2] {
@@ -3361,6 +3361,20 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
             let o = e.key(plain(ch)).unwrap();
             assert!(o.handled && o.commit == format!("你好{want}") && o.preedit.is_empty(), "scheme {scheme} comp {ch}");
         }
+        // Plain '`' opens the punctuation leader when half_punct bit 21 is off, then '`' + '`' commits '·'.
+        let mut e = flypy();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_punct_layout(3).unwrap();
+        let lead = e.key(plain('`')).unwrap();
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "`");
+        let o = e.key(plain('`')).unwrap();
+        assert!(o.handled && o.commit == "·" && o.preedit.is_empty(), "scheme {scheme} empty ` + `");
+
+        typ(&mut e, "nihk");
+        let lead = e.key(plain('`')).unwrap();
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "你好`");
+        let o = e.key(plain('`')).unwrap();
+        assert!(o.handled && o.commit == "你好·" && o.preedit.is_empty(), "scheme {scheme} comp ` + `");
         // Plain '-' / '=' pass through on empty and page candidates while composing; Ctrl+\ gives 、.
         let mut e = flypy();
         e.set_key_scheme(scheme).unwrap();
@@ -3442,5 +3456,424 @@ fn punct_layout_3_keys_half_punct_and_schemes_in_flypy() {
     latched.set_key_scheme(0).unwrap();
     typ(&mut latched, "nihk");
     latched.set_key_scheme(1).unwrap();
+    let lead = latched.key(plain('`')).unwrap();
+    assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "你好`");
     assert_eq!(latched.key(plain('`')).unwrap().commit, "你好·");
+}
+
+#[test]
+fn flypy_scheme_1_backtick_leader_matrix_and_states() {
+    const MS_PLAIN: [(char, &str); 21] = [
+        ('`', "‵"), ('1', "１"), ('2', "２"), ('3', "３"), ('4', "４"), ('5', "５"),
+        ('6', "６"), ('7', "７"), ('8', "８"), ('9', "９"), ('0', "０"), ('-', "－"),
+        ('=', "＝"), ('[', "［"), (']', "］"), ('\\', "＼"), (';', "；"), ('\'', "、"),
+        (',', "，"), ('.', "。"), ('/', "／"),
+    ];
+    const MS_SHIFT: [(char, &str); 21] = [
+        ('`', "～"), ('1', "！"), ('2', "＠"), ('3', "＃"), ('4', "＄"), ('5', "％"),
+        ('6', "︿"), ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "＿"),
+        ('=', "＋"), ('[', "｛"), (']', "｝"), ('\\', "｜"), (';', "："), ('\'', "＂"),
+        (',', "＜"), ('.', "＞"), ('/', "？"),
+    ];
+    let has_alts = |mark: &str| matches!(mark, "［" | "］" | "；" | "、" | "，" | "。" | "｛" | "｝" | "：");
+
+    // All 42 follow-up keys on both empty and composing states.
+    for (is_shift, table) in [(false, &MS_PLAIN[..]), (true, &MS_SHIFT[..])] {
+        for &(ch, want) in table {
+            for composing in [false, true] {
+                let mut e = flypy();
+                e.set_key_scheme(1).unwrap();
+                e.set_half_punct(HALF_PUNCT_ALL_MASK).unwrap();
+                let prefix = if composing {
+                    typ(&mut e, "nihk");
+                    "你好"
+                } else {
+                    ""
+                };
+                let prefix_u16 = prefix.encode_utf16().count() as u32;
+                let lead = e.key(plain('`')).unwrap();
+                assert!(lead.handled && lead.commit.is_empty() && lead.preedit == format!("{prefix}`"));
+                assert!(lead.candidates.is_empty() && lead.selected.is_none());
+                assert_eq!((lead.active_span_utf16_start, lead.active_span_utf16_len), (prefix_u16, 1));
+
+                let k = if is_shift { shift(ch) } else { plain(ch) };
+                let out = e.key(k).unwrap();
+                assert!(out.handled, "shift={is_shift} ch={ch} comp={composing}");
+                if has_alts(want) {
+                    assert!(out.commit.is_empty(), "multi-entry {want} opens window instead of committing");
+                    assert_eq!(out.preedit, format!("{prefix}{want}"));
+                    assert_eq!(out.candidates.first().map(String::as_str), Some(want));
+                    assert!(out.candidates.len() > 1);
+                    assert_eq!(out.selected, Some(0));
+                    assert_eq!((out.active_span_utf16_start, out.active_span_utf16_len), (prefix_u16, 1));
+                    let chosen = e.key(Key::new(KeyKind::Space)).unwrap();
+                    assert!(chosen.handled && chosen.commit == format!("{prefix}{want}") && chosen.preedit.is_empty());
+                } else {
+                    assert_eq!(out.commit, format!("{prefix}{want}"), "single-entry {want}");
+                    assert!(out.preedit.is_empty() && out.candidates.is_empty());
+                }
+            }
+        }
+    }
+
+    // Canceling leader (Esc / Backspace) restores empty or underlying nihk composition + candidates intact.
+    for cancel in [KeyKind::Esc, KeyKind::Backspace] {
+        let mut empty = flypy();
+        empty.set_key_scheme(1).unwrap();
+        let _ = empty.key(plain('`')).unwrap();
+        let out = empty.key(Key::new(cancel)).unwrap();
+        assert!(out.handled && out.preedit.is_empty() && out.commit.is_empty() && out.candidates.is_empty());
+
+        let mut comp = flypy();
+        comp.set_key_scheme(1).unwrap();
+        let before = typ(&mut comp, "nihk");
+        let _ = comp.key(plain('`')).unwrap();
+        let out = comp.key(Key::new(cancel)).unwrap();
+        assert!(out.handled && out.commit.is_empty());
+        assert_eq!(out.preedit, before.preedit);
+        assert_eq!(out.candidates, before.candidates);
+        assert_eq!(out.selected, before.selected);
+    }
+
+    // Enter / Shift+Enter in Leader commits [prefix] + '`'.
+    for m in [0u32, MOD_SHIFT] {
+        let mut e = flypy();
+        e.set_key_scheme(1).unwrap();
+        let _ = e.key(plain('`')).unwrap();
+        let o = e.key(Key { modifiers: m, ..Key::new(KeyKind::Enter) }).unwrap();
+        assert!(o.handled && o.commit == "`" && o.preedit.is_empty());
+
+        typ(&mut e, "nihk");
+        let _ = e.key(plain('`')).unwrap();
+        let o = e.key(Key { modifiers: m, ..Key::new(KeyKind::Enter) }).unwrap();
+        assert!(o.handled && o.commit == "你好`" && o.preedit.is_empty());
+    }
+
+    // Open English run settles into confirmed token before entering Leader; Esc restores run token.
+    let mut en = flypy();
+    en.set_english(true).unwrap();
+    en.set_key_scheme(1).unwrap();
+    let _ = en.key(shift('A')).unwrap();
+    let lead = en.key(plain('`')).unwrap();
+    assert_eq!(lead.preedit, "A`");
+    let esc = en.key(Key::new(KeyKind::Esc)).unwrap();
+    assert_eq!(esc.preedit, "A");
+    let _ = en.key(plain('`')).unwrap();
+    let done = en.key(plain('1')).unwrap();
+    assert_eq!(done.commit, "A１");
+
+    // Rule 1m, Rule 1o, Rule 1, keypad, and page/pick behavior inside Leader & Window.
+    let mut e = flypy();
+    e.set_key_scheme(1).unwrap();
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    // Keypad keys are eaten in Leader without dropping Leader.
+    let kp = e.key(Key::keypad('1', 0)).unwrap();
+    assert!(kp.handled && kp.commit.is_empty() && kp.preedit == "你好`");
+    // Rule 1o eaten without dropping Leader.
+    let opt = e.key(Key::ch('1', MOD_OPTION)).unwrap();
+    assert!(opt.handled && opt.commit.is_empty() && opt.preedit == "你好`");
+    // Rule 1 passes through without dropping Leader.
+    let caps = e.key(Key::ch('a', MOD_CAPSLOCK)).unwrap();
+    assert!(!caps.handled && caps.commit.is_empty());
+    let ctrl_a = e.key(Key::ch('a', MOD_CONTROL)).unwrap();
+    assert!(!ctrl_a.handled && ctrl_a.commit.is_empty());
+    // pick / page in Leader do not select or mutate.
+    assert!(e.pick(0).unwrap().is_none());
+    assert!(!e.page(1).unwrap().unwrap().handled);
+    // Rule 1m drops Leader and commits composition + mark.
+    let r1m = e.key(Key::ch(',', MOD_CONTROL)).unwrap();
+    assert_eq!(r1m.commit, "你好，");
+    assert!(r1m.preedit.is_empty());
+
+    // Inside Window: Rule 1o & Rule 1 preserve window; keypad '2' picks 2nd MS_DEFAULT_PUNCT item; Rule 1m drops window.
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let win = e.key(plain('[')).unwrap();
+    assert_eq!(win.candidates[0], "［");
+    assert_eq!(win.candidates[1], "「");
+    assert!(e.key(Key::ch('6', MOD_OPTION | MOD_SHIFT)).unwrap().handled);
+    assert!(!e.key(Key::ch('a', MOD_CAPSLOCK)).unwrap().handled);
+    let kp_pick = e.key(Key::keypad('2', 0)).unwrap();
+    assert_eq!(kp_pick.commit, "你好「");
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain('[')).unwrap();
+    assert_eq!(e.key(Key::ch('1', MOD_CONTROL | MOD_SHIFT)).unwrap().commit, "你好！");
+
+    // State lifecycle: set_ascii(true), set_key_scheme switches, and ResetMode::{Commit,CommitFinished,Discard}.
+    let _ = e.key(plain('`')).unwrap();
+    let asc = e.set_ascii(true).unwrap();
+    assert!(asc.preedit.is_empty() && asc.commit.is_empty());
+    e.set_ascii(false).unwrap();
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    e.set_key_scheme(0).unwrap();
+    let after_sw = e.key(Key::new(KeyKind::Esc)).unwrap();
+    assert!(after_sw.preedit.is_empty(), "switching scheme dropped Leader so Esc cleared nihk");
+
+    // Window stays latched to ms=true after set_key_scheme(0).
+    e.set_key_scheme(1).unwrap();
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain('[')).unwrap();
+    e.set_key_scheme(0).unwrap();
+    let sh_enter = e.key(Key { modifiers: MOD_SHIFT, ..Key::new(KeyKind::Enter) }).unwrap();
+    assert_eq!(sh_enter.preedit, "你好", "latched ms=true Window closes on Shift+Enter rather than committing");
+    let _ = e.key(Key::new(KeyKind::Esc)).unwrap();
+
+    // ResetMode handling.
+    e.set_key_scheme(1).unwrap();
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    assert_eq!(e.reset(ResetMode::Commit).commit, "你好`");
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain('[')).unwrap();
+    assert_eq!(e.reset(ResetMode::Commit).commit, "你好［");
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain('[')).unwrap();
+    assert_eq!(e.reset(ResetMode::CommitFinished).commit, "你好");
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    assert!(e.reset(ResetMode::Discard).commit.is_empty());
+
+    // MS_DEFAULT_PUNCT never leaks into key_scheme == 0 (via ` + `;` under custom scheme where `;` -> `；` has no DEFAULT_PUNCT entry).
+    let mut mac = flypy();
+    mac.set_key_scheme(0).unwrap();
+    let _ = mac.key(plain('`')).unwrap();
+    let o = mac.key(plain(';')).unwrap();
+    assert_eq!(o.commit, "；", "scheme 0 must not open MS_DEFAULT_PUNCT for ；");
+}
+
+#[test]
+fn flypy_punctuation_candidate_window_tables_navigation_and_half_punct() {
+    // 1. Key scheme 0 DEFAULT_PUNCT, Ctrl+\, single-entry immediate commit.
+    let mut e = flypy();
+    let _ = e.key(plain('`')).unwrap();
+    let win = e.key(plain(',')).unwrap();
+    assert_eq!(win.candidates, ["，", "〈", "《", "︿", "︽"]);
+    let picked = e.key(plain('3')).unwrap();
+    assert_eq!(picked.commit, "《");
+
+    // Ctrl+\ commits 、 immediately from both Leader and Window under scheme 0; ` + \ opens ["、", "＼", "／"].
+    let _ = e.key(plain('`')).unwrap();
+    let cbs_leader = e.key(Key::ch('\\', MOD_CONTROL)).unwrap();
+    assert!(cbs_leader.handled && cbs_leader.commit == "、" && cbs_leader.preedit.is_empty());
+
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain(',')).unwrap();
+    let cbs_win = e.key(Key::ch('\\', MOD_CONTROL)).unwrap();
+    assert!(cbs_win.handled && cbs_win.commit == "、" && cbs_win.preedit.is_empty());
+
+    let _ = e.key(plain('`')).unwrap();
+    let bs_win = e.key(plain('\\')).unwrap();
+    assert_eq!(bs_win.candidates, ["、", "＼", "／"]);
+    let _ = e.key(Key::new(KeyKind::Esc)).unwrap();
+
+    // Stray letters / '0' in an open Window are eaten without closing it (both schemes 0 and 1); scheme 0 -> 1/2 drops Leader.
+    for scheme in [0u32, 1] {
+        e.set_key_scheme(scheme).unwrap();
+        let _ = e.key(plain('`')).unwrap();
+        let _ = e.key(plain(',')).unwrap();
+        let eat_a = e.key(plain('a')).unwrap();
+        assert!(eat_a.handled && eat_a.commit.is_empty() && !eat_a.candidates.is_empty(), "scheme {scheme} letter eaten in Window");
+        let eat_0 = e.key(plain('0')).unwrap();
+        assert!(eat_0.handled && eat_0.commit.is_empty() && !eat_0.candidates.is_empty(), "scheme {scheme} '0' eaten in Window");
+        let _ = e.key(Key::new(KeyKind::Esc)).unwrap();
+    }
+    e.set_key_scheme(0).unwrap();
+    for target_scheme in [1u32, 2] {
+        typ(&mut e, "nihk");
+        let _ = e.key(plain('`')).unwrap();
+        e.set_key_scheme(target_scheme).unwrap();
+        assert!(e.key(Key::new(KeyKind::Esc)).unwrap().preedit.is_empty(), "switching scheme 0->{target_scheme} drops Leader");
+        e.set_key_scheme(0).unwrap();
+    }
+
+    let _ = e.key(plain('`')).unwrap();
+    let excl = e.key(shift('1')).unwrap();
+    assert_eq!(excl.commit, "！");
+
+    // 2. Custom set_punctuation (……, ——, 《》, 【】 and >9 items) + paging + nav + horizontal/vertical grids + Shift+Enter/Cmd+BS/Option+BS.
+    let custom = "，\t、\t《\t︿\t︽\t¹\t²\t³\t⁴\t⁵\t⁶\t⁷\n\
+                  。\t．\t……\t⋯⋯\n\
+                  、\t——\t—\n\
+                  「\t『\t【\t】\t《\t》\n";
+    assert!(e.set_punctuation(custom));
+    e.set_candidate_vertical(true).unwrap();
+
+    typ(&mut e, "nihk");
+    let _ = e.key(plain('`')).unwrap();
+    let dot_win = e.key(plain('.')).unwrap();
+    assert!(dot_win.candidates.contains(&"\u{2026}\u{2026}".to_string()));
+    assert_eq!(e.key(Key::new(KeyKind::Down)).unwrap().selected, Some(1));
+    // Cmd+Backspace in Window is an eaten no-op and preserves window + Chinese state.
+    let cmd_bs = e.key(Key { modifiers: MOD_COMMAND, ..Key::new(KeyKind::Backspace) }).unwrap();
+    assert!(cmd_bs.handled && cmd_bs.preedit == "你好。" && cmd_bs.selected == Some(1));
+    // Option+Backspace in scheme 0 cancels Window and restores nihk.
+    let opt_bs = e.key(Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) }).unwrap();
+    assert!(opt_bs.handled && opt_bs.preedit == "你好" && opt_bs.candidates[0] == "你好");
+
+    // Multi-page >9 items: '-', '=', PageDown/PageUp, Engine::page, Engine::pick.
+    let _ = e.key(plain('`')).unwrap();
+    let p0 = e.key(plain(',')).unwrap();
+    assert_eq!(p0.total as usize, 12);
+    assert_eq!(p0.first, 0);
+    assert_eq!(p0.candidates.len(), PAGE_SIZE);
+    let p1 = e.key(Key::new(KeyKind::PageDown)).unwrap();
+    assert_eq!(p1.first, 3);
+    assert_eq!(p1.candidates.len(), PAGE_SIZE);
+    let p0_back = e.key(Key::new(KeyKind::PageUp)).unwrap();
+    assert_eq!(p0_back.first, 0);
+    assert_eq!(e.key(plain('=')).unwrap().first, 3);
+    assert_eq!(e.key(plain('-')).unwrap().first, 0);
+    assert!(e.page(2).unwrap().is_none());
+    assert_eq!(e.page(1).unwrap().unwrap().first, 3);
+    assert!(e.pick(9).unwrap().is_none());
+    let picked = e.pick(1).unwrap().unwrap();
+    assert_eq!(picked.commit, "你好︽");
+
+    // Horizontal mode: PageDown passes through; Down expands 5x9 grid and second Down moves to row 2; Shift+Enter in !ms confirms highlighted item.
+    e.set_candidate_vertical(false).unwrap();
+    let _ = e.key(plain('`')).unwrap();
+    let _ = e.key(plain(',')).unwrap();
+    assert!(!e.key(Key::new(KeyKind::PageDown)).unwrap().handled);
+    let exp = e.key(Key::new(KeyKind::Down)).unwrap();
+    assert_eq!(exp.columns, PAGE_SIZE as u32);
+    let moved = e.key(Key::new(KeyKind::Down)).unwrap();
+    assert_eq!(moved.selected, Some(PAGE_SIZE));
+    let sh_enter = e.key(Key { modifiers: MOD_SHIFT, ..Key::new(KeyKind::Enter) }).unwrap();
+    assert!(sh_enter.handled && sh_enter.commit == "⁵");
+
+    // Vertical 3x9 expansion and End navigation under ms=true.
+    let big = "［\t「\t『\t【\t】\t《\t》\t（\t）\t〔\t〕\t｛\t｝\t〈\t〉\t〖\t〗\t～\t！\t？\t；\t：\t、\t。\t，\t…\t—\t·\t‧\n";
+    let mut ms = flypy();
+    ms.set_key_scheme(1).unwrap();
+    ms.set_candidate_vertical(true).unwrap();
+    ms.set_vertical_expand(true).unwrap();
+    assert!(ms.set_punctuation(big));
+    let _ = ms.key(plain('`')).unwrap();
+    let w = ms.key(plain('[')).unwrap();
+    assert_eq!(w.vertical, 1);
+    let expanded = ms.key(Key::new(KeyKind::Tab)).unwrap();
+    assert_eq!(expanded.columns, 3);
+    let end = ms.key(Key::new(KeyKind::End)).unwrap();
+    assert_eq!(end.selected, Some((end.total - 1 - end.first) as usize));
+    let _ = ms.key(Key::new(KeyKind::Esc)).unwrap();
+
+    // 3. Key scheme 2 + punct_layout 2 uses CHEWING_DOWN_ROWS.
+    let mut s2 = flypy();
+    s2.set_key_scheme(2).unwrap();
+    s2.set_punct_layout(2).unwrap();
+    let _ = s2.key(plain('`')).unwrap();
+    assert_eq!(s2.key(plain('[')).unwrap().candidates, ["「", "『", "《", "〈", "【", "〔"]);
+    let _ = s2.key(Key::new(KeyKind::Esc)).unwrap();
+    let _ = s2.key(plain('`')).unwrap();
+    assert_eq!(s2.key(plain('\'')).unwrap().candidates, ["、", "＂", "＇", "…", "‥"]);
+    let _ = s2.key(Key::new(KeyKind::Esc)).unwrap();
+
+    // 4. half_punct bit 21 & half_punct_full under schemes 0 and 2.
+    for scheme in [0u32, 2] {
+        let mut hp = flypy();
+        hp.set_key_scheme(scheme).unwrap();
+        hp.set_half_punct(1 << 21).unwrap();
+        assert_eq!(hp.key(plain('`')).unwrap().commit, "`");
+        typ(&mut hp, "nihk");
+        assert_eq!(hp.key(plain('`')).unwrap().commit, "你好`");
+
+        hp.set_half_punct(HALF_PUNCT_DEFAULT_MASK).unwrap();
+        assert_eq!(hp.key(plain('`')).unwrap().commit, "`");
+
+        // Bit 21 OFF + other bits ON: '`' opens leader, follow-up expands half_punct_full.
+        hp.set_half_punct(HALF_PUNCT_ALL_MASK & !(1 << 21)).unwrap();
+        hp.set_punct_layout(3).unwrap();
+        let _ = hp.key(plain('`')).unwrap();
+        assert_eq!(hp.key(shift('6')).unwrap().candidates, ["^", "\u{2026}\u{2026}", "＾"]);
+        let _ = hp.key(Key::new(KeyKind::Esc)).unwrap();
+        let _ = hp.key(plain('`')).unwrap();
+        assert_eq!(hp.key(shift('-')).unwrap().candidates, ["_", "\u{2014}\u{2014}", "＿"]);
+        let _ = hp.key(Key::new(KeyKind::Esc)).unwrap();
+        let _ = hp.key(plain('`')).unwrap();
+        let brk = hp.key(plain('[')).unwrap();
+        assert_eq!(&brk.candidates[..3], ["[", "「", "［"]);
+        let _ = hp.key(Key::new(KeyKind::Esc)).unwrap();
+
+        hp.set_punct_layout(0).unwrap();
+        let _ = hp.key(plain('`')).unwrap();
+        assert_eq!(hp.key(shift(',')).unwrap().candidates, ["<", "，", "＜", "〈", "《", "︿", "︽"]);
+        let _ = hp.key(Key::new(KeyKind::Esc)).unwrap();
+    }
+
+    // 5. apply_rerank returns Ok(None) while PunctPopup Leader or Window is open (when tinylm.sjtl exists).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let tinylm = root.join("data/lm/tinylm.sjtl");
+    if tinylm.exists() {
+        let mut base = Engine::new(&root.join("data/lexicon"), Layout::Flypy).unwrap();
+        base.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        base.load_tinylm(&tinylm).unwrap();
+        let shared = base.share().unwrap();
+        let mut re = Engine::new_shared(&shared, Layout::Flypy, None).unwrap();
+        re.set_rerank(true).unwrap();
+        re.set_key_scheme(1).unwrap();
+        let _ = typ(&mut re, "wodgyixwzlgoqu");
+        let job = re.take_rerank_job().expect("pending Flypy rerank job");
+        let _ = re.key(plain('`')).unwrap();
+        let res = job.run();
+        assert!(re.apply_rerank(res).unwrap().is_none(), "rerank must not overwrite open Leader");
+    }
+}
+
+#[test]
+fn punct_popup_vertical_expand_and_latched_half_punct_regressions() {
+    // 1. Only key_scheme 1 vertical punctuation popups expand into 3 columns on Tab;
+    //    key_scheme 0 and 2 stay single-column even with vertical_expand enabled.
+    let custom_12 = "，\t①\t②\t③\t④\t⑤\t⑥\t⑦\t⑧\t⑨\t⑩\t⑪\n";
+    for scheme in [0u32, 2] {
+        let mut e = flypy();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_candidate_vertical(true).unwrap();
+        e.set_vertical_expand(true).unwrap();
+        assert!(e.set_punctuation(custom_12));
+        let _ = e.key(plain('`')).unwrap();
+        let open = e.key(plain(',')).unwrap();
+        assert_eq!(open.total, 12, "scheme {scheme} should open 12 comma candidates");
+        assert_eq!(open.columns, 0);
+        let after_tab = e.key(Key::new(KeyKind::Tab)).unwrap();
+        assert_eq!(after_tab.columns, 0, "scheme {scheme} must not expand to 3 columns on Tab");
+    }
+    {
+        let mut e = flypy();
+        e.set_key_scheme(1).unwrap();
+        e.set_candidate_vertical(true).unwrap();
+        e.set_vertical_expand(true).unwrap();
+        assert!(e.set_punctuation(custom_12));
+        let _ = e.key(plain('`')).unwrap();
+        let open = e.key(plain(',')).unwrap();
+        assert_eq!(open.total, 12);
+        let after_tab = e.key(Key::new(KeyKind::Tab)).unwrap();
+        assert_eq!(after_tab.columns, 3, "scheme 1 vertical popup should still expand to 3 columns on Tab");
+    }
+
+    // 2. Flypy and Pinyin: switching key_scheme 0 -> 1 while Chinese candidates are open latches ms=false
+    //    for the backtick leader and its half_punct_full lookup under punct_layout 3.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (name, layout, keys) in [("Flypy", Layout::Flypy, "nihk"), ("Pinyin", Layout::Pinyin, "nihao")] {
+        let mut e = Engine::new(&root.join("data/lexicon"), layout).unwrap();
+        e.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        e.set_key_scheme(0).unwrap();
+        e.set_punct_layout(3).unwrap();
+        e.set_half_punct(1 << 6).unwrap();
+        let comp = typ(&mut e, keys);
+        assert!(!comp.candidates.is_empty(), "layout {name}: prerequisite Chinese candidates open");
+        e.set_key_scheme(1).unwrap();
+        let _ = e.key(plain('`')).unwrap();
+        let popup = e.key(shift('6')).unwrap();
+        assert_eq!(
+            popup.candidates,
+            ["^", "\u{2026}\u{2026}", "＾"],
+            "layout {name}: half_punct_full must follow latched scheme (not live key_scheme 1)"
+        );
+    }
 }
