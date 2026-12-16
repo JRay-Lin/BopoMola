@@ -204,13 +204,16 @@ fn k_counts_the_pack_words_the_engine_was_built_with() {
     assert_eq!((k(PACK_ACG), k(0)), (1, 0));
 }
 
-/// Rows 81 and 159 of eval/dev/user-reported.txt (public), the two rows where the reading-channel term (removed by
-/// docs/spec/decoder.md §5) changed the colloquial term's choice on the 通語 SJ-LM-7-9.7M files in v0.6.1: (context, syllables, the pick with the
-/// colloquial term alone, the pick v0.6.1 gave with the channel too). The indices are those of the CLI's `--tinylm-scores` `c` (measured 2026-10-27; the `alone` picks 0 and 4 re-measured 2026-11-06 with the 會意 SJ-SR-8-15M file and 2026-11-23 with the 會意 SJ-SR-10-31M file, standard
-/// strength, `--packs acg --colloquial-core`: the same).
-const CHANNEL_ROWS: [(&str, &str, usize, usize); 2] = [("", "ㄓㄤˇ ㄨㄞ ㄌㄜ˙", 0, 2), ("", "ㄧㄡˇ ㄉㄧㄢˇ ㄌㄟˇ ㄓㄨㄟˋ", 4, 0)];
+/// Row 81 of eval/dev/user-reported.txt (public), a row where the reading-channel term (removed by docs/spec/decoder.md §5) changed the colloquial
+/// term's choice on the 通語 SJ-LM-7-9.7M files in v0.6.1: (context, syllables, the pick with the colloquial term alone, the pick v0.6.1 gave with the
+/// channel too). The indices are those of the CLI's `--tinylm-scores` `c` (measured 2026-10-27; the `alone` pick 0 re-measured 2026-11-06 with the 會意
+/// SJ-SR-8-15M file and 2026-11-23 with the 會意 SJ-SR-10-31M file, standard strength, `--packs acg --colloquial-core`: the same). Row 159
+/// (ㄧㄡˇ ㄉㄧㄢˇ ㄌㄟˇ ㄓㄨㄟˋ, alone 4, channel 0) was here too until LEX-READING-REFILL-1 S2 gave 累贅 its dictionary reading
+/// (docs/spec/lexicon-and-packs.md §2.15): its n-gram first candidate is now the gold, so the term alone picks 0 like the channel did and the row no
+/// longer tells the two apart.
+const CHANNEL_ROWS: [(&str, &str, usize, usize); 1] = [("", "ㄓㄤˇ ㄨㄞ ㄌㄜ˙", 0, 2)];
 
-/// There is no reading-channel term in the job any more: the colloquial term stands alone, so rows 81 and 159 pick what v0.6.1 picked with the channel off
+/// There is no reading-channel term in the job any more: the colloquial term stands alone, so row 81 picks what v0.6.1 picked with the channel off
 /// (`alone`), not what it picked with the channel on (`with`; that was the channel's doing, and the reading term of the decoder is what keeps 長 read ㄓㄤˇ
 /// in row 81 now), and `set_reading_decode(false)` does not bring the channel back.
 #[test]

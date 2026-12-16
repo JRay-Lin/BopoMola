@@ -42,7 +42,7 @@ fn dump_window_and_decoder_lists() {
 }
 
 /// docs/spec/lexicon-and-packs.md §2.15 (push-out guard) on the shipped data: the decoder lists of data/lexicon and of a copy whose
-/// overlay-add.tsv has no `refill`/`refill-pred` rows. On the reading of every `primary`/`secondary` row of reading-refill.tsv, an entry of the
+/// overlay-add.tsv and names-add.tsv have no `refill`/`refill-pred` rows. On the reading of every `primary`/`secondary`/`twin` row of reading-refill.tsv, an entry of the
 /// copy's first `PER_KEY` that the shipped first `PER_KEY` lacks must be free: window score −7.90389321, no model count, in none of the four
 /// protection lists. With the table's score caps taken out every capped reading breaks this.
 #[test]
@@ -57,10 +57,12 @@ fn refill_rows_push_out_only_free_entries() {
             std::fs::copy(&p, copy.join(p.file_name().unwrap())).unwrap();
         }
     }
-    let overlay = std::fs::read_to_string(data.join("overlay-add.tsv")).unwrap();
-    let kept: String = overlay.lines().filter(|l| !matches!(l.split('\t').nth(3), Some(REFILL_TAG | REFILL_PRED_TAG))).map(|l| format!("{l}\n")).collect();
-    assert!(kept.len() < overlay.len(), "overlay-add.tsv has no {REFILL_TAG}/{REFILL_PRED_TAG} rows");
-    std::fs::write(copy.join("overlay-add.tsv"), kept).unwrap();
+    for (file, must) in [("overlay-add.tsv", true), ("names-add.tsv", false)] {
+        let text = std::fs::read_to_string(data.join(file)).unwrap();
+        let kept: String = text.lines().filter(|l| !matches!(l.split('\t').nth(3), Some(REFILL_TAG | REFILL_PRED_TAG))).map(|l| format!("{l}\n")).collect();
+        assert!(!must || kept.len() < text.len(), "{file} has no {REFILL_TAG}/{REFILL_PRED_TAG} rows");
+        std::fs::write(copy.join(file), kept).unwrap();
+    }
     let lm = Lm::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lm/bigram.sjlm")).unwrap();
     let decoder = |dir: &Path| {
         let lex = load_lexicon_packs_detailed(dir, None).unwrap().0;
@@ -78,7 +80,7 @@ fn refill_rows_push_out_only_free_entries() {
     let keys: std::collections::BTreeSet<&str> = table
         .lines()
         .map(|l| l.split('\t').collect::<Vec<_>>())
-        .filter(|p| p.len() == 7 && p[0] == "char" && matches!(p[3], "primary" | "secondary"))
+        .filter(|p| p.len() == 7 && matches!(p[3], "primary" | "secondary" | "twin"))
         .map(|p| p[2])
         .collect();
     let mut bad = Vec::new();

@@ -468,8 +468,8 @@ def tail_rows(taken, scores, syllables, manual=MANUAL, slang=SLANG, fixed=None, 
 # docs/spec/lexicon-and-packs.md §2.15（補讀音表）：data/lexicon/reading-refill.tsv 產生的列一律標這個標籤、接在 overlay-add.tsv 最後；
 # rebuild_tails 重建時先丟掉再重產，所以重建兩次逐位元組相同。
 REFILL = os.path.join(ROOT, "data", "lexicon", "reading-refill.tsv")
-REFILL_TAG = "refill"            # secondary：注音預測列不列這個讀音（docs/spec/prediction.md §2.6，核心 lm.rs PredExcl）
-REFILL_PRED_TAG = "refill-pred"  # primary、twin、詞庫原本沒有的字：預測列照常列
+REFILL_TAG = "refill"            # 詞庫已有的字的補讀音與孿生列：注音預測列不列這個讀音（docs/spec/prediction.md §2.6，核心 lm.rs PredExcl）
+REFILL_PRED_TAG = "refill-pred"  # 詞庫原本沒有的字：預測列照常列
 REFILL_TAGS = (REFILL_TAG, REFILL_PRED_TAG)
 # 補的次要讀音的分數上限：基底「未計數的次讀音」的既有值（和 ㄏㄜˋ、血 ㄒㄩㄝˋ 都是 −6.800000），讀音項把它當底分次讀音（core/src/reading.rs is_floor）。
 REFILL_SECONDARY = -6.8
@@ -483,21 +483,11 @@ REFILL_HAN = re.compile("^[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0003ffff]+$") 
 REFILL_CAP = re.compile(r"^-[0-9]+\.[0-9]+$")
 
 
-def refill_rows(path, fixed, earlier, syllables, layers, names):
-    """reading-refill.tsv（種類、字或詞、讀音、政策、乾淨、依據、分數上限；# 開頭與空行略過）→ 補讀音的疊加層列，照檔案順序；不符就中止並指出行號。
-    標籤：既有字的 secondary 是 REFILL_TAG（注音預測列不列）；primary、twin 與詞庫原本沒有的字是 REFILL_PRED_TAG（預測列照常列）。兩種都不讓字詞變成疊加層詞。
-    char（單字）：primary 取這個字現有的最高單字分數，secondary 取 min(REFILL_SECONDARY, 那個分數)，詞庫沒有這個字時取 REFILL_NEW_CHAR，分數上限欄有值時再取 min；
-    reject（判為古音、生僻或錯音）與 held（讀音有依據、被解碼閘門擋下）不產生列，只留紀錄。
-    twin（多字詞的另一個讀音，乾淨欄必須是 no）：詞必須已在 fixed（基底、sandhi-add.tsv）或 earlier；讀音和這個詞某一現有讀音只差一個位置，分數取這些來源讀音的最高分；
-    詞在名單層時這裡不產生（tools/build_names.py 寫），在詞包就中止。
-    讀音的每個音節都要是基底已有的音節；產生的（讀音, 詞）（含「一」「不」的變調列）不能已在 fixed 或 earlier，也不能重複。"""
-    have = collections.defaultdict(dict)        # 詞 → {讀音（以 - 連）: 最高分}
-    for (reading, w), sc in fixed.items():
-        have[w][reading] = max(sc, have[w].get(reading, sc))
-    for line in earlier:
-        reading, w, sc = line.split("\t")[:3]
-        have[w][reading] = max(float(sc), have[w].get(reading, float(sc)))
-    rows, seen = [], set()
+def read_refill(path):
+    """reading-refill.tsv（docs/spec/lexicon-and-packs.md §2.15）→ [(行號, 種類, 字或詞, 音節 list, 政策, 分數上限 float 或 None)]，照檔案順序；
+    # 開頭與空行略過。格式不符就中止並指出行號：欄數、種類、政策、乾淨欄（twin 必須是 no）、依據不能空、字詞是漢字、char 一個字、音節數等於字數、
+    上限欄空白或負小數（只給 primary、secondary、twin）。tools/build_names.py 的名單層孿生列也用這一支（同一份檔、同一套規則）。"""
+    out = []
     with open(path, encoding="utf-8-sig") as f:
         lines = f.read().splitlines()
     for n, line in enumerate(lines, 1):
@@ -506,11 +496,43 @@ def refill_rows(path, fixed, earlier, syllables, layers, names):
         p = line.split("\t")
         ok = (len(p) == 7 and p[0] in REFILL_KINDS and p[3] in REFILL_KINDS[p[0]] and p[4] in ("yes", "no") and bool(p[5].strip())
               and bool(REFILL_HAN.match(p[1])) and (len(p[1]) == 1) == (p[0] == "char") and not (p[0] == "twin" and p[4] == "yes")
-              and (p[6] == "" or (p[3] in ("primary", "secondary") and REFILL_CAP.match(p[6]) is not None)))
+              and (p[6] == "" or (p[3] in ("primary", "secondary", "twin") and REFILL_CAP.match(p[6]) is not None)))
         syls = p[2].split(" ") if ok else []
         if not ok or len(syls) != len(p[1]):
             raise SystemExit(f"{path}:{n}: bad refill row")
-        kind, w, policy = p[0], p[1], p[3]
+        cap = float(p[6]) if p[6] else None
+        if cap is not None and not math.isfinite(cap):
+            raise SystemExit(f"{path}:{n}: the score cap {p[6]} is not a finite number")
+        out.append((n, p[0], p[1], syls, p[3], cap))
+    return out
+
+
+def twin_source(readings, syls):
+    """孿生列的來源分數（§2.15）：這個詞同字數的現有讀音裡，和新讀音不同的位置最少的那些讀音的最高分（只差一個位置時就是那些讀音；
+    W1 的辭典讀音與 W2 的多位置替換可能差兩個以上）。readings＝{讀音（以 - 連）: 分數}；沒有同字數的讀音或新讀音已經有了就回 None。"""
+    dist = {r: sum(a != b for a, b in zip(r.split("-"), syls)) for r in readings if len(r.split("-")) == len(syls)}
+    if not dist or 0 in dist.values():
+        return None
+    low = min(dist.values())
+    return max(readings[r] for r, d in dist.items() if d == low)
+
+
+def refill_rows(path, fixed, earlier, syllables, layers, names):
+    """reading-refill.tsv（種類、字或詞、讀音、政策、乾淨、依據、分數上限；# 開頭與空行略過）→ 補讀音的疊加層列，照檔案順序；不符就中止並指出行號。
+    標籤：既有字（primary、secondary）與 twin 是 REFILL_TAG（注音預測列不列）；詞庫原本沒有的字是 REFILL_PRED_TAG（預測列照常列）。兩種都不讓字詞變成疊加層詞。
+    char（單字）：primary 取這個字現有的最高單字分數，secondary 取 min(REFILL_SECONDARY, 那個分數)，詞庫沒有這個字時取 REFILL_NEW_CHAR，分數上限欄有值時再取 min；
+    reject（判為古音、生僻或錯音）與 held（讀音有依據、被解碼閘門擋下）不產生列，只留紀錄。
+    twin（多字詞的另一個讀音，乾淨欄必須是 no）：詞必須已在 fixed（基底、sandhi-add.tsv）或 earlier；分數＝twin_source（和新讀音不同的位置最少的現有讀音的最高分），
+    分數上限欄有值時再取 min；詞在名單層時這裡不產生（tools/build_names.py 寫），在詞包就中止。
+    讀音的每個音節都要是基底已有的音節；產生的（讀音, 詞）（含「一」「不」的變調列）不能已在 fixed 或 earlier，也不能重複。"""
+    have = collections.defaultdict(dict)        # 詞 → {讀音（以 - 連）: 最高分}
+    for (reading, w), sc in fixed.items():
+        have[w][reading] = max(sc, have[w].get(reading, sc))
+    for line in earlier:
+        reading, w, sc = line.split("\t")[:3]
+        have[w][reading] = max(float(sc), have[w].get(reading, float(sc)))
+    rows, seen = [], set()
+    for n, kind, w, syls, policy, cap in read_refill(path):
         new = [s for s in syls if s not in syllables]
         if new:
             raise SystemExit(f"{path}:{n}: {w!r} has syllables the base lacks ({' '.join(new)}); new syllables are not refilled here")
@@ -521,12 +543,7 @@ def refill_rows(path, fixed, earlier, syllables, layers, names):
                 raise SystemExit(f"{path}:{n}: {w!r} is a names-layer or pack word; its readings are not refilled here")
             best = max((sc for r, sc in have.get(w, {}).items() if "-" not in r), default=None)
             score = REFILL_NEW_CHAR if best is None else best if policy == "primary" else min(REFILL_SECONDARY, best)
-            tag = REFILL_TAG if policy == "secondary" and best is not None else REFILL_PRED_TAG
-            if p[6]:
-                cap = float(p[6])
-                if not math.isfinite(cap):
-                    raise SystemExit(f"{path}:{n}: the score cap {p[6]} is not a finite number")
-                score = min(score, cap)
+            tag = REFILL_TAG if best is not None else REFILL_PRED_TAG
         else:
             if w in names:
                 continue
@@ -534,10 +551,12 @@ def refill_rows(path, fixed, earlier, syllables, layers, names):
                 raise SystemExit(f"{path}:{n}: twin {w!r} is not a base or overlay word")
             if "-".join(syls) in have[w]:
                 raise SystemExit(f"{path}:{n}: {w!r} already has the reading {'-'.join(syls)} (sandhi rows count)")
-            sources = [sc for r, sc in have[w].items() if len(r.split("-")) == len(syls) and sum(a != b for a, b in zip(r.split("-"), syls)) == 1]
-            if not sources:
-                raise SystemExit(f"{path}:{n}: twin {w!r} {p[2]} differs from every reading of the word in other than one place")
-            score, tag = max(sources), REFILL_PRED_TAG
+            score = twin_source(have[w], syls)
+            if score is None:
+                raise SystemExit(f"{path}:{n}: twin {w!r} {' '.join(syls)} has no reading of the same length to take a score from")
+            tag = REFILL_TAG
+        if cap is not None:
+            score = min(score, cap)
         for r in overlay_rows(w, syls, round(score, 8), tag):
             key = tuple(r.split("\t")[:2])
             if key[0] in have.get(w, {}) or key in seen:

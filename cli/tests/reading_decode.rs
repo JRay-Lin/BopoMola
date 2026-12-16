@@ -85,10 +85,13 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // All four dumps remade again for LEX-READING-REFILL-1 S1 (data/lexicon/reading-refill.tsv, 53 single-character readings,
     // docs/spec/lexicon-and-packs.md §2.15; was 87f0f88c… / 5f19d4ba… / 1e85201f… / 1a1eec45…): 6 / 5 / 7 / 7 rows differ, from the 2nd / 4th /
     // 2nd / 5th candidate on; every first candidate (string and score) and every summary line is unchanged.
-    ("chat", "dev302", "6f8fde8664155503520fea93c1084327e6d10ccdc7904fff177e9c578ecbe3fd"),
-    ("chat", "typing76", "5dd994849160096a4ece395edc7745ef596c0a087e5796af44319b6823037af7"),
-    ("formal", "dev302", "abf8288b4984c78ba4d5017e639e5a3e6399d31808a8e86e6888ea394130285b"),
-    ("formal", "typing76", "5eeab69560203b92faf3761d40a90a341a1570f6f96939859de8a9f330cc9389"),
+    // All four dumps remade again for LEX-READING-REFILL-1 S2 (47 single-character readings and 41 word readings from the allow list,
+    // docs/spec/lexicon-and-packs.md §2.15; was 6f8fde86… / 5dd99484… / abf8288b… / 5eeab695…): 2 / 2 / 4 / 3 rows differ, from the 35th / 31st /
+    // 28th / 24th candidate on; every first candidate (string and score) and every summary line is unchanged.
+    ("chat", "dev302", "fd08f38f89e112c0f19dda15a5cbfeaf9b1b8635e5984900b6040c1f8e429f92"),
+    ("chat", "typing76", "c08a1e49f76f2e219561d7265c90c93c754d8abb51ad26856a54710138692798"),
+    ("formal", "dev302", "321b73d77e58518468a506431c49ad804744b90092f82581c793a53fc83bc8cb"),
+    ("formal", "typing76", "ce4b7ab496f5335fd2dadaf810228e1e2c1a5a8e958aa4e5467ca9030f3c2d9e"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

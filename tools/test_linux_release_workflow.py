@@ -460,7 +460,9 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertEqual(r.returncode, 0, f"host-env failed: {r.stderr}")
         kv = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
         # data-abi 1 builds are 0~git…; data-abi >= 2 builds start at the engine lower bound X~ (docs/spec/linux.md).
-        abi = (BUILD_SH_PATH.parent / "data-abi").read_text(encoding="utf-8").split()
+        # Same as build.sh abi()/abi_floor(): the first line that is not a # comment and not blank.
+        abi = next(l.split() for l in (BUILD_SH_PATH.parent / "data-abi").read_text(encoding="utf-8").splitlines()
+                   if l.split() and not l.startswith("#"))
         prefix = "0~" if abi[0] == "1" else re.escape(abi[1])
         self.assertRegex(kv["VERSION"], rf"^{prefix}git[0-9]{{8}}\.[0-9a-f]{{7}}$")
         self.assertRegex(kv["DATA_VERSION"], r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$")
