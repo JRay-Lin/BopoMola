@@ -3374,7 +3374,8 @@ impl TinyLm {
     /// `rerank_colloquial_inner` (`Some((co, words))`, at `level`) is sure to return `Ok((0, None))` without the forward pass for a stretch with
     /// n-gram scores `ng`, SINIT weights `b` and candidates of `char_lens` characters, so the engine need not make a job for it. The same `n`,
     /// gate and `eff_tau` as those two functions; `false` (make the job) for invalid `params` and for a candidate longer than ctx - 1 (`TooLong`
-    /// stays the job's). A NaN score or weight, an infinite tau or any non-zero weight is never a skip.
+    /// stays the job's). The comparison is the functions' own `ng[0] - ng[1] >= eff_tau`: a NaN gap or any non-zero (or NaN) weight is never a
+    /// skip, and tau = +inf skips only a gap of +inf (as `rerank_inner` does).
     pub(crate) fn stretch_skips_confident(
         &self, ng: &[f64], b: &[f64], char_lens: &[usize], params: (f64, f64, f64), colloquial: Option<(&Colloquial, &[Vec<&str>])>,
         level: RerankLevel,
