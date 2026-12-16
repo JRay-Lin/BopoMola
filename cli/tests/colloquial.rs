@@ -287,8 +287,10 @@ fn chosen(sc: &str) -> Vec<usize> {
 }
 
 /// The reading-channel term is gone (docs/spec/decoder.md §5): `--no-reading-channel` is an unknown argument, the summary tag has no `+rc`, and the
-/// colloquial term stands alone, so rows 81, 159 and 10 pick the P4d picks [0, 4, 0] (main's `--no-reading-channel`; main's default was [2, 0, 0], the channel's
-/// doing, and row 81 is wrong there: the regression check of the removal). The decoder's reading term (the default) and `--no-reading-decode` pick the same here.
+/// colloquial term stands alone, so rows 81, 159 and 10 pick [0, 0, 0]: row 81 is not the channel's pick 2 (main's default was [2, 0, 0], the channel's doing, and
+/// row 81 is wrong there: the regression check of the removal). Row 159 picked the colloquial term's index 4 (有點累墜) until LEX-READING-REFILL-1 S2 gave 累贅 its
+/// dictionary reading ㄌㄟˇ ㄓㄨㄟˋ (docs/spec/lexicon-and-packs.md §2.15); the n-gram first candidate is now 有點累贅, the gold. The decoder's reading term (the
+/// default) and `--no-reading-decode` pick the same here.
 #[test]
 fn the_colloquial_term_stands_alone() {
     let d = tmp("rc");
@@ -297,9 +299,9 @@ fn the_colloquial_term_stands_alone() {
     let (a, b) = (tmp("rc-a"), tmp("rc-b"));
     let with = full_run(&a, &BASE[..9], &set, &["--colloquial-core", TABLE]);
     let off = full_run(&b, &BASE[..9], &set, &["--colloquial-core", TABLE, "--no-reading-decode"]);
-    assert_eq!(chosen(&with.sc), vec![0, 4, 0], "the colloquial term alone, the reading term on");
+    assert_eq!(chosen(&with.sc), vec![0, 0, 0], "the colloquial term alone, the reading term on");
     assert_ne!(chosen(&with.sc), vec![2, 0, 0], "premise: main's pick for these rows came from the channel");
-    assert_eq!(chosen(&off.sc), vec![0, 4, 0], "the colloquial term alone, the reading term off");
+    assert_eq!(chosen(&off.sc), vec![0, 0, 0], "the colloquial term alone, the reading term off");
     for out in [&with.stdout, &off.stdout] {
         assert!(out.contains("+colloq:81c2470d") && !out.contains("+rc"), "{out}");
     }

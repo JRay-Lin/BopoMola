@@ -590,8 +590,8 @@ CREATORS = os.path.join(LEX, "names-creators.tsv")
 STORES = os.path.join(LEX, "names-stores.tsv")
 SCHOOLS = os.path.join(LEX, "names-schools.tsv")
 CREATOR, STORE, SCHOOL = "creator", "store", "school-list"      # school-list：名單層的來源種類已有 school（教育部名錄），所以新標籤不叫 school
-REFILL = bo.REFILL_PRED_TAG   # docs/spec/lexicon-and-packs.md §2.15：補讀音表 data/lexicon/reading-refill.tsv 裡名單層詞的孿生列（同一個名字的另一個讀音，不是新詞；預測列照常列）
-TAGS = (TAG, CREATOR, STORE, SCHOOL, REFILL)    # 檔尾順序：既有列 → creator → store → school-list → refill-pred
+REFILL = bo.REFILL_TAG   # docs/spec/lexicon-and-packs.md §2.15：補讀音表 data/lexicon/reading-refill.tsv 裡名單層詞的孿生列（同一個名字的另一個讀音，不是新詞；注音預測列不列）
+TAGS = (TAG, CREATOR, STORE, SCHOOL, REFILL)    # 檔尾順序：既有列 → creator → store → school-list → refill
 WORD_TAGS = (CREATOR, STORE, SCHOOL)            # 這三種檔尾列帶來新詞（names.json sources 分別計數）；refill 列只是既有名字的另一個讀音
 # 同一個讀音有好幾個新名字時，論壇 A 文章數多的留第一，後面的扣 k × SLANG_BEHIND 只當候選；和網路用語同一個值（匯入，不重複定義）。
 SLANG_BEHIND = bo.SLANG_BEHIND
@@ -682,9 +682,10 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
 
 
 def refill_names_rows(rows, path, syllables):
-    """docs/spec/lexicon-and-packs.md §2.15：reading-refill.tsv 的 twin 列裡、詞是名單層名字（rows 是名單層去掉檔尾 refill 列後的列）的，產生標籤 refill-pred 的列：
-    讀音和這個名字某一現有讀音只差一個位置，分數＝那些來源列的最高分 − 1e-6（同名異寫的做法，舊讀音照舊排前面），「一」「不」的變調列照 overlay_rows。
-    格式由 build_overlay.refill_rows 檢查（兩邊讀同一個檔）；這裡另外中止：音節不在基底、（讀音, 名字）已在名單層或重複。檔案不存在就沒有列。"""
+    """docs/spec/lexicon-and-packs.md §2.15：reading-refill.tsv 的 twin 列裡、詞是名單層名字（rows 是名單層去掉檔尾 refill 列後的列）的，產生標籤 refill 的列：
+    分數＝build_overlay.twin_source（和新讀音不同的位置最少的現有讀音的最高分）− 1e-6（同名異寫的做法，舊讀音照舊排前面），分數上限欄有值時再取 min；
+    「一」「不」的變調列照 overlay_rows。格式由 build_overlay.read_refill 解析與檢查（和疊加層那一邊同一支）；這裡另外中止：音節不在基底、
+    （讀音, 名字）已在名單層或重複。檔案不存在就沒有列。"""
     if not os.path.exists(path):
         return []
     have = {}
@@ -692,21 +693,18 @@ def refill_names_rows(rows, path, syllables):
         reading, w, sc = l.split("\t")[:3]
         have.setdefault(w, {})[reading] = max(float(sc), have.get(w, {}).get(reading, float(sc)))
     out, seen = [], set()
-    with open(path, encoding="utf-8-sig") as f:
-        lines = f.read().splitlines()
-    for n, line in enumerate(lines, 1):
-        p = line.split("\t")
-        if line.startswith("#") or len(p) < 3 or p[0] != "twin" or p[1] not in have:
+    for n, kind, w, syls, _policy, cap in bo.read_refill(path):
+        if kind != "twin" or w not in have:
             continue
-        w, syls = p[1], p[2].split(" ")
         if any(s not in syllables for s in syls):
             raise SystemExit(f"{path}:{n}: {w!r} has syllables the base lacks")
         if "-".join(syls) in have[w]:
             raise SystemExit(f"{path}:{n}: {w!r} already has the reading {'-'.join(syls)} in the names layer")
-        sources = [sc for r, sc in have[w].items() if len(r.split("-")) == len(syls) and sum(a != b for a, b in zip(r.split("-"), syls)) == 1]
-        if not sources:
-            raise SystemExit(f"{path}:{n}: names twin {w!r} {p[2]} differs from every reading of the name in other than one place")
-        for r in bo.overlay_rows(w, syls, round(max(sources) - 1e-6, 8), REFILL):
+        src = bo.twin_source(have[w], syls)
+        if src is None:
+            raise SystemExit(f"{path}:{n}: names twin {w!r} {' '.join(syls)} has no reading of the same length to take a score from")
+        score = src - 1e-6 if cap is None else min(src - 1e-6, cap)
+        for r in bo.overlay_rows(w, syls, round(score, 8), REFILL):
             key = tuple(r.split("\t")[:2])
             if key[0] in have[w] or key in seen:
                 raise SystemExit(f"{path}:{n}: {w!r} already has the reading {key[0]} in the names layer")
@@ -726,10 +724,17 @@ def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.I
     def read(n):
         with open(path(n), encoding="utf-8", newline="") as f:
             return f.read()
-    mine = TAGS[1:] + (bo.REFILL_TAG,)   # 舊版寫的 refill 孿生列也換掉
-    add = _lines(read("names-add.tsv"))
-    had_refill = any(l.split("\t")[3].rstrip("\n") in bo.REFILL_TAGS for l in add)
-    add = [l for l in add if l.split("\t")[3].rstrip("\n") not in mine]
+    mine = TAGS[1:] + bo.REFILL_TAGS   # 舊版寫的 refill-pred 孿生列也換掉
+    add_all = _lines(read("names-add.tsv"))
+    had_refill = any(l.split("\t")[3].rstrip("\n") in bo.REFILL_TAGS for l in add_all)
+    add = [l for l in add_all if l.split("\t")[3].rstrip("\n") not in mine]
+    if refill and os.path.exists(refill):     # 檔尾名字（creator、store、school-list）的孿生列兩支建置都不寫：中止，不靜靜漏掉
+        tail = {l.split("\t")[1] for l in add_all if l.split("\t")[3].rstrip("\n") in WORD_TAGS}
+        tail |= {l.split("\t")[0] for src in (creators, stores, schools) for _n, l in creator_lines(src)}
+        tail -= {l.split("\t")[1] for l in add}
+        stray = sorted({w for _n, kind, w, *_ in bo.read_refill(refill) if kind == "twin" and w in tail})
+        if stray:
+            raise SystemExit(f"{refill}: twins of creator, store or school-list names: {' '.join(stray)}; change the reading in their own source file instead")
     base = base or (bap.base_lexicon() if lex_dir == LEX else ime.Lexicon(path("mcbpmf-data.txt")))
     # 孿生列只給名單層本身的名字（檔尾以外的列）；creator、store、school-list 的名字要換讀音，改它們自己的來源檔
     refill_add = refill_names_rows(add, refill, {s for syls in base.by_reading for s in syls}) if refill else []
