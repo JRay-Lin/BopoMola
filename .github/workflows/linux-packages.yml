@@ -135,7 +135,7 @@ jobs:
       - name: Check, white-list self-test and lint (no network)
         run: |
           bash packaging/linux/build.sh expected deb bopomola-data > "$W/expected-bopomola-data.txt"
-          docker run --rm --network=none -v "$W:/w" -e DISTRO=debian-12 bopomola-build bash -c \
+          docker run --rm --network=none -v "$W:/w" -e DISTRO=debian-12 -e VERSION bopomola-build bash -c \
             'B=/w/src/packaging/linux/build.sh; P=$(ls /w/out/bopomola-data_*.deb); bash $B check deb $P /w/expected-bopomola-data.txt && bash $B self-test deb $P /w/expected-bopomola-data.txt && bash $B lint deb $P'
 
       - name: SHA256SUMS and the data stage
@@ -197,7 +197,7 @@ jobs:
         run: |
           mkdir -p "$W/out"
           bash packaging/linux/build.sh expected rpm bopomola-data > "$W/expected-bopomola-data.txt"
-          docker run --rm --network=none -v "$W:/w" -e DISTRO=fedora-45 -e SOURCE_DATE_EPOCH bopomola-build bash -c \
+          docker run --rm --network=none -v "$W:/w" -e DISTRO=fedora-45 -e VERSION -e SOURCE_DATE_EPOCH bopomola-build bash -c \
             'B=/w/src/packaging/linux/build.sh; bash $B data-rpm /w/out && P=$(ls /w/out/bopomola-data-*.rpm) && bash $B check rpm $P /w/expected-bopomola-data.txt && bash $B self-test rpm $P /w/expected-bopomola-data.txt && bash $B lint rpm $P'
 
       - name: SHA256SUMS
