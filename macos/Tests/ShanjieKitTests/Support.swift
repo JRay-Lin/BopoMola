@@ -142,6 +142,13 @@ enum TestData {
     static let astroBoostKeys = "z/ gjo3cj04"
     /// The astro pack's protect row for `astroPackRow`'s word (same arrangement as `legalProtectRow`).
     static let astroProtectRow = "普納紫微\tㄆㄨˇ ㄋㄚˋ ㄗˇ ㄨㄟ\tpin\n"
+    /// The anime meme quote pack's one row, a made-up word the base lexicon cannot spell (same arrangement as `astroPackRow`; the pack has no boost or protect table). Typed as `acgmemePackKeys`.
+    static let acgmemePackRow = "ㄆㄨˇ-ㄋㄚˋ-ㄇㄧˊ-ㄧㄣ\t普納迷因\t-6.60980192\tacgmeme\n"
+    static let acgmemePackKeys = "qj3s84au6up "
+    /// A line of eval/dev/acgmeme/examples.txt (row 3) that the shipped data/packs/acgmeme-add.tsv puts first and the App's default packs do not
+    /// (shanjie-replay, App defaults, chat and formal: off wrong, on right). ㄌㄧㄡˊ ㄓㄜ˙ ㄖㄣˊ ㄌㄟˋ ㄉㄜ˙ ㄒㄧㄝˇ ㄇㄚ on the standard layout.
+    static let acgmemeShippedQuote = "流著人類的血嗎"
+    static let acgmemeShippedKeys = "xu.65k7bp6xo42k7vu,3a8 "
 
     /// Adds Resources/packs/acg-add.tsv (a symlink to the repo's pack) like the app bundle has it. Opt-in: tests
     /// that write their own pack file into `packs` must not get a link through which they would overwrite the repo's.
