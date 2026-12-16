@@ -61,6 +61,7 @@ pub const VAL_PACK_BEAUTY: &str = "PackBeauty";
 pub const VAL_PACK_MEDICAL: &str = "PackMedical";
 pub const VAL_PACK_LEGAL: &str = "PackLegal";
 pub const VAL_PACK_ASTRO: &str = "PackAstro";
+pub const VAL_PACK_ACGMEME: &str = "PackAcgmeme";
 
 // Fuzzy input (Candidates page)
 pub const VAL_FUZZY_FLAGS: &str = "FuzzyFlags";
@@ -101,7 +102,8 @@ pub const PACK_BEAUTY: u32 = 16;
 pub const PACK_MEDICAL: u32 = 32;
 pub const PACK_LEGAL: u32 = 64;
 pub const PACK_ASTRO: u32 = 128;
-/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expanded this to `0x1F`; v1.2.0 expanded to `0x7F` (7 packs); PACK-ASTRO expands to `0xFF` (8 packs).
+pub const PACK_ACGMEME: u32 = 256;
+/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expanded this to `0x1F`; v1.2.0 expanded to `0x7F` (7 packs); PACK-ASTRO expands to `0xFF` (8 packs); MEME9-S3 expands to `0x1FF` (9 packs).
 pub const W1_PACKS_MASK: u32 = PACK_ACG | PACK_IT;
 
 /// Maximum number of `AppProfiles` entries loaded from HKCU.
@@ -201,6 +203,7 @@ pub struct Settings {
     pub pack_medical: bool,
     pub pack_legal: bool,
     pub pack_astro: bool,
+    pub pack_acgmeme: bool,
 
     // Fuzzy input
     /// 6-bit mask `0..=63` (default 0).
@@ -256,6 +259,7 @@ impl Default for Settings {
             pack_medical: false,
             pack_legal: false,
             pack_astro: false,
+            pack_acgmeme: false,
             fuzzy_flags: 0,
             tone3_sandhi: true,
             candidate_vertical: true,
@@ -425,6 +429,7 @@ impl Settings {
             pack_medical: clamp_bool(get(VAL_PACK_MEDICAL), def.pack_medical),
             pack_legal: clamp_bool(get(VAL_PACK_LEGAL), def.pack_legal),
             pack_astro: clamp_bool(get(VAL_PACK_ASTRO), def.pack_astro),
+            pack_acgmeme: clamp_bool(get(VAL_PACK_ACGMEME), def.pack_acgmeme),
             fuzzy_flags: clamp_fuzzy_flags(get(VAL_FUZZY_FLAGS)),
             tone3_sandhi: clamp_bool(get(VAL_TONE3_SANDHI), def.tone3_sandhi),
             candidate_vertical: clamp_bool(get(VAL_CANDIDATE_VERTICAL), def.candidate_vertical),
@@ -433,7 +438,7 @@ impl Settings {
         }
     }
 
-    /// Full 8-bit pack mask (`SHANJIE_PACK_*`).
+    /// Full 9-bit pack mask (`SHANJIE_PACK_*`).
     pub fn packs_mask(&self) -> u32 {
         (u32::from(self.pack_acg) * PACK_ACG)
             | (u32::from(self.pack_quotes) * PACK_QUOTES)
@@ -443,6 +448,20 @@ impl Settings {
             | (u32::from(self.pack_medical) * PACK_MEDICAL)
             | (u32::from(self.pack_legal) * PACK_LEGAL)
             | (u32::from(self.pack_astro) * PACK_ASTRO)
+            | (u32::from(self.pack_acgmeme) * PACK_ACGMEME)
+    }
+
+    /// Copies the nine `pack_*` flags from `other` (the single place a failed rebuild restores the pack state it kept).
+    pub fn copy_pack_flags_from(&mut self, other: &Self) {
+        self.pack_acg = other.pack_acg;
+        self.pack_quotes = other.pack_quotes;
+        self.pack_it = other.pack_it;
+        self.pack_meme = other.pack_meme;
+        self.pack_beauty = other.pack_beauty;
+        self.pack_medical = other.pack_medical;
+        self.pack_legal = other.pack_legal;
+        self.pack_astro = other.pack_astro;
+        self.pack_acgmeme = other.pack_acgmeme;
     }
 
     /// W1-active pack mask: restricted to the packs currently shipped in the MSI (`ACG | IT = 0x5`).
@@ -842,7 +861,7 @@ mod tests {
             assert_eq!(s.packs_mask(), expected_mask, "raw={raw}");
         }
 
-        // All 8 packs enabled -> 0xFF (255).
+        // All 9 packs enabled -> 0x1FF (511).
         let mut all = HashMap::new();
         for key in [
             VAL_PACK_ACG,
@@ -853,13 +872,77 @@ mod tests {
             VAL_PACK_MEDICAL,
             VAL_PACK_LEGAL,
             VAL_PACK_ASTRO,
+            VAL_PACK_ACGMEME,
         ] {
             all.insert(key, 1u32);
         }
         let s_all = Settings::from_lookup(|k| all.get(k).copied(), std::iter::empty());
-        assert!(s_all.pack_acg && s_all.pack_quotes && s_all.pack_it && s_all.pack_meme && s_all.pack_beauty && s_all.pack_medical && s_all.pack_legal && s_all.pack_astro);
-        assert_eq!(s_all.packs_mask(), 0xFF);
-        assert_eq!(s_all.packs_mask(), 255);
+        assert!(s_all.pack_acg && s_all.pack_quotes && s_all.pack_it && s_all.pack_meme && s_all.pack_beauty && s_all.pack_medical && s_all.pack_legal && s_all.pack_astro && s_all.pack_acgmeme);
+        assert_eq!(s_all.packs_mask(), 0x1FF);
+        assert_eq!(s_all.packs_mask(), 511);
+    }
+
+    /// MEME9-S3: `PackAcgmeme` defaults off (mask stays 29), parses with `clamp_bool` like the other eight packs, and sets bit 256.
+    #[test]
+    fn acgmeme_pack_parses_clamps_and_sets_bit_256() {
+        assert_eq!(PACK_ACGMEME, 256);
+        assert_eq!(VAL_PACK_ACGMEME, "PackAcgmeme");
+        let def = Settings::default();
+        assert!(!def.pack_acgmeme);
+        assert_eq!(def.packs_mask(), 29);
+        // 0 -> false, 1 -> true, any other raw (42, 2, u32::MAX) -> the default (false) via clamp_bool.
+        for (raw, want) in [(0u32, false), (1, true), (42, false), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_PACK_ACGMEME, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.pack_acgmeme, want, "acgmeme raw={raw}");
+            assert_eq!(s.packs_mask(), if want { 29 | PACK_ACGMEME } else { 29 }, "raw={raw}");
+        }
+    }
+
+    /// MEME9-S3: `copy_pack_flags_from` copies all nine pack flags and nothing else.
+    #[test]
+    fn copy_pack_flags_from_copies_all_nine_flags() {
+        let mut all = HashMap::new();
+        for key in [
+            VAL_PACK_ACG,
+            VAL_PACK_QUOTES,
+            VAL_PACK_IT,
+            VAL_PACK_MEME,
+            VAL_PACK_BEAUTY,
+            VAL_PACK_MEDICAL,
+            VAL_PACK_LEGAL,
+            VAL_PACK_ASTRO,
+            VAL_PACK_ACGMEME,
+        ] {
+            all.insert(key, 1u32);
+        }
+        let on = Settings::from_lookup(|k| all.get(k).copied(), std::iter::empty());
+        let mut none = HashMap::new();
+        for key in all.keys() {
+            none.insert(*key, 0u32);
+        }
+        let off = Settings::from_lookup(|k| none.get(k).copied(), std::iter::empty());
+        assert_eq!((on.packs_mask(), off.packs_mask()), (0x1FF, 0));
+        let mut a = off.clone();
+        a.layout = 1;
+        a.copy_pack_flags_from(&on);
+        assert_eq!(a.packs_mask(), 0x1FF, "off -> on copies every bit");
+        assert_eq!(a.layout, 1, "non-pack fields are untouched");
+        let mut b = on.clone();
+        b.copy_pack_flags_from(&off);
+        assert_eq!(b.packs_mask(), 0, "on -> off copies every bit");
+        // Each single bit round-trips through the copy.
+        for bit in 0..9 {
+            let mut one = HashMap::new();
+            for (i, key) in [VAL_PACK_ACG, VAL_PACK_QUOTES, VAL_PACK_IT, VAL_PACK_MEME, VAL_PACK_BEAUTY, VAL_PACK_MEDICAL, VAL_PACK_LEGAL, VAL_PACK_ASTRO, VAL_PACK_ACGMEME].iter().enumerate() {
+                one.insert(*key, u32::from(i == bit));
+            }
+            let src = Settings::from_lookup(|k| one.get(k).copied(), std::iter::empty());
+            let mut dst = off.clone();
+            dst.copy_pack_flags_from(&src);
+            assert_eq!(dst.packs_mask(), 1 << bit, "bit {bit}");
+        }
     }
 
     #[test]

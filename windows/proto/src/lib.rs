@@ -72,7 +72,11 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// 16 (WIN-PARITY-2): appends `simplified_output: bool` (offset 40) to the tail of `ClientConfig` (26 fields / 41 body bytes,
 /// preserving offsets 9, 26, 29, 37, 38, 39) and adds `MenuAction::ToggleSimplifiedOutput = 13` (`MenuAction::MAX = 13`).
 /// A PROTO 15 host answers a PROTO 16 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 16;
+/// 17 (MEME9-S3): widens `ClientConfig.loaded_packs_mask` from 1 byte `u8` to 4 bytes `u32` LE at body offset 29 and widens
+/// `LOADED_PACKS_MAX_MASK` to `0x1FF` (9 packs); every later field moves by 3 (`app_chat_state` 33, `update_avail` 34..40,
+/// `candidate_size` 40, `ctrl_punct` 41, `space_behavior` 42, `simplified_output` 43; 26 fields / 44 body bytes).
+/// A PROTO 16 host answers a PROTO 17 `Hello` with `Refuse { 1 }`, and vice versa.
+pub const PROTO: u16 = 17;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -132,8 +136,8 @@ pub const REFUSE_CLIENT: u32 = 3;
 pub const LEARNING_STATUS_UNAVAILABLE: u8 = 1 << 0;
 pub const LEARNING_STATUS_CANNOT_SAVE: u8 = 1 << 1;
 
-/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0xFF`, up to 8 word packs).
-pub const LOADED_PACKS_MAX_MASK: u8 = 0xFF;
+/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0x1FF`, up to 9 word packs).
+pub const LOADED_PACKS_MAX_MASK: u32 = 0x1FF;
 
 /// Per-connection `ClientConfig.app_chat_state` values (WIN-W12 S3).
 pub const APP_CHAT_HIDDEN: u8 = 0;
@@ -248,8 +252,8 @@ pub struct ClientConfig {
     pub demote_sensitive: bool,
     /// Whether semantic reranking is enabled (`Rerank`).
     pub rerank: bool,
-    /// 8-bit mask of word packs actually loaded in the live engine (`0..=0xFF`).
-    pub loaded_packs_mask: u8,
+    /// Mask of word packs actually loaded in the live engine (`0..=0x1FF`, 9 packs; 4 bytes LE on the wire since PROTO 17).
+    pub loaded_packs_mask: u32,
     /// Per-connection chat/formal toggle state overlaid by the host (`0` hidden, `1` formal, `2` chat).
     pub app_chat_state: u8,
     /// Validated newer version `(major, minor, patch)` from `Update` subkey, or `(0, 0, 0)` when none.
@@ -430,7 +434,7 @@ impl Enc {
         self.u8(c.learning_status_flags);
         self.flag(c.demote_sensitive);
         self.flag(c.rerank);
-        self.u8(c.loaded_packs_mask);
+        self.u32(c.loaded_packs_mask);
         self.u8(c.app_chat_state);
         self.u16(c.update_avail.0);
         self.u16(c.update_avail.1);
@@ -663,7 +667,7 @@ impl<'a> Dec<'a> {
         let learning_status_flags = self.u8().filter(|&v| v <= 3)?;
         let demote_sensitive = self.flag()?;
         let rerank = self.flag()?;
-        let loaded_packs_mask = self.u8().filter(|&v| v <= LOADED_PACKS_MAX_MASK)?;
+        let loaded_packs_mask = self.u32().filter(|&v| v <= LOADED_PACKS_MAX_MASK)?;
         let app_chat_state = self.u8().filter(|&v| v <= APP_CHAT_CHAT)?;
         let update_avail = (self.u16()?, self.u16()?, self.u16()?);
         let candidate_size = self.u8().filter(|&v| v <= settings::CANDIDATE_SIZE_MAX)?;
@@ -1195,16 +1199,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_16_version_and_refuse_and_pushed() {
-        assert!(PROTO == 16);
+    fn proto_17_version_and_refuse_and_pushed() {
+        assert!(PROTO == 17);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 16, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 17, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 16 client reads older Refuse { 1 }.
-        for old_proto in 4u16..=15u16 {
+        // Earlier (4..=16) and later (18) PROTO Hello gets VersionMismatch (Refuse { 1 }), and a PROTO 17 client reads their Refuse { 1 }.
+        for old_proto in (4u16..=16u16).chain([18u16]) {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1298,8 +1302,8 @@ mod tests {
             let mut sz_cfg = base;
             sz_cfg.candidate_size = sz;
             let frame = encode_server(1, &ServerMsg::Config(sz_cfg)).unwrap();
-            assert_eq!(frame.len(), HEADER_LEN + 41, "ClientConfig body length in PROTO 16 is 41 bytes");
-            assert_eq!(frame[HEADER_LEN + 37], sz, "candidate_size stays at body offset 37");
+            assert_eq!(frame.len(), HEADER_LEN + 44, "ClientConfig body length in PROTO 17 is 44 bytes");
+            assert_eq!(frame[HEADER_LEN + 40], sz, "candidate_size sits at body offset 40");
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(sz_cfg))));
         }
         for cp in [false, true] {
@@ -1310,22 +1314,24 @@ mod tests {
                     c.space_behavior = sb;
                     c.simplified_output = so;
                     let frame = encode_server(1, &ServerMsg::Config(c)).unwrap();
-                    assert_eq!(frame.len(), HEADER_LEN + 41, "ClientConfig body length in PROTO 16 is 41 bytes");
-                    assert_eq!(frame[HEADER_LEN + 38], u8::from(cp), "ctrl_punct sits at body offset 38");
-                    assert_eq!(frame[HEADER_LEN + 39], sb, "space_behavior sits at body offset 39");
-                    assert_eq!(frame[HEADER_LEN + 40], u8::from(so), "simplified_output sits at body offset 40");
+                    assert_eq!(frame.len(), HEADER_LEN + 44, "ClientConfig body length in PROTO 17 is 44 bytes");
+                    assert_eq!(frame[HEADER_LEN + 41], u8::from(cp), "ctrl_punct sits at body offset 41");
+                    assert_eq!(frame[HEADER_LEN + 42], sb, "space_behavior sits at body offset 42");
+                    assert_eq!(frame[HEADER_LEN + 43], u8::from(so), "simplified_output sits at body offset 43");
                     assert!(decode_server(&frame) == Some((1, ServerMsg::Config(c))));
                 }
             }
         }
-        // PROTO 13+ widens loaded_packs_mask to 8 bits (0x00..=0xFF).
-        for mask in [0x00u8, 0x1F, 0x20, 0x40, 0x7F, 0x80, 0xFF] {
+        // PROTO 17 widens loaded_packs_mask to a u32 holding 9 pack bits (0x000..=0x1FF).
+        for mask in [0x00u32, 0x1F, 0x20, 0x40, 0x7F, 0x80, 0xFF, 0x100, 0x1FF] {
             let mut m_cfg = base;
             m_cfg.loaded_packs_mask = mask;
             let frame = encode_server(1, &ServerMsg::Config(m_cfg)).unwrap();
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(m_cfg))));
+            let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: m_cfg }).unwrap();
+            assert!(decode_server(&fw) == Some((1, ServerMsg::Welcome { build_hash: 1, config: m_cfg })));
         }
-        let bad: [fn(&mut ClientConfig); 17] = [
+        let bad: [fn(&mut ClientConfig); 21] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 4,
             |c| c.punct_layout = 2,
@@ -1343,6 +1349,10 @@ mod tests {
             |c| c.candidate_size = 0xFF,
             |c| c.space_behavior = 3,
             |c| c.space_behavior = 0xFF,
+            |c| c.loaded_packs_mask = 0x200,
+            |c| c.loaded_packs_mask = 0x3FF,
+            |c| c.loaded_packs_mask = 0x8000_0000,
+            |c| c.loaded_packs_mask = u32::MAX,
         ];
         for (i, mutate) in bad.iter().enumerate() {
             let mut c = base;
@@ -1353,7 +1363,7 @@ mod tests {
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
         // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank, ctrl_punct, simplified_output).
-        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28, 38, 40] {
+        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28, 41, 43] {
             let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
             f[HEADER_LEN + offset] = 2;
             assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");
@@ -1534,16 +1544,69 @@ mod tests {
     }
 
     #[test]
-    fn proto_16_accepts_all_8_pack_bits_and_refuses_proto_15_hello() {
-        assert_eq!(PROTO, 16);
-        assert_eq!(LOADED_PACKS_MAX_MASK, 0xFF);
-        let mut cfg = cfg();
-        cfg.loaded_packs_mask = 0xFF;
-        let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
-        assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
-        let mut old_hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
-        old_hello[4..6].copy_from_slice(&15u16.to_le_bytes());
-        assert!(matches!(HostSession::default().accept(&old_hello), Accept::VersionMismatch(1)));
+    fn proto_17_accepts_all_9_pack_bits_and_refuses_proto_16_hello() {
+        assert_eq!(PROTO, 17);
+        assert_eq!(LOADED_PACKS_MAX_MASK, 0x1FF);
+        for mask in [0x100u32, 0x1FF] {
+            let mut cfg = cfg();
+            cfg.loaded_packs_mask = mask;
+            let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
+            assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
+        }
+        for p in [16u16, 18] {
+            let mut hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
+            hello[4..6].copy_from_slice(&p.to_le_bytes());
+            assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(1)), "PROTO {p} Hello is refused");
+        }
+    }
+
+    /// MEME9-S3: PROTO 17 `ClientConfig` byte layout. `loaded_packs_mask` is a u32 LE at 29..33, every later field moved
+    /// by 3, the body is exactly 44 bytes, and 41 / 43 / 45-byte bodies are refused for both `Config` and `Welcome`.
+    #[test]
+    fn proto_17_client_config_offsets_and_exact_length() {
+        let mut c = cfg();
+        c.config_gen = 0x0102_0304_0506_0708;
+        c.learning_status_flags = 3;
+        c.loaded_packs_mask = 0x1A5;
+        c.app_chat_state = APP_CHAT_CHAT;
+        c.update_avail = (0x0A0B, 0x0C0D, 0x0E0F);
+        c.candidate_size = 2;
+        c.ctrl_punct = true;
+        c.space_behavior = 2;
+        c.simplified_output = true;
+        let f = encode_server(1, &ServerMsg::Config(c)).unwrap();
+        assert_eq!(f.len(), HEADER_LEN + 44);
+        let b = &f[HEADER_LEN..];
+        assert_eq!(&b[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(b[26], 3, "learning_status_flags stays at 26");
+        assert_eq!(&b[29..33], &0x1A5u32.to_le_bytes(), "loaded_packs_mask u32 LE at 29..33");
+        assert_eq!(b[33], APP_CHAT_CHAT, "app_chat_state at 33");
+        assert_eq!(&b[34..40], &[0x0B, 0x0A, 0x0D, 0x0C, 0x0F, 0x0E], "update_avail at 34..40");
+        assert_eq!(b[40], 2, "candidate_size at 40");
+        assert_eq!(b[41], 1, "ctrl_punct at 41");
+        assert_eq!(b[42], 2, "space_behavior at 42");
+        assert_eq!(b[43], 1, "simplified_output at 43");
+        assert!(decode_server(&f) == Some((1, ServerMsg::Config(c))));
+        let welcome = encode_server(1, &ServerMsg::Welcome { build_hash: 5, config: c }).unwrap();
+        let wb_start = welcome.len() - 44;
+        assert_eq!(&welcome[wb_start..], b, "Welcome carries the same 44-byte ClientConfig after build_hash");
+        for frame in [f.clone(), welcome.clone()] {
+            for len in [41usize, 43, 45] {
+                let cut = frame.len() - 44 + len;
+                let mut g = frame[..cut.min(frame.len())].to_vec();
+                g.resize(cut, 0);
+                let n = g.len() as u32;
+                g[..4].copy_from_slice(&n.to_le_bytes());
+                assert!(decode_server(&g).is_none(), "a {len}-byte ClientConfig body is refused");
+            }
+        }
+        // A high byte of the u32 mask set on the wire is refused (no silent truncation to the low byte).
+        for (i, v) in [(30usize, 0x02u8), (31, 0x01), (32, 0x80)] {
+            let mut g = f.clone();
+            g[HEADER_LEN + 29..HEADER_LEN + 33].copy_from_slice(&0u32.to_le_bytes());
+            g[HEADER_LEN + i] = v;
+            assert!(decode_server(&g).is_none(), "mask byte {i} = {v:#x} is refused");
+        }
     }
 
     struct Rng(u64);

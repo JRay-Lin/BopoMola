@@ -276,13 +276,14 @@ class Typist:
         return self._out(ty, body)
 
     def get_config(self):
-        """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG."""
+        """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG (PROTO 17: exactly 44 body bytes, u32 LE mask at 29)."""
         self.seq += 1
         ty, body = self.call(frame(T_GET_CONFIG, self.seq))
-        if ty != T_CONFIG or len(body) < 38:
+        if ty != T_CONFIG or len(body) != 44:
             return None
         (gen,) = struct.unpack_from("<Q", body, 0)
-        return gen, body[9], body[29]
+        (packs,) = struct.unpack_from("<I", body, 29)
+        return gen, body[9], packs
 
     def get_diag(self):
         """Returns (clear_gen, empty, text) from T_GET_DIAG."""
@@ -585,7 +586,7 @@ def clear_learning_checks(e, data):
                 sm.sendall(frame(T_GET_CONFIG, 2))
                 ty_c, seq_c, body_c = read_msg(sm)
                 # learning_status_flags is at byte offset 26 in ClientConfig (bit 0 = LEARNING_STATUS_UNAVAILABLE).
-                unavailable = ty_c == T_CONFIG and seq_c == 2 and len(body_c) >= 38 and (body_c[26] & 1) != 0
+                unavailable = ty_c == T_CONFIG and seq_c == 2 and len(body_c) == 44 and (body_c[26] & 1) != 0
                 sm.sendall(frame(T_CLEAR_LEARNING, 3))
                 ty_r, seq_r, body_r = read_msg(sm)
                 check("ClearLearning on memory-only engine returns Cleared{ok: false}",

@@ -550,7 +550,7 @@ $nsiNotice = ([IO.File]::ReadAllText((Join-Path $Repo 'LICENSES\name-suggestion-
 $tailLines = @($template[($marks[0] + 1)..($chewingMarks[0] - 1)])
 $tailText = (($tailLines -join "`n").TrimEnd("`n"))
 $attribution = ($body -join "`n") + "`n" + $nsiNotice + "`n" + $tailText + "`n"
-# The Windows package ships all eight packs (including meme, medical, legal, and astro, whose filenames and CC BY-SA 4.0 paragraphs stay intact)
+# The Windows package ships all nine packs (including meme, medical, legal, astro, and acgmeme, whose filenames and CC BY-SA 4.0 paragraphs stay intact)
 # and ships english.tsv (English typing is on on Windows). Assert all stay intact and unshipped items are absent.
 $memeBlock = [regex]'(?m)^packs/meme-add\.tsv: .*\n(?:  .*\n)*'
 if ($memeBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/meme-add.tsv paragraph' }
@@ -560,7 +560,13 @@ $legalBlock = [regex]'(?m)^packs/legal-add\.tsv, packs/legal-boost\.tsv, packs/l
 if ($legalBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/legal-add.tsv paragraph' }
 $astroBlock = [regex]'(?m)^packs/astro-add\.tsv, packs/astro-boost\.tsv, packs/astro-sources\.tsv and packs/astro\.json: .*\n(?:  .*\n?)*'
 if ($astroBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/astro-add.tsv paragraph' }
-foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'packs/astro-add.tsv', 'packs/astro-boost.tsv', 'packs/astro-sources.tsv', 'packs/astro.json', 'english.tsv') {
+$acgmemeBlock = [regex]'(?m)^packs/acgmeme-add\.tsv and packs/acgmeme\.json: .*\n(?:  .*\n?)*'
+$acgmemeMatches = $acgmemeBlock.Matches($attribution)
+if ($acgmemeMatches.Count -ne 1) { throw 'the attribution text must retain exactly one packs/acgmeme-add.tsv paragraph' }
+foreach ($credit in 'miyago9267/mygo-searcher', '@miyago9267') {
+    if ($acgmemeMatches[0].Value -notmatch [regex]::Escape($credit)) { throw "the packs/acgmeme-add.tsv paragraph does not credit $credit" }
+}
+foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'packs/astro-add.tsv', 'packs/astro-boost.tsv', 'packs/astro-sources.tsv', 'packs/astro.json', 'packs/acgmeme-add.tsv', 'packs/acgmeme.json', 'english.tsv') {
     if ($attribution -notmatch [regex]::Escape($name)) { throw "the attribution text does not name $name, which the Windows package ships" }
 }
 if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, which the Windows package does not ship' }
