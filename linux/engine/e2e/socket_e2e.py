@@ -776,7 +776,7 @@ def parity_w2_checks():
         check("Hot-reload PackMedical=0 PackLegal=0 PackAstro=0 PackAcgmeme=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
               ok_off and o_bopo is not None and o_bopo[2] == "ㄘ", repr((cfg_off, o_bopo)))
         acg_off = t.sentence(ACGMEME_QUOTE_READING, learn=False)
-        check("Hot-reload PackAcgmeme=0 no longer decodes the acgmeme quote 流著人類的血嗎", acg_off is not None and acg_off != "流著人類的血嗎", repr(acg_off))
+        check("Hot-reload PackAcgmeme=0 no longer decodes the acgmeme quote 流著人類的血嗎", acg_off is not None and len(acg_off) == 7 and acg_off != "流著人類的血嗎", repr(acg_off))
         t.s.close()
     finally:
         pk.stop()
