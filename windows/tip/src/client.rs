@@ -2772,6 +2772,9 @@ mod guard_tests {
         assert_eq!(sanitized.key_scheme, 0);
         assert_eq!(sanitized.layout, 1);
         assert_eq!(sanitized.config_gen, 42);
+        // MEME9-S3: the PROTO 17 u32 mask with all nine pack bits (bit 256 included) is cleared too.
+        let all_nine = sanitize_mismatched_config(ClientConfig { loaded_packs_mask: 0x1FF, ..cfg });
+        assert_eq!(all_nine.loaded_packs_mask, 0);
     }
 
     #[test]

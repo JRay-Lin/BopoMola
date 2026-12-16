@@ -114,6 +114,8 @@
       <Component Id="CPackAstroProtect" Directory="PacksDir" Guid="*"><File Id="FPackAstroProtect" Source="$(var.Repo)\data\packs\astro-protect.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAstroSources" Directory="PacksDir" Guid="*"><File Id="FPackAstroSources" Source="$(var.Repo)\data\packs\astro-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAstroJson" Directory="PacksDir" Guid="*"><File Id="FPackAstroJson" Source="$(var.Repo)\data\packs\astro.json" KeyPath="yes" /></Component>
+      <Component Id="CPackAcgmemeAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgmemeAdd" Source="$(var.Repo)\data\packs\acgmeme-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAcgmemeJson" Directory="PacksDir" Guid="*"><File Id="FPackAcgmemeJson" Source="$(var.Repo)\data\packs\acgmeme.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <!-- docs/spec/models.md §2.4: the word offsets and back-off weights of bigram.sjlm, beside it (scripts/windows/build-msi.ps1 builds the file into the binaries folder). -->

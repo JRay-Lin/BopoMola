@@ -999,6 +999,7 @@ fn build(app: &adw::Application) {
     cx.switch(&g, "醫學與藥品詞", ws::VAL_PACK_MEDICAL, |s| s.pack_medical);
     cx.switch(&g, "法律與法規詞", ws::VAL_PACK_LEGAL, |s| s.pack_legal);
     cx.switch(&g, "命理與占星詞", ws::VAL_PACK_ASTRO, |s| s.pack_astro);
+    cx.switch(&g, "動畫迷因台詞", ws::VAL_PACK_ACGMEME, |s| s.pack_acgmeme);
     let g = group(&p, "模糊輸入");
     for (bit, title) in ["ㄣ／ㄥ", "ㄓ／ㄗ", "ㄔ／ㄘ", "ㄕ／ㄙ"].into_iter().enumerate() {
         g.add(&cx.bit(title, ws::VAL_FUZZY_FLAGS, bit as u32, |s| s.fuzzy_flags));
@@ -1334,6 +1335,7 @@ mod tests {
             (ws::VAL_PACK_MEDICAL, 2),
             (ws::VAL_PACK_LEGAL, 2),
             (ws::VAL_PACK_ASTRO, 2),
+            (ws::VAL_PACK_ACGMEME, 2),
         ] {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }

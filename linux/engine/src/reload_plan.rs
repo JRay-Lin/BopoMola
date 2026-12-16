@@ -55,16 +55,9 @@ pub fn apply<P, E>(
             *current = next;
             return Applied::Rebuilt { gen };
         }
-        // Rebuild failed: keep the live engine's packs and layout; apply everything else (including Double Pinyin).
+        // Rebuild failed: keep the live engine's nine packs and layout; apply everything else (including Double Pinyin).
         let mut kept = next;
-        kept.pack_acg = current.pack_acg;
-        kept.pack_quotes = current.pack_quotes;
-        kept.pack_it = current.pack_it;
-        kept.pack_meme = current.pack_meme;
-        kept.pack_beauty = current.pack_beauty;
-        kept.pack_medical = current.pack_medical;
-        kept.pack_legal = current.pack_legal;
-        kept.pack_astro = current.pack_astro;
+        kept.copy_pack_flags_from(current);
         kept.layout = current.layout;
         // The punctuation table goes with the engine that was built, so the key habits stay with it too.
         if chewing_lists(current) != chewing_lists(&kept) {
@@ -227,6 +220,39 @@ mod tests {
                 "in-place:med=false:leg=false:ast=false:layout=2:ks=2:pl=2:sp=2:raw=true:custom-bytes",
             ]
         );
+    }
+
+    /// MEME9-S3: a failed rebuild keeps the old `pack_acgmeme` in both directions (old on / new off, old off / new on).
+    #[test]
+    fn rebuild_failure_keeps_pack_acgmeme_both_ways() {
+        for old in [false, true] {
+            let mut cur = Settings { pack_acgmeme: old, ..Settings::default() };
+            let mut next = cur.clone();
+            next.pack_acgmeme = !old;
+            next.rerank = !cur.rerank; // a non-pack change that must still go through
+            let want_rerank = next.rerank;
+            let seen = RefCell::new(None);
+            let r = apply(
+                &mut cur,
+                next,
+                |_, _| true,
+                |_, _| true,
+                chewing,
+                |_| {},
+                |_| (),
+                || {},
+                |_, _| -> Option<u32> { None },
+                |_, _, _| panic!("install must not run on rebuild failure"),
+                |kept, _| {
+                    *seen.borrow_mut() = Some(kept.pack_acgmeme);
+                    1
+                },
+            );
+            assert_eq!(r, Applied::FallbackInPlace { gen: 1 });
+            assert_eq!(*seen.borrow(), Some(old), "apply_in_place sees the old acgmeme flag (old={old})");
+            assert_eq!(cur.pack_acgmeme, old, "current keeps the old acgmeme flag (old={old})");
+            assert_eq!(cur.rerank, want_rerank, "the non-pack change is applied");
+        }
     }
 
     #[test]

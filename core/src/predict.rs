@@ -1020,6 +1020,8 @@ pub struct Index {
     core: Arc<IndexCore>,
     layer: Option<IndexLayer>,
     lex: Arc<Lexicon>,
+    /// The readings the zhuyin prediction list leaves out (`lm::PredExcl`, the capped core's); `tiered` skips them.
+    excl: Arc<crate::lm::PredExcl>,
 }
 
 /// The core part's fields are the index's own for a lexicon without a layer (the tests read them so).
@@ -1242,14 +1244,26 @@ impl<'i> Merge<'i> {
         }
     }
 
+    /// The lexicon's index of the entry's reading (both parts keep the lexicon's numbering of a reading the layer took over).
+    #[inline]
+    fn lex_r(&self, h: &Hit) -> u32 {
+        match (&self.idx.layer, h.1) {
+            (Some(l), true) => l.rd_to_lex[h.0.rd as usize],
+            _ => self.rds.at(h.0.rd as usize),
+        }
+    }
+
     /// The syllable ids of the entry's reading (`Index::hsyl_ids`).
     #[inline]
     fn syl_ids(&self, h: &Hit) -> KeyIds<'i> {
-        let r = match (&self.idx.layer, h.1) {
-            (Some(l), true) => l.rd_to_lex[h.0.rd as usize],
-            _ => self.rds.at(h.0.rd as usize),
-        };
-        self.keys.key_of(r as usize)
+        self.keys.key_of(self.lex_r(h) as usize)
+    }
+
+    /// Whether the zhuyin prediction list leaves the entry out (`lm::PredExcl`): one bit test for every word but the few with such a reading.
+    #[inline]
+    fn excluded(&self, h: &Hit) -> bool {
+        let x = &self.idx.excl;
+        x.has_word(h.0.wix) && x.contains(h.0.wix, self.lex_r(h))
     }
 
     /// The place of the next entry, in index order (`hit_scan` / `hit` reads the entry).
@@ -1358,7 +1372,7 @@ impl Index {
     /// The index of `capped` over the core's part `core` (of the same capped core).
     pub(crate) fn over(core: Arc<IndexCore>, capped: &CappedLexicon, lm: &Lm) -> Index {
         let layer = capped.base().has_layer().then(|| IndexLayer::new(&core, capped, lm));
-        Index { core, layer, lex: capped.base().clone() }
+        Index { core, layer, lex: capped.base().clone(), excl: capped.pred_excl().clone() }
     }
 
     /// Whether `chars` equals a syllable in `syls` once its tone is stripped (docs/spec/prediction.md §6).
@@ -1504,6 +1518,83 @@ impl Index {
             }
         }
         best
+    }
+
+    /// Best live entry for `wid` in O(1) via `LpzCore::pos_by_wid` and `LayerLpz::of_wid` (0 B extra memory).
+    pub(crate) fn primary_wid_entry(&self, wid: u32) -> Option<(String, f64, Vec<String>)> {
+        let c = &self.core.lpz;
+        if !c.fast {
+            return None;
+        }
+        let mut best: Option<Hit> = None;
+        if let Some(&v) = c.leaf_by_wid.get(wid as usize).filter(|&&v| v != LEAF_NONE) {
+            let mut pos = c.pos_by_wid[wid as usize];
+            loop {
+                let dead = self.layer.as_ref().is_some_and(|l| l.dead_ents[pos as usize / 64] >> (pos % 64) & 1 == 1);
+                if !dead {
+                    best = Some(Hit(self.core.ents.get(pos as usize), false));
+                    break;
+                }
+                if v & LEAF_MULTI == 0 {
+                    break;
+                }
+                match c.next(pos) {
+                    Some(n) => pos = n,
+                    None => break,
+                }
+            }
+        }
+        if let Some(l) = self.layer.as_ref().filter(|l| l.lpz.has_wid(wid)) {
+            if let Some(i) = l.lpz.of_wid(wid).next() {
+                let h = Hit(l.ents[i as usize], true);
+                if best.is_none_or(|b| h.0.lp > b.0.lp) {
+                    best = Some(h);
+                }
+            }
+        }
+        best.map(|h| (self.hword(h).to_string(), h.0.lp, self.reading_names(h)))
+    }
+
+    /// Whether `word` has two or more distinct live readings in the index (0 B extra memory).
+    pub(crate) fn word_has_multiple_readings(&self, word: &str) -> bool {
+        let Some(wix) = self.lex.find_wix(word) else {
+            return false;
+        };
+        let mut first_rd: Option<u32> = None;
+        let mut seen_diff = |lex_rd: u32| -> bool {
+            match first_rd {
+                None => {
+                    first_rd = Some(lex_rd);
+                    false
+                }
+                Some(r) => r != lex_rd,
+            }
+        };
+        if let Some(&f) = self.core.lpz.first_by_wix.get(wix as usize).filter(|&&f| f != NO_ENT) {
+            let mut pos = f;
+            loop {
+                let dead = self.layer.as_ref().is_some_and(|l| l.dead_ents[pos as usize / 64] >> (pos % 64) & 1 == 1);
+                if !dead {
+                    let e = self.core.ents.get(pos as usize);
+                    if seen_diff(self.core.rd_to_lex.get(e.rd as usize)) {
+                        return true;
+                    }
+                }
+                match self.core.lpz.next(pos) {
+                    Some(n) => pos = n,
+                    None => break,
+                }
+            }
+        }
+        if let Some(l) = &self.layer {
+            for i in l.lpz.of_wix(wix) {
+                let e = l.ents[i as usize];
+                if seen_diff(l.rd_to_lex[e.rd as usize]) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The entries of the bucket of `prefix`, in index order.
@@ -2279,6 +2370,70 @@ pub(crate) fn predict_capped(
         .collect()
 }
 
+const PREDICT_CHAIN_MIN_TOT: f64 = 10.0;
+const PREDICT_CHAIN_PREFILTER: usize = 64;
+
+/// Zero-key next-word prediction after selecting a Chinese word (`PRED-CHAIN-2`, docs/spec/prediction.md §3.4):
+/// prefilters `PlainCtx::seen()` with a Top-64 raw-count min-heap, scores via `Index::primary_wid_entry`,
+/// `CappedLexicon::best_lp_delta`, `demote`, and `Lm::word3_in`, and resolves canonical readings for the final `limit` hits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_next_word(
+    idx: &Index,
+    lm: &Lm,
+    capped: &CappedLexicon,
+    cfg: Scoring,
+    demote: bool,
+    u: Option<&str>,
+    v: &str,
+    limit: usize,
+) -> Vec<(String, f64, Vec<String>)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    if limit == 0 {
+        return Vec::new();
+    }
+    let ctx = lm.context_of(v);
+    let pc = lm.plain_ctx(ctx);
+    if pc.tot < PREDICT_CHAIN_MIN_TOT {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::with_capacity(PREDICT_CHAIN_PREFILTER + 1);
+    for (wid, count) in pc.seen() {
+        if heap.len() < PREDICT_CHAIN_PREFILTER {
+            heap.push(Reverse((count, wid)));
+        } else if let Some(&Reverse(min)) = heap.peek() {
+            if (count, wid) > min {
+                heap.pop();
+                heap.push(Reverse((count, wid)));
+            }
+        }
+    }
+    let uid = u.and_then(|s| lm.word_id(s));
+    let vid = lm.word_id(v);
+    let mut memo = crate::trigram::TriMemo::default();
+    let mut scored: Vec<(f64, String, Vec<String>)> = Vec::with_capacity(heap.len());
+    for Reverse((_, wid)) in heap {
+        let Some((word, _, fallback_reading)) = idx.primary_wid_entry(wid) else { continue };
+        if word.is_empty() || !word.chars().all(crate::learn::is_han) {
+            continue;
+        }
+        let Some((lp, delta)) = capped.best_lp_delta(&fallback_reading, &word) else { continue };
+        let score = lm.word3_in(&mut memo, cfg, uid, vid, Some(wid), lp) - if demote { delta } else { 0.0 };
+        scored.push((score, word, fallback_reading));
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(limit);
+    let base = capped.base();
+    scored
+        .into_iter()
+        .map(|(score, word, fallback_reading)| {
+            let reading = base.word_info(&word).map_or(fallback_reading, |(syls, _)| syls);
+            (word, score, reading)
+        })
+        .collect()
+}
+
 /// The words compatible with `units` (prefix reading, also the abbreviation reading in `Mode::PA`, or in `Mode::PT` only the toned reading with
 /// one unit per syllable), one entry per word in bucket order,
 /// split into tiers by `classify` (tier, score) from the entry (its word, `Index::hword`, is a walk into the lexicon that only a `classify`
@@ -2335,7 +2490,8 @@ fn tiered<'i>(
                 compat_prefix(units, &syls, syl) || (mode == Mode::PA && compat_abbr(units, &syls, syl))
             }
         };
-        if ok && seen.insert(e.wix) {
+        // Before the dedupe: a left-out reading must not take the word's place from one of its other readings (docs/spec/prediction.md §2.6).
+        if ok && !bucket.excluded(&h) && seen.insert(e.wix) {
             if let Some((t, s)) = classify(h, max_tier) {
                 tiers[t].push((s, p));
                 if t == 0 && tiers[0].len() >= limit {
@@ -3208,6 +3364,38 @@ mod tests {
         let rows = predict_capped(&idx, &lm, 0.5, "<s>", &u_ba, Mode::P, 10, None);
         assert_eq!(rows.len(), 2);
         assert_eq!(crate::lm::take_pred_ctx_calls_for_test(), 1);
+    }
+
+    /// D8 (docs/spec/prediction.md §2.6): the `(word, reading)` of a `refill` row is left out of the zhuyin prediction list before the
+    /// word dedupe, so the word's other readings still list it once; a `refill-pred` row and the homophones of the left-out reading stay.
+    #[test]
+    fn refill_readings_are_left_out_before_the_word_dedupe() {
+        let lm = lm();
+        // 北's refill reading scores above its own ㄅㄟˇ, so under ㄅ the scan meets it first.
+        let base = "ㄅㄟˇ 北 -6.0\nㄅㄛˋ 北 -2.0\nㄅㄛˋ 播 -4.0\nㄅㄛˋ 薄 -4.5\nㄉㄚˋ 大 -3.0\nㄉㄞˋ 大 -2.5\n";
+        let overlay = "ㄅㄛˋ\t北\t-2.0\trefill\nㄉㄞˋ\t大\t-2.5\trefill-pred\n";
+        let cap = CappedLexicon::with_packs(Arc::new(Lexicon::parse(base).unwrap()), overlay, "", &lm, None).unwrap();
+        let idx = cap.predict_index(&lm);
+        let unit = |c: &[char], done: bool, tone: Option<char>| Unit { chars: c.to_vec(), done, tone };
+        let readings_of = |rows: &[(String, f64, bool, Vec<String>)], w: &str| rows.iter().filter(|r| r.0 == w).map(|r| r.3.join("-")).collect::<Vec<_>>();
+        for mode in [Mode::P, Mode::PA] {
+            let run = |u: &[Unit]| predict_capped(idx, &lm, 0.5, "<s>", u, mode, 10, None);
+            // A single unfinished unit (the bucket fast path) and a finished toned one.
+            let b = run(&[unit(&['ㄅ'], false, None)]);
+            assert_eq!(readings_of(&b, "北"), ["ㄅㄟˇ"], "listed once, by the reading that is not left out");
+            assert_eq!(readings_of(&b, "播"), ["ㄅㄛˋ"]);
+            let bo = run(&[unit(&['ㄅ', 'ㄛ'], true, Some('ˋ'))]);
+            assert!(readings_of(&bo, "北").is_empty());
+            assert_eq!((readings_of(&bo, "播").len(), readings_of(&bo, "薄").len()), (1, 1), "the reading's other words stay");
+            let d = run(&[unit(&['ㄉ'], false, None)]);
+            assert_eq!(readings_of(&d, "大"), ["ㄉㄞˋ"], "a refill-pred reading is predicted");
+        }
+        // With no refill row the index lists the same entries and 北 by its best reading: only the list changes, never the index.
+        let plain = CappedLexicon::with_packs(Arc::new(Lexicon::parse(base).unwrap()), "", "", &lm, None).unwrap();
+        let pidx = plain.predict_index(&lm);
+        assert_eq!(pidx.ents.len(), idx.ents.len());
+        let b = predict_capped(pidx, &lm, 0.5, "<s>", &[unit(&['ㄅ'], false, None)], Mode::P, 10, None);
+        assert_eq!(readings_of(&b, "北"), ["ㄅㄛˋ"]);
     }
 
     /// SEC-3A-06: `PagedF64` multi-page indexing across page boundaries and safe empty

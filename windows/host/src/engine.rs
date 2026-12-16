@@ -25,8 +25,8 @@ use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjieEngine, ShanjieKey, ShanjieOutput, ShanjiePredJob, ShanjieRerankJob, ShanjieShared};
 use shanjie_win_proto::settings::{self, Settings};
 use shanjie_win_proto::{ClientConfig, Key, Out, PollResult, Polled, LEARNING_STATUS_CANNOT_SAVE, LEARNING_STATUS_UNAVAILABLE};
-/// Full 8-pack mask (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO`).
-pub const PACK_ALL: u32 = 0xFF;
+/// Full 9-pack mask (`SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO | SHANJIE_PACK_ACGMEME`).
+pub const PACK_ALL: u32 = 0x1FF;
 const _: () = assert!(
     PACK_ALL
         == settings::PACK_ACG
@@ -37,9 +37,11 @@ const _: () = assert!(
             | settings::PACK_MEDICAL
             | settings::PACK_LEGAL
             | settings::PACK_ASTRO
+            | settings::PACK_ACGMEME
 );
+const _: () = assert!(PACK_ALL == shanjie_win_proto::LOADED_PACKS_MAX_MASK);
 
-/// Effective 8-pack mask from `Settings` (`0..=0xFF`, default `29` = ACG + IT + Meme + Beauty).
+/// Effective 9-pack mask from `Settings` (`0..=0x1FF`, default `29` = ACG + IT + Meme + Beauty).
 pub fn active_packs_mask(settings: &Settings) -> u32 {
     settings.packs_mask() & PACK_ALL
 }
@@ -123,6 +125,7 @@ fn apply_shuangpin_locked(g: &mut Shared, payload: &ShuangpinPayload, pending: b
 fn clear_after_shuangpin_switch(g: &mut Shared) {
     g.composing = false;
     g.window = false;
+    g.preedit_len = 0;
     g.selected_top = false;
     g.space_commits_ready = false;
     g.snap = None;
@@ -142,7 +145,7 @@ use std::time::{Duration, Instant};
 pub struct EngineBox {
     ptr: *mut ShanjieEngine,
     layout: u8,
-    loaded_packs_mask: u8,
+    loaded_packs_mask: u32,
 }
 const _: () = {
     fn assert_send<T: Send>() {}
@@ -157,11 +160,11 @@ unsafe impl Send for EngineBox {}
 
 impl EngineBox {
     /// Wraps a raw handle returned by `load` / `warmed` / `rebuild_from_shared` together with its `layout` (0..=3)
-    /// and loaded 8-pack mask (`0..=0xFF`).
+    /// and loaded 9-pack mask (`0..=0x1FF`).
     ///
     /// # Safety
-    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0xFF`.
-    pub unsafe fn from_raw_layout_packs(p: *mut ShanjieEngine, layout: u8, loaded_packs_mask: u8) -> Self {
+    /// `p` must be a live, uniquely owned `ShanjieEngine` handle created with `layout.min(3)` and `loaded_packs_mask & 0x1FF`.
+    pub unsafe fn from_raw_layout_packs(p: *mut ShanjieEngine, layout: u8, loaded_packs_mask: u32) -> Self {
         Self { ptr: p, layout: layout.min(3), loaded_packs_mask: loaded_packs_mask & shanjie_win_proto::LOADED_PACKS_MAX_MASK }
     }
 
@@ -191,7 +194,7 @@ impl EngineBox {
         self.layout
     }
 
-    pub fn loaded_packs_mask(&self) -> u8 {
+    pub fn loaded_packs_mask(&self) -> u32 {
         self.loaded_packs_mask
     }
 
@@ -262,8 +265,8 @@ pub struct Shared {
     eng: Option<EngineBox>,
     /// Keyboard layout (`0`, `1`, `2`, or `3`) of the currently installed live `eng` (never reflects a parked `pending_eng`).
     live_layout: u8,
-    /// 7-bit pack mask actually loaded in the currently installed live `eng` (never reflects a parked `pending_eng`).
-    live_packs_mask: u8,
+    /// 9-bit pack mask actually loaded in the currently installed live `eng` (never reflects a parked `pending_eng`).
+    live_packs_mask: u32,
     /// Validated newer release version from `HKCU\<IDS.settings_key>\Update`, or `(0, 0, 0)` when none (WIN-W12 S5).
     update_avail: (u16, u16, u16),
     /// Rebuilt engine parked while an active composition owns `eng`; promoted at the next idle boundary.
@@ -275,6 +278,8 @@ pub struct Shared {
     composing: bool,
     /// The owner's last output had the candidate window open: an Enter then picks a row and does not wait for the rerank.
     window: bool,
+    /// UTF-8 byte length of the owner's last `preedit` (no text retained; used by `ShiftEnterCommitOnly` to detect a Pinyin `PunctPopup::Window` cancel).
+    preedit_len: usize,
     /// True when the candidate bar is open on page 0 at item 0 without grid expansion (Flypy/Pinyin awaits rerank before Space commit).
     selected_top: bool,
     /// True when Zhuyin composition is at end-of-composition with no open window and no unfinished syllable (awaits rerank on plain Space when `space_behavior == 1`).
@@ -345,6 +350,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     owner: None,
     composing: false,
     window: false,
+    preedit_len: 0,
     selected_top: false,
     space_commits_ready: false,
     snap: None,
@@ -957,7 +963,7 @@ pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learnin
         ensure_rerank_thread();
     }
     let layout = settings.layout.min(3);
-    let packs_mask = active_packs_mask(settings) as u8;
+    let packs_mask = active_packs_mask(settings);
     if settings.prediction {
         pred::ensure_pred_thread();
     }
@@ -1014,7 +1020,7 @@ pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
     install_with_settings(e, &s);
 }
 
-/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0xFF`, `Layout`, or `chewing_lists`: the Windows
+/// Whether `a` and `b` differ in a rebuild-requiring setting (`Packs & 0x1FF`, `Layout`, or `chewing_lists`: the Windows
 /// punctuation table is installed only when the engine is built (`configure_engine_raw`), so a switch into or out of libchewing's
 /// lists takes a rebuild to match a fresh start; the registry clamps `KeyScheme` and `PunctLayout` to 1, so on Windows it never changes).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1383,7 +1389,7 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
 }
 
 /// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W6; WIN-W7 §1.1).
-/// Uses `settings.layout.min(3)` and full 8-pack mask (`active_packs_mask(settings) & 0xFF`), then applies all active settings
+/// Uses `settings.layout.min(3)` and full 9-pack mask (`active_packs_mask(settings) & 0x1FF`), then applies all active settings
 /// and enables async prediction (`set_pred_async(1)`). Returns `None` on any failure without affecting the live engine.
 // The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
@@ -1410,7 +1416,7 @@ pub(crate) fn rebuild_from_shared_with_payload(shared: &SharedHandle, dir: &Path
         return None;
     }
     // SAFETY: live, uniquely owned engine handle created with `layout` and `packs`.
-    Some(unsafe { EngineBox::from_raw_layout_packs(e, layout, packs as u8) })
+    Some(unsafe { EngineBox::from_raw_layout_packs(e, layout, packs) })
 }
 
 /// Single unified engine swap helper executed strictly under `SHARED` (WIN-W4 §1.1):
@@ -1551,6 +1557,7 @@ fn promote_pending(g: &mut Shared) -> Option<EngineBox> {
     let pending = g.pending_eng.take()?;
     g.profile = 0;
     g.window = false;
+    g.preedit_len = 0;
     g.selected_top = false;
     g.space_commits_ready = false;
     g.snap = None;
@@ -1632,7 +1639,7 @@ unsafe fn snap(f: impl FnOnce(*mut *mut ShanjieOutput) -> i32) -> bool {
 
 /// Loads the engine of `dir/data` using all active settings (`Layout`, `KeyScheme`, `DemoteSensitive`,
 /// `Rerank`, `RerankLevel`, `Prediction`, `CandidateVertical`, `FuzzyFlags`, `Tone3Sandhi`, `Abbreviation`,
-/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0xFF`, `English`, `EnglishReversalGuard`,
+/// `PunctLayout`, `HalfPunct`/`HalfPunctMask`, `Packs & 0x1FF`, `English`, `EnglishReversalGuard`,
 /// `EnglishKeyOrder`, `EnglishOverwrite` [default 0]) with async prediction (`set_pred_async(1)`),
 /// vertical 3-column expand (`set_vertical_expand(1)`), `ascii = 0`, and `Learning = 0`.
 // The signature-stable wrapper (tests and Linux call it; the Windows host passes a payload read outside `SHARED`).
@@ -2007,6 +2014,7 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
     OWNER_CONN.store(owner.map_or(0, |o| o.conn), Ordering::SeqCst);
     g.composing = false;
     g.window = false;
+    g.preedit_len = 0;
     g.selected_top = false;
     g.space_commits_ready = false;
     g.snap = None;
@@ -2239,15 +2247,24 @@ pub fn key_with_full_width(me: Owner, k: Key, policy: ClientPolicy, left_context
 }
 
 /// Prepares a key for the core under `ShiftEnterCommitOnly` (docs/spec/keys-and-composition.md §7.1).
-/// Returns `(core_key, commit_only)`:
+/// Returns `(core_key, commit_only, pinyin_fallback)`:
 /// - `commit_only` is true iff `enabled && composing_before && k.kind == KIND_ENTER && k.modifiers == MOD_SHIFT`.
-/// - Only in Hanyu Pinyin (`layout == 3`) is `MOD_SHIFT` cleared to `0` so the core commits picked text + raw letters
-///   instead of eating `Shift+Enter` without committing. Zhuyin (`0`/`1`) and Shuangpin (`2`) keep `MOD_SHIFT` intact
-///   so MS Zhuyin K23/S1/S2 and candidate/prediction rules stay untouched.
-fn shift_enter_prepare(k: Key, composing_before: bool, layout: u8, enabled: bool) -> (Key, bool) {
+/// - `pinyin_fallback` is true iff `commit_only && layout == 3`: the host sends `Shift+Enter` with `MOD_SHIFT`
+///   intact first so an open key-scheme-1 `PunctPopup::Window` still cancels without committing; if the core eats
+///   `Shift+Enter` as a pure normal-Pinyin no-op (empty commit and unchanged non-empty preedit), the host
+///   immediately follows up with plain `Enter` (`modifiers = 0`) under the same `SHARED` hold so normal Pinyin
+///   composition (including Chinese candidates) still commits picked text + raw letters. Zhuyin (`0`/`1`) and
+///   Shuangpin (`2`) keep `MOD_SHIFT` intact without fallback so MS Zhuyin K23/S1/S2 and candidate/prediction rules stay untouched.
+fn shift_enter_prepare(k: Key, composing_before: bool, layout: u8, enabled: bool) -> (Key, bool, bool) {
     let commit_only = enabled && composing_before && k.kind == KIND_ENTER && k.modifiers == MOD_SHIFT;
-    let core_key = if commit_only && layout == 3 { Key { modifiers: 0, ..k } } else { k };
-    (core_key, commit_only)
+    let pinyin_fallback = commit_only && layout == 3;
+    (k, commit_only, pinyin_fallback)
+}
+
+/// True when `Shift+Enter` in Hanyu Pinyin was eaten as a pure normal-composition no-op (did not commit and
+/// did not close a `PunctPopup::Window`, which removes the trailing punctuation mark from `preedit`).
+fn shift_enter_needs_pinyin_fallback(o: &CoreOut, preedit_len_before: usize) -> bool {
+    o.commit.is_empty() && !o.preedit.is_empty() && o.preedit.len() == preedit_len_before
 }
 
 /// Suppresses unhandled passthrough when `commit_only` produced a non-empty commit.
@@ -2303,8 +2320,9 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
         own(&mut g, Some(me));
     }
     let composing_before = !took_over && g.composing;
+    let preedit_len_before = if took_over { 0 } else { g.preedit_len };
     let shift_enter_commit_only = g.settings.as_ref().is_some_and(|s| s.shift_enter_commit_only);
-    let (core_key, commit_only) = shift_enter_prepare(k, composing_before, g.live_layout, shift_enter_commit_only);
+    let (core_key, commit_only, pinyin_fallback) = shift_enter_prepare(k, composing_before, g.live_layout, shift_enter_commit_only);
     // F7 & F10: synchronize profile under `SHARED` against live `Settings.profile_mode` + hashed `AppProfiles`.
     let profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
     let desired_profile = profile::resolve_profile_opt(profile_mode, g.app_profiles_hashed.as_ref(), policy);
@@ -2404,7 +2422,11 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
         }
     }
     // SAFETY: `e` is the live `g.eng` under `SHARED`.
-    let out = unsafe { send(e, core_key) };
+    let mut out = unsafe { send(e, core_key) };
+    if pinyin_fallback && out.as_ref().is_some_and(|o| shift_enter_needs_pinyin_fallback(o, preedit_len_before)) {
+        // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+        out = unsafe { send(e, Key { modifiers: 0, ..core_key }) };
+    }
     if let Some(fw) = full_width.as_deref_mut() {
         let mut on = u32::from(*fw);
         // SAFETY: `e` is the live `g.eng` under `SHARED`; `on` is writable.
@@ -2428,6 +2450,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     shift_enter_apply(&mut o, commit_only);
     g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
     g.window = o.candidate_selected >= 0;
+    g.preedit_len = o.preedit.len();
     g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
     g.space_commits_ready = space_commits_ready_from(&o);
     // SAFETY: `e` is still the live `g.eng` under `SHARED`.
@@ -2503,11 +2526,13 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
             if let Some(o) = &out {
                 g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
                 g.window = o.candidate_selected >= 0;
+                g.preedit_len = o.preedit.len();
                 g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
                 g.space_commits_ready = space_commits_ready_from(o);
             } else {
                 g.composing = false;
                 g.window = false;
+                g.preedit_len = 0;
                 g.selected_top = false;
                 g.space_commits_ready = false;
             }
@@ -2610,6 +2635,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
                 if o.handled {
                     g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
                     g.window = o.candidate_selected >= 0;
+                    g.preedit_len = o.preedit.len();
                     g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
                     g.space_commits_ready = space_commits_ready_from(o);
                     g.snap = None;
@@ -2731,6 +2757,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     if let Some(ref co) = out {
         g.composing = !co.preedit.is_empty() || co.candidate_selected >= 0;
         g.window = co.candidate_selected >= 0;
+        g.preedit_len = co.preedit.len();
         g.selected_top = co.candidate_selected == 0 && co.candidate_first == 0 && co.candidate_columns == 0;
         g.space_commits_ready = space_commits_ready_from(co);
         if !g.composing {
@@ -2809,6 +2836,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
         if let Some(o) = applied {
             g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             g.window = o.candidate_selected >= 0;
+            g.preedit_len = o.preedit.len();
             g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
             g.space_commits_ready = space_commits_ready_from(&o);
             let ended = o.preedit.is_empty() && o.candidate_selected < 0;
@@ -2845,6 +2873,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
         if let Some(o) = applied {
             g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             g.window = o.candidate_selected >= 0;
+            g.preedit_len = o.preedit.len();
             g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
             g.space_commits_ready = space_commits_ready_from(&o);
             let pending = rr().pending(me);
@@ -3373,6 +3402,17 @@ mod tests {
             // SAFETY: live engine owned by this test.
             check(unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 1, o)) }, "Flypy set_ascii(1) succeeds");
         };
+        let prep_backtick_leader = |e| {
+            prep_empty(e);
+            let out = send_key(e, chr('`'));
+            check(out.handled && out.preedit == "`" && out.candidate_selected < 0, "Flypy empty ` opens backtick leader");
+        };
+        let prep_punct_window = |e| {
+            prep_empty(e);
+            let _ = send_key(e, chr('`'));
+            let out = send_key(e, chr('['));
+            check(out.handled && !out.candidates.is_empty() && out.candidate_selected >= 0, "Flypy ` + [ opens punctuation window");
+        };
 
         for s in configs {
             // SAFETY: exclusive access to `e`.
@@ -3411,6 +3451,10 @@ mod tests {
             ];
             if s.english {
                 states.push(("en_run", &prep_en_run, true, false));
+            }
+            if s.key_scheme == 1 || (s.effective_half_punct_mask() & (1 << 21)) == 0 {
+                states.push(("backtick_leader", &prep_backtick_leader, true, false));
+                states.push(("punct_window", &prep_punct_window, true, true));
             }
 
             for (name, prepare, composing, window) in states {
@@ -3533,6 +3577,17 @@ mod tests {
             let o = send_key(e, kind(DOWN));
             check(o.candidate_selected == 1 && !o.candidates.is_empty(), "Pinyin Down moves selection to 1");
         };
+        let prep_backtick_leader = |e| {
+            prep_empty(e);
+            let out = send_key(e, chr('`'));
+            check(out.handled && out.preedit == "`" && out.candidate_selected < 0, "Pinyin empty ` opens backtick leader");
+        };
+        let prep_punct_window = |e| {
+            prep_empty(e);
+            let _ = send_key(e, chr('`'));
+            let out = send_key(e, chr('['));
+            check(out.handled && !out.candidates.is_empty() && out.candidate_selected >= 0, "Pinyin ` + [ opens punctuation window");
+        };
 
         for s in configs {
             // SAFETY: exclusive access to `e`.
@@ -3562,12 +3617,16 @@ mod tests {
             let enter_commit = send_key(e, kind(ENTER));
             check(enter_commit.handled && enter_commit.commit == "nihao" && enter_commit.preedit.is_empty(), "Pinyin nihao + Enter commits raw nihao");
 
-            let states: [(&str, &dyn Fn(*mut ShanjieEngine), bool, bool); 4] = [
+            let mut states: Vec<(&str, &dyn Fn(*mut ShanjieEngine), bool, bool)> = vec![
                 ("empty", &prep_empty, false, false),
                 ("initial", &prep_initial, true, true),
                 ("composition", &prep_comp, true, true),
                 ("window_moved", &prep_moved, true, true),
             ];
+            if s.key_scheme == 1 || (s.effective_half_punct_mask() & (1 << 21)) == 0 {
+                states.push(("backtick_leader", &prep_backtick_leader, true, false));
+                states.push(("punct_window", &prep_punct_window, true, true));
+            }
 
             for (name, prepare, composing, window) in states {
                 for &vk in &vks {
@@ -3701,13 +3760,15 @@ mod tests {
                     for mods in [0u32, MOD_SHIFT, MOD_SHIFT | MOD_CONTROL, MOD_SHIFT | MOD_CAPS] {
                         for (kind, ch) in [(KIND_ENTER, 0), (KIND_SPACE, 0), (KIND_CHAR, u32::from('a'))] {
                             let input = Key { kind, ch, modifiers: mods };
-                            let (core_key, commit_only) = shift_enter_prepare(input, composing_before, layout, enabled);
+                            let (core_key, commit_only, pinyin_fallback) =
+                                shift_enter_prepare(input, composing_before, layout, enabled);
                             let want_commit_only = enabled && composing_before && kind == KIND_ENTER && mods == MOD_SHIFT;
                             assert_eq!(commit_only, want_commit_only, "layout={layout} enabled={enabled} comp={composing_before} kind={kind} mods={mods}");
+                            assert_eq!(pinyin_fallback, want_commit_only && layout == 3, "layout={layout} enabled={enabled} comp={composing_before} kind={kind} mods={mods}");
                             assert_eq!(core_key.kind, input.kind);
                             assert_eq!(core_key.ch, input.ch);
-                            let want_mods = if want_commit_only && layout == 3 { 0 } else { mods };
-                            assert_eq!(core_key.modifiers, want_mods, "layout={layout} enabled={enabled} comp={composing_before} kind={kind} mods={mods}");
+                            // `MOD_SHIFT` stays intact on the first core call so key-scheme-1 `PunctPopup::Window` still cancels.
+                            assert_eq!(core_key.modifiers, mods, "layout={layout} enabled={enabled} comp={composing_before} kind={kind} mods={mods}");
                         }
                     }
                 }
@@ -3756,6 +3817,16 @@ mod tests {
         shift_enter_apply(&mut o_already, true);
         assert!(o_already.handled);
 
+        // `shift_enter_needs_pinyin_fallback`: true only for pure normal-Pinyin no-op (empty commit, unchanged non-empty preedit).
+        let mut o_noop = blank_out();
+        o_noop.preedit = "你好".to_owned();
+        assert!(shift_enter_needs_pinyin_fallback(&o_noop, "你好".len()));
+        assert!(!shift_enter_needs_pinyin_fallback(&o_noop, "你好［".len()), "popup cancel shrank preedit");
+        o_noop.commit = "你好［".to_owned();
+        assert!(!shift_enter_needs_pinyin_fallback(&o_noop, "你好".len()), "non-empty commit skips fallback");
+        let o_cleared = blank_out();
+        assert!(!shift_enter_needs_pinyin_fallback(&o_cleared, 0), "empty preedit skips fallback");
+
         // `shift_enter_commit_only` is NOT an in-place core setter and NEVER triggers rebuild, while `affects_anything` sees it.
         let mut a = Settings::default();
         let mut b = Settings::default();
@@ -3789,5 +3860,137 @@ mod tests {
         assert!(!loader.ensure_loaded());
         assert!(!loader.is_unloaded());
         assert!(loader.get().is_none());
+    }
+
+    #[test]
+    fn flypy_and_pinyin_windows_punct_table_candidates() {
+        struct RawEngine(*mut ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `shanjie_engine_new` and is uniquely owned here.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+
+        let lexicon = CString::new(repo_root().join("data").join("lexicon").to_str().need("utf8 path")).need("cstring");
+        for layout in [2u32, 3] {
+            let mut raw: *mut ShanjieEngine = ptr::null_mut();
+            // SAFETY: `lexicon` points to `data/lexicon`; `raw` is owned by `RawEngine`.
+            let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), layout, &mut raw) };
+            check(rc == 0 && !raw.is_null(), "Flypy/Pinyin engine initializes");
+            let eng = RawEngine(raw);
+            let e = eng.0;
+            // SAFETY: exclusive access to `e` in this test.
+            let ok = unsafe {
+                apply_windows_punctuation_raw(e) && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+            };
+            check(ok, "apply_windows_punctuation_raw succeeds on Flypy/Pinyin");
+
+            let open_and_pick = |e, seq: &str, target: &str| {
+                // SAFETY: live engine owned by this test.
+                check(unsafe { reset(e) }, "reset succeeds");
+                let mut last = None;
+                for k in parse_keys(seq) {
+                    last = Some(send_key(e, k));
+                }
+                let out = last.need("non-empty key sequence");
+                check(out.candidate_selected == 0 && !out.candidates.is_empty(), "backtick leader opens punctuation window");
+                let pos = out.candidates.iter().position(|c| c == target).need("target present in WINDOWS_PUNCT_TABLE row");
+                let digit = char::from_digit((pos + 1) as u32, 10).need("target within page 1");
+                let committed = send_key(e, chr(digit));
+                check(committed.handled && committed.commit == target && committed.preedit.is_empty(), "digit picks target cleanly");
+            };
+
+            // Key scheme 1: backtick leader + WINDOWS_PUNCT_TABLE.
+            // SAFETY: exclusive access to `e`.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o)) }, "scheme 1 succeeds");
+            for (seq, target) in [
+                ("` .", "\u{2026}\u{2026}"),
+                ("` '", "\u{2014}\u{2014}"),
+                ("` S+`", "\u{2014}\u{2014}"),
+                ("` [", "「"),
+                ("` [", "『"),
+                ("` [", "【"),
+                ("` [", "《"),
+            ] {
+                open_and_pick(e, seq, target);
+            }
+
+            // Key scheme 0: backtick leader + WINDOWS_PUNCT_TABLE.
+            // SAFETY: exclusive access to `e`.
+            check(unsafe { snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 0, o)) }, "scheme 0 succeeds");
+            for (seq, target) in [
+                ("` .", "\u{2026}\u{2026}"),
+                ("` \\", "\u{2014}\u{2014}"),
+                ("` [", "「"),
+                ("` [", "『"),
+                ("` [", "【"),
+                ("` [", "《"),
+            ] {
+                open_and_pick(e, seq, target);
+            }
+        }
+    }
+
+    #[test]
+    fn pinyin_shift_enter_commit_only_cancels_punct_popup_and_commits_composition() {
+        struct RawEngine(*mut ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `shanjie_engine_new` and is uniquely owned here.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+
+        let lexicon = CString::new(repo_root().join("data").join("lexicon").to_str().need("utf8 path")).need("cstring");
+        let mut raw: *mut ShanjieEngine = ptr::null_mut();
+        // SAFETY: `lexicon` points to `data/lexicon`; `raw` is owned by `RawEngine`.
+        let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), 3, &mut raw) };
+        check(rc == 0 && !raw.is_null(), "Pinyin engine initializes");
+        let eng = RawEngine(raw);
+        let e = eng.0;
+        // SAFETY: exclusive access to `e` in this test.
+        let ok = unsafe {
+            apply_windows_punctuation_raw(e)
+                && snap(|o| core_ffi::shanjie_engine_set_candidate_vertical(e, 1, o))
+                && snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, 1, o))
+        };
+        check(ok, "Pinyin scheme 1 setup succeeds");
+
+        let mut last = send_key(e, chr('n'));
+        for ch in ['i', 'h', 'a', 'o', '`', '['] {
+            last = send_key(e, chr(ch));
+        }
+        check(last.preedit.ends_with('［') && last.candidate_selected == 0, "Pinyin scheme 1 PunctPopup::Window is open");
+        let preedit_len_before = last.preedit.len();
+
+        // Under ShiftEnterCommitOnly, Shift+Enter cancels the scheme-1 punctuation popup without committing.
+        let shift_enter = Key { kind: KIND_ENTER, ch: 0, modifiers: MOD_SHIFT };
+        let (core_key, commit_only, pinyin_fallback) = shift_enter_prepare(shift_enter, true, 3, true);
+        check(commit_only && pinyin_fallback, "Shift+Enter prepares Pinyin fallback");
+        let mut after_cancel = send_key(e, core_key);
+        if pinyin_fallback && shift_enter_needs_pinyin_fallback(&after_cancel, preedit_len_before) {
+            after_cancel = send_key(e, Key { modifiers: 0, ..core_key });
+        }
+        shift_enter_apply(&mut after_cancel, commit_only);
+        check(
+            after_cancel.handled && after_cancel.commit.is_empty() && !after_cancel.preedit.is_empty() && !after_cancel.preedit.ends_with('［'),
+            "Shift+Enter cancels punctuation window and keeps Pinyin composition",
+        );
+
+        // Pressing Shift+Enter again on the normal Pinyin composition (with Chinese candidates open) commits raw letters.
+        let comp_len_before = after_cancel.preedit.len();
+        let (core_key2, commit_only2, pinyin_fallback2) = shift_enter_prepare(shift_enter, true, 3, true);
+        let mut after_commit = send_key(e, core_key2);
+        check(
+            pinyin_fallback2 && shift_enter_needs_pinyin_fallback(&after_commit, comp_len_before),
+            "normal Pinyin Shift+Enter triggers plain Enter fallback",
+        );
+        after_commit = send_key(e, Key { modifiers: 0, ..core_key2 });
+        shift_enter_apply(&mut after_commit, commit_only2);
+        check(
+            after_commit.handled && after_commit.commit == "nihao" && after_commit.preedit.is_empty(),
+            "normal Pinyin Shift+Enter still commits raw letters under ShiftEnterCommitOnly",
+        );
     }
 }

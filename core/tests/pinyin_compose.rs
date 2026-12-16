@@ -1,7 +1,7 @@
 //! The engine's pinyin mode (docs/spec/pinyin.md) key by key, against the real lexicon and models in `data/lm/`.
 use core::engine::{
-    Engine, Key, KeyKind, Layout, Output, ResetMode, Shared, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK, MOD_COMMAND, MOD_CONTROL, MOD_OPTION,
-    MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE,
+    Engine, Key, KeyKind, Layout, Output, ResetMode, Shared, HALF_PUNCT_ALL_MASK, HALF_PUNCT_DEFAULT_MASK, MOD_CAPSLOCK, MOD_COMMAND, MOD_CONTROL,
+    MOD_OPTION, MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE,
 };
 use core::lm::Profile;
 use core::tinylm::RerankLevel;
@@ -349,14 +349,19 @@ fn mac_and_ms_punctuation_and_composing_precedence() {
     assert!(o.handled && o.commit.is_empty() && o.first as usize == PAGE_SIZE, "scheme 1 composing `=` pages");
     let o = ch(&mut e, '-');
     assert!(o.handled && o.commit.is_empty() && o.first == 0, "scheme 1 composing `-` pages back");
-    // Scheme 1 while composing: `Shift+1` and plain `[` commit via `ms_punct_of` with `handled == true`; plain `` ` `` is eaten (matching `Layout::Flypy`).
+    // Scheme 1 while composing: `Shift+1` and plain `[` commit via `ms_punct_of` with `handled == true`; plain `` ` `` opens the backtick leader.
     let o = e.key(Key::ch('1', MOD_SHIFT)).unwrap();
     assert!(o.handled && o.commit.ends_with('!') && o.preedit.is_empty(), "scheme 1 Shift+1 commits with handled=true: {:?}", o.commit);
     typ(&mut e, "nihao");
-    let o_bt = ch(&mut e, '`');
-    assert!(o_bt.handled && o_bt.commit.is_empty() && o_bt.preedit == "nihao", "scheme 1 plain backtick eaten while composing: {:?}", o_bt.commit);
     let o = ch(&mut e, '[');
     assert!(o.handled && o.commit == "你好[" && o.preedit.is_empty(), "scheme 1 plain `[` commits with handled=true: {:?}", o.commit);
+    typ(&mut e, "nihao");
+    let o_bt = ch(&mut e, '`');
+    assert!(o_bt.handled && o_bt.commit.is_empty() && o_bt.preedit == "nihao`" && o_bt.candidates.is_empty(), "scheme 1 plain backtick opens leader while composing: {:?}", o_bt.preedit);
+    let o_esc = special(&mut e, KeyKind::Esc);
+    assert!(o_esc.handled && o_esc.commit.is_empty() && o_esc.preedit == "nihao" && !o_esc.candidates.is_empty(), "Esc cancels leader and restores composition");
+    let o_esc2 = special(&mut e, KeyKind::Esc);
+    assert!(o_esc2.handled && o_esc2.preedit.is_empty());
 }
 
 #[test]
@@ -839,9 +844,9 @@ fn punct_layout_3_keys_separator_half_punct_and_schemes_in_pinyin() {
         ('7', "＆"), ('8', "＊"), ('9', "（"), ('0', "）"), ('-', "\u{2014}\u{2014}"), ('=', "＋"), ('[', "『"),
         (']', "』"), ('\\', "｜"), (';', "："), ('\'', "\u{FF02}"), (',', "《"), ('.', "》"), ('/', "？"),
     ];
-    const PLAIN_KEYS: [(char, &str); 9] = [
+    const PLAIN_KEYS: [(char, &str); 8] = [
         (',', "，"), ('.', "。"), (';', "；"), ('/', "／"),
-        ('`', "·"), ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
+        ('[', "「"), (']', "」"), ('\\', "、"), ('\'', "、"),
     ];
 
     for scheme in [0u32, 2] {
@@ -869,6 +874,20 @@ fn punct_layout_3_keys_separator_half_punct_and_schemes_in_pinyin() {
                 assert!(o.handled && o.commit == format!("{best}{want}") && o.preedit.is_empty(), "scheme {scheme} comp {c}");
             }
         }
+        // Plain '`' opens the punctuation leader when half_punct bit 21 is off, then '`' + '`' commits '·'.
+        let mut e = engine();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_punct_layout(3).unwrap();
+        let lead = ch(&mut e, '`');
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "`");
+        let o = ch(&mut e, '`');
+        assert!(o.handled && o.commit == "·" && o.preedit.is_empty(), "scheme {scheme} empty ` + `");
+
+        let best = typ(&mut e, "nihao").candidates[0].clone();
+        let lead = ch(&mut e, '`');
+        assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "nihao`");
+        let o = ch(&mut e, '`');
+        assert!(o.handled && o.commit == format!("{best}·") && o.preedit.is_empty(), "scheme {scheme} comp ` + `");
         // Plain '-' / '=' pass through on empty and page candidates while composing; Ctrl+\ gives 、.
         let mut e = engine();
         e.set_key_scheme(scheme).unwrap();
@@ -918,4 +937,169 @@ fn punct_layout_3_keys_separator_half_punct_and_schemes_in_pinyin() {
     assert_eq!(hp.key(Key::ch('\'', MOD_SHIFT)).unwrap().commit, "\u{FF02}");
     assert_eq!(hp.key(Key::ch('6', MOD_OPTION | MOD_SHIFT)).unwrap().commit, "＾");
     assert!(!ch(&mut hp, '=').handled);
+}
+
+#[test]
+fn pinyin_backtick_leader_and_punctuation_candidates_all_schemes() {
+    // 1. Key scheme 1 backtick leader on empty, full composing, and partial picked + letters states.
+    let mut e = engine();
+    e.set_key_scheme(1).unwrap();
+    let lead = ch(&mut e, '`');
+    assert!(lead.handled && lead.commit.is_empty() && lead.preedit == "`" && lead.candidates.is_empty());
+    assert_eq!((lead.active_span_utf16_start, lead.active_span_utf16_len), (0, 1));
+    assert_eq!(ch(&mut e, '1').commit, "１");
+
+    // Empty + Esc / Backspace restores empty.
+    for cancel in [KeyKind::Esc, KeyKind::Backspace] {
+        let _ = ch(&mut e, '`');
+        let out = special(&mut e, cancel);
+        assert!(out.handled && out.preedit.is_empty() && out.commit.is_empty() && out.candidates.is_empty());
+    }
+
+    // Partial picked + letters: Cancel preserves picked, letters, candidates, and selection.
+    let o_wm = typ(&mut e, "womenmingtian");
+    let wm_idx = o_wm.candidates.iter().position(|c| c == "我們").expect("我們 among candidates");
+    let picked = e.pick(wm_idx).unwrap().unwrap();
+    assert_eq!(picked.preedit, "我們mingtian");
+    let moved = special(&mut e, KeyKind::Down);
+    assert!(moved.selected == Some(1) && !moved.candidates.is_empty());
+    let lead = ch(&mut e, '`');
+    let base_u16 = moved.preedit.encode_utf16().count() as u32;
+    assert_eq!(lead.preedit, format!("{}`", moved.preedit));
+    assert_eq!((lead.active_span_utf16_start, lead.active_span_utf16_len), (base_u16, 1));
+    assert!(lead.candidates.is_empty());
+    let back = special(&mut e, KeyKind::Backspace);
+    assert_eq!(back.preedit, moved.preedit);
+    assert_eq!(back.candidates, moved.candidates);
+    assert_eq!(back.selected, moved.selected);
+    let _ = special(&mut e, KeyKind::Esc);
+
+    // Full composing: Enter/Shift+Enter commits "{best}`", ` + 1 commits "{best}１", ` + [ opens MS_DEFAULT_PUNCT and picks "【".
+    for m in [0u32, MOD_SHIFT] {
+        let best = typ(&mut e, "nihao").candidates[0].clone();
+        let _ = ch(&mut e, '`');
+        let o = e.key(Key { modifiers: m, ..Key::new(KeyKind::Enter) }).unwrap();
+        assert!(o.handled && o.commit == format!("{best}`") && o.preedit.is_empty());
+    }
+    let best = typ(&mut e, "nihao").candidates[0].clone();
+    let _ = ch(&mut e, '`');
+    assert_eq!(ch(&mut e, '1').commit, format!("{best}１"));
+
+    let best = typ(&mut e, "nihao").candidates[0].clone();
+    let _ = ch(&mut e, '`');
+    let win = ch(&mut e, '[');
+    assert_eq!(win.preedit, "nihao［");
+    assert_eq!(win.candidates[0], "［");
+    assert_eq!(win.candidates[3], "【");
+    assert_eq!(ch(&mut e, '4').commit, format!("{best}【"));
+
+    // Rule 1m, Rule 1o, Rule 1, set_ascii(true), set_key_scheme, and ResetMode in Pinyin.
+    let best = typ(&mut e, "nihao").candidates[0].clone();
+    let _ = ch(&mut e, '`');
+    assert!(e.key(Key::ch('1', MOD_OPTION)).unwrap().handled);
+    assert!(!e.key(Key::ch('a', MOD_CAPSLOCK)).unwrap().handled);
+    assert_eq!(e.key(Key::ch(',', MOD_CONTROL)).unwrap().commit, format!("{best}，"));
+
+    let _ = ch(&mut e, '`');
+    assert!(e.set_ascii(true).unwrap().preedit.is_empty());
+    e.set_ascii(false).unwrap();
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    assert_eq!(e.set_ascii(true).unwrap().preedit, "nihao");
+    let passthrough_x = ch(&mut e, 'x');
+    assert!(!passthrough_x.handled && passthrough_x.commit == "nihao" && passthrough_x.preedit.is_empty());
+    e.set_ascii(false).unwrap();
+
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    e.set_key_scheme(0).unwrap();
+    assert!(special(&mut e, KeyKind::Esc).preedit.is_empty(), "scheme switch dropped Leader so Esc cleared nihao");
+
+    e.set_key_scheme(1).unwrap();
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    assert_eq!(e.reset(ResetMode::Commit).commit, "nihao`");
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    let _ = ch(&mut e, '[');
+    assert_eq!(e.reset(ResetMode::Commit).commit, "nihao［");
+    let _ = typ(&mut e, "ni");
+    let finished_ni = e.reset(ResetMode::CommitFinished).commit;
+    assert_eq!(finished_ni, "ni");
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    assert_eq!(e.reset(ResetMode::CommitFinished).commit, "nihao");
+    let _ = typ(&mut e, "nihao");
+    let _ = ch(&mut e, '`');
+    let _ = ch(&mut e, '[');
+    assert!(e.reset(ResetMode::Discard).commit.is_empty());
+
+    // 2. Pending RerankJob must not overwrite open PunctPopup.
+    let mut re = engine();
+    re.set_key_scheme(1).unwrap();
+    let _ = typ(&mut re, "womenmingtianqugongyuan");
+    let job = re.take_rerank_job().expect("pending Pinyin rerank job");
+    let _ = ch(&mut re, '`');
+    let _ = ch(&mut re, '[');
+    let res = job.run();
+    assert!(re.apply_rerank(res).unwrap().is_none());
+    let _ = re.reset(ResetMode::Discard);
+
+    // 3. Key scheme 0 DEFAULT_PUNCT, Ctrl+\, custom set_punctuation (……, ——, 《》, 【】 and >9 items) + nav/page/pick.
+    let mut mac = engine();
+    mac.set_key_scheme(0).unwrap();
+    let _ = ch(&mut mac, '`');
+    assert_eq!(ch(&mut mac, '[').candidates, ["「", "『", "《", "〔", "｛", "〈", "【", "〖"]);
+    let _ = special(&mut mac, KeyKind::Esc);
+    let _ = ch(&mut mac, '`');
+    let cbs_leader = mac.key(Key::ch('\\', MOD_CONTROL)).unwrap();
+    assert!(cbs_leader.handled && cbs_leader.commit == "、" && cbs_leader.preedit.is_empty());
+    let _ = ch(&mut mac, '`');
+    let _ = ch(&mut mac, ',');
+    let cbs_win = mac.key(Key::ch('\\', MOD_CONTROL)).unwrap();
+    assert!(cbs_win.handled && cbs_win.commit == "、" && cbs_win.preedit.is_empty());
+    let _ = ch(&mut mac, '`');
+    assert_eq!(ch(&mut mac, '\\').candidates, ["、", "＼", "／"]);
+    let _ = special(&mut mac, KeyKind::Esc);
+
+    let custom = "，\t、\t《\t︿\t︽\t¹\t²\t³\t⁴\t⁵\t⁶\t⁷\n\
+                  。\t．\t……\t⋯⋯\n\
+                  、\t——\t—\n\
+                  「\t『\t【\t】\t《\t》\n";
+    assert!(mac.set_punctuation(custom));
+    mac.set_candidate_vertical(true).unwrap();
+    let best = typ(&mut mac, "nihao").candidates[0].clone();
+    let _ = ch(&mut mac, '`');
+    let dot = ch(&mut mac, '.');
+    assert!(dot.candidates.contains(&"\u{2026}\u{2026}".to_string()));
+    let _ = special(&mut mac, KeyKind::Down);
+    let _ = special(&mut mac, KeyKind::Esc);
+    let _ = ch(&mut mac, '`');
+    let w = ch(&mut mac, ',');
+    assert_eq!(w.total as usize, 12);
+    assert_eq!(special(&mut mac, KeyKind::PageDown).first, 3);
+    assert_eq!(special(&mut mac, KeyKind::PageUp).first, 0);
+    assert_eq!(ch(&mut mac, '=').first, 3);
+    assert_eq!(ch(&mut mac, '-').first, 0);
+    assert_eq!(mac.page(1).unwrap().unwrap().first, 3);
+    assert_eq!(mac.pick(0).unwrap().unwrap().commit, format!("{best}︿"));
+
+    // 4. half_punct bit 21 + half_punct_full under punct_layout = 3, and scheme 2 CHEWING_DOWN_ROWS.
+    mac.set_half_punct(1 << 21).unwrap();
+    assert_eq!(ch(&mut mac, '`').commit, "`");
+    mac.set_half_punct(HALF_PUNCT_ALL_MASK & !(1 << 21)).unwrap();
+    mac.set_punct_layout(3).unwrap();
+    let _ = ch(&mut mac, '`');
+    assert_eq!(mac.key(Key::ch('6', MOD_SHIFT)).unwrap().candidates, ["^", "\u{2026}\u{2026}", "＾"]);
+    let _ = special(&mut mac, KeyKind::Esc);
+    let _ = ch(&mut mac, '`');
+    assert_eq!(mac.key(Key::ch('-', MOD_SHIFT)).unwrap().candidates, ["_", "\u{2014}\u{2014}", "＿"]);
+    let _ = special(&mut mac, KeyKind::Esc);
+
+    let mut s2 = engine();
+    s2.set_key_scheme(2).unwrap();
+    s2.set_punct_layout(2).unwrap();
+    let _ = ch(&mut s2, '`');
+    assert_eq!(ch(&mut s2, '[').candidates, ["「", "『", "《", "〈", "【", "〔"]);
+    let _ = special(&mut s2, KeyKind::Esc);
 }

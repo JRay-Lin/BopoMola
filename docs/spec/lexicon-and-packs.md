@@ -82,6 +82,7 @@
 解碼用的詞庫是 `CappedLexicon`（`core/src/lm.rs`），與載入的詞庫共用字串，只改分數並重排：
 
 - 字串出現在封頂文字第 2 欄的詞（疊加層、名單層、詞包的詞，不論那個詞是新增的還是和基底同詞），在它所有的讀音下分數取 `min(分數, log10(次數 / N))`；通語沒看過的（次數 0）扣 `UNSEEN_OVERLAY_PENALTY`（1.0）。
+- 例外：第 4 欄是 `refill` 或 `refill-pred` 的列（§2.15 補讀音）不讓它的詞成為疊加層詞。這種列只替一個字或詞補一個讀音（詞庫原本沒有的字是 `refill-pred` 新字列，§2.15），所以那個字詞原有讀音的分數不被封頂，這一列本身也不封頂（`lm::is_refill`；逐行串流的 `CapMask::feed_line_view` 與文字路徑的 `capping_words`、詞包層從文字建的 `CappedLexicon::layered_from_text` 是同一條規則，Python 的 `ime.capping_words` 與 `tools/vanguard_textmap.py` 相同）。兩種列都不設封頂位元，也不清掉別的列設的位元：同一個詞若另有別的標籤的列，照那一列封頂；防拆詞的判定（名單層與 `slang`）照常。兩種標籤的差別只在注音預測列：`refill` 的（詞, 讀音）不進預測列，`refill-pred` 照常（`docs/spec/prediction.md` §2.6）。這兩個標籤只用在 `overlay-add.tsv` 與 `names-add.tsv`，詞包與 `--extra-overlay` 的列不用。改這條規則要把 `predidx::DERIVE_VERSION` 加一（`docs/spec/prediction-index-binary.md`），版本 3 起照這條。
 - 唯一的例外是動漫詞包（`PACK_OOV`）：標籤 `acg-oov` 的列（強制詞）不封頂、不扣罰分，解碼時當成通語不認得的詞；標籤 `acg`、通語沒看過的詞保留詞包給的分數（不扣 1.0）；其餘 `acg` 的詞照一般疊加層封頂。經典台詞與資訊詞包沒有例外：看過的詞封頂在語料頻率，沒看過的扣 1.0。例外只看層記著的旗標（`ROW_EXEMPT`：該詞有動漫詞包的列；`ROW_FORCED`：其中有標籤 `acg-oov` 的列），所以其他詞包不會被當成例外；層的每一列的詞都是疊加層詞（`ROW_PACK`：詞包的列，與 `--extra-overlay` 的列區分，後者不算常談的 k）。
 - 封頂也分兩部分：主詞庫的封頂結果（`lm::CappedCore`，連同它的疊加層詞位元 `overlay_bits`，供層裡複製來的條目判斷）每個模型算一次、引擎之間共用，疊加層詞來自 `overlay-add.tsv` 與 `names-add.tsv`（`engine::stream_capping_word_bits` 逐行讀成主詞庫 `by_word` 上的位元，文字不留；資料夾裡有 `predidx-core.sjpi` 時整份封頂結果改從該檔經 `TempMapped` 驗證後由 `BlockFile`＋`BlockCache` 隨需讀取，不以這兩個檔重算封頂（但仍串流讀取以建防拆詞遮罩），`docs/spec/prediction-index-binary.md` §5）；層的讀音照同一段程式另外封頂（`CappedLexicon::layered`），層記得每一列的詞是不是動漫詞包的、是不是強制詞（`Lexicon::with_layer_parts`），引擎不留詞包文字。評測 CLI 與測試把文字交給 `CappedLexicon::with_packs`／`with_packs_ceil`，結果相同。
 - 第三聲常談列（`colloq`）屬於主詞庫，封頂照一般規則（它們的詞在主詞庫的封頂裡封頂，`CappedCore` 的讀音範圍加上常談範圍）。評測用的 `--unseen-ceiling K`（`with_packs_ceil(Some(K))`）在主詞庫部分與層部分都照套（`ceil_bits`），帶詞包時的結果和整份文字建的相同。
@@ -116,9 +117,10 @@
 4. `補詞` 的列（§2.14），依詞的 code point 排序；
 5. `colloq` 的列（`docs/spec/decoder.md` §8.7），照產生的列的順序；
 6. `manual` 的列（§2.9），照 `overlay-manual.tsv` 的順序；
-7. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序。
+7. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序；
+8. `refill` 與 `refill-pred` 的列（§2.15），照 `reading-refill.tsv` 的順序，兩種標籤交錯。
 
-第 2 段（`萌典補詞`）不由建置產生，只由 `--tails-only` 原樣保留（§2.7）；第 3 段只有帶 `--lexgap` 才有，第 4 段只有帶 `--tails-only --supplement` 才有（§2.14）；都不帶時輸出只有 1、2、5、6、7 幾段（`colloq` 列只在有詞表裡的疊字詞時才有）。完整建置（需要 dump，不帶 `--tails-only`）不會寫出第 2 段。
+第 2 段（`萌典補詞`）不由建置產生，只由 `--tails-only` 原樣保留（§2.7）；第 3 段只有帶 `--lexgap` 才有，第 4 段只有帶 `--tails-only --supplement` 才有（§2.14）；都不帶時輸出只有 1、2、5、6、7、8 幾段（第 8 段只在 `reading-refill.tsv` 有 `primary`／`secondary` 列時才有）（`colloq` 列只在有詞表裡的疊字詞時才有）。完整建置（需要 dump，不帶 `--tails-only`）不會寫出第 2 段。
 
 `--lexgap FILE`（預設關）：詞表是疊加層格式、第四欄 `lexgap`，`#` 開頭與空白行略過，可以有 BOM。每個詞的讀音照給的寫，分數一律是 `length_scores[字數]`（不加 `MANUAL_BONUS`，檔裡的分數不用）；和這個詞前一個主要讀音用 `sandhi_variant` 算出的變調讀音相同的列，放在哪裡都略過（重複幾次也一樣），變調列由建置照規則寫出；其他列都當主要讀音。下列任何一項就中止並指出行號：欄數或標籤不對、不是漢字、字數沒有分數、讀音的音節數不等於字數或有不認得的音節；詞已經在基底、前面各段、名單層或任一詞包（不論讀音）；同一個讀音上和基底、前面各段或詞表前面的詞只差異體寫法；兩個主要讀音列的（讀音, 詞）相同，或主要讀音列和建置寫出的變調列相同。這份詞表的詞要進通語的計數詞表，也要在常開詞庫裡才打得出來。
 
@@ -213,7 +215,7 @@
 
 - `python3 tools/build_overlay.py`：產生並寫入（需要 dump；不產生 `萌典補詞` 列，§2.7；§2.8 與 `--lexgap`（§2.1）的旗標預設關，不帶旗標的輸出只含維基來源的列，所以和含 `萌典補詞` 列的提交檔不同）。
 - `python3 tools/build_overlay.py --check`：重新產生並與提交的檔案比對（旗標要和建出提交檔的那一組相同）；不同 exit 1。
-- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq` 的列（含 `萌典補詞`，§2.7；含 `補詞`，除非加 `--supplement`，§2.14），重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
+- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq`、`refill`、`refill-pred` 的列（含 `萌典補詞`，§2.7；含 `補詞`，除非加 `--supplement`，§2.14），重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾（含第 8 段的補讀音列，不必帶任何旗標，照 `reading-refill.tsv` 重產）；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
 - 沒有 dump 的機器：`tools/test_build_overlay.py` 核對檔尾、粵語詞與各旗標的行為（`make test-python` 與 CI 的「Overlay manual words and readings」步驟都跑）。
 
 ### 2.12 重排保護詞（`data/lexicon/rerank-protect.tsv`）
@@ -271,9 +273,37 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - 授權：整個檔是 CC BY-SA 4.0（`LICENSES/data.md`）；CC-CEDICT 同為 CC BY-SA 4.0，署名見 `LICENSES/data.md`、`site/licenses.html` 與 App 內附的 `LICENSES/CC-BY-SA-4.0-attribution.txt`。
 - 模型：通語、辨類、承接、連文、會意不為這批詞重建；對現行模型它們是沒見過的詞，照疊加層一般的處理（§2.2 封頂）。
 
+### 2.15 補讀音（`data/lexicon/reading-refill.tsv`）
+
+替詞庫已有的字補缺的讀音，以及替多字詞補正確讀音的列（「孿生列」）。只增補：基底與其他層的列一列都不刪、不改；判為不收的讀音也記在表裡。表以 CC0 散布，是結構化的資料，之後自建基底詞庫直接沿用。
+
+**格式**：`#` 開頭的列是檔頭與註解：第一行說明欄位，`# input <名稱> <SHA-256>` 記產生這份表時讀的每個輸入檔，`# batch <批次> <SHA-256>` 記盲核批次。資料列 7 欄、以 tab 分隔：
+
+| 欄 | 內容 |
+|---|---|
+| 種類 | `char`（單字）或 `twin`（多字詞的另一個讀音） |
+| 字或詞 | 漢字 |
+| 讀音 | 音節以空白分隔 |
+| 政策 | `char`：`primary`、`secondary`、`reject`、`held`；`twin`：`twin` |
+| 乾淨 | `yes` 或 `no` |
+| 依據 | 以空白分隔的證據項目 |
+| 分數上限 | 空白，或負的小數（擠位保護，見下）；只給 `primary`、`secondary` |
+
+- **乾淨**：依據裡至少有一項簡編本、重編本、辭典詞條、Unihan 或乾淨批次的盲核才是 `yes`；基底或疊加層的用例只當佐證。孿生列、只供這個詞庫用的批次（批次代號 `E` 開頭）的判讀與判為錯音的列一律 `no`。
+- **分數**（寫進疊加層的值）：`secondary`＝min(−6.8, 這個字現有的最高單字分數)；−6.8 是基底「未計數次讀音」的既有值，讀音項把它當底分次讀音。`primary`＝這個字現有的最高單字分數，只用在盲核判定現行讀音是錯音的字。詞庫沒有的字＝−7.90389321（基底單字分數的眾數）。孿生列＝這個詞讀音只差一個位置的那些現有讀音中的最高分。
+- **擠位保護（分數上限欄）**：解碼器每個讀音只試封頂後的前 12 個（`PER_KEY`），新讀音排進前 12 就會把原本的項目擠出去。只准擠掉「候選窗的原始分數是 −7.90389321、通語模型沒見過（計數 0）、不在 `overlay-manual.tsv`、`slang-add.tsv`、`rerank-protect.tsv`、`word-boost.tsv`」的舊字；其他舊字以整個讀音為單位保住：加表前前 12 名裡最後一個要保住的排第 k，新列最多 12 − k 個排到它前面，其餘分數比它高的新列，上限壓到它的分數（往下取到小數 8 位；同分時基底列排前面）。上限由 `tools/reading_refill_audit.py pushcap` 從加表前、加表後（還沒有上限）的兩份傾印算出，寫進第 7 欄；分數＝min(政策的分數, 上限)。候選窗的既有項目與順序不受影響，新讀音一律留在候選窗。
+- **盲核（判準：現代台灣實際使用）**：`secondary` 與 `held` 的每一對都經兩個獨立的語言模型判讀者盲核，題目一字一題、列出該字所有讀音（依位元組排序，不標哪個是新的）與至多 12 個例詞；只收現代台灣日常或專業用語（地名、姓氏、學科、化學、中醫、書法等）實際會唸、會打的讀音，只見於古書、通假、古地名古人名、北方方言或字典裡現代幾乎沒人這樣讀的不收。依據要指名一個詞或用法，空泛的整份退回重做。兩方都收才收、都不收就不收；一方標了不確定時，另一方不收就不收；不一致或一方收、一方不確定的由人工依辭典與詞庫用例裁決。判讀紀錄（題目、兩方輸出、退回的輸出、人工裁決）每批一個資料夾存檔，雜湊記在表頭 `# batch`，依據欄寫 `盲核:<批次>`。
+- **辭典門檻複核**：盲核之後照教育部兩部辭典再複核一次，狀態因此改變的列在依據欄加 `複核`。讀音只看辭典，語言模型的判讀只當用途的參考：字有收進簡編本的，只收簡編本單字音裡的讀音，再去掉只服務大陸地名、北方口語或古語的，以及盲核舉的例詞在簡編本不讀這個音的；只見重編本的讀音（又音、讀音、重編本詞條在簡編本讀別音的）不收，只留重編本第 1 主讀音或有現代專科詞條、而且基底只有又音的少數字；盲核判不收、但簡編本有收而台灣現代常用的（地名、化學名、常用詞）改收。
+- **`reject` 與 `held` 不產生列**：`reject` 是判為古音、生僻、錯音、盲核或複核不收；`held` 是讀音有依據、但被解碼閘門擋下（依據寫 `閘門:G<編號>`，例如 `閘門:G6` 是會改變訓練模型時固定的異體類，`閘門:G7` 是句中會把高頻字的次讀音推上第一名），留到之後重建模型或另一片處理。
+- **產生**：`tools/build_overlay.py`（完整建置與 `--tails-only` 都會）把 `char` 的 `primary`／`secondary` 列與詞不在名單層的孿生列寫成 `overlay-add.tsv` 的檔尾列（§2.1 第 8 段，含「一」「不」的變調列）；詞是名單層名字的孿生列由 `tools/build_names.py --append-refill` 寫進 `names-add.tsv` 檔尾（分數＝來源讀音最高分 − 1e-6，舊讀音照舊排前面）。標籤：詞庫已有的字的 `secondary` 是 `refill`（不進注音預測列）；`primary`、孿生列與詞庫原本沒有的字（不論政策）是 `refill-pred`（照常預測；`docs/spec/prediction.md` §2.6）。兩支都先丟掉舊的兩種補讀音列再算，重建兩次逐位元組相同；表變空時 `refill` 列跟著消失。
+- **中止**（指出行號）：欄數、種類、政策、乾淨欄不合；`twin` 的乾淨欄不是 `no`；讀音有基底沒有的音節（`reject` 列也一樣：新音節另走一條路）；孿生列的詞不在基底或疊加層、讀音已經有了、或和每個現有讀音都差不只一個位置；詞在詞包；產生的（讀音, 詞）已在基底、`sandhi-add.tsv`、前面各段或名單層，或重複。
+- **載入**：兩種補讀音列都不讓它的詞成為疊加層詞（§1.4），字詞原有讀音的分數不變；`refill` 列的（詞, 讀音）另收進只在記憶體的預測排除集合（`docs/spec/prediction.md` §2.6）。
+- **工具**：`tools/reading_refill_audit.py` 的 `candidates`（從辭典與基底列出缺讀音的候選）、`s1`（照自動判準產生表，`--held FILE` 加入閘門擋下的列，另自動標出會改變異體類的對）、`pushcap`（擠位保護的上限）、`check`（核對每列 7 欄、分數上限欄的格式、依據只用規定的項目、乾淨欄等於依據算出的值、用到的盲核批次在檔頭有雜湊；`--batches` 給了存檔資料夾就核對批次雜湊）、`--self-test`；`make test-python` 跑後兩者。
+- 驗證：`tools/test_build_overlay.py` 的 `RefillRows`、`tools/test_build_names.py` 的補讀音測試、`tools/test_extra_overlay.py` 的 `test_refill_rows_are_not_capping_words`、`core/src/lm.rs` 的 `refill_rows_do_not_make_overlay_words` 與 `pred_excl_is_the_same_on_every_load_path`、`core/src/predict.rs` 的 `refill_readings_are_left_out_before_the_word_dedupe`、`core/tests/engine_predict.rs` 的 `refill_readings_stay_in_the_lexicon_and_out_of_the_prediction_list`；`core/tests/reading_refill.rs` 的 `refill_rows_push_out_only_free_entries` 在出貨資料上比對有、沒有補讀音列兩份詞庫的解碼器前 12 名，被擠掉的只能是上面說的可擠舊字（拿掉分數上限欄就失敗），同檔另有兩個 `#[ignore]` 的傾印（每個讀音的候選窗與解碼器清單、讀音項的三張表），用來比對加表前後既有項目的順序。
+
 ## 3. 名單層 `names-add.tsv`
 
-常開的專有名詞層（公司、品牌、車站、醫院與大型醫療院所、商場影城夜市藝文場館、地名重劃區與山岳步道、學校、店家、餐廳、飯店、軟體、創作者與節目名）。載入規則見 §1.1；標籤 `names`（主流程）、`creator`、`store`、`school-list`（檔尾追加）。`tools/build_names.py` 產生；`names-add.tsv`、`names-sources.tsv`、`names.json`、`names-collisions.tsv`、`names-kept-c.tsv` 以 CC BY-SA 4.0 散布（後兩者為建置輸入，不隨 App 內附），`names-manual.tsv`、`names-readings.tsv`、`names-creators.tsv`、`names-stores.tsv`、`names-schools.tsv` 是 CC0 的建置輸入，不隨 App 內附。名單層另有一份英文寫法 `names-english.txt`（CC0，本專案自寫，編進核心；規則見 `docs/spec/english-mixed.md` §4.4）。
+常開的專有名詞層（公司、品牌、車站、醫院與大型醫療院所、商場影城夜市藝文場館、地名重劃區與山岳步道、學校、店家、餐廳、飯店、軟體、創作者與節目名）。載入規則見 §1.1；標籤 `names`（主流程）、`creator`、`store`、`school-list`、`refill-pred`（檔尾追加；`refill-pred` 是 §2.15 補讀音表裡詞是名單層名字的孿生列）。`tools/build_names.py` 產生；`names-add.tsv`、`names-sources.tsv`、`names.json`、`names-collisions.tsv`、`names-kept-c.tsv` 以 CC BY-SA 4.0 散布（後兩者為建置輸入，不隨 App 內附），`names-manual.tsv`、`names-readings.tsv`、`names-creators.tsv`、`names-stores.tsv`、`names-schools.tsv` 是 CC0 的建置輸入，不隨 App 內附。名單層另有一份英文寫法 `names-english.txt`（CC0，本專案自寫，編進核心；規則見 `docs/spec/english-mixed.md` §4.4）。
 
 ### 3.1 檔案與載入
 
@@ -367,7 +397,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - `shanjie_engine_new_packs(data_dir, layout, packs_dir, packs, out)`：`packs` 是位元遮罩，遮罩 0 忽略 `packs_dir`（可為 NULL），等於 `shanjie_engine_new`。回傳碼：1 = `packs_dir` 是 NULL 而遮罩非 0（或其他空指標）、2 = 遮罩有未知的位元或路徑不是 UTF-8、3 = 詞包檔存在卻讀不了或解析失敗（也包括基底、疊加層、名單層、變調層載入失敗）。
 - 詞包列是疊在共用主詞庫上的一層（§1.5），在引擎建立時決定，所以一個引擎的詞包組合是固定的；殼在背景建另一個引擎（現行引擎繼續處理按鍵；新引擎沿用它已載入的模型、表與主詞庫，只建新的一層，`docs/spec/macos-shell.md` §2.1、`docs/spec/c-abi.md` §5.4），建好、組字區空了才換掉舊的。遮罩內缺檔的詞包什麼都不貢獻。
 - 關掉的詞包不讀檔（含它的加分表 `<詞包>-boost.tsv`）：選字結果、候選清單與預測和沒有那個詞包檔的引擎逐位元組相同。
-- 遮罩有 512 以上的位元回 2；遮罩 0–255 的行為與沒有動畫迷因台詞位元之前相同。醫學、法律與命理占星位元的 App 開關與打包見 §4.2、§4.4（動畫迷因台詞位元的跨平台殼層開關與打包將於後續切片接上）。
+- 遮罩有 512 以上的位元回 2；遮罩 0–255 的行為與沒有動畫迷因台詞位元之前相同。醫學、法律、命理占星與動畫迷因台詞位元的 App 開關與打包見 §4.2、§4.4（動畫迷因台詞：macOS App 的開關與打包、Linux 資料包，以及 Windows 的設定程式開關（HKCU `PackAcgmeme`，預設關）、工作列語言列「已開啟的詞包」與 MSI 打包已接上；Windows 線上格式自 `PROTO = 17` 起以 `u32` 傳 `loaded_packs_mask`（`docs/spec/windows-tip.md` §5.3）；Linux 的 `settings.conf` 鍵 `PackAcgmeme`（預設關）與 GTK 設定程式開關亦已接上，`docs/spec/linux.md`）。
 - 評測 CLI：`--packs acg|quotes|it|meme|beauty|medical|legal|astro|acgmeme` 或逗號串列，`--packs-dir DIR`（預設 `data/packs`）。要求的詞包檔不存在時 CLI 報錯並印路徑（引擎不報錯，這是 CLI 與引擎的差別）；單用 `--packs-dir` 沒有 `--packs` 是錯誤；兩個檢查都在讀模型之前。摘要行在載入詞包時依序多 `+acg`、`+quotes`、`+it`、`+meme`、`+beauty`、`+medical`、`+legal`、`+astro`、`+acgmeme` 標記，沒有詞包時一字不變；載入了詞包加分表時，加分表標記 `+pb:<詞包>:<sha8>` 接在 `+wb…` 之後（`docs/spec/decoder.md` §4.8）。`PACKS=acg,it,meme,beauty`（`PACKS_DIR` 預設 `data/packs`）讓 `core/tests/engine_predict.rs` 的延遲測試載入出貨的遮罩，並斷言詞庫列數等於基底加所列詞包。
 - 驗證：`core/tests/engine_pack.rs`（`the_pack_switch_changes_the_result_and_off_is_identical_to_no_pack_file`、`the_it_pack_has_its_own_bit_and_file`、`the_meme_pack_has_its_own_bit_and_file`、`an_unknown_pack_bit_is_refused`、`the_medical_and_legal_packs_have_their_own_bits_and_files`、`the_astro_pack_has_its_own_bit_and_file`、`the_acgmeme_pack_has_its_own_bit_and_file`、`the_quote_bit_reads_quotes_add_tsv_only`、`the_names_layer_is_capped_on_the_engine_path`、`an_anime_pack_word_keeps_its_score_on_the_engine_path`）；`cli/tests/golden.rs` 的 `packs_options_fail_loudly`、`unreadable_pack_file_names_the_path_and_kind`、`unparsable_pack_is_a_parse_error`。
 
@@ -383,11 +413,12 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 | 醫學與藥品詞 | `medicalPack` | **關** | 醫學與藥品詞 |
 | 法律與法規詞 | `legalPack` | **關** | 法律與法規詞 |
 | 命理與占星詞 | `astroPack` | **關** | 命理與占星詞 |
+| 動畫迷因台詞 | `acgmemePack` | **關** | 動畫迷因台詞 |
 
-- 開關只在設定視窗「詞包」區塊，依序動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星（醫學、法律與命理占星的開關和其他詞包同一種 SwiftUI `Toggle`，介面落在第 1 級：系統原生元件，沒有新介面）；新詞包加在這一區。「動漫與遊戲詞」下方有一行灰字「資料更新至 YYYY-MM-DD（維基百科）」，日期取 `Resources/packs/acg.json` 的 `latest_source_revision`（UTC 日期，讀一次；檔案缺、欄位缺或讀不了就不顯示）；詞包關掉時照樣顯示。
+- 開關只在設定視窗「詞包」區塊，依序動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星、動畫迷因台詞（醫學、法律、命理占星與動畫迷因台詞的開關和其他詞包同一種 SwiftUI `Toggle`，介面落在第 1 級：系統原生元件，沒有新介面）；新詞包加在這一區。「動漫與遊戲詞」下方有一行灰字「資料更新至 YYYY-MM-DD（維基百科）」，日期取 `Resources/packs/acg.json` 的 `latest_source_revision`（UTC 日期，讀一次；檔案缺、欄位缺或讀不了就不顯示）；詞包關掉時照樣顯示。
 - 切換一個詞包：改開關、寫入偏好、發 `didChangeSettings`，再交給背景建置（同值不做任何事）；不送出組字，現行引擎繼續用，新引擎建好、組字區空了才換上，換上之後選單才列新的組合（`docs/spec/macos-shell.md` §2.1）。
 - 輸入選單沒有詞包開關，只有一段不能點的「已開啟的詞包」：系統的選單小標題「已開啟的詞包」，下面依設定順序每個詞包一行，列引擎**實際載入**的詞包（`loadedPackMask`：照設定的遮罩建成功就是它，缺檔的詞包不算；退回後只含留下的詞包），前後各一條分隔線（`docs/spec/macos-shell.md` §7）。每個詞包各一行，不寫成一長行，選單不會隨詞包變多而變寬。一個都沒載入就整段不顯示。選單不讀偏好值。
-- 遮罩（`packMask`）= 各開關為開的位元；一個從沒動過任何開關的 App 建出遮罩 29（動漫、資訊、迷因、美妝；經典台詞、醫學、法律與命理占星沒設過當作關）。「已開啟的詞包」那一段的順序是 `Shell.packTable` 的順序（動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星）。
+- 遮罩（`packMask`）= 各開關為開的位元；一個從沒動過任何開關的 App 建出遮罩 29（動漫、資訊、迷因、美妝；經典台詞、醫學、法律、命理占星與動畫迷因台詞沒設過當作關）。「已開啟的詞包」那一段的順序是 `Shell.packTable` 的順序（動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星、動畫迷因台詞）。
 
 ### 4.3 載入失敗的退回
 
@@ -398,7 +429,7 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 3. 它成功：對每個啟用、檔案也在的詞包依設定順序各試「少這一個」（`mask & ~bit`；缺檔的詞包本來就沒載入，拿掉它幫不上忙，不試），第一個成功的留下，其餘詞包照開，記一行含回傳碼與留下遮罩的日誌；
 4. 沒有任何一個少一個的組合成功（兩個以上的檔壞了）：建不帶詞包的引擎。
 
-「少一個」的嘗試順序就是設定順序（動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星）；醫學詞包檔壞掉、其他四個詞包都開著時，前面四個少一個都還是失敗，少醫學才成功（引擎建置次數 7）。偏好值不動，也不顯示錯誤，下一次重建會再試。背景建置換上的引擎若載入的詞包比要求的少（缺檔或壞檔），仍照樣換上，之後不會因為「載入的和要求的不同」而一直重建（殼比的是要求的遮罩與排列）。驗證：`ShellTests` 的 `testCorruptPackFallsBackToAnEngineWithoutIt`、`testWithBothPacksOnABrokenFileKeepsTheOtherPack`、`testBrokenQuotesFileKeepsAcgAndIt`（引擎建置次數 4）、`testBrokenItPackDropsBothPacksFromTheMenuLine`、`testBrokenNonPackFileStopsAfterTwoBuilds`、`testOnlyPackBrokenKeepsTheProbeEngine`（只開一個詞包，引擎建置次數 2）、`testOnePresentPackBrokenWithAnotherFileMissingKeepsTheProbeEngine`（開兩個、一個缺檔，建置次數 2）、`testBrokenBeautyFileKeepsAcgAndIt`（引擎建置次數 5）、`testBrokenMemeFileKeepsTheOtherPacks`（引擎建置次數 6：合併、不帶詞包、少動漫、少資訊、少美妝、少迷因）、`testBrokenMedicalFileKeepsTheOtherPacks`（引擎建置次數 7：再多一次少醫學）、`testMedicalPackIsOffUntilChosen`、`testMedicalPackSwitchIsStoredAndSurvivesARestart`、`testPackLineNamesTheMedicalPackAfterMeme`、`testPackLineNamesTheBeautyPackInSettingsOrder`、`testPackLineNamesTheMemePackLast`、`testPackLineNamesTheQuotePackAfterAcg`、`testPackLineNamesTheLoadedPacks`、`testAcgPackMenuItemTogglesStoresAndSurvivesRestart`、`testItPackMenuItemTogglesStoresAndSurvivesRestart`、`testAcgDataDateLineComesFromTheManifest`；`PackSwitchTests` 的 `testBrokenPackIsDroppedInTheBackgroundAndSwapped`（同樣壞迷因檔，經切換、引擎建置次數 6、載入遮罩 21）、`testMissingPackFileSwapsWithOneBuild`（缺檔建置 1 次）、`testFailureKeepsTheCurrentEngine`、`testLateFailureOfTheSharedPathKeepsTheCurrentEngine`（沒有結果、留在現行引擎、建置多 2 次）；`SettingsTests` 的 `testBeautyPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testMemePackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testMedicalPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testLegalPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testAstroPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`（法律與命理占星詞包同醫學，另有 `ShellTests` 的 `testLegalPackLoadsItsBoostTableOnlyWhenOn` 與 `testAstroPackIsOffUntilChosenAndLoadsItsBoostTableOnlyWhenOn`：詞包開才讀對應 `*-boost.tsv`）。
+「少一個」的嘗試順序就是設定順序（動漫、經典台詞、資訊、美妝、迷因、醫學、法律、命理與占星、動畫迷因台詞）；醫學詞包檔壞掉、其他四個詞包都開著時，前面四個少一個都還是失敗，少醫學才成功（引擎建置次數 7）。偏好值不動，也不顯示錯誤，下一次重建會再試。背景建置換上的引擎若載入的詞包比要求的少（缺檔或壞檔），仍照樣換上，之後不會因為「載入的和要求的不同」而一直重建（殼比的是要求的遮罩與排列）。驗證：`ShellTests` 的 `testCorruptPackFallsBackToAnEngineWithoutIt`、`testWithBothPacksOnABrokenFileKeepsTheOtherPack`、`testBrokenQuotesFileKeepsAcgAndIt`（引擎建置次數 4）、`testBrokenItPackDropsBothPacksFromTheMenuLine`、`testBrokenNonPackFileStopsAfterTwoBuilds`、`testOnlyPackBrokenKeepsTheProbeEngine`（只開一個詞包，引擎建置次數 2）、`testOnePresentPackBrokenWithAnotherFileMissingKeepsTheProbeEngine`（開兩個、一個缺檔，建置次數 2）、`testBrokenBeautyFileKeepsAcgAndIt`（引擎建置次數 5）、`testBrokenMemeFileKeepsTheOtherPacks`（引擎建置次數 6：合併、不帶詞包、少動漫、少資訊、少美妝、少迷因）、`testBrokenMedicalFileKeepsTheOtherPacks`（引擎建置次數 7：再多一次少醫學）、`testMedicalPackIsOffUntilChosen`、`testMedicalPackSwitchIsStoredAndSurvivesARestart`、`testPackLineNamesTheMedicalPackAfterMeme`、`testPackLineNamesTheBeautyPackInSettingsOrder`、`testPackLineNamesTheMemePackLast`、`testPackLineNamesTheQuotePackAfterAcg`、`testPackLineNamesTheLoadedPacks`、`testAcgPackMenuItemTogglesStoresAndSurvivesRestart`、`testItPackMenuItemTogglesStoresAndSurvivesRestart`、`testAcgDataDateLineComesFromTheManifest`；`PackSwitchTests` 的 `testBrokenPackIsDroppedInTheBackgroundAndSwapped`（同樣壞迷因檔，經切換、引擎建置次數 6、載入遮罩 21）、`testMissingPackFileSwapsWithOneBuild`（缺檔建置 1 次）、`testFailureKeepsTheCurrentEngine`、`testLateFailureOfTheSharedPathKeepsTheCurrentEngine`（沒有結果、留在現行引擎、建置多 2 次）；`SettingsTests` 的 `testBeautyPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testMemePackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testMedicalPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testLegalPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testAstroPackSwitchFromTheWindowReachesStoreMaskAndTypedResult`、`testAcgmemePackSwitchFromTheWindowReachesStoreMaskAndTypedResult`（法律、命理占星與動畫迷因台詞詞包同醫學，另有 `ShellTests` 的 `testLegalPackLoadsItsBoostTableOnlyWhenOn` 與 `testAstroPackIsOffUntilChosenAndLoadsItsBoostTableOnlyWhenOn`：詞包開才讀對應 `*-boost.tsv`；`testAcgmemePackIsOffUntilChosenAndTheShippedFileTypesItsQuote`：連到出貨的 `acgmeme-add.tsv`，開關開才打得出 `eval/dev/acgmeme/examples.txt` 的「流著人類的血嗎」）。
 
 ### 4.4 打包與自測
 
@@ -406,8 +437,9 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - `scripts/build-app.sh` 把詞包的執行期檔放進 `Resources/packs/`：`acg-add.tsv`、`acg-sources.tsv`、`acg.json`、`quotes-add.tsv`、`quotes.json`、`it-add.tsv`、`it-sources.tsv`、`it.json`、`beauty-add.tsv`、`beauty-sources.tsv`、`beauty.json`、`meme-add.tsv`、`meme-sources.tsv`、`meme.json`；建置輸入（`medical-manual.tsv`、`medical-exclude.tsv`、`medical-collisions.tsv`、`medical-readings.tsv`、`legal-exclude.tsv`、`legal-collisions.tsv`、`legal-readings.tsv`、`astro-manual.tsv`、`astro-exclude.tsv`、`astro-collisions.tsv`、`astro-readings.tsv`、`meme-collisions.tsv`、`acg-groups.tsv`、`acg-collisions.tsv`、`acg-exclude.tsv`、`acg-manual.tsv`、`quotes-manual.tsv`、`it-manual.tsv`、`it-collisions.tsv`、`it-readings.tsv` 等）不進 App。疊加層、變調層、名單層與 `digits.tsv` 放在 `Resources/` 根。
 - `scripts/check-app.sh`：五個清單檔（`acg.json`、`quotes.json`、`it.json`、`beauty.json`、`meme.json`）列出的每個檔都在、SHA-256 與位元組數與實際檔案相符，且必須列出對應的 `*-add.tsv`；署名檔 `LICENSES/CC-BY-SA-4.0-attribution.txt` 要列 `packs/acg-add.tsv`、`packs/it-add.tsv`、`packs/meme-add.tsv`、`names-add.tsv`、政府資料開放授權條款的標示與 name-suggestion-index 的 BSD-3 全文；`Resources/names-add.tsv`、`digits.tsv` 與 repo 的檔逐位元組相同。
 - `scripts/check-app.sh` 對醫學、法律與命理占星詞包各做同一組檢查：必備清單要求五個檔都在包裡而且不是空檔；`medical.json`／`legal.json`／`astro.json` 必須列出 `*-add.tsv`、`*-boost.tsv` 與 `*-protect.tsv`，列出的每個檔都在包裡、SHA-256 與位元組數相符；署名檔要有 `packs/medical-add.tsv`／`packs/legal-add.tsv`／`packs/astro-add.tsv` 一段。這三段署名（醫學：國家教育研究院與衛生福利部食品藥物管理署；法律：法務部，皆依政府資料開放授權條款提供的資料，另有維基貢獻者；命理占星：維基貢獻者）依序在署名檔正本 `scripts/cc-by-sa-4.0-attribution.txt.in` 的 name-suggestion-index 聲明之後、`chewing-symbols.dat:` 之前，macOS、Linux 與 Windows 安裝程式皆共同收錄（Windows 只排除 `chewing-symbols.dat:` 段落）。
-- 自測（`shanjie --selftest`）帶動漫、資訊、迷因與美妝詞包建引擎：要求 `ㄕㄣˊ ㄧㄡˊ ㄕˇ` 得到 `榊遊矢`、`ㄧㄥˊ ㄇㄨˋ ㄅㄠˇ ㄏㄨˋ ㄑㄧˋ` 得到 `螢幕保護器`、`ㄇㄟˊ ㄘㄞˇ ㄍㄠ` 得到 `眉彩膏`、`ㄎㄜˇ ㄧˇ ㄙㄜˋ ㄙㄜˋ` 得到 `可以色色`（迷因詞包檔的一列，§9.3），所以四個詞包缺檔、壞檔或沒生效都失敗；經典台詞、醫學、法律與命理占星詞包預設關，不在自測裡。
-- 授權：`acg-*`、`it-*`、`meme-*` 的資料檔與 `names-add.tsv`、`overlay-add.tsv` 以 CC BY-SA 4.0 散布（署名維基與維基詞典貢獻者，資訊詞包另標政府資料開放授權條款的提供機關，名單層另附 NSI 的版權聲明）；迷因詞包（`meme-*`）同樣以 CC BY-SA 4.0 散布，署名檔有它的一段（§9.1）；經典台詞的清單與詞包、美妝詞包 CC0。逐檔的授權與署名寫在 `LICENSES/data.md`。
+- 動畫迷因台詞詞包只有兩個執行期檔（`acgmeme-add.tsv`、`acgmeme.json`，沒有加分表與保護表，§13），由 `scripts/bundled-data.txt` 列入，`scripts/build-app.sh` 複製進 `Resources/packs/`、`packaging/linux/build.sh` 放進 Linux 資料包，Windows 安裝程式（`windows/installer/shanjie.wxs`）放進 `data\packs\`；建置輸入 `acgmeme-manual.tsv` 不進包。`scripts/windows/build-msi.ps1` 與 `check-msi.ps1` 要求署名檔恰有一段 `packs/acgmeme-add.tsv` 並含兩個致謝字串，`check-msi.ps1` 另核對兩個檔的 SHA-256 與位元組數和 repo 相同。`scripts/check-app.sh` 要求兩個檔都在且非空、`acgmeme.json` 列出 `acgmeme-add.tsv` 且列出的每個檔 SHA-256 與位元組數相符，署名檔要有 `packs/acgmeme-add.tsv` 一段並含 `miyago9267/mygo-searcher` 與 `@miyago9267` 的致謝。這一段寫明詞包以 CC0 釋出，位置在命理占星段之後、`chewing-symbols.dat:` 之前。
+- 自測（`shanjie --selftest`）帶動漫、資訊、迷因與美妝詞包建引擎：要求 `ㄕㄣˊ ㄧㄡˊ ㄕˇ` 得到 `榊遊矢`、`ㄧㄥˊ ㄇㄨˋ ㄅㄠˇ ㄏㄨˋ ㄑㄧˋ` 得到 `螢幕保護器`、`ㄇㄟˊ ㄘㄞˇ ㄍㄠ` 得到 `眉彩膏`、`ㄎㄜˇ ㄧˇ ㄙㄜˋ ㄙㄜˋ` 得到 `可以色色`（迷因詞包檔的一列，§9.3），所以四個詞包缺檔、壞檔或沒生效都失敗；經典台詞、醫學、法律、命理占星與動畫迷因台詞詞包預設關，不在自測裡。
+- 授權：`acg-*`、`it-*`、`meme-*` 的資料檔與 `names-add.tsv`、`overlay-add.tsv` 以 CC BY-SA 4.0 散布（署名維基與維基詞典貢獻者，資訊詞包另標政府資料開放授權條款的提供機關，名單層另附 NSI 的版權聲明）；迷因詞包（`meme-*`）同樣以 CC BY-SA 4.0 散布，署名檔有它的一段（§9.1）；經典台詞的清單與詞包、美妝詞包、動畫迷因台詞詞包 CC0。逐檔的授權與署名寫在 `LICENSES/data.md`。
 
 ### 4.5 共通的建置機制
 

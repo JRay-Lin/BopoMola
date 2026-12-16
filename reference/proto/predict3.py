@@ -18,10 +18,17 @@ POSITIONS = P2.POSITIONS
 POPS = P2.POPS
 
 
-def reference(idx, units, mode):
-    """c 組的候選（該模式的解讀；PA 是聯集＝SP1 的 c 組，P 只有前綴解讀）。"""
+def compatible_entries(idx, units, mode):
+    """該模式的所有相容詞（每詞最高分的一條）：數字判讀的 lp_z 用它（核心 LpzCore／compat_words 不經 D8 的排除）。"""
     ok = compat if mode == "PA" else compat_prefix
     return dedupe([e for e in idx.bucket(units) if ok(units, e[2])])
+
+
+def reference(idx, units, mode):
+    """c 組的候選（該模式的解讀；PA 是聯集＝SP1 的 c 組，P 只有前綴解讀）。注音預測列不列的讀音（idx.excl）在去重前跳過，
+    同一個詞的其他讀音照常補上（docs/spec/prediction.md §2.6；核心 predict.rs tiered）。"""
+    ok = compat if mode == "PA" else compat_prefix
+    return dedupe([e for e in idx.bucket(units) if ok(units, e[2]) and (e[3], e[0]) not in idx.excl])
 
 
 def order_s(cands, sc, succ):

@@ -259,6 +259,7 @@ $expectedFiles = @(
     'data\packs\medical-add.tsv', 'data\packs\medical-boost.tsv', 'data\packs\medical-protect.tsv', 'data\packs\medical-sources.tsv', 'data\packs\medical.json',
     'data\packs\legal-add.tsv', 'data\packs\legal-boost.tsv', 'data\packs\legal-protect.tsv', 'data\packs\legal-sources.tsv', 'data\packs\legal.json',
     'data\packs\astro-add.tsv', 'data\packs\astro-boost.tsv', 'data\packs\astro-protect.tsv', 'data\packs\astro-sources.tsv', 'data\packs\astro.json',
+    'data\packs\acgmeme-add.tsv', 'data\packs\acgmeme.json',
     'data\lm\bigram.sjlm', 'data\lm\bigram.sjli', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
     'data\opencc\TSCharacters.txt', 'data\opencc\TSPhrases.txt',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
@@ -335,6 +336,21 @@ foreach ($n in 'ESDB-Copyright.txt', 'Linguist-MIT.txt', 'Homebrew-BSD-2-Clause.
     $want = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Repo $rel)).Hash
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash
     if ($got -ne $want) { Fail 'Notices' "$rel differs from the committed file" }
+}
+
+# The acgmeme pack files (MEME9-S3) are the committed files: same SHA-256 and the same byte count.
+Section 'acgmeme pack files'
+foreach ($rel in 'data\packs\acgmeme-add.tsv', 'data\packs\acgmeme.json') {
+    if (-not $files.ContainsKey($rel)) { continue }
+    $repoFile = Join-Path $Repo $rel
+    if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) { Fail 'Files' "missing repository $rel"; continue }
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoFile).Hash.ToLowerInvariant()
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
+    $wantLen = (Get-Item -LiteralPath $repoFile).Length
+    $gotLen = (Get-Item -LiteralPath $files[$rel]).Length
+    Write-Host "$got  $rel ($gotLen bytes; repo $want, $wantLen bytes)"
+    if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, the repository file has $want" }
+    if ($gotLen -ne $wantLen) { Fail 'Files' "$rel has $gotLen bytes, the repository file has $wantLen" }
 }
 
 # The models and the colloquial attribution list equal data/*.sha256.
@@ -569,6 +585,17 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
         foreach ($req in 'Wikipedia') {
             if ($para -notmatch [regex]::Escape($req)) {
                 Fail 'Attribution' "packs/astro-add.tsv paragraph missing attribution for '$req'"
+            }
+        }
+    }
+    $acgmemeParas = [regex]::Matches($text, '(?m)^packs/acgmeme-add\.tsv and packs/acgmeme\.json:.*\n(?:  .*\n?)*')
+    if ($acgmemeParas.Count -ne 1) {
+        Fail 'Attribution' "expected exactly one packs/acgmeme-add.tsv attribution paragraph, found $($acgmemeParas.Count)"
+    } else {
+        $para = $acgmemeParas[0].Value
+        foreach ($req in 'packs/acgmeme-add.tsv', 'packs/acgmeme.json', 'miyago9267/mygo-searcher', '@miyago9267') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "packs/acgmeme-add.tsv paragraph missing '$req'"
             }
         }
     }
