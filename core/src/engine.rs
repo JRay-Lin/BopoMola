@@ -1127,6 +1127,17 @@ const MS_CTRL_SHIFT_PUNCT: [(char, char); 5] = [
     (']', '｝'),
 ];
 
+/// Resolves key scheme 1 rule 1m `Ctrl+<symbol>` / `Ctrl+Shift+<symbol>` punctuation (`docs/spec/keys-and-composition.md` §4.1.1).
+pub(super) fn ms_ctrl_punct_of(ch: char, m: u32) -> Option<char> {
+    if m == MOD_CONTROL {
+        MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+    } else if m == (MOD_CONTROL | MOD_SHIFT) {
+        MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == ch).map(|&(_, p)| p)
+    } else {
+        None
+    }
+}
+
 /// Key scheme 1 rule 2b (docs/spec/keys-and-composition.md §4.1.1, Win11 25H2 Microsoft Bopomofo empirical measurement 2026-12-08):
 /// the 21 plain symbol/digit follow-up keys after the backtick (`` ` ``) leader key.
 const MS_BACKTICK_PLAIN: [(char, char); 21] = [
@@ -1724,6 +1735,20 @@ impl Cands {
             (first, (len - first).min(PAGE_SIZE))
         }
     }
+
+    /// Maps a zero-based digit offset `d` (`0..9` for keys `'1'..='9'`) to the candidate list index on the visible page or expanded grid (`docs/spec/keys-and-composition.md` §4.1, §4.3).
+    fn digit_index(&self, d: usize) -> Option<usize> {
+        let (first, n) = self.window();
+        let idx = if self.vertical && self.expanded {
+            let col = (self.sel - first) / PAGE_SIZE;
+            first + col * PAGE_SIZE + d
+        } else if self.expanded {
+            self.sel / PAGE_SIZE * PAGE_SIZE + d
+        } else {
+            first + d
+        };
+        (idx < first + n).then_some(idx)
+    }
 }
 
 /// Loaded bigram model and the capped lexicon built from it (decoding only).
@@ -1956,6 +1981,27 @@ impl FlypyState {
     }
 }
 
+/// Punctuation leader / candidate popup for `Layout::Flypy` and `Layout::Pinyin` (issue #332).
+/// Holds user-facing punctuation surfaces; intentionally does not derive `Debug` (R2).
+enum PunctPopup {
+    /// Backtick leader active, awaiting a follow-up key, `Enter`, `Esc`, or `Backspace`.
+    /// `ms` latches whether the leader opened under key scheme 1 (`ms_backtick_of`) or scheme 0/2 (`flypy_punct_with_origin`).
+    Leader { ms: bool },
+    /// Punctuation candidate window open for `mark` (appended to `preedit`).
+    /// `cands.ms` latches the key scheme it opened under.
+    Window { mark: String, cands: Cands },
+}
+
+impl PunctPopup {
+    /// Returns the suffix appended to `preedit` while this popup is active (`docs/spec/keys-and-composition.md` §2.3).
+    fn preedit_suffix(&self) -> &str {
+        match self {
+            PunctPopup::Leader { .. } => "`",
+            PunctPopup::Window { mark, .. } => mark.as_str(),
+        }
+    }
+}
+
 pub struct Engine {
     lex: Arc<Lexicon>,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
@@ -1986,6 +2032,8 @@ pub struct Engine {
     pend_tone: Option<usize>,
     /// Key scheme 1 rule 2b: plain backtick (`` ` ``) leader active, showing underlined `` ` `` at `cursor` until a follow-up symbol, `Enter`, `Esc`, or `Backspace`.
     backtick_leader: bool,
+    /// Punctuation leader / candidate window for `Layout::Flypy` and `Layout::Pinyin` (issue #332).
+    punct_popup: Option<PunctPopup>,
     /// docs/spec/prediction.md §6: with the abbreviation composer on, the unfinished units before `pend` (the last one),
     /// in typing order. Never empty units; non-empty only while `pend` is.
     pend_prev: Vec<[Option<char>; 3]>,
@@ -3403,6 +3451,7 @@ impl Engine {
             pend: [None; 3],
             pend_tone: None,
             backtick_leader: false,
+            punct_popup: None,
             pend_prev: Vec::new(),
             fixed: Vec::new(),
             display: String::new(),
@@ -3769,11 +3818,12 @@ impl Engine {
     /// prediction row is entered, or every stretch kept its first path. Syllables, cursor, fixed words and the candidate window
     /// are not touched; the prediction row is recomputed only when one is showing (a row the key rules cleared stays cleared).
     pub fn apply_rerank(&mut self, r: RerankResult) -> Result<Option<Output>, EngineError> {
-        let cands_ok = match self.layout {
-            Layout::Flypy => self.flypy.en_run.is_empty() && self.cands.as_ref().is_none_or(|c| c.sel == 0 && c.first == 0 && !c.expanded),
-            Layout::Pinyin => self.pinyin.sel == 0 && self.pinyin.has_cands(),
-            _ => self.cands.is_none(),
-        };
+        let cands_ok = self.punct_popup.is_none()
+            && match self.layout {
+                Layout::Flypy => self.flypy.en_run.is_empty() && self.cands.as_ref().is_none_or(|c| c.sel == 0 && c.first == 0 && !c.expanded),
+                Layout::Pinyin => self.pinyin.sel == 0 && self.pinyin.has_cands(),
+                _ => self.cands.is_none(),
+            };
         if r.generation != self.generation || !cands_ok || self.pred_sel.is_some() {
             return Ok(None);
         }
@@ -3997,7 +4047,13 @@ impl Engine {
     /// The composition shows nothing (the shell's "not composing", `Output::preedit` empty): no unit, no English run, no unfinished symbol and no
     /// open digit buffer (its keys can all show as digits while the other three are empty).
     fn composition_empty(&self) -> bool {
-        self.syls.is_empty() && self.run.is_empty() && self.pending().is_empty() && self.drun.is_none() && self.flypy.is_empty() && self.pinyin.is_empty()
+        self.syls.is_empty()
+            && self.run.is_empty()
+            && self.pending().is_empty()
+            && self.drun.is_none()
+            && self.flypy.is_empty()
+            && self.pinyin.is_empty()
+            && self.punct_popup.is_none()
     }
 
     /// Test hook: how many characters `left_full` holds (docs/spec/semantic-rerank.md §10; the text itself is never handed out).
@@ -4665,7 +4721,8 @@ impl Engine {
 
     /// The key scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows; default 0): 0 the rules as they are, 1 the Microsoft Zhuyin habits of the Windows text service, 2 the rules of
     /// scheme 0 with libchewing's symbol menu, `Shift+Space` full-width state and (with `set_punct_layout(2)`) punctuation keys (§4.1.2). Any other value changes nothing
-    /// and gives `Ok(None)` (the C ABI's 2). A candidate window already open keeps the scheme it opened with; with a window open or nothing shown the snapshot equals the output before the call.
+    /// and gives `Ok(None)` (the C ABI's 2). Changing `key_scheme` clears an active `PunctPopup::Leader` (and scheme-1 `backtick_leader` / `pend_tone` when switching away from 1),
+    /// while any open candidate window (including `PunctPopup::Window`) stays latched to the scheme it opened with.
     pub fn set_key_scheme(&mut self, scheme: u32) -> Result<Option<Output>, EngineError> {
         if scheme > 2 {
             return Ok(None);
@@ -4675,6 +4732,9 @@ impl Engine {
         if scheme != 1 {
             self.pend_tone = None;
             self.backtick_leader = false;
+        }
+        if matches!(self.punct_popup, Some(PunctPopup::Leader { .. })) && self.key_scheme != scheme as u8 {
+            self.punct_popup = None;
         }
         self.key_scheme = scheme as u8;
         self.handled().map(Some)
@@ -4688,11 +4748,76 @@ impl Engine {
         self.handled()
     }
 
+    /// Advances or rewinds `c`'s page (`delta` = ±1) according to its vertical/horizontal, expanded, and key-scheme flags (`docs/spec/keys-and-composition.md` §4.1, §4.3).
+    fn page_cands(c: &mut Cands, delta: i32) {
+        let total = c.list.len();
+        if total == 0 {
+            return;
+        }
+        if c.vertical && c.expanded {
+            let last_first = (total - 1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
+            c.first = if delta == 1 {
+                if c.first + WIN_EXPAND_PAGE < total { c.first + WIN_EXPAND_PAGE } else { 0 }
+            } else if c.first >= WIN_EXPAND_PAGE {
+                c.first - WIN_EXPAND_PAGE
+            } else {
+                last_first
+            };
+            c.sel = c.first;
+        } else if c.vertical {
+            if c.ms {
+                let last_first = (total - 1) / PAGE_SIZE * PAGE_SIZE;
+                c.first = if delta == 1 {
+                    if c.first + PAGE_SIZE < total { c.first + PAGE_SIZE } else { 0 }
+                } else if c.first >= PAGE_SIZE {
+                    c.first - PAGE_SIZE
+                } else {
+                    last_first
+                };
+                c.sel = c.first;
+            } else {
+                let last_first = total.saturating_sub(PAGE_SIZE);
+                if delta == 1 && c.first < last_first {
+                    c.first = (c.first + PAGE_SIZE).min(last_first);
+                    c.sel = c.sel.max(c.first);
+                } else if delta == -1 && c.first > 0 {
+                    c.first = c.first.saturating_sub(PAGE_SIZE);
+                    c.sel = c.first;
+                }
+            }
+        } else if c.expanded {
+            if delta == 1 {
+                if (c.top + GRID_ROWS) * PAGE_SIZE < total {
+                    c.top += GRID_ROWS;
+                    c.sel = c.top * PAGE_SIZE;
+                }
+            } else {
+                c.top = c.top.saturating_sub(GRID_ROWS);
+                c.sel = c.top * PAGE_SIZE;
+            }
+        } else {
+            let cur_first = c.sel / PAGE_SIZE * PAGE_SIZE;
+            c.sel = if delta == 1 {
+                if cur_first + PAGE_SIZE < total { cur_first + PAGE_SIZE } else { cur_first }
+            } else {
+                cur_first.saturating_sub(PAGE_SIZE)
+            };
+        }
+    }
+
     /// Cross-orientation page turn for an open candidate window (`delta` is -1 for previous page or 1 for next page; any other value returns `Ok(None)`).
     /// When no candidate window is open (including passive/entered prediction row), state is unchanged and `handled` is `false`.
     pub fn page(&mut self, delta: i32) -> Result<Option<Output>, EngineError> {
         if delta != -1 && delta != 1 {
             return Ok(None);
+        }
+        match &mut self.punct_popup {
+            Some(PunctPopup::Leader { .. }) => return Ok(Some(self.view(false, String::new()))),
+            Some(PunctPopup::Window { cands, .. }) => {
+                Self::page_cands(cands, delta);
+                return Ok(Some(self.view(true, String::new())));
+            }
+            None => {}
         }
         if self.layout == Layout::Pinyin {
             return Ok(Some(self.pinyin_page(delta)));
@@ -4700,58 +4825,7 @@ impl Engine {
         let Some(c) = &mut self.cands else {
             return Ok(Some(self.view(false, String::new())));
         };
-        let total = c.list.len();
-        if total > 0 {
-            if c.vertical && c.expanded {
-                let last_first = (total - 1) / WIN_EXPAND_PAGE * WIN_EXPAND_PAGE;
-                c.first = if delta == 1 {
-                    if c.first + WIN_EXPAND_PAGE < total { c.first + WIN_EXPAND_PAGE } else { 0 }
-                } else if c.first >= WIN_EXPAND_PAGE {
-                    c.first - WIN_EXPAND_PAGE
-                } else {
-                    last_first
-                };
-                c.sel = c.first;
-            } else if c.vertical {
-                if c.ms {
-                    let last_first = (total - 1) / PAGE_SIZE * PAGE_SIZE;
-                    c.first = if delta == 1 {
-                        if c.first + PAGE_SIZE < total { c.first + PAGE_SIZE } else { 0 }
-                    } else if c.first >= PAGE_SIZE {
-                        c.first - PAGE_SIZE
-                    } else {
-                        last_first
-                    };
-                    c.sel = c.first;
-                } else {
-                    let last_first = total.saturating_sub(PAGE_SIZE);
-                    if delta == 1 && c.first < last_first {
-                        c.first = (c.first + PAGE_SIZE).min(last_first);
-                        c.sel = c.sel.max(c.first);
-                    } else if delta == -1 && c.first > 0 {
-                        c.first = c.first.saturating_sub(PAGE_SIZE);
-                        c.sel = c.first;
-                    }
-                }
-            } else if c.expanded {
-                if delta == 1 {
-                    if (c.top + GRID_ROWS) * PAGE_SIZE < total {
-                        c.top += GRID_ROWS;
-                        c.sel = c.top * PAGE_SIZE;
-                    }
-                } else {
-                    c.top = c.top.saturating_sub(GRID_ROWS);
-                    c.sel = c.top * PAGE_SIZE;
-                }
-            } else {
-                let cur_first = c.sel / PAGE_SIZE * PAGE_SIZE;
-                c.sel = if delta == 1 {
-                    if cur_first + PAGE_SIZE < total { cur_first + PAGE_SIZE } else { cur_first }
-                } else {
-                    cur_first.saturating_sub(PAGE_SIZE)
-                };
-            }
-        }
+        Self::page_cands(c, delta);
         Ok(Some(self.view(true, String::new())))
     }
 
@@ -5080,6 +5154,7 @@ impl Engine {
         if self.layout == Layout::Flypy {
             if on {
                 self.backtick_leader = false;
+                self.punct_popup = None;
                 self.cands = None;
                 self.clear_pred();
                 if !self.flypy.raw_buf.is_empty() {
@@ -5096,6 +5171,9 @@ impl Engine {
             return self.handled();
         }
         if self.layout == Layout::Pinyin {
+            if on {
+                self.punct_popup = None;
+            }
             return self.handled();
         }
         if on {
@@ -6862,7 +6940,7 @@ impl Engine {
         }
         if self.layout == Layout::Flypy {
             self.pred_chain = false;
-            if !self.flypy.en_run.is_empty() {
+            if self.punct_popup.is_none() && !self.flypy.en_run.is_empty() {
                 self.pred = self.flypy_run_row();
             }
             return None;
@@ -7314,6 +7392,7 @@ impl Engine {
         self.late_in = None;
         self.flypy.clear();
         self.pinyin.clear();
+        self.punct_popup = None;
         self.clear_decode_caches();
         self.clear_pred();
         self.paused = false;
@@ -7390,6 +7469,9 @@ impl Engine {
                 text.push_str(&self.flypy.preedit_unconfirmed);
                 (0, 0)
             };
+            if let Some(p) = &self.punct_popup {
+                text.push_str(p.preedit_suffix());
+            }
             let cursor_utf16 = text.encode_utf16().count() as u32;
             return (text, cursor_utf16, run);
         }
@@ -7418,6 +7500,11 @@ impl Engine {
             return (0, 0);
         }
         if self.layout == Layout::Flypy {
+            if let Some(p) = &self.punct_popup {
+                let total_utf16 = preedit.encode_utf16().count() as u32;
+                let suf_utf16 = p.preedit_suffix().encode_utf16().count() as u32;
+                return (total_utf16.saturating_sub(suf_utf16), suf_utf16);
+            }
             if english_run.1 > 0 {
                 return english_run;
             }
@@ -7538,6 +7625,18 @@ impl Engine {
         None
     }
 
+    /// Projects the visible window slice and pagination metadata of `c` into `Output` fields (`docs/spec/c-abi.md` §3.1).
+    fn cands_view(c: &Cands) -> (Vec<String>, Option<usize>, u32, u32, u32, u32) {
+        let (first, n) = c.window();
+        let list = c.list[first..first + n].iter().map(|(w, _)| w.clone()).collect();
+        let columns = if c.expanded {
+            if c.vertical { WIN_EXPAND_COLS as u32 } else { PAGE_SIZE as u32 }
+        } else {
+            0
+        };
+        (list, Some(c.sel - first), columns, first as u32, c.list.len() as u32, c.vertical as u32)
+    }
+
     fn view(&self, handled: bool, commit: String) -> Output {
         if self.layout == Layout::Pinyin {
             return self.pinyin_view(handled, commit);
@@ -7545,25 +7644,16 @@ impl Engine {
         let (preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len)) = self.shown();
         let (active_span_utf16_start, active_span_utf16_len) =
             self.active_span(&preedit, cursor_utf16, (english_run_utf16_start, english_run_utf16_len));
-        let (candidates, selected, columns, first, total) = match &self.cands {
-            Some(c) => {
-                let (first, n) = c.window();
-                let list = c.list[first..first + n].iter().map(|(w, _)| w.clone()).collect();
-                let columns = if c.expanded {
-                    if c.vertical { WIN_EXPAND_COLS as u32 } else { PAGE_SIZE as u32 }
-                } else {
-                    0
-                };
-                (list, Some(c.sel - first), columns, first as u32, c.list.len() as u32)
-            }
-            None => {
-                let (list, sel, total) = self.pred_view();
-                (list, sel, 0, 0, total)
-            }
-        };
-        let vertical = match &self.cands {
-            Some(c) => c.vertical as u32,
-            None => self.pred_vertical(),
+        let (candidates, selected, columns, first, total, vertical) = match &self.punct_popup {
+            Some(PunctPopup::Leader { .. }) => (Vec::new(), None, 0, 0, 0, 0),
+            Some(PunctPopup::Window { cands, .. }) => Self::cands_view(cands),
+            None => match &self.cands {
+                Some(c) => Self::cands_view(c),
+                None => {
+                    let (list, sel, total) = self.pred_view();
+                    (list, sel, 0, 0, total, self.pred_vertical())
+                }
+            },
         };
         Output { handled, commit, preedit, cursor_utf16, candidates, selected, columns, first, total, vertical, english_run_utf16_start, english_run_utf16_len, active_span_utf16_start, active_span_utf16_len }
     }
@@ -8224,6 +8314,9 @@ impl Engine {
                 } else {
                     s.push_str(&self.flypy.preedit_unconfirmed);
                 }
+                if let Some(p) = &self.punct_popup {
+                    s.push_str(p.preedit_suffix());
+                }
                 s
             }
             ResetMode::Discard => String::new(),
@@ -8571,6 +8664,11 @@ impl Engine {
                     self.clear_all();
                     return Ok(self.view(true, commit));
                 }
+                if self.is_flypy_backtick_leader_key(k, ms) {
+                    self.flypy_end_run();
+                    self.punct_popup = Some(PunctPopup::Leader { ms });
+                    return self.handled();
+                }
                 let punct = if is_char {
                     self.flypy_punct(k.ch, m, ms, ctrl_bs)
                         .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None })
@@ -8635,40 +8733,41 @@ impl Engine {
         self.handled()
     }
 
-    fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<Cow<'static, str>> {
+    /// Resolves a Flypy/Pinyin punctuation keycap into `(mark, from_half_punct)` across `Ctrl+\`, `half_punct_of`, and `punct_layout` 0–3 (`docs/spec/keys-and-composition.md` §2.3, §8.1).
+    fn flypy_punct_with_origin(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<(Cow<'static, str>, bool)> {
         if ctrl_bs {
-            return Some(Cow::Borrowed("、"));
+            return Some((Cow::Borrowed("、"), false));
         }
         if m == MOD_SHIFT {
             if ms {
                 return None;
             }
             if let Some(c) = self.half_punct_of(ch, MOD_SHIFT, true) {
-                return Some(Cow::Owned(c.to_string()));
+                return Some((Cow::Owned(c.to_string()), true));
             }
             if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
-                return SHIFT_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
+                return SHIFT_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| (Cow::Borrowed(p), false));
             }
             return self
                 .punct_of(&SHIFT_PUNCT_2, &SHIFT_PUNCT_1, &SHIFT_PUNCT, ch)
-                .map(|c| Cow::Owned(c.to_string()));
+                .map(|c| (Cow::Owned(c.to_string()), false));
         }
         if m == 0 {
             match ch {
-                ',' => return Some(Cow::Borrowed("，")),
-                '.' => return Some(Cow::Borrowed("。")),
-                ';' => return Some(Cow::Borrowed("；")),
-                '/' => return Some(Cow::Borrowed("／")),
+                ',' => return Some((Cow::Borrowed("，"), false)),
+                '.' => return Some((Cow::Borrowed("。"), false)),
+                ';' => return Some((Cow::Borrowed("；"), false)),
+                '/' => return Some((Cow::Borrowed("／"), false)),
                 '`' | '[' | ']' | '\\' | '\'' if !ms => {
                     if let Some(c) = self.half_punct_of(ch, 0, true) {
-                        return Some(Cow::Owned(c.to_string()));
+                        return Some((Cow::Owned(c.to_string()), true));
                     }
                     if self.punct_layout == 3 && matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
-                        return PLAIN_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| Cow::Borrowed(p));
+                        return PLAIN_PUNCT_3.iter().find(|&&(k, _)| k == ch).map(|&(_, p)| (Cow::Borrowed(p), false));
                     }
                     return self
                         .punct_of(&PLAIN_PUNCT_2, &PLAIN_PUNCT_1, &PLAIN_PUNCT, ch)
-                        .map(|c| Cow::Owned(c.to_string()));
+                        .map(|c| (Cow::Owned(c.to_string()), false));
                 }
                 _ => return None,
             }
@@ -8676,7 +8775,199 @@ impl Engine {
         None
     }
 
+    fn flypy_punct(&self, ch: char, m: u32, ms: bool, ctrl_bs: bool) -> Option<Cow<'static, str>> {
+        self.flypy_punct_with_origin(ch, m, ms, ctrl_bs).map(|(p, _)| p)
+    }
+
+    /// Whether `k` is an unmodified backtick (`` ` ``) that opens `PunctPopup::Leader` in Flypy/Pinyin under scheme `ms` (`docs/spec/keys-and-composition.md` §2.3, §4.1.1 rule 2b).
+    pub(super) fn is_flypy_backtick_leader_key(&self, k: Key, ms: bool) -> bool {
+        k.kind == KeyKind::Char && k.modifiers == 0 && k.ch == '`' && !self.ascii && (ms || self.half_punct_of('`', 0, true).is_none())
+    }
+
+    /// Clears `self.punct_popup` and commits `[composition] + mark` atomically for Flypy/Pinyin, learning any active Chinese composition (`docs/spec/keys-and-composition.md` §2.3, `docs/spec/pinyin.md` §3.3).
+    fn commit_punct_popup_choice(&mut self, mark: &str) -> Output {
+        self.punct_popup = None;
+        if self.layout == Layout::Pinyin {
+            let mut st = std::mem::take(&mut self.pinyin);
+            if st.is_empty() {
+                self.clear_left();
+                self.pinyin = st;
+                return self.pinyin_view(true, mark.to_string());
+            }
+            let mut text = Self::pinyin_best_text(&st);
+            text.push_str(mark);
+            self.pinyin_learn_commit(&mut st);
+            self.pinyin_done(&mut st);
+            self.pinyin = st;
+            return self.pinyin_view(true, text);
+        }
+        if self.flypy.is_empty() {
+            self.clear_left();
+            return self.view(true, mark.to_string());
+        }
+        let mut commit = self.shown().0;
+        commit.push_str(mark);
+        self.learn_flypy_commit();
+        self.clear_all();
+        self.view(true, commit)
+    }
+
+    /// Handles keys while `PunctPopup` (`Leader` or `Window`) is active for `Layout::Flypy` and `Layout::Pinyin` (`docs/spec/keys-and-composition.md` §2.3, `docs/spec/pinyin.md` §3.3).
+    fn dispatch_punct_popup(&mut self, k: Key) -> Result<Output, EngineError> {
+        let (is_window, ms, win_vertical) = match &self.punct_popup {
+            Some(PunctPopup::Leader { ms }) => (false, *ms, false),
+            Some(PunctPopup::Window { cands, .. }) => (true, cands.ms, cands.vertical),
+            None => return self.handled(),
+        };
+        let m = k.modifiers;
+        let is_char = k.kind == KeyKind::Char;
+        let is_keypad = k.kind == KeyKind::Keypad;
+
+        // PageUp / PageDown work only when a vertical punctuation candidate window is open without modifiers.
+        if matches!(k.kind, KeyKind::PageUp | KeyKind::PageDown) {
+            if is_window && m == 0 && win_vertical {
+                let delta = if k.kind == KeyKind::PageUp { -1 } else { 1 };
+                if let Some(PunctPopup::Window { cands, .. }) = &mut self.punct_popup {
+                    Self::page_cands(cands, delta);
+                }
+                return self.handled();
+            }
+            return self.passthrough(String::new());
+        }
+
+        // Cmd+Backspace in an open punctuation window is an eaten no-op (do not touch underlying Chinese candidates).
+        if k.kind == KeyKind::Backspace && m & MOD_COMMAND != 0 && is_window {
+            return self.handled();
+        }
+
+        // Key scheme 1 rule 1m (and scheme 0 with `ctrl_punct`): drop popup and commit composition + mark.
+        if (ms || self.ctrl_punct) && is_char && !self.ascii {
+            if let Some(p) = ms_ctrl_punct_of(k.ch, m) {
+                let mut buf = [0u8; 4];
+                return Ok(self.commit_punct_popup_choice(p.encode_utf8(&mut buf)));
+            }
+        }
+
+        // Rule 1o: Option / Option+Shift full-width keys are eaten without altering popup state.
+        if !self.ascii && is_char && m & !MOD_SHIFT == MOD_OPTION && option_char(k.ch, m & MOD_SHIFT != 0).is_some() {
+            self.eaten = true;
+            self.mark_noop();
+            return self.handled();
+        }
+
+        // Rule 1w (key_scheme == 0): Option+Backspace cancels the popup while keeping the underlying composition.
+        if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION {
+            self.punct_popup = None;
+            return self.handled();
+        }
+
+        let ctrl_bs = !ms && is_char && k.ch == '\\' && m == MOD_CONTROL;
+        // Rule 1: pass through unsupported modifier combinations.
+        if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs) {
+            return self.passthrough(String::new());
+        }
+
+        // Ctrl+\ under scheme 0/2 commits composition + 、 immediately from both Leader and Window.
+        if ctrl_bs {
+            return Ok(self.commit_punct_popup_choice("、"));
+        }
+
+        if !is_window {
+            match k.kind {
+                KeyKind::Esc | KeyKind::Backspace => {
+                    self.punct_popup = None;
+                    return self.handled();
+                }
+                KeyKind::Enter if m == 0 || m == MOD_SHIFT => {
+                    return Ok(self.commit_punct_popup_choice("`"));
+                }
+                KeyKind::Char => {
+                    let resolved = if ms {
+                        ms_backtick_of(k.ch, m).map(|p| (Cow::Owned(p.to_string()), false))
+                    } else {
+                        self.flypy_punct_with_origin(k.ch, m, false, false)
+                    };
+                    if let Some((mark, from_half_punct)) = resolved {
+                        let list = self.punct_candidates_for(&mark, from_half_punct, ms, true);
+                        if list.len() > 1 {
+                            let cands = Cands::new(
+                                list.into_iter().map(|s| (s, 1)).collect(),
+                                self.cand_vertical,
+                                ms,
+                                ms && self.vertical_expand,
+                            );
+                            self.punct_popup = Some(PunctPopup::Window {
+                                mark: mark.into_owned(),
+                                cands,
+                            });
+                            return self.handled();
+                        }
+                        return Ok(self.commit_punct_popup_choice(&mark));
+                    }
+                }
+                _ => {}
+            }
+            return self.handled();
+        }
+
+        if (is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch) {
+            let d = k.ch as usize - '1' as usize;
+            let chosen = match &self.punct_popup {
+                Some(PunctPopup::Window { cands, .. }) => cands.digit_index(d).map(|idx| cands.list[idx].0.clone()),
+                _ => None,
+            };
+            if let Some(word) = chosen {
+                return Ok(self.commit_punct_popup_choice(&word));
+            }
+            return self.handled();
+        }
+        if is_char && m == 0 && (k.ch == '-' || k.ch == '=') {
+            let delta = if k.ch == '-' { -1 } else { 1 };
+            if let Some(PunctPopup::Window { cands, .. }) = &mut self.punct_popup {
+                Self::page_cands(cands, delta);
+            }
+            return self.handled();
+        }
+        match k.kind {
+            KeyKind::Space if m == 0 => {
+                if let Some(PunctPopup::Window { cands, .. }) = &self.punct_popup {
+                    if let Some((word, _)) = cands.list.get(cands.sel) {
+                        let word = word.clone();
+                        return Ok(self.commit_punct_popup_choice(&word));
+                    }
+                }
+            }
+            KeyKind::Enter => {
+                if m == MOD_SHIFT && ms {
+                    self.punct_popup = None;
+                    return self.handled();
+                }
+                if let Some(PunctPopup::Window { cands, .. }) = &self.punct_popup {
+                    if let Some((word, _)) = cands.list.get(cands.sel) {
+                        let word = word.clone();
+                        return Ok(self.commit_punct_popup_choice(&word));
+                    }
+                }
+            }
+            KeyKind::Esc | KeyKind::Backspace => {
+                self.punct_popup = None;
+                return self.handled();
+            }
+            KeyKind::Up | KeyKind::Down | KeyKind::Left | KeyKind::Right | KeyKind::Tab | KeyKind::End => {
+                if let Some(PunctPopup::Window { cands, .. }) = &mut self.punct_popup {
+                    Self::nav_cands(cands, k);
+                }
+                return self.handled();
+            }
+            _ => {}
+        }
+        self.handled()
+    }
+
     fn dispatch_flypy(&mut self, k: Key) -> Result<Output, EngineError> {
+        if self.punct_popup.is_some() {
+            return self.dispatch_punct_popup(k);
+        }
         let m = k.modifiers;
         let is_char = k.kind == KeyKind::Char;
         let is_keypad = k.kind == KeyKind::Keypad;
@@ -8716,14 +9007,7 @@ impl Engine {
         // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation; under key scheme 0 with `ctrl_punct` too.
         // Not in the ASCII state or with an open English run, as in `dispatch_key` and pinyin mode: the keys pass on.
         if (ms || self.ctrl_punct) && is_char && self.flypy.en_run.is_empty() && !self.ascii {
-            let ms_mark = if m == MOD_CONTROL {
-                MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else if m == (MOD_CONTROL | MOD_SHIFT) {
-                MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else {
-                None
-            };
-            if let Some(p) = ms_mark {
+            if let Some(p) = ms_ctrl_punct_of(k.ch, m) {
                 if self.flypy.is_empty() {
                     self.clear_left();
                     return Ok(self.view(true, p.to_string()));
@@ -8880,6 +9164,10 @@ impl Engine {
                 self.pred_dirty = true;
                 return self.handled();
             }
+            if self.is_flypy_backtick_leader_key(k, ms) {
+                self.punct_popup = Some(PunctPopup::Leader { ms });
+                return self.handled();
+            }
             if is_char {
                 if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
                     self.clear_left();
@@ -8927,19 +9215,8 @@ impl Engine {
         // 2. Digit 1..=9 (main-row or keypad) picks corresponding item on current candidate page (or eats out-of-range).
         if (is_char || is_keypad) && m == 0 && ('1'..='9').contains(&k.ch) {
             let d = k.ch as usize - '1' as usize;
-            if let Some(c) = &self.cands {
-                let (first, n) = c.window();
-                let idx = if c.vertical && c.expanded {
-                    let col = (c.sel - first) / PAGE_SIZE;
-                    first + col * PAGE_SIZE + d
-                } else if c.expanded {
-                    c.sel / PAGE_SIZE * PAGE_SIZE + d
-                } else {
-                    first + d
-                };
-                if idx < first + n {
-                    return self.flypy_choose(idx);
-                }
+            if let Some(idx) = self.cands.as_ref().and_then(|c| c.digit_index(d)) {
+                return self.flypy_choose(idx);
             }
             return self.handled();
         }
@@ -9049,7 +9326,11 @@ impl Engine {
             return self.handled();
         }
 
-        // 9. Punctuation while composing commits best shown text + punctuation mark.
+        // 9. Punctuation while composing opens backtick leader or commits best shown text + punctuation mark.
+        if self.is_flypy_backtick_leader_key(k, ms) {
+            self.punct_popup = Some(PunctPopup::Leader { ms });
+            return self.handled();
+        }
         let punct = if is_char {
             self.flypy_punct(k.ch, m, ms, ctrl_bs)
                 .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None })
@@ -9069,7 +9350,13 @@ impl Engine {
     }
 
     fn flypy_nav_key(&mut self, k: Key) {
-        let Some(c) = &mut self.cands else { return };
+        if let Some(c) = &mut self.cands {
+            Self::nav_cands(c, k);
+        }
+    }
+
+    /// Updates selection and expansion state inside candidate list `c` for arrow and `Tab` keys (`docs/spec/keys-and-composition.md` §4.1, §4.1.1).
+    fn nav_cands(c: &mut Cands, k: Key) {
         let len = c.list.len();
         if len == 0 {
             return;
@@ -9112,6 +9399,10 @@ impl Engine {
                         c.first = prev_first;
                     }
                 }
+                KeyKind::End if c.ms && k.modifiers == 0 => {
+                    c.sel = len - 1;
+                    c.first = last_first;
+                }
                 _ => {}
             }
             return;
@@ -9145,6 +9436,10 @@ impl Engine {
                     } else {
                         c.first = first.min(c.sel);
                     }
+                }
+                KeyKind::End if c.ms && k.modifiers == 0 => {
+                    c.sel = len - 1;
+                    c.first = (len - 1) / PAGE_SIZE * PAGE_SIZE;
                 }
                 _ => {}
             }
@@ -10397,14 +10692,7 @@ impl Engine {
         // Not with an English run or digit-showing `drun` open, nor in the ASCII state: those pass on as rule 1 says.
         // Key scheme 0 with `ctrl_punct` (docs/spec/keys-and-composition.md §4.1.1) takes the same keys here; `Ctrl+\` stays its rule 2.
         if (ms || self.ctrl_punct) && is_char && self.run.is_empty() && (self.drun.is_none() || self.drun_is_s1()) && !self.ascii {
-            let ms_mark = if m == MOD_CONTROL {
-                MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else if m == (MOD_CONTROL | MOD_SHIFT) {
-                MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else {
-                None
-            };
-            if let Some(p) = ms_mark {
+            if let Some(p) = ms_ctrl_punct_of(k.ch, m) {
                 self.drun = None;
                 self.clear_pred();
                 return self.insert_punct(p);
@@ -11234,9 +11522,9 @@ impl Engine {
 
     /// Punctuation layout 3 (docs/spec/keys-and-composition.md §8.1): Pinyin / Shuangpin punctuation keys,
     /// active only under `Layout::Flypy` / `Layout::Pinyin` when `key_scheme != 1`.
-    fn pinyin_punct_layout(&self) -> bool {
+    fn pinyin_punct_layout_with(&self, ms: bool) -> bool {
         self.punct_layout == 3
-            && self.key_scheme != 1
+            && !ms
             && matches!(self.layout, Layout::Flypy | Layout::Pinyin)
     }
 
@@ -11329,17 +11617,23 @@ impl Engine {
     }
 
     /// Full-width base (and optional secondary mark) for an ASCII character inserted via `set_half_punct`.
+    #[cfg(test)]
     fn half_punct_full(&self, ch: char) -> Option<(&'static str, Option<&'static str>)> {
+        self.half_punct_full_with(ch, self.key_scheme == 1)
+    }
+
+    /// Like `half_punct_full`, using the latched `ms` scheme so an open `PunctPopup::Leader` stays consistent across `key_scheme` changes.
+    fn half_punct_full_with(&self, ch: char, ms: bool) -> Option<(&'static str, Option<&'static str>)> {
         HALF_PUNCT_SHIFT
             .iter()
             .chain(HALF_PUNCT_PLAIN.iter())
             .find(|e| e.ascii == ch)
             .map(|e| {
-                if self.pinyin_punct_layout() {
+                if self.pinyin_punct_layout_with(ms) {
                     (e.full3, e.sec3)
-                } else if self.chewing_layout() && e.ascii == '_' {
+                } else if !ms && self.chewing_layout() && e.ascii == '_' {
                     ("—", e.sec)
-                } else if self.punct_layout == 1 || self.chewing_layout() {
+                } else if self.punct_layout == 1 || (!ms && self.chewing_layout()) {
                     (e.full1, e.sec)
                 } else {
                     (e.full0, e.sec)
@@ -11376,6 +11670,18 @@ impl Engine {
     /// the window closed, the V3 prediction row's (entered or not). `Ok(None)` when there is neither or `index` is
     /// outside that output (state unchanged).
     pub fn pick(&mut self, index: usize) -> Result<Option<Output>, EngineError> {
+        match &self.punct_popup {
+            Some(PunctPopup::Leader { .. }) => return Ok(None),
+            Some(PunctPopup::Window { cands, .. }) => {
+                let (first, n) = cands.window();
+                if index >= n {
+                    return Ok(None);
+                }
+                let chosen = cands.list[first + index].0.clone();
+                return Ok(Some(self.commit_punct_popup_choice(&chosen)));
+            }
+            None => {}
+        }
         if self.layout == Layout::Pinyin {
             return Ok(self.pinyin_click(index));
         }
@@ -11762,6 +12068,55 @@ impl Engine {
         self.syls[i].starts_with(PUNCT_PREFIX)
     }
 
+    /// Collects deduplicated punctuation candidates for `typed` across `half_punct_full`, `CHEWING_DOWN_ROWS`, custom/`DEFAULT_PUNCT`, and scheme-1 `MS_DEFAULT_PUNCT` (`docs/spec/keys-and-composition.md` §8.3).
+    /// `strict_single_char` is `true` for the Flypy/Pinyin punctuation popup (so multi-char marks like `……` skip single-char table lookups)
+    /// and `false` for existing Zhuyin Down-key lookup on multi-char units (preserving first-char lookup while still skipping multi-char `half_full` bases).
+    fn punct_candidates_for(&self, typed: &str, from_half_punct: bool, ms: bool, strict_single_char: bool) -> Vec<String> {
+        let single_char = |s: &str| -> Option<char> {
+            let mut it = s.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        let half_full = if from_half_punct && !ms {
+            single_char(typed).and_then(|c| self.half_punct_full_with(c, ms))
+        } else {
+            None
+        };
+        let alts_key = match half_full {
+            Some((f, _)) => single_char(f),
+            None if strict_single_char => single_char(typed),
+            None => typed.chars().next(),
+        };
+        let alts = alts_key
+            .and_then(|c| {
+                if ms && c.is_ascii() {
+                    return None;
+                }
+                // Key scheme 2 with layout 2: libchewing's list for the mark (docs/spec/keys-and-composition.md §8.3), unless a table was installed with `set_punctuation`;
+                // a mark it has no row for takes the usual table below.
+                (!ms && self.chewing_layout() && !self.punct_custom)
+                    .then(|| chewing_down_row(c))
+                    .flatten()
+                    .or_else(|| self.punct.get(&c).cloned())
+                    .or_else(|| (ms && !self.punct_custom).then(|| ms_default_punct_for(c)).flatten())
+            })
+            .unwrap_or_default();
+        let full_items: Vec<String> = half_full
+            .into_iter()
+            .flat_map(|(f, sec)| std::iter::once(f.to_string()).chain(sec.map(str::to_string)))
+            .collect();
+        let mut listed = HashSet::new();
+        let mut out = Vec::new();
+        for w in std::iter::once(typed.to_string()).chain(full_items).chain(alts) {
+            if listed.insert(w.clone()) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
     /// docs/spec/keys-and-composition.md §6.1 candidate range: readings ending at the cursor (or starting at 0 when the cursor is 0)
     /// when `anchor_start` is `None`, or starting at `start` rightward when `anchor_start` is `Some(start)` (`key_scheme == 1`).
     /// Punctuation bounds the run; an empty run lists nothing, so space and down are ignored.
@@ -11814,49 +12169,14 @@ impl Engine {
                 self.cands = Some(c);
                 return;
             }
-            let typed = self.syls[touching][PUNCT_PREFIX.len()..].to_string();
-            let from_half_punct = self.key_scheme != 1
+            let typed = &self.syls[touching][PUNCT_PREFIX.len()..];
+            let ms = self.key_scheme == 1;
+            let from_half_punct = !ms
                 && self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
-            let half_full = if from_half_punct {
-                typed.chars().next().and_then(|c| self.half_punct_full(c))
-            } else {
-                None
-            };
-            let alts_key = match half_full {
-                Some((f, _)) => {
-                    let mut it = f.chars();
-                    match (it.next(), it.next()) {
-                        (Some(c), None) => Some(c),
-                        _ => None,
-                    }
-                }
-                None => typed.chars().next(),
-            };
-            let alts = alts_key
-                .and_then(|c| {
-                    if self.key_scheme == 1 && c.is_ascii() {
-                        return None;
-                    }
-                    // Key scheme 2 with layout 2: libchewing's list for the mark (docs/spec/keys-and-composition.md §8.3), unless a table was installed with `set_punctuation`;
-                    // a mark it has no row for takes the usual table below.
-                    (self.chewing_layout() && !self.punct_custom)
-                        .then(|| chewing_down_row(c))
-                        .flatten()
-                        .or_else(|| self.punct.get(&c).cloned())
-                        .or_else(|| (self.key_scheme == 1 && !self.punct_custom).then(|| ms_default_punct_for(c)).flatten())
-                })
-                .unwrap_or_default();
-            let full_items: Vec<String> = half_full
-                .into_iter()
-                .flat_map(|(f, sec)| std::iter::once(f.to_string()).chain(sec.map(str::to_string)))
-                .collect();
-            let mut listed = HashSet::new();
-            for w in std::iter::once(typed).chain(full_items).chain(alts) {
-                if listed.insert(w.clone()) {
-                    list.push((w, 1));
-                }
+            for w in self.punct_candidates_for(typed, from_half_punct, ms, false) {
+                list.push((w, 1));
             }
-            let mut c = Cands::new(list, self.cand_vertical, self.key_scheme == 1, self.vertical_expand);
+            let mut c = Cands::new(list, self.cand_vertical, ms, self.vertical_expand);
             c.anchor_start = anchor_start;
             self.cands = Some(c);
             return;

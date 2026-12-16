@@ -270,6 +270,18 @@ fn down_and_space_after_pick() {
     }
 }
 
+/// Installing a custom punctuation row keyed on the first character of a multi-char mixed unit
+/// preserves the pre-existing first-char lookup on Down while keeping multi-char half-to-full bases skipped.
+#[test]
+fn down_after_mixed_pick_preserves_first_char_custom_punct_lookup() {
+    let mut e = eng();
+    assert!(e.set_punctuation("C\t☆\n"));
+    run(&mut e, "c p _ 5 6");
+    choose(&mut e, "CP值");
+    let o = run(&mut e, "Down");
+    assert_eq!(o.candidates, ["CP值", "☆"], "Down on multi-char unit should keep first-char custom table lookup");
+}
+
 #[test]
 fn forget_on_mixed_item_does_nothing() {
     let mut e = eng();
