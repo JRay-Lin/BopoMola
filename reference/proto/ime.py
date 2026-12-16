@@ -19,8 +19,11 @@ CAPPING = [OVERLAYS[0], OVERLAYS[2]]
 
 
 def capping_words(extra=None, files=CAPPING):
-    """封頂詞集合的唯一來源：files（預設 CAPPING）各列第二欄的詞，加上 extra（`--extra-overlay FILE`）的詞。"""
-    return {l.split("\t")[1] for p in [*files, extra] if p for l in open(p, encoding="utf-8")}
+    """封頂詞集合的唯一來源：files（預設 CAPPING）各列第二欄的詞，加上 extra（`--extra-overlay FILE`）的詞。
+    files 裡第 4 欄是 `refill` 或 `refill-pred` 的列（補讀音，docs/spec/lexicon-and-packs.md §1.4、§2.15）不算：它替詞庫補一個讀音，不讓那個字詞變成疊加層詞
+    （核心 lm.rs is_refill）；這兩個標籤只給主疊加層與名單層，extra 的列照舊全算。"""
+    return ({c[1] for p in files for l in open(p, encoding="utf-8") if (c := l.rstrip("\n").split("\t"))[3:4] not in (["refill"], ["refill-pred"])}
+            | ({l.split("\t")[1] for l in open(extra, encoding="utf-8")} if extra else set()))
 
 
 def overlays(extra=None):
@@ -95,8 +98,12 @@ class Lexicon:
         # S1 疊加層 `讀音\t詞\t分數\t來源`：接在基底後面（檔案順序），再和基底一起做一次穩定排序，同分時基底在前。
         # overlay 可以是單一路徑或路徑清單（S2r：overlay-add.tsv 之後接 sandhi-add.tsv，順序和核心相同）。
         paths = [overlay] if isinstance(overlay, str) else list(overlay or ())
+        # 注音預測列不列的讀音（docs/spec/prediction.md §2.6；核心 lm.rs PredExcl）：第 4 欄 `refill` 的列的（讀音, 詞）。`refill-pred` 照常預測。
+        self.pred_excl = set()
         for line in (l for p in paths for l in open(p, encoding="utf-8")):
             reading, word, score, tag = line.rstrip("\n").split("\t")
+            if tag == "refill":
+                self.pred_excl.add((reading, word))
             if tag == "colloq":   # 口語變調列（docs/spec/decoder.md §8.7）：核心只在開關開著時讀；參考實作沒有這個開關（golden 帶 --no-tone3），不讀
                 continue
             syls, score = tuple(reading.split("-")), float(score)

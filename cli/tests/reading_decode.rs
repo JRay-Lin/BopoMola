@@ -82,10 +82,13 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // All four dumps remade again for LEX-INTERJ-1 Slice A1 (16 single-char oral interjection/particle refills in overlay-manual.tsv,
     // was f830e5ab… / 1d3d6ba5… / fa2ba096… / a70bc583…): 8 / 3 / 8 / 2 rows differ in lower-rank 64-candidate entries (ㄇㄚ/ㄨㄟˊ/ㄛ/ㄆㄟˋ);
     // every first candidate (BEFORE and FORMAL_TYPING76_DEFAULT) is unchanged.
-    ("chat", "dev302", "87f0f88c35647f76ba3fb1c4f3b397746339f5c626b7a4a8d38a19bf4e1838eb"),
-    ("chat", "typing76", "5f19d4ba8e6326b6f2edd8fda360a5f25c0848e8c57d2da9e38ecda41373b12f"),
-    ("formal", "dev302", "1e85201fc32ab76410872e0564597b8cc0db91e50f51cafdb9778e275240879b"),
-    ("formal", "typing76", "1a1eec45a506d9cf3bbf614de623165d3fa9bec05735f61b6f667cc4f9e37a07"),
+    // All four dumps remade again for LEX-READING-REFILL-1 S1 (data/lexicon/reading-refill.tsv, 53 single-character readings,
+    // docs/spec/lexicon-and-packs.md §2.15; was 87f0f88c… / 5f19d4ba… / 1e85201f… / 1a1eec45…): 6 / 5 / 7 / 7 rows differ, from the 2nd / 4th /
+    // 2nd / 5th candidate on; every first candidate (string and score) and every summary line is unchanged.
+    ("chat", "dev302", "6f8fde8664155503520fea93c1084327e6d10ccdc7904fff177e9c578ecbe3fd"),
+    ("chat", "typing76", "5dd994849160096a4ece395edc7745ef596c0a087e5796af44319b6823037af7"),
+    ("formal", "dev302", "abf8288b4984c78ba4d5017e639e5a3e6399d31808a8e86e6888ea394130285b"),
+    ("formal", "typing76", "5eeab69560203b92faf3761d40a90a341a1570f6f96939859de8a9f330cc9389"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

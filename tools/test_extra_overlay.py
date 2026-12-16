@@ -178,10 +178,17 @@ class ExtraOverlay(unittest.TestCase):
     def test_capping_words_default_is_overlay_add_plus_names_not_sandhi(self):
         """ime.capping_words() 是 Python 呼叫端共用的封頂集合：overlay-add.tsv + names-add.tsv（Rust 的 capping_overlay），不含 sandhi-add.tsv。"""
         lexdir = os.path.join(os.path.dirname(os.path.abspath(ime.__file__)), "..", "..", "data", "lexicon")
-        words = lambda f: {l.split("\t")[1] for l in open(os.path.join(lexdir, f), encoding="utf-8")}
+        words = lambda f: {c[1] for l in open(os.path.join(lexdir, f), encoding="utf-8") if (c := l.rstrip("\n").split("\t"))[3] not in ("refill", "refill-pred")}
         got = ime.capping_words()
         self.assertEqual(got, words("overlay-add.tsv") | words("names-add.tsv"))
         self.assertTrue(words("names-add.tsv") and words("names-add.tsv") <= got)
+
+    def test_refill_rows_are_not_capping_words(self):
+        """補讀音列（第 4 欄 refill，docs/spec/lexicon-and-packs.md §1.4）不讓字詞進封頂集合；同一列換成別的標籤就進（核心 lm.rs REFILL_TAG）。"""
+        p = os.path.join(self.tmp.name, "refill-only.tsv")
+        for tag, want in (("refill", set()), ("refill-pred", set()), ("manual", {"北"})):
+            open(p, "w", encoding="utf-8").write(f"ㄅㄛˋ\t北\t-6.8\t{tag}\n")
+            self.assertEqual(ime.capping_words(files=[p]), want, tag)
 
     def test_capping_set_has_the_overlay_add_and_the_extra_words(self):
         oa = os.path.join(self.tmp.name, "data", "lexicon", "overlay-add.tsv")

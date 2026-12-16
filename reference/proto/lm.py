@@ -212,6 +212,7 @@ def cap_overlay(lex, overlay_words, lm, demote_path=DEMOTE_TSV, pack_words=froze
     out = ime.Lexicon.__new__(ime.Lexicon)
     out.by_reading, out.by_word, out.max_len = collections.defaultdict(list), {}, lex.max_len
     out.pack = frozenset(pack_words)
+    out.pred_excl = getattr(lex, "pred_excl", set())
     for key, entries in lex.by_reading.items():
         for w, lp in entries:
             if w in overlay_words and w not in out.pack:

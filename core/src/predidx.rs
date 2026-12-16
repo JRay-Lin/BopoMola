@@ -27,7 +27,7 @@ pub const TOOL: &str = concat!("shanjie predidx ", env!("CARGO_PKG_VERSION"));
 /// `capped_score`, `UNSEEN_OVERLAY_PENALTY`, `CappedCore::with_word_masks`, and how the overlay words are read (`engine::capped_core_streamed`,
 /// `engine::stream_capping_word_bits`, `CapMask::feed_line`). A file of another version is refused. The test
 /// `the_fixed_input_builds_the_pinned_image` fails when the derivation changes and this does not.
-pub const DERIVE_VERSION: u32 = 2;
+pub const DERIVE_VERSION: u32 = 3;
 /// The largest file accepted, 64 MiB: 2.26 times the shipped file (29,639,784 bytes when version 2 of the format was made).
 pub const MAX_FILE: u64 = 64 << 20;
 // An entry position is a `u32` and `u32::MAX` is `LpzCore`'s "no entry": a file within the cap holds fewer entries than that.

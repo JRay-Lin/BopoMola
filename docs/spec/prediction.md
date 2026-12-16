@@ -51,7 +51,7 @@
 
 - 歷史詞 `v`：呼叫端用 `lm::history` 求得，可以是 `<s>`。
 - `succ(v)`：模型裡 `v` 的前文條目所列的後一個詞；沒有前文條目時是空的；不在詞庫的略過。
-- 候選：詞庫裡至少有一個讀音與單位相容的字串，同一個字串只算一次。
+- 候選：詞庫裡至少有一個讀音與單位相容的字串，同一個字串只算一次；§2.6 排除的（詞, 讀音）不算相容。
 - 兩層：第一層是 `succ(v)` 裡的候選，第二層是其餘候選；每個候選帶「是否後繼詞」旗標。
 - 順序（S）：先第一層、再第二層；層內依序比 -分數、字數、讀音字串、詞的 code point。
 - 讀音字串是達到 `lp_max` 的相容讀音中字串最小的那個，音節以 `-` 相接（`predict.py` 的 `det_key`）。`lp_max` 是這個詞在相容讀音裡最高的 capped 分數，也就是 bucket 順序裡第一個相容的項目。
@@ -82,6 +82,17 @@
 - 換模型時照同一指令重產 golden，與其他依賴模型的 golden 一起。
 - 計時：`shanjie-eval --predict … --predict-time` 在 stderr 印每次 `predict` 的 p50、p95、最大值，以及索引的建立時間與常駐記憶體。
   - 待更新：`Ent` 縮到 24 位元組、`Index` 改共用 `Lexicon` 的讀音池之後，索引的建立時間與常駐記憶體要重量（`ITEM-F3` 的記憶體與延遲驗收，由主 session 在閒置窗量）；量到之前這一條不寫數字。
+
+### 2.6 補讀音的次讀音不進預測列
+
+- 常開疊加層與名單層第 4 欄是 `refill` 的列（補讀音表的次讀音，`docs/spec/lexicon-and-packs.md` §2.15）：它的（詞, 讀音）不進注音預測列。同一個詞的其他讀音照常相容；同一個讀音底下的其他詞照常列出。
+- 第 4 欄是 `refill-pred` 的列（字的主讀音、多字詞的另一個讀音、詞庫原本沒有的字）照常預測。
+- 解碼、同音候選窗（音節打完後的完整詞庫清單）、讀音項、雙拼、漢語拼音、數字判讀的 `lp_z`、零鍵接續都看完整詞庫，不受這一條影響：被排除的讀音打完整個音節後照樣選得到。
+- 實作：載入時從這兩個檔的 `refill` 列收集（詞編號 `wix`, 詞庫讀音編號）成一份只在記憶體的集合（`lm::PredExcl`），掛在封頂後的主詞庫上（`CappedCore`），每個 `predict::Index` 共用同一份。三條載入路徑都收集：整份文字（`CappedCore::build`）、串流（`CapMask::feed_line_view`）、映射（`CapMask::feed_curated_line_view`，在只處理 `slang` 列的提前返回之前）。索引（`IndexCore`、`IndexLayer`）與 `predidx-core.sjpi` 照舊收全部項目，集合也不進 `cap_bits_sha256`。
+- `tiered`（`predict`、數字後、英文後三種查詢共用的掃描）在相容判斷之後、以詞去重之前跳過集合裡的項目：先跳過再去重，被排除的讀音就不會擋掉同詞的其他讀音；也在分層計數與 `limit` 之前，名次照常補位。單一未完成單位的快速路徑（不讀讀音就算相容）同樣經過這一步。查集合先看詞編號的位元，只有命中的詞才讀它的讀音編號。
+- 學習記錄不解除排除：學習只在已列出的候選之間重排。
+- Python 參考實作：`ime.Lexicon.pred_excl` 收集同樣的（讀音, 詞），`predict3.reference` 在去重前跳過；`predict3.compatible_entries` 是不排除的完整相容集合，給數字判讀的 `lp_z` 用。
+- 驗證：`predict::tests::refill_readings_are_left_out_before_the_word_dedupe`（精確排除、去重前、`refill-pred` 照常、索引項目數不變）、`lm::tests::pred_excl_is_the_same_on_every_load_path`（三條路徑同一份集合、不改封頂位元）、`core/tests/engine_predict.rs` 的 `refill_readings_stay_in_the_lexicon_and_out_of_the_prediction_list`（出貨資料的每一列 `refill`：詞庫還有、預測列沒有；映射執行時走映射載入的集合）；`eval/golden/sp-predict.txt` 不因補讀音改變。
 
 ## 3. 引擎：預測列怎麼組出來
 

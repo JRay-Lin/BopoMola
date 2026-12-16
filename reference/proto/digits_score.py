@@ -136,7 +136,7 @@ class Scorer:
         key = tuple(units)
         got = self.cache.cands.get(key)
         if got is None:
-            got = self.cache.cands[key] = [(e[0], e[1], base_pb(self.lm, e[0], e[1])) for e in P3.reference(self.idx, units, "P")]
+            got = self.cache.cands[key] = [(e[0], e[1], base_pb(self.lm, e[0], e[1])) for e in P3.compatible_entries(self.idx, units, "P")]
         return got
 
     def lp_z(self, C, digit_ctx, units):

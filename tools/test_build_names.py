@@ -613,8 +613,8 @@ class AppendCreators(unittest.TestCase):
         self.schools = os.path.join(self.d, "names-schools.tsv")
         self.meme = os.path.join(self.d, "meme.tsv")
 
-    def run_append(self, text, stores=None, schools=None):
-        """text／stores／schools 是 None 就沒有那個來源檔（刪掉舊的）。"""
+    def run_append(self, text, stores=None, schools=None, refill=None):
+        """text／stores／schools 是 None 就沒有那個來源檔（刪掉舊的）；refill 是補讀音表的內容，None 就不讀補讀音表。"""
         for path, t in ((self.creators, text), (self.stores, stores), (self.schools, schools)):
             if t is None:
                 if os.path.exists(path):
@@ -622,7 +622,12 @@ class AppendCreators(unittest.TestCase):
             else:
                 put(path, t)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            n = B.append_creators(self.d, self.creators, os.path.join(self.d, "acg.tsv"), os.path.join(self.d, "it.tsv"), scores=self.SCORES, stores=self.stores, schools=self.schools, meme_add=self.meme)
+            rp = None
+            if refill is not None:
+                rp = os.path.join(self.d, "reading-refill.tsv")
+                put(rp, refill)
+            n = B.append_creators(self.d, self.creators, os.path.join(self.d, "acg.tsv"), os.path.join(self.d, "it.tsv"), scores=self.SCORES, stores=self.stores, schools=self.schools, meme_add=self.meme,
+                                  refill=rp)
         self.err = err.getvalue()
         return n
 
@@ -755,7 +760,7 @@ class AppendCreators(unittest.TestCase):
         n = self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT)
         self.assertEqual(n, 3)
         with_rows = self.three_files()
-        self.assertEqual(B.TAGS, ("names", "creator", "store", "school-list"))
+        self.assertEqual(B.TAGS, ("names", "creator", "store", "school-list", "refill-pred"))
         self.assertEqual([r[3] for r in self.rows()], ["names", "names", "creator", "store", "school-list"])
         self.assertEqual(with_rows["names-add.tsv"].decode()[len(without["names-add.tsv"].decode()):], "ㄕㄣˊ-ㄍㄨㄛˊ\t神國\t-5.0\tschool-list\n")
         self.assertEqual(with_rows["names-sources.tsv"].decode()[len(without["names-sources.tsv"].decode()):], "神國\tschool-list\t論壇 A 7\t\t\n")
@@ -766,6 +771,34 @@ class AppendCreators(unittest.TestCase):
         self.assertEqual(m["sources"], m0["sources"], "the sources of names.json without the school-list key")
         self.run_append(self.CREATORS_TXT, self.STORES_TXT)     # the file gone again: the school-list rows go, the outputs are the earlier ones
         self.assertEqual(self.three_files(), without)
+
+    REFILL_TXT = "# h\ntwin\t爸爸\tㄅㄚ ㄅㄚ˙\ttwin\tno\t盲核:e1\t\nchar\t巴\tㄅㄚˋ\tsecondary\tyes\t簡編本\t\ntwin\t統神\tㄊㄨㄥˇ ㄕㄣ\ttwin\tno\tx\t\n"
+
+    def test_refill_twins_of_names_come_last_and_the_two_append_paths_give_the_same_bytes(self):
+        """docs/spec/lexicon-and-packs.md §2.15: a names twin is tagged refill-pred after every other tail; char rows and base-word twins are not the names layer's."""
+        put(os.path.join(self.d, "mcbpmf-data.txt"), self.BASE + "ㄅㄚ˙ 罷 -1.0\n")
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT)
+        without = self.three_files()
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT, refill=self.REFILL_TXT)
+        once = self.three_files()
+        self.assertEqual([r[3] for r in self.rows()], ["names", "names", "creator", "store", "school-list", "refill-pred"])
+        self.assertEqual(once["names-add.tsv"].decode()[len(without["names-add.tsv"].decode()):], "ㄅㄚ-ㄅㄚ˙\t爸爸\t-5.500001\trefill-pred\n", "the old reading's score less 1e-6")
+        self.assertEqual(once["names-sources.tsv"], without["names-sources.tsv"], "a twin is no new word")
+        m, m0 = json.loads(once["names.json"]), json.loads(without["names.json"])
+        self.assertEqual((m["words"], m["rows"], m["sources"]), (m0["words"], m0["rows"] + 1, m0["sources"]))
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT, refill=self.REFILL_TXT)
+        self.assertEqual(self.three_files(), once, "run twice: same bytes")
+        self.run_append(None, None, None, refill=self.REFILL_TXT)      # only the refill path: the other tails go, the twin stays last
+        self.assertEqual([r[3] for r in self.rows()], ["names", "names", "refill-pred"])
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT, refill=self.REFILL_TXT)
+        self.assertEqual(self.three_files(), once, "either order: same bytes")
+        self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT, refill="")
+        self.assertEqual(self.three_files(), without, "an emptied table takes the twin away again")
+
+    def test_a_names_twin_off_by_two_or_already_there_stops_the_append(self):
+        for text, msg in (("twin\t爸爸\tㄊㄨㄥˇ ㄕㄣˊ\ttwin\tno\tx\t\n", "differs from every reading"), ("twin\t爸爸\tㄅㄚ ㄇㄥ\ttwin\tno\tx\t\n", "syllables the base lacks"), ("twin\t爸爸\tㄅㄚ ㄅㄚ\ttwin\tno\tx\t\n", "already has the reading")):
+            with self.assertRaisesRegex(SystemExit, msg):
+                self.run_append(self.CREATORS_TXT, refill=text)
 
     def test_school_list_is_not_an_existing_source_kind(self):
         kinds = {"nsi", "nsi-wikipedia", "category", "school", "school-abbr", "opendata", "hospital-abbr", "manual"}

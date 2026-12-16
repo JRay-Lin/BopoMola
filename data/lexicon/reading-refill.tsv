@@ -1,0 +1,506 @@
+# 補讀音表（docs/spec/lexicon-and-packs.md §2.15），CC0。欄位：種類、字或詞、讀音（音節以空白分隔）、政策、乾淨、依據、分數上限（G5 擠位保護，空白＝沒有）。由 tools/reading_refill_audit.py 產生與核對。
+# input moedict-revised-json ea767109dfb04f838900b7462ebf6977f344f592e1dd745a204cbe3327ef8fe3
+# input concised-zip 5bab99dac44ad7a6ccdcf481e770e8aca05ede7445c4cc25b8199e0e5df64cf2
+# input mcbpmf-data.txt 25b3ecb0033c4177831480971fc26e8f2086ca02bce8615ff28e97ac59639553
+# input generator tools/reading_refill_audit.py 49cb82e2315bcf40ebb8ebf5d973e833b18cb7e35fb29b604548f21c2c9d19e2
+# batch C01 3458e083d3eff6105e0f11b3d30aee74e25d5015fa85c6737ec21ace7d9692e3
+# batch C02 0036ac34efcd6ad66301f8f72b8bbb235a2760fcac79def07e5cff125549adf7
+# batch C03 045a00f46ba8d56d14ecfeafe3fbeeaa1739791ca75716de966d43229cb41ee3
+# batch C04 63e07778774a9fa1d0731e179f5b70d4fe3b04bdb217ac408a5f864b65d20016
+# batch C05 bc4b18370cac0c2c9cdcc80ec62c8b1ddb133162e47365b5a25351e42434f351
+# batch C06 e998f69c7631b41603ec66effbe005a996e2da576c1e619a0e64add8ac6da008
+# batch C07 b5c858b8633ad126bd534a311e6e3b12408990f3307dab71188c79acd73f5b8e
+# batch C08 0d4b92c5be4e9bcce5d258e4759ee8b422bea965a6b829fcca518ffc7a5a9b8b
+# batch C09 96d5dca65d07ba088f74f0b4ab28e84df940dd3e19dd1e15eec1573335213d1b
+# batch C10 497c8337ee6b217f9feb61cfcc83c5cd98eeda2d712de7f967182e84b20c5709
+# batch C11 a77da7c92cf2bf48d2f54f43e8dde38214395a7ad6c16f8d21c48d2c7abb1f47
+char	且	ㄐㄩ	reject	yes	簡編本 重編本 辭典詞條:且月 疊加層用例 盲核:C01	
+char	亢	ㄍㄤ	reject	yes	簡編本 重編本 盲核:C01	
+char	亨	ㄆㄥ	reject	yes	簡編本 重編本 盲核:C01	
+char	侗	ㄉㄨㄥˋ	secondary	yes	簡編本 重編本 辭典詞條:侗劇 疊加層用例 盲核:C01	
+char	俛	ㄈㄨˇ	reject	yes	簡編本 重編本 辭典詞條:俛仰 疊加層用例 盲核:C01	
+char	俟	ㄑㄧˊ	secondary	yes	簡編本 重編本 辭典詞條:万俟 疊加層用例 盲核:C01	
+char	偈	ㄐㄧˋ	secondary	yes	簡編本 重編本 辭典詞條:偈子 疊加層用例 盲核:C01	
+char	僮	ㄓㄨㄤˋ	reject	yes	簡編本 重編本 辭典詞條:僮族 疊加層用例 盲核:C01	
+char	六	ㄌㄨˋ	reject	yes	簡編本 重編本 辭典詞條:五角六張 疊加層用例 盲核:C01 複核	
+char	冒	ㄇㄛˋ	reject	yes	簡編本 重編本 辭典詞條:冒頓 疊加層用例 盲核:C01	
+char	副	ㄆㄧˋ	reject	yes	簡編本 重編本 辭典詞條:坼副 疊加層用例 盲核:C01	
+char	勾	ㄍㄡˋ	secondary	yes	簡編本 重編本 辭典詞條:不勾 基底用例 疊加層用例 盲核:C01	
+char	南	ㄋㄚˊ	secondary	yes	簡編本 重編本 辭典詞條:南無 基底用例 疊加層用例 盲核:C01	
+char	句	ㄍㄡˋ	reject	yes	簡編本 重編本 辭典詞條:句當 疊加層用例 盲核:C01	
+char	呵	ㄛ	reject	yes	簡編本 重編本 盲核:C01	
+char	咎	ㄍㄠ	reject	yes	簡編本 重編本 辭典詞條:咎繇 疊加層用例 盲核:C01	
+char	咯	ㄍㄜ	secondary	yes	簡編本 重編本 辭典詞條:咭吱咯吱 基底用例 疊加層用例 盲核:C01	
+char	咯	ㄎㄚˇ	secondary	yes	簡編本 重編本 辭典詞條:咯血 基底用例 盲核:C01	
+char	員	ㄩㄣˊ	reject	yes	簡編本 重編本 辭典詞條:伍員 疊加層用例 盲核:C01	
+char	啞	ㄧㄚ	reject	yes	簡編本 重編本 辭典詞條:啞吒 基底用例 疊加層用例 盲核:C01	
+char	喁	ㄩˊ	secondary	yes	簡編本 重編本 辭典詞條:喁喁 疊加層用例 盲核:C01	
+char	噶	ㄍㄜˊ	reject	yes	簡編本 重編本 辭典詞條:喀什噶爾 疊加層用例 盲核:C01	
+char	坯	ㄆㄟ	secondary	yes	簡編本 重編本 辭典詞條:坯子 基底用例 疊加層用例 盲核:C01	
+char	培	ㄆㄡˇ	reject	yes	簡編本 重編本 辭典詞條:培塿 疊加層用例 盲核:C01	
+char	壎	ㄒㄩㄣ	secondary	yes	簡編本 重編本 辭典詞條:伯壎仲篪 疊加層用例 盲核:C01	-7.90389321
+char	壘	ㄌㄩˋ	reject	yes	簡編本 重編本 辭典詞條:神荼鬱壘 基底用例 疊加層用例 盲核:C01	
+char	奄	ㄧㄢˇ	reject	yes	簡編本 重編本 辭典詞條:奄忽 疊加層用例 盲核:C01 複核	
+char	嫖	ㄆㄧㄠ	reject	yes	簡編本 重編本 辭典詞條:嫖姚 疊加層用例 盲核:C01	
+char	孫	ㄒㄩㄣˋ	reject	yes	簡編本 重編本 盲核:C01	
+char	宓	ㄈㄨˊ	reject	yes	簡編本 重編本 辭典詞條:宓妃 疊加層用例 盲核:C01	
+char	射	ㄧˋ	reject	yes	簡編本 重編本 辭典詞條:無射 疊加層用例 盲核:C01	
+char	屏	ㄅㄧㄥ	reject	yes	簡編本 重編本 辭典詞條:屏營 疊加層用例 盲核:C01	
+char	屯	ㄔㄨㄣˊ	reject	yes	簡編本 重編本 辭典詞條:屯留縣 疊加層用例 盲核:C01	
+char	峒	ㄉㄨㄥˋ	secondary	yes	簡編本 重編本 辭典詞條:黎峒 基底用例 疊加層用例 盲核:C01	
+char	并	ㄅㄧㄥ	reject	yes	簡編本 重編本 辭典詞條:并刀 盲核:C01	
+char	幹	ㄏㄢˊ	reject	yes	簡編本 重編本 辭典詞條:井幹 疊加層用例 盲核:C01	
+char	底	ㄉㄜ˙	reject	yes	簡編本 重編本 辭典詞條:兜底 疊加層用例 盲核:C01	
+char	弟	ㄊㄧˋ	reject	yes	簡編本 重編本 辭典詞條:不弟 基底用例 疊加層用例 盲核:C01	
+char	彊	ㄑㄧㄤˇ	reject	yes	簡編本 重編本 盲核:C01	
+char	彷	ㄆㄤˊ	secondary	yes	簡編本 重編本 辭典詞條:彷徉 基底用例 盲核:C01	-7.90389321
+char	從	ㄗㄨㄥ	reject	yes	簡編本 重編本 辭典詞條:合從 疊加層用例 盲核:C01	
+char	徠	ㄌㄞˋ	reject	yes	簡編本 重編本 盲核:C01	
+char	思	ㄙㄞ	reject	yes	簡編本 重編本 辭典詞條:于思 基底用例 疊加層用例 盲核:C01	
+char	悖	ㄅㄛˊ	reject	yes	簡編本 重編本 盲核:C01	
+char	惡	ㄜˇ	secondary	yes	簡編本 重編本 辭典詞條:惡心 基底用例 疊加層用例 盲核:C01	
+char	慊	ㄑㄧㄝˋ	reject	yes	簡編本 重編本 盲核:C01	
+char	抹	ㄇㄛˋ	secondary	yes	簡編本 重編本 辭典詞條:抹不開 基底用例 疊加層用例 盲核:C04	
+char	拂	ㄅㄧˋ	reject	yes	簡編本 重編本 辭典詞條:拂士 疊加層用例 盲核:C04	
+char	捎	ㄕㄠˋ	reject	yes	簡編本 重編本 辭典詞條:捎色 疊加層用例 盲核:C04	
+char	掖	ㄧㄝ	reject	yes	簡編本 重編本 辭典詞條:掖掖蓋蓋 疊加層用例 盲核:C04 複核	
+char	掖	ㄧㄝˋ	secondary	yes	簡編本 重編本 辭典詞條:宮掖 基底用例 疊加層用例 盲核:C04	
+char	摟	ㄌㄡˊ	reject	yes	簡編本 重編本 盲核:C04	
+char	撈	ㄌㄠˊ	reject	yes	簡編本 重編本 辭典詞條:打鳳撈龍 基底用例 盲核:C04 複核	
+char	撣	ㄕㄢˋ	secondary	yes	簡編本 重編本 辭典詞條:撣人 疊加層用例 盲核:C04	
+char	攣	ㄌㄨㄢˊ	secondary	yes	簡編本 辭典詞條:痙攣 盲核:C04	
+char	敦	ㄉㄨㄟˋ	reject	yes	簡編本 重編本 辭典詞條:敦槃 盲核:C04	
+char	斜	ㄧㄝˊ	reject	yes	簡編本 重編本 辭典詞條:斜谷 盲核:C04	
+char	施	ㄧˊ	reject	yes	簡編本 重編本 辭典詞條:施施 疊加層用例 盲核:C04	
+char	施	ㄧˋ	reject	yes	簡編本 重編本 辭典詞條:蔦蘿施喬松 盲核:C04	
+char	會	ㄍㄨㄟˋ	secondary	yes	簡編本 重編本 辭典詞條:會稽 疊加層用例 盲核:C04	-7.90389321
+char	枸	ㄐㄩˇ	secondary	yes	簡編本 重編本 辭典詞條:枸櫞 疊加層用例 盲核:C05	-7.60286321
+char	栖	ㄒㄧ	reject	yes	簡編本 重編本 辭典詞條:栖息 盲核:C05	
+char	棋	ㄐㄧ	reject	yes	簡編本 重編本 盲核:C05	
+char	椹	ㄓㄣ	reject	yes	簡編本 重編本 辭典詞條:椹質 疊加層用例 盲核:C05	
+char	楔	ㄒㄧㄝ	secondary	yes	簡編本 重編本 辭典詞條:楔子 基底用例 疊加層用例 盲核:C05	
+char	榜	ㄅㄥˋ	reject	yes	簡編本 重編本 辭典詞條:榜人 疊加層用例 盲核:C05	
+char	歸	ㄎㄨㄟˋ	reject	yes	簡編本 重編本 盲核:C05	
+char	氬	ㄧㄚˇ	secondary	yes	簡編本 盲核:C05 複核	
+char	泄	ㄧˋ	reject	yes	簡編本 重編本 辭典詞條:泄沓 盲核:C05	
+char	泡	ㄆㄠ	secondary	yes	簡編本 重編本 辭典詞條:泡泡 疊加層用例 盲核:C05	
+char	洒	ㄒㄧˇ	reject	yes	簡編本 重編本 辭典詞條:洒濯 盲核:C05	
+char	洞	ㄊㄨㄥˊ	reject	yes	簡編本 重編本 辭典詞條:洚洞 疊加層用例 盲核:C05 複核	
+char	洩	ㄧˋ	reject	yes	簡編本 重編本 辭典詞條:洩洩 疊加層用例 盲核:C05	
+char	混	ㄎㄨㄣ	reject	yes	簡編本 重編本 辭典詞條:混夷 疊加層用例 盲核:C05	
+char	渦	ㄍㄨㄛ	reject	yes	簡編本 重編本 辭典詞條:渦口 疊加層用例 盲核:C05 複核	
+char	渴	ㄏㄜˊ	reject	yes	簡編本 重編本 辭典詞條:悶悶渴渴 盲核:C05	
+char	湛	ㄔㄣˊ	reject	yes	簡編本 盲核:C05	
+char	溺	ㄋㄧㄠˋ	secondary	yes	簡編本 重編本 辭典詞條:便溺 基底用例 疊加層用例 盲核:C05	
+char	滎	ㄒㄧㄥˊ	secondary	yes	簡編本 重編本 辭典詞條:滎陽縣 疊加層用例 盲核:C05	-7.90389321
+char	漚	ㄡ	reject	yes	簡編本 重編本 辭典詞條:如海一漚 疊加層用例 盲核:C05	
+char	漯	ㄌㄨㄛˋ	reject	yes	簡編本 重編本 辭典詞條:漯河 疊加層用例 盲核:C05 複核	
+char	潦	ㄌㄠˇ	reject	yes	簡編本 重編本 辭典詞條:行潦 疊加層用例 盲核:C06	
+char	潦	ㄌㄠˋ	reject	yes	簡編本 重編本 辭典詞條:停潦 基底用例 疊加層用例 盲核:C06	
+char	澄	ㄉㄥˋ	secondary	yes	簡編本 重編本 辭典詞條:澄清 基底用例 盲核:C06	
+char	澹	ㄊㄢˊ	secondary	yes	簡編本 重編本 辭典詞條:澹臺 疊加層用例 盲核:C06	-7.30183322
+char	瀧	ㄕㄨㄤ	reject	yes	簡編本 重編本 辭典詞條:瀧岡 疊加層用例 盲核:C06	
+char	瀾	ㄌㄢˋ	reject	yes	簡編本 重編本 辭典詞條:瀾汗 疊加層用例 盲核:C06	
+char	炔	ㄑㄩㄝ	secondary	yes	簡編本 重編本 辭典詞條:乙炔 基底用例 疊加層用例 盲核:C06	
+char	炮	ㄅㄠ	reject	yes	簡編本 重編本 辭典詞條:炮羊肚 盲核:C06 複核	
+char	無	ㄇㄛˊ	secondary	yes	簡編本 重編本 辭典詞條:南無 基底用例 疊加層用例 盲核:C06	
+char	煠	ㄓㄚˊ	secondary	yes	簡編本 重編本 辭典詞條:油煠 疊加層用例 盲核:C06	
+char	燉	ㄉㄨㄣ	reject	yes	簡編本 重編本 辭典詞條:燉煌 疊加層用例 盲核:C06	
+char	番	ㄆㄢ	reject	yes	簡編本 重編本 辭典詞條:番禺縣 疊加層用例 盲核:C06 複核	
+char	畬	ㄕㄜ	secondary	yes	簡編本 重編本 辭典詞條:畬族 疊加層用例 盲核:C06	
+char	疋	ㄕㄨ	reject	yes	簡編本 重編本 盲核:C06	
+char	百	ㄅㄛˊ	reject	yes	簡編本 重編本 辭典詞條:一樹百穫 疊加層用例 盲核:C06	
+char	瞑	ㄇㄧㄢˋ	reject	yes	簡編本 重編本 辭典詞條:瞑眩 疊加層用例 盲核:C06	
+char	秤	ㄆㄧㄥˊ	secondary	yes	簡編本 重編本 辭典詞條:天秤 基底用例 盲核:C07	-7.90389321
+char	稟	ㄌㄧㄣˇ	reject	yes	簡編本 重編本 盲核:C07	
+char	粥	ㄓㄨˋ	reject	yes	簡編本 重編本 辭典詞條:粥粥 疊加層用例 盲核:C07	
+char	粥	ㄩˋ	reject	yes	簡編本 重編本 辭典詞條:葷粥 疊加層用例 盲核:C07	
+char	紝	ㄖㄣˋ	reject	yes	簡編本 重編本 盲核:C07	
+char	繁	ㄆㄛˊ	reject	yes	簡編本 重編本 辭典詞條:繁欽 疊加層用例 盲核:C07 複核	
+char	繃	ㄅㄥˋ	reject	yes	簡編本 重編本 辭典詞條:五花繃裂 疊加層用例 盲核:C07	
+char	繳	ㄓㄨㄛˊ	reject	yes	簡編本 重編本 辭典詞條:矰繳 疊加層用例 盲核:C07	
+char	羊	ㄒㄧㄤˊ	reject	yes	簡編本 重編本 辭典詞條:吉羊 基底用例 疊加層用例 盲核:C07	
+char	耵	ㄉㄧㄥˇ	secondary	yes	簡編本 重編本 辭典詞條:耵聹 疊加層用例 盲核:C07	
+char	膀	ㄅㄤˋ	reject	yes	簡編本 重編本 辭典詞條:弔膀子 基底用例 盲核:C08 複核	
+char	膀	ㄆㄤ	reject	yes	簡編本 重編本 辭典詞條:奶膀子 疊加層用例 盲核:C08	
+char	與	ㄩˊ	reject	yes	簡編本 重編本 盲核:C08	
+char	荸	ㄅㄧˊ	secondary	yes	簡編本 重編本 辭典詞條:荸薺 基底用例 疊加層用例 盲核:C08	
+char	莫	ㄇㄨˋ	reject	yes	簡編本 重編本 辭典詞條:莫府 疊加層用例 盲核:C08	
+char	菟	ㄊㄨˊ	reject	yes	簡編本 重編本 辭典詞條:於菟 疊加層用例 盲核:C08	
+char	葷	ㄒㄩㄣ	reject	yes	簡編本 重編本 辭典詞條:葷允 疊加層用例 盲核:C08	
+char	蓋	ㄍㄜˇ	secondary	yes	簡編本 重編本 盲核:C08	-7.90389321
+char	蔓	ㄇㄢˊ	reject	yes	簡編本 重編本 辭典詞條:蔓菁 疊加層用例 盲核:C08 複核	
+char	薺	ㄑㄧˊ	secondary	yes	簡編本 重編本 辭典詞條:荸薺 基底用例 疊加層用例 盲核:C08	
+char	虺	ㄏㄨㄟ	reject	yes	簡編本 重編本 辭典詞條:虺隤 疊加層用例 盲核:C08	
+char	蚋	ㄌㄚˋ	secondary	yes	簡編本 盲核:C08 複核	
+char	蛾	ㄧˇ	reject	yes	簡編本 重編本 辭典詞條:蛾子 盲核:C08	
+char	螞	ㄇㄚˋ	reject	yes	簡編本 重編本 辭典詞條:螞蚱 盲核:C08 複核	
+char	衕	ㄊㄨㄥˊ	reject	yes	簡編本 辭典詞條:衚衕 疊加層用例 盲核:C08	
+char	褶	ㄉㄧㄝˊ	reject	yes	簡編本 重編本 盲核:C09	
+char	褶	ㄒㄩㄝˊ	reject	yes	簡編本 重編本 辭典詞條:大擺褶子 基底用例 盲核:C09	
+char	覃	ㄑㄧㄣˊ	secondary	yes	簡編本 重編本 盲核:C09	-7.60286321
+char	請	ㄐㄧㄥˋ	reject	yes	簡編本 盲核:C09	
+char	謾	ㄇㄢˋ	secondary	yes	簡編本 重編本 辭典詞條:巴謾 基底用例 疊加層用例 盲核:C09	-7.90389321
+char	貉	ㄇㄛˋ	reject	yes	簡編本 重編本 盲核:C09	
+char	趿	ㄊㄚ	reject	yes	簡編本 重編本 辭典詞條:趿拉 基底用例 疊加層用例 盲核:C09 複核	
+char	踦	ㄧˇ	reject	yes	簡編本 重編本 盲核:C09	
+char	轂	ㄍㄨ	reject	yes	簡編本 重編本 辭典詞條:轂轆 基底用例 疊加層用例 盲核:C09	
+char	迆	ㄧˊ	reject	yes	簡編本 重編本 辭典詞條:逶迆 疊加層用例 盲核:C09	
+char	迕	ㄨˇ	reject	yes	簡編本 重編本 辭典詞條:迕目 盲核:C09	
+char	逢	ㄆㄥˊ	reject	yes	簡編本 重編本 辭典詞條:逢逢 疊加層用例 盲核:C09	
+char	遛	ㄌㄧㄡˋ	secondary	yes	簡編本 重編本 辭典詞條:遛活 基底用例 疊加層用例 盲核:C09	-7.90389321
+char	遲	ㄓˋ	reject	yes	簡編本 重編本 辭典詞條:欽遲 疊加層用例 盲核:C09	
+char	邋	ㄌㄚ	secondary	yes	簡編本 辭典詞條:邋遢 盲核:C09	
+char	邋	ㄌㄧㄝˋ	reject	yes	簡編本 重編本 辭典詞條:邋邋 疊加層用例 盲核:C09	
+char	邪	ㄧㄝˊ	reject	yes	簡編本 重編本 辭典詞條:干將莫邪 疊加層用例 盲核:C09	
+char	鋼	ㄍㄤˋ	reject	yes	簡編本 重編本 盲核:C10	
+char	鏃	ㄗㄨˊ	secondary	yes	簡編本 重編本 辭典詞條:飛鏃 疊加層用例 盲核:C10	-7.90389321
+char	鏹	ㄑㄧㄤˇ	reject	yes	簡編本 重編本 辭典詞條:楮鏹 疊加層用例 盲核:C10 複核	
+char	鐙	ㄉㄥˋ	secondary	yes	簡編本 重編本 辭典詞條:執鞭墜鐙 基底用例 疊加層用例 盲核:C10	
+char	鐺	ㄔㄥ	reject	yes	簡編本 重編本 辭典詞條:鐺底焦飯 疊加層用例 盲核:C10	
+char	陶	ㄧㄠˊ	reject	yes	簡編本 重編本 辭典詞條:咎陶 疊加層用例 盲核:C10	
+char	雨	ㄩˋ	reject	yes	簡編本 重編本 辭典詞條:夏雨雨人 疊加層用例 盲核:C10	
+char	青	ㄐㄧㄥ	reject	yes	簡編本 重編本 辭典詞條:郁郁青青 盲核:C10	
+char	革	ㄐㄧˊ	reject	yes	簡編本 重編本 辭典詞條:病革 疊加層用例 盲核:C10	
+char	頓	ㄉㄨˊ	reject	yes	簡編本 重編本 辭典詞條:冒頓 疊加層用例 盲核:C10	
+char	頦	ㄎㄜ	reject	yes	簡編本 重編本 辭典詞條:下巴頦 疊加層用例 盲核:C10	
+char	頸	ㄍㄥˇ	reject	yes	簡編本 重編本 辭典詞條:脖頸子 盲核:C10 複核	
+char	風	ㄈㄥˋ	reject	yes	簡編本 重編本 辭典詞條:春風風人 基底用例 疊加層用例 盲核:C10	
+char	食	ㄧˋ	reject	yes	簡編本 重編本 辭典詞條:酈食其 疊加層用例 盲核:C10	
+char	飩	ㄉㄨㄣˋ	secondary	yes	簡編本 重編本 辭典詞條:餛飩 基底用例 疊加層用例 盲核:C10 複核	
+char	駘	ㄉㄞˋ	secondary	yes	簡編本 重編本 辭典詞條:駘蕩 基底用例 盲核:C10	
+char	骨	ㄍㄨ	reject	yes	簡編本 重編本 辭典詞條:一骨碌 基底用例 疊加層用例 盲核:C10 複核	
+char	骰	ㄊㄡˊ	secondary	yes	簡編本 重編本 辭典詞條:擲骰子 基底用例 疊加層用例 盲核:C10	
+char	魄	ㄊㄨㄛˋ	secondary	yes	簡編本 重編本 辭典詞條:窮途落魄 盲核:C11 複核	
+char	鶻	ㄍㄨˇ	reject	yes	簡編本 重編本 辭典詞條:鶻鳩 疊加層用例 盲核:C11	
+char	齊	ㄐㄧˋ	reject	yes	簡編本 重編本 辭典詞條:汞齊 疊加層用例 盲核:C11	
+char	于	ㄒㄩ	reject	yes	重編本 辭典詞條:于嗟 疊加層用例 盲核:C01	
+char	亮	ㄌㄧㄤˊ	reject	yes	重編本 辭典詞條:亮陰 疊加層用例 盲核:C01	
+char	仔	ㄗ	reject	yes	重編本 辭典詞條:仔肩 疊加層用例 盲核:C01	
+char	仡	ㄑㄧˋ	reject	yes	重編本 辭典詞條:仡佬族 疊加層用例 盲核:C01	
+char	余	ㄒㄩˊ	reject	yes	重編本 辭典詞條:余余 疊加層用例 盲核:C01	
+char	佪	ㄏㄨㄟˊ	reject	yes	重編本 辭典詞條:儃佪 疊加層用例 盲核:C01	
+char	俔	ㄑㄧㄢˋ	reject	yes	重編本 辭典詞條:俔天 疊加層用例 盲核:C01	
+char	俞	ㄕㄨ	reject	yes	重編本 辭典詞條:俞兒 疊加層用例 盲核:C01	
+char	俠	ㄐㄧㄚˊ	reject	yes	重編本 辭典詞條:俠侍 疊加層用例 盲核:C01	
+char	倭	ㄨㄟ	reject	yes	重編本 辭典詞條:倭遲 疊加層用例 盲核:C01	
+char	偪	ㄈㄨˊ	reject	yes	重編本 辭典詞條:偪陽 疊加層用例 盲核:C01	
+char	儃	ㄊㄢˇ	reject	yes	重編本 辭典詞條:儃儃 疊加層用例 盲核:C01	
+char	儃	ㄔㄢˊ	reject	yes	重編本 辭典詞條:儃佪 疊加層用例 盲核:C01	
+char	內	ㄋㄚˋ	reject	yes	重編本 辭典詞條:周內 疊加層用例 盲核:C01	
+char	冘	ㄧㄡˊ	reject	yes	重編本 辭典詞條:冘豫 疊加層用例 盲核:C01	
+char	凸	ㄊㄨ	reject	yes	重編本 辭典詞條:挺胸凸肚 疊加層用例 盲核:C01 複核	
+char	剎	ㄕㄚ	secondary	yes	重編本 辭典詞條:剎車 基底用例 疊加層用例 盲核:C01	
+char	剡	ㄕㄢˋ	reject	yes	重編本 辭典詞條:剡溪 疊加層用例 盲核:C01 複核	
+char	劈	ㄆㄧˇ	reject	yes	重編本 辭典詞條:劈叉 疊加層用例 盲核:C01 複核	
+char	北	ㄅㄛˋ	reject	yes	重編本 辭典詞條:三戰三北 疊加層用例 盲核:C01	
+char	匱	ㄍㄨㄟˋ	reject	yes	重編本 辭典詞條:發匱 基底用例 疊加層用例 盲核:C01 複核	
+char	叉	ㄔㄚˊ	reject	yes	重編本 辭典詞條:叉車 基底用例 盲核:C01	
+char	叟	ㄙㄡ	reject	yes	重編本 辭典詞條:叟兵 疊加層用例 盲核:C01	
+char	吾	ㄩˊ	reject	yes	重編本 辭典詞條:吾吾 疊加層用例 盲核:C01	
+char	呀	ㄒㄧㄚ	reject	yes	重編本 辭典詞條:呀呷 疊加層用例 盲核:C01	
+char	咇	ㄅㄧˋ	reject	yes	重編本 辭典詞條:咇咇 疊加層用例 盲核:C01	
+char	咬	ㄐㄧㄠ	reject	yes	重編本 辭典詞條:咬咬 疊加層用例 盲核:C01	
+char	哮	ㄒㄧㄠˋ	reject	yes	重編本 辭典詞條:咆哮 疊加層用例 盲核:C01 複核	
+char	唼	ㄑㄧㄝˋ	reject	yes	重編本 辭典詞條:唼佞 疊加層用例 盲核:C01	
+char	唼	ㄕㄚˋ	reject	yes	重編本 辭典詞條:唼唼 基底用例 疊加層用例 盲核:C01	
+char	啁	ㄔㄠˊ	reject	yes	重編本 辭典詞條:詼啁 疊加層用例 盲核:C01	
+char	喋	ㄓㄚˊ	reject	yes	重編本 辭典詞條:唼喋 疊加層用例 盲核:C01	
+char	喝	ㄧㄝˋ	reject	yes	重編本 辭典詞條:嘶喝 疊加層用例 盲核:C01	
+char	喬	ㄐㄧㄠ	reject	yes	重編本 辭典詞條:喬志 疊加層用例 盲核:C01	
+char	嗟	ㄐㄧㄝˋ	reject	yes	重編本 辭典詞條:咄嗟 疊加層用例 盲核:C01	
+char	嘑	ㄏㄨˋ	reject	yes	重編本 辭典詞條:嘑爾 疊加層用例 盲核:C01	
+char	嘔	ㄒㄩ	reject	yes	重編本 辭典詞條:嗷嗷嘔嘔 疊加層用例 盲核:C01	
+char	嘽	ㄊㄢ	reject	yes	重編本 辭典詞條:嘽嘽 疊加層用例 盲核:C01	
+char	嘿	ㄇㄛˋ	reject	yes	重編本 辭典詞條:嘿嘿無言 疊加層用例 盲核:C01	
+char	噍	ㄐㄧㄡ	reject	yes	辭典詞條:啁噍 疊加層用例 盲核:C01	
+char	嚼	ㄐㄧㄠˋ	reject	yes	重編本 辭典詞條:倒嚼 基底用例 盲核:C01	
+char	囁	ㄓㄜˊ	reject	yes	重編本 辭典詞條:呫囁 疊加層用例 盲核:C01	
+char	囮	ㄧㄡˊ	reject	yes	重編本 辭典詞條:囮子 疊加層用例 盲核:C01	
+char	圈	ㄑㄩㄢˋ	reject	yes	重編本 辭典詞條:圈子 疊加層用例 盲核:C01	
+char	埏	ㄕㄢ	reject	yes	重編本 辭典詞條:埏埴 疊加層用例 盲核:C01	
+char	埠	ㄈㄨˋ	reject	yes	重編本 辭典詞條:港埠 疊加層用例 盲核:C01 複核	
+char	壞	ㄍㄨㄞˋ	reject	yes	重編本 辭典詞條:猿穴壞山 疊加層用例 盲核:C01	
+char	奓	ㄔˇ	reject	yes	重編本 辭典詞條:心奓體忕 疊加層用例 盲核:C01	
+char	奧	ㄩˋ	reject	yes	重編本 辭典詞條:奧渫 疊加層用例 盲核:C01	
+char	妃	ㄆㄟˋ	reject	yes	重編本 辭典詞條:妃匹 疊加層用例 盲核:C01	
+char	嬈	ㄖㄠˇ	reject	yes	重編本 辭典詞條:嬈惱 疊加層用例 盲核:C01	
+char	嬈	ㄧㄠˇ	reject	yes	重編本 辭典詞條:嬈嬈 疊加層用例 盲核:C01	
+char	孚	ㄈㄨ	reject	yes	重編本 辭典詞條:孚乳 疊加層用例 盲核:C01	
+char	孛	ㄅㄛˊ	reject	yes	重編本 辭典詞條:孛婁 疊加層用例 盲核:C01	
+char	屎	ㄒㄧ	reject	yes	重編本 辭典詞條:殿屎 疊加層用例 盲核:C01	
+char	嶷	ㄋㄧˋ	reject	yes	重編本 辭典詞條:岐嶷 疊加層用例 盲核:C01	
+char	帑	ㄋㄨˊ	reject	yes	重編本 辭典詞條:罪人不帑 疊加層用例 盲核:C01	
+char	幬	ㄉㄠˋ	reject	yes	重編本 辭典詞條:覆幬 疊加層用例 盲核:C01	
+char	庫	ㄕㄜˋ	reject	yes	重編本 辭典詞條:庫狄 疊加層用例 盲核:C01	
+char	庳	ㄅㄟ	reject	yes	重編本 辭典詞條:汙庳 疊加層用例 盲核:C01	
+char	廑	ㄐㄧㄣˇ	reject	yes	重編本 辭典詞條:廑念 疊加層用例 盲核:C01	
+char	弁	ㄆㄢˊ	reject	yes	重編本 辭典詞條:小弁 疊加層用例 盲核:C01	
+char	張	ㄓㄤˋ	reject	yes	重編本 辭典詞條:張脈 疊加層用例 盲核:C01	
+char	弸	ㄆㄥˊ	reject	yes	重編本 辭典詞條:弸中彪外 疊加層用例 盲核:C01	
+char	彴	ㄅㄛˊ	reject	yes	重編本 辭典詞條:彴約 疊加層用例 盲核:C01	
+char	徊	ㄏㄨㄟˊ	reject	yes	重編本 辭典詞條:低徊 疊加層用例 盲核:C01 複核	
+char	微	ㄨㄟ	reject	yes	重編本 辭典詞條:才秀人微 疊加層用例 盲核:C01 複核	
+char	忘	ㄨㄤˊ	reject	yes	重編本 辭典詞條:忘八 疊加層用例 盲核:C01	
+char	怗	ㄓㄢ	reject	yes	重編本 辭典詞條:怗懘 疊加層用例 盲核:C01	
+char	怨	ㄩㄢ	reject	yes	重編本 辭典詞條:怨家 疊加層用例 盲核:C01	
+char	怫	ㄅㄟˋ	reject	yes	重編本 辭典詞條:怫異 疊加層用例 盲核:C01	
+char	悁	ㄐㄩㄢ	reject	yes	重編本 辭典詞條:悁忿 疊加層用例 盲核:C01	
+char	悾	ㄎㄨㄥˇ	reject	yes	重編本 辭典詞條:悾憁 疊加層用例 盲核:C01	
+char	戲	ㄏㄨㄟ	reject	yes	重編本 辭典詞條:戲下 疊加層用例 盲核:C01	
+char	扳	ㄆㄢ	reject	yes	重編本 辭典詞條:扳厚 疊加層用例 盲核:C04	
+char	拈	ㄉㄧㄢ	reject	yes	重編本 辭典詞條:拈折 疊加層用例 盲核:C04	
+char	捻	ㄋㄧㄝ	reject	yes	重編本 辭典詞條:拿捻 疊加層用例 盲核:C04 複核	
+char	掊	ㄆㄡˇ	reject	yes	重編本 辭典詞條:掊擊 疊加層用例 盲核:C04	
+char	掗	ㄧㄚˋ	reject	yes	重編本 辭典詞條:抓抓掗掗 疊加層用例 盲核:C04	
+char	揄	ㄧㄠˊ	reject	yes	重編本 辭典詞條:揄狄 疊加層用例 盲核:C04	
+char	提	ㄉㄧ	reject	yes	重編本 辭典詞條:提溜 基底用例 盲核:C04 複核	
+char	揣	ㄔㄨㄢˇ	reject	yes	辭典詞條:懸揣 疊加層用例 盲核:C04	
+char	揭	ㄑㄧˋ	reject	yes	重編本 辭典詞條:深厲淺揭 疊加層用例 盲核:C04	
+char	搐	ㄔㄡ	reject	yes	重編本 辭典詞條:搐風 疊加層用例 盲核:C04	
+char	搳	ㄏㄨㄚˊ	reject	yes	重編本 辭典詞條:搳拳 疊加層用例 盲核:C04	
+char	摘	ㄊㄧˋ	reject	yes	重編本 辭典詞條:摘伏發隱 疊加層用例 盲核:C04	
+char	摻	ㄕㄢ	reject	yes	重編本 辭典詞條:摻摻 疊加層用例 盲核:C04	
+char	撟	ㄐㄧㄠˋ	reject	yes	重編本 辭典詞條:撟捷 基底用例 盲核:C04	
+char	撮	ㄗㄨㄟˋ	reject	yes	重編本 辭典詞條:會撮 疊加層用例 盲核:C04	
+char	擻	ㄙㄡˋ	reject	yes	重編本 辭典詞條:擻火 疊加層用例 盲核:C04	
+char	擿	ㄊㄧˋ	reject	yes	重編本 辭典詞條:冥行擿埴 疊加層用例 盲核:C04	
+char	斁	ㄉㄨˋ	reject	yes	重編本 辭典詞條:彝倫攸斁 疊加層用例 盲核:C04	
+char	日	ㄇㄧˋ	reject	yes	重編本 辭典詞條:金日磾 疊加層用例 盲核:C04	
+char	昳	ㄧˋ	reject	yes	重編本 辭典詞條:昳麗 疊加層用例 盲核:C04	
+char	晟	ㄕㄥˋ	secondary	yes	重編本 辭典詞條:大晟府 疊加層用例 盲核:C04	-7.90389321
+char	曇	ㄊㄧㄢˊ	reject	yes	辭典詞條:阿毗曇 疊加層用例 盲核:C04	
+char	曳	ㄧㄝˋ	reject	yes	重編本 辭典詞條:拖曳 基底用例 疊加層用例 盲核:C04 複核	
+char	枳	ㄐㄧˇ	reject	yes	重編本 辭典詞條:枳椇 疊加層用例 盲核:C05	
+char	枹	ㄈㄨ	reject	yes	重編本 辭典詞條:枹鼓 疊加層用例 盲核:C05	
+char	柄	ㄅㄧㄥˋ	reject	yes	重編本 辭典詞條:六柄 疊加層用例 盲核:C05 複核	
+char	梧	ㄨˋ	reject	yes	重編本 辭典詞條:魁梧 基底用例 疊加層用例 盲核:C05	
+char	楂	ㄔㄚˊ	reject	yes	重編本 辭典詞條:木楂 疊加層用例 盲核:C05	
+char	楅	ㄈㄨˊ	reject	yes	重編本 辭典詞條:楅衡 疊加層用例 盲核:C05	
+char	楖	ㄐㄧㄝˊ	reject	yes	重編本 辭典詞條:楖人 疊加層用例 盲核:C05	
+char	槍	ㄔㄥ	reject	yes	重編本 辭典詞條:欃槍 疊加層用例 盲核:C05	
+char	槮	ㄙㄢˇ	reject	yes	重編本 辭典詞條:槮爽 疊加層用例 盲核:C05	
+char	樂	ㄌㄠˋ	reject	yes	重編本 辭典詞條:樂亭大鼓 疊加層用例 盲核:C05	
+char	次	ㄗ	reject	yes	重編本 辭典詞條:次且 疊加層用例 盲核:C05	
+char	汩	ㄩˋ	reject	yes	重編本 辭典詞條:汩徂 疊加層用例 盲核:C05	
+char	沏	ㄑㄩ	reject	yes	重編本 辭典詞條:沏油 疊加層用例 盲核:C05	
+char	沙	ㄔㄚ	reject	yes	辭典詞條:沙雞 疊加層用例 盲核:C05	
+char	洒	ㄒㄧㄢˇ	reject	yes	重編本 辭典詞條:洒如 疊加層用例 盲核:C05	
+char	洹	ㄩㄢˊ	reject	yes	辭典詞條:祇洹精舍 疊加層用例 盲核:C05	
+char	浪	ㄌㄤˊ	reject	yes	重編本 辭典詞條:浪浪 基底用例 疊加層用例 盲核:C05 複核	
+char	涎	ㄧㄢˋ	reject	yes	重編本 辭典詞條:涎涎 疊加層用例 盲核:C05	
+char	涒	ㄐㄩㄣ	reject	yes	重編本 辭典詞條:涒鄰 疊加層用例 盲核:C05	
+char	涿	ㄓㄨㄛˊ	secondary	yes	重編本 辭典詞條:涿郡 疊加層用例 盲核:C05	
+char	混	ㄍㄨㄣˇ	reject	yes	重編本 辭典詞條:混混 基底用例 盲核:C05	
+char	渴	ㄐㄧㄝˊ	reject	yes	重編本 辭典詞條:渴澤 疊加層用例 盲核:C05	
+char	漬	ㄗㄜˊ	reject	yes	辭典詞條:羅夏克墨漬測驗 疊加層用例 盲核:C05	
+char	漱	ㄙㄡˋ	reject	yes	重編本 辭典詞條:盥漱 疊加層用例 盲核:C05	
+char	濆	ㄆㄣ	reject	yes	重編本 辭典詞條:濆薄 疊加層用例 盲核:C06	
+char	瀁	ㄧㄤˇ	reject	yes	重編本 辭典詞條:漭瀁 疊加層用例 盲核:C06	
+char	瀰	ㄇㄧˇ	reject	yes	重編本 辭典詞條:瀰瀰 疊加層用例 盲核:C06	
+char	烴	ㄑㄧㄥ	reject	yes	重編本 辭典詞條:烴基 疊加層用例 盲核:C06	
+char	熅	ㄩㄣˋ	reject	yes	重編本 辭典詞條:熅斗 疊加層用例 盲核:C06	
+char	熏	ㄒㄩㄣˋ	reject	yes	重編本 辭典詞條:熏香 疊加層用例 盲核:C06	
+char	熬	ㄠ	reject	yes	重編本 辭典詞條:熬心 基底用例 疊加層用例 盲核:C06	
+char	燎	ㄌㄧㄠˇ	reject	yes	重編本 辭典詞條:燎毛 疊加層用例 盲核:C06	
+char	燠	ㄠˋ	reject	yes	重編本 辭典詞條:寒燠 疊加層用例 盲核:C06	
+char	片	ㄆㄧㄢ	reject	yes	重編本 辭典詞條:布面相片 疊加層用例 盲核:C06	
+char	狌	ㄒㄧㄥ	reject	yes	重編本 辭典詞條:狌狌 疊加層用例 盲核:C06	
+char	猗	ㄜˇ	reject	yes	重編本 辭典詞條:猗儺 疊加層用例 盲核:C06	
+char	猗	ㄧˇ	reject	yes	重編本 辭典詞條:猗頓 疊加層用例 盲核:C06	
+char	猼	ㄆㄠˊ	reject	yes	重編本 辭典詞條:猼且 疊加層用例 盲核:C06	
+char	獲	ㄏㄨㄞˊ	reject	yes	重編本 辭典詞條:獲鹿縣 疊加層用例 盲核:C06	
+char	瓦	ㄨㄚˋ	reject	yes	重編本 辭典詞條:瓦刀 疊加層用例 盲核:C06	
+char	甸	ㄊㄧㄢˊ	reject	yes	重編本 辭典詞條:甸甸 疊加層用例 盲核:C06	
+char	瘈	ㄑㄧˋ	reject	yes	重編本 辭典詞條:瘈瘲 疊加層用例 盲核:C06	
+char	瘌	ㄌㄚ˙	reject	yes	重編本 辭典詞條:疤瘌流星的 疊加層用例 盲核:C06 複核	
+char	瘻	ㄌㄩˊ	reject	yes	重編本 辭典詞條:痀瘻 疊加層用例 盲核:C06	
+char	癉	ㄉㄢ	reject	yes	重編本 辭典詞條:火癉 疊加層用例 盲核:C06	
+char	盟	ㄇㄥˋ	reject	yes	重編本 辭典詞條:盟津 疊加層用例 盲核:C06	
+char	睚	ㄧㄚˊ	secondary	yes	重編本 辭典詞條:睚眥 疊加層用例 盲核:C06	
+char	瞑	ㄇㄧㄢˊ	reject	yes	重編本 辭典詞條:榆瞑豆重 疊加層用例 盲核:C06	
+char	矎	ㄒㄩㄢˋ	reject	yes	重編本 辭典詞條:矎矎 疊加層用例 盲核:C06	
+char	砌	ㄑㄧㄝˋ	reject	yes	重編本 辭典詞條:插科使砌 疊加層用例 盲核:C06	
+char	砟	ㄓㄚˇ	reject	yes	重編本 辭典詞條:煤砟子 基底用例 疊加層用例 盲核:C06	
+char	砢	ㄌㄨㄛˇ	reject	yes	重編本 辭典詞條:砢砢 疊加層用例 盲核:C06	
+char	砫	ㄓㄨˋ	reject	yes	重編本 辭典詞條:石砫縣 疊加層用例 盲核:C07	
+char	硪	ㄜˇ	reject	yes	重編本 辭典詞條:砐硪 疊加層用例 盲核:C07	
+char	禺	ㄡˇ	reject	yes	辭典詞條:木禺 疊加層用例 盲核:C07	
+char	穫	ㄏㄨˋ	reject	yes	重編本 辭典詞條:焦穫 疊加層用例 盲核:C07	
+char	究	ㄐㄧㄡ	reject	yes	重編本 辭典詞條:細究 基底用例 盲核:C07 複核	
+char	窶	ㄌㄡˊ	reject	yes	重編本 辭典詞條:甌窶 疊加層用例 盲核:C07	
+char	簉	ㄗㄠˋ	reject	yes	重編本 辭典詞條:簉室 疊加層用例 盲核:C07	
+char	籠	ㄌㄨㄥˇ	reject	yes	重編本 辭典詞條:兜籠 基底用例 盲核:C07 複核	
+char	糜	ㄇㄟˊ	reject	yes	重編本 辭典詞條:糜子 疊加層用例 盲核:C07 複核	
+char	紇	ㄍㄜ	reject	yes	重編本 辭典詞條:紇剌星 疊加層用例 盲核:C07	
+char	紬	ㄔㄡ	reject	yes	重編本 辭典詞條:紬次 疊加層用例 盲核:C07	
+char	綏	ㄙㄨㄟˊ	reject	yes	重編本 辭典詞條:死綏 疊加層用例 盲核:C07 複核	
+char	綠	ㄌㄨˋ	reject	yes	重編本 辭典詞條:眠琴綠陰 疊加層用例 盲核:C07 複核	
+char	縕	ㄩㄣˋ	reject	yes	重編本 辭典詞條:束縕請火 基底用例 疊加層用例 盲核:C07	
+char	縱	ㄗㄨㄥˇ	reject	yes	重編本 辭典詞條:縱縱 疊加層用例 盲核:C07	
+char	繇	ㄧㄡˊ	reject	yes	重編本 辭典詞條:張僧繇 疊加層用例 盲核:C07	
+char	繒	ㄗㄥˋ	reject	yes	重編本 辭典詞條:繒繃 疊加層用例 盲核:C07	
+char	罫	ㄏㄨㄚˋ	reject	yes	重編本 辭典詞條:方罫 疊加層用例 盲核:C07	
+char	翛	ㄒㄧㄠ	reject	yes	重編本 辭典詞條:翛然 疊加層用例 盲核:C07	
+char	肉	ㄖㄨˋ	reject	yes	重編本 辭典詞條:生死肉骨 基底用例 盲核:C07	
+char	肺	ㄆㄟˋ	reject	yes	重編本 辭典詞條:肺肺 疊加層用例 盲核:C07	
+char	脘	ㄨㄢˇ	secondary	yes	重編本 辭典詞條:胃脘 疊加層用例 盲核:C07	
+char	膴	ㄨˇ	reject	yes	重編本 辭典詞條:膴仕 疊加層用例 盲核:C08	
+char	臾	ㄩㄥˇ	reject	yes	重編本 辭典詞條:縱臾 疊加層用例 盲核:C08	
+char	芍	ㄕㄨㄛˋ	reject	yes	重編本 辭典詞條:采蘭贈芍 基底用例 疊加層用例 盲核:C08	
+char	苑	ㄩˋ	reject	yes	重編本 辭典詞條:苑結 疊加層用例 盲核:C08	
+char	茇	ㄅㄟˋ	reject	yes	重編本 辭典詞條:茇茇 疊加層用例 盲核:C08	
+char	茈	ㄔㄞˊ	reject	yes	重編本 辭典詞條:茈胡 疊加層用例 盲核:C08	
+char	茈	ㄘˊ	reject	yes	重編本 辭典詞條:鳧茈 疊加層用例 盲核:C08	
+char	莨	ㄌㄧㄤˊ	reject	yes	重編本 辭典詞條:莨綢 疊加層用例 盲核:C08	
+char	菀	ㄩˋ	reject	yes	重編本 辭典詞條:菀枯 疊加層用例 盲核:C08	
+char	萆	ㄅㄧˋ	reject	yes	重編本 辭典詞條:山萆薢 疊加層用例 盲核:C08 複核	
+char	蓁	ㄑㄧㄣˊ	reject	yes	重編本 辭典詞條:蓁椒 疊加層用例 盲核:C08	
+char	蔚	ㄩˋ	reject	yes	重編本 辭典詞條:蔚蔚 疊加層用例 盲核:C08 複核	
+char	蕉	ㄑㄧㄠˊ	reject	yes	重編本 辭典詞條:蕉萃 疊加層用例 盲核:C08	
+char	薢	ㄒㄧㄝˋ	reject	yes	重編本 辭典詞條:山萆薢 疊加層用例 盲核:C08 複核	
+char	薴	ㄋㄧㄥˊ	secondary	yes	辭典詞條:薺薴 疊加層用例 盲核:C08	
+char	藋	ㄉㄧㄠˋ	reject	yes	重編本 辭典詞條:蔏藋 疊加層用例 盲核:C08	
+char	蝀	ㄉㄨㄥˋ	reject	yes	重編本 辭典詞條:金鰲玉蝀 疊加層用例 盲核:C08	
+char	蝤	ㄐㄧㄡ	reject	yes	重編本 辭典詞條:蝤蛑 基底用例 疊加層用例 盲核:C08	
+char	蝳	ㄉㄞˋ	reject	yes	重編本 辭典詞條:蝳蝐 疊加層用例 盲核:C08	
+char	蝻	ㄋㄢˊ	reject	yes	重編本 辭典詞條:蝗蝻 疊加層用例 盲核:C08	
+char	螞	ㄇㄚ	reject	yes	重編本 辭典詞條:螞螂 基底用例 盲核:C08	
+char	蟄	ㄓㄜˊ	reject	yes	重編本 辭典詞條:驚蟄 基底用例 盲核:C08 複核	
+char	蠙	ㄆㄧㄣˊ	reject	yes	重編本 辭典詞條:蠙珠 疊加層用例 盲核:C08	
+char	褊	ㄆㄧㄢˊ	reject	yes	重編本 辭典詞條:褊褼 疊加層用例 盲核:C09	
+char	褎	ㄧㄡˋ	reject	yes	重編本 辭典詞條:褎如充耳 疊加層用例 盲核:C09	
+char	襉	ㄐㄧㄢˇ	reject	yes	重編本 辭典詞條:百襉裙 疊加層用例 盲核:C09	
+char	角	ㄌㄨˋ	reject	yes	重編本 辭典詞條:角里 疊加層用例 盲核:C09	
+char	訢	ㄒㄧ	reject	yes	重編本 辭典詞條:訢合 疊加層用例 盲核:C09	
+char	訾	ㄗ	reject	yes	重編本 辭典詞條:不訾 基底用例 疊加層用例 盲核:C09	
+char	詘	ㄑㄩ	reject	yes	重編本 辭典詞條:充詘 疊加層用例 盲核:C09	
+char	請	ㄑㄧㄥ	reject	yes	重編本 辭典詞條:請室 疊加層用例 盲核:C09	
+char	請	ㄑㄧㄥˊ	reject	yes	重編本 辭典詞條:請佃 疊加層用例 盲核:C09	
+char	諒	ㄌㄧㄤˊ	reject	yes	重編本 辭典詞條:諒陰 疊加層用例 盲核:C09	
+char	謈	ㄆㄛˋ	reject	yes	重編本 辭典詞條:謈怨 疊加層用例 盲核:C09	
+char	謣	ㄒㄩ	reject	yes	重編本 辭典詞條:輿謣 疊加層用例 盲核:C09	
+char	譙	ㄑㄧㄠˋ	reject	yes	重編本 辭典詞條:譙呵 疊加層用例 盲核:C09 複核	
+char	趯	ㄊㄧˋ	reject	yes	重編本 辭典詞條:趯趯 疊加層用例 盲核:C09 複核	
+char	趵	ㄅㄛ	reject	yes	重編本 辭典詞條:趵趵 疊加層用例 盲核:C09	
+char	跂	ㄑㄧˋ	reject	yes	重編本 辭典詞條:縣跂 疊加層用例 盲核:C09	
+char	跕	ㄊㄧㄝ	reject	yes	重編本 辭典詞條:跕班 疊加層用例 盲核:C09	
+char	跛	ㄅㄧˋ	reject	yes	重編本 辭典詞條:跛倚 疊加層用例 盲核:C09	
+char	踦	ㄑㄧˊ	reject	yes	重編本 辭典詞條:汪踦 疊加層用例 盲核:C09	
+char	踶	ㄓˋ	reject	yes	重編本 辭典詞條:踶跂 疊加層用例 盲核:C09	
+char	蹡	ㄑㄧㄤˋ	reject	yes	重編本 辭典詞條:踉踉蹡蹡 疊加層用例 盲核:C09	
+char	蹢	ㄓˊ	reject	yes	重編本 辭典詞條:蹢躅 疊加層用例 盲核:C09	
+char	蹲	ㄘㄨㄣˊ	reject	yes	重編本 辭典詞條:鴟蹲 疊加層用例 盲核:C09	
+char	蹻	ㄐㄧㄠˇ	reject	yes	重編本 辭典詞條:跖蹻 基底用例 疊加層用例 盲核:C09	
+char	蹻	ㄐㄩㄝˊ	reject	yes	重編本 辭典詞條:跂蹻 疊加層用例 盲核:C09	
+char	躒	ㄌㄨㄛˋ	reject	yes	重編本 辭典詞條:卓躒 疊加層用例 盲核:C09	
+char	軋	ㄓㄚˊ	reject	yes	重編本 辭典詞條:軋輥 基底用例 盲核:C09 複核	
+char	軸	ㄓㄡˋ	reject	yes	重編本 辭典詞條:大軸子 疊加層用例 盲核:C09 複核	
+char	較	ㄐㄩㄝˊ	reject	yes	重編本 辭典詞條:獵較 疊加層用例 盲核:C09	
+char	迋	ㄍㄨㄤˇ	reject	yes	重編本 辭典詞條:迋迋 疊加層用例 盲核:C09	
+char	迎	ㄧㄥˋ	reject	yes	重編本 辭典詞條:親迎 疊加層用例 盲核:C09	
+char	迮	ㄗㄨㄛˋ	reject	yes	重編本 辭典詞條:排迮 疊加層用例 盲核:C09	
+char	逮	ㄉㄧˋ	reject	yes	重編本 辭典詞條:逮逮 疊加層用例 盲核:C09	
+char	遂	ㄙㄨㄟˊ	reject	yes	重編本 辭典詞條:半身不遂 基底用例 盲核:C09 複核	
+char	適	ㄉㄧˊ	reject	yes	重編本 辭典詞條:嗣適 疊加層用例 盲核:C09	
+char	遮	ㄓㄜˇ	reject	yes	重編本 辭典詞條:遮溜子 疊加層用例 盲核:C09	
+char	遴	ㄌㄧㄣˋ	reject	yes	重編本 辭典詞條:遴嗇 疊加層用例 盲核:C09	
+char	邪	ㄒㄧㄚˊ	reject	yes	重編本 辭典詞條:夭邪 疊加層用例 盲核:C09	
+char	銚	ㄉㄧㄠˋ	reject	yes	重編本 辭典詞條:銚子 疊加層用例 盲核:C10 複核	
+char	鏤	ㄌㄩˇ	reject	yes	辭典詞條:金鏤玉衣 疊加層用例 盲核:C10	
+char	閒	ㄐㄧㄢ	reject	yes	重編本 辭典詞條:白閒 基底用例 疊加層用例 盲核:C10 複核	
+char	閘	ㄐㄧㄚˊ	reject	yes	辭典詞條:邏輯閘 疊加層用例 盲核:C10	
+char	閩	ㄇㄧㄣˊ	reject	yes	重編本 辭典詞條:濂洛關閩 疊加層用例 盲核:C10	
+char	闍	ㄕㄜˊ	secondary	yes	重編本 辭典詞條:安闍那 疊加層用例 盲核:C10	
+char	闞	ㄏㄢˇ	reject	yes	重編本 辭典詞條:哮闞 疊加層用例 盲核:C10	
+char	阤	ㄧˇ	reject	yes	重編本 辭典詞條:阤靡 疊加層用例 盲核:C10	
+char	陰	ㄢ	reject	yes	重編本 辭典詞條:亮陰 疊加層用例 盲核:C10	
+char	隃	ㄧㄠˊ	reject	yes	重編本 辭典詞條:隃望 疊加層用例 盲核:C10	
+char	雅	ㄧㄚ	reject	yes	重編本 辭典詞條:雅片 疊加層用例 盲核:C10	
+char	靜	ㄒㄧㄢˊ	reject	yes	辭典詞條:安靜自在 疊加層用例 盲核:C10	
+char	頌	ㄖㄨㄥˊ	reject	yes	重編本 辭典詞條:頌禮 疊加層用例 盲核:C10	
+char	頗	ㄆㄛ	reject	yes	重編本 辭典詞條:偏頗 疊加層用例 盲核:C10 複核	
+char	顆	ㄎㄜˇ	reject	yes	重編本 辭典詞條:蓬顆 疊加層用例 盲核:C10 複核	
+char	颮	ㄆㄠˊ	reject	yes	重編本 辭典詞條:颮線 疊加層用例 盲核:C10	
+char	餔	ㄅㄨˋ	reject	yes	重編本 辭典詞條:餔子 疊加層用例 盲核:C10	
+char	馘	ㄒㄩˋ	reject	yes	重編本 辭典詞條:槁項黃馘 疊加層用例 盲核:C10	
+char	駃	ㄐㄩㄝˊ	reject	yes	重編本 辭典詞條:駃騠 疊加層用例 盲核:C10	
+char	魏	ㄨㄟˊ	reject	yes	重編本 辭典詞條:魏然 疊加層用例 盲核:C11	
+char	鮭	ㄒㄧㄝˊ	reject	yes	重編本 辭典詞條:鮭菜 疊加層用例 盲核:C11	
+char	鯖	ㄓㄥ	reject	yes	重編本 辭典詞條:五侯鯖 疊加層用例 盲核:C11	
+char	鯶	ㄏㄨㄣˋ	reject	yes	辭典詞條:赤鯶公 疊加層用例 盲核:C11	
+char	鱠	ㄎㄨㄟˋ	reject	yes	辭典詞條:斫鱠 疊加層用例 盲核:C11	
+char	鱣	ㄕㄢˋ	reject	yes	重編本 辭典詞條:鱣堂 疊加層用例 盲核:C11	
+char	鸂	ㄒㄧ	reject	yes	重編本 辭典詞條:鸂鶒 疊加層用例 盲核:C11	
+char	麇	ㄑㄩㄣˊ	reject	yes	重編本 辭典詞條:麇聚 疊加層用例 盲核:C11 複核	
+char	麕	ㄐㄩㄣ	reject	yes	辭典詞條:野有死麕 疊加層用例 盲核:C11	
+char	黑	ㄏㄜˋ	reject	yes	重編本 辭典詞條:張黑女墓誌銘 疊加層用例 盲核:C11	
+char	齙	ㄅㄠ	reject	yes	重編本 辭典詞條:齙牙 疊加層用例 盲核:C11 複核	
+char	不	ㄈㄡˇ	reject	yes	簡編本 重編本 辭典詞條:進可替不 閘門:G7 盲核:C01	
+char	他	ㄊㄨㄛ	reject	yes	重編本 辭典詞條:之死靡他 疊加層用例 閘門:G7 盲核:C01	
+char	伯	ㄅㄞˇ	reject	yes	重編本 辭典詞條:伯子 疊加層用例 閘門:G7 盲核:C01 複核	
+char	佔	ㄓㄢ	reject	yes	重編本 辭典詞條:佔畢 疊加層用例 閘門:G6 盲核:C01	
+char	佻	ㄊㄧㄠ	reject	yes	重編本 辭典詞條:佻㒓 基底用例 疊加層用例 閘門:G7 盲核:C01 複核	
+char	個	ㄍㄜˇ	reject	yes	簡編本 重編本 基底用例 閘門:G7 盲核:C01	
+char	倘	ㄔㄤˊ	held	yes	簡編本 重編本 辭典詞條:倘佯 基底用例 閘門:G7 盲核:C01	
+char	剗	ㄔㄢˋ	reject	yes	重編本 辭典詞條:一剗 疊加層用例 閘門:G7 盲核:C01	
+char	勺	ㄓㄨㄛˊ	reject	yes	簡編本 重編本 辭典詞條:舞勺 疊加層用例 閘門:G7 盲核:C01	
+char	反	ㄈㄢ	reject	yes	重編本 辭典詞條:平反 基底用例 疊加層用例 閘門:G7 盲核:C01	
+char	合	ㄍㄜˇ	reject	yes	簡編本 重編本 辭典詞條:公合 疊加層用例 閘門:G7 盲核:C01	
+char	和	ㄏㄨˊ	held	yes	簡編本 重編本 辭典詞條:和牌 疊加層用例 閘門:G7 盲核:C01	
+char	唶	ㄗㄜˋ	reject	yes	重編本 辭典詞條:嚄唶 疊加層用例 閘門:G7 盲核:C01	
+char	喔	ㄨㄛˋ	reject	yes	簡編本 重編本 辭典詞條:咿喔 基底用例 疊加層用例 閘門:G7 盲核:C01	
+char	嗒	ㄉㄚ	reject	yes	重編本 辭典詞條:啪嗒 疊加層用例 閘門:G7 盲核:C01 複核	
+char	嘎	ㄍㄚˊ	reject	yes	重編本 辭典詞條:嘎調 疊加層用例 閘門:G7 盲核:C01 複核	
+char	嘬	ㄗㄨㄛ	reject	yes	簡編本 重編本 閘門:G7 盲核:C01	
+char	噫	ㄧˋ	reject	yes	簡編本 重編本 閘門:G7 盲核:C01	
+char	坶	ㄇㄨˇ	held	yes	簡編本 重編本 辭典詞條:阿坶坪 疊加層用例 閘門:G7 盲核:C01 複核	
+char	大	ㄊㄞˋ	reject	yes	重編本 辭典詞條:大學 基底用例 疊加層用例 閘門:G7 盲核:C01	
+char	嫇	ㄇㄥˊ	reject	yes	重編本 辭典詞條:瑩嫇 疊加層用例 閘門:G7 盲核:C01	
+char	嬛	ㄑㄩㄥˊ	reject	yes	重編本 辭典詞條:嬛嬛 疊加層用例 閘門:G7 盲核:C01	
+char	它	ㄊㄨㄛ	reject	yes	重編本 辭典詞條:之死靡它 疊加層用例 閘門:G7 盲核:C01	
+char	它	ㄊㄨㄛˊ	reject	yes	重編本 辭典詞條:磨它子 疊加層用例 閘門:G7 盲核:C01	
+char	寧	ㄋㄧㄥˋ	reject	yes	簡編本 重編本 閘門:G7 盲核:C01 複核	
+char	尨	ㄇㄥˊ	reject	yes	重編本 辭典詞條:尨茸 疊加層用例 閘門:G7 盲核:C01	
+char	尺	ㄔㄜˇ	held	yes	簡編本 重編本 辭典詞條:工尺 疊加層用例 閘門:G7 盲核:C01	
+char	差	ㄘㄨㄛ	reject	yes	簡編本 重編本 辭典詞條:扳差頭 疊加層用例 閘門:G7 盲核:C01	
+char	幪	ㄇㄥˇ	reject	yes	重編本 辭典詞條:幪幪 疊加層用例 閘門:G7 盲核:C01	
+char	平	ㄆㄧㄢˊ	reject	yes	重編本 辭典詞條:平章 疊加層用例 閘門:G7 盲核:C01	
+char	徼	ㄐㄧㄠ	reject	yes	簡編本 重編本 辭典詞條:徼亂 閘門:G7 盲核:C01	
+char	恣	ㄘ	reject	yes	重編本 辭典詞條:恣睢 基底用例 疊加層用例 閘門:G7 盲核:C01	
+char	惝	ㄔㄤˇ	reject	yes	重編本 辭典詞條:惝怳 疊加層用例 閘門:G7 盲核:C01 複核	
+char	扎	ㄓㄚˇ	reject	yes	重編本 辭典詞條:扎住 疊加層用例 閘門:G7 盲核:C01	
+char	扠	ㄓㄚˇ	reject	yes	重編本 辭典詞條:一扠 疊加層用例 閘門:G7 盲核:C01	
+char	折	ㄕㄜˊ	held	yes	簡編本 重編本 辭典詞條:折本 基底用例 閘門:G7 盲核:C04	
+char	招	ㄕㄠˊ	reject	yes	重編本 辭典詞條:角招 疊加層用例 閘門:G7 盲核:C04	
+char	揖	ㄐㄧˊ	reject	yes	重編本 辭典詞條:揖揖 疊加層用例 閘門:G7 盲核:C04	
+char	撕	ㄒㄧ	reject	yes	簡編本 重編本 辭典詞條:提撕 疊加層用例 閘門:G7 盲核:C04	
+char	擰	ㄋㄧㄥˋ	reject	yes	簡編本 重編本 辭典詞條:擰性 疊加層用例 閘門:G7 盲核:C04 複核	
+char	數	ㄘㄨˋ	reject	yes	簡編本 重編本 辭典詞條:數罟 疊加層用例 閘門:G7 盲核:C04	
+char	杈	ㄔㄚˋ	reject	yes	重編本 辭典詞條:杈子 基底用例 疊加層用例 閘門:G7 盲核:C04 複核	
+char	柴	ㄓㄞˋ	reject	yes	簡編本 重編本 辭典詞條:鹿柴 閘門:G7 盲核:C05	
+char	殺	ㄕㄚˋ	reject	yes	重編本 辭典詞條:沒合殺 疊加層用例 閘門:G7 盲核:C05	
+char	氓	ㄇㄥˊ	reject	yes	簡編本 重編本 辭典詞條:愚氓 疊加層用例 閘門:G7 盲核:C05	
+char	汙	ㄨㄚ	reject	yes	重編本 辭典詞條:汙尊 疊加層用例 閘門:G6 盲核:C05	
+char	濊	ㄏㄨㄛˋ	reject	yes	重編本 辭典詞條:濊濊 疊加層用例 閘門:G7 盲核:C06	
+char	濊	ㄨㄟˋ	reject	yes	重編本 辭典詞條:汪濊 疊加層用例 閘門:G7 盲核:C06	
+char	燥	ㄙㄠˋ	reject	yes	簡編本 重編本 辭典詞條:燥子 疊加層用例 閘門:G7 盲核:C06 複核	
+char	硼	ㄆㄥ	reject	yes	重編本 辭典詞條:硼砰 疊加層用例 閘門:G7 盲核:C07	
+char	秘	ㄅㄧˋ	held	yes	簡編本 重編本 基底用例 閘門:G6 盲核:C07	
+char	繆	ㄇㄨˋ	reject	yes	簡編本 重編本 閘門:G7 盲核:C07	
+char	翮	ㄍㄜˊ	reject	yes	簡編本 重編本 閘門:G7 盲核:C07	
+char	色	ㄕㄞˇ	reject	yes	簡編本 重編本 辭典詞條:上色 基底用例 疊加層用例 閘門:G7 盲核:C08 複核	
+char	荑	ㄧˊ	reject	yes	簡編本 重編本 辭典詞條:丹荑 閘門:G7 盲核:C08	
+char	菴	ㄢ	reject	yes	重編本 辭典詞條:花菴詞選 疊加層用例 閘門:G7 盲核:C08 複核	
+char	蔞	ㄌㄩˇ	reject	yes	辭典詞條:蓽露藍蔞 疊加層用例 閘門:G7 盲核:C08	
+char	跑	ㄆㄠˊ	reject	yes	簡編本 重編本 辭典詞條:跑街 疊加層用例 閘門:G7 盲核:C09 複核	
+char	過	ㄍㄨㄛ	reject	yes	簡編本 重編本 閘門:G7 盲核:C09 複核	
+char	達	ㄊㄚˋ	reject	yes	重編本 辭典詞條:佻達 基底用例 閘門:G7 盲核:C09	
+char	那	ㄋㄨㄛˊ	reject	yes	重編本 辭典詞條:婆那娑 疊加層用例 閘門:G7 盲核:C09	
+char	酢	ㄘㄨˋ	held	yes	簡編本 重編本 辭典詞條:梅酢 疊加層用例 閘門:G7 盲核:C09	
+char	閬	ㄌㄤˊ	reject	yes	重編本 辭典詞條:閬中縣 疊加層用例 閘門:G7 盲核:C10	
+char	閼	ㄧㄢ	reject	yes	簡編本 重編本 辭典詞條:閼氏 疊加層用例 閘門:G7 盲核:C10	
+char	閼	ㄩˋ	reject	yes	重編本 辭典詞條:閼與 疊加層用例 閘門:G7 盲核:C10	
+char	顫	ㄔㄢˋ	reject	yes	重編本 辭典詞條:亂顫 基底用例 疊加層用例 閘門:G7 盲核:C10 複核	
+char	鳥	ㄉㄧㄠˇ	reject	yes	重編本 辭典詞條:了鳥 疊加層用例 閘門:G7 盲核:C11	
+char	麼	ㄇㄚ˙	reject	yes	重編本 辭典詞條:好麼 疊加層用例 閘門:G7 盲核:C11 複核	

@@ -96,6 +96,8 @@ class Index:
 
     def __init__(self, lex):
         self.lex = lex
+        # 注音預測列不列的（讀音, 詞）（ime.Lexicon.pred_excl）：索引照樣收，predict3.reference 在去重前跳過。
+        self.excl = getattr(lex, "pred_excl", set())
         memo, ents, self.skipped = {}, [], 0
         for syls, entries in lex.by_reading.items():
             ps = []
