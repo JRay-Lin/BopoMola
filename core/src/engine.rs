@@ -2053,6 +2053,16 @@ pub struct Engine {
     recur_gen: u64,
 }
 
+/// docs/spec/privacy.md §5.2: a model shared with other engines (`ShanjieShared`) outlives this one: the prediction row's kept prefix goes now, and a
+/// row job still out does not score.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(m) = &self.tinylm {
+            m.forget_pred_prefix();
+        }
+    }
+}
+
 /// One word of a pattern-decoded path, keeping the exact toned Bopomofo lexicon reading that won during decoding.
 /// Holds input text: no `Debug`.
 #[derive(Clone)]
@@ -13687,6 +13697,11 @@ mod map_reads_tests {
         fill(&tl);
         e.clear_left();
         assert_eq!(tl.pred_kept_len(), 0, "a cleared left text forgets the cache");
+        fill(&tl);
+        let planned = tl.pred_epoch();
+        drop(e);
+        assert_eq!(tl.pred_kept_len(), 0, "a dropped engine leaves nothing in a model it shared");
+        assert_ne!(tl.pred_epoch(), planned, "and its row jobs still out do not score");
     }
 
     #[test]

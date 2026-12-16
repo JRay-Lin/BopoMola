@@ -2251,8 +2251,25 @@ impl PredCache {
         self.len = 0;
         let n = self.toks.len;
         if n > 0 {
-            self.toks.ensure_len(n).fill(0.0);
+            let toks = self.toks.ensure_len(n);
+            toks.fill(0.0);
+            // The zeros are written even when the buffer is freed right after (`Drop`).
+            std::hint::black_box(toks);
         }
+    }
+}
+
+/// docs/spec/privacy.md §5.2: every way the cache goes (`trim_memory`, `drop_on_return`, the model's release, an unwinding panic) zeroes its tokens
+/// before the memory is given back.
+impl Drop for PredCache {
+    fn drop(&mut self) {
+        self.forget();
+        #[cfg(test)]
+        prefix_kv_counter::PRED_DROPPED.with(|c| {
+            let n = self.toks.len;
+            let left = if n > 0 { self.toks.ensure_len(n).iter().filter(|t| t.to_bits() != 0).count() } else { 0 };
+            c.set(Some((n, left)));
+        });
     }
 }
 
@@ -2273,22 +2290,30 @@ fn sync_pred(g: &mut Option<Scratch>, now: u64) {
 
 /// docs/spec/privacy.md §5.2: forget the row's cache now if the slot is free (a poisoned one too); when it is in use, its loan does it on return.
 /// Whatever the cache's epoch: another clear may move the epoch on while this one holds the lock, and is then turned away.
+/// A `trim_memory` that finds the slot held here arms `drop_on_return`; checked once unlocked, so it is not lost.
 fn forget_pred_in(slot: &ScratchSlot, epoch: &std::sync::atomic::AtomicU64) {
-    let forget = |g: &mut Option<Scratch>| {
-        if let Some(c) = g.as_mut().and_then(|s| s.pred.as_mut()) {
-            c.forget();
-            c.epoch = epoch.load(std::sync::atomic::Ordering::SeqCst);
-        }
-    };
-    match slot.cell.try_lock() {
-        Ok(mut g) => forget(&mut g),
+    forget_pred_in_with_hook(slot, epoch, || {});
+}
+
+/// `forget_pred_in`, calling `held` while it holds the slot (a test trims there).
+fn forget_pred_in_with_hook(slot: &ScratchSlot, epoch: &std::sync::atomic::AtomicU64, held: impl FnOnce()) {
+    let mut g = match slot.cell.try_lock() {
+        Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => {
-            let mut g = p.into_inner();
-            forget(&mut g);
-            drop(g);
+            let g = p.into_inner();
             slot.cell.clear_poison();
+            g
         }
-        Err(std::sync::TryLockError::WouldBlock) => {}
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(c) = g.as_mut().and_then(|s| s.pred.as_mut()) {
+        c.forget();
+        c.epoch = epoch.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    held();
+    drop(g);
+    if slot.drop_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        slot.drop_or_arm();
     }
 }
 
@@ -3039,6 +3064,11 @@ impl TinyLm {
     fn ll_pred_at_with_hook(
         &self, cands: &[&str], key: &str, epoch: u64, locked: impl FnOnce(),
     ) -> Option<Result<Vec<f64>, TinyLmError>> {
+        // Before anything else, so a stale call is `None` whatever its candidates are.
+        let stale = || self.pred_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch;
+        if stale() {
+            return None;
+        }
         let k = if key == SENTINEL && self.left_len.is_none() { "" } else { key };
         let mut seqs = Vec::with_capacity(cands.len());
         for c in cands {
@@ -3049,10 +3079,6 @@ impl TinyLm {
         }
         if seqs.iter().all(|(q, st)| q.len() <= *st) {
             return Some(Ok(vec![0.0; seqs.len()]));
-        }
-        let stale = || self.pred_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch;
-        if stale() {
-            return None;
         }
         let mut g = match self.pred_scratch.try_lock() {
             Ok(g) => g,
@@ -3080,7 +3106,20 @@ impl TinyLm {
             c.forget();
             c.epoch = epoch;
         }
-        Some(self.shared_prefix_ll(Backend::DEFAULT, &seqs, loan.as_mut(), true, || {}))
+        // A row's start offers at most `PREDICT_MAX` words: one chunk. A direct caller's larger set goes in chunks of that size, so the logits of one
+        // call stay bounded.
+        let mut out = Vec::with_capacity(seqs.len());
+        for part in seqs.chunks(crate::engine::PREDICT_MAX) {
+            if part.iter().all(|(q, st)| q.len() <= *st) {
+                out.resize(out.len() + part.len(), 0.0);
+                continue;
+            }
+            match self.shared_prefix_ll(Backend::DEFAULT, part, loan.as_mut(), true, || {}) {
+                Ok(ll) => out.extend(ll),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(out))
     }
 
     /// docs/spec/privacy.md §5.2: the current epoch of the row's cache (a row job is planned in it).
@@ -4135,6 +4174,8 @@ mod prefix_kv_counter {
     std::thread_local! {
         /// The prefix rows the row's last `pass1_cached` computed (the rest came from the kept prefix).
         pub(super) static PRED_NEW_ROWS: Cell<usize> = const { Cell::new(usize::MAX) };
+        /// The last released `PredCache`: its written token slots, and how many were not zero by then.
+        pub(super) static PRED_DROPPED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     }
 }
 
@@ -8415,6 +8456,106 @@ mod tests {
         let c = g.as_mut().and_then(|s| s.pred.as_mut()).expect("the row's cache");
         let n = c.toks.len;
         c.toks.ensure_len(n).iter().map(|t| t.to_bits()).collect()
+    }
+
+    /// docs/spec/privacy.md §5.2: every way the row's cache is released zeroes its tokens first, and a `trim_memory` that meets a clear holding the
+    /// scratch (a poisoned one too) still reclaims it, while a clear alone keeps the scratch.
+    #[test]
+    fn releasing_the_rows_cache_zeroes_its_tokens_and_a_clear_does_not_lose_a_trim() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let m = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        #[cfg(target_vendor = "apple")]
+        if m.d < APPLE_PREFIX_KV_MIN_D {
+            return;
+        }
+        let key = m.key_for_pred("今天下午我們一起去公園", 2);
+        let fill = || {
+            m.ll_pred(&["天氣", "我們"], &key).unwrap().unwrap();
+            assert!(kept_token_bits(&m).iter().any(|&t| t != 0), "premise: the cache holds tokens");
+            prefix_kv_counter::PRED_DROPPED.with(|c| c.set(None));
+        };
+        let zeroed = |how: &str| {
+            let (slots, left) = prefix_kv_counter::PRED_DROPPED.with(|c| c.take()).unwrap_or_else(|| panic!("{how}: the cache is released"));
+            assert!(slots > 0 && left == 0, "{how}: {left} of {slots} token slots not zeroed");
+            assert!(!m.has_pred_scratch(), "{how}: the scratch is reclaimed");
+        };
+        fill();
+        m.trim_memory();
+        zeroed("an idle trim");
+
+        fill();
+        {
+            let g = m.pred_scratch.lock().unwrap();
+            let _loan = ScratchLoan::Locked { slot: &m.pred_scratch, guard: Some(g), pred_epoch: Some(&m.pred_epoch) };
+            m.forget_pred_prefix();
+            m.trim_memory();
+        }
+        zeroed("a clear and a trim while on loan");
+
+        fill();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let g = m.pred_scratch.lock().unwrap();
+            let _loan = ScratchLoan::Locked { slot: &m.pred_scratch, guard: Some(g), pred_epoch: Some(&m.pred_epoch) };
+            m.trim_memory();
+            panic!("unwind with the scratch on loan");
+        }));
+        zeroed("a trim while on loan, then a panic");
+
+        fill();
+        forget_pred_in_with_hook(&m.pred_scratch, &m.pred_epoch, || {});
+        assert!(m.has_pred_scratch(), "a clear alone keeps the scratch");
+        for poison in [false, true] {
+            fill();
+            if poison {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _g = m.pred_scratch.lock().unwrap();
+                    panic!("poison the row's scratch");
+                }));
+                assert!(m.pred_scratch.is_poisoned(), "premise: poisoned");
+            }
+            forget_pred_in_with_hook(&m.pred_scratch, &m.pred_epoch, || m.trim_memory());
+            zeroed("a trim that met a clear");
+            assert!(!m.pred_scratch.drop_on_return.load(std::sync::atomic::Ordering::SeqCst), "the trim is done, not left armed");
+        }
+    }
+
+    /// `ll_pred_at`: a stale call is `None` whatever its candidates are (empty or too long ones too), and a set larger than `PREDICT_MAX` is scored in
+    /// chunks: each candidate's LL in its order, with the working memory of one chunk.
+    #[test]
+    fn ll_pred_at_checks_the_epoch_first_and_scores_a_large_set_in_chunks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let m = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let key = m.key_for_pred("今天下午我們一起去公園", 2);
+        let long = "我".repeat(m.ctx);
+        let planned = m.pred_epoch();
+        m.forget_pred_prefix();
+        for c in ["", long.as_str(), "天氣"] {
+            assert!(m.ll_pred_at(&[c], &key, planned).is_none(), "stale, {} characters", c.chars().count());
+        }
+        assert_eq!(m.ll_pred(&[""], &key).unwrap().unwrap(), [0.0]);
+        assert!(matches!(m.ll_pred(&[long.as_str()], &key), Some(Err(TinyLmError::TooLong))));
+
+        #[cfg(target_vendor = "apple")]
+        if m.d < APPLE_PREFIX_KV_MIN_D {
+            return;
+        }
+        let max = crate::engine::PREDICT_MAX;
+        let (a, b): (Vec<char>, Vec<char>) = ("天我公晚你大".chars().collect(), "氣們園餐好家".chars().collect());
+        let mut cands: Vec<String> = a.iter().flat_map(|x| b.iter().map(move |y| format!("{x}{y}"))).collect();
+        cands[max..2 * max].fill(String::new()); // a chunk of empty candidates only
+        let cands: Vec<&str> = cands.iter().map(String::as_str).collect();
+        assert!(cands.len() > 3 * max, "premise");
+        let big = || m.pred_scratch.lock().unwrap().as_ref().unwrap().big.len;
+        m.trim_memory();
+        m.ll_pred(&cands[..max], &key).unwrap().unwrap();
+        let one = big();
+        m.trim_memory();
+        let all = m.ll_pred(&cands, &key).unwrap().unwrap();
+        assert_eq!(big(), one, "the working memory of one chunk");
+        assert_eq!(all.len(), cands.len());
+        for (c, ll) in cands.iter().zip(&all) {
+            assert_eq!(bits(&m.ll_pred(&[*c], &key).unwrap().unwrap()), bits(&[*ll]), "{c}");
+        }
     }
 
     /// docs/spec/privacy.md §5.2 and semantic-rerank.md §2.4: `forget_pred_prefix` forgets the row's cache and zeroes every token slot (the tail a
