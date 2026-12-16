@@ -2821,6 +2821,8 @@ pub struct CappedCore {
     curated_bits: Vec<u64>,
     /// Curated words with no core word index (`colloq_ranges` only). Excluded from `cap_bits_sha256`.
     curated_extra: HashSet<String>,
+    /// The readings the zhuyin prediction list leaves out (`PredExcl`), shared with every `predict::Index` built over this core.
+    pred_excl: Arc<PredExcl>,
     built_for: (u64, usize, usize),
 }
 
@@ -3076,12 +3078,14 @@ pub struct CapMask {
     pub(crate) extra: HashSet<String>,
     pub(crate) curated_bits: Vec<u64>,
     pub(crate) curated_extra: HashSet<String>,
+    /// The `(wix, reading)` pairs of the `REFILL_TAG` rows, in file order (`PredExcl::new` sorts them).
+    pub(crate) pred_excl: Vec<(u32, u32)>,
 }
 
 impl CapMask {
     pub(crate) fn new(lex: &Lexicon) -> CapMask {
         let n = lex.core_word_count().div_ceil(64);
-        CapMask { bits: vec![0; n], extra: HashSet::new(), curated_bits: vec![0; n], curated_extra: HashSet::new() }
+        CapMask { bits: vec![0; n], extra: HashSet::new(), curated_bits: vec![0; n], curated_extra: HashSet::new(), pred_excl: Vec::new() }
     }
 
     /// One row of an overlay file (line end removed): the word of its second column is an overlay word. `colloq` holds the words of the colloquial rows,
@@ -3098,14 +3102,23 @@ impl CapMask {
             return;
         }
         let mut cols = line.split('\t');
-        let Some(w) = cols.nth(1) else { return };
-        let curated = curated_all || cols.nth(1) == Some("slang");
-        match lex.find_wix(w) {
-            Some(i) => self.bits[i as usize >> 6] |= 1 << (i & 63),
-            None if colloq.contains(w) => {
-                self.extra.insert(w.to_string());
+        let rd = cols.next().unwrap_or("");
+        let Some(w) = cols.next() else { return };
+        let tag = cols.nth(1);
+        let curated = curated_all || tag == Some("slang");
+        if tag == Some(REFILL_TAG) {
+            self.pred_excl.extend(pred_excl_pair(lex, rd, w));
+        }
+        // A refill row (`is_refill`) sets no overlay bit (and clears none another row set); the anti-split mask below is decided as for any row,
+        // the same as `feed_curated_line_view` on the mapped path.
+        if !is_refill(tag) {
+            match lex.find_wix(w) {
+                Some(i) => self.bits[i as usize >> 6] |= 1 << (i & 63),
+                None if colloq.contains(w) => {
+                    self.extra.insert(w.to_string());
+                }
+                None => {}
             }
-            None => {}
         }
         if curated {
             match lex.core_word_index(w).ok().map(|i| i as u32) {
@@ -3125,8 +3138,14 @@ impl CapMask {
             return;
         }
         let mut cols = line.split('\t');
-        let Some(w) = cols.nth(1) else { return };
-        if !curated_all && cols.nth(1) != Some("slang") {
+        let rd = cols.next().unwrap_or("");
+        let Some(w) = cols.next() else { return };
+        let tag = cols.nth(1);
+        // The prediction exclusions are this scan's too (the mapped path reads no other copy of the files), so before the early return.
+        if tag == Some(REFILL_TAG) {
+            self.pred_excl.extend(pred_excl_pair(lex, rd, w));
+        }
+        if !curated_all && tag != Some("slang") {
             return;
         }
         match lex.core_word_index(w).ok().map(|i| i as u32) {
@@ -3181,6 +3200,82 @@ fn bit(bits: &[u64], p: usize) -> bool {
 
 fn col(text: &str, k: usize) -> impl Iterator<Item = &str> {
     text.lines().filter_map(move |l| l.split('\t').nth(k))
+}
+
+/// Column 4 of an overlay or names row that adds a reading to a word the lexicon already holds (`data/lexicon/reading-refill.tsv`,
+/// docs/spec/lexicon-and-packs.md §1.4, §2.15): the row does not make its word an overlay word, so the word's other readings keep their
+/// scores and the row itself is not capped either.
+/// A `REFILL_TAG` row adds a secondary reading: the decoder and the homophone window list it, the zhuyin prediction list does not (`PredExcl`).
+pub const REFILL_TAG: &str = "refill";
+
+/// Column 4 of a refill row whose reading the zhuyin prediction list keeps (a word's primary reading, a multi-character twin, the reading of a
+/// character the lexicon did not hold): capped like a `REFILL_TAG` row, predicted like any other row.
+pub const REFILL_PRED_TAG: &str = "refill-pred";
+
+/// Whether column 4 is one of the two refill tags (neither makes its word an overlay word).
+pub(crate) fn is_refill(tag: Option<&str>) -> bool {
+    matches!(tag, Some(REFILL_TAG | REFILL_PRED_TAG))
+}
+
+/// The overlay words of an overlay text: column 2 of every row except the refill rows (`feed_line_view` skips them the same way).
+fn capping_words(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !is_refill(l.split('\t').nth(3))).filter_map(|l| l.split('\t').nth(1))
+}
+
+/// The `(wix, reading)` of a `REFILL_TAG` row's word and its `-`-joined reading in `lex` (a core view): `None` when the lexicon has not got
+/// that entry (then nothing is predicted from it anyway).
+fn pred_excl_pair(lex: &crate::LexStartupView<'_>, rd: &str, w: &str) -> Option<(u32, u32)> {
+    let ids: Option<Vec<u32>> = rd.split('-').map(|s| lex.lex().syl_id(s)).collect();
+    Some((lex.find_wix(w)?, lex.find(&ids?)? as u32))
+}
+
+/// The readings the zhuyin prediction list leaves out (docs/spec/prediction.md §2.6): the `(wix, reading)` of every `REFILL_TAG` row of the
+/// always-on overlay and the names layer, `reading` the lexicon's reading index. Kept in memory beside the capped core, out of
+/// `predidx-core.sjpi` and `cap_bits_sha256`; the index keeps every entry, `predict::tiered` skips these before it dedupes by word.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct PredExcl {
+    /// One bit per word index that has at least one pair: the scan tests it before it looks the reading up.
+    wix_bits: Vec<u64>,
+    pairs: Vec<(u32, u32)>,
+}
+
+impl PredExcl {
+    pub(crate) fn new(mut pairs: Vec<(u32, u32)>) -> PredExcl {
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut wix_bits = vec![0u64; pairs.last().map_or(0, |p| p.0 as usize / 64 + 1)];
+        for &(w, _) in &pairs {
+            wix_bits[w as usize / 64] |= 1 << (w % 64);
+        }
+        PredExcl { wix_bits, pairs }
+    }
+
+    fn from_text(lex: &crate::LexStartupView<'_>, text: &str) -> PredExcl {
+        PredExcl::new(
+            text.lines()
+                .filter_map(|l| {
+                    let c: Vec<&str> = l.splitn(5, '\t').collect();
+                    (c.len() >= 4 && c[3] == REFILL_TAG).then(|| pred_excl_pair(lex, c[0], c[1])).flatten()
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether word `wix` has a left-out reading (one bit test).
+    #[inline]
+    pub(crate) fn has_word(&self, wix: u32) -> bool {
+        self.wix_bits.get(wix as usize / 64).is_some_and(|&b| b >> (wix % 64) & 1 == 1)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, wix: u32, reading: u32) -> bool {
+        self.has_word(wix) && self.pairs.binary_search(&(wix, reading)).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pairs.len()
+    }
 }
 
 /// The words of the rows tagged `PACK_OOV_TAG`.
@@ -3332,12 +3427,18 @@ impl CappedCore {
     /// (the lexicon's core view) and bound to `lm`, with `deltas`/`found` already resolved before unmapping `TempMapped`.
     pub(crate) fn from_mapped_resolved(base: &Lexicon, ents: CappedEnts, overlay_bits: Vec<u64>, deltas: Vec<(usize, f64)>, found: Vec<bool>, lm: &Lm) -> CappedCore {
         assert!(!base.has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
-        CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits, pack_bits: Vec::new(), packs: Vec::new(), unseen_ceil: None, ceil_bits: Vec::new(), curated_bits: Vec::new(), curated_extra: HashSet::new(), built_for: lm.identity() }
+        CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits, pack_bits: Vec::new(), packs: Vec::new(), unseen_ceil: None, ceil_bits: Vec::new(), curated_bits: Vec::new(), curated_extra: HashSet::new(), pred_excl: Arc::default(), built_for: lm.identity() }
     }
 
     pub(crate) fn set_curated(&mut self, cap: &CapMask) {
         self.curated_bits = cap.curated_bits.clone();
         self.curated_extra = cap.curated_extra.clone();
+        self.pred_excl = Arc::new(PredExcl::new(cap.pred_excl.clone()));
+    }
+
+    /// The readings the zhuyin prediction list leaves out.
+    pub(crate) fn pred_excl(&self) -> &Arc<PredExcl> {
+        &self.pred_excl
     }
 
     /// SHA-256 over the three capping bit vectors (`overlay_bits`, `pack_bits`, `ceil_bits`, in this order): for each, one tag byte (1, 2, 3),
@@ -3359,11 +3460,14 @@ impl CappedCore {
         base: &Lexicon, overlay: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, curated: Option<&CapMask>,
     ) -> CappedCore {
         let generated: HashSet<&str> = if unseen_ceil.is_some() { generated_words(overlay) } else { HashSet::new() };
-        let words: HashSet<&str> = col(overlay, 1).collect();
+        let words: HashSet<&str> = capping_words(overlay).collect();
         let pack: HashSet<&str> = col(pack_text, 1).collect();
         let forced = forced_words(pack_text);
         let flags = |w: &str| WordFlags { overlay: words.contains(w), pack: pack.contains(w), forced: forced.contains(w), generated: generated.contains(w) };
-        Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags, curated)
+        let mut core = Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags, curated);
+        // From the text itself, the files the caller handed over (a `curated` mask streamed from the data folder may name other files).
+        core.pred_excl = Arc::new(PredExcl::from_text(&base.startup_view(), overlay));
+        core
     }
 
     /// `build` for the engine (`Engine::install_lm`), with the overlay words as bits of the core's own word index instead of text, so neither the 21 MB
@@ -3415,6 +3519,7 @@ impl CappedCore {
             ceil_bits: bits.ceil,
             curated_bits: curated.map_or_else(Vec::new, |c| c.curated_bits.clone()),
             curated_extra: curated.map_or_else(HashSet::new, |c| c.curated_extra.clone()),
+            pred_excl: Arc::new(curated.map_or_else(PredExcl::default, |c| PredExcl::new(c.pred_excl.clone()))),
             built_for: lm.identity(),
         }
     }
@@ -3574,6 +3679,11 @@ impl CappedLexicon {
         false
     }
 
+    /// The readings the zhuyin prediction list leaves out (the capped core's).
+    pub(crate) fn pred_excl(&self) -> &Arc<PredExcl> {
+        self.core.pred_excl()
+    }
+
     /// Whether `word` is a forced pack word (a pack row tagged `PACK_OOV_TAG`, docs/spec/decoder.md §2.5).
     pub fn is_pack(&self, word: &str) -> bool {
         self.packs.binary_search_by(|&(off, len)| self.base.str_at(off, len).as_str().cmp(word)).is_ok()
@@ -3661,7 +3771,7 @@ impl CappedLexicon {
     /// treated by their tag.
     fn layered_from_text(base: Arc<Lexicon>, core: Arc<CappedCore>, layer_text: &str, pack_rows: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
         let src = base.layer_ents().1;
-        let words: HashSet<&str> = col(layer_text, 1).collect();
+        let words: HashSet<&str> = capping_words(layer_text).collect();
         let pack: HashSet<&str> = col(pack_rows, 1).collect();
         let forced = forced_words(pack_rows);
         let generated: HashSet<&str> = if core.unseen_ceil.is_some() { generated_words(layer_text) } else { HashSet::new() };
@@ -9778,6 +9888,70 @@ pub(crate) mod tests {
             comps.iter().any(|c| c.word == "長".repeat(11) && !c.exact_trailing),
             "257th prefix trailing long-prefix completion must be found: {found_words:?}"
         );
+    }
+
+    /// A `refill` row (docs/spec/lexicon-and-packs.md §1.4) does not make its word an overlay word, on the text path (`CappedCore::build`)
+    /// and on the streamed path (`feed_line` → `with_word_masks`) alike; the same row under any other tag does.
+    #[test]
+    fn refill_rows_do_not_make_overlay_words() {
+        let lm = Lm::parse(&tiny()).unwrap();
+        let lex = Arc::new(Lexicon::parse("ㄊㄞˊ-ㄅㄟˇ 台北 -2.0\nㄊㄞˊ 台 -3.0\nㄅㄟˇ 北 -3.0\n").unwrap());
+        let colloq: HashSet<&str> = HashSet::new();
+        let none = CappedCore::build(&lex, "", "", &lm, None, None);
+        for (tag, capped) in [(REFILL_TAG, false), (REFILL_PRED_TAG, false), ("manual", true)] {
+            let row = format!("ㄅㄛˋ\t北\t-6.8\t{tag}");
+            let text = CappedCore::build(&lex, &format!("{row}\n"), "", &lm, None, None);
+            let mut cap = CapMask::new(&lex);
+            cap.feed_line(&lex, &colloq, &row, false);
+            let streamed = CappedCore::with_word_masks(&lex, &cap, &lm, None);
+            assert_eq!(text.cap_bits_sha256(), streamed.cap_bits_sha256(), "{tag}");
+            assert_eq!(text.cap_bits_sha256() != none.cap_bits_sha256(), capped, "{tag}");
+        }
+        // A refill row never clears the bit another source's row of the word sets, whichever comes first, on both paths.
+        let manual_only = CappedCore::build(&lex, "ㄅㄟˇ\t北\t-3.0\tmanual\n", "", &lm, None, None).cap_bits_sha256();
+        for tag in ["manual", "wikt", "zhwiki", "names", "slang"] {
+            let other = format!("ㄅㄟˇ\t北\t-3.0\t{tag}");
+            let refill = format!("ㄅㄛˋ\t北\t-6.8\t{REFILL_TAG}");
+            for rows in [[other.as_str(), refill.as_str()], [refill.as_str(), other.as_str()]] {
+                let text = CappedCore::build(&lex, &format!("{}\n{}\n", rows[0], rows[1]), "", &lm, None, None);
+                let mut cap = CapMask::new(&lex);
+                rows.iter().for_each(|r| cap.feed_line(&lex, &colloq, r, tag == "names"));
+                let streamed = CappedCore::with_word_masks(&lex, &cap, &lm, None);
+                assert_eq!(text.cap_bits_sha256(), manual_only, "{tag} {rows:?}");
+                assert_eq!(streamed.cap_bits_sha256(), manual_only, "{tag} {rows:?}");
+            }
+        }
+    }
+
+    /// The readings the zhuyin prediction list leaves out (`PredExcl`, docs/spec/prediction.md §2.6) come out the same on the text path
+    /// (`CappedCore::build`), the streamed path (`feed_line` → `with_word_masks`) and the mapped path (`feed_curated_line_view` →
+    /// `set_curated`): only `REFILL_TAG` rows, keyed by word and the lexicon's reading index, out of `cap_bits_sha256`.
+    #[test]
+    fn pred_excl_is_the_same_on_every_load_path() {
+        let lm = Lm::parse(&tiny()).unwrap();
+        let lex = Lexicon::parse("ㄅㄟˇ 北 -3.0\nㄅㄛˋ 北 -6.8\nㄅㄛˋ 播 -4.0\nㄉㄚˋ 大 -3.0\nㄉㄞˋ 大 -3.5\nㄊㄞˊ 台 -3.0\n").unwrap();
+        let rows = ["ㄅㄛˋ\t北\t-6.8\trefill", "ㄉㄞˋ\t大\t-3.5\trefill-pred", "ㄊㄞˊ\t台\t-3.0\tmanual", "ㄇㄚ\t北\t-6.8\trefill"];
+        let text = CappedCore::build(&lex, &(rows.join("\n") + "\n"), "", &lm, None, None);
+        let lv = lex.startup_view();
+        let want = PredExcl::new(vec![(lv.find_wix("北").unwrap(), lv.find(&[lex.syl_id("ㄅㄛˋ").unwrap()]).unwrap() as u32)]);
+        assert_eq!(*text.pred_excl, want, "one pair: the refill-pred row and the row naming no entry (ㄇㄚ) add none");
+        assert_eq!(want.len(), 1);
+        let colloq: HashSet<&str> = HashSet::new();
+        let mut cap = CapMask::new(&lex);
+        rows.iter().for_each(|r| cap.feed_line(&lex, &colloq, r, false));
+        assert_eq!(*CappedCore::with_word_masks(&lex, &cap, &lm, None).pred_excl, want);
+        let mut mapped = CapMask::new(&lex);
+        let mut none = None;
+        rows.iter().for_each(|r| mapped.feed_curated_line_view(&lv, &mut none, r, false));
+        let mut core = CappedCore::with_word_masks(&lex, &CapMask::new(&lex), &lm, None);
+        assert_eq!(*core.pred_excl, PredExcl::default());
+        let sha = core.cap_bits_sha256();
+        core.set_curated(&mapped);
+        assert_eq!(*core.pred_excl, want);
+        assert_eq!(core.cap_bits_sha256(), sha, "the exclusions are no capping bits");
+        let w = lv.find_wix("北").unwrap();
+        assert!(want.has_word(w) && !want.contains(w, lv.find(&[lex.syl_id("ㄅㄟˇ").unwrap()]).unwrap() as u32));
+        assert!(!want.has_word(lv.find_wix("播").unwrap()) && !want.has_word(u32::MAX));
     }
 
     #[test]

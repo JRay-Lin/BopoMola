@@ -558,7 +558,8 @@ def load_lexicon(
                 seen_pairs[key] = len(by_reading[reading])
                 by_reading[reading].append([word, score])
                 if kind in ("overlay", "names"):
-                    capping_words.add(word)
+                    if tag not in ("refill", "refill-pred"):   # 補讀音列不讓字詞變成疊加層詞（核心 lm.rs is_refill）
+                        capping_words.add(word)
                 elif kind == "pack":
                     if tag == "acg-oov":
                         forced_pack_words.add(word)

@@ -82,6 +82,7 @@
 解碼用的詞庫是 `CappedLexicon`（`core/src/lm.rs`），與載入的詞庫共用字串，只改分數並重排：
 
 - 字串出現在封頂文字第 2 欄的詞（疊加層、名單層、詞包的詞，不論那個詞是新增的還是和基底同詞），在它所有的讀音下分數取 `min(分數, log10(次數 / N))`；通語沒看過的（次數 0）扣 `UNSEEN_OVERLAY_PENALTY`（1.0）。
+- 例外：第 4 欄是 `refill` 或 `refill-pred` 的列（§2.15 補讀音）不讓它的詞成為疊加層詞。這種列只替一個字或詞補一個讀音（詞庫原本沒有的字是 `refill-pred` 新字列，§2.15），所以那個字詞原有讀音的分數不被封頂，這一列本身也不封頂（`lm::is_refill`；逐行串流的 `CapMask::feed_line_view` 與文字路徑的 `capping_words`、詞包層從文字建的 `CappedLexicon::layered_from_text` 是同一條規則，Python 的 `ime.capping_words` 與 `tools/vanguard_textmap.py` 相同）。兩種列都不設封頂位元，也不清掉別的列設的位元：同一個詞若另有別的標籤的列，照那一列封頂；防拆詞的判定（名單層與 `slang`）照常。兩種標籤的差別只在注音預測列：`refill` 的（詞, 讀音）不進預測列，`refill-pred` 照常（`docs/spec/prediction.md` §2.6）。這兩個標籤只用在 `overlay-add.tsv` 與 `names-add.tsv`，詞包與 `--extra-overlay` 的列不用。改這條規則要把 `predidx::DERIVE_VERSION` 加一（`docs/spec/prediction-index-binary.md`），版本 3 起照這條。
 - 唯一的例外是動漫詞包（`PACK_OOV`）：標籤 `acg-oov` 的列（強制詞）不封頂、不扣罰分，解碼時當成通語不認得的詞；標籤 `acg`、通語沒看過的詞保留詞包給的分數（不扣 1.0）；其餘 `acg` 的詞照一般疊加層封頂。經典台詞與資訊詞包沒有例外：看過的詞封頂在語料頻率，沒看過的扣 1.0。例外只看層記著的旗標（`ROW_EXEMPT`：該詞有動漫詞包的列；`ROW_FORCED`：其中有標籤 `acg-oov` 的列），所以其他詞包不會被當成例外；層的每一列的詞都是疊加層詞（`ROW_PACK`：詞包的列，與 `--extra-overlay` 的列區分，後者不算常談的 k）。
 - 封頂也分兩部分：主詞庫的封頂結果（`lm::CappedCore`，連同它的疊加層詞位元 `overlay_bits`，供層裡複製來的條目判斷）每個模型算一次、引擎之間共用，疊加層詞來自 `overlay-add.tsv` 與 `names-add.tsv`（`engine::stream_capping_word_bits` 逐行讀成主詞庫 `by_word` 上的位元，文字不留；資料夾裡有 `predidx-core.sjpi` 時整份封頂結果改從該檔經 `TempMapped` 驗證後由 `BlockFile`＋`BlockCache` 隨需讀取，不以這兩個檔重算封頂（但仍串流讀取以建防拆詞遮罩），`docs/spec/prediction-index-binary.md` §5）；層的讀音照同一段程式另外封頂（`CappedLexicon::layered`），層記得每一列的詞是不是動漫詞包的、是不是強制詞（`Lexicon::with_layer_parts`），引擎不留詞包文字。評測 CLI 與測試把文字交給 `CappedLexicon::with_packs`／`with_packs_ceil`，結果相同。
 - 第三聲常談列（`colloq`）屬於主詞庫，封頂照一般規則（它們的詞在主詞庫的封頂裡封頂，`CappedCore` 的讀音範圍加上常談範圍）。評測用的 `--unseen-ceiling K`（`with_packs_ceil(Some(K))`）在主詞庫部分與層部分都照套（`ceil_bits`），帶詞包時的結果和整份文字建的相同。
@@ -116,9 +117,10 @@
 4. `補詞` 的列（§2.14），依詞的 code point 排序；
 5. `colloq` 的列（`docs/spec/decoder.md` §8.7），照產生的列的順序；
 6. `manual` 的列（§2.9），照 `overlay-manual.tsv` 的順序；
-7. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序。
+7. `slang` 的列（§2.10），照 `slang-add.tsv` 的順序；
+8. `refill` 與 `refill-pred` 的列（§2.15），照 `reading-refill.tsv` 的順序，兩種標籤交錯。
 
-第 2 段（`萌典補詞`）不由建置產生，只由 `--tails-only` 原樣保留（§2.7）；第 3 段只有帶 `--lexgap` 才有，第 4 段只有帶 `--tails-only --supplement` 才有（§2.14）；都不帶時輸出只有 1、2、5、6、7 幾段（`colloq` 列只在有詞表裡的疊字詞時才有）。完整建置（需要 dump，不帶 `--tails-only`）不會寫出第 2 段。
+第 2 段（`萌典補詞`）不由建置產生，只由 `--tails-only` 原樣保留（§2.7）；第 3 段只有帶 `--lexgap` 才有，第 4 段只有帶 `--tails-only --supplement` 才有（§2.14）；都不帶時輸出只有 1、2、5、6、7、8 幾段（第 8 段只在 `reading-refill.tsv` 有 `primary`／`secondary` 列時才有）（`colloq` 列只在有詞表裡的疊字詞時才有）。完整建置（需要 dump，不帶 `--tails-only`）不會寫出第 2 段。
 
 `--lexgap FILE`（預設關）：詞表是疊加層格式、第四欄 `lexgap`，`#` 開頭與空白行略過，可以有 BOM。每個詞的讀音照給的寫，分數一律是 `length_scores[字數]`（不加 `MANUAL_BONUS`，檔裡的分數不用）；和這個詞前一個主要讀音用 `sandhi_variant` 算出的變調讀音相同的列，放在哪裡都略過（重複幾次也一樣），變調列由建置照規則寫出；其他列都當主要讀音。下列任何一項就中止並指出行號：欄數或標籤不對、不是漢字、字數沒有分數、讀音的音節數不等於字數或有不認得的音節；詞已經在基底、前面各段、名單層或任一詞包（不論讀音）；同一個讀音上和基底、前面各段或詞表前面的詞只差異體寫法；兩個主要讀音列的（讀音, 詞）相同，或主要讀音列和建置寫出的變調列相同。這份詞表的詞要進通語的計數詞表，也要在常開詞庫裡才打得出來。
 
@@ -213,7 +215,7 @@
 
 - `python3 tools/build_overlay.py`：產生並寫入（需要 dump；不產生 `萌典補詞` 列，§2.7；§2.8 與 `--lexgap`（§2.1）的旗標預設關，不帶旗標的輸出只含維基來源的列，所以和含 `萌典補詞` 列的提交檔不同）。
 - `python3 tools/build_overlay.py --check`：重新產生並與提交的檔案比對（旗標要和建出提交檔的那一組相同）；不同 exit 1。
-- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq` 的列（含 `萌典補詞`，§2.7；含 `補詞`，除非加 `--supplement`，§2.14），重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
+- `python3 tools/build_overlay.py --tails-only`：不讀 dump，保留 `overlay-add.tsv` 中標籤不是 `manual`、`slang`、`colloq`、`refill`、`refill-pred` 的列（含 `萌典補詞`，§2.7；含 `補詞`，除非加 `--supplement`，§2.14），重算 `colloq` 列（`docs/spec/decoder.md` §8.7，接在產生的列之後）與檔尾（含第 8 段的補讀音列，不必帶任何旗標，照 `reading-refill.tsv` 重產）；改了手動詞、網路用語或 `overlay-drop.tsv` 時用（`--refilter` 及 `tw-conv.tsv` 異動後未重建 `tw-clean` 須設 `SHANJIE_TW_CLEAN=off` 見 §2.3 與 `docs/spec/models.md` §9.8）。不能和 `--lexgap` 一起用（`lexgap` 的列要完整建置才能核對；一起給、或 `--lexgap` 給空字串，都是用法錯誤、exit 2）。
 - 沒有 dump 的機器：`tools/test_build_overlay.py` 核對檔尾、粵語詞與各旗標的行為（`make test-python` 與 CI 的「Overlay manual words and readings」步驟都跑）。
 
 ### 2.12 重排保護詞（`data/lexicon/rerank-protect.tsv`）
@@ -271,9 +273,37 @@ SHANJIE_TW_CLEAN=off python3 tools/build_overlay.py --tails-only --supplement --
 - 授權：整個檔是 CC BY-SA 4.0（`LICENSES/data.md`）；CC-CEDICT 同為 CC BY-SA 4.0，署名見 `LICENSES/data.md`、`site/licenses.html` 與 App 內附的 `LICENSES/CC-BY-SA-4.0-attribution.txt`。
 - 模型：通語、辨類、承接、連文、會意不為這批詞重建；對現行模型它們是沒見過的詞，照疊加層一般的處理（§2.2 封頂）。
 
+### 2.15 補讀音（`data/lexicon/reading-refill.tsv`）
+
+替詞庫已有的字補缺的讀音，以及替多字詞補正確讀音的列（「孿生列」）。只增補：基底與其他層的列一列都不刪、不改；判為不收的讀音也記在表裡。表以 CC0 散布，是結構化的資料，之後自建基底詞庫直接沿用。
+
+**格式**：`#` 開頭的列是檔頭與註解：第一行說明欄位，`# input <名稱> <SHA-256>` 記產生這份表時讀的每個輸入檔，`# batch <批次> <SHA-256>` 記盲核批次。資料列 7 欄、以 tab 分隔：
+
+| 欄 | 內容 |
+|---|---|
+| 種類 | `char`（單字）或 `twin`（多字詞的另一個讀音） |
+| 字或詞 | 漢字 |
+| 讀音 | 音節以空白分隔 |
+| 政策 | `char`：`primary`、`secondary`、`reject`、`held`；`twin`：`twin` |
+| 乾淨 | `yes` 或 `no` |
+| 依據 | 以空白分隔的證據項目 |
+| 分數上限 | 空白，或負的小數（擠位保護，見下）；只給 `primary`、`secondary` |
+
+- **乾淨**：依據裡至少有一項簡編本、重編本、辭典詞條、Unihan 或乾淨批次的盲核才是 `yes`；基底或疊加層的用例只當佐證。孿生列、只供這個詞庫用的批次（批次代號 `E` 開頭）的判讀與判為錯音的列一律 `no`。
+- **分數**（寫進疊加層的值）：`secondary`＝min(−6.8, 這個字現有的最高單字分數)；−6.8 是基底「未計數次讀音」的既有值，讀音項把它當底分次讀音。`primary`＝這個字現有的最高單字分數，只用在盲核判定現行讀音是錯音的字。詞庫沒有的字＝−7.90389321（基底單字分數的眾數）。孿生列＝這個詞讀音只差一個位置的那些現有讀音中的最高分。
+- **擠位保護（分數上限欄）**：解碼器每個讀音只試封頂後的前 12 個（`PER_KEY`），新讀音排進前 12 就會把原本的項目擠出去。只准擠掉「候選窗的原始分數是 −7.90389321、通語模型沒見過（計數 0）、不在 `overlay-manual.tsv`、`slang-add.tsv`、`rerank-protect.tsv`、`word-boost.tsv`」的舊字；其他舊字以整個讀音為單位保住：加表前前 12 名裡最後一個要保住的排第 k，新列最多 12 − k 個排到它前面，其餘分數比它高的新列，上限壓到它的分數（往下取到小數 8 位；同分時基底列排前面）。上限由 `tools/reading_refill_audit.py pushcap` 從加表前、加表後（還沒有上限）的兩份傾印算出，寫進第 7 欄；分數＝min(政策的分數, 上限)。候選窗的既有項目與順序不受影響，新讀音一律留在候選窗。
+- **盲核（判準：現代台灣實際使用）**：`secondary` 與 `held` 的每一對都經兩個獨立的語言模型判讀者盲核，題目一字一題、列出該字所有讀音（依位元組排序，不標哪個是新的）與至多 12 個例詞；只收現代台灣日常或專業用語（地名、姓氏、學科、化學、中醫、書法等）實際會唸、會打的讀音，只見於古書、通假、古地名古人名、北方方言或字典裡現代幾乎沒人這樣讀的不收。依據要指名一個詞或用法，空泛的整份退回重做。兩方都收才收、都不收就不收；一方標了不確定時，另一方不收就不收；不一致或一方收、一方不確定的由人工依辭典與詞庫用例裁決。判讀紀錄（題目、兩方輸出、退回的輸出、人工裁決）每批一個資料夾存檔，雜湊記在表頭 `# batch`，依據欄寫 `盲核:<批次>`。
+- **辭典門檻複核**：盲核之後照教育部兩部辭典再複核一次，狀態因此改變的列在依據欄加 `複核`。讀音只看辭典，語言模型的判讀只當用途的參考：字有收進簡編本的，只收簡編本單字音裡的讀音，再去掉只服務大陸地名、北方口語或古語的，以及盲核舉的例詞在簡編本不讀這個音的；只見重編本的讀音（又音、讀音、重編本詞條在簡編本讀別音的）不收，只留重編本第 1 主讀音或有現代專科詞條、而且基底只有又音的少數字；盲核判不收、但簡編本有收而台灣現代常用的（地名、化學名、常用詞）改收。
+- **`reject` 與 `held` 不產生列**：`reject` 是判為古音、生僻、錯音、盲核或複核不收；`held` 是讀音有依據、但被解碼閘門擋下（依據寫 `閘門:G<編號>`，例如 `閘門:G6` 是會改變訓練模型時固定的異體類，`閘門:G7` 是句中會把高頻字的次讀音推上第一名），留到之後重建模型或另一片處理。
+- **產生**：`tools/build_overlay.py`（完整建置與 `--tails-only` 都會）把 `char` 的 `primary`／`secondary` 列與詞不在名單層的孿生列寫成 `overlay-add.tsv` 的檔尾列（§2.1 第 8 段，含「一」「不」的變調列）；詞是名單層名字的孿生列由 `tools/build_names.py --append-refill` 寫進 `names-add.tsv` 檔尾（分數＝來源讀音最高分 − 1e-6，舊讀音照舊排前面）。標籤：詞庫已有的字的 `secondary` 是 `refill`（不進注音預測列）；`primary`、孿生列與詞庫原本沒有的字（不論政策）是 `refill-pred`（照常預測；`docs/spec/prediction.md` §2.6）。兩支都先丟掉舊的兩種補讀音列再算，重建兩次逐位元組相同；表變空時 `refill` 列跟著消失。
+- **中止**（指出行號）：欄數、種類、政策、乾淨欄不合；`twin` 的乾淨欄不是 `no`；讀音有基底沒有的音節（`reject` 列也一樣：新音節另走一條路）；孿生列的詞不在基底或疊加層、讀音已經有了、或和每個現有讀音都差不只一個位置；詞在詞包；產生的（讀音, 詞）已在基底、`sandhi-add.tsv`、前面各段或名單層，或重複。
+- **載入**：兩種補讀音列都不讓它的詞成為疊加層詞（§1.4），字詞原有讀音的分數不變；`refill` 列的（詞, 讀音）另收進只在記憶體的預測排除集合（`docs/spec/prediction.md` §2.6）。
+- **工具**：`tools/reading_refill_audit.py` 的 `candidates`（從辭典與基底列出缺讀音的候選）、`s1`（照自動判準產生表，`--held FILE` 加入閘門擋下的列，另自動標出會改變異體類的對）、`pushcap`（擠位保護的上限）、`check`（核對每列 7 欄、分數上限欄的格式、依據只用規定的項目、乾淨欄等於依據算出的值、用到的盲核批次在檔頭有雜湊；`--batches` 給了存檔資料夾就核對批次雜湊）、`--self-test`；`make test-python` 跑後兩者。
+- 驗證：`tools/test_build_overlay.py` 的 `RefillRows`、`tools/test_build_names.py` 的補讀音測試、`tools/test_extra_overlay.py` 的 `test_refill_rows_are_not_capping_words`、`core/src/lm.rs` 的 `refill_rows_do_not_make_overlay_words` 與 `pred_excl_is_the_same_on_every_load_path`、`core/src/predict.rs` 的 `refill_readings_are_left_out_before_the_word_dedupe`、`core/tests/engine_predict.rs` 的 `refill_readings_stay_in_the_lexicon_and_out_of_the_prediction_list`；`core/tests/reading_refill.rs` 的 `refill_rows_push_out_only_free_entries` 在出貨資料上比對有、沒有補讀音列兩份詞庫的解碼器前 12 名，被擠掉的只能是上面說的可擠舊字（拿掉分數上限欄就失敗），同檔另有兩個 `#[ignore]` 的傾印（每個讀音的候選窗與解碼器清單、讀音項的三張表），用來比對加表前後既有項目的順序。
+
 ## 3. 名單層 `names-add.tsv`
 
-常開的專有名詞層（公司、品牌、車站、醫院與大型醫療院所、商場影城夜市藝文場館、地名重劃區與山岳步道、學校、店家、餐廳、飯店、軟體、創作者與節目名）。載入規則見 §1.1；標籤 `names`（主流程）、`creator`、`store`、`school-list`（檔尾追加）。`tools/build_names.py` 產生；`names-add.tsv`、`names-sources.tsv`、`names.json`、`names-collisions.tsv`、`names-kept-c.tsv` 以 CC BY-SA 4.0 散布（後兩者為建置輸入，不隨 App 內附），`names-manual.tsv`、`names-readings.tsv`、`names-creators.tsv`、`names-stores.tsv`、`names-schools.tsv` 是 CC0 的建置輸入，不隨 App 內附。名單層另有一份英文寫法 `names-english.txt`（CC0，本專案自寫，編進核心；規則見 `docs/spec/english-mixed.md` §4.4）。
+常開的專有名詞層（公司、品牌、車站、醫院與大型醫療院所、商場影城夜市藝文場館、地名重劃區與山岳步道、學校、店家、餐廳、飯店、軟體、創作者與節目名）。載入規則見 §1.1；標籤 `names`（主流程）、`creator`、`store`、`school-list`、`refill-pred`（檔尾追加；`refill-pred` 是 §2.15 補讀音表裡詞是名單層名字的孿生列）。`tools/build_names.py` 產生；`names-add.tsv`、`names-sources.tsv`、`names.json`、`names-collisions.tsv`、`names-kept-c.tsv` 以 CC BY-SA 4.0 散布（後兩者為建置輸入，不隨 App 內附），`names-manual.tsv`、`names-readings.tsv`、`names-creators.tsv`、`names-stores.tsv`、`names-schools.tsv` 是 CC0 的建置輸入，不隨 App 內附。名單層另有一份英文寫法 `names-english.txt`（CC0，本專案自寫，編進核心；規則見 `docs/spec/english-mixed.md` §4.4）。
 
 ### 3.1 檔案與載入
 

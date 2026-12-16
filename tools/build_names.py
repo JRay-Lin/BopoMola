@@ -590,7 +590,9 @@ CREATORS = os.path.join(LEX, "names-creators.tsv")
 STORES = os.path.join(LEX, "names-stores.tsv")
 SCHOOLS = os.path.join(LEX, "names-schools.tsv")
 CREATOR, STORE, SCHOOL = "creator", "store", "school-list"      # school-list：名單層的來源種類已有 school（教育部名錄），所以新標籤不叫 school
-TAGS = (TAG, CREATOR, STORE, SCHOOL)    # 檔尾順序：既有列 → creator → store → school-list
+REFILL = bo.REFILL_PRED_TAG   # docs/spec/lexicon-and-packs.md §2.15：補讀音表 data/lexicon/reading-refill.tsv 裡名單層詞的孿生列（同一個名字的另一個讀音，不是新詞；預測列照常列）
+TAGS = (TAG, CREATOR, STORE, SCHOOL, REFILL)    # 檔尾順序：既有列 → creator → store → school-list → refill-pred
+WORD_TAGS = (CREATOR, STORE, SCHOOL)            # 這三種檔尾列帶來新詞（names.json sources 分別計數）；refill 列只是既有名字的另一個讀音
 # 同一個讀音有好幾個新名字時，論壇 A 文章數多的留第一，後面的扣 k × SLANG_BEHIND 只當候選；和網路用語同一個值（匯入，不重複定義）。
 SLANG_BEHIND = bo.SLANG_BEHIND
 
@@ -679,22 +681,61 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
     return add, srcs, blocked
 
 
-def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.IT_PACK, base=None, scores=None, stores=STORES, meme_add=MEME_ADD, beauty_add=None, quotes_add=None, schools=SCHOOLS):
-    """docs/spec/lexicon-and-packs.md §3.5 的追加模式：lex_dir 裡的 names-add.tsv／names-sources.tsv 去掉 creator、store 與 school-list 列後逐位元組保留，檔尾依序接 creators（標籤 creator）、
-    stores（標籤 store）、schools（標籤 school-list）的列，names.json 跟著改（sources 分別計三種標籤）；重跑是換掉舊的這三種列。某一個來源檔不存在或沒有列，就不產生那種標籤的列；三個都沒有時什麼都不碰（舊的列也留著）。
-    被擋的列（見 creator_rows）印到 stderr。"""
-    if not (creator_lines(creators) or creator_lines(stores) or creator_lines(schools)):
-        return 0
+def refill_names_rows(rows, path, syllables):
+    """docs/spec/lexicon-and-packs.md §2.15：reading-refill.tsv 的 twin 列裡、詞是名單層名字（rows 是名單層去掉檔尾 refill 列後的列）的，產生標籤 refill-pred 的列：
+    讀音和這個名字某一現有讀音只差一個位置，分數＝那些來源列的最高分 − 1e-6（同名異寫的做法，舊讀音照舊排前面），「一」「不」的變調列照 overlay_rows。
+    格式由 build_overlay.refill_rows 檢查（兩邊讀同一個檔）；這裡另外中止：音節不在基底、（讀音, 名字）已在名單層或重複。檔案不存在就沒有列。"""
+    if not os.path.exists(path):
+        return []
+    have = {}
+    for l in rows:
+        reading, w, sc = l.split("\t")[:3]
+        have.setdefault(w, {})[reading] = max(float(sc), have.get(w, {}).get(reading, float(sc)))
+    out, seen = [], set()
+    with open(path, encoding="utf-8-sig") as f:
+        lines = f.read().splitlines()
+    for n, line in enumerate(lines, 1):
+        p = line.split("\t")
+        if line.startswith("#") or len(p) < 3 or p[0] != "twin" or p[1] not in have:
+            continue
+        w, syls = p[1], p[2].split(" ")
+        if any(s not in syllables for s in syls):
+            raise SystemExit(f"{path}:{n}: {w!r} has syllables the base lacks")
+        if "-".join(syls) in have[w]:
+            raise SystemExit(f"{path}:{n}: {w!r} already has the reading {'-'.join(syls)} in the names layer")
+        sources = [sc for r, sc in have[w].items() if len(r.split("-")) == len(syls) and sum(a != b for a, b in zip(r.split("-"), syls)) == 1]
+        if not sources:
+            raise SystemExit(f"{path}:{n}: names twin {w!r} {p[2]} differs from every reading of the name in other than one place")
+        for r in bo.overlay_rows(w, syls, round(max(sources) - 1e-6, 8), REFILL):
+            key = tuple(r.split("\t")[:2])
+            if key[0] in have[w] or key in seen:
+                raise SystemExit(f"{path}:{n}: {w!r} already has the reading {key[0]} in the names layer")
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.IT_PACK, base=None, scores=None, stores=STORES, meme_add=MEME_ADD, beauty_add=None, quotes_add=None, schools=SCHOOLS,
+                    refill=bo.REFILL):
+    """docs/spec/lexicon-and-packs.md §3.5 的追加模式（--append-creators 與 --append-refill 都走這裡）：lex_dir 裡的 names-add.tsv／names-sources.tsv 去掉全部檔尾標籤（TAGS[1:]）的列後逐位元組保留，
+    檔尾照 TAGS 的順序接 creators（標籤 creator）、stores（標籤 store）、schools（標籤 school-list）的列，最後接 refill（reading-refill.tsv 裡名單層名字的孿生列，§2.15），
+    names.json 跟著改（sources 分別計三種新詞標籤；refill 列不是新詞，只改 rows、files、version）；重跑是換掉舊的檔尾列，所以先跑哪一個旗標、跑幾次，輸出都相同。
+    某一個來源不存在或沒有列，就不產生那種標籤的列；全部都沒有、檔裡也沒有舊的 refill 列時什麼都不碰（舊的列也留著）。被擋的列（見 creator_rows）印到 stderr。"""
     path = lambda n: os.path.join(lex_dir, n)
 
     def read(n):
         with open(path(n), encoding="utf-8", newline="") as f:
             return f.read()
-    mine = TAGS[1:]
-    add, srcs = _lines(read("names-add.tsv")), _lines(read("names-sources.tsv"))
+    mine = TAGS[1:] + (bo.REFILL_TAG,)   # 舊版寫的 refill 孿生列也換掉
+    add = _lines(read("names-add.tsv"))
+    had_refill = any(l.split("\t")[3].rstrip("\n") in bo.REFILL_TAGS for l in add)
     add = [l for l in add if l.split("\t")[3].rstrip("\n") not in mine]
-    srcs = [l for l in srcs if l.split("\t")[1] not in mine]
     base = base or (bap.base_lexicon() if lex_dir == LEX else ime.Lexicon(path("mcbpmf-data.txt")))
+    # 孿生列只給名單層本身的名字（檔尾以外的列）；creator、store、school-list 的名字要換讀音，改它們自己的來源檔
+    refill_add = refill_names_rows(add, refill, {s for syls in base.by_reading for s in syls}) if refill else []
+    if not (creator_lines(creators) or creator_lines(stores) or creator_lines(schools) or refill_add or had_refill):
+        return 0
+    srcs = [l for l in _lines(read("names-sources.tsv")) if l.split("\t")[1] not in mine]
     if scores is None:
         scores = {n: round(v + NAMES_BONUS, 8) for n, v in bap.scores(base).items()}
     meme = file_words(meme_add)
@@ -705,11 +746,11 @@ def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.I
     new_add, new_srcs, blocked = creator_rows([(creators, CREATOR), (stores, STORE), (schools, SCHOOL)], taken, scores, base_char_readings(base), names_readings, meme)
     for b in blocked:
         print("blocked (string, reading, rival, reason): " + "\t".join(b), file=sys.stderr)
-    out = {"names-add.tsv": "".join(add + new_add), "names-sources.tsv": "".join(srcs + new_srcs)}
-    got = {t: len({r.split("\t")[1] for r in new_add if r.split("\t")[3].rstrip("\n") == t}) for t in mine}
+    out = {"names-add.tsv": "".join(add + new_add + refill_add), "names-sources.tsv": "".join(srcs + new_srcs)}
+    got = {t: len({r.split("\t")[1] for r in new_add if r.split("\t")[3].rstrip("\n") == t}) for t in WORD_TAGS}
     manifest = json.loads(read("names.json"))
-    old = {t: manifest["sources"].pop(t, 0) for t in mine}
-    if sum(old.values()) or sum(got.values()):      # 追加前後都沒有這兩種列時 names.json 原樣不動
+    old = {t: manifest["sources"].pop(t, 0) for t in WORD_TAGS}
+    if sum(old.values()) or sum(got.values()) or refill_add or had_refill:      # 追加前後都沒有這些列時 names.json 原樣不動
         manifest["sources"].update({t: n for t, n in got.items() if n})
         manifest["words"] += sum(got.values()) - sum(old.values())
         manifest["rows"] = out["names-add.tsv"].count("\n")
@@ -1540,8 +1581,9 @@ def main():
     ap.add_argument("--nsi-commit", default=NSI_COMMIT)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--append-creators", action="store_true")
+    ap.add_argument("--append-refill", action="store_true", help="同 --append-creators：重產 names-add.tsv 的全部檔尾列（含 reading-refill.tsv 的名單層孿生列）")
     a = ap.parse_args()
-    if a.append_creators:
+    if a.append_creators or a.append_refill:
         print(f"{append_creators()} creator, store and school-list words in names-add.tsv")
         return
     if a.check:

@@ -625,7 +625,7 @@ fn the_fixed_input_builds_the_pinned_image() {
     assert_eq!(image, t.image);
     // The scores are log10 of counts: pinned where the other float goldens are made (macOS); elsewhere the last bit is the platform's.
     if cfg!(target_os = "macos") {
-        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (2, "4e19c3ae902bb28e6d9f87bf404df7592928fc78b1ff56c4ca6551bf97ee939e"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
+        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (3, "8eb5920d73a08ad7cf0cfa75003f1c34754274e13feb5ab78a3a1157ec2622aa"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
     }
     // Without the lexicon file there is nothing to bind to: use a fresh dir with no open
     // `BlockFile` handle (`t.base` holds `FILE_SHARE_READ` on `t.dir/lexicon-core.sjlx` on Windows).

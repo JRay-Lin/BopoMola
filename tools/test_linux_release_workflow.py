@@ -454,7 +454,10 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         r = subprocess.run(["bash", str(BUILD_SH_PATH), "host-env"], env=base_env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, f"host-env failed: {r.stderr}")
         kv = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
-        self.assertRegex(kv["VERSION"], r"^0~git[0-9]{8}\.[0-9a-f]{7}$")
+        # data-abi 1 builds are 0~git…; data-abi >= 2 builds start at the engine lower bound X~ (docs/spec/linux.md).
+        abi = (BUILD_SH_PATH.parent / "data-abi").read_text(encoding="utf-8").split()
+        prefix = "0~" if abi[0] == "1" else re.escape(abi[1])
+        self.assertRegex(kv["VERSION"], rf"^{prefix}git[0-9]{{8}}\.[0-9a-f]{{7}}$")
         self.assertRegex(kv["DATA_VERSION"], r"^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$")
         self.assertRegex(kv["SOURCE_DATE_EPOCH"], r"^[0-9]+$")
         self.assertRegex(kv["RUSTUP_SHA256"], r"^[0-9a-f]{64}$")

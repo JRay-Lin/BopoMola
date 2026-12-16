@@ -4465,3 +4465,29 @@ fn pred_chain_latency_bench_typing76_empty_50k_and_model() {
     assert!(k50_p95 < 2.5, "sync 50k latency budget exceeded: p95={k50_p95:.3}");
     assert!(plan_p50 < 1.5, "bg pick+plan median latency budget exceeded: p50={plan_p50:.3}");
 }
+
+/// D8 (docs/spec/prediction.md §2.6) on the shipped data, through the capped core the engine gets (the mapped one in the mapped run, so the
+/// exclusions read by the mapped load are the ones checked): for every `refill` row of overlay-add.tsv and names-add.tsv, the zhuyin
+/// prediction list of that exact reading never lists the word under it, while the lexicon (the decoder and the homophone window) still has it.
+#[test]
+fn refill_readings_stay_in_the_lexicon_and_out_of_the_prediction_list() {
+    let s = shared();
+    let idx = s.capped.predict_index(&s.lm);
+    let v = history("", &s.lm);
+    let mut rows = 0;
+    for file in ["overlay-add.tsv", "names-add.tsv"] {
+        let text = std::fs::read_to_string(root().join("data/lexicon").join(file)).unwrap();
+        for line in text.lines().filter(|l| l.split('\t').nth(3) == Some("refill")) {
+            let c: Vec<&str> = line.split('\t').collect();
+            let syls: Vec<String> = c[0].split('-').map(String::from).collect();
+            assert!(s.lex.words_of(&syls).iter().any(|(w, _)| w.as_str() == c[1]), "{line}: the lexicon lost the reading");
+            let pending: String = syls.iter().map(|x| units_keys(x)).collect();
+            for (mode, units) in [(Mode::P, units_of(&pending))] {
+                let got = predict(idx, &s.lm, Profile::Chat.lambda(), v, &units, mode, 200);
+                assert!(!got.iter().any(|(w, _, _, r)| w == c[1] && r.join("-") == c[0]), "{line}: predicted under the left-out reading");
+            }
+            rows += 1;
+        }
+    }
+    assert!(rows > 0, "the shipped data has refill rows");
+}

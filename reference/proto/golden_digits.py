@@ -5,7 +5,7 @@
   python3 reference/proto/golden_digits.py --table data/lexicon/digits.tsv --theta 3 --reorder --out eval/golden/digits-reorder.txt
 
 Depends on data/lm/ (bigram.sjlm, classes.sjc, kn.sjkn), the lexicon and the table (its SHA-256 is in the header). Generate on macOS: Linux's
-libm differs from macOS's in the last bit of log10, and the sums are order-sensitive (candidate order of predict3.reference, plain left-to-right).
+libm differs from macOS's in the last bit of log10, and the sums are order-sensitive (candidate order of predict3.compatible_entries, plain left-to-right).
 
 Row line:  `## <n>\\tleft=<left>\\tkeys=<keys>\\tchars=<characters the finished syllables show>` (the space bar is `␣`, Enter is `⏎`; Enter is appended).
 Key line:  `<index>\\t<key>\\tflush=<keys flushed to digit tokens before scoring>\\tctx=<run context C or ->\\tbuf=<buffer keys the splits refer to: after the key joined it, before the run ended>\\t

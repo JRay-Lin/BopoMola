@@ -75,6 +75,9 @@ test-python:
 	python3 -W ignore -m unittest tools/test_kpi.py
 	python3 -m unittest tools/test_build_english_words.py
 	python3 -m unittest tools/test_build_overlay.py
+	# docs/spec/lexicon-and-packs.md §2.15: the reading-refill table's tool on synthetic inputs, and the shipped table's fields, evidence and clean column.
+	python3 tools/reading_refill_audit.py --self-test
+	python3 tools/reading_refill_audit.py check --table data/lexicon/reading-refill.tsv
 	python3 -W ignore -m unittest tools/test_readings.py
 	# docs/spec/evaluation.md: the syllable-normalisation probe is what the tool generates from the shipping lexicon, model and pin file.
 	python3 tools/reading_norm_probe.py --check
