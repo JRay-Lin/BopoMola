@@ -76,7 +76,7 @@ for lp in "zh-Hant|$NAME_ZH" "en|$NAME_EN"; do
   done
 done
 for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx predidx-core.sjpi bigram.sjli demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv chewing-symbols.dat models.tsv shanjie.tiff \
-         packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/medical-add.tsv packs/medical-boost.tsv packs/medical-protect.tsv packs/medical-sources.tsv packs/medical.json packs/legal-add.tsv packs/legal-boost.tsv packs/legal-protect.tsv packs/legal-sources.tsv packs/legal.json packs/astro-add.tsv packs/astro-boost.tsv packs/astro-protect.tsv packs/astro-sources.tsv packs/astro.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
+         packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/medical-add.tsv packs/medical-boost.tsv packs/medical-protect.tsv packs/medical-sources.tsv packs/medical.json packs/legal-add.tsv packs/legal-boost.tsv packs/legal-protect.tsv packs/legal-sources.tsv packs/legal.json packs/astro-add.tsv packs/astro-boost.tsv packs/astro-protect.tsv packs/astro-sources.tsv packs/astro.json packs/acgmeme-add.tsv packs/acgmeme.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
          LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/ESDB-Copyright.txt LICENSES/Linguist-MIT.txt LICENSES/Homebrew-BSD-2-Clause.txt LICENSES/GoogleBooksNgram-CC-BY-3.0.txt LICENSES/Sparkle-MIT.txt LICENSES/colloquial-attribution.tsv LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt LICENSES/libchewing-data-CC-BY-4.0.txt; do
   [ -s "$R/$f" ] || fail "Resources/$f is missing or empty"
 done
@@ -195,6 +195,25 @@ for name, meta in files.items():
         sys.exit(name + " does not match astro.json")
 PY
 grep -q '^packs/astro-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/astro-add.tsv paragraph"
+# The anime meme quote pack (docs/spec/lexicon-and-packs.md §4.4, §13): acgmeme.json must list acgmeme-add.tsv (the pack has no boost or protect
+# table) and every file it lists is bundled with the same SHA-256 and length; the attribution file keeps its paragraph and the courtesy note.
+python3 - "$R/packs" <<'PY' || fail "packs/acgmeme.json does not match the acgmeme pack files"
+import hashlib, json, os, sys
+d = sys.argv[1]
+files = json.load(open(os.path.join(d, "acgmeme.json"), encoding="utf-8"))["files"]
+if "acgmeme-add.tsv" not in files:
+    sys.exit("acgmeme-add.tsv is not in acgmeme.json")
+for name, meta in files.items():
+    path = os.path.join(d, name)
+    if not os.path.isfile(path):
+        sys.exit(name + " is listed in acgmeme.json but not bundled")
+    data = open(path, "rb").read()
+    if hashlib.sha256(data).hexdigest() != meta["sha256"] or len(data) != meta["bytes"]:
+        sys.exit(name + " does not match acgmeme.json")
+PY
+grep -q '^packs/acgmeme-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/acgmeme-add.tsv paragraph"
+grep -q 'miyago9267/mygo-searcher' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no miyago9267/mygo-searcher courtesy note"
+grep -q '@miyago9267' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not thank @miyago9267"
 grep -q 'packs/acg-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/acg-add.tsv"
 grep -q 'packs/it-add.tsv' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list packs/it-add.tsv"
 grep -q '^packs/meme-add.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file has no packs/meme-add.tsv paragraph"

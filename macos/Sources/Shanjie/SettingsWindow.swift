@@ -617,6 +617,7 @@ struct SettingsPageForm: View {
                     Toggle(MenuEntry.Text.medicalPack, isOn: Binding(get: { model.medicalPack }, set: { model.setMedicalPack($0) }))
                     Toggle(MenuEntry.Text.legalPack, isOn: Binding(get: { model.legalPack }, set: { model.setLegalPack($0) }))
                     Toggle(MenuEntry.Text.astroPack, isOn: Binding(get: { model.astroPack }, set: { model.setAstroPack($0) }))
+                    Toggle(MenuEntry.Text.acgmemePack, isOn: Binding(get: { model.acgmemePack }, set: { model.setAcgmemePack($0) }))
                 }
                 // docs/spec/decoder.md §6.1: all off by default. The adjacent-key checkbox is greyed (value kept) in the Eten layout, where
                 // the core does nothing with it.

@@ -79,6 +79,10 @@ pack	data/packs/astro-boost.tsv
 pack	data/packs/astro-protect.tsv
 pack	data/packs/astro-sources.tsv
 pack	data/packs/astro.json
+# The anime meme quote pack (docs/spec/lexicon-and-packs.md §4.4, §13): off until chosen, always bundled. Two runtime files only (no boost or
+# protect table); the build input acgmeme-manual.tsv stays out, like quotes-manual.tsv. check-app.sh checks them against acgmeme.json.
+pack	data/packs/acgmeme-add.tsv
+pack	data/packs/acgmeme.json
 #
 # Licences. LICENSE is the program's (Apache-2.0); the others are the notices of the data sources.
 license	LICENSE
