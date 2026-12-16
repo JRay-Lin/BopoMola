@@ -741,7 +741,7 @@ mod tests {
         );
     }
 
-    /// WIN-W6: `ReloadDriver` detects changes to all 8 packs (`meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, etc.) and preserves all 8 old pack bits on rebuild failure.
+    /// WIN-W6: `ReloadDriver` detects changes to all 9 packs (`meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, `acgmeme`, etc.) and preserves all 9 old pack bits on rebuild failure.
     #[test]
     fn reload_driver_tracks_and_preserves_all_eight_packs_on_failure() {
         let _one = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -752,7 +752,7 @@ mod tests {
         let initial = Settings::default();
         let mut driver = ReloadDriver::new(crate::testkit::repo_root().to_path_buf(), None, initial.clone());
         // Toggle meme, beauty, quotes, medical, legal, astro with shared=None (simulates rebuild failure):
-        // ReloadDriver must detect pack change (`apply` returns true) and keep all 8 old pack bits.
+        // ReloadDriver must detect pack change (`apply` returns true) and keep all 9 old pack bits.
         let mut next = initial.clone();
         next.pack_meme = false;
         next.pack_beauty = false;
@@ -763,7 +763,7 @@ mod tests {
         next.key_scheme = 0;
         assert!(driver.apply(next), "toggling meme/beauty/quotes/medical/legal/astro must trigger ReloadDriver");
         assert!(!driver.current.pack_medical && !driver.current.pack_legal && !driver.current.pack_astro, "failed rebuild must preserve medical/legal/astro=false");
-        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 8 old pack bits");
+        assert_eq!(engine::active_packs_mask(&driver.current), 29, "failed rebuild must preserve all 9 old pack bits");
 
         crate::testkit::restore_test_baseline();
     }

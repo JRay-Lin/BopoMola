@@ -672,7 +672,7 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
 /// WIN-W6 §3.1 + WIN-PACKS-MED-LEGAL + PACK-ASTRO + MEME9-S3: full 9-pack mask (`0x1FF`, default `29` = ACG | IT | Meme | Beauty, Quotes/Medical/Legal/Astro/Acgmeme off) across cold start and
 /// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, `acgmeme`, including mid-composition without breaking composition).
 #[test]
-fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
+fn all_nine_packs_default_mask_29_and_hot_switch_via_shared() {
     // Representative unique words from data/packs/{acg,it,meme,beauty,quotes}-add.tsv:
     const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // ㄌㄨㄛˊ-ㄒㄩㄢˊ-ㄕㄡˇ-ㄌㄧˇ-ㄐㄧㄢˋ -> 螺旋手裡劍
     const IT_KEYS: &str = "u / 6 a j 4 1 l 3 c j 4 f u 4"; // ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ -> 螢幕保護器

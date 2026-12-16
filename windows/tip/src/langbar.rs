@@ -19,7 +19,7 @@
 //!   (pixel cache holds bytes only, zero GDI handles at rest); `MenuGuard` / `HwndGuard` destroy transient popup
 //!   `HMENU` / `HWND` handles on every exit path; `LangBarButton` tracks `dll::OBJECTS`;
 //!   `detach()` breaks the back-reference to `TextService`, clears sinks, and drops cached pixels.
-//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 7 fixed pack names).
+//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 9 fixed pack names).
 
 use shanjie_win_proto::settings::{PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 #[cfg(test)]
