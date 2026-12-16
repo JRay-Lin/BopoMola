@@ -2468,7 +2468,6 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
         o.took_over = true;
         return Answer::Out(o);
     }
-    touch_activity();
     g.snap = None;
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         return Answer::NotReady;

@@ -5572,7 +5572,8 @@ mod tests {
                 Weights::F32(v) => v.clone(),
                 Weights::Q8 { at, scales, .. } => {
                     let mut out = vec![0f32; m.rows * m.cols];
-                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    let q = tl.raw.read_vec(*at, m.rows * m.cols);
+                    restore_rows(&q, scales, m.cols, &mut out);
                     out
                 }
             }
