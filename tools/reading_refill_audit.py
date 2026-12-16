@@ -183,7 +183,7 @@ def candidates(single, words, moe_char, moe_word, conc_char, conc_word, syllable
         lex_words = x["lex_words"]
         x["tier"] = ("T1" if x["in_concised"] else "T2" if x["dict_words"] and lex_words else "T2b" if x["dict_words"]
                      else "T3a" if x["in_moe"] and lex_words else "T3b" if x["in_moe"] else "TX")
-        policy = "primary" if "A" in x["class"] and x["moe_first"] else "secondary"   # 盤點時的暫定；primary 只在盲核判錯音後才寫進表（§4.3）
+        policy = "primary" if "A" in x["class"] and x["moe_first"] else "secondary"   # 盤點時的暫定；primary 只在盲核判錯音後才寫進表（docs/spec/lexicon-and-packs.md §2.15「分數」）
         best = x["best"]
         score = bo.REFILL_NEW_CHAR if best is None else best if policy == "primary" else min(bo.REFILL_SECONDARY, best)
         comp = by_syl.get(x["reading"], {})
@@ -237,7 +237,7 @@ S1_TIERS = ("T1", "T2")
 
 
 def select_s1(rows, pool):
-    """§7 S1：T1／T2、字不屬 A 類也不在受污染詞池、不是新音節或 has_single 翻轉、不會排第一（G4 留給 S2）、不改異體類（G6）的對，一律 secondary。"""
+    """S1（docs/spec/lexicon-and-packs.md §2.15）：T1／T2、字不屬 A 類也不在受污染詞池、不是新音節或 has_single 翻轉、不會排第一（G4 留給 S2）、不改異體類（G6）的對，一律 secondary。"""
     keep = []
     for x in rows:
         if x["tier"] not in S1_TIERS or "A" in x["class"] or x["char"] in pool:
@@ -332,7 +332,7 @@ def pushcap(base, cand, protect):
 
 
 def is_clean(kind, evidence):
-    """§10：孿生列與 Track A 專用批次的判決不乾淨；其餘要有至少一項乾淨證據（辭典、Unihan、乾淨批次的盲核）。"""
+    """docs/spec/lexicon-and-packs.md §2.15「乾淨」：孿生列與 Track A 專用批次的判決不乾淨；其餘要有至少一項乾淨證據（辭典、Unihan、乾淨批次的盲核）。"""
     toks = evidence.split()
     if kind != "char" or any(t.startswith(f"盲核:{TRACK_A_BATCH}") or t == "錯音" for t in toks):
         return False
@@ -1099,9 +1099,9 @@ def main():
         raw = open(a.table, "rb").read()
         text = raw.decode("utf-8")
         heads = header_batches(text)
-        archived = sorted(os.listdir(a.batches))
+        archived = sorted(b for b in os.listdir(a.batches) if os.path.isdir(os.path.join(a.batches, b)))   # 批次是子資料夾；根目錄的檔（batch 寫的 key.tsv）不算
         bad = [b for b in archived if b not in heads or batch_sha(os.path.join(a.batches, b)) != heads[b]] + [b for b in heads if b not in archived]
-        if bad:                                     # 票從存檔讀，表頭的批次雜湊照抄：兩者不一致時先用 check --batches 對齊，不寫出抄來的雜湊
+        if bad:                                     # 票從存檔讀，表頭的批次雜湊照抄：存檔裡的批次與表頭的 # batch 列要一一對上、雜湊相同，不寫出抄來的雜湊
             sys.exit(f"s2: the batch archive and the table header differ for {' '.join(sorted(set(bad)))}")
         if a.report and os.path.realpath(a.report) in {os.path.realpath(a.table), os.path.realpath(a.out or a.table)}:
             sys.exit("s2: --report must not be the table it reads or writes")
