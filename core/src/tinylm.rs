@@ -2272,15 +2272,19 @@ fn sync_pred(g: &mut Option<Scratch>, now: u64) {
 }
 
 /// docs/spec/privacy.md §5.2: forget the row's cache now if the slot is free (a poisoned one too); when it is in use, its loan does it on return.
+/// Whatever the cache's epoch: another clear may move the epoch on while this one holds the lock, and is then turned away.
 fn forget_pred_in(slot: &ScratchSlot, epoch: &std::sync::atomic::AtomicU64) {
+    let forget = |g: &mut Option<Scratch>| {
+        if let Some(c) = g.as_mut().and_then(|s| s.pred.as_mut()) {
+            c.forget();
+            c.epoch = epoch.load(std::sync::atomic::Ordering::SeqCst);
+        }
+    };
     match slot.cell.try_lock() {
-        Ok(mut g) => sync_pred(&mut g, epoch.load(std::sync::atomic::Ordering::SeqCst)),
+        Ok(mut g) => forget(&mut g),
         Err(std::sync::TryLockError::Poisoned(p)) => {
             let mut g = p.into_inner();
-            if let Some(c) = g.as_mut().and_then(|s| s.pred.as_mut()) {
-                c.forget();
-                c.epoch = epoch.load(std::sync::atomic::Ordering::SeqCst);
-            }
+            forget(&mut g);
             drop(g);
             slot.cell.clear_poison();
         }
@@ -3028,6 +3032,13 @@ impl TinyLm {
     /// so the LLs are bit for bit those of a fresh scratch; on Apple Accelerate this holds for `d >= APPLE_PREFIX_KV_MIN_D`, the models it is used
     /// for).
     pub fn ll_pred_at(&self, cands: &[&str], key: &str, epoch: u64) -> Option<Result<Vec<f64>, TinyLmError>> {
+        self.ll_pred_at_with_hook(cands, key, epoch, || {})
+    }
+
+    /// `ll_pred_at`, calling `locked` right after it takes the row's scratch (a test clears the left text there).
+    fn ll_pred_at_with_hook(
+        &self, cands: &[&str], key: &str, epoch: u64, locked: impl FnOnce(),
+    ) -> Option<Result<Vec<f64>, TinyLmError>> {
         let k = if key == SENTINEL && self.left_len.is_none() { "" } else { key };
         let mut seqs = Vec::with_capacity(cands.len());
         for c in cands {
@@ -3056,18 +3067,19 @@ impl TinyLm {
             }
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
+        g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
+        // A loan on the row's slot, so a `trim_memory` that finds it in use drops it on return (SEC-3A-01), and a `forget_pred_prefix` that finds it
+        // in use forgets the cache on return; made before the epoch is checked again, so giving up there returns it too.
+        let mut loan = ScratchLoan::Locked { slot: &self.pred_scratch, guard: Some(g), pred_epoch: Some(&self.pred_epoch) };
+        locked();
         if stale() {
             return None;
         }
-        let sc = g.get_or_insert_with(|| Scratch::new(self.layers.len(), self.d, self.ctx, self.v));
-        let c = sc.pred.get_or_insert_with(|| PredCache::new(self.layers.len(), self.d, self.ctx, epoch));
+        let c = loan.as_mut().pred.get_or_insert_with(|| PredCache::new(self.layers.len(), self.d, self.ctx, epoch));
         if c.epoch != epoch {
             c.forget();
             c.epoch = epoch;
         }
-        // A loan on the row's slot, so a `trim_memory` that finds it in use drops it on return (SEC-3A-01), and a `forget_pred_prefix` that finds it
-        // in use forgets the cache on return.
-        let mut loan = ScratchLoan::Locked { slot: &self.pred_scratch, guard: Some(g), pred_epoch: Some(&self.pred_epoch) };
         Some(self.shared_prefix_ll(Backend::DEFAULT, &seqs, loan.as_mut(), true, || {}))
     }
 
@@ -8450,6 +8462,19 @@ mod tests {
         m.forget_pred_prefix();
         assert!(m.ll_pred_at(&cands, &key, planned).is_none(), "a stale row job does not run the model");
         assert_eq!(m.pred_kept_len(), 0, "nor keeps its text");
+        assert_eq!(call(), (want.clone(), full));
+
+        // Cleared right after a call took the scratch, before it checks the epoch again: it gives up, and the cache is forgotten on its return.
+        assert!(kept_token_bits(&m).iter().any(|&t| t != 0), "premise: the cache holds tokens");
+        assert!(m.ll_pred_at_with_hook(&cands, &key, m.pred_epoch(), || m.forget_pred_prefix()).is_none());
+        assert_eq!(m.pred_kept_len(), 0, "a call that gives up forgets the cache");
+        assert!(kept_token_bits(&m).iter().all(|&t| t == 0), "and zeroes its tokens");
+        assert_eq!(call(), (want.clone(), full));
+
+        // Two overlapping clears: the first holds the scratch having read the epoch the cache was filled in, so the second is turned away. Holding
+        // the lock is enough to forget, whatever the epoch says.
+        forget_pred_in(&m.pred_scratch, &m.pred_epoch);
+        assert!(kept_token_bits(&m).iter().all(|&t| t == 0), "a clear that has the scratch forgets a cache of the same epoch too");
         assert_eq!(call(), (want.clone(), full));
 
         // Poisoned while held: the next call does not reuse the kept prefix.
