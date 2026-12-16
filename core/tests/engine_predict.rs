@@ -3605,7 +3605,7 @@ fn the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on(
 }
 
 /// §3.3 step 8 reads the left text the rerank jobs read (`left_full` for a model declaring a left length), not the 2 characters of `left`: the row is
-/// ordered by the model's log10 P per character under `key_for_len` of the whole left text.
+/// ordered by the model's log10 P per character under `key_for_pred` of the whole left text.
 #[test]
 fn the_small_model_reads_the_whole_left_text() {
     let left = "我想喝一杯";
@@ -3617,7 +3617,7 @@ fn the_small_model_reads_the_whole_left_text() {
     assert!(tl.left_len().is_some(), "premise: the shipped model declares a left length");
     let n = plain.iter().map(|w| w.chars().count()).max().unwrap();
     let words: Vec<&str> = plain.iter().map(String::as_str).collect();
-    let ll = tl.ll_pred(&words, &tl.key_for_len(left, n)).expect("the row scratch is free").unwrap();
+    let ll = tl.ll_pred(&words, &tl.key_for_pred(left, n)).expect("the row scratch is free").unwrap();
     let mut want: Vec<(f64, &String)> = ll.iter().zip(&plain).map(|(v, w)| (v / w.chars().count() as f64, w)).collect();
     want.sort_by(|a, b| b.0.total_cmp(&a.0));
     assert_eq!(on, want.into_iter().map(|(_, w)| w.clone()).collect::<Vec<_>>());
