@@ -725,9 +725,16 @@ def append_creators(lex_dir=LEX, creators=CREATORS, acg_add=ACG_ADD, it_add=bo.I
         with open(path(n), encoding="utf-8", newline="") as f:
             return f.read()
     mine = TAGS[1:] + bo.REFILL_TAGS   # 舊版寫的 refill-pred 孿生列也換掉
-    add = _lines(read("names-add.tsv"))
-    had_refill = any(l.split("\t")[3].rstrip("\n") in bo.REFILL_TAGS for l in add)
-    add = [l for l in add if l.split("\t")[3].rstrip("\n") not in mine]
+    add_all = _lines(read("names-add.tsv"))
+    had_refill = any(l.split("\t")[3].rstrip("\n") in bo.REFILL_TAGS for l in add_all)
+    add = [l for l in add_all if l.split("\t")[3].rstrip("\n") not in mine]
+    if refill and os.path.exists(refill):     # 檔尾名字（creator、store、school-list）的孿生列兩支建置都不寫：中止，不靜靜漏掉
+        tail = {l.split("\t")[1] for l in add_all if l.split("\t")[3].rstrip("\n") in WORD_TAGS}
+        tail |= {l.split("\t")[0] for src in (creators, stores, schools) for _n, l in creator_lines(src)}
+        tail -= {l.split("\t")[1] for l in add}
+        stray = sorted({w for _n, kind, w, *_ in bo.read_refill(refill) if kind == "twin" and w in tail})
+        if stray:
+            raise SystemExit(f"{refill}: twins of creator, store or school-list names: {' '.join(stray)}; change the reading in their own source file instead")
     base = base or (bap.base_lexicon() if lex_dir == LEX else ime.Lexicon(path("mcbpmf-data.txt")))
     # 孿生列只給名單層本身的名字（檔尾以外的列）；creator、store、school-list 的名字要換讀音，改它們自己的來源檔
     refill_add = refill_names_rows(add, refill, {s for syls in base.by_reading for s in syls}) if refill else []

@@ -728,9 +728,9 @@ def s2_words(words, moe_word, conc_word, moe_char, conc_char, marks, prim, twloc
             raise SystemExit(f"named word {w} {reading} is not in the word allow list")
         if em.held(w, new):                                          # --held 明確擋下的點名詞不出
             continue
+        tok = named_check(w, new, kind, ref, lexw, moe_word, conc_word, moe_char, conc_char, s1rows)   # 先核對依據，W1、W2 已出同一列也一樣
         if any(x[0] == w and x[1] == new for x in out):              # W1、W2 已經出了同一列（白名單上的點名詞也可能走那兩條路）
             continue
-        tok = named_check(w, new, kind, ref, lexw, moe_word, conc_word, moe_char, conc_char, s1rows)
         if em.emit(w, new):
             out.append((w, new, tok, "named"))
         else:
@@ -1096,7 +1096,15 @@ def main():
         print(f"batch: {len(items)} characters ({sum(len(v) for v in pairs.values())} table pairs) in {len(range(0, len(items), BATCH_ROWS))} batches; written to {a.out}")
         return
     if a.cmd == "s2":
-        text = open(a.table, encoding="utf-8").read()
+        raw = open(a.table, "rb").read()
+        text = raw.decode("utf-8")
+        heads = header_batches(text)
+        archived = sorted(os.listdir(a.batches))
+        bad = [b for b in archived if b not in heads or batch_sha(os.path.join(a.batches, b)) != heads[b]] + [b for b in heads if b not in archived]
+        if bad:                                     # 票從存檔讀，表頭的批次雜湊照抄：兩者不一致時先用 check --batches 對齊，不寫出抄來的雜湊
+            sys.exit(f"s2: the batch archive and the table header differ for {' '.join(sorted(set(bad)))}")
+        if a.report and os.path.realpath(a.report) in {os.path.realpath(a.table), os.path.realpath(a.out or a.table)}:
+            sys.exit("s2: --report must not be the table it reads or writes")
         s1lines = text.split("\n")
         s1lines = s1lines[:s1lines.index(S2_MARK)] if S2_MARK in s1lines else s1lines
         s1rows = {(p[1], p[2]): p[5] for p in (l.split("\t") for l in s1lines if not l.startswith("#")) if len(p) == 7 and p[0] == "char"}
@@ -1133,7 +1141,7 @@ def main():
         print(f"S2: {len(srows)} pairs: " + ", ".join(f"{k} {pol[k]}" for k in sorted(pol)) + "; rules " + ", ".join(f"{k} {rule[k]}" for k in sorted(rule))
               + f"; twins " + ", ".join(f"{k} {paths[k]}" for k in sorted(paths)) + f"; skipped {dict(why)}")
         if a.check:
-            same = new == text
+            same = new.encode("utf-8") == raw
             print("s2 --check: " + ("the table matches" if same else "the table differs from what s2 makes"))
             leak = leaked_held(held, LEX)
             if leak:

@@ -801,6 +801,11 @@ class AppendCreators(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, msg):
                 self.run_append(self.CREATORS_TXT, refill=text)
 
+    def test_a_twin_of_a_store_creator_or_school_list_name_stops_the_append(self):
+        """S2 (PR #489 review): neither builder writes a twin for a tail name, so the append stops instead of dropping it."""
+        with self.assertRaisesRegex(SystemExit, "twins of creator, store or school-list names: 動國"):
+            self.run_append(None, self.STORES_TXT, refill="twin\t動國\tㄉㄨㄥˋ ㄍㄨㄛˇ\ttwin\tno\tx\t\n")
+
     def test_the_names_side_and_the_overlay_side_reject_a_bad_table_the_same_way(self):
         """S2 (PR #485 review): both sides parse reading-refill.tsv with build_overlay.read_refill, so one bad row stops both with the same message."""
         bad = "twin\t爸爸\tㄅㄚ ㄅㄚ˙\ttwin\tno\tx\t-1\n"     # a cap of -1 has no decimal point
