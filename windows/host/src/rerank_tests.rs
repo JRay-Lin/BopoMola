@@ -3685,6 +3685,17 @@ fn trim_memory_guards_quiet_activity_and_release_os_trim() {
     check(!probe::rr_quiet() && !probe::pred_quiet(), "is_quiet() is false while done jobs wait");
     check(!engine::trim_memory(false), "trim_memory(false) skips while owner/composing/done jobs active");
 
+    // 3b. After Enter commits, the focused owner stays set but nothing is composing and RR/PRED
+    //     drain: the idle trim must run (the common "typed, then walked away" state).
+    let o = key(a, kind(ENTER));
+    check(o.commit == texts().1 && o.preedit.is_empty(), "Enter commits the reranked text");
+    wait_for("RR and PRED are quiet after the commit", || {
+        let _ = engine::poll(a, 0);
+        probe::rr_quiet() && probe::pred_quiet()
+    });
+    check(probe::owner() == Some(a), "the committing connection still owns the engine");
+    check(engine::trim_memory(false), "trim_memory(false) runs with a focused owner after a commit");
+
     // 4. Monotonic `LAST_ACTIVITY_SECS`: non-owner `poll()`, `pick()`, `set_ascii()`, `release()`
     //    MUST NOT overwrite `LAST_ACTIVITY_SECS`, while owner `poll()` DOES update it (`SEC-3B-06`).
     let t0 = engine::now_secs();

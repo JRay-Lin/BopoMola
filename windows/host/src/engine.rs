@@ -574,8 +574,10 @@ fn drop_displaced_engines(a: Option<EngineBox>, b: Option<EngineBox>) {
 
 /// Reclaims cached core working memory (`shanjie_engine_trim_memory`) and, when Simplified Chinese
 /// output is disabled, unloads the OpenCC converter (`SEC-3B-04`).
-/// - `!force` (periodic idle trim): uses `SHARED.try_lock()` and skips if an owner, active
-///   composition, parked rebuild engine, or any queued/running/unapplied `RR`/`PRED` job is present.
+/// - `!force` (periodic idle trim): uses `SHARED.try_lock()` and skips if an active composition,
+///   parked rebuild engine, or any queued/running/unapplied `RR`/`PRED` job is present. A focused
+///   owner alone does not block it: after a commit the owner stays set until focus leaves, and
+///   `shanjie_engine_trim_memory` leaves composition, context and ownership untouched.
 /// - `force` (OS low-memory notification): acquires `SHARED.lock()` and trims non-destructively.
 /// Returns `true` when trim ran, `false` when skipped (busy or not idle).
 #[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
@@ -594,7 +596,7 @@ pub fn trim_memory(force: bool) -> bool {
             // SEC-3B-04: evaluate `RR` and `PRED` in separate statements (strictly non-nested lock order).
             let rr_quiet = rr().is_quiet();
             let pred_quiet = pred::is_quiet();
-            if g.owner.is_some() || g.composing || g.pending_eng.is_some() || !rr_quiet || !pred_quiet {
+            if g.composing || g.pending_eng.is_some() || !rr_quiet || !pred_quiet {
                 return false;
             }
         }

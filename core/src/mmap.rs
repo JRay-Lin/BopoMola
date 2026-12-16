@@ -1691,7 +1691,7 @@ mod tests {
     }
 
     /// FD hygiene test (`RLIMIT_NOFILE = 256` guard):
-    /// - Steady-state FD delta for full `Engine::new_with_packs` + `load_lm` + `load_tinylm` + `load_colloquial` is `<= 8`.
+    /// - Steady-state FD delta for full `Engine::new_with_packs` + `load_lm` + `load_tinylm` + `load_colloquial` is `<= 9` (`tinylm.sjtl` is a `BlockFile` too).
     /// - 100 consecutive `Engine::new_shared` pack switches add `0` FDs.
     #[cfg(unix)]
     #[test]
