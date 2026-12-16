@@ -795,7 +795,7 @@ class AppendCreators(unittest.TestCase):
         self.run_append(self.CREATORS_TXT, self.STORES_TXT, self.SCHOOLS_TXT, refill="")
         self.assertEqual(self.three_files(), without, "an emptied table takes the twin away again")
 
-    def test_a_names_twin_off_by_two_or_already_there_stops_the_append(self):
+    def test_a_names_twin_already_there_stops_the_append(self):
         for text, msg in (("twin\t爸爸\tㄅㄚ ㄇㄥ\ttwin\tno\tx\t\n", "syllables the base lacks"), ("twin\t爸爸\tㄅㄚ ㄅㄚ\ttwin\tno\tx\t\n", "already has the reading"),
                           ("twin\t爸爸\tㄅㄚ ㄅㄚ˙\ttwin\tyes\tx\t\n", "bad refill row")):
             with self.assertRaisesRegex(SystemExit, msg):

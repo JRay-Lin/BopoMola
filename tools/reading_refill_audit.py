@@ -253,7 +253,7 @@ def table_rows(rows, policy="secondary", caps=None):
     return [f"char\t{x['char']}\t{x['reading']}\t{policy}\t{x['clean']}\t{x['evidence']}\t{caps.get((x['char'], x['reading']), '')}\n" for x in rows]
 
 
-BATCH_ROWS, BATCH_WORDS = 150, 12   # 盲核每份至多幾題、每題至多幾個例詞（計畫 §5）
+BATCH_ROWS, BATCH_WORDS = 150, 12   # 盲核每份至多幾題、每題至多幾個例詞
 
 
 def batch_items(chars, single, words, moe_char, moe_word, conc_char, conc_word, extra):
@@ -406,7 +406,7 @@ def check(path, batches=None):
 
 
 
-# ---- S2（計畫 Rev 6d R6.2–R6.4；docs/spec/lexicon-and-packs.md §2.15「S2：辭典門檻程式化」）----
+# ---- S2（LEX-READING-REFILL-1 S2；docs/spec/lexicon-and-packs.md §2.15「S2：辭典門檻程式化」）----
 S2_MARK = "# S2"          # 這一行之後是 s2 子命令產生的列；之前的資料列（S1）一列都不動
 HIGH_FREQ = -5.5           # 高頻護欄與 tw-conv 鎖：字現有最高單字分數 ≥ 這個值
 QUOTE = re.compile(r"[「『]([^」』]+)[」』]")
@@ -421,7 +421,7 @@ CANTO_WORDS = frozenset((
     "脆肉鯇",   # 粵語：脆肉草魚（疊加層 wikt）
     "黑鯇",     # 粵語：青魚（疊加層 wikt）
 ))
-# 點名的詞級缺口（R6.4）：(詞, 新讀音, 依據種類, 依據)。依據種類：簡編本單字／重編本單字（依據＝那個字）、重編本詞條（依據＝辭典詞條）。
+# 點名的詞級缺口：(詞, 新讀音, 依據種類, 依據)。依據種類：簡編本單字／重編本單字（依據＝那個字）、重編本詞條（依據＝辭典詞條）。
 NAMED = (
     ("肉燥", "ㄖㄡˋ ㄙㄠˋ", "重編本詞條", "肉燥"),
     ("睚眥", "ㄧㄚˊ ㄗˋ", "重編本詞條", "睚眥"),
@@ -499,7 +499,7 @@ def word_index(src):
 
 
 def s2_gate(c, r, best, marks, twlock, moe_idx, conc_char, conc_word, conc_idx):
-    """R6.2 的單字辭典門檻，依序判、第一條命中就定 → 規則代號（E1、M1 通過；WO 交詞級；其餘 reject）。"""
+    """S2 的單字辭典門檻，依序判、第一條命中就定 → 規則代號（E1、M1 通過；WO 交詞級；其餘 reject）。"""
     if c in twlock and best is not None and best >= HIGH_FREQ:
         return "L"
     if r in conc_char.get(c, ()):
@@ -575,7 +575,7 @@ def variant_class_batch(single, adds):
 
 
 def s2_single(rows, s1pairs, votes, marks, twlock, moe_word, conc_char, conc_word, single, held):
-    """R6.2：S0 候選減去 S1 表裡的對 → [(字, 讀音, 政策, 依據, 規則)]；新音節的對不寫（G3，S3 做）。held＝{(字, 讀音): 閘門}（G1、G2、G5–G8 量到的）。"""
+    """S2 單字：S0 候選減去 S1 表裡的對 → [(字, 讀音, 政策, 依據, 規則)]；新音節的對不寫（G3，S3 做）。held＝{(字, 讀音): 閘門}（G1、G2、G5–G8 量到的）。"""
     out, adds = [], collections.defaultdict(set)
     moe_idx, conc_idx = word_index(moe_word), word_index(conc_word)
     for x in rows:
@@ -602,6 +602,9 @@ def s2_single(rows, s1pairs, votes, marks, twlock, moe_word, conc_char, conc_wor
             elif rule == "L":
                 ev = f"{x['evidence']} 閘門:TW" + (f" 盲核:{b}" if b else "")
             out.append([c, r, "reject", ev, rule])
+    for c, r in held:                               # --held 擋下的對不會寫進詞庫，G6 不能把它算成這一批補上的讀音
+        if c in adds:
+            adds[c].discard(r)
     while True:                                     # G6：整批異體類；被擋的字這一批的讀音全部 held，再重算到不變
         bad = variant_class_batch(single, adds)
         if not bad:
@@ -649,7 +652,7 @@ def word_class_changes(words, single, twins):
 
 
 class Emitter:
-    """W1、W2、點名清單共用的跳過規則（R6.3）：一列連同它的一不變調列，有任何一列和詞已有的讀音或同一批前面列產生的重複、或含基底沒有的音節，就不出。
+    """W1、W2、點名清單共用的跳過規則：一列連同它的一不變調列，有任何一列和詞已有的讀音或同一批前面列產生的重複、或含基底沒有的音節，就不出。
     drop＝閘門擋下的 {(詞, 讀音 tuple)}：主列或它的變調列有任何一個在裡面，整個家族都不出（擋下 不好 ㄅㄨˋ ㄏㄠˋ 時，ㄅㄨˊ ㄏㄠˋ 不能再把它當變調列帶回來）。"""
 
     def __init__(self, have, syllables, skip_words, drop=frozenset()):
@@ -723,7 +726,7 @@ def s2_words(words, moe_word, conc_word, moe_char, conc_char, marks, prim, twloc
         new = tuple(reading.split(" "))
         if (w, new) not in allow:
             raise SystemExit(f"named word {w} {reading} is not in the word allow list")
-        if em.held(w, new):                                          # --held 明確擋下的點名詞（R6.9：停下回報後由指揮決定）
+        if em.held(w, new):                                          # --held 明確擋下的點名詞不出
             continue
         if any(x[0] == w and x[1] == new for x in out):              # W1、W2 已經出了同一列（白名單上的點名詞也可能走那兩條路）
             continue
@@ -731,16 +734,16 @@ def s2_words(words, moe_word, conc_word, moe_char, conc_char, marks, prim, twloc
         if em.emit(w, new):
             out.append((w, new, tok, "named"))
         else:
-            raise SystemExit(f"named word {w} {reading} was skipped ({dict(em.why)}); stop and report (plan R6.9)")
+            raise SystemExit(f"named word {w} {reading} was skipped ({dict(em.why)}); stop and report")
     made = {(w, r) for w, rs, _, _ in out for r in em.family(w, rs)}     # 含跟著主列產生的一不變調列
     missing = sorted(f"{w} {' '.join(r)}" for w, r in allow - made if not em.held(w, r))
     if missing:
-        raise SystemExit(f"allow-list rows not made by W1, W2 or the named list: {'; '.join(missing)}; stop and report (plan R6.9)")
+        raise SystemExit(f"allow-list rows not made by W1, W2 or the named list: {'; '.join(missing)}; stop and report")
     return out, em.why
 
 
 def named_check(w, new, kind, ref, lexw, moe_word, conc_word, moe_char, conc_char, s1rows):
-    """R6.4 的核對：(a) 依據在指定辭典、指定種類裡真的有；(b) 新讀音只在指定位置和詞的某個現有讀音不同；(c) 單字依據的 token 出現在 S1 表同一個（字, 讀音）那一列。回傳依據欄字串。"""
+    """點名清單的核對：(a) 依據在指定辭典、指定種類裡真的有；(b) 新讀音只在指定位置和詞的某個現有讀音不同；(c) 單字依據的 token 出現在 S1 表同一個（字, 讀音）那一列。回傳依據欄字串。"""
     if w not in lexw:
         raise SystemExit(f"named word {w} is not in the lexicon")
     near = min(lexw[w], key=lambda x: sum(a != b for a, b in zip(x, new)))
@@ -907,7 +910,7 @@ def self_test():
 
 
 def s2_self_test():
-    """計畫 Rev 6d R6.7 5a／5b 的合成案例。"""
+    """S2 的合成案例。"""
     E = collections.defaultdict(lambda: collections.defaultdict(set))
     idx = lambda d: word_index(d)
     marks = {"甲": [("ㄐㄧㄚˇ", None), ("ㄍㄜ", "又音"), ("ㄍㄜˇ", "讀音"), ("ㄍㄜˋ", None), ("ㄍㄜˊ", None)],
@@ -942,6 +945,11 @@ def s2_self_test():
     a, b = next(iter(fold.items())) if fold else ("乚", "乙")
     assert variant_class_batch({a: {"ㄅ": 0}, b: {"ㄅ": 0}}, {a: {"ㄆ"}}) == {a}, "a reading on one side of a fold pair splits the class"
     assert variant_class_batch({a: {"ㄅ": 0}, b: {"ㄅ": 0}}, {a: {"ㄆ"}, b: {"ㄆ"}}) == set(), "the same reading on both sides keeps it: judged as a batch"
+    pair = [{"char": c, "reading": "ㄆ", "flags": [], "best": -7.0, "class": {"A"}, "evidence": "簡編本"} for c in (a, b)]
+    vs2 = {(c, "ㄆ"): ("C9", {"sonnet": yes, "haiku": yes}) for c in (a, b)}
+    got = {r[0]: r[2] for r in s2_single(pair, set(), vs2, {}, set(), {}, {a: ["ㄆ"], b: ["ㄆ"]}, {},
+                                          {a: {"ㄅ": 0}, b: {"ㄅ": 0}}, {(a, "ㄆ"): "G7"})}
+    assert got == {a: "held", b: "held"}, f"G6 must not count a --held pair as added: holding {a} ㄆ splits the class unless {b} ㄆ is held too ({got})"
     # 詞級：W1、W2、點名清單與跳過規則
     syl = {"ㄅㄨˋ", "ㄅㄨˊ", "ㄏㄠˋ", "ㄏㄠˇ", "ㄉㄧㄚ", "ㄉㄧㄝ", "ㄗ", "ㄗˇ", "ㄐㄧㄚˇ", "ㄍㄜˋ", "ㄏㄨㄛ", "ㄌㄨˇ", "ㄅㄧˋ", "ㄇㄧˋ", "ㄆㄥˊ", "ㄧㄡˇ"}
     words = [("不好", ("ㄅㄨˋ", "ㄏㄠˇ"), "base"), ("嗲嗲", ("ㄉㄧㄚ", "ㄉㄧㄚ"), "overlay"), ("收嗲", ("ㄉㄧㄚ", "ㄉㄧㄚ"), "overlay"),
@@ -1017,14 +1025,14 @@ def main():
     sl.add_argument("out")
     sl.add_argument("--held", help="被解碼閘門擋下的對：每行 字<TAB>讀音<TAB>閘門代號（例如 G7）；寫成 held 列")
     sl.add_argument("--cap", help="pushcap 的輸出：每行 字<TAB>讀音<TAB>分數上限；寫進第 7 欄")
-    bt = sub.add_parser("batch", help="乾淨批次的盲核題目（判準(1)，計畫 §5）：表中 primary／secondary／held 列的字，一字一題")
+    bt = sub.add_parser("batch", help="乾淨批次的盲核題目（判準(1)）：表中 primary／secondary／held 列的字，一字一題")
     bt.add_argument("out", help="輸出資料夾（不存在）：<批次>/input.tsv 給核對者；key.tsv（題號→表中的對）只給 main，放在批次資料夾之外")
     bt.add_argument("--table", default=bo.REFILL)
     bt.add_argument("--prefix", default="C", help="批次代號的開頭（乾淨批次 C；E 開頭的保留給 Track A 專用批次）")
     bt.add_argument("--first", type=int, default=1, help="第一份的編號（接續之前的批次）")
     bt.add_argument("--candidates", action="store_true", help="另把詞庫對辭典的全部候選對（candidates 子命令那一份）也出題")
     bt.add_argument("--skip-items", nargs="*", help="之前批次的 input.tsv：字與讀音清單都相同的題跳過")
-    s2 = sub.add_parser("s2", help="S2：辭典門檻程式化重篩（計畫 Rev 6d R6.2–R6.4），在表尾 # S2 之後重產 S2 的列；S1 的資料列不動")
+    s2 = sub.add_parser("s2", help="S2：辭典門檻程式化重篩，在表尾 # S2 之後重產 S2 的列；S1 的資料列不動")
     s2.add_argument("--table", default=bo.REFILL)
     s2.add_argument("--batches", required=True, help="盲核存檔的資料夾（每批 out-sonnet.tsv、out-haiku.tsv）")
     s2.add_argument("--held", help="閘門擋下的：每行 字或詞<TAB>讀音<TAB>G<編號>（單字寫成 held 列；多字詞不產生）")
@@ -1102,12 +1110,8 @@ def main():
         wrows, why = s2_words(words, mw, cw, mc, cc, marks, prim, tw_multi(), s1rows, bo.base_syllables(base), skip,
                               drop={k for k in held if len(k[0]) > 1})
         vbad = word_class_changes(words, single, [(w, r) for w, r, _, _ in wrows])
-        stop = sorted(w for w in vbad if w in {n[0] for n in NAMED})
-        if stop:
-            sys.exit(f"G6: the named words {' '.join(stop)} would change a variant class; stop and report (plan R6.9), or hold them with --held")
-        if vbad:
-            print(f"G6: twins not made because they change a variant class: {' '.join(sorted(vbad))}")
-            wrows = [x for x in wrows if x[0] not in vbad]
+        if vbad:                                    # 孿生列全在白名單上：名單上的列沒產生就中止，不靜靜拿掉
+            sys.exit(f"G6: the twins {' '.join(sorted(vbad))} would change a variant class; stop and report, or hold them with --held")
         sha = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest()
         empty = hashlib.sha256(b"").hexdigest()
         inputs = [("moedict-revised-json", sha(readings.MOEDICT)), ("concised-zip", sha(bo.CONCISED)), ("mcbpmf-data.txt", sha(bo.BASE)),

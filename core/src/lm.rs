@@ -3205,11 +3205,11 @@ fn col(text: &str, k: usize) -> impl Iterator<Item = &str> {
 /// Column 4 of an overlay or names row that adds a reading to a word the lexicon already holds (`data/lexicon/reading-refill.tsv`,
 /// docs/spec/lexicon-and-packs.md §1.4, §2.15): the row does not make its word an overlay word, so the word's other readings keep their
 /// scores and the row itself is not capped either.
-/// A `REFILL_TAG` row adds a secondary reading: the decoder and the homophone window list it, the zhuyin prediction list does not (`PredExcl`).
+/// A `REFILL_TAG` row adds a reading to a character or word the lexicon already holds (a primary or secondary character reading, or a
+/// multi-character twin): the decoder and the homophone window list it, the zhuyin prediction list does not (`PredExcl`).
 pub const REFILL_TAG: &str = "refill";
 
-/// Column 4 of a refill row whose reading the zhuyin prediction list keeps (a word's primary reading, a multi-character twin, the reading of a
-/// character the lexicon did not hold): capped like a `REFILL_TAG` row, predicted like any other row.
+/// Column 4 of a refill row for a character the lexicon did not hold: capped like a `REFILL_TAG` row, predicted like any other row.
 pub const REFILL_PRED_TAG: &str = "refill-pred";
 
 /// Whether column 4 is one of the two refill tags (neither makes its word an overlay word).
