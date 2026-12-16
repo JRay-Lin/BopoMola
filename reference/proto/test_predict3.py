@@ -37,5 +37,20 @@ class Order(unittest.TestCase):
             self.assertEqual(P3.rank_s(tiers, w), P3.rank_c(cands, sc, w), w)
 
 
+class Refill(unittest.TestCase):
+    def test_excluded_reading_is_skipped_before_the_dedupe(self):
+        """docs/spec/prediction.md §2.6：idx.excl 的（讀音, 詞）不進候選，同一個詞的其他讀音照常補上；compatible_entries（數字判讀的 lp_z）不過濾。"""
+        from test_predict import mklex
+        import predict as P
+        lex = mklex([("ㄋㄚˋ", "那", -1.2), ("ㄋㄚˇ", "那", -1.1), ("ㄋㄧˇ", "你", -1.0)])
+        lex.pred_excl = {("ㄋㄚˇ", "那")}
+        idx = P.Index(lex)
+        ref = {e[0]: e[3] for e in P3.reference(idx, U("ㄋ"), "P")}
+        allc = {e[0]: e[3] for e in P3.compatible_entries(idx, U("ㄋ"), "P")}
+        self.assertEqual(ref["那"], "ㄋㄚˋ")     # 分數較高的 ㄋㄚˇ 被排除，去重後留下 ㄋㄚˋ
+        self.assertEqual(allc["那"], "ㄋㄚˇ")
+        self.assertEqual(ref["你"], allc["你"])
+
+
 if __name__ == "__main__":
     unittest.main()

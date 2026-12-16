@@ -87,7 +87,7 @@ fn refill_rows_push_out_only_free_entries() {
         let raw: std::collections::HashMap<String, f64> = window.entries(&key).iter().map(|(w, s)| (w.to_string(), *s)).collect();
         let now: Vec<String> = shipped.entries(&key).iter().take(core::PER_KEY).map(|(w, _)| w.to_string()).collect();
         for (w, s) in before.entries(&key).iter().take(core::PER_KEY) {
-            let free = (raw.get(&w.to_string()).copied().unwrap_or(*s) - (-7.90389321)).abs() < 1e-6 && lm.count(w) == 0 && !protect.contains(&w.to_string());
+            let free = (raw.get(&w.to_string()).copied().unwrap_or(*s) - (-7.90389321)).abs() < 1e-9 && lm.count(w) == 0 && !protect.contains(&w.to_string());
             if !free && !now.iter().any(|x| *x == w.to_string()) {
                 bad.push(format!("{r} {w}"));
             }

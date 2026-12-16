@@ -682,7 +682,7 @@ def creator_rows(sources, taken, scores, chars, names_readings=frozenset(), skip
 
 
 def refill_names_rows(rows, path, syllables):
-    """docs/spec/lexicon-and-packs.md §2.15：reading-refill.tsv 的 twin 列裡、詞是名單層名字（rows 是名單層去掉檔尾 refill 列後的列）的，產生標籤 refill 的列：
+    """docs/spec/lexicon-and-packs.md §2.15：reading-refill.tsv 的 twin 列裡、詞是名單層名字（rows 是名單層去掉檔尾 refill 列後的列）的，產生標籤 refill-pred 的列：
     讀音和這個名字某一現有讀音只差一個位置，分數＝那些來源列的最高分 − 1e-6（同名異寫的做法，舊讀音照舊排前面），「一」「不」的變調列照 overlay_rows。
     格式由 build_overlay.refill_rows 檢查（兩邊讀同一個檔）；這裡另外中止：音節不在基底、（讀音, 名字）已在名單層或重複。檔案不存在就沒有列。"""
     if not os.path.exists(path):

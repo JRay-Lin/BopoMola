@@ -17,7 +17,7 @@ Scores (log10): S = lpD + lpZ.
   lpD = 0 when d = 0, else log P(D|C) + log P_len(d | ended) + sum of log P_ch over the first d keys of the run (emitted keys included, added in key order);
         d = emitted + m; ended = (t > 0 or the key is a boundary).
   lpZ = 0 when t = 0, else log of the sum over the words w compatible with the tail (predict.compat_prefix, best compatible reading's lp, the
-        candidate order of predict3.reference) of P(w | C'); C' = the word context C when d = 0, else the digit context (C, D).
+        candidate order of predict3.compatible_entries) of P(w | C'); C' = the word context C when d = 0, else the digit context (C, D).
   P(w | C) = lm.prob(C, w, pb(w)); P(w | C, D) = Table.p_w_given_vD(w, C, pb(w), gamma); pb(w) = lm.word's backoff term (`base_pb`).
   The sum is a plain left-to-right float sum in candidate order: the Rust port must add in the same order to match bit for bit.
   Exception (docs/spec/english-mixed.md §7.3 "lpZ 的拆法", contract slowkey-1): when the tail is one unfinished unit (`units` has one unit, not done) the same

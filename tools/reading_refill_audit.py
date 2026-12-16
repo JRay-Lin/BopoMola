@@ -15,6 +15,7 @@ import collections
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -358,10 +359,10 @@ def check(path, batches=None):
         if len(p) != 7:
             errs.append(f"{path}:{n}: not seven fields")
             continue
-        if p[6] and not (p[3] in ("primary", "secondary") and bo.REFILL_CAP.match(p[6])):
+        if p[6] and not (p[3] in ("primary", "secondary") and bo.REFILL_CAP.match(p[6]) and math.isfinite(float(p[6]))):
             errs.append(f"{path}:{n}: the score cap {p[6]!r} is not a negative decimal on a primary or secondary row")
         toks = p[5].split()
-        bad = [t for t in toks if t.split(":")[0] not in EVIDENCE_TOKENS]
+        bad = [t for t in toks if t.split(":")[0] not in EVIDENCE_TOKENS or (t.split(":")[0] == "盲核" and not t[len("盲核:"):].strip())]   # 盲核 一定帶批次代號
         if bad:
             errs.append(f"{path}:{n}: unknown evidence {' '.join(bad)}")
         want = "yes" if is_clean(p[0], p[5]) else "no"
@@ -423,6 +424,7 @@ def self_test():
                                (f"# batch C1 {'0' * 64}\n", "char\t乙\tㄧˋ\tsecondary\tyes\t盲核:C1\t\n", False),   # the archive's hash differs
                                ("", "char\t乙\tㄧˋ\tsecondary\tyes\t疊加層用例\t\n", False),          # clean written, the evidence makes it no
                                ("", "char\t乙\tㄧˋ\tsecondary\tno\t論壇\t\n", False),               # unknown evidence
+                               ("", "char\t乙\tㄧˋ\tsecondary\tyes\t簡編本 盲核\t\n", False),        # 盲核 without a batch id
                                (f"# batch C1 {good}\n", "char\t乙\tㄧˋ\tsecondary\tyes\t盲核:C1\t-7.30183322\n", True),
                                ("", "char\t乙\tㄧˋ\theld\tyes\t重編本 閘門:G7\t-7.3\n", False),   # a cap on a row that writes nothing
                                ("", "char\t乙\tㄧˋ\tsecondary\tyes\t重編本\t7.3\n", False),       # a cap that is no negative decimal
@@ -530,9 +532,11 @@ def main():
         keep = select_s1(rows, pool)
         held = {}
         if a.held:
-            for line in open(a.held, encoding="utf-8"):
+            for n, line in enumerate(open(a.held, encoding="utf-8"), 1):
                 p = line.rstrip("\n").split("\t")
-                if len(p) == 3:
+                if line.strip() and not line.startswith("#"):
+                    if len(p) != 3 or not re.fullmatch(r"G\d+", p[2]):
+                        sys.exit(f"{a.held}:{n}: a --held row is 字<TAB>讀音<TAB>G<編號>")
                     held[(p[0], p[1])] = p[2]
         gate6 = [x for x in rows if x["tier"] in S1_TIERS and "A" not in x["class"] and x["char"] not in pool and "VARIANT_CLASS" in x["flags"]
                  and not {"NEW_SYL", "HAS_SINGLE_FLIP", "TOP_SINGLE"} & set(x["flags"])]
@@ -544,9 +548,11 @@ def main():
         by = {(x["char"], x["reading"]): x for x in keep + gate6}
         caps = {}
         if a.cap:
-            for line in open(a.cap, encoding="utf-8"):
+            for n, line in enumerate(open(a.cap, encoding="utf-8"), 1):
                 p = line.rstrip("\n").split("\t")
-                if len(p) == 3:
+                if line.strip() and not line.startswith("#"):
+                    if len(p) != 3 or not bo.REFILL_CAP.match(p[2]) or not math.isfinite(float(p[2])):
+                        sys.exit(f"{a.cap}:{n}: a --cap row is 字<TAB>讀音<TAB>負小數")
                     caps[(p[0], p[1])] = p[2]
         if set(caps) - set(by) or set(caps) & set(held):
             sys.exit(f"--cap names pairs that are not taken S1 pairs: {sorted((set(caps) - set(by)) | (set(caps) & set(held)))[:5]}")

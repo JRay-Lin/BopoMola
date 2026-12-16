@@ -406,7 +406,7 @@ def rebuild_tails(out=OUT, refilter=False, supplement=None):
         kept, gone = prune(kept, lambda w: phrase_twin(w, phrase, words, moe, keep))
         print(f"--refilter: {len(gone)} rows of {len({g.split(chr(9))[0] for g in gone})} words are whole-word Simplified forms of a base word")
     if supplement:
-        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] != SUPPLEMENT_SRC])   # 萌典補詞列算進已提交的疊加層：補詞段按詞、按 fold 都不再為它們產生列
+        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] not in (SUPPLEMENT_SRC, *REFILL_TAGS)])   # 萌典補詞列算進已提交的疊加層：補詞段按詞、按 fold 都不再為它們產生列；舊的補讀音列不算（會重產，算進去會擋掉它要的來源詞）
     colloq = colloq_rows(kept)
     return kept + colloq + tail_rows(words | {l.split("\t")[1] for l in kept}, length_scores(base), syllables, fixed=fixed_pairs(base),
                                      refill_path=REFILL, earlier=kept + colloq)
@@ -517,11 +517,16 @@ def refill_rows(path, fixed, earlier, syllables, layers, names):
         if policy in ("reject", "held"):
             continue
         if kind == "char":
+            if w in layers:
+                raise SystemExit(f"{path}:{n}: {w!r} is a names-layer or pack word; its readings are not refilled here")
             best = max((sc for r, sc in have.get(w, {}).items() if "-" not in r), default=None)
             score = REFILL_NEW_CHAR if best is None else best if policy == "primary" else min(REFILL_SECONDARY, best)
             tag = REFILL_TAG if policy == "secondary" and best is not None else REFILL_PRED_TAG
             if p[6]:
-                score = min(score, float(p[6]))
+                cap = float(p[6])
+                if not math.isfinite(cap):
+                    raise SystemExit(f"{path}:{n}: the score cap {p[6]} is not a finite number")
+                score = min(score, cap)
         else:
             if w in names:
                 continue
