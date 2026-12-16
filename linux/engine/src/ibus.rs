@@ -204,10 +204,11 @@ fn trim_allocator() {
     }
 }
 
-/// How long a key waits out `Busy` (another holder of `SHARED`, such as the idle trim) before it is answered as such: an IBus key
-/// answered `Busy` goes to the app. The Windows TIP retries the same way within its 500 ms reply deadline.
-const KEY_BUSY_BUDGET: Duration = Duration::from_millis(200);
-const KEY_BUSY_BACKOFF: Duration = Duration::from_millis(2);
+/// How long a key waits out `Busy` (another holder of `SHARED`, such as the idle trim) before it is answered as such: a key
+/// answered `Busy` goes to the app. IBus and the fcitx5 socket (`serve.rs`, inside the client's 500 ms reply deadline) both use it;
+/// the Windows TIP retries the same way within its 500 ms reply deadline.
+pub(crate) const KEY_BUSY_BUDGET: Duration = Duration::from_millis(200);
+pub(crate) const KEY_BUSY_BACKOFF: Duration = Duration::from_millis(2);
 
 /// Whether the process's idle memory-trim thread is running (or being started).
 static TRIM_THREAD: AtomicBool = AtomicBool::new(false);
@@ -224,13 +225,16 @@ pub(crate) fn spawn_idle_trim_thread() {
         loop {
             crate::guard::run((), || {
                 std::thread::sleep(std::time::Duration::from_secs(30));
+                // Recorded by sequence number (read before the stamp), not seconds: an activity in the same second as a
+                // trim stays untrimmed (`SEC-3B-06`).
+                let seq = engine::activity_seq();
                 let last = engine::last_activity_secs();
                 if engine::now_secs().saturating_sub(last) >= 60
-                    && last_trimmed_activity != Some(last)
+                    && last_trimmed_activity != Some(seq)
                     && engine::trim_memory(false)
                 {
                     trim_allocator();
-                    last_trimmed_activity = Some(last);
+                    last_trimmed_activity = Some(seq);
                 }
             });
         }

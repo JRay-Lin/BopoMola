@@ -262,6 +262,25 @@ final class TrimMemoryTests: XCTestCase {
         XCTAssertEqual(onTrimCalls, 1)
     }
 
+    /// (c3) Turning Simplified output off after an idle trim kept the converter arms the next idle trim, which unloads it with no
+    /// typing in between; turning it on arms nothing (`SEC-3B-08`).
+    func testTurningSimplifiedOffArmsTheIdleTrimThatUnloadsIt() {
+        let idleTimers = HeldTimers()
+        let shell = makeShell()
+        shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
+
+        shell.setSimplifiedOutput(true)
+        XCTAssertTrue(idleTimers.pending.isEmpty, "turning it on arms nothing")
+        shell.trimMemory()
+        XCTAssertTrue(shell.isSimplifiedConverterLoaded, "kept while on")
+
+        shell.setSimplifiedOutput(false)
+        XCTAssertEqual(idleTimers.pending.count, 1)
+        XCTAssertEqual(idleTimers.pending.last?.ms, 60_000)
+        idleTimers.fireLast()
+        XCTAssertFalse(shell.isSimplifiedConverterLoaded)
+    }
+
     /// (d) `SimplifiedConverterState` releases on `trimMemory()` when `!simplifiedOutputOn`,
     /// reloads when re-enabled, and stays single-shot `.failed` on missing OpenCC resources (`SEC-3B-08`).
     func testSimplifiedConverterStateReleaseReloadAndSingleShotFailure() throws {

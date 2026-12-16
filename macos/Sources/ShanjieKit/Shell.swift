@@ -1779,9 +1779,13 @@ public final class Shell {
 
     func setSimplifiedOutput(_ on: Bool) {
         if on { _ = loadSimplifiedConverter() }
+        let turnedOff = simplifiedOutputOn && !on
         simplifiedOutputOn = on
         simplifiedOutputStore.simplifiedOutput = on
         changed()
+        // An idle trim that ran while it was on kept the converter; arm the next one so it unloads without waiting for typing.
+        // While composing, the composition's end arms it.
+        if turnedOff { ensureIdleTrimArmed() }
     }
 
     func convertCommit(_ text: String) -> String {

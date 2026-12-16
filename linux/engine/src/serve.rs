@@ -89,6 +89,14 @@ fn apply_post_key_full_width(
     }
 }
 
+/// One key into the core. `Busy` (another holder of `SHARED`, such as the idle trim) is answered before the key reaches the core:
+/// retry it as IBus does, instead of letting the client pass the key to the app.
+fn key_retrying_busy(owner: Owner, key: proto::Key, policy: ClientPolicy, auth: LearnAuth, full_width: bool) -> (Answer, bool) {
+    keys::retry_busy(crate::ibus::KEY_BUSY_BUDGET, crate::ibus::KEY_BUSY_BACKOFF, |a| matches!(a, Answer::Busy), || {
+        engine::key_with_full_width(owner, key, policy, &[], auth, full_width)
+    })
+}
+
 fn reply(a: Answer) -> ServerMsg {
     match a {
         Answer::Out(o) => ServerMsg::Out(o),
@@ -161,14 +169,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 }
                 let fw_in = layout_ok && full_width.contains(&ctx);
                 crate::ibus::spawn_idle_trim_thread();
-                let (mut a, fw) = engine::key_with_full_width(
-                    Owner { conn, ctx },
-                    core_key,
-                    policy(apps.get(&ctx).copied()),
-                    &[],
-                    auth,
-                    fw_in,
-                );
+                let (mut a, fw) = key_retrying_busy(Owner { conn, ctx }, core_key, policy(apps.get(&ctx).copied()), auth, fw_in);
                 let out_cfg_gen = match &mut a {
                     Answer::Out(o) => {
                         keys::shift_enter_apply(o, commit_only);
@@ -358,5 +359,29 @@ pub fn run() -> i32 {
             bound.unlink_if_ours();
             return 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key that arrives while another thread holds `SHARED` briefly (as the idle trim does) is retried, not answered `Busy`.
+    #[test]
+    fn a_key_waits_out_a_short_hold_of_the_engine_lock() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = engine::probe::hold();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        held_rx.recv().unwrap();
+        let key = proto::Key { kind: 1, ch: u32::from('s'), modifiers: 0 };
+        let auth = LearnAuth { write: false, read: true };
+        let started = Instant::now();
+        let (a, _) = key_retrying_busy(Owner { conn: 1, ctx: 1 }, key, policy(None), auth, false);
+        holder.join().unwrap();
+        assert!(!matches!(a, Answer::Busy), "the key was retried past the hold");
+        assert!(started.elapsed() >= Duration::from_millis(20), "it waited for the hold to end");
     }
 }

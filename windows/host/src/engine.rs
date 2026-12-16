@@ -401,8 +401,19 @@ pub fn now_secs() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
+/// Count of authorized activities: tells "this activity was already trimmed" apart across activities in the same
+/// `now_secs()` second, which the seconds stamp alone cannot (`SEC-3B-06`).
+static ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn touch_activity() {
     LAST_ACTIVITY_SECS.store(now_secs(), Ordering::Release);
+    ACTIVITY_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Sequence number of the last authorized activity; the trim loops record it as "trimmed" (`SEC-3B-06`).
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+pub fn activity_seq() -> u64 {
+    ACTIVITY_SEQ.load(Ordering::Acquire)
 }
 
 /// Monotonic timestamp (in `now_secs()` units) of the last authorized activity (`SEC-3B-06`).
@@ -422,6 +433,9 @@ enum SimplifiedState {
 struct SimplifiedLoader {
     dir: OnceLock<PathBuf>,
     state: Mutex<SimplifiedState>,
+    /// Bumped (under `state`) by every trim's `unload_if_loaded`, loaded or not: a load that started before a trim and finds
+    /// Simplified output off when it ends is stale and must not publish over that trim (`SEC-3B-04`).
+    evict_epoch: AtomicU64,
 }
 
 impl SimplifiedLoader {
@@ -429,6 +443,7 @@ impl SimplifiedLoader {
         Self {
             dir: OnceLock::new(),
             state: Mutex::new(SimplifiedState::Unloaded),
+            evict_epoch: AtomicU64::new(0),
         }
     }
 
@@ -443,6 +458,15 @@ impl SimplifiedLoader {
     /// Loads bundled OpenCC tables strictly outside `SIMPLIFIED` and `SHARED` locks (`SEC-3B-04`).
     /// Missing/corrupt tables transition to single-shot `Failed` with one `record_opencc_load_failed()`.
     fn ensure_loaded(&self) -> bool {
+        self.ensure_loaded_with(SimplifiedConverter::load_from_install_dir, || SIMPLIFIED_OUTPUT.load(Ordering::Acquire))
+    }
+
+    /// `ensure_loaded` with the table read and the Simplified-output state passed in (tests drive the trim race with them).
+    fn ensure_loaded_with<E>(
+        &self,
+        load: impl FnOnce(&Path) -> Result<SimplifiedConverter, E>,
+        output_on: impl Fn() -> bool,
+    ) -> bool {
         let Some(dir) = self.dir.get() else {
             return false;
         };
@@ -454,13 +478,19 @@ impl SimplifiedLoader {
                 SimplifiedState::Unloaded => {}
             }
         }
-        let loaded = SimplifiedConverter::load_from_install_dir(dir);
+        let epoch = self.evict_epoch.load(Ordering::Acquire);
+        let loaded = load(dir);
         let mut record_failed = false;
         let (ok, displaced) = {
             let mut g = self.lock_state();
             match &*g {
                 SimplifiedState::Loaded(_) => (true, loaded.ok().map(Arc::new)),
                 SimplifiedState::Failed => (false, loaded.ok().map(Arc::new)),
+                // A trim ran during the read and Simplified output is off now: this load is stale. Drop it unpublished; a
+                // later commit of Simplified on reloads (`recheck_simplified_after_commit`).
+                SimplifiedState::Unloaded if self.evict_epoch.load(Ordering::Acquire) != epoch && !output_on() => {
+                    (false, loaded.ok().map(Arc::new))
+                }
                 SimplifiedState::Unloaded => match loaded {
                     Ok(conv) => {
                         *g = SimplifiedState::Loaded(Arc::new(conv));
@@ -498,6 +528,7 @@ impl SimplifiedLoader {
     /// Returns the displaced `Arc` so the caller drops it strictly outside `SIMPLIFIED` and `SHARED`.
     fn unload_if_loaded(&self) -> Option<Arc<SimplifiedConverter>> {
         let mut g = self.lock_state();
+        self.evict_epoch.fetch_add(1, Ordering::AcqRel);
         match std::mem::replace(&mut *g, SimplifiedState::Unloaded) {
             SimplifiedState::Loaded(arc) => Some(arc),
             SimplifiedState::Failed => {
@@ -3836,6 +3867,33 @@ mod tests {
         check(affects_anything(&a, &b), "shift_enter_commit_only change affects host");
         a.shift_enter_commit_only = true;
         check(!affects_anything(&a, &b), "unchanged shift_enter_commit_only is a no-op");
+    }
+
+    /// `SEC-3B-04`: a load that a trim overtook does not publish once Simplified output is off; it still publishes while it is on,
+    /// and a load no trim overtook publishes either way (the settings paths preload before they commit Simplified on).
+    #[test]
+    fn simplified_loader_stale_load_does_not_undo_a_trim() {
+        let tables = || SimplifiedConverter::from_tables("乾隆\t乾隆", "乾\t干");
+        let loader = SimplifiedLoader::new();
+        loader.init_dir(Path::new("/unused"));
+
+        let raced = |_: &Path| {
+            assert!(loader.unload_if_loaded().is_none());
+            tables()
+        };
+        assert!(!loader.ensure_loaded_with(raced, || false), "stale load with Simplified off");
+        assert!(loader.is_unloaded(), "the trim stands: nothing published");
+
+        let raced = |_: &Path| {
+            assert!(loader.unload_if_loaded().is_none());
+            tables()
+        };
+        assert!(loader.ensure_loaded_with(raced, || true), "overtaken load with Simplified on");
+        assert!(loader.get().is_some());
+
+        assert!(loader.unload_if_loaded().is_some());
+        assert!(loader.ensure_loaded_with(|_: &Path| tables(), || false), "preload before the commit");
+        assert!(loader.get().is_some());
     }
 
     /// `SEC-3B-04`: missing OpenCC directory transitions `SimplifiedLoader` to single-shot `Failed`,

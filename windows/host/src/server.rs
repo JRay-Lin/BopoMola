@@ -459,22 +459,14 @@ fn run_memory_trim_loop() -> ! {
                     WAIT_OBJECT_0 => {
                         // Read before the trim: activity after it (keys typed while the working set is emptied) rebuilds caches
                         // and must keep its own idle trim. An activity between this read and the trim only costs a redundant one.
-                        let covered = engine::last_activity_secs();
+                        // Recorded by sequence number, not seconds: an activity in the same second as the trim stays untrimmed.
+                        let covered = engine::activity_seq();
                         let _ = engine::trim_memory(true);
                         engine::trim_process_working_set();
                         last_trimmed_activity = Some(covered);
                         std::thread::sleep(LOW_MEM_COOLDOWN);
                     }
-                    WAIT_TIMEOUT => {
-                        let last = engine::last_activity_secs();
-                        if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
-                            && last_trimmed_activity != Some(last)
-                            && engine::trim_memory(false)
-                        {
-                            engine::trim_process_working_set();
-                            last_trimmed_activity = Some(last);
-                        }
-                    }
+                    WAIT_TIMEOUT => idle_trim_tick(&mut last_trimmed_activity),
                     _ => {
                         // `WAIT_FAILED` or unexpected status: sleep rather than busy-spinning (`SEC-3B-06`).
                         std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
@@ -482,16 +474,23 @@ fn run_memory_trim_loop() -> ! {
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
-                let last = engine::last_activity_secs();
-                if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
-                    && last_trimmed_activity != Some(last)
-                    && engine::trim_memory(false)
-                {
-                    engine::trim_process_working_set();
-                    last_trimmed_activity = Some(last);
-                }
+                idle_trim_tick(&mut last_trimmed_activity);
             }
         });
+    }
+}
+
+/// One idle-trim check: trims once per activity after `IDLE_TRIM_AFTER_SECS` of quiet. The sequence number is read before
+/// the stamp, so an activity between the two reads makes the stamp new and this check skips (`SEC-3B-06`).
+fn idle_trim_tick(last_trimmed_activity: &mut Option<u64>) {
+    let seq = engine::activity_seq();
+    let last = engine::last_activity_secs();
+    if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
+        && *last_trimmed_activity != Some(seq)
+        && engine::trim_memory(false)
+    {
+        engine::trim_process_working_set();
+        *last_trimmed_activity = Some(seq);
     }
 }
 
