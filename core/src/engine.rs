@@ -8414,13 +8414,13 @@ impl Engine {
                         self.flypy_punct_with_origin(k.ch, m, false, false)
                     };
                     if let Some((mark, from_half_punct)) = resolved {
-                        let list = self.punct_candidates_for(&mark, from_half_punct, ms);
+                        let list = self.punct_candidates_for(&mark, from_half_punct, ms, true);
                         if list.len() > 1 {
                             let cands = Cands::new(
                                 list.into_iter().map(|s| (s, 1)).collect(),
                                 self.cand_vertical,
                                 ms,
-                                self.vertical_expand,
+                                ms && self.vertical_expand,
                             );
                             self.punct_popup = Some(PunctPopup::Window {
                                 mark: mark.into_owned(),
@@ -11046,9 +11046,9 @@ impl Engine {
 
     /// Punctuation layout 3 (docs/spec/keys-and-composition.md §8.1): Pinyin / Shuangpin punctuation keys,
     /// active only under `Layout::Flypy` / `Layout::Pinyin` when `key_scheme != 1`.
-    fn pinyin_punct_layout(&self) -> bool {
+    fn pinyin_punct_layout_with(&self, ms: bool) -> bool {
         self.punct_layout == 3
-            && self.key_scheme != 1
+            && !ms
             && matches!(self.layout, Layout::Flypy | Layout::Pinyin)
     }
 
@@ -11141,17 +11141,23 @@ impl Engine {
     }
 
     /// Full-width base (and optional secondary mark) for an ASCII character inserted via `set_half_punct`.
+    #[cfg(test)]
     fn half_punct_full(&self, ch: char) -> Option<(&'static str, Option<&'static str>)> {
+        self.half_punct_full_with(ch, self.key_scheme == 1)
+    }
+
+    /// Like `half_punct_full`, using the latched `ms` scheme so an open `PunctPopup::Leader` stays consistent across `key_scheme` changes.
+    fn half_punct_full_with(&self, ch: char, ms: bool) -> Option<(&'static str, Option<&'static str>)> {
         HALF_PUNCT_SHIFT
             .iter()
             .chain(HALF_PUNCT_PLAIN.iter())
             .find(|e| e.ascii == ch)
             .map(|e| {
-                if self.pinyin_punct_layout() {
+                if self.pinyin_punct_layout_with(ms) {
                     (e.full3, e.sec3)
-                } else if self.chewing_layout() && e.ascii == '_' {
+                } else if !ms && self.chewing_layout() && e.ascii == '_' {
                     ("—", e.sec)
-                } else if self.punct_layout == 1 || self.chewing_layout() {
+                } else if self.punct_layout == 1 || (!ms && self.chewing_layout()) {
                     (e.full1, e.sec)
                 } else {
                     (e.full0, e.sec)
@@ -11576,7 +11582,9 @@ impl Engine {
     }
 
     /// Collects deduplicated punctuation candidates for `typed` across `half_punct_full`, `CHEWING_DOWN_ROWS`, custom/`DEFAULT_PUNCT`, and scheme-1 `MS_DEFAULT_PUNCT` (`docs/spec/keys-and-composition.md` §8.3).
-    fn punct_candidates_for(&self, typed: &str, from_half_punct: bool, ms: bool) -> Vec<String> {
+    /// `strict_single_char` is `true` for the Flypy/Pinyin punctuation popup (so multi-char marks like `……` skip single-char table lookups)
+    /// and `false` for existing Zhuyin Down-key lookup on multi-char units (preserving first-char lookup while still skipping multi-char `half_full` bases).
+    fn punct_candidates_for(&self, typed: &str, from_half_punct: bool, ms: bool, strict_single_char: bool) -> Vec<String> {
         let single_char = |s: &str| -> Option<char> {
             let mut it = s.chars();
             match (it.next(), it.next()) {
@@ -11585,13 +11593,14 @@ impl Engine {
             }
         };
         let half_full = if from_half_punct && !ms {
-            single_char(typed).and_then(|c| self.half_punct_full(c))
+            single_char(typed).and_then(|c| self.half_punct_full_with(c, ms))
         } else {
             None
         };
         let alts_key = match half_full {
             Some((f, _)) => single_char(f),
-            None => single_char(typed),
+            None if strict_single_char => single_char(typed),
+            None => typed.chars().next(),
         };
         let alts = alts_key
             .and_then(|c| {
@@ -11677,7 +11686,7 @@ impl Engine {
             let ms = self.key_scheme == 1;
             let from_half_punct = !ms
                 && self.fixed.iter().any(|f| f.start == touching && f.end == touching + 1 && f.from_half_punct);
-            for w in self.punct_candidates_for(typed, from_half_punct, ms) {
+            for w in self.punct_candidates_for(typed, from_half_punct, ms, false) {
                 list.push((w, 1));
             }
             let mut c = Cands::new(list, self.cand_vertical, ms, self.vertical_expand);

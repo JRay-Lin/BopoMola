@@ -347,7 +347,7 @@ int32_t shanjie_engine_set_punct_layout(ShanjieEngine *engine, uint32_t layout, 
 //   bits 21..26 (unshifted keycap, only where not a Zhuyin or tone key of the layout): 21 `, 22 = (ETen stays ㄦ), 23 [, 24 ], 25 \, 26 ' (ETen stays ㄘ)
 //   Return codes and snapshot as shanjie_engine_set_punct_layout: 0 on success (handled 1, commit "", display unchanged;
 //   the next key reads it), 1 when engine or out is NULL, 2 when any bit outside SHANJIE_HALF_PUNCT_ALL_MASK is set
-//   (state unchanged, *out NULL), 4 internal error. Applies under key_scheme 0/2 (Mac/Chewing); under key_scheme 1 (MS), rule 2m handles all 27 symbol keys as half-width ASCII directly. Rules 1 and 1o and the ASCII state are untouched; Down on a unit
+//   (state unchanged, *out NULL), 4 internal error. Applies under key_scheme 0/2 (Mac/Chewing); under key_scheme 1 (MS), rule 2m handles the other 26 symbol keys as half-width ASCII directly (plain backtick opens the rule 2b leader above). Rules 1 and 1o and the ASCII state are untouched; Down on a unit
 //   inserted by this mask under key_scheme 0/2 (and follow-up keys in the Flypy/Pinyin backtick leader when bit 21 is off) offers its half-width and full-width alternatives.
 int32_t shanjie_engine_set_half_punct(ShanjieEngine *engine, uint32_t mask, ShanjieOutput **out); // 27-bit mask; returns a snapshot
 // V3 (docs/spec/prediction.md §6): set_abbreviation 0 or 1 (2 otherwise, state unchanged), default 0, like

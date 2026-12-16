@@ -3824,3 +3824,56 @@ fn flypy_punctuation_candidate_window_tables_navigation_and_half_punct() {
         assert!(re.apply_rerank(res).unwrap().is_none(), "rerank must not overwrite open Leader");
     }
 }
+
+#[test]
+fn punct_popup_vertical_expand_and_latched_half_punct_regressions() {
+    // 1. Only key_scheme 1 vertical punctuation popups expand into 3 columns on Tab;
+    //    key_scheme 0 and 2 stay single-column even with vertical_expand enabled.
+    let custom_12 = "，\t①\t②\t③\t④\t⑤\t⑥\t⑦\t⑧\t⑨\t⑩\t⑪\n";
+    for scheme in [0u32, 2] {
+        let mut e = flypy();
+        e.set_key_scheme(scheme).unwrap();
+        e.set_candidate_vertical(true).unwrap();
+        e.set_vertical_expand(true).unwrap();
+        assert!(e.set_punctuation(custom_12));
+        let _ = e.key(plain('`')).unwrap();
+        let open = e.key(plain(',')).unwrap();
+        assert_eq!(open.total, 12, "scheme {scheme} should open 12 comma candidates");
+        assert_eq!(open.columns, 0);
+        let after_tab = e.key(Key::new(KeyKind::Tab)).unwrap();
+        assert_eq!(after_tab.columns, 0, "scheme {scheme} must not expand to 3 columns on Tab");
+    }
+    {
+        let mut e = flypy();
+        e.set_key_scheme(1).unwrap();
+        e.set_candidate_vertical(true).unwrap();
+        e.set_vertical_expand(true).unwrap();
+        assert!(e.set_punctuation(custom_12));
+        let _ = e.key(plain('`')).unwrap();
+        let open = e.key(plain(',')).unwrap();
+        assert_eq!(open.total, 12);
+        let after_tab = e.key(Key::new(KeyKind::Tab)).unwrap();
+        assert_eq!(after_tab.columns, 3, "scheme 1 vertical popup should still expand to 3 columns on Tab");
+    }
+
+    // 2. Flypy and Pinyin: switching key_scheme 0 -> 1 while Chinese candidates are open latches ms=false
+    //    for the backtick leader and its half_punct_full lookup under punct_layout 3.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (name, layout, keys) in [("Flypy", Layout::Flypy, "nihk"), ("Pinyin", Layout::Pinyin, "nihao")] {
+        let mut e = Engine::new(&root.join("data/lexicon"), layout).unwrap();
+        e.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        e.set_key_scheme(0).unwrap();
+        e.set_punct_layout(3).unwrap();
+        e.set_half_punct(1 << 6).unwrap();
+        let comp = typ(&mut e, keys);
+        assert!(!comp.candidates.is_empty(), "layout {name}: prerequisite Chinese candidates open");
+        e.set_key_scheme(1).unwrap();
+        let _ = e.key(plain('`')).unwrap();
+        let popup = e.key(shift('6')).unwrap();
+        assert_eq!(
+            popup.candidates,
+            ["^", "\u{2026}\u{2026}", "＾"],
+            "layout {name}: half_punct_full must follow latched scheme (not live key_scheme 1)"
+        );
+    }
+}
