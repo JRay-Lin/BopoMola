@@ -879,7 +879,8 @@ impl IndexCore {
             + c.leaf_by_wid.len() * 2
             + c.pos_by_wid.len() * 4
             + c.first_by_wix.len() * 4
-            + c.chain.len() * 8;
+            + c.chain.len() * 8
+            + c.chain_leaf.len() * 2;
         vec![("ents", ents.0, ents.1), ("rd_to_lex", rd.0, rd.1), ("by_prefix", by_prefix.0, by_prefix.1), ("syls", syls, "heap"), ("toneless", toneless, "heap"), ("lpz", lpz, "heap"), ("words", words, "heap")]
     }
 
@@ -916,6 +917,7 @@ impl IndexCore {
         eq("lpz.pos_by_wid", &a.pos_by_wid, &b.pos_by_wid)?;
         eq("lpz.first_by_wix", &a.first_by_wix, &b.first_by_wix)?;
         eq("lpz.chain", &a.chain, &b.chain)?;
+        eq("lpz.chain_leaf", &a.chain_leaf, &b.chain_leaf)?;
         eq("lpz.fast", a.fast, b.fast)
     }
 
@@ -1688,6 +1690,9 @@ pub(crate) struct LpzCore {
     /// position)` sorted by position (the next entry has the same or a lower score).
     first_by_wix: Box<[u32]>,
     chain: Box<[(u32, u32)]>,
+    /// By the index of `chain`: the number of the full first syllable of the entry the link leads to (`leaf_by_wid`'s numbering), so walking a
+    /// word's chain tests an entry's first syllable without reading its reading (PERKEY-LOOKUP-1 §1.5; 2 bytes a link, about 42 KiB shipped).
+    chain_leaf: Box<[u16]>,
     /// False when the prefixes do not fit the lookups' numbers; `Scorer::lp_z` then sums the whole bucket.
     fast: bool,
 }
@@ -1720,6 +1725,11 @@ impl LpzCore {
 
     fn next(&self, pos: u32) -> Option<u32> {
         self.chain.binary_search_by_key(&pos, |c| c.0).ok().map(|i| self.chain[i].1)
+    }
+
+    /// `next`, with the first-syllable leaf of the entry it leads to.
+    fn next_leaf(&self, pos: u32) -> Option<(u32, u32)> {
+        self.chain.binary_search_by_key(&pos, |c| c.0).ok().map(|i| (self.chain[i].1, self.chain_leaf[i] as u32))
     }
 
     pub(crate) fn build_from_with_view(
@@ -1774,6 +1784,7 @@ impl LpzCore {
         }
         drop(last);
         chain.sort_unstable_by_key(|c| c.0);
+        let chain_leaf: Box<[u16]> = chain.iter().map(|c| leaf_of[c.1 as usize]).collect();
         let nid = ents.iter().filter(|e| e.wid != u32::MAX).map(|e| e.wid as usize + 1).max().unwrap_or(0);
         let (mut leaf_by_wid, mut pos_by_wid) = (vec![LEAF_NONE; nid], vec![NO_ENT; nid]);
         for (pos, e) in ents.iter().enumerate().filter(|(_, e)| e.wid != u32::MAX) {
@@ -1796,6 +1807,7 @@ impl LpzCore {
             pos_by_wid: pos_by_wid.into_boxed_slice(),
             first_by_wix: first_by_wix.into_boxed_slice(),
             chain: chain.into_boxed_slice(),
+            chain_leaf,
             fast: true,
         };
         // The tables: every entry, in index order, is the first of its word in the bucket of each of its prefixes that no earlier entry of the word
@@ -2134,17 +2146,26 @@ impl Index {
         self.hsyl_ids(h).first().and_then(|s| self.syl(s)).is_some_and(|y| y.chars.starts_with(p)).then_some(h.0.lp)
     }
 
-    /// `core_lp` when it is already known whether the entry at `first` has a first syllable starting with `p` (`first_ok`), and whether more
-    /// entries follow it on the chain (`multi`).
-    fn core_lp_from(&self, first: u32, first_ok: bool, multi: bool, p: &[char]) -> Option<f64> {
-        let dead = self.layer.as_ref().is_some_and(|l| l.dead_ents[first as usize / 64] >> (first % 64) & 1 == 1);
-        if !dead && first_ok {
+    /// `core_lp` for the prefix numbered `pid` (below `tabs.len()`), when it is already known whether the entry at `first` has a first
+    /// syllable starting with it (`first_ok`) and whether more entries follow it on the chain (`multi`): the entries after it are tested by the
+    /// leaf the chain keeps for them (`LpzCore::chain_leaf`), so no entry's reading is read.
+    fn core_lp_from(&self, first: u32, first_ok: bool, multi: bool, pid: u32) -> Option<f64> {
+        let c = &self.core.lpz;
+        let dead = |pos: u32| self.layer.as_ref().is_some_and(|l| l.dead_ents[pos as usize / 64] >> (pos % 64) & 1 == 1);
+        if !dead(first) && first_ok {
             return Some(self.core.ents.get(first as usize).lp);
         }
         if !multi {
             return None;
         }
-        self.core_lp(self.core.lpz.next(first)?, p)
+        let mut pos = first;
+        loop {
+            let (next, leaf) = c.next_leaf(pos)?;
+            if !dead(next) && c.is_prefix(pid, leaf) {
+                return Some(self.core.ents.get(next as usize).lp);
+            }
+            pos = next;
+        }
     }
 
     /// The best score of the live core entries of the word whose best entry is at `first`, among those whose first syllable starts with `p`.
@@ -2177,7 +2198,7 @@ impl Index {
             // entry nothing follows it on the chain (PERKEY-LOOKUP-1: the entry's `rd_to_lex`, reading and key are not read).
             let leaf_ok = pid < c.tabs.len() as u32 && c.is_prefix(pid, (v & !LEAF_MULTI) as u32);
             if pid < c.tabs.len() as u32 && (v & LEAF_MULTI != 0 || leaf_ok) {
-                best = self.core_lp_from(c.pos_by_wid[wid as usize], leaf_ok, v & LEAF_MULTI != 0, p);
+                best = self.core_lp_from(c.pos_by_wid[wid as usize], leaf_ok, v & LEAF_MULTI != 0, pid);
             }
         }
         if let Some(l) = self.layer.as_ref().filter(|l| l.lpz.has_wid(wid)) {
@@ -2279,6 +2300,7 @@ impl Index {
             ("core: by model id, position of the best entry (u32)", c.pos_by_wid.len() * 4),
             ("core: by word, position of the best entry (u32)", c.first_by_wix.len() * 4),
             ("core: by word, chain of further entries", c.chain.len() * 8),
+            ("core: by chain link, leaf of the entry it leads to (u16)", c.chain_leaf.len() * 2),
         ];
         let layer = self.layer.as_ref().map_or_else(Vec::new, |l| {
             let l = &l.lpz;
