@@ -3566,10 +3566,10 @@ fn shift_enter_commit_only_end_to_end_across_layouts_schemes_and_hot_reload() {
     s.end(&[end_owner]);
 }
 
-/// `SEC-3B-04`: Deterministic TOCTOU interleaving tests calling `trim_memory(true)` specifically
-/// AFTER `ensure_simplified_loaded()` returns and BEFORE `update_in_place_field`,
-/// `apply_settings_in_place_with_payload`, and `install_rebuilt_with_payload` acquire `SHARED`:
-/// every path must leave `SIMPLIFIED` in `Loaded` and `wire()` must convert commits to Simplified.
+/// `SEC-3B-04`, OPENCC-PIN-1: deterministic interleavings calling `trim_memory(true)` AFTER `ensure_simplified_loaded()`
+/// returns and BEFORE `update_in_place_field`, `apply_settings_in_place_with_payload` and `install_rebuilt_with_payload`
+/// acquire `SHARED`, with the `SimplifiedPin` the settings paths hold there: the trim runs but leaves `SIMPLIFIED` loaded,
+/// and `wire()` converts commits to Simplified.
 #[test]
 fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     let s = session();
@@ -3598,21 +3598,15 @@ fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     probe::set_before_update_in_place_lock(|| {
         assert!(probe::simplified_is_loaded(), "ensure_simplified_loaded() ran before hook");
         assert!(engine::trim_memory(true), "interleaved trim_memory(true) ran before SHARED");
-        assert!(probe::simplified_is_unloaded(), "interleaved trim evicted SIMPLIFIED during gap");
+        assert!(probe::simplified_is_loaded(), "the pinned converter survived the interleaved trim");
     });
     engine::update_in_place_field(|st| st.simplified_output = true);
-    check(probe::simplified_is_loaded(), "update_in_place_field post-SHARED recheck reloaded SIMPLIFIED");
+    check(probe::simplified_is_loaded(), "update_in_place_field committed with SIMPLIFIED loaded");
     let _ = type_keys(a, ACG_KEYS);
     let out1 = key(a, kind(ENTER));
     check(out1.commit == w("螺旋手里剑"), "wire() converts commit after update_in_place_field TOCTOU");
-    // A trim that evicted the converter after the commit published `simplified_output == true` but before the post-commit
-    // reload: a commit in that gap loads the tables itself instead of sending Traditional text.
-    probe::evict_simplified();
-    check(probe::simplified_is_unloaded(), "converter evicted while simplified_output is on");
-    let _ = type_keys(a, ACG_KEYS);
-    let out1b = key(a, kind(ENTER));
-    check(out1b.commit == w("螺旋手里剑"), "wire() loads the evicted converter and converts the commit");
-    check(probe::simplified_is_loaded(), "the commit left the converter loaded");
+    // With Simplified output on, a trim leaves the converter whatever the pin says.
+    check(engine::trim_memory(true) && probe::simplified_is_loaded(), "a trim with Simplified on keeps the converter");
     engine::release(a);
 
     // 2. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
@@ -3620,14 +3614,16 @@ fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     engine::apply_settings_in_place(&base);
     check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED while off");
     check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before apply_settings_in_place");
+    let pin = engine::SimplifiedPin::when(true);
     engine::ensure_simplified_loaded();
     check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
-    check(engine::trim_memory(true), "interleaved trim_memory(true) evicts SIMPLIFIED before apply_settings_in_place");
-    check(probe::simplified_is_unloaded(), "SIMPLIFIED evicted before apply_settings_in_place");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) runs before apply_settings_in_place");
+    check(probe::simplified_is_loaded(), "the pinned converter survived the trim before apply_settings_in_place");
     let mut on_cfg = base.clone();
     on_cfg.simplified_output = true;
     engine::apply_settings_in_place_with_payload(&on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
-    check(probe::simplified_is_loaded(), "apply_settings_in_place_with_payload reloaded SIMPLIFIED");
+    drop(pin);
+    check(probe::simplified_is_loaded(), "apply_settings_in_place_with_payload committed with SIMPLIFIED loaded");
     let _ = type_keys(a, ACG_KEYS);
     let out2 = key(a, kind(ENTER));
     check(out2.commit == w("螺旋手里剑"), "wire() converts commit after apply_settings_in_place TOCTOU");
@@ -3638,13 +3634,15 @@ fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
     engine::apply_settings_in_place(&base);
     check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED before install_rebuilt");
     check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before install_rebuilt");
+    let pin = engine::SimplifiedPin::when(true);
     engine::ensure_simplified_loaded();
     check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
-    check(engine::trim_memory(true), "interleaved trim_memory(true) evicts SIMPLIFIED before install_rebuilt");
-    check(probe::simplified_is_unloaded(), "SIMPLIFIED evicted before install_rebuilt");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) runs before install_rebuilt");
+    check(probe::simplified_is_loaded(), "the pinned converter survived the trim before install_rebuilt");
     let rebuilt = engine::rebuild_from_shared(&shared, root, &on_cfg).need("rebuild for TOCTOU test");
     engine::install_rebuilt_with_payload(rebuilt, &on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
-    check(probe::simplified_is_loaded(), "install_rebuilt_with_payload reloaded SIMPLIFIED");
+    drop(pin);
+    check(probe::simplified_is_loaded(), "install_rebuilt_with_payload committed with SIMPLIFIED loaded");
     let _ = type_keys(a, ACG_KEYS);
     let out3 = key(a, kind(ENTER));
     check(out3.commit == w("螺旋手里剑"), "wire() converts commit after install_rebuilt TOCTOU");

@@ -459,6 +459,8 @@ impl ReloadDriver {
         if self.current.diag_log != next.diag_log {
             diag::set_enabled(next.diag_log);
         }
+        // OPENCC-PIN-1: held until this function returns, after every commit below.
+        let _pin = engine::SimplifiedPin::when(next.simplified_output);
         if next.simplified_output {
             engine::ensure_simplified_loaded();
         }
