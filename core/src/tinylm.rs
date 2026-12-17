@@ -718,8 +718,22 @@ fn sgemm_accelerate(a: &[f32], b: &[f32], ldb: usize, c: &mut [f32], ldc: usize,
 #[cfg(target_vendor = "apple")]
 const W_F32_BLOCK_BYTES: usize = 1 << 20;
 
+/// Column-block width for `mul_q8_cols`: the whole width when it fits in `W_F32_BLOCK_BYTES`, else the widest block that fits, divides
+/// `n` evenly, is a multiple of 16 and is at least 64 columns. Every block then has the same width, so no narrow tail block reaches
+/// `cblas_sgemm`: on an M1 (non-SME) a `d = 768` model split as 9 x 341 + 3 columns gave a few ULP of difference in the 3-column tail,
+/// most likely because Accelerate takes another kernel for very narrow matrices (seen in CI, 2026-12-17; the cause is inferred). When no such width exists the whole matrix is restored
+/// at once (the old behaviour). Shipped `d = 512`: 512 columns for `qkv`, `proj` and `fc1`, 128 for `fc2`.
+#[cfg(target_vendor = "apple")]
+fn col_block(k: usize, n: usize) -> usize {
+    let max = W_F32_BLOCK_BYTES / (k.max(1) * 4);
+    if n <= max {
+        return n;
+    }
+    (64..=max).rev().find(|&b| b % 16 == 0 && n % b == 0).unwrap_or(n)
+}
+
 /// `c (m x n) += a (m x k) . W` for an int8 `W` (`k x n`, row `p` times `scales[p]`), restoring `W` one block of columns at a time
-/// into `w_f32` (at most `W_F32_BLOCK_BYTES`) and handing each block to `sgemm_accelerate` with the output's full width as `ldc`.
+/// into `w_f32` (`col_block` wide: at most `W_F32_BLOCK_BYTES`, or the whole matrix when no even split exists) and handing each block to `sgemm_accelerate` with the output's full width as `ldc`.
 #[cfg(target_vendor = "apple")]
 fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize)) {
     assert!(
@@ -732,7 +746,7 @@ fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &
     if m == 0 || n == 0 {
         return;
     }
-    let block = (W_F32_BLOCK_BYTES / (k.max(1) * 4)).clamp(1, n);
+    let block = col_block(k, n);
     for col0 in (0..n).step_by(block) {
         let cur = (n - col0).min(block);
         let w = w_f32.ensure_len(mul_checked(k, cur));
@@ -6070,6 +6084,13 @@ mod tests {
         let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
         assert_eq!(tl.d, 512);
         let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        // Widths: shipped d = 512, the d = 768 synthetic model (its 341-column split left a 3-column tail that differed on M1), and a
+        // width with no even split (whole matrix).
+        for (k, n, want) in [(512, 1536, 512), (512, 512, 512), (512, 2048, 512), (2048, 512, 128), (768, 2304, 288), (768, 768, 256),
+            (768, 3072, 256), (3072, 768, 64), (512, 1031, 1031)]
+        {
+            assert_eq!(col_block(k, n), want, "col_block({k}, {n})");
+        }
         let mut st = 0x3b1c_01b1_0c45_5eedu64;
         for (li, l) in tl.layers.iter().enumerate().filter(|(i, _)| *i == 0 || *i == tl.layers.len() - 1) {
             for (name, mat, bias) in [("qkv", &l.qkv_w, &l.qkv_b), ("proj", &l.proj_w, &l.proj_b), ("fc1", &l.fc1_w, &l.fc1_b), ("fc2", &l.fc2_w, &l.fc2_b)] {
@@ -6091,6 +6112,7 @@ mod tests {
                     }
                 }
                 assert!(w_f32.len() * 4 <= W_F32_BLOCK_BYTES, "{name}: w_f32 grew past one block");
+                assert_eq!(n % col_block(k, n), 0, "{name}: blocks split the width evenly");
             }
         }
     }
