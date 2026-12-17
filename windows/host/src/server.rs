@@ -465,8 +465,10 @@ fn run_memory_trim_loop() -> ! {
                         // and must keep its own idle trim. An activity between this read and the trim only costs a redundant one.
                         // Recorded by sequence number, not seconds: an activity in the same second as the trim stays untrimmed.
                         let covered = engine::activity_seq();
+                        let t0 = timing::now_us();
                         let _ = engine::trim_memory(true);
                         engine::trim_process_working_set();
+                        timing::record(timing::EV_TRIM_LOW_MEM, t0, timing::now_us());
                         last_trimmed_activity = Some(covered);
                         std::thread::sleep(LOW_MEM_COOLDOWN);
                     }
@@ -489,11 +491,13 @@ fn run_memory_trim_loop() -> ! {
 fn idle_trim_tick(last_trimmed_activity: &mut Option<u64>) {
     let seq = engine::activity_seq();
     let last = engine::last_activity_secs();
+    let t0 = timing::now_us();
     if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
         && *last_trimmed_activity != Some(seq)
         && engine::trim_memory(false)
     {
         engine::trim_process_working_set();
+        timing::record(timing::EV_TRIM_IDLE, t0, timing::now_us());
         *last_trimmed_activity = Some(seq);
     }
 }
