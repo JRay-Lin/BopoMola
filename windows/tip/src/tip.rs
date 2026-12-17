@@ -580,6 +580,12 @@ pub(crate) fn key_restores_doc_openclose(returning_from_thread_loss: bool, unatt
     (returning_from_thread_loss || unattributed_close) && !composing && !has_pending_key
 }
 
+/// Pure decision for whether `OPENCLOSE` holds an open that this text service has not taken in yet: it reads open while
+/// `last_openclose` (the last value seen by `OnChange`, by a read-back or in a write of our own) is still closed.
+pub(crate) fn open_awaits_read_back(open: bool, last_openclose: bool) -> bool {
+    open && !last_openclose
+}
+
 /// Pure decision for `ITfCompartmentEventSink::OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)` (WIN-SHIFT-TOGGLE §2.1).
 /// Never calls `ITfCompartment::SetValue` re-entrantly inside `OnChange`; S0 idle English mode keeps
 /// `OPENCLOSE = 0` in lockstep with `ascii_dims`, so `Ctrl+Space` flips `0 <-> 1` natively.
@@ -2286,7 +2292,8 @@ impl TextService_Impl {
     /// Called on entering `test_key_down` / `key_down`: clears `thread_unfocused` and resolves any pending
     /// `OnSetFocus(NULL)` deferral (disarming the timer; keeping `null_focus_since_ms` only for a matching `ctx`).
     /// A key that gets here before the focus sinks, or while `OPENCLOSE` holds an unattributed close, first puts the
-    /// saved mode of its document back into `OPENCLOSE` (`key_restores_doc_openclose`).
+    /// saved mode of its document back into `OPENCLOSE` (`key_restores_doc_openclose`). An open that no `OnChange`
+    /// reported is taken before that (`open_awaits_read_back`), as `sync_observed_openclose` would take it.
     fn on_key_focus_reconcile(&self, ctx: &ITfContext) {
         let returning = self.thread_unfocused.replace(false);
         let was_armed = self.cancel_null_focus_timer();
@@ -2302,6 +2309,12 @@ impl TextService_Impl {
         let composing = self.comp.borrow().is_some();
         if key_restores_doc_openclose(returning, self.unattributed_close.get(), composing, client::has_pending_key()) {
             if let Some(d) = self.doc_mgr_for(ctx) {
+                // The restore would write this open back to closed, and the read-back after it could no longer tell it apart.
+                if open_awaits_read_back(self.keyboard_open(), self.last_openclose.get()) {
+                    self.last_openclose.set(true);
+                    self.unattributed_close.set(false);
+                    let _ = self.remove_ascii_dim(&d);
+                }
                 // `open_if_new` clears `unattributed_close` once `OPENCLOSE` matches the document: a failed write leaves it for the next key.
                 self.open_if_new(Some(&d), true);
                 self.sync_langbar_icon(false);
@@ -5918,6 +5931,14 @@ mod tests {
     }
 
     #[test]
+    fn open_awaits_read_back_only_while_the_last_seen_value_is_closed() {
+        assert!(open_awaits_read_back(true, false), "open now, closed when last seen");
+        assert!(!open_awaits_read_back(true, true), "an open already seen is not new");
+        assert!(!open_awaits_read_back(false, false));
+        assert!(!open_awaits_read_back(false, true), "a close is not taken here: it goes through take_external_close");
+    }
+
+    #[test]
     fn null_focus_bounce_and_grace_window_decisions() {
         // Defer when either live comp or pending_ctx is present.
         assert!(!should_defer_null_focus(false, false));
@@ -7734,6 +7755,42 @@ mod tests {
             rig.svc.on_key_focus_reconcile(&ctx);
             assert!(rig.is_chinese(&a));
             assert!(!rig.svc.unattributed_close.get());
+        }
+
+        #[test]
+        fn first_key_takes_an_open_that_no_onchange_reported_before_it_restores() {
+            // The OPENCLOSE sink is advised fail-soft, so a write can reach no `OnChange`.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+            rig.external_write(false);
+            assert!(rig.svc.is_ascii_dim(&a) && !rig.svc.last_openclose.get());
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.open.set(1);
+
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(rig.is_chinese(&a), "the restore must not write the open back to closed");
+            assert!(rig.svc.last_openclose.get() && !rig.svc.unattributed_close.get());
+            assert!(rig.svc.sync_observed_openclose());
+            assert!(!rig.svc.is_ascii_dim(&a));
+        }
+
+        #[test]
+        fn first_key_keeps_english_over_an_open_that_onchange_reported_while_away() {
+            // Same return, but the open went through `OnChange` while the thread was unfocused: the document's own mode wins,
+            // as it does when a focus sink is first (`ctrl_space_on_the_focused_document_still_sets_and_keeps_english`).
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+            rig.external_write(false);
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(true);
+            assert!(rig.svc.is_ascii_dim(&a) && rig.svc.last_openclose.get());
+
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(!rig.svc.keyboard_open() && rig.svc.is_ascii_dim(&a));
         }
 
         #[test]
