@@ -708,6 +708,58 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// PERKEY-LOOKUP-1 §3.1: on the shipped data, the index read from the file through the shared cache (whose scans read ahead through block
+/// copies and settle each stretch's readings in reading order) predicts and lists compatible words exactly as the same index held in memory
+/// (read entry by entry), without and with a pack layer, in every mode, for single symbols, syllables, several syllables and tones; and
+/// `seen_lp` (which reads only the score of a word whose best entry's leaf already answers) equals the reading of every entry's key.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "loads the shipped lexicon and index: the release core job and make test-rust run it")]
+fn the_shipped_scans_read_ahead_like_entry_by_entry() {
+    use crate::predict::Unit;
+    let d = shipped_dir("perkey");
+    let lm_path = root().join("data/lm/bigram.sjlm");
+    let lm = Lm::load(&lm_path).expect("data/lm/bigram.sjlm and classes.sjc are required");
+    let base = mapped_base(&d);
+    let demote = crate::lm::Demote::parse(&std::fs::read_to_string(d.join("demote.tsv")).unwrap()).unwrap();
+    let image = build_image(&d, &lm_path).unwrap();
+    let path = d.join(FILE);
+    crate::lexbin::write_atomic(&path, &image).unwrap();
+    let cached = Arc::new(open(&path, base.clone(), &lm, Some(&demote)).unwrap());
+    let owned = Arc::new(load(Arc::new(Image::Owned(image)), base.clone(), &lm, Some(&demote)).unwrap());
+    let keys = ["ㄅ", "ㄕ", "ㄓ", "ㄧ", "ㄕㄜ", "ㄉㄚ", "ㄉㄚˇ", "ㄕ ㄐ", "ㄓㄨㄥ ㄨㄣˊ", "ㄉㄚˋ ㄐㄧㄚ ㄏ", "ㄋㄧˇ ㄏㄠˇ", "ㄕˋ ㄑ", "ㄐ ㄊ", "ㄒㄧㄝˋ ㄒ", "ㄗ"];
+    for layer in [None, Some("ㄅㄚ-ㄇㄚ\t八馬\t-2\tacg\nㄆㄧㄚ\t啪\t-5\tacg\nㄇㄚ\t碼\t-3\tacg\nㄕˋ-ㄐㄧㄝˋ\t試界\t-6\tacg\n")] {
+        let lex = match layer {
+            None => base.clone(),
+            Some(text) => Arc::new(base.with_layer(text).unwrap()),
+        };
+        let (cl_c, cl_o) = (CappedLexicon::layered(lex.clone(), cached.clone(), &lm, None).unwrap(), CappedLexicon::layered(lex, owned.clone(), &lm, None).unwrap());
+        let (ic, io) = (cl_c.predict_index(&lm), cl_o.predict_index(&lm));
+        assert!(ic.test_core_cached() && !io.test_core_cached(), "premise: one index reads through the cache, the other from memory");
+        for k in keys {
+            let units: Vec<Unit> = units_of(k);
+            for mode in [Mode::P, Mode::PA, Mode::PT] {
+                let (a, b) = (predict(ic, &lm, 0.5, "<s>", &units, mode, 40), predict(io, &lm, 0.5, "<s>", &units, mode, 40));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "predict {k} mode {} layer {}", mode as u8, layer.is_some());
+            }
+            let (a, b) = (compat_words(ic, &units), compat_words(io, &units));
+            assert_eq!(a.len(), b.len(), "compat_words {k}");
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!((x.0.to_string(), x.1.to_bits(), x.2), (y.0.to_string(), y.1.to_bits(), y.2), "compat_words {k}");
+            }
+        }
+        for p in ["ㄅ", "ㄕ", "ㄕㄜ", "ㄉㄚ", "ㄓㄨㄥ", "ㄧ", "ㄆㄧ"] {
+            let pc: Vec<char> = p.chars().collect();
+            let Some(pid) = ic.pid(&pc) else { continue };
+            for wid in 0..ic.test_wid_count() {
+                assert_eq!(ic.seen_lp(wid, &pc, pid).map(f64::to_bits), ic.seen_lp_reference(wid, &pc, pid).map(f64::to_bits), "seen_lp {p} {wid}");
+            }
+        }
+    }
+    drop((cached, owned));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// The engine over a data folder with both files: `load_lm` maps the index (`predidx_source`), with the demote switch off and with an empty
 /// demote table too; an engine built from its shared parts reports the same source; a refused file fails `load_lm` with its kind kept
 /// (`predidx_error`), and without the file the tables are built as before.
