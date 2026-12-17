@@ -458,7 +458,14 @@ impl SimplifiedLoader {
     /// Loads bundled OpenCC tables strictly outside `SIMPLIFIED` and `SHARED` locks (`SEC-3B-04`).
     /// Missing/corrupt tables transition to single-shot `Failed` with one `record_opencc_load_failed()`.
     fn ensure_loaded(&self) -> bool {
-        self.ensure_loaded_with(SimplifiedConverter::load_from_install_dir, || SIMPLIFIED_OUTPUT.load(Ordering::Acquire))
+        self.ensure_loaded_with(
+            |dir| {
+                #[cfg(test)]
+                probe::on_table_load();
+                SimplifiedConverter::load_from_install_dir(dir)
+            },
+            || SIMPLIFIED_OUTPUT.load(Ordering::Acquire),
+        )
     }
 
     /// `ensure_loaded` with the table read and the Simplified-output state passed in (tests drive the trim race with them).
@@ -882,6 +889,8 @@ pub fn update_in_place_field(mutate: impl Fn(&mut Settings)) -> u64 {
         sync_config_cache(&g);
         (g.config_gen, g.client_config.simplified_output)
     };
+    #[cfg(test)]
+    probe::run_after_commit_unlocked();
     recheck_simplified_after_commit(committed_simplified);
     config_gen
 }
@@ -1415,6 +1424,8 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
             (g.config_gen, g.client_config.simplified_output)
         }
     };
+    #[cfg(test)]
+    probe::run_after_commit_unlocked();
     recheck_simplified_after_commit(committed_simplified);
     config_gen
 }
@@ -1572,6 +1583,8 @@ pub(crate) fn install_rebuilt_with_payload(new_eng: EngineBox, settings: &Settin
     };
     // Drop old engines strictly OUTSIDE `SHARED`.
     drop_displaced_engines(old_a, old_b);
+    #[cfg(test)]
+    probe::run_after_commit_unlocked();
     recheck_simplified_after_commit(committed_simplified);
     config_gen
 }
@@ -3008,6 +3021,54 @@ pub mod probe {
     pub static LAST_LEFT_CTX_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
     pub static OS_TRIM_AFTER_DROP_CALLS: AtomicU64 = AtomicU64::new(0);
     static BEFORE_UPDATE_IN_PLACE_LOCK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    static AFTER_COMMIT_UNLOCKED: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    static AFTER_PRELOAD_BEFORE_COMMIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    /// OPENCC-PIN-1: delay injected into every OpenCC table read (`SimplifiedLoader::ensure_loaded`), in milliseconds.
+    pub static TABLE_LOAD_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static TABLE_LOADS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn take_hook(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>) -> Option<Box<dyn FnOnce() + Send>> {
+        slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// OPENCC-PIN-1 seam (i): runs once, on the settings thread, after a settings commit released `SHARED` and before the
+    /// commit function returns.
+    pub fn set_after_commit_unlocked(hook: impl FnOnce() + Send + 'static) {
+        *AFTER_COMMIT_UNLOCKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    pub fn run_after_commit_unlocked() {
+        if let Some(f) = take_hook(&AFTER_COMMIT_UNLOCKED) {
+            f();
+        }
+    }
+
+    /// OPENCC-PIN-1 seam (ii): runs once in `ReloadDriver::apply_with_payload` after the OpenCC preload, before the commit.
+    pub fn set_after_preload_before_commit(hook: impl FnOnce() + Send + 'static) {
+        *AFTER_PRELOAD_BEFORE_COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    pub fn run_after_preload_before_commit() {
+        if let Some(f) = take_hook(&AFTER_PRELOAD_BEFORE_COMMIT) {
+            f();
+        }
+    }
+
+    /// OPENCC-PIN-1 seam (iii): counts a table read on the calling thread and sleeps for the injected delay.
+    pub fn on_table_load() {
+        TABLE_LOADS_HERE.with(|c| c.set(c.get() + 1));
+        let ms = TABLE_LOAD_DELAY_MS.load(Ordering::SeqCst);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+
+    /// Table reads made on the calling thread so far.
+    pub fn table_loads_here() -> u64 {
+        TABLE_LOADS_HERE.with(std::cell::Cell::get)
+    }
 
     pub fn set_before_update_in_place_lock(hook: impl FnOnce() + Send + 'static) {
         *BEFORE_UPDATE_IN_PLACE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));

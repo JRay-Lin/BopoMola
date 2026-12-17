@@ -462,6 +462,8 @@ impl ReloadDriver {
         if next.simplified_output {
             engine::ensure_simplified_loaded();
         }
+        #[cfg(test)]
+        engine::probe::run_after_preload_before_commit();
         let rebuild_needed = engine::affects_rebuild(&self.current, &next);
         if rebuild_needed {
             if let Some(prev) = self.last_rebuild {
