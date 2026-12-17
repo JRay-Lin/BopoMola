@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) const BLOCK_SHIFT: usize = 12;
 pub(crate) const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
-pub(crate) const SHARDS: usize = 16;
+pub(crate) const SHARDS: usize = 32;
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) const SLOTS_PER_SHARD: usize = 64;
@@ -810,6 +810,88 @@ impl BlockFile {
     }
 }
 
+/// Copies of whole 4 KiB blocks kept by one scan or one job (PERKEY-LOOKUP-1 §1.2), so a scan that reads many small values from a few
+/// blocks asks the shared cache once per block instead of once per value. Filled only through `try_read_exact_at` (a copy-out; no block
+/// borrowed outside this module, `with_block` stays private), any block in any slot (a handful of slots, searched in turn: a few sequential
+/// runs read side by side never evict each other), the slot filled longest ago replaced first, dropped with its owner: the bytes are the
+/// cache's bytes, so a read here returns exactly what `BlockFile::read_exact_at` returns, and fails closed the same way.
+pub(crate) struct LocalBlocks {
+    /// (file id, block index) of each slot; `u64::MAX` file id: empty.
+    tags: Vec<(u64, u64)>,
+    data: Vec<u8>,
+    /// The slot the next miss fills.
+    next: usize,
+    /// The slot of the last hit or fill, tried first.
+    last: usize,
+}
+
+impl LocalBlocks {
+    /// `slots` blocks of 4 KiB each, allocated together on the first fill.
+    pub(crate) fn new(slots: usize) -> LocalBlocks {
+        assert!(slots > 0);
+        LocalBlocks { tags: vec![(u64::MAX, 0); slots], data: Vec::new(), next: 0, last: 0 }
+    }
+
+    /// `BlockFile::read_exact_at` through the copies: same bounds, same panic.
+    pub(crate) fn read_exact_at(&mut self, f: &BlockFile, off: usize, dst: &mut [u8]) {
+        let end = off.checked_add(dst.len()).unwrap_or_else(|| panic!("{IO_PANIC_MSG}"));
+        if end > f.len {
+            panic!("{IO_PANIC_MSG}");
+        }
+        let mut pos = off;
+        let mut written = 0usize;
+        while written < dst.len() {
+            let blk = (pos >> BLOCK_SHIFT) as u64;
+            let in_blk = pos & (BLOCK_SIZE - 1);
+            let take = (BLOCK_SIZE - in_blk).min(dst.len() - written);
+            let s = self.slot(f, blk);
+            dst[written..written + take].copy_from_slice(&self.data[s * BLOCK_SIZE + in_blk..s * BLOCK_SIZE + in_blk + take]);
+            pos += take;
+            written += take;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_array<const N: usize>(&mut self, f: &BlockFile, off: usize) -> [u8; N] {
+        let mut b = [0u8; N];
+        self.read_exact_at(f, off, &mut b);
+        b
+    }
+
+    #[inline]
+    pub(crate) fn read_u32_le(&mut self, f: &BlockFile, off: usize) -> u32 {
+        u32::from_le_bytes(self.read_array::<4>(f, off))
+    }
+
+    /// The slot holding block `blk` of `f`, filled from the shared cache on a miss (one cache lookup).
+    #[inline]
+    fn slot(&mut self, f: &BlockFile, blk: u64) -> usize {
+        let tag = (f.file_id, blk);
+        if self.tags[self.last] == tag {
+            return self.last;
+        }
+        if let Some(s) = self.tags.iter().position(|&t| t == tag) {
+            self.last = s;
+            return s;
+        }
+        let n = self.tags.len();
+        if self.data.is_empty() {
+            self.data = vec![0u8; n * BLOCK_SIZE];
+        }
+        let s = self.next;
+        self.next = (s + 1) % n;
+        self.tags[s] = (u64::MAX, 0);
+        let block_off = blk as usize * BLOCK_SIZE;
+        let valid = (f.len - block_off).min(BLOCK_SIZE);
+        if f.try_read_exact_at(block_off, &mut self.data[s * BLOCK_SIZE..s * BLOCK_SIZE + valid]).is_err() {
+            panic!("{IO_PANIC_MSG}");
+        }
+        self.tags[s] = tag;
+        self.last = s;
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +911,44 @@ mod tests {
     fn open_block_file(path: &std::path::Path) -> BlockFile {
         let (f, len) = crate::mmap::open_regular_file(path, None).unwrap();
         BlockFile::from_open_file(Arc::new(f), len)
+    }
+
+    /// PERKEY-LOOKUP-1 §3.1: reads through `LocalBlocks` are the cache's reads, byte for byte, across blocks and the tail, with as few slots
+    /// as one (every fill evicts) and more slots than blocks, two files side by side in one set of copies; out of bounds panics like the cache.
+    #[test]
+    fn local_blocks_read_what_the_cache_reads() {
+        let dir = temp_dir("local");
+        let len = BLOCK_SIZE * 3 + 137;
+        let (pa, pb) = (dir.join("a.bin"), dir.join("b.bin"));
+        let payload = |salt: usize| -> Vec<u8> { (0..len).map(|i| ((i.wrapping_mul(131 + salt)) ^ (i >> 5) ^ 0x5A) as u8).collect() };
+        std::fs::write(&pa, payload(0)).unwrap();
+        std::fs::write(&pb, payload(7)).unwrap();
+        let (fa, fb) = (open_block_file(&pa), open_block_file(&pb));
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for slots in [1usize, 2, 3, 16] {
+            let mut lb = LocalBlocks::new(slots);
+            for k in 0..4000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let f = if k % 3 == 0 { &fb } else { &fa };
+                let n = ((x >> 33) as usize) % (2 * BLOCK_SIZE + 20);
+                let off = ((x >> 11) as usize) % (len - n + 1);
+                let (mut want, mut got) = (vec![0u8; n], vec![0u8; n]);
+                f.read_exact_at(off, &mut want);
+                lb.read_exact_at(f, off, &mut got);
+                assert_eq!(got, want, "slots {slots} off {off} len {n}");
+            }
+            assert_eq!(lb.read_u32_le(&fa, len - 4), u32::from_le_bytes(payload(0)[len - 4..].try_into().unwrap()));
+            assert_eq!(lb.read_array::<5>(&fb, BLOCK_SIZE - 2), <[u8; 5]>::try_from(&payload(7)[BLOCK_SIZE - 2..BLOCK_SIZE + 3]).unwrap());
+            for (off, n) in [(len - 3, 4usize), (len, 1), (usize::MAX - 1, 4)] {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut lb = LocalBlocks::new(slots);
+                    let mut d = vec![0u8; n];
+                    lb.read_exact_at(&fa, off, &mut d);
+                }));
+                assert!(r.is_err(), "out of bounds read off {off} len {n} must panic");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1395,9 +1515,9 @@ mod tests {
         let cap = cap_bytes();
         assert!(res > 0 && res <= cap, "resident_bytes ({res}) must be within cap_bytes ({cap})");
         #[cfg(not(target_os = "ios"))]
-        assert_eq!(cap, 4 << 20);
+        assert_eq!(cap, 8 << 20);
         #[cfg(target_os = "ios")]
-        assert_eq!(cap, 2 << 20);
+        assert_eq!(cap, 4 << 20);
 
         drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
