@@ -1,7 +1,9 @@
 //! MEM-MODE-SWITCH-1 §2.3 (docs/spec/c-abi.md §5.6): the load mode really changes how the two large files are read. An engine built speed
 //! first has `lexicon-core.sjlx` and `tinylm.sjtl` in the process's list of mapped files; one built memory first has neither, once loaded.
 //! The mode is passed explicitly (`Engine::new_with_mode`); the process-wide value is never touched here.
-use core::engine::{AssetMode, Engine, Layout, LEXICON_BIN_FILE};
+use core::engine::AssetMode;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use core::engine::{Engine, Layout, LEXICON_BIN_FILE};
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
@@ -44,6 +46,7 @@ fn mapped_files() -> Vec<String> {
 }
 
 /// A data folder with this checkout's lexicon files and a `lexicon-core.sjlx` built from them (the App ships one; the repo does not).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn lexicon_with_bin(root: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("shanjie-asset-maps-{}-{nanos}", std::process::id()));

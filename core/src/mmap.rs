@@ -500,8 +500,9 @@ impl Drop for StagedMapped {
 /// Holds `{ ptr, len }` and no interior mutability; on Unix no file descriptor and no section handle. On Windows it also keeps the checked
 /// `File` handle (`FILE_SHARE_READ` only) until it is dropped, after the view is unmapped, so the file cannot be opened for writing while it
 /// is mapped (MEM-MODE-SWITCH-1 §7 F2). If the file is truncated or rewritten in place while it is mapped, reading a page past the new
-/// end is a SIGBUS. The install paths never do that (docs/spec/models.md §2.2): the macOS installer, scripts/install-ime.sh and the
-/// Homebrew cask replace the whole bundle by rename; the Windows MSI renames a file in use aside; Linux packages rename a new file in.
+/// end is a SIGBUS on Linux; the development Macs kept serving the old pages (measured, not promised by the system). The install paths
+/// never do that (docs/spec/models.md §2.2): the macOS installer, scripts/install-ime.sh and the Homebrew cask replace the whole bundle by
+/// rename; the Windows MSI first tries to end `shanjie-host.exe`, then renames a file still in use aside; Linux packages rename a new file in.
 pub(crate) struct Mapped {
     ptr: *mut c_void,
     len: usize,

@@ -2,7 +2,9 @@
 //! `shanjie_set_asset_mode`: cargo runs each `tests/*.rs` as its own process, so the value cannot leak into another test binary. The tests
 //! here share one lock and put the value back to 0 when they end, even on a failed assertion.
 use core::ffi::*;
+#[cfg(not(target_os = "ios"))]
 use std::ffi::CString;
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -26,6 +28,7 @@ impl Drop for Global {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
@@ -37,17 +40,24 @@ fn set_and_read_the_process_wide_mode() {
     assert_eq!(shanjie_set_asset_mode(2), 2, "out of range");
     assert_eq!(shanjie_set_asset_mode(u32::MAX), 2, "out of range");
     assert_eq!(shanjie_asset_mode(), 0, "a refused value leaves it unchanged");
+    assert_eq!(unsafe { shanjie_engine_asset_mode(ptr::null()) }, 0, "NULL reads as 0");
+    if cfg!(target_os = "ios") {
+        // iOS is memory first only.
+        assert_eq!(shanjie_set_asset_mode(1), 2, "iOS refuses speed first");
+        assert_eq!(shanjie_asset_mode(), 0, "and stays memory first");
+        return;
+    }
     assert_eq!(shanjie_set_asset_mode(1), 0);
     assert_eq!(shanjie_asset_mode(), 1);
     assert_eq!(shanjie_set_asset_mode(7), 2);
     assert_eq!(shanjie_asset_mode(), 1, "a refused value leaves it unchanged");
     assert_eq!(shanjie_set_asset_mode(0), 0);
     assert_eq!(shanjie_asset_mode(), 0);
-    assert_eq!(unsafe { shanjie_engine_asset_mode(ptr::null()) }, 0, "NULL reads as 0");
 }
 
 /// docs/spec/c-abi.md §5.6: an engine takes the process-wide mode when it is created and keeps it through later loads and changes of the
-/// process-wide value; an engine built with `new_shared` keeps its source's, not the process-wide one.
+/// process-wide value; an engine built with `new_shared` keeps its source's, not the process-wide one. Not on iOS, which has only mode 0.
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn asset_mode_is_fixed_at_engine_creation() {
     let root = repo_root();
