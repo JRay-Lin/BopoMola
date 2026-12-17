@@ -538,6 +538,7 @@ impl SimplifiedLoader {
         }
     }
 
+    #[cfg(test)]
     fn is_unloaded(&self) -> bool {
         matches!(*self.lock_state(), SimplifiedState::Unloaded)
     }
@@ -569,10 +570,29 @@ pub fn init_data_dir(dir: &Path) {
     SIMPLIFIED.init_dir(dir);
 }
 
-/// Loads bundled OpenCC tables strictly outside `SHARED` (`SEC-3B-04`, F1).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+/// Loads bundled OpenCC tables strictly outside `SHARED` (`SEC-3B-04`, F1). Shipped code reaches it only through
+/// `preload_simplified`; tests call it directly to set up interleavings.
+#[cfg(test)]
 pub fn ensure_simplified_loaded() {
     let _ = SIMPLIFIED.ensure_loaded();
+}
+#[cfg(not(test))]
+fn ensure_simplified_loaded() {
+    let _ = SIMPLIFIED.ensure_loaded();
+}
+
+/// OPENCC-PIN-1: the only way to preload the converter. When `on` (the settings value about to be committed turns Simplified
+/// output on), takes a `SimplifiedPin` and loads the tables strictly outside `SHARED`. The caller holds the pin until that setting
+/// is committed, so a trim in between cannot unload the converter; every path (Windows menu, registry watcher and start-up; Linux
+/// reload and start-up) goes through here, so none can preload without the pin.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[must_use = "hold the pin until the setting is committed"]
+pub fn preload_simplified(on: bool) -> Option<SimplifiedPin> {
+    let pin = SimplifiedPin::when(on);
+    if on {
+        ensure_simplified_loaded();
+    }
+    pin
 }
 
 /// Asks Windows to empty the current process's working set (`SEC-3B-06`).
@@ -842,10 +862,7 @@ pub fn update_in_place_field(mutate: impl Fn(&mut Settings)) -> u64 {
     if probe.prediction {
         pred::ensure_pred_thread();
     }
-    let _pin = SimplifiedPin::when(probe.simplified_output);
-    if probe.simplified_output {
-        ensure_simplified_loaded();
-    }
+    let _pin = preload_simplified(probe.simplified_output);
     #[cfg(test)]
     probe::run_before_update_in_place_lock();
     let config_gen = {

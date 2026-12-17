@@ -3710,7 +3710,7 @@ fn opencc_pin_a_commit_after_turning_simplified_on_never_reads_the_tables() {
     let on = Settings { simplified_output: true, ..base.clone() };
 
     let mut runs: Vec<(&str, PinRun)> = Vec::new();
-    // The registry watcher (`settings_reg`) is compiled on Windows only, so its two combinations run there (188).
+    // The registry watcher (`settings_reg`) is compiled on Windows only, so its two combinations run in the Windows CI jobs (and on a Windows machine when run by hand).
     let mut combos = vec![("menu+forced", false, true), ("menu+idle", false, false)];
     if cfg!(windows) {
         combos.extend([("watcher+forced", true, true), ("watcher+idle", true, false)]);
