@@ -208,8 +208,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         previous = nil
         // SEC-3B-02: never release `window`, `contentView`, or `model` synchronously inside
         // `windowWillClose(_:)` while AppKit is still tearing down the window/sheet.
+        // The released hierarchy's pages stay with the allocator until a trim; without a composition in between nothing else would
+        // schedule one, so the window's memory stayed in the process after closing (SEC-3B-08).
         DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated { self?.releaseIfClosed() }
+            MainActor.assumeIsolated {
+                self?.releaseIfClosed()
+                self?.shell.ensureIdleTrimArmed()
+            }
         }
     }
 }
