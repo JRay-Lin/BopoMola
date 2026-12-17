@@ -90,6 +90,9 @@ pub const EV_HOST_PRIO: u32 = 80;
 /// 81: `PendingKey` timeout-recovery state machine event (DLL only); two numeric columns, exempt from `start <= end`,
 /// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, `0`/`1` for `PICK_DISCARD`, or for `ENTER`: `0` = composing, `1` = idle first key).
 pub const EV_PENDING_KEY: u32 = 81;
+/// 82: one run of a prediction job on the host's prediction thread (start, end, µs), the prediction row's counterpart of 75
+/// (docs/spec/windows-tip.md §5.8). Written by the host only.
+pub const EV_PRED_RUN: u32 = 82;
 
 /// Numeric `col1` tags for event 81 (`EV_PENDING_KEY`).
 pub mod pending_key_ev {
@@ -277,14 +280,71 @@ mod file {
 #[cfg(all(windows, feature = "timing"))]
 pub use file::{init, now_us, record};
 
-// Off Windows only the host's portable tests include this file: no file there, whatever the feature.
-#[cfg(not(all(windows, feature = "timing")))]
+/// Linux (docs/spec/linux.md §2.2): the engine and the fcitx5 addon include this file by path, and the shared host modules record
+/// 75 (a rerank job) and 82 (a prediction job) on their threads. Off unless the folder `$HOME/.cache/bopomola/timing/` already
+/// exists when the first event comes (the measurement driver makes it; nothing here creates it): then one file
+/// `<comm>-<pid>.txt` (0600, created new, `comm` from `/proc/self/comm`, so `bopomola-engine-<pid>.txt` for the engine), the same
+/// three-column lines, microseconds of `CLOCK_MONOTONIC` (one clock for every process on the machine). Without the folder the
+/// first event costs one failed `stat` and every later one an atomic load; nothing is written. Not in test builds.
+#[cfg(all(target_os = "linux", not(test)))]
+mod linux_file {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{Mutex, OnceLock};
+
+    static SINK: OnceLock<Option<Mutex<Option<std::fs::File>>>> = OnceLock::new();
+
+    pub fn now_us() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a live local; CLOCK_MONOTONIC always exists on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+            return 0;
+        }
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    }
+
+    fn open() -> Option<Mutex<Option<std::fs::File>>> {
+        let home = std::env::var_os("HOME")?;
+        let dir = std::path::Path::new(&home).join(".cache/bopomola/timing");
+        if !dir.is_dir() {
+            return None;
+        }
+        let comm = std::fs::read_to_string("/proc/self/comm").ok()?;
+        let comm: String = comm.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        let name = format!("{}-{}.txt", if comm.is_empty() { "proc" } else { &comm }, std::process::id());
+        let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(name)).ok()?;
+        Some(Mutex::new(Some(f)))
+    }
+
+    pub fn init(_prefix: &str) {
+        let _ = SINK.get_or_init(open);
+    }
+
+    /// Waits for the lock: the callers are worker threads (rerank, prediction, D-Bus), never a UI thread. A failed write stops timing.
+    pub fn record(event: u32, start_us: u64, end_us: u64) {
+        if let Some(m) = SINK.get_or_init(open) {
+            if let Ok(mut g) = m.lock() {
+                if let Some(f) = g.as_mut() {
+                    if f.write_all(super::format_line(event, start_us, end_us).as_bytes()).is_err() {
+                        *g = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+pub use linux_file::{init, now_us, record};
+
+// Elsewhere (macOS, and the host's portable tests on every platform): no file, whatever the feature.
+#[cfg(not(any(all(windows, feature = "timing"), all(target_os = "linux", not(test)))))]
 pub fn init(_prefix: &str) {}
-#[cfg(not(all(windows, feature = "timing")))]
+#[cfg(not(any(all(windows, feature = "timing"), all(target_os = "linux", not(test)))))]
 pub fn now_us() -> u64 {
     0
 }
-#[cfg(not(all(windows, feature = "timing")))]
+#[cfg(not(any(all(windows, feature = "timing"), all(target_os = "linux", not(test)))))]
 pub fn record(_event: u32, _start_us: u64, _end_us: u64) {}
 
 #[cfg(test)]
@@ -297,10 +357,17 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY, EV_PRED_RUN] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         }
+    }
+
+    #[test]
+    fn pred_run_is_its_own_code() {
+        assert_eq!(EV_PRED_RUN, 82);
+        assert_ne!(EV_PRED_RUN, EV_RERANK_RUN);
+        assert_eq!(format_line(EV_PRED_RUN, 10, 25), "82\t10\t25\n");
     }
 
     #[test]
