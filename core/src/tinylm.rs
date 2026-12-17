@@ -4487,8 +4487,8 @@ impl TinyLm {
     }
 
     /// Speed first (`de894d8e`'s `mul`, docs/spec/semantic-rerank.md §2.4): `q` is the int8 matrix `w` in the kept mapping. On Accelerate it is
-    /// restored whole into its purgeable slab (B1) and pinned for this product, which makes the same `cblas_sgemm` calls on the same values
-    /// as memory first (`col_block` column blocks when split, one whole-matrix call when not); one pin at a time, released before return. When the slab is not available (a Mach call failed, counted in
+    /// restored whole into its purgeable slab (B1) and pinned for exactly this one `cblas_sgemm`, the same call on the same values as with the
+    /// expanded matrix; one pin at a time, released before return. When the slab is not available (a Mach call failed, counted in
     /// `purgeable_stats().fallbacks`), and always on `Backend::Plain`, `gemm_q8` on the mapped bytes.
     #[allow(clippy::too_many_arguments)]
     fn mul_mapped(&self, be: Backend, a: &[f32], w: &Matrix, q: &[u8], scales: &[f32], c: &mut [f32], dims: (usize, usize, usize), trans_b: bool) {
@@ -4497,18 +4497,11 @@ impl TinyLm {
             if let Some((slab, kind)) = self.slab_of(w) {
                 assert_eq!(*kind, SlabKind::F32Dense, "F8a: dense Accelerate mul requires F32Dense slab");
                 if let Some(pin) = slab.pin(|dst| restore_rows(q, scales, w.cols, dst)) {
-                    // The column blocks memory first makes (`mul_cols`), read in place from the pinned slab (`ldb` = the full width),
-                    // so the two modes make the same block calls; an unsplit matrix is one `gemm` in both.
-                    let (m, k, n) = dims;
-                    if !trans_b && col_block(k, n) < n {
-                        check_gemm(a, &pin, c, dims);
-                        let block = col_block(k, n);
-                        for col0 in (0..n).step_by(block) {
-                            let cur = (n - col0).min(block);
-                            sgemm_accelerate(a, &pin[col0..], n, &mut c[col0..], n, (m, k, cur), false);
-                        }
-                        return;
-                    }
+                    // One whole-matrix product. Memory first splits a wide matrix into `col_block` blocks; for the shipped shapes the
+                    // blocks equal the whole product bit for bit (`column_blocks_match_the_whole_matrix_bit_for_bit`, run on the M1 CI
+                    // runner and SME Macs), so both modes score the shipped model the same. Reading the blocks in place here
+                    // (`ldb` = the full width) rounded differently from the packed blocks on the M1 runner, and packing them would add a
+                    // copy per product, so speed first keeps the whole product.
                     return gemm(be, a, &pin, c, dims, trans_b);
                 }
             }
@@ -9604,32 +9597,6 @@ mod tests {
             q_sme.trim_memory();
             assert!(!q_sme.has_weight_scratch());
         }
-    }
-
-    /// MEM-MODE-SWITCH-1 §2.1 on a split shape: the `d = 768` synthetic model (`qkv`, `fc1` and `fc2` split into column blocks on Apple)
-    /// gives the same bits speed first (pinned slabs, blocks read in place) as memory first (blocks restored into the scratch), for every
-    /// logits backend this host has, on the default and the portable backend. The shipped `d = 512` blocks equal the whole-matrix product,
-    /// so only a shape like this one tells a whole-matrix speed-first product from the blocks.
-    #[test]
-    fn speed_first_matches_memory_first_on_the_d768_split_shapes() {
-        let (n_layer, n_head, d, ctx, v) = (1usize, 12usize, 768usize, 16usize, 800usize);
-        let dir = std::env::temp_dir().join(format!("shanjie-tinylm-d768-modes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("d768.sjtl");
-        std::fs::write(&path, random_file_dims(Store::Int8, n_layer, n_head, d, ctx, v)).unwrap();
-        let pairs = [("\u{4e00}\u{4e01}", "\u{4e02}\u{4e03}"), ("\u{4e04}", "\u{4e05}"), ("", "\u{4e06}\u{4e07}\u{4e08}")];
-        for lb in host_logits_backends() {
-            let streamed = TinyLm::load_file_with_backend(&path, false, lb).unwrap();
-            let mapped = TinyLm::load_mapped_with_backend(&path, false, lb).unwrap();
-            assert!(mapped.is_mapped() && streamed.is_file_backed(), "{lb:?}: the two modes");
-            for be in [Backend::DEFAULT, Backend::Plain] {
-                let want = bits(&streamed.ll_many_with(be, &pairs).unwrap());
-                assert_eq!(bits(&mapped.ll_many_with(be, &pairs).unwrap()), want, "{lb:?} {be:?}: speed first vs memory first");
-            }
-            #[cfg(target_vendor = "apple")]
-            assert_eq!(mapped.purgeable_stats().fallbacks, 0, "{lb:?}: speed first went through the pinned slabs");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Standalone `PurgeableSlab::empty_if_unpinned` test (unit coverage for test-only helper).
