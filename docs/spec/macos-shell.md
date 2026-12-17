@@ -204,7 +204,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 - 日誌只用 `os.Logger`（subsystem `com.nyanako.inputmethod.shanjie`，category `shell`），訊息**只能是靜態字串與 C ABI 回傳碼**；不得內插任何其他值（含 keyCode、`ch`、游標位置、數量、路徑、bundle ID、組字、候選、送出內容）；不得用 `.public`，也不得用雜湊遮罩。不用 `print`、`NSLog`、`debugPrint`、`dump`。實際只用 `.error`（失敗碼）、`.notice`（標點表不可用）與 `.debug`（「input mode switched」）。回傳碼用預設隱私內插（整數預設公開）。
 - 當機報告：`fatalError`、`precondition` 不內插任何值；禁用 `try!`；裝著輸入文字的型別不是 `Error`，也不實作 `CustomStringConvertible`／`CustomDebugStringConvertible`。
-- 命令列模式的錯誤訊息用 `StaticString` 加數字寫到 stderr，型別上就不能內插輸入。候選窗、設定視窗（設定程式整個程序）與兩個程序之間的 pipe 都不記任何日誌。
+- 命令列模式的錯誤訊息用 `StaticString` 加數字寫到 stderr，型別上就不能內插輸入。候選窗、設定視窗（設定程式整個程序）與兩個程序之間的 pipe 都不記任何日誌；輸入法只在設定程式異常結束、或送來解不開的內容時各記一行固定文字（§9.4）。
 - 系統框架在輸入法程序裡自己記的 Debug 訊息（例如 LaunchServices 的前景 App 通知）不在這條規則內；規則管的是善解自己的 subsystem 與程式。
 
 驗證：`LogTests.testShellLogsNothingButStaticTextAndCodes`。
