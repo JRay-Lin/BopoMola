@@ -113,7 +113,7 @@
 - 引擎 handle 不是 thread-safe：同一時間只能有一條執行緒在用它（殼裡是 IMK 主執行緒）。
 - 建立（`shanjie_engine_new*`、`shanjie_engine_new_shared`）與 `load_*` 可以在另一條執行緒做完，再把整個 handle 交給之後使用它的執行緒；交接之後原本的執行緒不再碰它。
 - `shanjie_engine_free` 可以在任何一條執行緒呼叫，只要沒有別的呼叫同時在用這個 handle；之後不得再用這個 handle。
-- 不帶引擎的呼叫可以在任何執行緒：`shanjie_rerank_run`、`shanjie_rerank_free`（§5.3）、`shanjie_pred_run`、`shanjie_pred_free`（§5.5），以及 `shanjie_engine_new_shared`、`shanjie_shared_free`（§5.4）。
+- 不帶引擎的呼叫可以在任何執行緒：`shanjie_rerank_run`、`shanjie_rerank_free`（§5.3）、`shanjie_pred_run`、`shanjie_pred_free`（§5.5）、`shanjie_engine_new_shared`、`shanjie_shared_free`（§5.4），以及 `shanjie_set_asset_mode`、`shanjie_asset_mode`（§5.6）。
 - 依據：`Engine` 是 `Send`（`ffi.rs` 與 `core/tests/engine_share.rs` 的編譯期斷言）；`core/tests/engine_share.rs` 與 `ffi.rs` 的 `share_and_new_shared_through_the_c_abi` 都在另一條執行緒建引擎、交回原本的執行緒打字。
 
 ### 5.3 重排工作
@@ -157,6 +157,15 @@
 - `pred_catch_ups`：`*count` 是引擎建立以來，按鍵、`pick` 或設定自己補算還欠著的列的次數（診斷用，殼的計時紀錄讀它）。
 - 補算（`docs/spec/prediction.md` §12.4）：過了「進入列的按鍵」之後的每一個鍵、窗關著的 `pick`，以及改了列讀的東西卻保留列的設定，遇到還欠著的列時先用呼叫前的狀態同步算完，這份工作之後套用回 5。直通鍵與被核心吃掉的鍵（規則 1o）不補算，列仍欠著。清空列的呼叫（`set_prediction`、`set_profile`、提交…）直接結束欠著。
 - 工作與結果內含打出來的文字：不寫進任何紀錄（含指標）。
+
+### 5.6 載入模式
+
+- 用途：選兩份大型隨附檔 `lexicon-core.sjlx`（主詞庫）與 `tinylm.sjtl`（會意）的讀法。記憶體優先（`SHANJIE_ASSET_MEMORY_FIRST`，0）隨需讀進小的可重用緩衝區；速度優先（`SHANJIE_ASSET_SPEED_FIRST`，1）在引擎存活期間常駐映射。兩種模式的分數逐位元組相同。其他隨附檔在兩種模式都照 §5.4 列的讀法。
+- 函式：`shanjie_set_asset_mode(mode)`（任何執行緒；0 成功，`mode` 不是 0 或 1 回 2、值不變；iOS 上傳 1 也回 2，鍵盤延伸固定記憶體優先）、`shanjie_asset_mode()`（任何執行緒；讀上面那個值）、`shanjie_engine_asset_mode(engine)`（引擎建立時取得的模式，`engine` 為 NULL 回 0；執行緒規則同其他引擎呼叫，§5.2）。三個函式都在和其他入口相同的 panic 攔截裡。
+- 程序層級的值每個程序開始時是 0（記憶體優先），和殼的產品預設分開：殼要用別的預設就在建第一個引擎前自己設。產品預設也是記憶體優先：macOS、Windows、Linux 的設定沒有值時都用 0；iOS 鍵盤延伸固定記憶體優先、不給開關。
+- 模式屬於引擎：`shanjie_engine_new`、`shanjie_engine_new_packs` 在建立的那一刻讀一次程序層級的值、存到引擎，之後這個引擎的 `load_*` 都用它；之後改程序層級的值不影響已經存在的引擎。`shanjie_engine_new_shared` 沿用來源引擎的模式（`ShanjieShared` 帶著它），所以換模式一定要整個重建。
+- 殼的規則（三個平台一致，看狀態、不看事件）：每個要決定「重建還是 `new_shared`」的地方（換詞包、換設定、組字結束時檢查擱著的工作），先比 `shanjie_engine_asset_mode(現在的引擎)` 和設定值；不同就 `shanjie_set_asset_mode(設定值)` 後走 `new_packs` 加三個 `load_*` 的完整重建，不走 `new_shared`。所以組字中改模式、接著又換詞包、最後組字結束，也會在組字結束後重建成新模式。重建完成前舊引擎照常服務；組字中不換引擎。
+- Rust API：`engine::AssetMode`、`Engine::new_with_mode`、`Engine::asset_mode`；`Engine::new`、`Engine::new_with_packs` 是記憶體優先。核心測試要用哪個模式就明確傳參數；會改程序層級值的測試只放在 `core/tests/asset_mode_global.rs`（獨立的測試程序）。
 
 ## 6. 呼叫順序與預設值
 

@@ -1791,6 +1791,30 @@ struct Replay {
 /// A shadow entry: the keycap and its arrival rank (see `Engine::shadow_key`).
 type Shadow = (char, u8);
 
+/// How an engine reads its two large bundled files, `lexicon-core.sjlx` and `tinylm.sjtl` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1).
+/// Fixed when the engine is built and kept on it (and on its `Shared`): every later `load_*` of that engine uses it, and an engine built
+/// with `new_shared` has its source's. Changing the mode therefore means building a whole new engine. Both modes give the same scores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AssetMode {
+    /// Read on demand into small reusable buffers (the shipped default of the core; the C ABI's process-wide value starts here).
+    #[default]
+    MemoryFirst = 0,
+    /// Keep the files mapped for the engine's life.
+    SpeedFirst = 1,
+}
+
+impl AssetMode {
+    /// The mode for a C ABI value; `None` outside 0 and 1.
+    pub fn from_u32(v: u32) -> Option<AssetMode> {
+        match v {
+            0 => Some(AssetMode::MemoryFirst),
+            1 => Some(AssetMode::SpeedFirst),
+            _ => None,
+        }
+    }
+}
+
 /// What an engine hands over to build the next one without reading the model files again (docs/spec/c-abi.md §5.4, `Engine::share`,
 /// `Engine::new_shared`): the loaded n-gram model (its `.sjlm` model, `.sjli` index, `classes.sjc`, `kn.sjkn` and the two trigram tables
 /// `trigram*.sjt3` inside it are `BlockFile` handles read through the shared 4 KiB `BlockCache`, sharing O(1) FDs), the small model
@@ -1802,6 +1826,8 @@ type Shadow = (char, u8);
 /// docs/spec/privacy.md §5.2) and Apple purgeable-slab state.
 pub struct Shared {
     data_dir: PathBuf,
+    /// The source engine's load mode: an engine built from these parts keeps it.
+    asset_mode: AssetMode,
     /// The always-on lexicon (no pack layer, no rerank-protect rows) and its capped entries (with the core's part of the prediction index and
     /// of the legal tails once built): the new engine puts its packs over them as a layer and reads none of the lexicon files again.
     lex_core: Arc<Lexicon>,
@@ -2021,6 +2047,8 @@ impl PunctPopup {
 
 pub struct Engine {
     lex: Arc<Lexicon>,
+    /// How this engine reads its large bundled files (`AssetMode`); set when it is built, never changed.
+    asset_mode: AssetMode,
     /// Where `new` read the data from; `None` for `with_lexicon` engines (they cannot `load_lm`).
     data_dir: Option<PathBuf>,
     /// Why the last `load_lm` refused the data folder's `predidx-core.sjpi` (`None`: it did not).
@@ -3292,11 +3320,21 @@ impl Engine {
     /// the shell switches by building a new engine, like a layout change. Mask 0 / `None`: same as `new`.
     /// An unknown bit is `LoadFailed`.
     pub fn new_with_packs(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>) -> Result<Engine, EngineError> {
-        Engine::build(data_dir, layout, packs, None)
+        Engine::new_with_mode(data_dir, layout, packs, AssetMode::MemoryFirst)
+    }
+
+    /// `new_with_packs` with an explicit load mode, kept on the engine for its life (`AssetMode`).
+    pub fn new_with_mode(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>, mode: AssetMode) -> Result<Engine, EngineError> {
+        Engine::build(data_dir, layout, packs, None, mode)
+    }
+
+    /// The load mode this engine was built with.
+    pub fn asset_mode(&self) -> AssetMode {
+        self.asset_mode
     }
 
     /// `new_with_packs`; with `shared`, the digit table and the English follower table are the loaded ones, not read again.
-    fn build(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>, shared: Option<&Shared>) -> Result<Engine, EngineError> {
+    fn build(data_dir: &Path, layout: Layout, packs: Option<(&Path, u32)>, shared: Option<&Shared>, mode: AssetMode) -> Result<Engine, EngineError> {
         #[cfg(feature = "phase-timing")]
         crate::phase::lap_reset();
         if packs.is_some_and(|(_, m)| m & !PACK_ALL != 0) {
@@ -3306,6 +3344,7 @@ impl Engine {
         // The packs' text is never concatenated in memory: `load_lexicon_engine` streams enabled packs line by line into the layer.
         let lex = load_lexicon_engine(shared.map(|s| &*s.lex_core), data_dir, packs).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
+        e.asset_mode = mode;
         crate::lap!("with_lexicon");
         // Required like the other data files, and every row must name an entry of the lexicon (docs/spec/decoder.md §2.4); `load_lm` reads it again to resolve it against the capped lexicon.
         let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|_| EngineError::LoadFailed)?;
@@ -3405,6 +3444,7 @@ impl Engine {
         let (dir, st) = (self.data_dir.clone()?, self.lm.as_ref()?);
         Some(Shared {
             data_dir: dir,
+            asset_mode: self.asset_mode,
             lex_core: Arc::new(self.lex.core_view()),
             capped_core: st.capped.core().clone(),
             lm: st.lm.clone(),
@@ -3424,7 +3464,7 @@ impl Engine {
     /// (lexicon and pack rows, `demote.tsv`, `variant-order.tsv`, `rerank-protect.tsv`, `std-exempt.tsv`, `mixed-words.tsv`) are read as
     /// `new_with_packs` and `load_lm` read them. The output equals that of the engine built from the files.
     pub fn new_shared(shared: &Shared, layout: Layout, packs: Option<(&Path, u32)>) -> Result<Engine, EngineError> {
-        let mut e = Engine::build(&shared.data_dir, layout, packs, Some(shared))?;
+        let mut e = Engine::build(&shared.data_dir, layout, packs, Some(shared), shared.asset_mode)?;
         e.install_lm(shared.lm.clone(), Some(shared))?;
         e.set_tinylm(shared.tinylm.clone());
         if let Some(t) = &shared.colloquial {
@@ -3452,6 +3492,7 @@ impl Engine {
     pub fn with_lexicon(lex: Arc<Lexicon>, layout: Layout) -> Engine {
         Engine {
             lex,
+            asset_mode: AssetMode::MemoryFirst,
             data_dir: None,
             predidx_error: None,
             lmidx_error: None,
@@ -13320,7 +13361,9 @@ mod shared_fields {
     #[test]
     fn shared_holds_only_models_tables_and_the_data_folder() {
         fn fields(s: Shared) {
-            let Shared { data_dir, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table, word_boost } = s;
+            let Shared { data_dir, asset_mode, lex_core, capped_core, lm, tinylm, colloquial, reading, src_pack_single, digit_table, en_table, auto_table, word_boost } = s;
+            // The source engine's load mode: a setting, no user input.
+            let _: AssetMode = asset_mode;
             let _: Option<Arc<AutoTable>> = auto_table;
             // The word-boost table: the rows of the data folder's word-boost.tsv and that file's hash, no user input.
             let _: Option<Arc<WordBoost>> = word_boost;
