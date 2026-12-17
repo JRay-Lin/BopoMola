@@ -604,102 +604,142 @@ fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usi
     check_gemm(a, b, c, (m, k, n));
     match be {
         #[cfg(target_vendor = "apple")]
-        Backend::Accelerate => {
-            if m == 0 || n == 0 {
-                return;
-            }
-            if k == 0 {
-                c.iter_mut().for_each(|x| *x += 0.0);
-                return;
-            }
-            assert!(m.max(k).max(n) < i32::MAX as usize, "gemm: dimension too large");
-            let tile = use_non_sme_row_tile() && m > NON_SME_MAX_M;
-            let needs_pad = m == 1 || (tile && m % NON_SME_MAX_M == 1);
-            // Allocate 2-row scratch only when a 1-row slab is present, and strictly before
-            // entering `with_signals_blocked` / `with_blas_single_threaded`.
-            let (mut a_pad, mut c_pad) = if needs_pad {
-                (
-                    vec![0f32; k.checked_mul(2).expect("gemm: a_pad overflow")],
-                    vec![0f32; n.checked_mul(2).expect("gemm: c_pad overflow")],
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let trans_b_flag = if trans_b { 112 } else { 111 };
-            let ldb = if trans_b { k } else { n } as i32;
-            // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
-            with_signals_blocked(|| {
-                with_blas_single_threaded(|| {
-                    if !tile {
-                        if m == 1 {
-                            a_pad[..k].copy_from_slice(a);
-                            c_pad[..n].copy_from_slice(c);
-                            #[cfg(test)]
-                            blas_single::record_call_site_threading();
-                            // SAFETY: `a_pad` has `2 * k`, `b` has `k * n`, and `c_pad` has `2 * n` f32s;
-                            // dimensions fit in `i32` (asserted above).
-                            unsafe {
-                                cblas_sgemm(
-                                    101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
-                                    b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
-                                );
-                            }
-                            c.copy_from_slice(&c_pad[..n]);
-                        } else {
-                            #[cfg(test)]
-                            blas_single::record_call_site_threading();
-                            // SAFETY: `a` has `m * k`, `b` has `k * n`, and `c` has `m * n` f32s;
-                            // dimensions fit in `i32` (asserted above).
-                            unsafe {
-                                cblas_sgemm(
-                                    101, 111, trans_b_flag, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32,
-                                    b.as_ptr(), ldb, 1.0, c.as_mut_ptr(), n as i32,
-                                );
-                            }
-                        }
-                    } else {
-                        for row in (0..m).step_by(NON_SME_MAX_M) {
-                            let chunk_m = (m - row).min(NON_SME_MAX_M);
-                            let a_slab = &a[row * k..(row + chunk_m) * k];
-                            let c_slab = &mut c[row * n..(row + chunk_m) * n];
-                            if chunk_m == 1 {
-                                a_pad[..k].copy_from_slice(a_slab);
-                                c_pad[..n].copy_from_slice(c_slab);
-                                #[cfg(test)]
-                                blas_single::record_call_site_threading();
-                                // SAFETY: `NON_SME_MAX_M >= 2` guarantees `chunk_m == 1` only occurs on the
-                                // final tail slab (`m % NON_SME_MAX_M == 1`), so `needs_pad == true`,
-                                // `a_pad` has `2 * k` f32s (`a_pad[k..]` is 0.0), `b` has `k * n`, and
-                                // `c_pad` has `2 * n` f32s (`c_pad[n..]` is 0.0); dimensions fit in `i32`.
-                                unsafe {
-                                    cblas_sgemm(
-                                        101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
-                                        b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
-                                    );
-                                }
-                                c_slab.copy_from_slice(&c_pad[..n]);
-                            } else {
-                                #[cfg(test)]
-                                blas_single::record_call_site_threading();
-                                // SAFETY: `a_slab` has `chunk_m * k`, `b` has `k * n`, and `c_slab` has
-                                // `chunk_m * n` f32s; `2 <= chunk_m <= NON_SME_MAX_M` and all dimensions fit
-                                // in `i32` (asserted above).
-                                unsafe {
-                                    cblas_sgemm(
-                                        101, 111, trans_b_flag, chunk_m as i32, n as i32, k as i32, 1.0,
-                                        a_slab.as_ptr(), k as i32, b.as_ptr(), ldb, 1.0, c_slab.as_mut_ptr(), n as i32,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-        }
+        Backend::Accelerate => sgemm_accelerate(a, b, if trans_b { k } else { n }, c, n, (m, k, n), trans_b),
         Backend::Plain => {
             let ran = gemm_kernel(selected_kernel(), a, b, c, (m, k, n), trans_b);
             assert!(ran, "the selected kernel is one this CPU has");
         }
+    }
+}
+
+/// The Accelerate body of `gemm` with explicit leading dimensions: row `i` of `c` starts at `c[i * ldc]` and holds `n` outputs, and
+/// row `p` of `b` starts at `b[p * ldb]`. `gemm` passes the natural ones (`ldb` = `n`, or `k` when `trans_b`; `ldc` = `n`); `mul_q8_cols`
+/// passes a column block of the output (`ldc` = the full width). Callers check the lengths. Each output element still gets exactly the
+/// `cblas_sgemm` call it got before with the same `m`, `k` and `n`; only where the rows sit in memory differs.
+#[cfg(target_vendor = "apple")]
+fn sgemm_accelerate(a: &[f32], b: &[f32], ldb: usize, c: &mut [f32], ldc: usize, (m, k, n): (usize, usize, usize), trans_b: bool) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for i in 0..m {
+            c[i * ldc..i * ldc + n].iter_mut().for_each(|x| *x += 0.0);
+        }
+        return;
+    }
+    assert!(m.max(k).max(n).max(ldb).max(ldc) < i32::MAX as usize, "gemm: dimension too large");
+    let tile = use_non_sme_row_tile() && m > NON_SME_MAX_M;
+    let needs_pad = m == 1 || (tile && m % NON_SME_MAX_M == 1);
+    // Allocate 2-row scratch only when a 1-row slab is present, and strictly before
+    // entering `with_signals_blocked` / `with_blas_single_threaded`.
+    let (mut a_pad, mut c_pad) = if needs_pad {
+        (
+            vec![0f32; k.checked_mul(2).expect("gemm: a_pad overflow")],
+            vec![0f32; n.checked_mul(2).expect("gemm: c_pad overflow")],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let trans_b_flag = if trans_b { 112 } else { 111 };
+    let ldb = ldb as i32;
+    // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
+    with_signals_blocked(|| {
+        with_blas_single_threaded(|| {
+            if !tile {
+                if m == 1 {
+                    a_pad[..k].copy_from_slice(a);
+                    c_pad[..n].copy_from_slice(&c[..n]);
+                    #[cfg(test)]
+                    blas_single::record_call_site_threading();
+                    // SAFETY: `a_pad` has `2 * k` f32s, `b` holds the `k x n` (or `n x k`) matrix at leading dimension `ldb`,
+                    // and `c_pad` has `2 * n` f32s; dimensions fit in `i32` (asserted above).
+                    unsafe {
+                        cblas_sgemm(
+                            101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
+                            b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
+                        );
+                    }
+                    c[..n].copy_from_slice(&c_pad[..n]);
+                } else {
+                    #[cfg(test)]
+                    blas_single::record_call_site_threading();
+                    // SAFETY: `a` has `m * k` f32s, `b` holds the matrix at leading dimension `ldb`, and `c` holds `m` rows of
+                    // `n` at stride `ldc` (`(m - 1) * ldc + n` f32s, checked by the caller); dimensions fit in `i32`.
+                    unsafe {
+                        cblas_sgemm(
+                            101, 111, trans_b_flag, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32,
+                            b.as_ptr(), ldb, 1.0, c.as_mut_ptr(), ldc as i32,
+                        );
+                    }
+                }
+            } else {
+                for row in (0..m).step_by(NON_SME_MAX_M) {
+                    let chunk_m = (m - row).min(NON_SME_MAX_M);
+                    let a_slab = &a[row * k..(row + chunk_m) * k];
+                    let c_slab = &mut c[row * ldc..(row + chunk_m - 1) * ldc + n];
+                    if chunk_m == 1 {
+                        a_pad[..k].copy_from_slice(a_slab);
+                        c_pad[..n].copy_from_slice(c_slab);
+                        #[cfg(test)]
+                        blas_single::record_call_site_threading();
+                        // SAFETY: `NON_SME_MAX_M >= 2` guarantees `chunk_m == 1` only occurs on the
+                        // final tail slab (`m % NON_SME_MAX_M == 1`), so `needs_pad == true`,
+                        // `a_pad` has `2 * k` f32s (`a_pad[k..]` is 0.0), `b` holds the matrix at `ldb`, and
+                        // `c_pad` has `2 * n` f32s (`c_pad[n..]` is 0.0); dimensions fit in `i32`.
+                        unsafe {
+                            cblas_sgemm(
+                                101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
+                                b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
+                            );
+                        }
+                        c_slab.copy_from_slice(&c_pad[..n]);
+                    } else {
+                        #[cfg(test)]
+                        blas_single::record_call_site_threading();
+                        // SAFETY: `a_slab` has `chunk_m * k` f32s, `b` holds the matrix at `ldb`, and `c_slab` holds
+                        // `chunk_m` rows of `n` at stride `ldc`; `2 <= chunk_m <= NON_SME_MAX_M` and all dimensions fit
+                        // in `i32` (asserted above).
+                        unsafe {
+                            cblas_sgemm(
+                                101, 111, trans_b_flag, chunk_m as i32, n as i32, k as i32, 1.0,
+                                a_slab.as_ptr(), k as i32, b.as_ptr(), ldb, 1.0, c_slab.as_mut_ptr(), ldc as i32,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Largest f32 block of one weight matrix that `mul` restores at a time on Apple (`WeightScratch::w_f32`), in bytes. Restoring a whole
+/// matrix held 4 MiB for the shipped `fc1` (512 x 2048) through every key of typing; a 1 MiB block keeps the peak at the size of the int8
+/// read buffer.
+#[cfg(target_vendor = "apple")]
+const W_F32_BLOCK_BYTES: usize = 1 << 20;
+
+/// `c (m x n) += a (m x k) . W` for an int8 `W` (`k x n`, row `p` times `scales[p]`), restoring `W` one block of columns at a time
+/// into `w_f32` (at most `W_F32_BLOCK_BYTES`) and handing each block to `sgemm_accelerate` with the output's full width as `ldc`.
+#[cfg(target_vendor = "apple")]
+fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+    assert!(
+        m.checked_mul(k) == Some(a.len())
+            && k.checked_mul(n) == Some(q.len())
+            && m.checked_mul(n) == Some(c.len())
+            && scales.len() == k,
+        "gemm: matrix lengths do not match"
+    );
+    if m == 0 || n == 0 {
+        return;
+    }
+    let block = (W_F32_BLOCK_BYTES / (k.max(1) * 4)).clamp(1, n);
+    for col0 in (0..n).step_by(block) {
+        let cur = (n - col0).min(block);
+        let w = w_f32.ensure_len(mul_checked(k, cur));
+        for ((row, o), s) in q.chunks_exact(n).zip(w.chunks_exact_mut(cur)).zip(scales) {
+            o.iter_mut().zip(&row[col0..col0 + cur]).for_each(|(o, &x)| *o = x as i8 as f32 * s);
+        }
+        sgemm_accelerate(a, w, cur, &mut c[col0..], n, (m, k, cur), false);
     }
 }
 
@@ -2579,8 +2619,9 @@ impl WeightScratch {
         let mat_elems = d.checked_mul(d).and_then(|dd| dd.checked_mul(4));
         Self {
             q_buf: ScratchBufU8::with_capacity(mat_elems),
+            // Both users restore at most `W_F32_BLOCK_BYTES` at a time (`mul_q8_cols`, `mul_logits_route_a_stream`).
             #[cfg(target_vendor = "apple")]
-            w_f32: ScratchBuf::with_capacity(mat_elems),
+            w_f32: ScratchBuf::with_capacity(Some(W_F32_BLOCK_BYTES / 4)),
         }
     }
 }
@@ -4223,6 +4264,10 @@ impl TinyLm {
                 let ws = loan.as_mut();
                 let q = ws.q_buf.ensure_len(n_elems);
                 self.raw.read_exact_at(*at, q);
+                #[cfg(target_vendor = "apple")]
+                if be == Backend::Accelerate && !trans_b {
+                    return mul_q8_cols(a, q, scales, &mut ws.w_f32, c, dims);
+                }
                 #[cfg(target_vendor = "apple")]
                 if be == Backend::Accelerate {
                     let w_f32 = ws.w_f32.ensure_len(n_elems);
@@ -6012,6 +6057,42 @@ mod tests {
         exp_into(Backend::Accelerate, &seg[..1], &mut e1);
         assert_eq!(t1[0].to_bits(), ref_tanh.unwrap()[0], "vvtanhf len=1 mismatch");
         assert_eq!(e1[0].to_bits(), ref_exp.unwrap()[0], "vvexpf len=1 mismatch");
+    }
+
+    /// `mul_q8_cols` (column blocks of at most `W_F32_BLOCK_BYTES`, `ldc` = full width) gives the same bits as `gemm` on the whole
+    /// restored matrix for the four shipped linear shapes, on this host's default path and with the non-SME row tiling forced, at row
+    /// counts that hit the padded single row, the 16-row slabs and their 1-row tails. `fc2` (k = 2048) is the shape split into 4 blocks of
+    /// 128 columns; the others are 1–4 blocks of 512.
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn column_blocks_match_the_whole_matrix_bit_for_bit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        assert_eq!(tl.d, 512);
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let mut st = 0x3b1c_01b1_0c45_5eedu64;
+        for (li, l) in tl.layers.iter().enumerate().filter(|(i, _)| *i == 0 || *i == tl.layers.len() - 1) {
+            for (name, mat, bias) in [("qkv", &l.qkv_w, &l.qkv_b), ("proj", &l.proj_w, &l.proj_b), ("fc1", &l.fc1_w, &l.fc1_b), ("fc2", &l.fc2_w, &l.fc2_b)] {
+                let Weights::Q8 { at, scales, .. } = &mat.w else { panic!("{name}: the shipped model is int8") };
+                let (k, n) = (mat.rows, mat.cols);
+                let q = tl.raw.read_vec(*at, k * n);
+                let mut whole = vec![0f32; k * n];
+                restore_rows(&q, scales, n, &mut whole);
+                let mut w_f32 = ScratchBuf::with_capacity(Some(W_F32_BLOCK_BYTES / 4));
+                for force in [false, true] {
+                    for m in [1usize, 2, 3, 16, 17, 33, 64, 65, 130] {
+                        let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut st, 1.5)).collect();
+                        let mut want = bias_rows(bias, m);
+                        let mut got = want.clone();
+                        let _g = force.then(ForceNonSmeTileGuard::enter);
+                        gemm(Backend::Accelerate, &a, &whole, &mut want, (m, k, n), false);
+                        mul_q8_cols(&a, &q, scales, &mut w_f32, &mut got, (m, k, n));
+                        assert_eq!(bits32(&got), bits32(&want), "layer {li} {name} m={m} forced_tile={force}");
+                    }
+                }
+                assert!(w_f32.len() * 4 <= W_F32_BLOCK_BYTES, "{name}: w_f32 grew past one block");
+            }
+        }
     }
 
     /// Issue #401 regression & parity test for non-SME Apple `NON_SME_MAX_M = 16` row-tiling:
