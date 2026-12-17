@@ -406,7 +406,7 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 
 - 版本 4 起，會意檔記著調 α、τ、δ 時用的 `kn.sjkn` 的 SHA-256（整個檔案，32 bytes，與 Python `hashlib.sha256` 相同；全 0 表示沒有開 KN 時調的）。
 - `TinyLm::load_paired` 的規則：通語雜湊必須相同，否則 `OtherNgram`。KN 狀態必須相符，否則 `KneserNey`，並分三種情形各給不同的補救訊息：載入了側檔而檔裡是全 0（版本 1～3 也算）——`TunedWithout`；載入了側檔但雜湊不同——`OtherSideFile`；沒載入側檔但檔裡記著雜湊——`TunedWith`。32 bytes 全部比對，不是前綴。
-- 側檔「載入了」指模型旁邊載入了 `kn.sjkn`；書面有連文表時打分不用 KN，但側檔照樣載入、照樣參與配對。
+- 側檔「載入了」指模型旁邊載入了 `kn.sjkn`。載入側檔時，兩種設定打分都用 KN（§7）：書面有連文表時，三元機率 P3 退回的二元機率 P2 也經 KN（β 用 `FORMAL_KN_BETA` 0.75，`core/src/lm.rs` 的 `prob_c_kn`）。
 - 標頭讀法：版本 4 與 5 的 `kn_sha` 都在位移 212..244，長度檢查通過後才讀；版本 4 同時有 δ 與三檔。
 - 驗證：`core/tests/tinylm_tiny.rs` 的 `load_paired_binds_the_kn_side_file`、`v4_reads_levels_and_the_kn_hash_and_otherwise_equals_v3`、`v4_bad_files_are_format_errors`（每個前綴長度都回格式錯誤不 panic）；Python `hashlib` 與 Rust `kn_sha256` 對 `eval/golden/kn-tiny/kn.sjkn` 的值相同。
 - `shanjie_engine_load_tinylm` 的錯誤訊息不寫「用 `--no-kn`」這種對新情形不正確的建議，而是照三種情形分開說。

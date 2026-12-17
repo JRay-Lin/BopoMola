@@ -1613,8 +1613,17 @@ def _stderr_has_typed_text(path):
     return any(tok in data for tok in ("測".encode(), "試".encode(), "你".encode(), "電".encode()))
 
 
+# NotReady delays: the engine drops a buffered sequence older than BUF_TTL (5 s, notready_buf.rs) when the models become ready, so
+# the gap is (delay + model load) - (first buffered key), both counted from the worker's bus join. On the CI runner the load after
+# the delay takes about 3.1 s (a 2000 ms delay gave ready ms=5088 and 5133 in the two failed delayed-SIGKILL runs). Each delay
+# below keeps that gap at most 3.5 s, 1.5 s inside the TTL.
+def _note_ttl_gap(name, t_first, t_done):
+    """Prints, not asserts, the first-buffered-key-to-commit time: an upper bound of the TTL gap (it adds replay and polling)."""
+    print(f"INFO {name}: first buffered key to commit {t_done - t_first:.2f} s (TTL 5 s)", flush=True)
+
+
 def notready_replay_client():
-    """Subprocess check (§3.2 item 1): NotReady buffering & async replay with BOPOMOLA_TEST_LOAD_DELAY_MS=2000."""
+    """Subprocess check (§3.2 item 1): NotReady buffering & async replay with BOPOMOLA_TEST_LOAD_DELAY_MS=300."""
     c = Client("bopomola-e2e-nr-replay", settle_s=0.15)
     _wait_bus_name(c.bus.get_connection(), "org.freedesktop.IBus.Bopomola", 5.0)
     pump(0.1)
@@ -1623,6 +1632,8 @@ def notready_replay_client():
     handled_seq = []
     preedit_seq = []
     commits_during = []
+    # The first key comes >= 0.1 s after the bus join: gap <= 0.3 + 3.1 - 0.1 s.
+    t_first = time.monotonic()
     for k in list(HK4G4) + ["Return"]:
         handled_seq.append(c.press(k))
         preedit_seq.append(c.preedit)
@@ -1631,6 +1642,7 @@ def notready_replay_client():
     check("NotReady buffering: hk4g4 + Return all return handled=True with empty preedit and zero premature commits",
           buffered_ok, repr((handled_seq, preedit_seq, commits_during)))
     replayed = wait_for(lambda: c.commits == ["測試"], 15)
+    _note_ttl_gap("NotReady async replay", t_first, time.monotonic())
     check("NotReady async replay: 測試 commits once models finish loading", replayed, repr(c.commits))
     return 0 if failures == 0 else 1
 
@@ -1684,10 +1696,14 @@ def notready_sigkill_client():
     if len(new) != 1:
         return 1
     # Do NOT call wait_ready(): poll 'h' until reselect attaches the new engine while !engine::ready().
+    # 'h' is buffered within about 0.1 s of the new worker's bus join (a 2000 ms delay gave ready ms=5088 and 5133 in the two
+    # failed runs, so the gap passed 5 s): with a 300 ms delay the gap is <= 0.3 + 3.1 s.
     deadline = time.time() + 5
     h_handled = False
+    t_first = None
     while time.time() < deadline:
         c.preedit = ""
+        t_first = time.monotonic()
         if c.press("h"):
             h_handled = True
             break
@@ -1700,10 +1716,11 @@ def notready_sigkill_client():
     check("delayed SIGKILL: remaining k4g4 + Return handled",
           rest_handled == [True] * 4 and ret_handled is True, repr((rest_handled, ret_handled)))
     replayed = wait_for(lambda: c.commits == ["測試"] and bool(_ready_ms_from_stderr(stderr_path, restarted=1)), 15)
+    _note_ttl_gap("delayed SIGKILL", t_first, time.monotonic())
     elapsed_s = time.monotonic() - t_kill
     ready_ms = _ready_ms_from_stderr(stderr_path, restarted=1)
-    check("delayed SIGKILL: commits 測試 after restarted worker loads (elapsed >= 2.0 s)",
-          replayed and bool(ready_ms) and elapsed_s >= 2.0,
+    check("delayed SIGKILL: commits 測試 after restarted worker loads (elapsed >= 0.3 s)",
+          replayed and bool(ready_ms) and elapsed_s >= 0.3,
           repr((replayed, c.commits, ready_ms, round(elapsed_s, 3))))
     return 0 if failures == 0 else 1
 
@@ -1735,7 +1752,7 @@ def notready_buf_steps():
             time.sleep(0.05)
         return os.path.exists(path)
 
-    # 1. NotReady buffering & async replay (BOPOMOLA_TEST_LOAD_DELAY_MS=2000).
+    # 1. NotReady buffering & async replay (BOPOMOLA_TEST_LOAD_DELAY_MS=300; delays: see _note_ttl_gap).
     run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr1")
     d_env = dict(
         os.environ,
@@ -1743,7 +1760,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="300",
     )
     daemon = None
     try:
@@ -1761,15 +1778,15 @@ def notready_buf_steps():
             daemon.terminate()
             daemon.wait(timeout=5)
             ready_ms = _ready_ms_from_stderr(err, restarted=0)
-            check("NotReady buffering & async replay subprocess passed with elapsed >= 2.0 s and R2 clean",
-                  rc == 0 and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+            check("NotReady buffering & async replay subprocess passed with elapsed >= 0.3 s and R2 clean",
+                  rc == 0 and bool(ready_ms) and elapsed_s >= 0.3 and not _stderr_has_typed_text(err),
                   repr((rc, ready_ms, round(elapsed_s, 3), _stderr_has_typed_text(err))))
     finally:
         if daemon is not None and daemon.poll() is None:
             daemon.kill()
             daemon.wait()
 
-    # 2. NotReady + PasswordOrPin gate (BOPOMOLA_TEST_LOAD_DELAY_MS=2500).
+    # 2. NotReady + PasswordOrPin gate (BOPOMOLA_TEST_LOAD_DELAY_MS=2500; keys pass through, nothing is buffered, no TTL gap).
     run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr2")
     d_env = dict(
         os.environ,
@@ -1841,7 +1858,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="1000",
     )
     daemon = worker = conn = None
     try:
@@ -1885,7 +1902,7 @@ def notready_buf_steps():
             dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "FocusIn")
             dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "Enable")
 
-        # Keep first_at inside the 2000 ms delay with >=1.5 s TTL headroom even when CI model load takes ~2.5 s.
+        # The first buffered key comes >= 0.8 s after the bus join: gap <= 1.0 + 3.1 - 0.8 s (see _note_ttl_gap).
         time.sleep(0.8)
 
         # Buffer hk4 on objects 0..5, then apply each distinct invalidation trigger independently.
@@ -1908,9 +1925,11 @@ def notready_buf_steps():
             commits_by_path[p] = []
 
         # Positive control (object 6): hk4g4 + Return without invalidation.
+        t_first = time.monotonic()
         ctrl_handled = [dbus_press(conn, paths[6], k) for k in list(HK4G4) + ["Return"]]
 
         ctrl_committed = wait_for(lambda: commits_by_path.get(paths[6]) == ["測試"], 15)
+        _note_ttl_gap("NotReady invalidation control", t_first, time.monotonic())
         elapsed_s = time.monotonic() - t_spawn
         pump(0.5)
         leaked = {i: sig_log.get(paths[i], []) for i in range(6) if sig_log.get(paths[i])}
@@ -1919,7 +1938,7 @@ def notready_buf_steps():
               joined and all(b == [True, True, True] for b in buf_ok)
               and inv_ctrl_c is False and inv_ctrl_alt_g is False and inv_alt_l is False
               and ctrl_handled == [True] * 6 and ctrl_committed and not leaked
-              and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+              and bool(ready_ms) and elapsed_s >= 1.0 and not _stderr_has_typed_text(err),
               repr((joined, buf_ok, inv_ctrl_c, inv_ctrl_alt_g, inv_alt_l, ctrl_handled, ctrl_committed, leaked, ready_ms, round(elapsed_s, 3))))
     finally:
         if conn is not None:
@@ -1940,7 +1959,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="1000",
     )
     daemon = worker = conn = None
     try:
@@ -1988,9 +2007,10 @@ def notready_buf_steps():
             ).unpack()[0]
             paths.append(p)
 
-        # Keep first_at inside the 2000 ms delay with >=1.5 s TTL headroom even when CI model load takes ~2.5 s.
+        # The first buffered key comes >= 0.8 s after the bus join: gap <= 1.0 + 3.1 - 0.8 s (see _note_ttl_gap).
         time.sleep(0.8)
 
+        t_first = time.monotonic()
         handled_matrix = []
         for p in paths:
             handled_matrix.append([dbus_press(conn, p, k) for k in list(HK4G4) + ["Return"]])
@@ -2002,6 +2022,7 @@ def notready_buf_steps():
 
         surviving = paths[4:16]
         all_replayed = wait_for(lambda: all(commits_by_path.get(p) == ["測試"] for p in surviving), 15)
+        _note_ttl_gap("direct D-Bus sequential drain", t_first, time.monotonic())
         elapsed_s = time.monotonic() - t_spawn
         pump(0.5)
 
@@ -2019,7 +2040,7 @@ def notready_buf_steps():
         check("direct D-Bus Service::destroy: destroyed objects 1-4 emit zero post-Destroy signals",
               destroyed_clean, repr(post_destroy_sigs))
         check("direct D-Bus sequential drain: surviving objects 5-16 commit 測試 in order, 17-20 silent, worker alive",
-              all_replayed and order_ok and overflow_clean and alive and bool(ready_ms) and elapsed_s >= 2.0 and not _stderr_has_typed_text(err),
+              all_replayed and order_ok and overflow_clean and alive and bool(ready_ms) and elapsed_s >= 1.0 and not _stderr_has_typed_text(err),
               repr((all_replayed, order_ok, commit_order, {p: commits_by_path.get(p) for p in surviving}, overflow_clean, alive, ready_ms, round(elapsed_s, 3))))
     finally:
         if conn is not None:
@@ -2032,7 +2053,7 @@ def notready_buf_steps():
                 p.kill()
                 p.wait()
 
-    # 5. Dedicated delayed-load supervised SIGKILL test (BOPOMOLA_TEST_LOAD_DELAY_MS=2000, SEC-08).
+    # 5. Dedicated delayed-load supervised SIGKILL test (BOPOMOLA_TEST_LOAD_DELAY_MS=300, SEC-08).
     run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr5")
     d_env = dict(
         os.environ,
@@ -2040,7 +2061,7 @@ def notready_buf_steps():
         XDG_RUNTIME_DIR=run_d,
         XDG_DATA_HOME=data_d,
         XDG_CONFIG_HOME=cfg_d,
-        BOPOMOLA_TEST_LOAD_DELAY_MS="2000",
+        BOPOMOLA_TEST_LOAD_DELAY_MS="300",
         NR_STDERR=err,
     )
     daemon = None
