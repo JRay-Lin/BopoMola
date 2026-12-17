@@ -17,13 +17,13 @@ final class SettingsPipeTests: XCTestCase {
         opened = []
     }
 
-    private func make(stall: TimeInterval, hello: Bool = true) throws -> Ends {
+    private func make(stall: TimeInterval, hello: Bool = true, handshake: TimeInterval = SettingsPipe.handshakeLimit) throws -> Ends {
         var a: [Int32] = [-1, -1], b: [Int32] = [-1, -1]
         XCTAssertEqual(Darwin.pipe(&a), 0)
         XCTAssertEqual(Darwin.pipe(&b), 0)
         opened += [a[0], b[1]]
         // getpid() is never signalled: reaped = true below.
-        let p = SettingsPipe(pid: getpid(), toChild: a[1], fromChild: b[0], stallLimit: stall)
+        let p = SettingsPipe(pid: getpid(), toChild: a[1], fromChild: b[0], stallLimit: stall, handshakeLimit: handshake)
         p.reaped = true
         p.onHello = { v, build in v == SettingsWire.protocolVersion && build == "test" }
         let e = Ends(pipe: p, childIn: a[0], childOut: b[1])
@@ -101,6 +101,17 @@ final class SettingsPipeTests: XCTestCase {
         m.pipe.onClosed = { closed2.fulfill() }
         write(m, .hello(protocolVersion: SettingsWire.protocolVersion, build: "other"))
         await_(closed2)
+    }
+
+    /// §9.4: a child that never sends its `hello` is given up after the handshake limit (here 0.3 s), even though the pipe stays open.
+    func testAChildWithoutHelloIsGivenUpAfterTheHandshakeLimit() throws {
+        let start = Date()
+        let e = try make(stall: 2, hello: false, handshake: 0.3)
+        let closed = expectation(description: "closed")
+        e.pipe.onClosed = { closed.fulfill() }
+        await_(closed)
+        XCTAssertFalse(e.pipe.isOpen)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.3)
     }
 
     func testNoEventGoesOutBeforeTheHandshake() throws {

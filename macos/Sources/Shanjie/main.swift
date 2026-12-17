@@ -332,11 +332,12 @@ func resetEnglishDefaults(bundleID: String) {
     for (key, value) in writes { defaults.set(value, forKey: key) }
 }
 
-/// The candidate glass tint slider (docs/spec/macos-shell.md §8.7), key `glassTint` (Double); absent means 0.
+/// The candidate glass tint slider (docs/spec/macos-shell.md §8.7), key `glassTint` (Double); absent or not finite means 0.
 @MainActor
 final class DefaultsGlassTintStore: GlassTintStore {
     var glassTint: Double? {
-        get { UserDefaults.standard.object(forKey: "glassTint") as? Double }
+        // A non-finite value (only a hand-written `defaults write`) is treated as absent: the snapshot's JSON cannot carry it.
+        get { (UserDefaults.standard.object(forKey: "glassTint") as? Double).flatMap { $0.isFinite ? $0 : nil } }
         set { UserDefaults.standard.set(newValue, forKey: "glassTint") }
     }
 }

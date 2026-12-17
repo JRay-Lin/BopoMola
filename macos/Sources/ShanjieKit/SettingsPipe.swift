@@ -21,14 +21,25 @@ public final class SettingsPipe {
     public static let maxQueued = 64
     /// One `read` per read-source event (the window sends a few dozen bytes per control).
     public static let readChunk = 16 * 1024
+    /// A child that has not sent its `hello` this long after `start` is given up (closed, then SIGTERM): an AppKit launch takes
+    /// well under a second in the test VM, so ten seconds only catches a child stuck before its first line.
+    public nonisolated static let handshakeLimit: TimeInterval = 10
 
     public let pid: pid_t
     private var toChild: Int32
     private var fromChild: Int32
     private let stallLimit: TimeInterval
+    private let handshakeLimit: TimeInterval
+    /// Every `fcntl` of `init` succeeded; otherwise `start` closes at once (without `F_SETNOSIGPIPE` an EPIPE would be a SIGPIPE).
+    private let setupOK: Bool
     private var readSource: DispatchSourceRead?
+    /// The write-ready source while a write waits on `EAGAIN`; each one is cancelled when it fired or on close.
     private var writeSource: DispatchSourceWrite?
+    /// Closes the write end only after every write source made on it ran its cancel handler (libdispatch's rule: a source fired
+    /// and cancelled itself just before an `EPIPE` close must not see its descriptor closed under it).
+    private var writeCloser: WriteEndCloser?
     private var stallTimer: DispatchSourceTimer?
+    private var handshakeTimer: DispatchSourceTimer?
     private var splitter = LineSplitter(cap: SettingsWire.maxLineToInputMethod)
     private var pendingSnapshot: Data?
     private var queued: [Data] = []
@@ -52,24 +63,34 @@ public final class SettingsPipe {
     /// The connection closed (given up, the child's EOF, a protocol error). Called once.
     public var onClosed: (() -> Void)?
 
-    public init(pid: pid_t, toChild: Int32, fromChild: Int32, stallLimit: TimeInterval = 2) {
+    public init(pid: pid_t, toChild: Int32, fromChild: Int32, stallLimit: TimeInterval = 2, handshakeLimit: TimeInterval = SettingsPipe.handshakeLimit) {
+        writeCloser = WriteEndCloser(fd: toChild)
         self.pid = pid
         self.toChild = toChild
         self.fromChild = fromChild
         self.stallLimit = stallLimit
-        _ = fcntl(toChild, F_SETNOSIGPIPE, 1)
-        _ = fcntl(toChild, F_SETFL, fcntl(toChild, F_GETFL) | O_NONBLOCK)
-        _ = fcntl(fromChild, F_SETFL, fcntl(fromChild, F_GETFL) | O_NONBLOCK)
-        _ = fcntl(toChild, F_SETFD, FD_CLOEXEC)
-        _ = fcntl(fromChild, F_SETFD, FD_CLOEXEC)
+        self.handshakeLimit = handshakeLimit
+        func nonBlocking(_ fd: Int32) -> Bool {
+            let fl = fcntl(fd, F_GETFL)
+            return fl != -1 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) != -1
+        }
+        setupOK = fcntl(toChild, F_SETNOSIGPIPE, 1) != -1 && nonBlocking(toChild) && nonBlocking(fromChild)
+            && fcntl(toChild, F_SETFD, FD_CLOEXEC) != -1 && fcntl(fromChild, F_SETFD, FD_CLOEXEC) != -1
     }
 
-    /// Starts reading. The first thing written is this side's `hello` (`send` it before or after; it is not a snapshot).
+    /// Starts reading. The first thing written is this side's `hello` (`send` it after this).
     public func start() {
+        guard setupOK else { return close() }
         let r = DispatchSource.makeReadSource(fileDescriptor: fromChild, queue: .main)
         r.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.readAvailable() } }
         readSource = r
         r.resume()
+        guard handshakeLimit > 0 else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + handshakeLimit)
+        t.setEventHandler { [weak self] in MainActor.assumeIsolated { if let self, !self.handshakeDone { self.close() } } }
+        handshakeTimer = t
+        t.resume()
     }
 
     /// Queues one event; returns at once. Before the handshake only `hello` goes out (§1.2: no snapshot before both sides checked).
@@ -99,16 +120,15 @@ public final class SettingsPipe {
         } else {
             Darwin.close(rfd)
         }
-        if let w = writeSource {
-            w.setCancelHandler { Darwin.close(wfd) }
-            w.cancel()
-        } else {
-            Darwin.close(wfd)
-        }
+        writeSource?.cancel()
+        if let c = writeCloser { c.closeWhenIdle() } else { Darwin.close(wfd) }
+        writeCloser = nil
         stallTimer?.cancel()
+        handshakeTimer?.cancel()
         readSource = nil
         writeSource = nil
         stallTimer = nil
+        handshakeTimer = nil
         toChild = -1
         fromChild = -1
         pendingSnapshot = nil
@@ -154,8 +174,10 @@ public final class SettingsPipe {
     }
 
     private func armWriteSource() {
-        guard writeSource == nil else { return }
+        guard writeSource == nil, let closer = writeCloser else { return }
         let w = DispatchSource.makeWriteSource(fileDescriptor: toChild, queue: .main)
+        closer.live += 1
+        w.setCancelHandler { MainActor.assumeIsolated { closer.sourceGone() } }
         w.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -205,6 +227,8 @@ public final class SettingsPipe {
             if !handshakeDone {
                 guard case .hello(let v, let b) = c, onHello?(v, b) == true else { return close() }
                 handshakeDone = true
+                handshakeTimer?.cancel()
+                handshakeTimer = nil
                 onHandshake?()
                 continue
             }
@@ -244,5 +268,31 @@ public final class SettingsPipe {
         case .halfPunctBit(let bit, _): return "half.\(bit)"
         case .glassTint: return "glassTint"
         }
+    }
+}
+
+/// Closes a pipe's write end once the pipe gave it up and every write source made on it finished cancelling (all on the main queue).
+@MainActor
+final class WriteEndCloser {
+    let fd: Int32
+    var live = 0
+    private var closing = false
+    private var closed = false
+    init(fd: Int32) { self.fd = fd }
+
+    func closeWhenIdle() {
+        closing = true
+        closeIfIdle()
+    }
+
+    func sourceGone() {
+        live -= 1
+        closeIfIdle()
+    }
+
+    private func closeIfIdle() {
+        guard closing, live == 0, !closed else { return }
+        closed = true
+        Darwin.close(fd)
     }
 }

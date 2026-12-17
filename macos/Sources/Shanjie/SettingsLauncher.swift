@@ -111,28 +111,30 @@ final class SettingsLauncher {
         }
         // Close-on-exec at once: anything else this process starts meanwhile must not hold an end (the EOF that ends the child
         // depends on it). `adddup2` clears it on the child's fds 0 and 1.
-        for fd in toChild + fromChild { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        // Any step that fails means no spawn: without CLOEXEC_DEFAULT the child would inherit every other descriptor.
+        var ok = (toChild + fromChild).allSatisfy { fcntl($0, F_SETFD, FD_CLOEXEC) != -1 }
         var fa: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fa)
-        posix_spawn_file_actions_adddup2(&fa, toChild[0], 0)
-        posix_spawn_file_actions_adddup2(&fa, fromChild[1], 1)
-        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0)
         var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
+        let faInit = posix_spawn_file_actions_init(&fa) == 0
+        let attrInit = posix_spawnattr_init(&attr) == 0
+        ok = ok && faInit && attrInit
+            && posix_spawn_file_actions_adddup2(&fa, toChild[0], 0) == 0
+            && posix_spawn_file_actions_adddup2(&fa, fromChild[1], 1) == 0
+            && posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0) == 0
         // An empty signal mask and default actions: whatever this thread blocks or ignores, SIGTERM and SIGPIPE end the child.
         var none = sigset_t(), defaults = sigset_t()
         sigemptyset(&none)
         sigemptyset(&defaults)
         for s in [SIGTERM, SIGPIPE, SIGHUP, SIGINT] { sigaddset(&defaults, s) }
-        posix_spawnattr_setsigmask(&attr, &none)
-        posix_spawnattr_setsigdefault(&attr, &defaults)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+        ok = ok && posix_spawnattr_setsigmask(&attr, &none) == 0
+            && posix_spawnattr_setsigdefault(&attr, &defaults) == 0
+            && posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) == 0
         var pid: pid_t = 0
         let argv: [UnsafeMutablePointer<CChar>?] = [strdup(exe), nil]
         let envp: [UnsafeMutablePointer<CChar>?] = [nil]
-        let rc = posix_spawn(&pid, exe, &fa, &attr, argv, envp)
-        posix_spawn_file_actions_destroy(&fa)
-        posix_spawnattr_destroy(&attr)
+        let rc = ok ? posix_spawn(&pid, exe, &fa, &attr, argv, envp) : -1
+        if faInit { posix_spawn_file_actions_destroy(&fa) }
+        if attrInit { posix_spawnattr_destroy(&attr) }
         free(argv[0])
         Darwin.close(toChild[0])
         Darwin.close(fromChild[1])
@@ -211,6 +213,9 @@ final class SettingsLauncher {
             MainActor.assumeIsolated {
                 guard let self, self.child == pid else { return }
                 kill(pid, SIGKILL)
+                // The exit event may have fired and run out of retries, or never fired: reap here too, or `child` stays set and
+                // 善解設定… does nothing until the input method restarts.
+                self.reap(pid, tries: Self.reapTries)
             }
         }
     }
