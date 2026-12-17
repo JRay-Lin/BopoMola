@@ -217,6 +217,16 @@ ENABLE="$APP/Contents/Helpers/善解輸入法"
 mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources" "$HELPER/Contents/Frameworks"
 cp "$BIN_DIR/ShanjieUpdater" "$HELPER/Contents/MacOS/shanjie-updater"
 install -m 755 "$BIN_DIR/ShanjieEnable" "$ENABLE"
+# 善解設定.app (docs/spec/macos-shell.md §9.1, SETTINGS-PROC-1): the settings window in its own process, started by the input method
+# with posix_spawn. LSUIElement; sandboxed with only app-sandbox and inherit (it takes the input method's sandbox), signed with the
+# identifier $BUNDLE_ID.settings. No Sparkle and no core: the executable links neither (check-app.sh asserts it).
+SETTINGS_APP="$APP/Contents/Helpers/善解設定.app"
+[ -x "$BIN_DIR/ShanjieSettings" ] || fail "the Swift build produced no ShanjieSettings executable"
+mkdir -p "$SETTINGS_APP/Contents/MacOS"
+install -m 755 "$BIN_DIR/ShanjieSettings" "$SETTINGS_APP/Contents/MacOS/shanjie-settings"
+# One ID per build, in both Info.plists: the handshake refuses a settings program from another build (an input method still running
+# from before an update). Not a security measure; holding the two pipes is the only authentication (docs/spec/macos-shell.md §9.4).
+BUILD_ID="$(uuidgen)"
 ditto "$BIN_DIR/Sparkle.framework" "$HELPER/Contents/Frameworks/Sparkle.framework"
 HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
 strip_xpc "$HSPARKLE"
@@ -271,6 +281,28 @@ cat > "$HELPER/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint "$HELPER/Contents/Info.plist" >/dev/null
+cat > "$SETTINGS_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hant</string>
+  <key>CFBundleExecutable</key><string>shanjie-settings</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID.settings</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>善解設定</string>
+  <key>CFBundleDisplayName</key><string>善解設定</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>ShanjieBuildID</key><string>$BUILD_ID</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$SETTINGS_APP/Contents/Info.plist" >/dev/null
 
 # The licence files of scripts/bundled-data.txt (-L: the worktree's colloquial-attribution.tsv may be a symlink), then the attribution file
 # (scripts/attribution.sh: the one copy of its text, shared with the Linux packages and the Windows installer).
@@ -343,6 +375,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
        SUEnableDownloaderService; SUEnableInstallerLauncherService false (no XPC services: the install is 善解更新.app's, which
        reads the feed and the key from here). A local build never starts the updater. -->
   <key>ShanjieUpdateBuild</key><string>$UPDATE_BUILD</string>
+  <key>ShanjieBuildID</key><string>$BUILD_ID</string>
   <key>SUFeedURL</key><string>$FEED_URL</string>
   <key>SUPublicEDKey</key><string>$ED_KEY</string>
   <key>SURequireSignedFeed</key><true/>
@@ -411,6 +444,19 @@ cat > "$ENTITLEMENTS" <<PLIST
 </plist>
 PLIST
 plutil -lint "$ENTITLEMENTS" >/dev/null
+# 善解設定.app: exactly the sandbox and inherit (it runs in the input method's sandbox). check-entitlements.sh compares the set.
+SETTINGS_ENTITLEMENTS="$ROOT/$OUT_DIR/.entitlements-$BUNDLE_ID.settings.plist"
+cat > "$SETTINGS_ENTITLEMENTS" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$SETTINGS_ENTITLEMENTS" >/dev/null
 
 # Every file readable by others and none writable by group or others (cp keeps a source file's 0600 and a umask may leave
 # group write; a root-owned bundle in /Library must load for the user and must not be changeable by anyone else,
@@ -427,6 +473,7 @@ for code in "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/Versions/B/Updater.app"
   codesign --force --sign - "$code"
 done
 codesign --force --sign - --identifier "$BUNDLE_ID.enable" "$ENABLE"
+codesign --force --sign - --entitlements "$SETTINGS_ENTITLEMENTS" "$SETTINGS_APP"
 codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --strict --deep "$APP"
 case "$UPDATE_BUILD" in

@@ -333,9 +333,10 @@ codesign --verify --strict --deep "$APP" || fail "codesign --verify --strict --d
 # path that is gone fails rather than reading as "no entitlements".
 HELPER="$APP/Contents/Helpers/善解更新.app"
 ENABLE="$APP/Contents/Helpers/善解輸入法"
-[ -d "$HELPER" ] && [ -e "$ENABLE" ] \
-  && [ "$(find "$APP/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 2 ] \
-  || fail "Contents/Helpers is not exactly 善解更新.app and 善解輸入法"
+SETTINGS_APP="$APP/Contents/Helpers/善解設定.app"
+[ -d "$HELPER" ] && [ -e "$ENABLE" ] && [ -d "$SETTINGS_APP" ] \
+  && [ "$(find "$APP/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 3 ] \
+  || fail "Contents/Helpers is not exactly 善解更新.app, 善解輸入法 and 善解設定.app"
 [ -f "$ENABLE" ] && [ ! -L "$ENABLE" ] && [ -x "$ENABLE" ] && [ "$(stat -f '%Lp' "$ENABLE")" = 755 ] \
   || fail "the enable helper is not a regular executable with mode 755"
 [[ "$(file -b "$ENABLE")" == Mach-O*" executable "* ]] || fail "the enable helper is not a Mach-O executable"
@@ -364,6 +365,26 @@ for code in "$SPARKLE" "$HSPARKLE" "$HSPARKLE/Versions/B/Autoupdate" "$HSPARKLE/
 done
 grep -qx "Identifier=$ID.enable" <<<"$(codesign -dv --verbose=2 "$ENABLE" 2>&1)" \
   || fail "the enable helper's signing identifier is not $ID.enable"
+# 善解設定.app (docs/spec/macos-shell.md §9.1, §9.4): LSUIElement, its own ID, the input method's build ID, a valid signature with exactly
+# app-sandbox and inherit (check-entitlements.sh). The settings program carries nothing else of the input method's (no Sparkle, no
+# core symbols); the input method does not link SwiftUI.
+SPLIST="$SETTINGS_APP/Contents/Info.plist"
+plutil -lint "$SPLIST" >/dev/null || fail "the settings program's Info.plist does not lint"
+[ "$(pb CFBundleIdentifier "$SPLIST")" = "$ID.settings" ] || fail "the settings program's bundle ID is not $ID.settings"
+[ "$(plutil -extract LSUIElement raw -expect bool -o - "$SPLIST" 2>/dev/null)" = true ] || fail "the settings program is not LSUIElement"
+SBUILD="$(pb ShanjieBuildID "$SPLIST")"
+[ -n "$SBUILD" ] && [ "$SBUILD" = "$(pb ShanjieBuildID "$PLIST")" ] || fail "ShanjieBuildID is missing or differs between the input method and 善解設定.app"
+SEXE="$SETTINGS_APP/Contents/MacOS/$(pb CFBundleExecutable "$SPLIST")"
+[ -f "$SEXE" ] && [ -x "$SEXE" ] || fail "the settings program's executable is missing"
+codesign --verify --strict "$SETTINGS_APP" || fail "codesign --verify --strict: $SETTINGS_APP"
+grep -qx "Identifier=$ID.settings" <<<"$(codesign -dv --verbose=2 "$SETTINGS_APP" 2>&1)" \
+  || fail "the settings program's signing identifier is not $ID.settings"
+SLIBS="$(otool -L "$SEXE")" || fail "otool -L $SEXE"
+! grep -q Sparkle <<<"$SLIBS" || fail "the settings program links Sparkle"
+SSYMS="$(nm -U "$SEXE" 2>/dev/null)" || fail "nm $SEXE"
+! grep -q '_shanjie_engine_' <<<"$SSYMS" || fail "the settings program carries the core"
+ILIBS="$(otool -L "$APP/Contents/MacOS/shanjie")" || fail "otool -L the input method"
+! grep -q SwiftUI <<<"$ILIBS" || fail "the input method links SwiftUI (the settings window belongs to 善解設定.app)"
 # Permissions (docs/spec/install-and-update.md §2.4: a zip extracted under umask 077 once gave 0700 bundles): a root-owned copy in
 # /Library must be readable and runnable by every user and changeable by nobody else. Symlinks are left out of the write
 # check: their own mode is not used.
