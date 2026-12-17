@@ -160,7 +160,7 @@
 
 ### 5.6 載入模式
 
-- 用途：選兩份大型隨附檔 `lexicon-core.sjlx`（主詞庫）與 `tinylm.sjtl`（會意）的讀法。記憶體優先（`SHANJIE_ASSET_MEMORY_FIRST`，0）隨需讀進小的可重用緩衝區；速度優先（`SHANJIE_ASSET_SPEED_FIRST`，1）在引擎存活期間常駐映射。兩種模式的分數逐位元組相同。其他隨附檔在兩種模式都照 §5.4 列的讀法。
+- 用途：選兩份大型隨附檔 `lexicon-core.sjlx`（主詞庫）與 `tinylm.sjtl`（會意）的讀法。記憶體優先（`SHANJIE_ASSET_MEMORY_FIRST`，0）隨需讀進小的可重用緩衝區；速度優先（`SHANJIE_ASSET_SPEED_FIRST`，1）在引擎存活期間常駐映射。出貨模型在兩種模式的分數逐位元組相同；Apple 上會切成欄塊、而且各塊和整個矩陣的乘積不同的形狀（例如 M1 上的 `d = 768` 合成模型），以及 `PurgeableSlab` 的 Mach 呼叫失敗、那一次乘法改走可攜核心時，兩種模式的分數可以差在最後幾位（`docs/spec/semantic-rerank.md` §2.4）。其他隨附檔在兩種模式都照 §5.4 列的讀法。
 - 函式：`shanjie_set_asset_mode(mode)`（任何執行緒；0 成功，`mode` 不是 0 或 1 回 2、值不變；iOS 上傳 1 也回 2，鍵盤延伸固定記憶體優先）、`shanjie_asset_mode()`（任何執行緒；讀上面那個值）、`shanjie_engine_asset_mode(engine)`（引擎建立時取得的模式，`engine` 為 NULL 回 0；執行緒規則同其他引擎呼叫，§5.2）。三個函式都在和其他入口相同的 panic 攔截裡。
 - 程序層級的值每個程序開始時是 0（記憶體優先），和殼的產品預設分開：殼要用別的預設就在建第一個引擎前自己設。產品預設也是記憶體優先：macOS、Windows、Linux 的設定沒有值時都用 0；iOS 鍵盤延伸固定記憶體優先、不給開關。
 - 模式屬於引擎：`shanjie_engine_new`、`shanjie_engine_new_packs` 在建立的那一刻讀一次程序層級的值、存到引擎，之後這個引擎的 `load_*` 都用它；之後改程序層級的值不影響已經存在的引擎。`shanjie_engine_new_shared` 沿用來源引擎的模式（`ShanjieShared` 帶著它），所以換模式一定要整個重建。
