@@ -613,9 +613,8 @@ fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usi
 }
 
 /// The Accelerate body of `gemm` with explicit leading dimensions: row `i` of `c` starts at `c[i * ldc]` and holds `n` outputs, and
-/// row `p` of `b` starts at `b[p * ldb]`. `gemm` passes the natural ones (`ldb` = `n`, or `k` when `trans_b`; `ldc` = `n`); `mul_q8_cols`
-/// passes a column block of the output (`ldc` = the full width). Callers check the lengths. Each output element still gets exactly the
-/// `cblas_sgemm` call it got before with the same `m`, `k` and `n`; only where the rows sit in memory differs.
+/// row `p` of `b` starts at `b[p * ldb]`. `gemm` passes the natural ones (`ldb` = `n`, or `k` when `trans_b`; `ldc` = `n`); `mul_cols`
+/// passes a column block of the output (`ldc` = the full width). Callers check the lengths.
 #[cfg(target_vendor = "apple")]
 fn sgemm_accelerate(a: &[f32], b: &[f32], ldb: usize, c: &mut [f32], ldc: usize, (m, k, n): (usize, usize, usize), trans_b: bool) {
     if m == 0 || n == 0 {
@@ -718,11 +717,15 @@ fn sgemm_accelerate(a: &[f32], b: &[f32], ldb: usize, c: &mut [f32], ldc: usize,
 #[cfg(target_vendor = "apple")]
 const W_F32_BLOCK_BYTES: usize = 1 << 20;
 
-/// Column-block width for `mul_q8_cols`: the whole width when it fits in `W_F32_BLOCK_BYTES`, else the widest block that fits, divides
-/// `n` evenly, is a multiple of 16 and is at least 64 columns. Every block then has the same width, so no narrow tail block reaches
-/// `cblas_sgemm`: on an M1 (non-SME) a `d = 768` model split as 9 x 341 + 3 columns gave a few ULP of difference in the 3-column tail,
-/// most likely because Accelerate takes another kernel for very narrow matrices (seen in CI, 2026-12-17; the cause is inferred). When no such width exists the whole matrix is restored
-/// at once (the old behaviour). Shipped `d = 512`: 512 columns for `qkv`, `proj` and `fc1`, 128 for `fc2`.
+/// Column-block width for `mul_cols`: the whole width when it fits in `W_F32_BLOCK_BYTES`, else the widest block that fits, divides
+/// `n` evenly, is a multiple of 16 and is at least 64 columns; when no such width exists, the whole matrix (more than one block's bytes).
+/// Shipped `d = 512`: 512 columns for `qkv`, `proj` and `fc1`, 128 for `fc2`.
+///
+/// A column block is not the same `cblas_sgemm` call as the whole matrix, and Accelerate does not promise the same rounding for it: on the
+/// M1 CI runner the `d = 768` synthetic model's blocks (288, 256 and 64 columns) gave products a few ULP from the whole-matrix product,
+/// while the shipped `d = 512` blocks match it bit for bit there and on SME Macs (`column_blocks_match_the_whole_matrix_bit_for_bit`, which
+/// reads whatever model ships). So int8 and f32 matrices both go through `mul_cols` with the same blocks: the two forms of one model give the
+/// same scores on every chip by construction, and a new shipped shape is checked against the whole-matrix product by that test.
 #[cfg(target_vendor = "apple")]
 fn col_block(k: usize, n: usize) -> usize {
     let max = W_F32_BLOCK_BYTES / (k.max(1) * 4);
@@ -732,17 +735,12 @@ fn col_block(k: usize, n: usize) -> usize {
     (64..=max).rev().find(|&b| b % 16 == 0 && n % b == 0).unwrap_or(n)
 }
 
-/// `c (m x n) += a (m x k) . W` for an int8 `W` (`k x n`, row `p` times `scales[p]`), restoring `W` one block of columns at a time
-/// into `w_f32` (`col_block` wide: at most `W_F32_BLOCK_BYTES`, or the whole matrix when no even split exists) and handing each block to `sgemm_accelerate` with the output's full width as `ldc`.
+/// `c (m x n) += a (m x k) . W` for a `k x n` matrix `W`, one block of columns at a time (`col_block` wide): `fill(col0, cur, block)` writes
+/// columns `col0..col0 + cur` of `W` into the `k x cur` block (`w_f32`), which goes to `sgemm_accelerate` with the output's full width as
+/// `ldc`. An int8 `W` restores its columns (`restore_cols`), an f32 `W` copies them, so both make the same calls on the same values.
 #[cfg(target_vendor = "apple")]
-fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize)) {
-    assert!(
-        m.checked_mul(k) == Some(a.len())
-            && k.checked_mul(n) == Some(q.len())
-            && m.checked_mul(n) == Some(c.len())
-            && scales.len() == k,
-        "gemm: matrix lengths do not match"
-    );
+fn mul_cols(a: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize), mut fill: impl FnMut(usize, usize, &mut [f32])) {
+    assert!(m.checked_mul(k) == Some(a.len()) && m.checked_mul(n) == Some(c.len()), "gemm: matrix lengths do not match");
     if m == 0 || n == 0 {
         return;
     }
@@ -750,11 +748,34 @@ fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &
     for col0 in (0..n).step_by(block) {
         let cur = (n - col0).min(block);
         let w = w_f32.ensure_len(mul_checked(k, cur));
-        for ((row, o), s) in q.chunks_exact(n).zip(w.chunks_exact_mut(cur)).zip(scales) {
-            o.iter_mut().zip(&row[col0..col0 + cur]).for_each(|(o, &x)| *o = x as i8 as f32 * s);
-        }
+        fill(col0, cur, w);
         sgemm_accelerate(a, w, cur, &mut c[col0..], n, (m, k, cur), false);
     }
+}
+
+/// Columns `col0..col0 + cur` of an int8 `k x n` matrix (row `p` times `scales[p]`) restored into `out` (`k x cur`).
+#[cfg(target_vendor = "apple")]
+fn restore_cols(q: &[u8], scales: &[f32], n: usize, col0: usize, cur: usize, out: &mut [f32]) {
+    assert!(scales.len().checked_mul(n) == Some(q.len()) && scales.len().checked_mul(cur) == Some(out.len()), "restore: lengths do not match");
+    for ((row, o), s) in q.chunks_exact(n).zip(out.chunks_exact_mut(cur)).zip(scales) {
+        o.iter_mut().zip(&row[col0..col0 + cur]).for_each(|(o, &x)| *o = x as i8 as f32 * s);
+    }
+}
+
+/// Columns `col0..col0 + cur` of an f32 `k x n` matrix copied into `out` (`k x cur`).
+#[cfg(target_vendor = "apple")]
+fn copy_cols(b: &[f32], n: usize, col0: usize, cur: usize, out: &mut [f32]) {
+    assert!(b.len() / n.max(1) * cur == out.len(), "copy: lengths do not match");
+    for (row, o) in b.chunks_exact(n).zip(out.chunks_exact_mut(cur)) {
+        o.copy_from_slice(&row[col0..col0 + cur]);
+    }
+}
+
+/// `mul_cols` for an int8 `W`.
+#[cfg(target_vendor = "apple")]
+fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+    assert!(k.checked_mul(n) == Some(q.len()) && scales.len() == k, "gemm: matrix lengths do not match");
+    mul_cols(a, w_f32, c, (m, k, n), |col0, cur, out| restore_cols(q, scales, n, col0, cur, out));
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -2633,7 +2654,7 @@ impl WeightScratch {
         let mat_elems = d.checked_mul(d).and_then(|dd| dd.checked_mul(4));
         Self {
             q_buf: ScratchBufU8::with_capacity(mat_elems),
-            // Both users restore at most `W_F32_BLOCK_BYTES` at a time (`mul_q8_cols`, `mul_logits_route_a_stream`).
+            // Both users restore at most `W_F32_BLOCK_BYTES` at a time (`mul_cols`, `mul_logits_route_a_stream`).
             #[cfg(target_vendor = "apple")]
             w_f32: ScratchBuf::with_capacity(Some(W_F32_BLOCK_BYTES / 4)),
         }
@@ -4266,12 +4287,21 @@ impl TinyLm {
 
     /// c (m x n) += a (m x k) . w, as `gemm` with the matrix `w` (k x n, or n x k transposed when `trans_b`).
     /// Mode A unified streaming (`SEC-3B-01`, `SEC-3B-05`): reads Q8 bytes via positioned I/O into
-    /// `WeightScratchSlot::q_buf` (reclaimed by `trim_memory()`), restores into `w_f32` on Apple
-    /// Accelerate (0 ULP identical to dense f32 `cblas_sgemm`), or runs unchanged `gemm_q8`/`rowpool::gemm_q8`
-    /// on `Backend::Plain`.
+    /// `WeightScratchSlot::q_buf` (reclaimed by `trim_memory()`), restores column blocks into `w_f32` on Apple
+    /// Accelerate (`mul_cols`, which an f32 matrix goes through too, so the two forms give the same bits), or runs
+    /// unchanged `gemm_q8`/`rowpool::gemm_q8` on `Backend::Plain`.
     fn mul(&self, be: Backend, a: &[f32], w: &Matrix, c: &mut [f32], dims: (usize, usize, usize), trans_b: bool) {
         match &w.w {
-            Weights::F32(b) => gemm(be, a, b, c, dims, trans_b),
+            Weights::F32(b) => {
+                // The same column blocks as an int8 matrix (`col_block`), so the two forms of one model give the same scores.
+                #[cfg(target_vendor = "apple")]
+                if be == Backend::Accelerate && !trans_b {
+                    check_gemm(a, b, c, dims);
+                    let mut loan = self.borrow_weight_scratch();
+                    return mul_cols(a, &mut loan.as_mut().w_f32, c, dims, |col0, cur, out| copy_cols(b, dims.2, col0, cur, out));
+                }
+                gemm(be, a, b, c, dims, trans_b)
+            }
             Weights::Q8 { at, scales } => {
                 let n_elems = mul_checked(w.rows, w.cols);
                 let mut loan = self.borrow_weight_scratch();
@@ -4304,27 +4334,31 @@ impl TinyLm {
     /// with copy-in/copy-out preserving exact `c += a · b^T` (`beta = 1.0`, `-0.0`) semantics.
     #[cfg(target_vendor = "apple")]
     fn mul_logits_route_a_stream(&self, a: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize)) {
-        match &self.emb.w {
-            Weights::F32(b) => gemm(Backend::Accelerate, a, b, c, (m, k, n), true),
-            Weights::Q8 { at, scales } => {
-                assert!(
-                    m.checked_mul(k) == Some(a.len())
-                        && m.checked_mul(n) == Some(c.len())
-                        && self.emb.rows == n
-                        && self.emb.cols == k
-                        && scales.len() == n,
-                    "gemm: matrix lengths do not match"
-                );
-                if m == 0 || n == 0 {
-                    return;
-                }
-                let chunk_n = ((1usize << 20) / k.max(1).saturating_mul(4)).clamp(1, 512);
-                let mut c_chunk = vec![0f32; mul_checked(m, chunk_n)];
-                let mut loan = self.borrow_weight_scratch();
-                let ws = loan.as_mut();
-                for col0 in (0..n).step_by(chunk_n) {
-                    let cur_n = (n - col0).min(chunk_n);
-                    let chunk_elems = mul_checked(cur_n, k);
+        assert!(
+            m.checked_mul(k) == Some(a.len())
+                && m.checked_mul(n) == Some(c.len())
+                && self.emb.rows == n
+                && self.emb.cols == k
+                && match &self.emb.w {
+                    Weights::F32(b) => b.len() == n * k,
+                    Weights::Q8 { scales, .. } => scales.len() == n,
+                },
+            "gemm: matrix lengths do not match"
+        );
+        if m == 0 || n == 0 {
+            return;
+        }
+        // An f32 `emb` goes through the same chunks as an int8 one (see `col_block`): the two forms of one model give the same scores.
+        let chunk_n = ((1usize << 20) / k.max(1).saturating_mul(4)).clamp(1, 512);
+        let mut c_chunk = vec![0f32; mul_checked(m, chunk_n)];
+        let mut loan = self.borrow_weight_scratch();
+        let ws = loan.as_mut();
+        for col0 in (0..n).step_by(chunk_n) {
+            let cur_n = (n - col0).min(chunk_n);
+            let chunk_elems = mul_checked(cur_n, k);
+            let w_f32: &[f32] = match &self.emb.w {
+                Weights::F32(b) => &b[col0 * k..col0 * k + chunk_elems],
+                Weights::Q8 { at, scales } => {
                     let q = ws.q_buf.ensure_len(chunk_elems);
                     let off = at
                         .checked_add(mul_checked(col0, k))
@@ -4332,17 +4366,18 @@ impl TinyLm {
                     self.raw.read_exact_at(off, q);
                     let w_f32 = ws.w_f32.ensure_len(chunk_elems);
                     restore_rows(q, &scales[col0..col0 + cur_n], k, w_f32);
-                    let cc = &mut c_chunk[..mul_checked(m, cur_n)];
-                    for i in 0..m {
-                        let row_off = i * n + col0;
-                        cc[i * cur_n..(i + 1) * cur_n].copy_from_slice(&c[row_off..row_off + cur_n]);
-                    }
-                    gemm(Backend::Accelerate, a, w_f32, cc, (m, k, cur_n), true);
-                    for i in 0..m {
-                        let row_off = i * n + col0;
-                        c[row_off..row_off + cur_n].copy_from_slice(&cc[i * cur_n..(i + 1) * cur_n]);
-                    }
+                    w_f32
                 }
+            };
+            let cc = &mut c_chunk[..mul_checked(m, cur_n)];
+            for i in 0..m {
+                let row_off = i * n + col0;
+                cc[i * cur_n..(i + 1) * cur_n].copy_from_slice(&c[row_off..row_off + cur_n]);
+            }
+            gemm(Backend::Accelerate, a, w_f32, cc, (m, k, cur_n), true);
+            for i in 0..m {
+                let row_off = i * n + col0;
+                c[row_off..row_off + cur_n].copy_from_slice(&cc[i * cur_n..(i + 1) * cur_n]);
             }
         }
     }
@@ -6084,8 +6119,7 @@ mod tests {
         let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
         assert_eq!(tl.d, 512);
         let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-        // Widths: shipped d = 512, the d = 768 synthetic model (its 341-column split left a 3-column tail that differed on M1), and a
-        // width with no even split (whole matrix).
+        // Widths: shipped d = 512, the d = 768 synthetic model, and a width with no even split (whole matrix).
         for (k, n, want) in [(512, 1536, 512), (512, 512, 512), (512, 2048, 512), (2048, 512, 128), (768, 2304, 288), (768, 768, 256),
             (768, 3072, 256), (3072, 768, 64), (512, 1031, 1031)]
         {
