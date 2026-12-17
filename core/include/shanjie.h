@@ -67,7 +67,8 @@
  *    of one of those texts or variant-order.tsv that differs from the file in data_dir fails with 3 (never the texts instead).
  *    The texts must stay: their sizes are compared, and shanjie_engine_load_lm and the reading table read them. While anything still holds the mapping
  *    (the engine, or a handle that can outlive it: ShanjieShared, ShanjiePredJob, ShanjieRerankJob when it carries the colloquial
- *    term), it must not be truncated or rewritten in place; replace it by rename. No function or parameter changes.
+ *    term), it must not be truncated or rewritten in place; replace it as the data files above (rename on Unix, after release on
+ *    Windows). No function or parameter changes.
  *  - data_dir may hold predidx-core.sjpi (the prediction index's always-on lexicon part precompiled,
  *    docs/spec/prediction-index-binary.md): when it is not there, shanjie_engine_load_lm builds that part as before; when it is
  *    there, shanjie_engine_load_lm validates it via a temporary mapping (`TempMapped`), then unmaps it and reads it on demand
@@ -715,14 +716,18 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   zero for none; versions 1 to 3 count as none; the loaded kn.sjkn, or none, must match all 32 bytes; docs/spec/models.md §6.2
 //   docs/spec/semantic-rerank.md §2.3) (a pairing check only, not an integrity check of the .sjtl); the engine keeps its previous model (or none) and
 //   the n-gram keeps working. 1 for a NULL engine or path, 2 for a path that is not UTF-8. Does not change the rerank setting
-//   (set_rerank) or the current display. The file is memory-mapped read-only for as long as the small model lives (this engine, and
-//   any ShanjieShared or engine built from it): it must not be truncated or rewritten in place meanwhile (replace it by rename, or after
-//   freeing them; docs/spec/models.md §2.2). Nothing is written to disk; on Apple platforms the restored weights live in purgeable
-//   memory of the process (docs/spec/semantic-rerank.md §2.4).
+//   (set_rerank) or the current display. The file is validated via a temporary read-only mapping (`TempMapped`), then unmapped
+//   and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA; docs/spec/models.md §2.2): while the
+//   small model lives (this engine, and any ShanjieShared or engine built from it, and any rerank or prediction job not yet freed)
+//   it must not be truncated or rewritten in place. On Unix replace it by a rename on the same file system; on Windows the open
+//   handle (FILE_SHARE_READ) refuses a rename over the file, so replace it only after all of them are freed
+//   (docs/spec/windows-tip.md). Nothing is written to disk; weight slices stream into a bounded reusable `WeightScratchSlot`
+//   (docs/spec/semantic-rerank.md §2.4).
 int32_t shanjie_engine_load_tinylm(ShanjieEngine *engine, const char *path);
 // load_colloquial: the colloquial table (colloquial.sjlm, docs/spec/semantic-rerank.md §4), validated through a temporary
 //   read-only mapping (`TempMapped`) then unmapped and read via `BlockFile` + the shared 4 KiB `BlockCache`
-//   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename).
+//   (docs/spec/decoder.md §3.5): while an engine has it loaded it must not be truncated or rewritten in place (replace by rename on Unix, after
+//   release on Windows).
 //   The engine takes the word sets of its k term
 //   from the lexicon it was created with (built from mcbpmf-data.txt, overlay-add.tsv and the pack rows it was created with; those files are not read
 //   again). May be
@@ -836,7 +841,8 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   always-on lexicon again.
 //   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
 //   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
-//   a persistent read-only memory map: the same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
+//   a BlockFile handle read via positioned direct I/O bypassing BlockCache, never a persistent mmap: the same no-rewrite-in-place
+//   rule as load_tinylm), the colloquial table (its .sjlm file is
 //   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
@@ -903,10 +909,10 @@ int32_t shanjie_engine_set_shuangpin_scheme(ShanjieEngine *engine, uint32_t sche
 int32_t shanjie_engine_set_shuangpin_custom(ShanjieEngine *engine, const uint8_t *data, size_t len, ShanjieOutput **out);
 
 // engine_trim_memory (docs/spec/c-abi.md §4.3, §5.4): releases cached working memory and rebuildable caches under memory pressure
-//   (purges the process-wide 4 KiB BlockCache, drops TinyLM's reusable Scratch buffer, marks Apple unpinned purgeable weight slabs
-//   VM_PURGABLE_EMPTY, resets decode caches and drops rebuildable lazy caches, and shrinks idle composition buffers when no composition
-//   is open). Must be called on the engine's owning thread; safe while background rerank or prediction jobs are in flight (TinyLM
-//   scratch/slab trimming uses non-blocking try_lock, while BlockCache shard purging may briefly wait on a shard mutex with all disk
+//   or idle timeout (purges the process-wide 4 KiB BlockCache, drops TinyLM's reusable Scratch, pred_scratch, and WeightScratchSlot
+//   buffers, resets decode caches and drops rebuildable lazy caches, and shrinks idle composition buffers when no composition is open).
+//   Must be called on the engine's owning thread; safe while background rerank or prediction jobs are in flight (TinyLM scratch and
+//   weight-scratch trimming uses non-blocking try_lock, while BlockCache shard purging may briefly wait on a shard mutex with all disk
 //   I/O kept outside the lock). Never disturbs an active composition, left context, candidate window, prediction row, learner, pending
 //   async jobs, or generation counters.
 //   0 ok; 1 engine is NULL; 4 internal error (does NOT reset the engine).

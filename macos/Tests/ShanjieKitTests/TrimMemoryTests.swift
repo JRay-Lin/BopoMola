@@ -10,13 +10,20 @@ final class TrimMemoryTests: XCTestCase {
         resources = try XCTUnwrap(TestData.resources())
     }
 
-    private func makeShell() -> Shell {
-        Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
+    private func makeShell(
+        resources res: URL? = nil,
+        packBuilder: PackBuilder = ImmediatePackBuilder(),
+        predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
+        predRunner: PredRunner = QueuePredRunner(),
+        rerankRunner: RerankRunner = HeldRerankRunner()
+    ) -> Shell {
+        Shell(resources: res ?? resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
               learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
               abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
               glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
-              rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
-              appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+              rerankStore: MemoryRerankStore(), rerankRunner: rerankRunner, profileModeStore: MemoryProfileModeStore(),
+              appProfileStore: MemoryAppProfileStore(), packBuilder: packBuilder, spacingStore: MemorySpacingStore(),
+              predictionAsyncStore: predictionAsyncStore, predRunner: predRunner)
     }
 
     func testTrimMemoryWhileIdleAllowsSubsequentTyping() throws {
@@ -59,5 +66,274 @@ final class TrimMemoryTests: XCTestCase {
         XCTAssertEqual(c.client.marked, "你好")
         c.press(Keys.enter)
         XCTAssertEqual(c.client.text, "你好你好")
+    }
+
+    /// (a) Idle trim arms with 60_000 ms after composition ends or deactivate while `!composing`,
+    /// clears idle caches, and invokes `onTrimMemory` at the end (`SEC-3B-08`).
+    func testIdleTrimFiresAfter60sWhenIdle() {
+        let rerankRunner = HeldRerankRunner()
+        let shell = makeShell(rerankRunner: rerankRunner)
+        let timers = HeldTimers()
+        shell.idleTrimSchedule = { ms, fire in timers.schedule(ms, fire) }
+
+        var onTrimCalls = 0
+        var cachesClearedBeforeCallback = false
+        shell.onTrimMemory = {
+            onTrimCalls += 1
+            cachesClearedBeforeCallback = (shell.lineCache == nil && shell.levelCache == nil && shell.hintAnchor == nil)
+        }
+
+        let c = Controller(shell)
+        c.session.activate()
+        c.type("su3cl3")
+        XCTAssertTrue(shell.composing)
+        XCTAssertTrue(timers.pending.isEmpty)
+
+        c.press(Keys.enter)
+        rerankRunner.drain()
+        XCTAssertFalse(shell.composing)
+        XCTAssertEqual(timers.pending.count, 1)
+        XCTAssertEqual(timers.pending[0].ms, 60_000)
+
+        // Seed idle caches to confirm `trimMemory()` clears them before invoking `onTrimMemory`.
+        shell.lineCache = (preedit: "你好", cursor: 2, rect: .zero)
+        shell.levelCache = 10
+        shell.hintAnchor = (start: 0, rect: .zero)
+
+        timers.fireLast()
+        XCTAssertEqual(onTrimCalls, 1)
+        XCTAssertTrue(cachesClearedBeforeCallback)
+        XCTAssertNil(shell.lineCache)
+        XCTAssertNil(shell.levelCache)
+        XCTAssertNil(shell.hintAnchor)
+
+        // Session.deactivate() while `!composing` also ensures an idle trim timer is armed.
+        c.session.deactivate()
+        XCTAssertEqual(timers.pending.count, 1)
+        XCTAssertEqual(timers.pending[0].ms, 60_000)
+        timers.fireLast()
+        XCTAssertEqual(onTrimCalls, 2)
+    }
+
+    /// (b) Typing again before `60_000 ms` cancels the stale idle trim timer (`SEC-3B-08`).
+    func testTypingBefore60sCancelsStaleIdleTrimTimer() {
+        let rerankRunner = HeldRerankRunner()
+        let shell = makeShell(rerankRunner: rerankRunner)
+        let timers = HeldTimers()
+        shell.idleTrimSchedule = { ms, fire in timers.schedule(ms, fire) }
+
+        var onTrimCalls = 0
+        shell.onTrimMemory = { onTrimCalls += 1 }
+
+        let c = Controller(shell)
+        c.session.activate()
+        c.type("su3cl3")
+        c.press(Keys.enter)
+        rerankRunner.drain()
+        XCTAssertEqual(timers.pending.count, 1)
+        let staleFire = timers.pending[0].fire
+
+        // Start typing again before the 60 s timer fires -> bumps `idleTrimGen`.
+        c.type("s")
+        XCTAssertTrue(shell.composing)
+
+        // Firing the stale timer does nothing, even after committing again (because a newer gen is active).
+        staleFire()
+        XCTAssertEqual(onTrimCalls, 0)
+
+        c.press(Keys.enter)
+        rerankRunner.drain()
+        XCTAssertFalse(shell.composing)
+        staleFire()
+        XCTAssertEqual(onTrimCalls, 0)
+
+        // Firing the newest timer runs `trimMemory()`.
+        timers.fireLast()
+        XCTAssertEqual(onTrimCalls, 1)
+    }
+
+    /// (c) Mid-composition or active background work (`rerankRunning`, `predWaiting`, `buildInFlight`,
+    /// `ready != nil`) skips idle trim (`SEC-3B-08`).
+    func testIdleTrimSkipsDuringCompositionOrBackgroundWork() {
+        let rerankRunner = HeldRerankRunner()
+        let packBuilder = HeldPackBuilder()
+        let predRunner = HeldPredRunner()
+        let predTimers = HeldTimers()
+        let idleTimers = HeldTimers()
+        let shell = makeShell(
+            packBuilder: packBuilder,
+            predictionAsyncStore: MemoryPredictionAsyncStore(true),
+            predRunner: predRunner,
+            rerankRunner: rerankRunner
+        )
+        shell.predSchedule = { ms, fire in predTimers.schedule(ms, fire) }
+        shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
+
+        var onTrimCalls = 0
+        shell.onTrimMemory = { onTrimCalls += 1 }
+
+        let c = Controller(shell)
+        c.session.activate()
+
+        // 1. Mid-composition: firing a manually armed timer while `composing` skips trim.
+        c.type("su3cl3")
+        XCTAssertTrue(shell.composing)
+        shell.armIdleTrim()
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 0)
+
+        // 2. Active `rerankRunning` / `predWaiting` while `!composing`: finish composition while jobs are held.
+        c.press(Keys.enter)
+        XCTAssertFalse(shell.composing)
+        XCTAssertFalse(rerankRunner.held.isEmpty)
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 0)
+        rerankRunner.drain()
+        predRunner.drain()
+        predTimers.fireAll()
+
+        // 3. `predWaiting` / `predJobComing` alone while `!composing` (no rerank job held):
+        c.type("su3")
+        c.press(Keys.enter)
+        rerankRunner.drain()
+        XCTAssertFalse(shell.composing)
+        XCTAssertTrue(shell.predJobComing || shell.predWaiting)
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 0)
+        predRunner.drain()
+        predTimers.fireAll()
+
+        // 4. `buildInFlight`: start a pack switch build while idle and verify idle trim skips.
+        shell.setQuotePack(true)
+        XCTAssertEqual(packBuilder.pending, 1)
+        shell.armIdleTrim()
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 0)
+
+        // 5. `ready != nil`: deliver the build while composing, then end composition and fire the
+        //    armed idle timer synchronously BEFORE `scheduleInstall()` runs on the main queue.
+        c.type("su3")
+        XCTAssertTrue(shell.composing)
+        packBuilder.deliver()
+        XCTAssertTrue(shell.hasReady)
+        c.press(Keys.enter)
+        rerankRunner.drain()
+        XCTAssertFalse(shell.composing)
+        XCTAssertTrue(shell.hasReady)
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 0)
+
+        // Drain the scheduled pack install and any held pred/rerank jobs, then confirm idle trim runs cleanly.
+        XCTAssertTrue(spin { !shell.hasReady })
+        packBuilder.flushDisposed()
+        rerankRunner.drain()
+        predRunner.drain()
+        predTimers.fireAll()
+        shell.armIdleTrim()
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 1)
+    }
+
+    /// (c2) A timer that background work blocked arms the next one, so the trim runs once the work is over, with no new
+    /// composition end or deactivate (`SEC-3B-08`).
+    func testIdleTrimRearmsWhileBackgroundWorkBlocks() {
+        let packBuilder = HeldPackBuilder()
+        let idleTimers = HeldTimers()
+        let shell = makeShell(packBuilder: packBuilder)
+        shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
+        var onTrimCalls = 0
+        shell.onTrimMemory = { onTrimCalls += 1 }
+
+        let c = Controller(shell)
+        c.session.activate()
+        shell.setQuotePack(true)
+        XCTAssertEqual(packBuilder.pending, 1)
+        c.session.deactivate()
+        XCTAssertEqual(idleTimers.pending.count, 1)
+
+        idleTimers.fireLast()  // the build is still in flight
+        XCTAssertEqual(onTrimCalls, 0)
+        XCTAssertEqual(idleTimers.pending.count, 1, "the blocked timer armed the next one")
+        XCTAssertEqual(idleTimers.pending.last?.ms, 60_000)
+
+        packBuilder.deliver()
+        XCTAssertTrue(spin { !shell.hasReady })
+        packBuilder.flushDisposed()
+        idleTimers.fireLast()
+        XCTAssertEqual(onTrimCalls, 1)
+    }
+
+    /// (c3) Turning Simplified output off after an idle trim kept the converter arms the next idle trim, which unloads it with no
+    /// typing in between; turning it on arms nothing (`SEC-3B-08`).
+    func testTurningSimplifiedOffArmsTheIdleTrimThatUnloadsIt() {
+        let idleTimers = HeldTimers()
+        let shell = makeShell()
+        shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
+
+        shell.setSimplifiedOutput(true)
+        XCTAssertTrue(idleTimers.pending.isEmpty, "turning it on arms nothing")
+        shell.trimMemory()
+        XCTAssertTrue(shell.isSimplifiedConverterLoaded, "kept while on")
+
+        shell.setSimplifiedOutput(false)
+        XCTAssertEqual(idleTimers.pending.count, 1)
+        XCTAssertEqual(idleTimers.pending.last?.ms, 60_000)
+        idleTimers.fireLast()
+        XCTAssertFalse(shell.isSimplifiedConverterLoaded)
+    }
+
+    /// (d) `SimplifiedConverterState` releases on `trimMemory()` when `!simplifiedOutputOn`,
+    /// reloads when re-enabled, and stays single-shot `.failed` on missing OpenCC resources (`SEC-3B-08`).
+    func testSimplifiedConverterStateReleaseReloadAndSingleShotFailure() throws {
+        // Part 1: valid resources -> lazy load, retained while ON, released on trim when OFF, reloaded when ON again.
+        let shell = makeShell()
+        XCTAssertFalse(shell.isSimplifiedConverterLoaded)
+        XCTAssertFalse(shell.isSimplifiedConverterFailed)
+        XCTAssertEqual(shell.simplifiedLoadAttempts, 0)
+
+        shell.setSimplifiedOutput(true)
+        XCTAssertTrue(shell.isSimplifiedConverterLoaded)
+        XCTAssertEqual(shell.simplifiedLoadAttempts, 1)
+        XCTAssertEqual(shell.convertCommit("這個"), "这个")
+
+        // While ON, trimMemory() keeps the converter loaded.
+        shell.trimMemory()
+        XCTAssertTrue(shell.isSimplifiedConverterLoaded)
+        XCTAssertEqual(shell.convertCommit("這個"), "这个")
+
+        // Once OFF, trimMemory() releases the loaded converter back to `.unloaded`.
+        shell.setSimplifiedOutput(false)
+        shell.trimMemory()
+        XCTAssertFalse(shell.isSimplifiedConverterLoaded)
+        XCTAssertFalse(shell.isSimplifiedConverterFailed)
+
+        // Re-enabling reloads cleanly from disk.
+        shell.setSimplifiedOutput(true)
+        XCTAssertTrue(shell.isSimplifiedConverterLoaded)
+        XCTAssertEqual(shell.simplifiedLoadAttempts, 2)
+        XCTAssertEqual(shell.convertCommit("這個"), "这个")
+
+        // Part 2: missing OpenCC resources -> single-shot `.failed` (never retried after trim or re-enable).
+        let noOpenCC = try XCTUnwrap(TestData.resources())
+        try? FileManager.default.removeItem(at: noOpenCC.appendingPathComponent("TSPhrases.txt"))
+        try? FileManager.default.removeItem(at: noOpenCC.appendingPathComponent("TSCharacters.txt"))
+        defer { try? FileManager.default.removeItem(at: noOpenCC) }
+
+        let brokenShell = makeShell(resources: noOpenCC)
+        brokenShell.setSimplifiedOutput(true)
+        XCTAssertEqual(brokenShell.simplifiedLoadAttempts, 1)
+        XCTAssertTrue(brokenShell.isSimplifiedConverterFailed)
+        XCTAssertFalse(brokenShell.isSimplifiedConverterLoaded)
+        XCTAssertEqual(brokenShell.convertCommit("這個"), "這個")
+        XCTAssertEqual(brokenShell.simplifiedLoadAttempts, 1)
+
+        // Turning OFF and trimming must NOT reset `.failed` back to `.unloaded`.
+        brokenShell.setSimplifiedOutput(false)
+        brokenShell.trimMemory()
+        XCTAssertTrue(brokenShell.isSimplifiedConverterFailed)
+
+        brokenShell.setSimplifiedOutput(true)
+        XCTAssertEqual(brokenShell.convertCommit("這個"), "這個")
+        XCTAssertEqual(brokenShell.simplifiedLoadAttempts, 1)
     }
 }

@@ -1,7 +1,7 @@
-//! tinylm_b1_probe: the SEC-12 check of the B1 purgeable slabs (docs/spec/semantic-rerank.md §2.4), run inside a signed throwaway bundle with the
-//! shipping App Sandbox entitlements and the Hardened Runtime, so that what is checked is what the input method gets: that `vm_allocate` with
-//! `VM_FLAGS_PURGABLE` and `vm_purgable_control` work there (no silent fallback to the portable path) and that the restored matrices leave
-//! phys_footprint between uses. No Sparkle, no engine: the core's public `TinyLm` API only. macOS only; on every other target `main` is empty (so
+//! tinylm_b1_probe: the SEC-12 check of Mode A weight streaming (docs/spec/semantic-rerank.md §2.4), run inside a signed throwaway bundle with
+//! the shipping App Sandbox entitlements and the Hardened Runtime, so that what is checked is what the input method gets: that the model reads
+//! its Q8 matrices from the file by positioned I/O (0 VMA, no per-matrix slab), that the logits ran on the Accelerate path (SME or route A) with
+//! no silent fallback, and that the streamed weights leave phys_footprint once `trim_memory` runs. No Sparkle, no engine: the core's public `TinyLm` API only. macOS only; on every other target `main` is empty (so
 //! `cargo check --examples` passes for Linux, Windows and iOS). CI builds it and does not run it.
 //!
 //! Modes (exit 0 only when every check passes; each check prints one `tinylm-b1 probe:` line):
@@ -9,10 +9,10 @@
 //!       1. the environment: HOME is `.../Library/Containers/<id>/Data` (the sandbox is on; default id com.nyanako.inputmethod.shanjie.probe-itemc)
 //!          and this process's code signature has the Hardened Runtime flag (`csops`, CS_RUNTIME);
 //!       2. the footprint before loading (base), after `TinyLm::load` (loaded), its peak while 2 rounds of 200 fixed pairs are scored on the default
-//!          (Accelerate) path, sampled every millisecond (peak), and after them (idle): loaded - base <= 5.0 MiB, idle - base <= 5.0 MiB,
-//!          peak - base <= 30.0 MiB;
-//!       3. `TinyLm::purgeable_stats()`: 33 slabs and `PurgeableStats::check` (no fallback, every slab allocated, pinned, made volatile, and
-//!          volatile now);
+//!          (Accelerate) path, sampled every millisecond (peak), and after `TinyLm::trim_memory` (idle): loaded - base <= 5.0 MiB,
+//!          idle - base <= 5.0 MiB, peak - base <= 30.0 MiB;
+//!       3. Mode A streaming: `TinyLm::is_file_backed()`, and `TinyLm::purgeable_stats()` reports 0 slabs, no fallback, no SME logits
+//!          fallback and at least one logits call on SME or route A;
 //!       4. no file appeared under `$HOME/Library/Caches` while it ran.
 //!       The model defaults to `../Resources/tinylm.sjtl` beside the executable (the bundle layout). `--pause-secs` sleeps before exiting, after
 //!       printing the pid, for an outside `/usr/bin/footprint <pid>`.
@@ -30,8 +30,6 @@ mod probe {
 
     const PREFIX: &str = "tinylm-b1 probe:";
     const DEFAULT_ID: &str = "com.nyanako.inputmethod.shanjie.probe-itemc";
-    /// The shipped model: the embedding and 4 matrices per layer, 8 layers.
-    const SLABS: usize = 33;
     const MAX_LOADED_MIB: f64 = 5.0;
     const MAX_IDLE_MIB: f64 = 5.0;
     const MAX_PEAK_MIB: f64 = 30.0;
@@ -117,22 +115,40 @@ mod probe {
         ok
     }
 
-    /// The SEC-12 verdict on the stats: the slab count of the shipped model and `PurgeableStats::check`.
-    fn judge(s: &PurgeableStats) -> bool {
-        let verdict = if s.slab_count != SLABS { Err("slab_count") } else { s.check() };
+    /// The SEC-12 verdict for Mode A streaming: the weights come from the file, no per-matrix slab exists, nothing fell back, and the
+    /// logits ran on SME or route A at least once. `Err` names the first condition that fails.
+    fn verdict(file_backed: bool, s: &PurgeableStats) -> Result<(), &'static str> {
+        if !file_backed {
+            return Err("file_backed");
+        }
+        if s.slab_count != 0 {
+            return Err("slab_count");
+        }
+        if s.fallbacks != 0 {
+            return Err("fallbacks");
+        }
+        if s.logits_sme_fallback != 0 {
+            return Err("logits_sme_fallback");
+        }
+        if s.logits_sme + s.logits_route_a == 0 {
+            return Err("logits_accelerate");
+        }
+        Ok(())
+    }
+
+    fn judge(file_backed: bool, s: &PurgeableStats) -> bool {
+        let v = verdict(file_backed, s);
         report(
-            "purgeable",
-            verdict.is_ok(),
+            "streaming",
+            v.is_ok(),
             &format!(
-                "slab_count={} alloc_ok={} pin_ok={} volatile_ok={} empty_rebuilds={} fallbacks={} currently_volatile={} failed={}",
+                "file_backed={file_backed} slab_count={} fallbacks={} logits_sme={} logits_route_a={} logits_sme_fallback={} failed={}",
                 s.slab_count,
-                s.alloc_ok,
-                s.pin_ok,
-                s.volatile_ok,
-                s.empty_rebuilds,
                 s.fallbacks,
-                s.currently_volatile,
-                verdict.err().unwrap_or("-")
+                s.logits_sme,
+                s.logits_route_a,
+                s.logits_sme_fallback,
+                v.err().unwrap_or("-")
             ),
         )
     }
@@ -144,17 +160,9 @@ mod probe {
     pub fn main() -> i32 {
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--self-check-fail-open") {
-            let synthetic = PurgeableStats {
-                slab_count: SLABS,
-                alloc_ok: SLABS,
-                pin_ok: 2 * SLABS,
-                volatile_ok: 2 * SLABS,
-                empty_rebuilds: 0,
-                fallbacks: 1,
-                currently_volatile: SLABS,
-                ..PurgeableStats::default()
-            };
-            return if judge(&synthetic) { 0 } else { 1 };
+            // Otherwise passing stats with one SME logits fallback: the judge must reject it.
+            let synthetic = PurgeableStats { logits_sme: 3, logits_sme_fallback: 1, ..PurgeableStats::default() };
+            return if judge(true, &synthetic) { 0 } else { 1 };
         }
         if !args.iter().any(|a| a == "--b1-probe") {
             eprintln!("usage: tinylm_b1_probe --b1-probe [--sjtl <file>] [--container-id <id>] [--pause-secs <n>] [--no-env-check] | --self-check-fail-open");
@@ -206,7 +214,7 @@ mod probe {
                 }
             })
         };
-        // round 1 is cold (every slab restored); round 2 is warm. `peak` covers both; the round-2 numbers are reported apart (below).
+        // round 1 is cold (the scratch buffers are allocated); round 2 is warm. `peak` covers both; the round-2 numbers are reported apart (below).
         let (mut sums, mut pre2, mut peak2) = (Vec::new(), 0u64, 0u64);
         for r in 0..ROUNDS {
             if r == ROUNDS - 1 {
@@ -221,6 +229,8 @@ mod probe {
         sampler.join().expect("sampler");
         let (peak1, last) = (peak2, peak.load(Ordering::Relaxed));
         let peak = peak1.max(last);
+        // Mode A keeps the streamed weight scratch until the idle trim; the input method trims after 60 s idle, the probe trims at once.
+        model.trim_memory();
         let idle = footprint();
         // SAFETY: NULL asks every malloc zone to return its free pages; nothing is freed that is in use.
         unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
@@ -237,7 +247,7 @@ mod probe {
         // Diagnostics only (not in the verdict), to tell the model's memory from the allocator's: the live heap the run added (malloc's bytes in
         // use, after minus before loading: the model's small tensors and tables) against the heap malloc holds free (the forward pass's freed
         // temporaries it keeps), the footprint after malloc_zone_pressure_relief, and how far the warm round rose above the footprint it started
-        // from (the one pinned matrix plus that round's temporaries).
+        // from (the streamed weight scratch plus that round's temporaries).
         let heap1 = heap();
         println!(
             "{PREFIX} diag live_heap_delta_mib={:.2} heap_total_delta_mib={:.2} heap_free_mib={:.2} relieved_delta_mib={:.2} cold_peak_delta_mib={:.2} warm_peak_over_start_mib={:.2} chunks_used={} chunks_free={}",
@@ -253,7 +263,7 @@ mod probe {
         ok &= report("loaded", d(loaded) <= MAX_LOADED_MIB, &format!("delta_mib={:.2} max={MAX_LOADED_MIB}", d(loaded)));
         ok &= report("idle", d(idle) <= MAX_IDLE_MIB, &format!("delta_mib={:.2} max={MAX_IDLE_MIB}", d(idle)));
         ok &= report("peak", d(peak) <= MAX_PEAK_MIB, &format!("delta_mib={:.2} max={MAX_PEAK_MIB}", d(peak)));
-        ok &= judge(&model.purgeable_stats());
+        ok &= judge(model.is_file_backed(), &model.purgeable_stats());
         if env_check {
             let added: Vec<_> = tree(&caches).into_iter().filter(|p| !caches_before.contains(p)).collect();
             ok &= report("caches", added.is_empty(), &format!("new_entries={}", added.len()));

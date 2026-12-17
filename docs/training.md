@@ -172,7 +172,7 @@ python3 tools/lib/export_sjtl.py --npz <權重.npz> --out <輸出>.sjtl --type i
 ```
 
 - 現行版本 6 邊界模型（`SJ-SR-10-31M`）另帶 `--left-len 62 --boundary 4`（前文長度 L 與政策鍵門檻 K 的旗標與版本規定見 `docs/spec/semantic-rerank.md` §2.5）。
-- 格式與版本見 `docs/spec/models.md` §3.5。二維權重每列對稱 int8 加一個 float32 縮放，推論時不於載入期展開為整張 float32 矩陣（可攜路徑分塊還原，Apple 平台採 B1 purgeable slabs／SME int8 面板，詳見 `docs/spec/semantic-rerank.md` §2.4）；一維向量是 float32。
+- 格式與版本見 `docs/spec/models.md` §3.5。二維權重每列對稱 int8 加一個 float32 縮放，推論時不於載入期展開為整張 float32 矩陣（可攜路徑分塊還原，Apple 平台以模式 A 定位串流讀進 `WeightScratchSlot`，SME 走 int8 面板，詳見 `docs/spec/semantic-rerank.md` §2.4）；一維向量是 float32。
 - `--ngram-model` 讀的是**加過條目的發佈版模型**，它的雜湊被寫進檔頭，這就是和 n-gram 的綁定；`--kn-side` 同理。
 - 重現同一個檔：用上一版的權重與上一版檔頭的全部值重匯出，結果必須與上一版出貨檔逐位元組相同。
 - int8 夠用：6 層寬 384 的權重 int8 對 float32，在所有量過的格都沒有「淨值為負而且 p < 0.05」。Rust 的 int8 路徑與 numpy 逐列相同（最大 |ΔLL| 約 1.6e-5，門檻 1e-4）。

@@ -33,7 +33,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
@@ -45,7 +47,8 @@ use windows::Win32::System::ErrorReporting::WerAddExcludedApplication;
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, PrefetchVirtualMemory, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY, WIN32_MEMORY_RANGE_ENTRY,
+    CreateFileMappingW, CreateMemoryResourceNotification, LowMemoryResourceNotification, MapViewOfFile, PrefetchVirtualMemory, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    WIN32_MEMORY_RANGE_ENTRY,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -425,11 +428,69 @@ pub fn run(launch: Launch) -> ! {
     engine::install_with_learning(e, &initial.settings, learning_dir);
     let _ = engine::set_update_avail(initial_update_avail);
     timing::record(timing::EV_LOAD, t0, t1);
+    engine::trim_process_working_set();
     spawn_prefetch_models(dir.clone(), initial.settings.profile_mode);
     crate::update_sched::spawn(dir.clone());
     settings_reg::spawn_watcher(dir, shared, initial.settings, initial_update_avail);
+    run_memory_trim_loop();
+}
+
+const IDLE_TRIM_POLL_MS: u32 = 30_000;
+const IDLE_TRIM_AFTER_SECS: u64 = 60;
+const LOW_MEM_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Resident memory-trim loop (`SEC-3B-06`): handles Win32 `LowMemoryResourceNotification` and
+/// 60 s idle trim (`30 s` poll), wrapping each iteration in `guard::run`. Never unwraps or busy-spins.
+fn run_memory_trim_loop() -> ! {
+    // SAFETY: Win32 `CreateMemoryResourceNotification` returns an owned kernel handle on success
+    // (wrapped in RAII `OwnedHandle`) or an error (clean fallback to periodic sleep loop).
+    let low_mem = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }
+        .ok()
+        .filter(|h| !h.is_invalid())
+        .map(learn_lock::OwnedHandle);
+    let mut last_trimmed_activity: Option<u64> = None;
+
     loop {
-        std::thread::park();
+        guard::run((), || {
+            if let Some(ref handle) = low_mem {
+                // SAFETY: `handle.0` is a valid kernel handle owned by `low_mem` for the loop lifetime.
+                let wait = unsafe { WaitForSingleObject(handle.0, IDLE_TRIM_POLL_MS) };
+                match wait {
+                    WAIT_OBJECT_0 => {
+                        // Read before the trim: activity after it (keys typed while the working set is emptied) rebuilds caches
+                        // and must keep its own idle trim. An activity between this read and the trim only costs a redundant one.
+                        // Recorded by sequence number, not seconds: an activity in the same second as the trim stays untrimmed.
+                        let covered = engine::activity_seq();
+                        let _ = engine::trim_memory(true);
+                        engine::trim_process_working_set();
+                        last_trimmed_activity = Some(covered);
+                        std::thread::sleep(LOW_MEM_COOLDOWN);
+                    }
+                    WAIT_TIMEOUT => idle_trim_tick(&mut last_trimmed_activity),
+                    _ => {
+                        // `WAIT_FAILED` or unexpected status: sleep rather than busy-spinning (`SEC-3B-06`).
+                        std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
+                idle_trim_tick(&mut last_trimmed_activity);
+            }
+        });
+    }
+}
+
+/// One idle-trim check: trims once per activity after `IDLE_TRIM_AFTER_SECS` of quiet. The sequence number is read before
+/// the stamp, so an activity between the two reads makes the stamp new and this check skips (`SEC-3B-06`).
+fn idle_trim_tick(last_trimmed_activity: &mut Option<u64>) {
+    let seq = engine::activity_seq();
+    let last = engine::last_activity_secs();
+    if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
+        && *last_trimmed_activity != Some(seq)
+        && engine::trim_memory(false)
+    {
+        engine::trim_process_working_set();
+        *last_trimmed_activity = Some(seq);
     }
 }
 
