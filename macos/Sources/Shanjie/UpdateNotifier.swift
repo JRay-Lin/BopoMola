@@ -90,11 +90,12 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// System Settings at this app's notification settings. The settings window floats above other windows, so it closes first,
     /// as before 善解更新 opens (docs/spec/install-and-update.md §3.6).
     private func openSettings() {
-        updates.closeSettings()
-        let id = Bundle.main.bundleIdentifier ?? ""
-        let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-        guard let url = URL(string: id.isEmpty ? pane : "\(pane)?id=\(id)") else { return }
-        if !NSWorkspace.shared.open(url) { Self.log.error("opening the notification settings failed") }
+        updates.closeSettings {
+            let id = Bundle.main.bundleIdentifier ?? ""
+            let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+            guard let url = URL(string: id.isEmpty ? pane : "\(pane)?id=\(id)") else { return }
+            if !NSWorkspace.shared.open(url) { Self.log.error("opening the notification settings failed") }
+        }
     }
 
     /// The input method has no foreground; the banner shows as for any app.

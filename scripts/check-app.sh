@@ -374,6 +374,10 @@ plutil -lint "$SPLIST" >/dev/null || fail "the settings program's Info.plist doe
 [ "$(plutil -extract LSUIElement raw -expect bool -o - "$SPLIST" 2>/dev/null)" = true ] || fail "the settings program is not LSUIElement"
 SBUILD="$(pb ShanjieBuildID "$SPLIST")"
 [ -n "$SBUILD" ] && [ "$SBUILD" = "$(pb ShanjieBuildID "$PLIST")" ] || fail "ShanjieBuildID is missing or differs between the input method and 善解設定.app"
+# No way in but the input method's spawn: no URL scheme, document type or service that LaunchServices could open it with.
+for k in CFBundleURLTypes CFBundleDocumentTypes NSServices; do
+  ! pb "$k" "$SPLIST" >/dev/null 2>&1 || fail "the settings program's Info.plist declares $k"
+done
 SEXE="$SETTINGS_APP/Contents/MacOS/$(pb CFBundleExecutable "$SPLIST")"
 [ -f "$SEXE" ] && [ -x "$SEXE" ] || fail "the settings program's executable is missing"
 codesign --verify --strict "$SETTINGS_APP" || fail "codesign --verify --strict: $SETTINGS_APP"
@@ -382,6 +386,7 @@ grep -qx "Identifier=$ID.settings" <<<"$(codesign -dv --verbose=2 "$SETTINGS_APP
 SLIBS="$(otool -L "$SEXE")" || fail "otool -L $SEXE"
 ! grep -q Sparkle <<<"$SLIBS" || fail "the settings program links Sparkle"
 SSYMS="$(nm -U "$SEXE" 2>/dev/null)" || fail "nm $SEXE"
+grep -q ' _main$' <<<"$SSYMS" || fail "nm $SEXE lists no _main (the core-symbol check below would pass on empty output)"
 ! grep -q '_shanjie_engine_' <<<"$SSYMS" || fail "the settings program carries the core"
 ILIBS="$(otool -L "$APP/Contents/MacOS/shanjie")" || fail "otool -L the input method"
 ! grep -q SwiftUI <<<"$ILIBS" || fail "the input method links SwiftUI (the settings window belongs to 善解設定.app)"

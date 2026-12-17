@@ -470,6 +470,15 @@ jobs:
             plutil -convert xml1 "$T/sent-expected.plist"
             cmp -s "$T/sent-actual.plist" "$T/sent-expected.plist" \
               || fail "the settings program's entitlements are not exactly app-sandbox and inherit: $(plutil -p "$T/sent-actual.plist")"
+            # Its Info.plist (scripts/check-app.sh): its own ID, LSUIElement, the input method's build ID, no URL scheme, document type or service.
+            SA_PLIST=$(python3 -I -c 'import plistlib, sys
+          s = plistlib.load(open(sys.argv[1], "rb")); m = plistlib.load(open(sys.argv[2], "rb"))
+          bad = [k for k in ("CFBundleURLTypes", "CFBundleDocumentTypes", "NSServices") if k in s]
+          ok = (s.get("CFBundleIdentifier") == "com.nyanako.inputmethod.shanjie.settings" and s.get("LSUIElement") is True
+                and s.get("ShanjieBuildID") and s.get("ShanjieBuildID") == m.get("ShanjieBuildID") and not bad)
+          print("ok" if ok else "bad " + repr({k: s.get(k) for k in ("CFBundleIdentifier", "LSUIElement", "ShanjieBuildID")}) + " " + " ".join(bad))' \
+              "$SA/Contents/Info.plist" "$V/Contents/Info.plist") || fail "the settings program's Info.plist cannot be read: $SA"
+            [ "$SA_PLIST" = ok ] || fail "the settings program's Info.plist: $SA_PLIST"
             HP="$H/Contents/Info.plist"
             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$HP")" = com.nyanako.inputmethod.shanjie.updater ] \
               || fail "the helper's bundle ID is not com.nyanako.inputmethod.shanjie.updater: $V"

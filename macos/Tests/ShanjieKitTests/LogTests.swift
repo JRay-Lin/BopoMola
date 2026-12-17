@@ -212,6 +212,43 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(schemeShell().shuangpinScheme, .microsoft, "the tampered scheme file was used at start-up")
         schemeModel.resetShuangpinScheme()
         XCTAssertFalse(FileManager.default.fileExists(atPath: schemeDir.appendingPathComponent(DiskShuangpinFileStore.fileName).path))
+        // SETTINGS-PROC-1 §1.2, docs/spec/macos-shell.md §9.4: the pipe to the settings program, with marked lines both ways: a
+        // command naming the marked app, a diagnostics preview carrying the marked bundle out, then a malformed line carrying a
+        // marker, which closes the connection. Nothing of it is logged.
+        let pipeMarker = "pipemarker\(nonce)"
+        var toChild: [Int32] = [-1, -1], fromChild: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&toChild), 0)
+        XCTAssertEqual(Darwin.pipe(&fromChild), 0)
+        let host = SettingsHost(shell: diagShell)
+        let pipeEnd = SettingsPipe(pid: getpid(), toChild: toChild[1], fromChild: fromChild[0], stallLimit: 5)
+        pipeEnd.reaped = true  // getpid() is never signalled
+        pipeEnd.onHello = { v, b in v == SettingsWire.protocolVersion && b == "dev" }
+        pipeEnd.onHandshake = { host.sendAll() }
+        pipeEnd.onCommands = { $0.forEach(host.apply) }
+        host.onEvent = { pipeEnd.send($0) }
+        var pipeClosed = false
+        pipeEnd.onClosed = { pipeClosed = true }
+        let childIn = toChild[0]
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {  // the "settings program" reads everything until EOF
+            var b = [UInt8](repeating: 0, count: 16 * 1024)
+            while read(childIn, &b, b.count) > 0 {}
+            drained.signal()
+        }
+        pipeEnd.start()
+        pipeEnd.send(.hello(protocolVersion: SettingsWire.protocolVersion, build: "dev"))
+        for line in [SettingsCommand.hello(protocolVersion: SettingsWire.protocolVersion, build: "dev").encoded(),
+                     SettingsCommand.removeAppProfile(bundleMarker).encoded(), SettingsCommand.diagPreview.encoded(),
+                     Data("{\"t\":\"\(pipeMarker)\"}".utf8)] {
+            var l = line
+            l.append(0x0A)
+            _ = l.withUnsafeBytes { write(fromChild[1], $0.baseAddress, $0.count) }
+            _ = spin(timeout: 0.2)
+        }
+        XCTAssertTrue(spin(timeout: 5) { pipeClosed }, "the malformed line did not close the pipe")
+        Darwin.close(fromChild[1])
+        XCTAssertEqual(drained.wait(timeout: .now() + 5), .success, "the input method's end was not closed")
+        Darwin.close(childIn)
 
         let stdText = std.finish()
         releaseIssues()
@@ -244,6 +281,7 @@ final class LogTests: XCTestCase {
             recurAscii, Self.pairMarker, recurLeft,
             RerankRow.ngram, RerankRow.reranked, RerankRow.zhuyin, RerankRow.standardKeys, "回復你", "回覆你",
             schemeMarker, goodScheme, badScheme, missingScheme, "Xiaohe Double Pinyin", "小鹤双拼", DiskShuangpinFileStore.fileName,
+            pipeMarker,
         ]
         for marker in negatives {
             XCTAssertFalse(everything.contains(marker), "a negative marker reached the log")

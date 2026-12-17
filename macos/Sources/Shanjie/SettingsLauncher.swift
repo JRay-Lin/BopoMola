@@ -1,11 +1,13 @@
 import AppKit
 import Darwin
+import OSLog
 import ShanjieKit
 
 /// 善解設定… (docs/spec/macos-shell.md §9.1, SETTINGS-PROC-1): the window runs in `Contents/Helpers/善解設定.app`, started here with
 /// `posix_spawn` (only fds 0 and 1 handed over, fd 2 to /dev/null, no environment, every other fd closed), so the input method never
 /// loads SwiftUI. One child at a time; a second 善解設定… brings the open window forward. The child's commands reach `SettingsHost`;
-/// the 雙拼 import's file panel is opened here, where the user-selected-file permission is. Nothing here blocks the main thread or logs.
+/// the 雙拼 import's file panel is opened here, where the user-selected-file permission is. Nothing here blocks the main thread; the
+/// only log lines are two fixed texts (§1.1, §1.2): the program ended abnormally, or it sent something undecodable.
 @MainActor
 final class SettingsLauncher {
     /// After `close()`'s `close` event, SIGTERM when the child has not ended (provisional, SETTINGS-PROC-1 step 0 item 11 not measured).
@@ -16,9 +18,20 @@ final class SettingsLauncher {
     static let layoutInterval: TimeInterval = 2
     /// `refreshExternal` reads secure input and the backup flag, `checkNow` goes to the network: repeats closer than this are dropped.
     static let debounce: TimeInterval = 1
+    /// Commands that do synchronous work on the main thread (read and check a scheme file, export the diagnostics, open the update
+    /// helper, System Settings or a dialog): repeats closer than this are dropped. A person clicks far slower.
+    static let heavyInterval: TimeInterval = 0.5
+    /// After the connection closes, how long a child that has not ended gets before SIGKILL (a stopped or stuck child would
+    /// otherwise keep the one slot, and 善解設定… would do nothing). A child showing the handshake's 請重新開啟輸入法 gets longer.
+    static let mismatchGrace: TimeInterval = 60
+    /// `waitpid(WNOHANG)` may run before the exited child is reapable: retried this often, this many times.
+    static let reapRetry: TimeInterval = 0.05
+    static let reapTries = 40
     /// SETTINGS-PROC-1 §1.6: on release builds the child must be this program's own Developer ID helper, the same anchor as the updater.
     static let requirementText =
         #"anchor apple generic and identifier "com.nyanako.inputmethod.shanjie.settings" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "2LJ882GPY8""#
+
+    private static let log = Logger(subsystem: "com.nyanako.inputmethod.shanjie", category: "settings")
 
     private let host: SettingsHost
     private let buildID: String
@@ -31,6 +44,10 @@ final class SettingsLauncher {
     private var lastLayout = Date.distantPast
     private var pendingLayout: InputMode?
     private var last: [String: Date] = [:]
+    /// `close(then:)` continuations, run once the child is reaped or the grace ran out, whichever comes first.
+    private var afterClose: [@MainActor () -> Void] = []
+    /// The app that was in front when the import panel activated this process; activated again when the panel goes.
+    private var previous: NSRunningApplication?
 
     init(shell: Shell) {
         host = SettingsHost(shell: shell)
@@ -56,23 +73,26 @@ final class SettingsLauncher {
 
     /// Before 善解更新 or System Settings opens (docs/spec/install-and-update.md §3.6, §3.8): the window closes. Never waits here;
     /// the child that does not end in time gets SIGTERM, then SIGKILL, from timers.
-    func close() {
-        guard let pipe, pipe.isOpen else { return }
+    /// Sends `close`; `then` runs once the child ended or after `closeGrace` (then SIGTERM), never blocking (contract §1.2, §1.4).
+    func close(then: @escaping @MainActor () -> Void = {}) {
+        guard child != 0 else { return then() }
+        afterClose.append(then)
         closeImportPanel()
-        pipe.send(.close)
+        pipe?.send(.close)
         let pid = child
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeGrace) { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.child == pid, pid != 0 else { return }
-                self.pipe?.close()  // SIGTERM
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.killGrace) { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.child == pid, pid != 0 else { return }
-                        kill(pid, SIGKILL)
-                    }
-                }
+                guard let self else { return }
+                if self.child == pid { self.pipe?.close() }  // SIGTERM; `disconnected` arms the SIGKILL
+                self.runAfterClose()
             }
         }
+    }
+
+    private func runAfterClose() {
+        let pending = afterClose
+        afterClose = []
+        for f in pending { f() }
     }
 
     // MARK: child
@@ -89,6 +109,9 @@ final class SettingsLauncher {
             Darwin.close(toChild[0]); Darwin.close(toChild[1])
             return
         }
+        // Close-on-exec at once: anything else this process starts meanwhile must not hold an end (the EOF that ends the child
+        // depends on it). `adddup2` clears it on the child's fds 0 and 1.
+        for fd in toChild + fromChild { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
         var fa: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fa)
         posix_spawn_file_actions_adddup2(&fa, toChild[0], 0)
@@ -96,7 +119,14 @@ final class SettingsLauncher {
         posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0)
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        // An empty signal mask and default actions: whatever this thread blocks or ignores, SIGTERM and SIGPIPE end the child.
+        var none = sigset_t(), defaults = sigset_t()
+        sigemptyset(&none)
+        sigemptyset(&defaults)
+        for s in [SIGTERM, SIGPIPE, SIGHUP, SIGINT] { sigaddset(&defaults, s) }
+        posix_spawnattr_setsigmask(&attr, &none)
+        posix_spawnattr_setsigdefault(&attr, &defaults)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
         var pid: pid_t = 0
         let argv: [UnsafeMutablePointer<CChar>?] = [strdup(exe), nil]
         let envp: [UnsafeMutablePointer<CChar>?] = [nil]
@@ -112,7 +142,7 @@ final class SettingsLauncher {
         }
         child = pid
         let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.reap(pid) } }
+        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.reap(pid, tries: Self.reapTries) } }
         exitSource = src
         src.resume()
         let p = SettingsPipe(pid: pid, toChild: toChild[1], fromChild: fromChild[0])
@@ -139,23 +169,50 @@ final class SettingsLauncher {
         reap(pid)
     }
 
-    private func reap(_ pid: pid_t) {
+    /// `tries` > 0 from the exit event: the child may not be reapable yet, so it is tried again shortly.
+    private func reap(_ pid: pid_t, tries: Int = 0) {
         guard pid == child, pid != 0 else { return }
         var st: Int32 = 0
-        guard waitpid(pid, &st, WNOHANG) == pid else { return }
+        guard waitpid(pid, &st, WNOHANG) == pid else {
+            if tries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.reapRetry) { [weak self] in
+                    MainActor.assumeIsolated { self?.reap(pid, tries: tries - 1) }
+                }
+            }
+            return
+        }
         child = 0
         exitSource?.cancel()
         exitSource = nil
+        // §1.1: an abnormal end leaves one fixed line. Exit 0 is the window closing; SIGTERM and SIGKILL are ours.
+        let sig = st & 0x7f, code = (st >> 8) & 0xff
+        if sig == 0 ? code != 0 : (sig != SIGTERM && sig != SIGKILL) {
+            Self.log.error("the settings program ended abnormally")
+        }
         pipe?.reaped = true
         pipe?.close()
         pipe = nil
+        runAfterClose()
     }
 
     private func disconnected() {
+        if pipe?.rejected == true { Self.log.error("the settings program sent a value that does not decode") }
         closeImportPanel()
         host.disconnected()
         lastLayout = .distantPast
         pendingLayout = nil
+        last = [:]
+        // The pipe sent SIGTERM (or, after a mismatched hello, left the child its line): a child still here after the grace is
+        // killed, so the one slot frees. The reap clears `child`, which ends this.
+        let pid = child
+        guard pid != 0 else { return }
+        let grace = pipe?.terminateOnClose == false ? Self.mismatchGrace : Self.killGrace
+        DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.child == pid else { return }
+                kill(pid, SIGKILL)
+            }
+        }
     }
 
     #if SHANJIE_RELEASE_BUILD
@@ -165,30 +222,49 @@ final class SettingsLauncher {
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(requirementText as CFString, [], &req) == errSecSuccess, let req
         else { return false }
-        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), req) == errSecSuccess
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+        return SecStaticCodeCheckValidity(code, flags, req) == errSecSuccess
     }
     #endif
 
     // MARK: commands
 
+    /// One read's commands. Stops as soon as the connection closes (a command may close it): nothing of a closed connection is
+    /// applied.
     private func take(_ commands: [SettingsCommand]) {
         for c in commands {
+            guard pipe?.isOpen == true else { return }
             switch c {
             case .set(.layout(let m)): applyLayout(m)
             case .refreshExternal, .checkNow:
-                let key = "\(c)"
-                let now = Date()
-                if let t = last[key], now.timeIntervalSince(t) < Self.debounce { continue }
-                last[key] = now
+                if throttled(c, Self.debounce) { continue }
+                host.apply(c)
+            case .set(.shuangpinScheme), .diagPreview, .install, .openNotificationSettings, .clearLearning, .importShuangpin,
+                 .resetShuangpinScheme:
+                if throttled(c, Self.heavyInterval) { continue }
                 host.apply(c)
             default: host.apply(c)
             }
         }
     }
 
+    /// True when the same kind of command came less than `interval` ago (then it is dropped); records the time otherwise.
+    private func throttled(_ c: SettingsCommand, _ interval: TimeInterval) -> Bool {
+        let key: String
+        switch c {
+        case .set: key = "shuangpinScheme"
+        default: key = "\(c)"
+        }
+        let now = Date()
+        if let t = last[key], now.timeIntervalSince(t) < interval { return true }
+        last[key] = now
+        return false
+    }
+
     private func applyLayout(_ m: InputMode) {
         let wait = Self.layoutInterval - Date().timeIntervalSince(lastLayout)
         if wait <= 0 {
+            pendingLayout = nil  // an older choice still waiting on the timer must not land after this one
             lastLayout = Date()
             host.apply(.set(.layout(m)))
             return
@@ -223,12 +299,14 @@ final class SettingsLauncher {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         importPanel = panel
         host.setImportPanelOpen(true)
+        if let front = NSWorkspace.shared.frontmostApplication, front != NSRunningApplication.current { previous = front }
         NSApp.activate()
         panel.begin { [weak self] response in
             MainActor.assumeIsolated {
                 guard let self, self.importPanel === panel else { return }
                 self.importPanel = nil
                 self.host.setImportPanelOpen(false)
+                self.restorePrevious()
                 guard response == .OK, let url = panel.url else { return }
                 self.host.importShuangpinCustom(from: url)
             }
@@ -240,5 +318,12 @@ final class SettingsLauncher {
         importPanel = nil
         panel.cancel(nil)
         host.setImportPanelOpen(false)
+        restorePrevious()
+    }
+
+    /// The panel activated this windowless process: hand the foreground back, or typing would go nowhere after the window closes.
+    private func restorePrevious() {
+        if NSApp.isActive { previous?.activate() }
+        previous = nil
     }
 }

@@ -110,9 +110,10 @@ public final class Updates: ObservableObject {
 
     /// Starts Sparkle's information-only check (no window).
     public var probe: () -> ProbeStart = { .unavailable }
-    /// Closes the settings window (the settings program, SETTINGS-PROC-1: `SettingsLauncher.close`, which does not wait). It floats
-    /// above ordinary app windows (`.floating`) and covered 善解更新's dialog in a VM run, so it goes before the helper opens.
-    public var closeSettings: () -> Void = {}
+    /// Closes the settings window (the settings program, SETTINGS-PROC-1: `SettingsLauncher.close`), then runs the continuation once
+    /// the program ended or after a short grace, never blocking. The window floats above ordinary app windows (`.floating`) and
+    /// covered 善解更新's dialog in a VM run, so it goes before the helper opens.
+    public var closeSettings: (@escaping @MainActor () -> Void) -> Void = { $0() }
     /// Opens 善解更新.app, where the download, the notes, the install and the relaunch happen (docs/spec/install-and-update.md §4).
     /// A second open while it runs only activates it (LaunchServices).
     public var launchHelper: () -> Void = {}
@@ -238,8 +239,7 @@ public final class Updates: ObservableObject {
     /// 更新到 X once a silent check confirmed a newer version, or a press while a Sparkle session runs: the settings window
     /// first, then the helper, in that order (docs/spec/install-and-update.md §3.4).
     private func openHelper() {
-        closeSettings()
-        launchHelper()
+        closeSettings { [weak self] in self?.launchHelper() }
     }
 }
 

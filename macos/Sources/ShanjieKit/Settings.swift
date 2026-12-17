@@ -32,7 +32,6 @@ public final class SettingsHost {
     private static let importQueue = DispatchQueue(label: "shanjie.shuangpin-import", qos: .userInitiated)
     /// The diagnostics preview this side exported (§1.6 P2-7): only its id may be copied, and only while `DiagLog.clears` is unchanged.
     private var preview: (id: Int, text: String, clears: Int)?
-    private var previewCounter = 0
 
     public init(shell: Shell) {
         self.shell = shell
@@ -154,10 +153,11 @@ public final class SettingsHost {
             shell.diag.enabled = on
             sendStatus()
         case .diagPreview:
-            previewCounter &+= 1
-            let text = shell.diag.export(version: shell.updates?.version ?? "0.0.0")
-            preview = (previewCounter, text, shell.diag.clears)
-            onEvent?(.diagPreview(id: previewCounter, text: text))
+            // Random, so a later connection cannot name an earlier connection's preview (§1.6 P2-7); within 2^53 for JSON.
+            let id = Int.random(in: 1...(1 << 53))
+            let text = Self.fitted(shell.diag.export(version: shell.updates?.version ?? "0.0.0"), id: id)
+            preview = (id, text, shell.diag.clears)
+            onEvent?(.diagPreview(id: id, text: text))
         case .copyDiag(let id):
             // The very text the sheet showed, and nothing when the log was emptied since (turned off, or off and on, outside the
             // window): those entries are gone. Either way the preview is spent.
@@ -289,6 +289,21 @@ public final class SettingsHost {
         importGeneration &+= 1
         importBusy = false
         sendSnapshot()
+    }
+
+    /// The export as the preview line can carry it: the settings program ends on a line over `SettingsWire.maxLineToSettings`, so
+    /// the oldest entries go (the first line, the header, stays) until the encoded event fits. Typical logs fit whole.
+    static func fitted(_ text: String, id: Int) -> String {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while true {
+            let t = lines.joined(separator: "\n")
+            let over = SettingsEvent.diagPreview(id: id, text: t).encoded().count + 1 - SettingsWire.maxLineToSettings
+            guard over > 0, lines.count > 2 else { return t }
+            // At least one line; roughly as many as the overflow needs, so a 230 KB log takes a few passes, not hundreds.
+            var drop = 0, bytes = 0
+            while 1 + drop < lines.count - 1, bytes < over { bytes += lines[1 + drop].utf8.count + 1; drop += 1 }
+            lines.removeSubrange(1..<(1 + max(1, drop)))
+        }
     }
 
     /// The connection is gone (window closed, program ended or abandoned): drop what belonged to it.

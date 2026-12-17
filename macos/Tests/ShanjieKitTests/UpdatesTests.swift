@@ -22,7 +22,7 @@ final class UpdatesTests: XCTestCase {
         let u = Updates(store: store, version: version)
         let c = Counter()
         u.probe = { c.probes += 1; return answer }
-        u.closeSettings = { c.events.append("close") }
+        u.closeSettings = { then in c.events.append("close"); then() }
         u.launchHelper = { c.events.append("launch") }
         return (u, c)
     }

@@ -118,6 +118,85 @@ final class SettingsPipeTests: XCTestCase {
         e.pipe.close()
     }
 
+    /// Contract §1.2 測試: the give-up path closes both ends and sends SIGTERM to the remembered PID, here a child this test starts.
+    func testAGivenUpChildGetsSIGTERMAndBothEndsClose() throws {
+        var a: [Int32] = [-1, -1], b: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&a), 0)
+        XCTAssertEqual(Darwin.pipe(&b), 0)
+        opened += [a[0], b[1]]
+        var pid: pid_t = 0
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        defer { posix_spawnattr_destroy(&attr) }
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("30"), nil]
+        defer { argv.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid, "/bin/sleep", nil, &attr, argv, [nil]), 0)
+        var reaped = false
+        defer { if !reaped { kill(pid, SIGKILL); var st: Int32 = 0; waitpid(pid, &st, 0) } }
+        let p = SettingsPipe(pid: pid, toChild: a[1], fromChild: b[0], stallLimit: 0.3)
+        p.onHello = { _, build in build == "test" }
+        let shaken = expectation(description: "handshake")
+        p.onHandshake = { shaken.fulfill() }
+        p.start()
+        write(Ends(pipe: p, childIn: a[0], childOut: b[1]), .hello(protocolVersion: SettingsWire.protocolVersion, build: "test"))
+        await_(shaken)
+        let closed = expectation(description: "closed")
+        p.onClosed = { closed.fulfill() }
+        fill(p)
+        await_(closed)
+        var st: Int32 = 0
+        let deadline = Date().addingTimeInterval(3)
+        while waitpid(pid, &st, WNOHANG) == 0, Date() < deadline { usleep(10_000) }
+        reaped = true
+        XCTAssertEqual(st & 0x7f, SIGTERM, "the child did not end on SIGTERM")
+        // Both ends are closed in the dispatch sources' cancel handlers: let them run.
+        let spun = expectation(description: "cancel handlers")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { spun.fulfill() }
+        await_(spun)
+        XCTAssertEqual(fcntl(a[1], F_GETFD), -1, "the input method's write end is still open")
+        XCTAssertEqual(fcntl(b[0], F_GETFD), -1, "the input method's read end is still open")
+    }
+
+    /// A child that writes far more than one read takes: every command arrives, over several read events (the main thread goes back
+    /// to its run loop between them, security review F1).
+    func testAFloodIsReadInBoundedSteps() throws {
+        let e = try make(stall: 5)
+        var calls = 0, total = 0
+        let all = expectation(description: "all commands")
+        let count = 4000
+        e.pipe.onCommands = { cs in
+            calls += 1
+            total += cs.count
+            if total == count { all.fulfill() }
+        }
+        var line = SettingsCommand.checkNow.encoded()
+        line.append(0x0A)
+        let burst = Data((0..<count).flatMap { _ in line })
+        let fd = e.childOut
+        DispatchQueue.global().async {
+            _ = burst.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        }
+        await_(all, 10)
+        XCTAssertGreaterThan(calls, burst.count / SettingsPipe.readChunk - 1, "one event took more than one read's worth")
+        XCTAssertTrue(e.pipe.isOpen)
+    }
+
+    /// The diagnostics preview always fits the settings program's line cap (security review F5): the header and the newest
+    /// entries stay.
+    func testTheDiagnosticsPreviewFitsTheLineCap() {
+        let header = "shanjie 1.3.0 macOS 26.0.0 exported 2026-12-17T00:00:00Z"
+        let entries = (0..<1000).map { "-\($0).000 deactivate " + String(repeating: "a", count: 255) + " notowner en" }
+        let text = ([header] + entries).joined(separator: "\n") + "\n"
+        let fitted = SettingsHost.fitted(text, id: 1 << 53)
+        XCTAssertLessThanOrEqual(SettingsEvent.diagPreview(id: 1 << 53, text: fitted).encoded().count + 1, SettingsWire.maxLineToSettings)
+        XCTAssertTrue(fitted.hasPrefix(header + "\n"))
+        XCTAssertTrue(fitted.hasSuffix(entries.last! + "\n"))
+        XCTAssertGreaterThan(fitted.utf8.count, SettingsWire.maxLineToSettings / 2, "far more was dropped than needed")
+        let small = ([header] + entries.prefix(3)).joined(separator: "\n") + "\n"
+        XCTAssertEqual(SettingsHost.fitted(small, id: 7), small)
+    }
+
     func testOneReadKeepsTheNewestValuePerSettingAndTheOrderOfTheRest() {
         let tints: [SettingsCommand] = (0..<20).map { .set(.glassTint(Double($0) / 20)) }
         let input: [SettingsCommand] = [.set(.bool(.english, true))] + tints + [.checkNow, .set(.bool(.english, false)),

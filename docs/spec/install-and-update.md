@@ -81,7 +81,7 @@
 - 版本比對用 `CFBundleVersion`，與 `CFBundleShortVersionString` 同值。
 - Sparkle 以 `exact: "2.10.0"` 釘在 `macos/Package.swift`（2.9.0 起才有簽章的 feed；2.9.2、2.9.5、2.9.6 修過安全問題），用官方預編的 framework（二進位由 Sparkle 自己的 `Package.swift` 內的 checksum 釘住）；`macos/Package.resolved` 進版控，`build-app.sh`、`build-installer.sh` 與 CI 都用 `--force-resolved-versions`。這是 `Package.swift` 唯一的外部相依，只有 `Shanjie` 與 `ShanjieUpdater` 兩個 target 連結它，`ShanjieKit` 與測試不連結。
 - `ShanjieUpdateBuild` 為 `release` 或 `test` 才啟動更新服務（§3.1）；本機用 `build-app.sh`、`install-ime.sh` 裝的 `local` 版永遠不讀正式 feed。
-- 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText`、`SettingsLauncher.requirementText`（正式版在 spawn 設定程式前核對它的 Developer ID 簽章，`docs/spec/macos-shell.md` §9.1）以字面值出現；改一處要同步改其餘。
+- 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText`、`SettingsLauncher.requirementText`（正式版在 spawn 設定程式前核對它的 Developer ID 簽章，`docs/spec/macos-shell.md` §9.1）、`ShanjieEnable` 的 `developerIDRequirement`（§7.3 的啟用程式）以字面值出現；改一處要同步改其餘。
 - **永久營運不變條件**：永久不得在 `Nanako0129` 帳號下重新建立名為 `shanjie` 的儲存庫，並避免更名 `Nanako0129` 帳號，否則已出貨 v0.4.7–v0.9.1 內建的舊 `SUFeedURL`（`raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml`）轉址會失效。
 
 ### 2.3 entitlements
@@ -181,7 +181,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 1. 檢查中就記下這次按下，不另開檢查：正在跑的那次檢查結果是有新版本，才進第 4 步；結果是已是最新、失敗，或檢查結束卻沒有帶回結果（`finished(nil)`），記下的這次按下就作廢，不開任何視窗。選單項與按鈕在檢查中是反灰的，所以這一條主要發生在點通知時（§3.8）；選單開著時剛好開始檢查，按選單項也會走到這裡。
 2. 先跑一次靜默探測。探測回 `started` 時記下「檢查完要裝」；回 `busy`（Sparkle 有 session）時直接進第 4 步；回 `unavailable` 時記日期並顯示「檢查失敗」。
 3. 檢查結果是有新版本才進第 4 步；已是最新或失敗只更新關於頁與選單的狀態，不出現任何 Sparkle 視窗。
-4. 先 `closeSettings()` 關掉設定視窗（送 `close` 給設定程式，不等它結束；`docs/spec/macos-shell.md` §9.4），再 `NSWorkspace.openApplication(at: Contents/Helpers/善解更新.app)`，`activates = true`，不帶參數；啟動失敗記一行靜態 log。善解更新已在執行時，再按只是把它叫到前面（LaunchServices）。
+4. 先 `closeSettings` 關掉設定視窗（送 `close` 給設定程式，以主佇列計時器等它結束、最多 1 秒，不阻塞；`docs/spec/macos-shell.md` §9.4），再 `NSWorkspace.openApplication(at: Contents/Helpers/善解更新.app)`，`activates = true`，不帶參數；啟動失敗記一行靜態 log。善解更新已在執行時，再按只是把它叫到前面（LaunchServices）。
 
 關閉設定視窗的原因：設定視窗是 `.floating`（為了讓 agent App 的視窗看得到），會蓋住一般 App 的視窗，也就蓋住善解更新的對話框；`.floating` 不改。關閉後關於頁沒有東西要顯示，所以沒有「已開啟善解更新」的狀態列。沙盒程序傳給 `NSWorkspace` 的參數與環境變數，系統一律忽略，所以啟動善解更新的人什麼都給不了。
 

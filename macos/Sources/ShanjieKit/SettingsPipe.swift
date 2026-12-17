@@ -9,7 +9,9 @@ import ShanjieSettingsKit
 /// gives up when no byte has gone out for `stallLimit` (whatever arrives meanwhile). Giving up closes both pipes and sends
 /// SIGTERM to the child while it is not reaped. `EPIPE` is the child gone (P1-2: `F_SETNOSIGPIPE` on the write end, never a
 /// process-wide `SIG_IGN`). Reading has a line cap; a line that is too long, does not decode, or comes before the child's `hello`
-/// and is not one, closes the connection (P1-3, P2-5). It logs nothing.
+/// and is not one, closes the connection (P1-3, P2-5). Reading is bounded too: one `read` of at most `readChunk` bytes per
+/// read-source event, then back to the run loop (the source fires again while bytes remain): a child that keeps the pipe full
+/// cannot hold the main thread. It logs nothing; `rejected` tells the owner the child sent something undecodable.
 @MainActor
 public final class SettingsPipe {
     /// PIPE_STALL_LIMIT (§1.2): provisional 2 s, ten times or more a snapshot's read in the settings program (step 0 measured a pipe
@@ -17,6 +19,8 @@ public final class SettingsPipe {
     public static let stallLimit: TimeInterval = 2
     /// Non-snapshot events in order; more than this is a stuck reader too.
     public static let maxQueued = 64
+    /// One `read` per read-source event (the window sends a few dozen bytes per control).
+    public static let readChunk = 16 * 1024
 
     public let pid: pid_t
     private var toChild: Int32
@@ -36,6 +40,8 @@ public final class SettingsPipe {
     /// Set by the owner once `waitpid` returned the pid: no signal goes to a pid that may have been reused.
     public var reaped = false
     public private(set) var isOpen = true
+    /// The connection closed because the child sent an over-long line or a value that does not decode.
+    public private(set) var rejected = false
 
     /// The child's `hello`: true accepts it (then events flow), false closes the connection.
     public var onHello: ((Int, String) -> Bool)?
@@ -81,18 +87,28 @@ public final class SettingsPipe {
         flush()
     }
 
-    /// Gives up on the child: both pipes closed, SIGTERM to it unless reaped. Idempotent.
+    /// Gives up on the child: both pipes closed, SIGTERM to it unless reaped. Idempotent. A descriptor watched by a dispatch
+    /// source is closed in that source's cancel handler (libdispatch's rule), so a respawn reusing the number gets no stale event.
     public func close() {
         guard isOpen else { return }
         isOpen = false
-        readSource?.cancel()
-        writeSource?.cancel()
+        let (rfd, wfd) = (fromChild, toChild)
+        if let r = readSource {
+            r.setCancelHandler { Darwin.close(rfd) }
+            r.cancel()
+        } else {
+            Darwin.close(rfd)
+        }
+        if let w = writeSource {
+            w.setCancelHandler { Darwin.close(wfd) }
+            w.cancel()
+        } else {
+            Darwin.close(wfd)
+        }
         stallTimer?.cancel()
         readSource = nil
         writeSource = nil
         stallTimer = nil
-        Darwin.close(toChild)
-        Darwin.close(fromChild)
         toChild = -1
         fromChild = -1
         pendingSnapshot = nil
@@ -177,27 +193,30 @@ public final class SettingsPipe {
 
     private func readAvailable() {
         guard isOpen else { return }
-        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        var buf = [UInt8](repeating: 0, count: Self.readChunk)
+        var n: Int
+        repeat { n = read(fromChild, &buf, buf.count) } while n < 0 && errno == EINTR
+        if n < 0, errno == EAGAIN { return }
+        if n <= 0 { return close() }  // EOF: the child closed its end or ended
+        guard let lines = try? splitter.feed(Data(buf[0..<n])) else { return reject() }
         var commands: [SettingsCommand] = []
-        while isOpen {
-            let n = read(fromChild, &buf, buf.count)
-            if n < 0, errno == EINTR { continue }
-            if n < 0, errno == EAGAIN { break }
-            if n <= 0 { return close() }  // EOF: the child closed its end or ended
-            guard let lines = try? splitter.feed(Data(buf[0..<n])) else { return close() }
-            for line in lines {
-                guard let c = try? SettingsCommand.decode(line) else { return close() }
-                if !handshakeDone {
-                    guard case .hello(let v, let b) = c, onHello?(v, b) == true else { return close() }
-                    handshakeDone = true
-                    onHandshake?()
-                    continue
-                }
-                if case .hello = c { return close() }
-                commands.append(c)
+        for line in lines {
+            guard let c = try? SettingsCommand.decode(line) else { return reject() }
+            if !handshakeDone {
+                guard case .hello(let v, let b) = c, onHello?(v, b) == true else { return close() }
+                handshakeDone = true
+                onHandshake?()
+                continue
             }
+            if case .hello = c { return close() }
+            commands.append(c)
         }
-        if !commands.isEmpty { onCommands?(Self.coalesced(commands)) }
+        if !commands.isEmpty, isOpen { onCommands?(Self.coalesced(commands)) }
+    }
+
+    private func reject() {
+        rejected = true
+        close()
     }
 
     /// §1.2: within one read, the same setting keeps only its newest value (a tint drag sends dozens); other commands keep their order.
