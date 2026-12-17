@@ -72,6 +72,9 @@ struct SettingsData {
     uint8_t shuangpin_scheme = 0;
     bool shuangpin_custom_installed = false;
     std::optional<std::string> shuangpin_custom_name;
+
+    // MEM-MODE-SWITCH-1: registry `AssetMode` 1 (speed first); 0 memory first is the default.
+    bool asset_mode_speed = false;
 };
 
 struct UpdateState {
@@ -231,6 +234,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("diag_log")) dst.diag_log = p->AsBool(true);
         if (auto* p = s->Get("shuangpin_scheme")) dst.shuangpin_scheme = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("shuangpin_custom_installed")) dst.shuangpin_custom_installed = p->AsBool(false);
+        if (auto* p = s->Get("asset_mode")) dst.asset_mode_speed = p->AsUInt32(0) == 1;
         if (auto* p = s->Get("shuangpin_custom_name"); p && p->IsString() && dst.shuangpin_custom_installed) {
             dst.shuangpin_custom_name = p->AsString();
         }

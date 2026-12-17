@@ -153,6 +153,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_TONE3_SANDHI, 1),
     (ws::VAL_CANDIDATE_VERTICAL, 1),
     (ws::VAL_DIAG_LOG, 1),
+    (ws::VAL_ASSET_MODE, ws::ASSET_MODE_MAX as u32),
 ];
 
 /// Whether `name=value` is a setting the writer may write: a known name and a value in its range.

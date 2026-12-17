@@ -411,6 +411,10 @@ pub fn run(launch: Launch) -> ! {
     let t1 = timing::now_us();
     let e = engine::warmed_with_settings_with_payload(&dir, &initial.settings, e, &shuangpin).unwrap_or_else(|| exit(EXIT_LOAD));
     drop(shuangpin);
+    // MEM-MODE-SWITCH-1: the load mode the start-up engine took, for measurements (`asset_mode_sink`).
+    engine::set_asset_mode_sink(asset_mode_sink);
+    // SAFETY: `e` is live and used by this thread only, not installed yet.
+    unsafe { engine::report_asset_mode(e, &initial.settings, "startup") };
     // Acquire the process's sole `ShanjieShared` before installing `e` (held exclusively by the watcher thread).
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
@@ -985,5 +989,21 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(_, ClientMsg::Reset { .. }) => engine::drop_connection(conn),
             _ => return,
         }
+    }
+}
+
+/// MEM-MODE-SWITCH-1 (docs/spec/windows-tip.md §5.8): appends one `ASSET-MODE` line to
+/// `%LOCALAPPDATA%\<IDS.timing_dir>\timing\asset-mode-<pid>.txt`, only when that folder exists (a measurement driver makes it, as for the
+/// timing files; the host never creates it, so a user's machine gets no file). ASCII and numbers only (R2); any failure is skipped.
+fn asset_mode_sink(line: &str) {
+    use std::io::Write;
+    let Some(base) = crate::learn_lock::local_app_data() else { return };
+    let dir = base.join(shanjie_win_proto::ids::IDS.timing_dir).join("timing");
+    if !dir.is_dir() {
+        return;
+    }
+    let path = dir.join(format!("asset-mode-{}.txt", std::process::id()));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
     }
 }

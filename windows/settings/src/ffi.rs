@@ -146,6 +146,8 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_u8("shuangpin_scheme", s.shuangpin_scheme);
     o.kv_bool("shuangpin_custom_installed", shuangpin_custom.is_some());
     o.kv_opt_str("shuangpin_custom_name", shuangpin_custom.flatten());
+    // MEM-MODE-SWITCH-1: 0 memory first / 1 speed first.
+    o.kv_u8("asset_mode", s.asset_mode);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -854,7 +856,7 @@ mod tests {
         VAL_ENGLISH, VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME,
         VAL_LAYOUT, VAL_PACK_ACG, VAL_PACK_ACGMEME, VAL_PACK_ASTRO, VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_LEGAL, VAL_PACK_MEDICAL, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PREDICTION, VAL_PROFILE_MODE,
         VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_ENTER_COMMIT_ONLY, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_SHUANGPIN_CUSTOM_GEN, VAL_SHUANGPIN_CUSTOM_NAME, VAL_SHUANGPIN_SCHEME, VAL_SIMPLIFIED_OUTPUT,
-        VAL_SPACE_BEHAVIOR, VAL_TONE3_SANDHI,
+        VAL_SPACE_BEHAVIOR, VAL_TONE3_SANDHI, VAL_ASSET_MODE,
     };
 
     #[test]
@@ -957,8 +959,8 @@ mod tests {
     }
 
     #[test]
-    fn dword_allowlist_accepts_all_40_settings_keys_and_rejects_unknown_or_update_keys() {
-        let all_40 = [
+    fn dword_allowlist_accepts_all_41_settings_keys_and_rejects_unknown_or_update_keys() {
+        let all_41 = [
             VAL_KEY_SCHEME,
             VAL_LAYOUT,
             VAL_PUNCT_LAYOUT,
@@ -999,9 +1001,10 @@ mod tests {
             VAL_CANDIDATE_SIZE,
             VAL_DIAG_LOG,
             VAL_SHUANGPIN_SCHEME,
+            VAL_ASSET_MODE,
         ];
-        assert_eq!(all_40.len(), 40);
-        for key in all_40 {
+        assert_eq!(all_41.len(), 41);
+        for key in all_41 {
             assert!(helpers::validate_settings_dword(key, 1).is_some(), "{key} must be allowlisted");
         }
         assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 0), Some(0));
