@@ -16,11 +16,8 @@ pub const LAMBDA: f64 = 2.0;
 pub const CAP: f64 = 4.0;
 /// The score `data/lexicon/mcbpmf-data.txt` gives a single character's secondary reading it has no count for (the reading-decode research's `LEX_FLOOR`).
 /// A pair at this score (or at the lexicon's `no_count` mode score below `LEX_FLOOR` when the character has a counted reading) is estimated from the
-/// multi-character words instead (`ReadingDecode::new`), capped at `-FLOOR_MC_CAP`.
+/// multi-character words instead (`ReadingDecode::new`); the value is not capped there (only the term's `CAP` clips it).
 pub const LEX_FLOOR: f64 = -6.8;
-/// Maximum deduction `build_floor_mc` assigns to an uncounted secondary reading (`LEX_FLOOR` or `no_count`): multi-character mass alone should not
-/// penalise an uncounted secondary reading as harshly as an attested rare reading (`CAP`).
-pub const FLOOR_MC_CAP: f64 = 1.5;
 /// The tone-sandhi readings that cost nothing (the research's `SANDHI`): 一 read ㄧˊ or ㄧˋ and 不 read ㄅㄨˊ are the standard readings before the
 /// right tones (docs/spec/decoder.md §8.1), not rare ones. Whatever the next syllable: the rule that picks the sandhi tone is not checked.
 pub const SANDHI: [(&str, &str); 3] = [("ㄧˊ", "一"), ("ㄧˋ", "一"), ("ㄅㄨˊ", "不")];
@@ -64,7 +61,7 @@ fn is_floor_pair(score: f64, best: f64, no_count: Option<f64>) -> bool {
 /// The mc table of a lexicon (the research's `floor_mc` over `mc_logp`), for the uncounted single-character floor pairs (`is_floor_pair`), plus
 /// the lexicon's `no_count` mode score: M(r, w) = 10^s(r, w) + the mass 10^s of every multi-character word of `base` (the text of
 /// `mcbpmf-data.txt` alone, the same rows `Lexicon::parse_with` reads), once per position whose character is w and whose syllable is r;
-/// the value is `log10 M(r, w)` minus the largest over w's readings in `lex`, capped at `-FLOOR_MC_CAP`. A (reading, word) that repeats in `base`
+/// the value is `log10 M(r, w)` minus the largest over w's readings in `lex` (not capped). A (reading, word) that repeats in `base`
 /// counts once, at its largest score; the masses add up in the order the pairs first occur in the file, which is the order the research sums in.
 /// Keyed by (syllable id, character).
 fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<(HashMap<(u32, char), f64>, Option<f64>)> {
@@ -111,7 +108,7 @@ fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<(HashMap
         let best = m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (&(syl, s), m) in readings.iter().zip(&m) {
             if is_floor_pair(s, best_lex, no_count) {
-                out.insert((syl, *c), (m - best).max(-FLOOR_MC_CAP));
+                out.insert((syl, *c), m - best);
             }
         }
     }
@@ -397,7 +394,7 @@ impl ReadingDecode {
     }
 
     /// log10 P(reading | word) of the single-character word `word` read `syl`, relative to the word's best reading (<= 0): the lexicon's score
-    /// minus the word's best score (the research's `lex_logp`), the capped mc value for an uncounted floor pair (`LEX_FLOOR` or secondary `no_count`),
+    /// minus the word's best score (the research's `lex_logp`), the mc value for an uncounted floor pair (`LEX_FLOOR` or secondary `no_count`),
     /// the mass value for a pair `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 for a `SANDHI` or exempt pair; last, on a
     /// syllable `with_syllable_norm` recorded a k for, `min(0, t - k)`. `None` when the
     /// lexicon has no such pair. The scores are the raw lexicon's (largest over duplicate rows), before capping, demotion and learning.
@@ -552,23 +549,24 @@ mod tests {
 
     /// The mc value of a floor pair: 長 has a count reading a (-1.0) and two floor readings, b and c. The base word 長長 reads b then a (its repeated
     /// row counts once, at the larger score -2.0), so M(b) = 10^-6.8 + 10^-2.0, M(a) = 10^-1.0 + 10^-2.0, M(c) = 10^-6.8, and each reading's value is
-    /// `max(log10 M - max log10 M, -FLOOR_MC_CAP)`. A floor character whose only reading is the floor one is its own best (0).
+    /// `log10 M - max log10 M`, not capped (only the term's `CAP` clips it). A floor character whose only reading is the floor one is its own best (0).
     #[test]
     fn floor_pairs_take_the_mc_value() {
         let base = "a 長 -1.0\nb 長 -6.8\nc 長 -6.8\nb-a 長長 -3.0\nb-a 長長 -2.0\nd 短 -6.8\nd-a 短短 -2.0\n_x _y 0\n# c\n";
         let (lex, rd) = mk(base);
         let best = (10f64.powf(-1.0) + 10f64.powf(-2.0)).log10();
-        let want = ((10f64.powf(-6.8) + 10f64.powf(-2.0)).log10() - best).max(-FLOOR_MC_CAP);
+        let want = (10f64.powf(-6.8) + 10f64.powf(-2.0)).log10() - best;
         close(rd.logp(&lex, "b", "長").unwrap(), want);
         close(rd.term(&lex, "b", "長"), LAMBDA * want.max(-CAP));
         close(rd.logp(&lex, "a", "長").unwrap(), 0.0);
-        // c is a floor reading no multi-character word reads: capped at -FLOOR_MC_CAP
-        close(rd.logp(&lex, "c", "長").unwrap(), -FLOOR_MC_CAP);
+        // c is a floor reading no multi-character word reads: its own mass against the best
+        close(rd.logp(&lex, "c", "長").unwrap(), (10f64.powf(-6.8)).log10() - best);
+        close(rd.term(&lex, "c", "長"), -LAMBDA * CAP);
         // 短's only reading is the floor one: its best reading is itself
         close(rd.logp(&lex, "d", "短").unwrap(), 0.0);
-        // with no multi-character word at all, a floor pair stops at -FLOOR_MC_CAP
+        // with no multi-character word at all the pair costs its lexicon difference
         let (lex, rd) = mk("a 長 -1.0\nb 長 -6.8\n");
-        close(rd.logp(&lex, "b", "長").unwrap(), -FLOOR_MC_CAP);
+        close(rd.logp(&lex, "b", "長").unwrap(), (10f64.powf(-6.8)).log10() - (10f64.powf(-1.0)).log10());
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
@@ -586,14 +584,14 @@ mod tests {
         close(rd.term(&lex, "ㄅㄨˊ", "不"), 0.0);
     }
 
-    /// An uncounted secondary reading at `no_count` (< `LEX_FLOOR`) uses capped `floor_mc`, while a character whose every
+    /// An uncounted secondary reading at `no_count` (< `LEX_FLOOR`) uses `floor_mc`, while a character whose every
     /// reading sits at `no_count` stays tied at 0 so `with_mass` settles it as before, and a rare counted character with
     /// `no_count < best < LEX_FLOOR` never gets inverted below its uncounted secondary reading.
     #[test]
-    fn no_count_secondary_uses_capped_floor_mc_while_uncounted_char_keeps_mass() {
+    fn no_count_secondary_uses_floor_mc_while_uncounted_char_keeps_mass() {
         // no_count = -7.9 (shared by 6 pairs, below LEX_FLOOR = -6.8).
         // 哇 has counted primary ㄨㄚ (-2.0), uncounted secondary ㄨㄚ˙ (-7.9, multi-char mass 10^-2.5), and uncounted ㄨㄛ (-7.9, no multi-char word).
-        // 莎 has ALL readings at -7.9 (different bodies ㄕㄚ / ㄙㄨㄛ): stays tied at 0 before with_mass, then settled by with_mass (not capped at FLOOR_MC_CAP).
+        // 莎 has ALL readings at -7.9 (different bodies ㄕㄚ / ㄙㄨㄛ): stays tied at 0 before with_mass, then settled by with_mass.
         // 丁 has rare counted primary d (-7.3, between no_count and LEX_FLOOR) and uncounted secondary e (-7.9, no multi-char word): e stays at -0.6 < 0.0.
         let base = "ㄨㄚ 哇 -2.0\nㄨㄚ˙ 哇 -7.9\nㄨㄛ 哇 -7.9\n\
             ㄕㄚ 莎 -7.9\nㄙㄨㄛ 莎 -7.9\n\
@@ -604,22 +602,23 @@ mod tests {
         let lex = Lexicon::parse(base).unwrap();
         let before_mass = ReadingDecode::new(&lex, base);
         let best_wa = (10f64.powf(-2.0) + 10f64.powf(-2.0)).log10();
-        let want_wa_dot = ((10f64.powf(-7.9) + 10f64.powf(-2.5)).log10() - best_wa).max(-FLOOR_MC_CAP);
+        let want_wa_dot = (10f64.powf(-7.9) + 10f64.powf(-2.5)).log10() - best_wa;
+        let want_wa_o = -7.9 - best_wa;
         close(before_mass.logp(&lex, "ㄨㄚ", "哇").unwrap(), 0.0);
         close(before_mass.logp(&lex, "ㄨㄚ˙", "哇").unwrap(), want_wa_dot);
-        assert!(want_wa_dot > -FLOOR_MC_CAP && want_wa_dot < 0.0, "uncapped multi-char mc: {want_wa_dot}");
-        close(before_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), -FLOOR_MC_CAP);
+        assert!(want_wa_o < want_wa_dot && want_wa_dot < 0.0, "multi-char mass lifts ㄨㄚ˙ above ㄨㄛ: {want_wa_dot} vs {want_wa_o}");
+        close(before_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), want_wa_o);
         // 丁's rare counted primary (-7.3) stays strictly ahead of uncounted secondary (-7.9).
         close(before_mass.logp(&lex, "d", "丁").unwrap(), 0.0);
         close(before_mass.logp(&lex, "e", "丁").unwrap(), -0.6);
         // 莎 is completely uncounted: both readings stay 0.0 before with_mass.
         close(before_mass.logp(&lex, "ㄕㄚ", "莎").unwrap(), 0.0);
         close(before_mass.logp(&lex, "ㄙㄨㄛ", "莎").unwrap(), 0.0);
-        // After with_mass, 莎 ㄙㄨㄛ gets mass_ratio(1e-5, 1e-2) ≈ -3.0 (not capped by FLOOR_MC_CAP).
+        // After with_mass, 莎 ㄙㄨㄛ gets mass_ratio(1e-5, 1e-2) ≈ -3.0.
         let after_mass = before_mass.with_mass(&lex, base);
         close(after_mass.logp(&lex, "ㄙㄨㄛ", "莎").unwrap(), mass_ratio(1e-5, 1e-2));
         close(after_mass.logp(&lex, "ㄨㄚ˙", "哇").unwrap(), want_wa_dot);
-        close(after_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), -FLOOR_MC_CAP);
+        close(after_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), want_wa_o);
         close(after_mass.logp(&lex, "e", "丁").unwrap(), -0.6);
     }
 
