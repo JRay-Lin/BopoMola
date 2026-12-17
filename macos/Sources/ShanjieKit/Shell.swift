@@ -807,6 +807,8 @@ public final class Shell {
     private(set) var speedFirstOn: Bool
     /// `speedFirstOn` as the C ABI's mode value.
     var assetModeCode: UInt32 { speedFirstOn ? 1 : 0 }
+    /// Whether the first engine's ASSET-MODE line (site=startup) has been written; later ones say site=rebuild.
+    private var assetModeReported = false
     private enum SimplifiedConverterState {
         case unloaded
         case loaded(SimplifiedConverter)
@@ -2474,6 +2476,20 @@ public final class Shell {
         // The Double Pinyin scheme (docs/spec/keys-and-composition.md §2.3): only a layout 2 engine gets it, and only the custom scheme reads the
         // disk, so a pack swap of a built-in scheme or of another layout does no file I/O here.
         if mode == .flypy { applyStoredShuangpin(to: e) }
+        // MEM-MODE-SWITCH-1: the ASSET-MODE line, as on Windows and Linux, so a measurement can check the mode the engine was built
+        // with. R2 (§6) allows static strings only, so each of the eight lines is its own literal; the engine's mode is read here, on the
+        // main thread that owns it now.
+        switch (e.assetMode == 1, speedFirstOn, assetModeReported) {
+        case (false, false, false): Log.shell.notice("ASSET-MODE engine=0 setting=0 site=startup")
+        case (false, true, false): Log.shell.notice("ASSET-MODE engine=0 setting=1 site=startup")
+        case (true, false, false): Log.shell.notice("ASSET-MODE engine=1 setting=0 site=startup")
+        case (true, true, false): Log.shell.notice("ASSET-MODE engine=1 setting=1 site=startup")
+        case (false, false, true): Log.shell.notice("ASSET-MODE engine=0 setting=0 site=rebuild")
+        case (false, true, true): Log.shell.notice("ASSET-MODE engine=0 setting=1 site=rebuild")
+        case (true, false, true): Log.shell.notice("ASSET-MODE engine=1 setting=0 site=rebuild")
+        case (true, true, true): Log.shell.notice("ASSET-MODE engine=1 setting=1 site=rebuild")
+        }
+        assetModeReported = true
         engine = e
     }
 
