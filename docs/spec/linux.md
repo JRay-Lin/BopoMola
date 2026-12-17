@@ -318,7 +318,7 @@
 
 ### 10.2 分頁
 
-頁面與群組照 macOS 的設定視窗（`macos/Sources/Shanjie/SettingsWindow.swift`），選項文字沿用 macOS 的字串；macOS 寫在主畫面下的說明在這裡放在該列的 ⓘ（點開的說明框），Linux 才有的說明也放在 ⓘ。改了就寫檔，沒有「套用」鈕。
+頁面與群組照 macOS 的設定視窗（`macos/Sources/ShanjieSettings/SettingsViews.swift`），選項文字沿用 macOS 的字串；macOS 寫在主畫面下的說明在這裡放在該列的 ⓘ（點開的說明框），Linux 才有的說明也放在 ⓘ。改了就寫檔，沒有「套用」鈕。
 
 | 頁 | 群組與選項（設定值） |
 |---|---|

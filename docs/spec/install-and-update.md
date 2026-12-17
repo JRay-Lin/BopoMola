@@ -13,6 +13,7 @@
 | 安裝程式 | `安裝善解輸入法.app`（英文名 BopoMola Installer），內附輸入法的 zip | Release 資產 `bopomola-<版本>-macos-installer.zip` |
 | `scripts/install-ime.sh` | 命令列安裝，只裝帳號層 | 安裝程式內也附一份 |
 | `shanjie install` | 輸入法執行檔的子命令，註冊並啟用輸入法 | `Contents/MacOS/shanjie` |
+| 設定程式 | `善解設定.app`：設定視窗所在的程序，輸入法 spawn 它、以兩條 pipe 往來；繼承輸入法的沙盒（`docs/spec/macos-shell.md` §9.1、§9.4） | `<輸入法>.app/Contents/Helpers/善解設定.app` |
 | 啟用小指令 | 輸入法 bundle 裡不在沙盒、沒有視窗的命令列程式，登記並啟用包著自己的那份輸入法，讓系統問使用者要不要允許（§6.3） | `<輸入法>.app/Contents/Helpers/善解輸入法` |
 | Homebrew cask | 帳號層安裝 | 共用的 tap |
 | `appcast.xml` | 更新清單，EdDSA 簽章，放在 main | `SUFeedURL` 指向的位置 |
@@ -28,6 +29,7 @@
 | 輸入模式 ID | `<ID>.zhuyin` | 同 |
 | 連線名稱 | `<ID>_Connection` | 同 |
 | 善解更新的 ID | `<ID>.updater` | 同 |
+| 設定程式的 ID | `<ID>.settings` | 同 |
 | 偏好設定網域、container | 依 ID | 依 ID |
 | 移轉清單 | 有（§2.1） | 沒有 |
 | 可裝進 `/Library` | 是（安裝程式「這台 Mac」） | 否，只裝 `~/Library` |
@@ -41,6 +43,7 @@
 - 所以：持有 EdDSA 私鑰、再加上 main 的 `appcast.xml` 的寫入權，就能在所有使用者看得到按鍵的程序裡執行程式。Developer ID 憑證單獨推不了更新。
 - 降低的方法：feed 也要簽章（`SURequireSignedFeed`）；只有使用者按下才安裝（`SUAllowsAutomaticUpdates` false）；善解更新只接受 `application` 類型（§4.5）；私鑰只在 sign 工作的三個步驟出現，簽 feed 只在最後一步、只經 stdin 交給 Sparkle 自己的工具（§7.3）；降版由 Sparkle 以實際 bundle 的 `CFBundleVersion` 擋下。
 - 裝在 `/Library` 時，持有私鑰與 feed 寫入權的人另外能讓 Sparkle 的 `Autoupdate` 以 root 換檔（系統 domain）；換完的輸入法仍以使用者身分執行。善解更新不接受套件安裝類型，所以走不到「以 root 跑 `installer`」。
+- 設定程式（`善解設定.app`）以 `com.apple.security.inherit` 在輸入法的沙盒裡執行，權限不比輸入法少；它照輸入法的規矩：照 `docs/spec/macos-shell.md` §6.1 的日誌規則（它整個程序不記任何東西）、不用網路 API（外部連結交給 `NSWorkspace` 開編譯期常數）、不碰容器裡的檔、不寫 UserDefaults（它的值全部來自輸入法的快照）。下一條的「縱深防禦」同樣涵蓋它。
 - 沙盒是縱深防禦，不是硬邊界：輸入法有 `network.client`，沙盒擋不住把輸入內容送出去；本規格也不把沙盒當成擋住「已在輸入法程序內執行的程式」的保證。對外說法是「輸入法在 App 沙盒裡執行；更新由另一個不在沙盒裡、只會更新已安裝那一份善解的小程式完成」，不寫「輸入內容無法外流」。
 - Sparkle 的版本是發版關卡：系統 domain 讓 Sparkle 以 root 執行，它的安全公告直接相關；`Package.resolved` 釘住版本，有新的安全公告就先升再發。
 
@@ -78,7 +81,7 @@
 - 版本比對用 `CFBundleVersion`，與 `CFBundleShortVersionString` 同值。
 - Sparkle 以 `exact: "2.10.0"` 釘在 `macos/Package.swift`（2.9.0 起才有簽章的 feed；2.9.2、2.9.5、2.9.6 修過安全問題），用官方預編的 framework（二進位由 Sparkle 自己的 `Package.swift` 內的 checksum 釘住）；`macos/Package.resolved` 進版控，`build-app.sh`、`build-installer.sh` 與 CI 都用 `--force-resolved-versions`。這是 `Package.swift` 唯一的外部相依，只有 `Shanjie` 與 `ShanjieUpdater` 兩個 target 連結它，`ShanjieKit` 與測試不連結。
 - `ShanjieUpdateBuild` 為 `release` 或 `test` 才啟動更新服務（§3.1）；本機用 `build-app.sh`、`install-ime.sh` 裝的 `local` 版永遠不讀正式 feed。
-- 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText` 以字面值出現；改一處要同步改其餘。
+- 信任根常數（`SUFeedURL`、`SUPublicEDKey`、團隊 ID）只在上面三處與 `RootStage.requirement`、`Helper.requirementText`、`SettingsLauncher.requirementText`（正式版在 spawn 設定程式前核對它的 Developer ID 簽章，`docs/spec/macos-shell.md` §9.1）以字面值出現；改一處要同步改其餘。
 - **永久營運不變條件**：永久不得在 `Nanako0129` 帳號下重新建立名為 `shanjie` 的儲存庫，並避免更名 `Nanako0129` 帳號，否則已出貨 v0.4.7–v0.9.1 內建的舊 `SUFeedURL`（`raw.githubusercontent.com/Nanako0129/shanjie/main/appcast.xml`）轉址會失效。
 
 ### 2.3 entitlements
@@ -90,19 +93,21 @@
 - `com.apple.security.files.user-selected.read-only` = true（只讀：設定視窗「匯入自訂方案…」的開啟面板選到的那一個檔，`docs/spec/macos-shell.md` §9.3；不給寫入、不存 security-scoped bookmark，選檔的授權在程序結束時就失效）；
 - `com.apple.security.temporary-exception.mach-register.global-name` = `[<ID>_Connection]`，必須逐字等於 Info.plist 的 `InputMethodConnectionName`，所以由 `BUNDLE_ID` 產生，不寫死。
 
+設定程式 `Contents/Helpers/善解設定.app` 剛好兩個鍵，同樣整份比對：`com.apple.security.app-sandbox` = true、`com.apple.security.inherit` = true（繼承輸入法的沙盒，所以它的權限就是輸入法的權限）；沒有 `get-task-allow`。
+
 Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlements。設計取捨：不用 `Downloader.xpc` 而給 `network.client`，因為兩者都擋不住被攻破的輸入法往外送資料，而 Downloader 在沙盒外、快取路徑由呼叫者給的 bundle ID 組成，反而多一條在 container 外寫入與刪除的路。
 
-`scripts/check-entitlements.sh <app>`：用 `codesign -d --entitlements - --xml` 取出，經 `plutil` 正規化後與預期的四個鍵整份比對；連線名稱另與 `InputMethodConnectionName` 比。`release.yml` 的 `verify()` 有同一套比對的字面副本（sign 工作不跑 repo 的程式）。
+`scripts/check-entitlements.sh <app>`：用 `codesign -d --entitlements - --xml` 取出，經 `plutil` 正規化後與預期的四個鍵整份比對；連線名稱另與 `InputMethodConnectionName` 比；設定程式的兩個鍵也整份比對。`release.yml` 的 `verify()` 有同一套比對的字面副本（sign 工作不跑 repo 的程式）。
 
 ### 2.4 內容版面與權限
 
 整個 bundle 的規則（`check-app.sh` check 3 與 `release.yml` 的 `verify_sparkle` 同一套斷言，ad-hoc 版不查 Team 與 hardened runtime）：
 
 - 沒有任何 `.xpc`（系統照路徑記住 framework 的 XPC 組合，沒有 XPC 服務就沒有這個問題；`Contents/Frameworks/Updater` 這個資料夾名稱只是沿用）。
-- `Contents/Helpers` 裡剛好兩項：`善解更新.app` 與 `善解輸入法`（§6.3）。正式版和開發版都帶同名的 `善解輸入法`，它是一支模式為 0755 的 Mach-O 執行檔，簽章 identifier 是 `<ID>.enable`（§6.3）。本機組建在輸入法本體之前對它做 ad-hoc 簽章。
+- `Contents/Helpers` 裡剛好三項：`善解更新.app`、`善解輸入法`（§6.3）與 `善解設定.app`（`docs/spec/macos-shell.md` §9.1）。設定程式的 Info.plist：bundle ID `<ID>.settings`、`LSUIElement` 為 true、`ShanjieBuildID` 與輸入法的相同；簽章 identifier `<ID>.settings`；它的執行檔不連 Sparkle、不帶核心的符號；輸入法本體的執行檔不連 SwiftUI。正式版和開發版都帶同名的 `善解輸入法`，它是一支模式為 0755 的 Mach-O 執行檔，簽章 identifier 是 `<ID>.enable`（§6.3）。本機組建在輸入法本體之前對它做 ad-hoc 簽章。
 - 輸入法的 `Contents/Frameworks/Updater/Sparkle.framework`：刪掉 `XPCServices`、`Autoupdate`、`Updater.app`（輸入法只做探測，用不到；少兩個能在沙盒外被送出的程式）。
 - 善解更新自己的 `Contents/Frameworks/Sparkle.framework`：只刪 `XPCServices`，`Versions/B/Autoupdate` 與 `Versions/B/Updater.app` 都在。
-- 兩份 framework、善解更新、善解更新的 `Autoupdate` 與 `Updater.app`、啟用小指令 `善解輸入法` 都沒有 entitlements；輸入法本體帶 §2.3 的四個。對函式庫給 entitlements，`codesign` 不會寫進簽章，所以 framework 的「無 entitlements」斷言以 `Autoupdate` 代表做突變。
+- 兩份 framework、善解更新、善解更新的 `Autoupdate` 與 `Updater.app`、啟用小指令 `善解輸入法` 都沒有 entitlements；輸入法本體帶 §2.3 的四個，設定程式帶 §2.3 的兩個。對函式庫給 entitlements，`codesign` 不會寫進簽章，所以 framework 的「無 entitlements」斷言以 `Autoupdate` 代表做突變。
 - 善解更新的 Info.plist：沒有 `SUFeedURL`、`SUPublicEDKey`、任何 `SUEnable*` 鍵、`LSUIElement`；`CFBundleLocalizations` 含 `zh-Hant`，`CFBundleAllowMixedLocalizations` 為 true（沒有這兩個，Sparkle 的對話框照開發語言顯示英文）。
 - 權限（root 擁有的 `/Library` 副本必須所有人讀得到、載得起來，又沒有任何人能改）：每個非符號連結的檔案 `o+r`；目錄與有 `u+x` 的檔案 `o+x`；沒有群組或其他人可寫（符號連結除外，macOS 不看連結自己的模式）；沒有 setuid／setgid。`build-app.sh` 在簽章前 `chmod -R a+rX,go-w`；release 的 sign 步驟解開建置產物用 `tar -xpf`（`umask 077` 下 `tar -xf` 會把 bundle 變成 0700／0600），公證蓋章之後、打包 zip 之前再 `chmod -R a+rX,go-w`（`stapler` 與 `codesign` 在 `umask 077` 下會把檔案寫成 0600）。
 - Sparkle 的 MIT 授權與它附帶的第三方授權放在 `Resources/LICENSES/Sparkle-MIT.txt`，`check-app.sh` 斷言與 repo 的 `LICENSES/Sparkle-MIT.txt` 相同且含 `EXTERNAL LICENSES`。
@@ -110,7 +115,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 
 ### 2.5 簽章（本機 ad-hoc）
 
-由內而外，不用 `--deep`：善解更新那份的 `Autoupdate` → `Updater.app` → framework → 善解更新 → 輸入法那份 framework → 輸入法（只有它帶 `--entitlements`）。ad-hoc 不加 hardened runtime：加了之後 library validation 拒絕載入 ad-hoc 的 `Sparkle.framework`（dyld 報 Team ID 不同；`--selftest` 量到）。沙盒不需要 runtime；出貨版的 runtime 來自 Developer ID 簽章（§7.2）。刪掉 framework 內的部分會破壞各自的封印，所以組建後一定重簽。
+由內而外，不用 `--deep`：善解更新那份的 `Autoupdate` → `Updater.app` → framework → 善解更新 → 輸入法那份 framework → 啟用小指令 → 設定程式（帶它自己的兩個 entitlements）→ 輸入法（帶四個）。ad-hoc 不加 hardened runtime：加了之後 library validation 拒絕載入 ad-hoc 的 `Sparkle.framework`（dyld 報 Team ID 不同；`--selftest` 量到）。沙盒不需要 runtime；出貨版的 runtime 來自 Developer ID 簽章（§7.2）。刪掉 framework 內的部分會破壞各自的封印，所以組建後一定重簽。
 
 ### 2.6 本機組建的限制與 make 目標
 
@@ -158,7 +163,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 - 「更新」區：
   - 「自動檢查更新」開關（預設開），旁邊的說明：「開著時每天最多連線一次，到 GitHub 讀取有沒有新版本；有新版本時，關於頁與輸入選單會顯示，按下才更新。」
   - 「有新版本時通知我」開關（預設開，自動檢查關著時反灰），說明：「每天提醒一次，直到更新。第一次會由系統詢問是否允許通知。」系統的通知對善解是拒絕或關著時（兩個開關都開著的前提下），多一行「系統設定裡關閉了善解的通知」與「打開通知設定」按鈕（§3.8）。
-  - 依安裝位置的說明：只看 `Bundle.main.bundleURL` 的上層資料夾是不是 `/Library/Input Methods`。
+  - 依安裝位置的說明：輸入法看自己的 `Bundle.main.bundleURL` 的上層資料夾是不是 `/Library/Input Methods`，以列舉（使用者安裝／系統安裝）放進快照送給設定程式；不送路徑（含使用者的家目錄）。
     - 是：「善解裝給這台 Mac 的所有帳號。按更新後，善解更新會先下載並驗證，再跳出系統的密碼框，請你輸入密碼來允許更新；框裡有一行說明固定是英文：『善解更新 wants permission to update 善解輸入法.』。善解只會在你按下這裡的『更新』之後才要密碼。不是管理員的帳號，請管理員更新。」密碼框裡系統自己的字會翻成中文，這一行是 Sparkle 寫死的英文、不翻譯。
     - 否：「善解只裝在你的帳號，更新不需要密碼。有程式開著安全輸入時，系統會暫時停用善解；要改裝給整台 Mac，請重新下載安裝程式並選『這台 Mac』。」
   - 「上次檢查」：日期時間・結果；檢查中顯示「檢查中…」；從未檢查顯示「—」。
@@ -176,7 +181,7 @@ Sparkle 的程式碼位置、善解更新、安裝程式一律沒有 entitlement
 1. 檢查中就記下這次按下，不另開檢查：正在跑的那次檢查結果是有新版本，才進第 4 步；結果是已是最新、失敗，或檢查結束卻沒有帶回結果（`finished(nil)`），記下的這次按下就作廢，不開任何視窗。選單項與按鈕在檢查中是反灰的，所以這一條主要發生在點通知時（§3.8）；選單開著時剛好開始檢查，按選單項也會走到這裡。
 2. 先跑一次靜默探測。探測回 `started` 時記下「檢查完要裝」；回 `busy`（Sparkle 有 session）時直接進第 4 步；回 `unavailable` 時記日期並顯示「檢查失敗」。
 3. 檢查結果是有新版本才進第 4 步；已是最新或失敗只更新關於頁與選單的狀態，不出現任何 Sparkle 視窗。
-4. 先 `closeSettings()` 關掉設定視窗，再 `NSWorkspace.openApplication(at: Contents/Helpers/善解更新.app)`，`activates = true`，不帶參數；啟動失敗記一行靜態 log。善解更新已在執行時，再按只是把它叫到前面（LaunchServices）。
+4. 先 `closeSettings()` 關掉設定視窗（送 `close` 給設定程式，不等它結束；`docs/spec/macos-shell.md` §9.4），再 `NSWorkspace.openApplication(at: Contents/Helpers/善解更新.app)`，`activates = true`，不帶參數；啟動失敗記一行靜態 log。善解更新已在執行時，再按只是把它叫到前面（LaunchServices）。
 
 關閉設定視窗的原因：設定視窗是 `.floating`（為了讓 agent App 的視窗看得到），會蓋住一般 App 的視窗，也就蓋住善解更新的對話框；`.floating` 不改。關閉後關於頁沒有東西要顯示，所以沒有「已開啟善解更新」的狀態列。沙盒程序傳給 `NSWorkspace` 的參數與環境變數，系統一律忽略，所以啟動善解更新的人什麼都給不了。
 
@@ -535,10 +540,10 @@ sign 工作不 checkout、不跑任何 repo 的程式：只用 Apple 的工具�
 1. 入口檢查：ref 必須是 tag 或 main 的 dispatch；簽章材料、公證金鑰、`SPARKLE_PRIVATE_KEY`、各變數都非空；`APPLE_TEAM_ID` 等於預期的團隊（空的 secret 必須讓發版停下，絕不產出 ad-hoc 的版本）。
 2. 用拋棄式 keychain（隨機密碼、`-x` 匯入不可匯出的私鑰），只選預期團隊的 Developer ID Application 身分（以 SHA-1 指定）。
 3. `tar -xpf` 解開建置產物，先檢查版面（§2.4，同一套斷言）。
-4. 由內而外簽，不用 `--deep`：善解更新的 `Autoupdate`、`Updater.app`、framework、善解更新、輸入法的 framework、啟用小指令 `Contents/Helpers/善解輸入法`，各自 `--options runtime --timestamp`、沒有 entitlements；再簽輸入法本體（runtime、timestamp、`--entitlements` 用 workflow 裡以**字面值**寫的四個鍵，不沿用 build 產出的 entitlements，所以出貨的 entitlements 不依賴 build 工作）。
+4. 由內而外簽，不用 `--deep`：善解更新的 `Autoupdate`、`Updater.app`、framework、善解更新、輸入法的 framework、啟用小指令 `Contents/Helpers/善解輸入法`，各自 `--options runtime --timestamp`、沒有 entitlements；設定程式 `Contents/Helpers/善解設定.app`（runtime、timestamp、`--entitlements` 用 workflow 裡以字面值寫的兩個鍵）；再簽輸入法本體（runtime、timestamp、`--entitlements` 用 workflow 裡以**字面值**寫的四個鍵，不沿用 build 產出的 entitlements，所以出貨的 entitlements 不依賴 build 工作）。
 5. 公證：`notarytool submit --wait`，判讀 JSON 的 `status` 必須是 `Accepted`（`notarytool` 對被拒絕的提交也可能回 0）；失敗時印 log 再失敗；成功後 `stapler staple`。公證蓋章之後、打包之前 `chmod -R a+rX,go-w`。`ditto -c -k --keepParent` 打成 zip 並算 `.sha256`。
 6. `verify()`（對從 zip 解出的副本）：`codesign --verify --strict --deep`；`Authority=Developer ID Application:`；`TeamIdentifier` 等於預期；hardened runtime 旗標。輸入法另外：bundle ID 是正式 ID；`InputMethodConnectionName` 等於 `<ID>_Connection`；移轉清單恰好 `Move = [${ApplicationSupport}/shanjie]`；entitlements 整份等於四個鍵（正規化後 `cmp`）。安裝程式另外：bundle ID 是 `com.nyanako.shanjie.installer`、沒有 entitlements。兩者都要 `stapler validate`，且 `spctl -a -t exec -vv` 回 `source=Notarized Developer ID`。
-7. `verify_sparkle()`：版面（§2.4）；輸入法、輸入法的 framework、善解更新、善解更新的 framework、`Autoupdate`、`Updater.app`、啟用小指令 `善解輸入法` 各自存在（路徑不在就失敗，絕不讀成「沒有 entitlements」）且 Team 與 runtime 正確、沒有 entitlements（輸入法本體除外）；啟用小指令的 `Identifier=com.nyanako.inputmethod.shanjie.enable`；善解更新的 bundle ID 與 Info.plist 規則；輸入法的 Sparkle 鍵與 `ShanjieUpdateBuild = release` 逐字比對（含型別）workflow env 裡的字面值，`SUEnableDownloaderService`、`SUEnableJavaScript` 不存在；權限斷言。
+7. `verify_sparkle()`：版面（§2.4）；輸入法、輸入法的 framework、善解更新、善解更新的 framework、`Autoupdate`、`Updater.app`、啟用小指令 `善解輸入法` 各自存在（路徑不在就失敗，絕不讀成「沒有 entitlements」）且 Team 與 runtime 正確、沒有 entitlements（輸入法本體除外）；啟用小指令的 `Identifier=com.nyanako.inputmethod.shanjie.enable`；設定程式的 Team、runtime、`Identifier=com.nyanako.inputmethod.shanjie.settings` 與 entitlements 整份等於兩個鍵；善解更新的 bundle ID 與 Info.plist 規則；輸入法的 Sparkle 鍵與 `ShanjieUpdateBuild = release` 逐字比對（含型別）workflow env 裡的字面值，`SUEnableDownloaderService`、`SUEnableJavaScript` 不存在；權限斷言。
 8. 輸入法 zip 通過後才組安裝程式：把剛打好的 zip 複製進骨架的 `Resources/`、重新解鎖 keychain（第一次公證可能等很久，keychain 自動上鎖是 3600 秒）、簽（runtime、timestamp、不加 `--deep`，zip 只是資源）、公證蓋章、打包；從 zip 解出驗證，並 `cmp` 安裝程式內的 zip 與要發佈的附件相同。
 9. 兩次公證都在同一個 step 裡，p8 金鑰由該 step 的 `trap` 刪除；`timeout-minutes` 150。「移除簽章用的 keychain」是 `always()` 步驟。
 
@@ -715,10 +720,14 @@ EOF
 | 24 | 善解更新的 `CFBundleLocalizations` 拿掉 | check 3 |
 | 25 | 加上 `com.apple.security.files.user-selected.read-write`（選檔可寫） | `check-entitlements.sh`（不是剛好四個鍵） |
 | 26 | 啟用小指令 `善解輸入法` 帶 entitlements | check 3 |
-| 27 | 啟用小指令不見 | check 3（`Contents/Helpers` 不是剛好兩項） |
+| 27 | 啟用小指令不見 | check 3（`Contents/Helpers` 不是剛好三項） |
 | 28、29 | 啟用小指令換成符號連結／shell script | check 3（不是一般檔案／不是 Mach-O） |
 | 30 | 啟用小指令 `chmod 750` | check 3（模式不是 755） |
 | 31、32 | 啟用小指令重簽時不帶 `--identifier`（identifier 變成檔名）／帶輸入法本體的 ID | check 3（`Identifier=` 不是 `<ID>.enable`） |
+| 33 | 設定程式多一個 `network.client` | `check-entitlements.sh`（不是剛好 app-sandbox 與 inherit） |
+| 34 | 設定程式不見 | check 3（`check-entitlements.sh`：設定程式不在） |
+| 35 | 設定程式的 `ShanjieBuildID` 和輸入法不同 | check 3 |
+| 36 | 設定程式以別的 identifier 簽 | check 3（`Identifier=` 不是 `<ID>.settings`） |
 
 `release.yml` 的 `verify()` 有同一套比對的字面副本，不在分支上做反向測試（`sign` 只在 main 觸發）；兩處的註解互相指向，改一處要同步改另一處。
 
