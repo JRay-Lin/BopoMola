@@ -359,7 +359,8 @@ impl ReadingDecode {
                 continue;
             }
             for &s in readings {
-                let t = ((m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS)).log10();
+                // Saturated like the other t sources: a mass that overflows to inf (a score above about 308) would give -inf here.
+                let t = ((m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS)).log10().max(f64::MIN);
                 let syl = lex.syl_names()[s as usize].as_str();
                 let exempt = SANDHI.contains(&(syl, c.to_string().as_str())) || self.exempt.contains(&(syl.to_string(), *c));
                 if mass_adopts(t) && !exempt {
@@ -609,6 +610,12 @@ mod tests {
         assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), f64::MIN);
         let back = mk(base).1.with_table(&lex, &rd.dump_table(&lex)).unwrap();
         assert_eq!(back.logp(&lex, "b", "甲").unwrap(), f64::MIN);
+        // a multi-character mass that overflows to inf (score 400) puts 甲 into with_mass: every value of the full build stays finite and reloads
+        let base = "a 甲 0\nb 甲 -6.8\nb-b 甲甲 400\n";
+        let (lex, rd) = mk(base);
+        let dump = rd.dump_table(&lex);
+        assert!(dump.lines().all(|l| l.rsplit('\t').next().unwrap().parse::<f64>().unwrap().is_finite()), "{dump}");
+        mk(base).1.with_table(&lex, &dump).unwrap();
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
