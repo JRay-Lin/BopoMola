@@ -721,11 +721,13 @@ const W_F32_BLOCK_BYTES: usize = 1 << 20;
 /// `n` evenly, is a multiple of 16 and is at least 64 columns; when no such width exists, the whole matrix (more than one block's bytes).
 /// Shipped `d = 512`: 512 columns for `qkv`, `proj` and `fc1`, 128 for `fc2`.
 ///
-/// A column block is not the same `cblas_sgemm` call as the whole matrix, and Accelerate does not promise the same rounding for it: on the
-/// M1 CI runner the `d = 768` synthetic model's blocks (288, 256 and 64 columns) gave products a few ULP from the whole-matrix product,
-/// while the shipped `d = 512` blocks match it bit for bit there and on SME Macs (`column_blocks_match_the_whole_matrix_bit_for_bit`, which
-/// reads whatever model ships). So int8 and f32 matrices both go through `mul_cols` with the same blocks: the two forms of one model give the
-/// same scores on every chip by construction, and a new shipped shape is checked against the whole-matrix product by that test.
+/// A column block is not the same `cblas_sgemm` call as the whole matrix, and Accelerate does not promise the same rounding for it. Observed
+/// on the M1 CI runner (no SME): the `d = 768` synthetic model's route A scores differed between its int8 form (blocks of 288, 256 and 64
+/// columns) and its f32 twin (whole-matrix products), while main, where both forms made whole-matrix products, passed the same test; that
+/// the blocking is the cause is inferred from this, the products themselves were not compared at those widths. The shipped `d = 512` blocks
+/// match the whole-matrix product bit for bit on that runner and on SME Macs (`column_blocks_match_the_whole_matrix_bit_for_bit`, which reads
+/// whatever model ships). So int8 and f32 matrices both go through `mul_cols` with the same blocks: the two forms of one model make the same
+/// calls on every chip, and a new shipped shape is checked against the whole-matrix product by that test.
 #[cfg(target_vendor = "apple")]
 fn col_block(k: usize, n: usize) -> usize {
     let max = W_F32_BLOCK_BYTES / (k.max(1) * 4);
@@ -4295,7 +4297,8 @@ impl TinyLm {
             Weights::F32(b) => {
                 // The same column blocks as an int8 matrix (`col_block`), so the two forms of one model give the same scores.
                 #[cfg(target_vendor = "apple")]
-                if be == Backend::Accelerate && !trans_b {
+                if be == Backend::Accelerate && !trans_b && col_block(dims.1, dims.2) < dims.2 {
+                    // Not split (`col_block` = n): `gemm` below on the resident rows is the call an unsplit int8 matrix makes.
                     check_gemm(a, b, c, dims);
                     let mut loan = self.borrow_weight_scratch();
                     return mul_cols(a, &mut loan.as_mut().w_f32, c, dims, |col0, cur, out| copy_cols(b, dims.2, col0, cur, out));
@@ -4329,7 +4332,8 @@ impl TinyLm {
     }
 
     /// Bounded-memory Route A logits streaming helper for Apple (`Backend::Accelerate`, `SEC-3B-01`, `SEC-3B-05`):
-    /// streams `emb` in `chunk_n`-row chunks (`<= 1 MiB` f32 in `WeightScratchSlot::w_f32`), keeping
+    /// streams `emb` in `chunk_n`-row chunks (an int8 `emb` restored into `<= 1 MiB` f32 in `WeightScratchSlot::w_f32`, an f32
+    /// `emb` sliced from its resident rows), keeping
     /// user-derived `c_chunk` strictly local (dropped before return, never cached in `WeightScratchSlot`),
     /// with copy-in/copy-out preserving exact `c += a · b^T` (`beta = 1.0`, `-0.0`) semantics.
     #[cfg(target_vendor = "apple")]
@@ -4340,7 +4344,7 @@ impl TinyLm {
                 && self.emb.rows == n
                 && self.emb.cols == k
                 && match &self.emb.w {
-                    Weights::F32(b) => b.len() == n * k,
+                    Weights::F32(b) => n.checked_mul(k) == Some(b.len()),
                     Weights::Q8 { scales, .. } => scales.len() == n,
                 },
             "gemm: matrix lengths do not match"
@@ -4351,14 +4355,15 @@ impl TinyLm {
         // An f32 `emb` goes through the same chunks as an int8 one (see `col_block`): the two forms of one model give the same scores.
         let chunk_n = ((1usize << 20) / k.max(1).saturating_mul(4)).clamp(1, 512);
         let mut c_chunk = vec![0f32; mul_checked(m, chunk_n)];
-        let mut loan = self.borrow_weight_scratch();
-        let ws = loan.as_mut();
+        // Only an int8 `emb` needs the weight scratch; an f32 one is sliced in place.
+        let mut loan = matches!(self.emb.w, Weights::Q8 { .. }).then(|| self.borrow_weight_scratch());
         for col0 in (0..n).step_by(chunk_n) {
             let cur_n = (n - col0).min(chunk_n);
             let chunk_elems = mul_checked(cur_n, k);
             let w_f32: &[f32] = match &self.emb.w {
                 Weights::F32(b) => &b[col0 * k..col0 * k + chunk_elems],
                 Weights::Q8 { at, scales } => {
+                    let ws = loan.as_mut().expect("an int8 emb holds the weight scratch").as_mut();
                     let q = ws.q_buf.ensure_len(chunk_elems);
                     let off = at
                         .checked_add(mul_checked(col0, k))
@@ -4454,7 +4459,8 @@ impl TinyLm {
                             }
                             self.logits_sme_fallback.fetch_add(1, Relaxed);
                             c.fill(0.0);
-                            gemm(Backend::Accelerate, a, b, c, dims, true);
+                            // The same Route A chunks as an int8 `emb` (see `col_block`).
+                            self.mul_logits_route_a_stream(a, c, dims);
                             return;
                         }
                     }
@@ -6117,7 +6123,6 @@ mod tests {
     fn column_blocks_match_the_whole_matrix_bit_for_bit() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
-        assert_eq!(tl.d, 512);
         let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
         // Widths: shipped d = 512, the d = 768 synthetic model, and a width with no even split (whole matrix).
         for (k, n, want) in [(512, 1536, 512), (512, 512, 512), (512, 2048, 512), (2048, 512, 128), (768, 2304, 288), (768, 768, 256),
@@ -6145,7 +6150,8 @@ mod tests {
                         assert_eq!(bits32(&got), bits32(&want), "layer {li} {name} m={m} forced_tile={force}");
                     }
                 }
-                assert!(w_f32.len() * 4 <= W_F32_BLOCK_BYTES, "{name}: w_f32 grew past one block");
+                // One block at most, or the whole matrix when no even split exists.
+                assert!(w_f32.len() * 4 <= W_F32_BLOCK_BYTES.max(k * n * 4), "{name}: w_f32 grew past one block");
                 assert_eq!(n % col_block(k, n), 0, "{name}: blocks split the width evenly");
             }
         }
@@ -9291,6 +9297,13 @@ mod tests {
                 q_sme.inject_sme_error.store(0, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(got_fb, want_sme, "d=768 SME {label} fallback mismatch");
                 assert!(q_sme.purgeable_stats().logits_sme_fallback > before, "d=768 SME {label} fallback counter");
+                // The f32 twin falls back through the same Route A chunks, so the two forms still agree.
+                let before = f_sme.purgeable_stats().logits_sme_fallback;
+                f_sme.inject_sme_error.store(err_code, std::sync::atomic::Ordering::Relaxed);
+                let got_f_fb = bits(&f_sme.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+                f_sme.inject_sme_error.store(0, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(got_f_fb, got_fb, "d=768 SME {label} fallback: f32 vs Q8");
+                assert!(f_sme.purgeable_stats().logits_sme_fallback > before, "d=768 SME {label} f32 fallback counter");
             }
             q_sme.trim_memory();
             assert!(!q_sme.has_weight_scratch());
