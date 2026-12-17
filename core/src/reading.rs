@@ -127,7 +127,8 @@ fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<(HashMap
         let best = m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (&(syl, s), m) in readings.iter().zip(&m) {
             if is_floor_pair(s, best_lex, no_count) {
-                out.insert((syl, *c), m - best);
+                // Saturates only where two finite extremes (about ±1e308) overflow to -inf; every finite difference is kept as is.
+                out.insert((syl, *c), (m - best).max(f64::MIN));
             }
         }
     }
@@ -434,7 +435,8 @@ impl ReadingDecode {
             });
         }
         let (s, best) = (syl_score(syl, word)?, best_score(word)?);
-        let mut t = s - best;
+        // Same saturation as `build_floor_mc`: only an overflow to -inf changes.
+        let mut t = (s - best).max(f64::MIN);
         let single = {
             let mut cs = word.chars();
             match (cs.next(), cs.next()) {
@@ -601,6 +603,12 @@ mod tests {
         // with multi-character masses that underflow too (甲甲 reads b then a, 甲乙 reads b twice for 甲 once): M(b) = 3·10^-400, M(a) = 1.1·10^-399
         let (lex, rd) = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\nb-a 甲甲 -400\nb-b 甲乙 -400\n");
         close(rd.logp(&lex, "b", "甲").unwrap(), 3f64.log10() - 1.0 - 1.1f64.log10());
+        // finite extremes whose difference overflows: the value saturates at f64::MIN and the dump still loads
+        let base = "a 甲 1e308\nb 甲 -1e308\nc 乙 -1e308\nd 丙 -1e308\n";
+        let (lex, rd) = mk(base);
+        assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), f64::MIN);
+        let back = mk(base).1.with_table(&lex, &rd.dump_table(&lex)).unwrap();
+        assert_eq!(back.logp(&lex, "b", "甲").unwrap(), f64::MIN);
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
