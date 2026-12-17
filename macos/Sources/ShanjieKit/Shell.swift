@@ -1163,9 +1163,7 @@ public final class Shell {
         }
     }
 
-    /// Arms the idle trim unless it is armed already or a composition is open (whose end arms it). Also called when the settings window
-    /// closes: the memory its SwiftUI hierarchy freed goes back to the system only at the next trim (`SEC-3B-02`, `SEC-3B-08`).
-    public func ensureIdleTrimArmed() {
+    func ensureIdleTrimArmed() {
         guard !idleTrimArmed, !composing else { return }
         armIdleTrim()
     }
@@ -1689,9 +1687,6 @@ public final class Shell {
             simplifiedConverterState = .unloaded
         }
         onTrimMemory?()
-        // Last, after the engine and the closed settings window have freed theirs: hand every malloc zone's wholly free pages back to the
-        // system (pages still holding a live allocation stay), as the Linux engine does with malloc_trim(0).
-        _ = malloc_zone_pressure_relief(nil, 0)
     }
 
     /// The clear with its confirmation window (docs/spec/learning.md §10), for the menu and the settings window.
