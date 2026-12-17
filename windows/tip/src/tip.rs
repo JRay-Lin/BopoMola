@@ -2302,7 +2302,7 @@ impl TextService_Impl {
         let composing = self.comp.borrow().is_some();
         if key_restores_doc_openclose(returning, self.unattributed_close.get(), composing, client::has_pending_key()) {
             if let Some(d) = self.doc_mgr_for(ctx) {
-                self.unattributed_close.set(false);
+                // `open_if_new` clears `unattributed_close` once `OPENCLOSE` matches the document: a failed write leaves it for the next key.
                 self.open_if_new(Some(&d), true);
                 self.sync_langbar_icon(false);
             }
@@ -7519,10 +7519,14 @@ mod tests {
         #[implement(windows::Win32::UI::TextServices::ITfCompartment)]
         struct MockModeCompartment {
             open: Rc<Cell<i32>>,
+            set_fails: Rc<Cell<bool>>,
         }
 
         impl windows::Win32::UI::TextServices::ITfCompartment_Impl for MockModeCompartment_Impl {
             fn SetValue(&self, _tid: u32, pvarvalue: *const VARIANT) -> Result<()> {
+                if self.set_fails.get() {
+                    return Err(Error::from(windows::Win32::Foundation::E_FAIL));
+                }
                 // SAFETY: the text service passes a live VARIANT.
                 let value = unsafe { pvarvalue.as_ref() }.and_then(|v| i32::try_from(v).ok()).ok_or_else(|| Error::from(E_INVALIDARG))?;
                 self.open.set(value);
@@ -7537,6 +7541,7 @@ mod tests {
         #[implement(ITfThreadMgr, ITfCompartmentMgr)]
         struct MockModeThreadMgr {
             open: Rc<Cell<i32>>,
+            set_fails: Rc<Cell<bool>>,
             focus: RefCell<Option<ITfDocumentMgr>>,
         }
 
@@ -7580,7 +7585,7 @@ mod tests {
             fn GetCompartment(&self, rguid: *const GUID) -> Result<windows::Win32::UI::TextServices::ITfCompartment> {
                 // SAFETY: caller passes valid GUID pointer in test.
                 if !rguid.is_null() && unsafe { *rguid } == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
-                    Ok(ComObject::new(MockModeCompartment { open: self.open.clone() }).to_interface())
+                    Ok(ComObject::new(MockModeCompartment { open: self.open.clone(), set_fails: self.set_fails.clone() }).to_interface())
                 } else {
                     Err(Error::from(E_NOTIMPL))
                 }
@@ -7598,18 +7603,21 @@ mod tests {
             svc: ComObject<TextService>,
             mgr: ComObject<MockModeThreadMgr>,
             open: Rc<Cell<i32>>,
+            /// While set, every `SetValue` on `OPENCLOSE` fails and leaves the value as it was.
+            set_fails: Rc<Cell<bool>>,
         }
 
         impl ModeRig {
             fn new() -> Self {
                 TEST_KEYBOARD_ELSEWHERE.with(|k| k.set(false));
                 let open = Rc::new(Cell::new(1));
-                let mgr = ComObject::new(MockModeThreadMgr { open: open.clone(), focus: RefCell::new(None) });
+                let set_fails = Rc::new(Cell::new(false));
+                let mgr = ComObject::new(MockModeThreadMgr { open: open.clone(), set_fails: set_fails.clone(), focus: RefCell::new(None) });
                 let svc = ComObject::new(TextService::new());
                 svc.active.set(true);
                 svc.last_openclose.set(true);
                 *svc.thread_mgr.borrow_mut() = Some(mgr.to_interface());
-                Self { svc, mgr, open }
+                Self { svc, mgr, open, set_fails }
             }
             /// A document that has had the focus once, in Chinese mode, and has it now.
             fn focused_doc(&self) -> ITfDocumentMgr {
@@ -7703,6 +7711,29 @@ mod tests {
             assert!(!rig.svc.thread_unfocused.get() && !rig.svc.unattributed_close.get());
             assert!(rig.svc.sync_observed_openclose(), "nothing is left for the read-back to record");
             assert!(!rig.svc.is_ascii_dim(&a));
+        }
+
+        #[test]
+        fn key_whose_restore_write_fails_leaves_the_restore_to_the_next_key() {
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(false);
+            assert!(rig.svc.unattributed_close.get());
+
+            rig.set_fails.set(true);
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(!rig.svc.keyboard_open(), "the write failed: OPENCLOSE is still the close nobody chose");
+            assert!(rig.svc.unattributed_close.get(), "so the close is still unattributed");
+            assert!(!rig.svc.is_ascii_dim(&a));
+
+            // No focus sink in between: the next key alone has to try again.
+            rig.set_fails.set(false);
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(rig.is_chinese(&a));
+            assert!(!rig.svc.unattributed_close.get());
         }
 
         #[test]
