@@ -280,8 +280,8 @@ mod file {
 #[cfg(all(windows, feature = "timing"))]
 pub use file::{init, now_us, record};
 
-/// Linux (docs/spec/linux.md §2.2): the engine and the fcitx5 addon include this file by path, and the shared host modules record
-/// 75 (a rerank job) and 82 (a prediction job) on their threads. Off unless the folder `$HOME/.cache/bopomola/timing/` already
+/// Linux (docs/spec/linux.md §2.2): the engine and the fcitx5 addon include this file by path; only the engine records (the shared
+/// host modules: 69/70 warm-up, 75 a rerank job, 77 left context on each key, 82 a prediction job), the addon's hooks are empty. Off unless the folder `$HOME/.cache/bopomola/timing/` already
 /// exists when the first event comes (the measurement driver makes it; nothing here creates it): then one file
 /// `<comm>-<pid>.txt` (0600, created new, `comm` from `/proc/self/comm`, so `bopomola-engine-<pid>.txt` for the engine), the same
 /// three-column lines, microseconds of `CLOCK_MONOTONIC` (one clock for every process on the machine). Without the folder the
@@ -334,7 +334,9 @@ mod linux_file {
     }
 }
 
+// Not every includer calls all three (the fcitx5 addon calls none).
 #[cfg(all(target_os = "linux", not(test)))]
+#[allow(unused_imports)]
 pub use linux_file::{init, now_us, record};
 
 // Elsewhere (macOS, and the host's portable tests on every platform): no file, whatever the feature.
