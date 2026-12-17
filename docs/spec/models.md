@@ -46,8 +46,8 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 ### 1.4 關於頁
 
 - 設定視窗「關於」頁（`AboutSections`）在「善解輸入法」一節之後多一節「模型」，每個模型一列 `LabeledContent(中文名, value: 對外名稱)`，順序照 `models.tsv`；不加說明文字。
-- 讀 `Bundle.main` 的 `models.tsv`，只讀一次（靜態屬性）；檔案不在或讀不了（開發環境、測試）時整節不顯示。
-- 解析是純函式 `ModelList.parse`，載入是 `ModelList.load(from:)`，位於 `macos/Sources/ShanjieKit/ModelList.swift`。
+- 輸入法讀自己 bundle（`Bundle.main`）的 `models.tsv`，建立設定程式的啟動器時讀一次，放進快照的模型列表送給設定程式（`docs/spec/macos-shell.md` §9.4）；設定程式不讀檔。檔案不在或讀不了（開發環境、測試）時列表是空的，整節不顯示。
+- 解析是純函式 `ModelList.parse`，載入是 `ModelList.load(from:)`，位於 `macos/Sources/ShanjieSettingsKit/ModelList.swift`；讀檔的呼叫在 `SettingsLauncher` 的建構子。
 
 ### 1.5 命名
 
