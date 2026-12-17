@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Records an order of events from any thread (the build's thread and the test's).
 final class OrderLog: @unchecked Sendable {

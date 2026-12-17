@@ -1,13 +1,5 @@
 import Foundation
 
-/// The Double Pinyin scheme of layout 2 (docs/spec/macos-shell.md §9.3, docs/spec/keys-and-composition.md §2.3): the two built-in schemes
-/// (`SHANJIE_SHUANGPIN_MICROSOFT`, the default, and `SHANJIE_SHUANGPIN_GB`) and the imported one. Stored under its raw value.
-public enum ShuangpinScheme: String, Sendable, CaseIterable {
-    case microsoft
-    case gb
-    case custom
-}
-
 /// The bytes of one custom scheme file (1...65536 bytes, `SHANJIE_SHUANGPIN_MAX_BYTES`).
 ///
 /// R2: user data. Deliberately not an `Error` and not `CustomStringConvertible` or `CustomDebugStringConvertible`, so it cannot
@@ -156,14 +148,6 @@ public final class DiskShuangpinFileStore: ShuangpinFileStore {
             return true
         }
     }
-}
-
-/// Why an import was refused; each has one fixed message (`MenuEntry.Text`). No path, name, length or system error is kept (R2).
-public enum ShuangpinImportFailure: Sendable, Equatable {
-    case unreadable
-    case size
-    case invalid
-    case save
 }
 
 /// The outcome of reading a user-selected file. Not an `Error` (R2).

@@ -36,7 +36,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let front = NSWorkspace.shared.frontmostApplication, front != NSRunningApplication.current {
             previous = front
         }
-        let m = model ?? SettingsModel(shell: shell)
+        let m = model ?? Self.makeModel(shell)
         model = m
         m.refreshExternal()
         let w = window ?? makeWindow(m)
@@ -50,6 +50,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         // refused and the window stayed behind the frontmost app (device check). Like vChewing,
         // put it in front regardless; a click on it then activates the input method.
         w.orderFrontRegardless()
+    }
+
+    /// The model over the in-process host, with what the window used to read from this bundle (SETTINGS-PROC-1 §1.2).
+    private static func makeModel(_ shell: Shell) -> SettingsModel {
+        let m = SettingsModel(shell: shell)
+        if let host = m.localHost {
+            host.models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
+            host.location = Bundle.main.bundleURL.deletingLastPathComponent().path == "/Library/Input Methods" ? .system : .user
+            let localized = (Bundle.main.localizedInfoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let plain = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            host.displayName = localized ?? plain ?? "善解"
+            host.sendSnapshot()
+        }
+        return m
     }
 
     /// Before 善解更新 opens (docs/spec/install-and-update.md §3.4, §3.6): this window floats above it (`level`). Nothing when closed.
@@ -254,7 +268,7 @@ struct SettingsForm: View {
             // Pinned footer; in the list's own safe area, not a sibling VStack, so it shares the list's material and the list
             // scrolls above it (docs/spec/macos-shell.md §9.2 左欄頁尾).
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                SidebarFooter(versionText: model.updates?.versionText ?? Updates.versionText(nil))
+                SidebarFooter(versionText: model.snapshot.versionText)
             }
             .frame(width: Self.sidebarWidth)
             // A fresh form per page, so a page opens at its top rather than at the previous page's scroll offset.
@@ -623,13 +637,13 @@ struct SettingsPageForm: View {
                 // the core does nothing with it.
                 Section("模糊輸入") {
                     ForEach(0..<Self.fuzzyPairs.count, id: \.self) { bit in
-                        Toggle(Self.fuzzyPairs[bit], isOn: Binding(get: { model.fuzzyFlags >> UInt32(bit) & 1 == 1 }, set: { model.setFuzzy(bit: bit, $0) }))
+                        Toggle(Self.fuzzyPairs[bit], isOn: fuzzyBinding(bit))
                             .disabled(!model.fuzzySoundEnabled)
                     }
-                    Toggle("鄰鍵打錯", isOn: Binding(get: { model.fuzzyFlags >> 4 & 1 == 1 }, set: { model.setFuzzy(bit: 4, $0) }))
+                    Toggle("鄰鍵打錯", isOn: fuzzyBinding(4))
                         .disabled(!model.fuzzyAdjacentEnabled)
                     // Bit 5: works in Zhuyin layouts (`standard` / `eten`), greyed in Flypy.
-                    Toggle("單一注音打錯", isOn: Binding(get: { model.fuzzyFlags >> 5 & 1 == 1 }, set: { model.setFuzzy(bit: 5, $0) }))
+                    Toggle("單一注音打錯", isOn: fuzzyBinding(5))
                         .disabled(!model.fuzzyOneSymEnabled)
                     // docs/spec/decoder.md §6.6: on by default; a native checkbox like the others in the section (third-tone and colloquial sandhi, one switch).
                     Toggle(SettingsModel.tone3Title, isOn: Binding(get: { model.tone3 }, set: { model.setTone3($0) }))
@@ -686,8 +700,8 @@ struct SettingsPageForm: View {
                 }
             case .about:
                 if let updates = model.updates {
-                    // docs/spec/install-and-update.md §3.8: the user may have just changed it in System Settings.
-                    AboutSections(updates: updates).onAppear { updates.refreshPermission() }
+                    // docs/spec/install-and-update.md §3.8: the input method re-reads the permission on refreshExternal.
+                    AboutSections(updates: updates, model: model).onAppear { model.refreshExternal() }
                 }
             }
         }
@@ -705,12 +719,16 @@ struct SettingsPageForm: View {
                 HStack {
                     Spacer()
                     Button("取消", role: .cancel) { model.closeDiagPreview() }.keyboardShortcut(.cancelAction)
-                    Button("複製") { model.copyDiagPreview(to: NSPasteboard.general) }
+                    Button("複製") { model.copyDiagPreview() }
                     .keyboardShortcut(.defaultAction)
                 }
             }
             .padding()
         }
+    }
+    /// One 模糊輸入 checkbox's binding (bit `bit` of the flags).
+    private func fuzzyBinding(_ bit: Int) -> Binding<Bool> {
+        Binding(get: { (model.fuzzyFlags >> UInt32(bit)) & 1 == 1 }, set: { model.setFuzzy(bit: bit, $0) })
     }
     /// The preview's text area: wide enough for a line of the log in the caption monospaced font; not measured against a reference.
     private static let diagPreviewSize = CGSize(width: 460, height: 320)
@@ -722,41 +740,41 @@ private struct AboutSections: View {
     /// The site's front page, also the cask's homepage (packaging/Casks/bopomola.rb).
     private static let site = URL(string: "https://bopomola.dev/")!
     /// The bundled models (docs/spec/models.md §1), read once; empty (no section) when models.tsv is missing or unreadable.
-    private static let models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
-    @ObservedObject var updates: Updates
+    let updates: UpdatesState
+    @ObservedObject var model: SettingsModel
 
     var body: some View {
         Section("善解輸入法") {
-            LabeledContent("版本", value: updates.versionText)
+            LabeledContent("版本", value: model.snapshot.versionText)
         }
-        if !Self.models.isEmpty {
+        if !model.snapshot.models.isEmpty {
             Section("模型") {
-                ForEach(Self.models, id: \.file) { LabeledContent($0.name, value: $0.code) }
+                ForEach(model.snapshot.models, id: \.file) { LabeledContent($0.name, value: $0.code) }
             }
         }
         Section("更新") {
-            Toggle("自動檢查更新", isOn: Binding(get: { updates.autoCheck }, set: { updates.setAutoCheck($0) }))
+            Toggle("自動檢查更新", isOn: Binding(get: { updates.autoCheck }, set: { model.setAutoCheck($0) }))
             Text(UpdateText.autoCheckNote).font(.caption).foregroundStyle(.secondary)
             // docs/spec/install-and-update.md §3.8: off with 自動檢查更新 (no background check, so no notification).
-            Toggle(UpdateText.notifyToggle, isOn: Binding(get: { updates.notifyEnabled }, set: { updates.setNotify($0) }))
+            Toggle(UpdateText.notifyToggle, isOn: Binding(get: { updates.notifyEnabled }, set: { model.setNotify($0) }))
                 .disabled(!updates.autoCheck)
             Text(UpdateText.notifyNote).font(.caption).foregroundStyle(.secondary)
             if updates.showsPermissionLine {
                 HStack {
                     Text(UpdateText.permissionOff).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button(UpdateText.openNotificationSettings) { updates.openNotificationSettings() }
+                    Button(UpdateText.openNotificationSettings) { model.openNotificationSettings() }
                 }
             }
-            Text(UpdateText.location(bundleURL: Bundle.main.bundleURL)).font(.caption).foregroundStyle(.secondary)
+            Text(model.snapshot.location == .system ? UpdateText.locationSystem : UpdateText.locationUser).font(.caption).foregroundStyle(.secondary)
             LabeledContent("上次檢查") {
                 Text(status).foregroundStyle(.secondary)
             }
             HStack {
-                Button("立即檢查") { updates.checkNow() }
+                Button("立即檢查") { model.checkNow() }
                     .disabled(updates.checking)
                 if let v = updates.available {
-                    Button(UpdateText.install(v)) { updates.install() }
+                    Button(UpdateText.install(v)) { model.installUpdate() }
                         .disabled(updates.checking)
                 }
             }

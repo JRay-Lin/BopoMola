@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/decoder.md §6.1, §6.4 (Swift): the 模糊輸入 flags are stored under `fuzzyFlags` (absent is 0), sent to
 /// every engine the shell builds, reach the core (typing shows the tolerant word), and the adjacent-key checkbox is greyed in the Eten

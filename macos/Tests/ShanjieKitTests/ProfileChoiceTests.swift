@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §5.5: how chat or formal is chosen, the per-app menu switch, the stores read back at
 /// start, the composition owner, and the settings window's model. Observable results are row 131 typed then Enter, as in

@@ -3,6 +3,7 @@ import CShanjie
 import Foundation
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Acceptance 5 (R2, docs/spec/macos-shell.md §6.1): drive every shell path that handles
 /// input, an app's bundle ID or the data path while `log stream --level debug` captures this

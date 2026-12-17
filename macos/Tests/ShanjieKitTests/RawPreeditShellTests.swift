@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 @MainActor
 final class RawPreeditShellTests: XCTestCase {

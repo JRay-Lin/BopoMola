@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/prediction.md §6, §7: the macOS shell offers 可省略韻母 (default off), shows its note and fixed examples, leaves the
 /// candidate length cap off, and turns the English shadow off while the switch is on. Through the real core.

@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/keys-and-composition.md §9.2: what is a lone Shift tap.
 final class ShiftTapTests: XCTestCase {

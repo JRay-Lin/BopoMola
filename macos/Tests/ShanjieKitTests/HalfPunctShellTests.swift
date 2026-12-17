@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/keys-and-composition.md §8.1 (Swift): 部分符號使用半形 defaults to off with `halfPunctDefaultMask`,
 /// masks unknown bits on load and write, sends the mask on every engine build/swap, applies live toggles immediately,

@@ -2,10 +2,16 @@ import Foundation
 
 /// docs/spec/macos-shell.md §10: the models this build bundles, read from the `models.tsv` in Resources (the same file
 /// scripts/check-models.sh checks against the model files at build time and in check-app.sh).
-public struct ModelRow: Equatable {
+public struct ModelRow: Codable, Equatable, Sendable {
     public let file: String
     public let name: String      // 中文名
     public let code: String      // 對外名稱, e.g. SJ-LM-7-9.7M
+
+    public init(file: String, name: String, code: String) {
+        self.file = file
+        self.name = name
+        self.code = code
+    }
 }
 
 public enum ModelList {

@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/semantic-rerank.md §10, the latency stop condition: the first key of a composition, which reads the left
 /// context, passes it to the core and sends the key (`Session.send`: the learning gate, the left-context read, `setLeftContext`, the first

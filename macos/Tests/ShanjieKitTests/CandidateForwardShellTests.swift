@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// 從游標右側選字 (docs/spec/keys-and-composition.md §6.1, docs/spec/macos-shell.md §9.3): the preference, its default, the settings
 /// window and every engine `build()` makes. The range itself is the core's (core/tests/engine_candidate_forward.rs).

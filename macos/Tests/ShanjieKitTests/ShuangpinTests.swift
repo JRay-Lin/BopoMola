@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// SHUANGPIN-SCHEME-2 (docs/spec/macos-shell.md §9.3, docs/spec/privacy.md §6): the 雙拼方案 choice and the custom scheme import, from the
 /// name sanitizer and the file store up to the shell and the settings model with the real core. Every file lives in a temporary directory.

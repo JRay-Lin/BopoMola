@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Acceptance 6 (docs/spec/macos-shell.md §6): the selftest passes only with the engine, the
 /// LM and both expected sentences. The built binary's argument handling and side effects are
