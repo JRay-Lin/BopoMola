@@ -85,6 +85,11 @@ pub fn is_idle() -> bool {
     lock().is_idle()
 }
 
+/// Whether no prediction job is queued, running, or waiting to be applied (`SEC-3B-04`).
+pub fn is_quiet() -> bool {
+    lock().is_quiet()
+}
+
 /// Lazy one-time spawn of the background prediction thread (called on initial install when `Prediction` is on,
 /// or on hot-reload when `Prediction` transitions `0 -> 1`).
 pub fn ensure_pred_thread() {

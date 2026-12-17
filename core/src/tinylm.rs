@@ -17,7 +17,7 @@
 use crate::colloquial::{self, Colloquial};
 use crate::learn::{context_key, is_han, last_chars, SENTINEL};
 use crate::lm::{Lm, Profile, SinitLayer, EPS_SINIT_COARSE, EPS_SINIT_FINE, EPS_SINIT_MID};
-use crate::mmap::{MapError, Mapped, StagedMapped};
+use crate::mmap::{MapError, TempMapped};
 use crate::ManualSet;
 use std::collections::HashMap;
 use std::fmt;
@@ -604,103 +604,180 @@ fn gemm(be: Backend, a: &[f32], b: &[f32], c: &mut [f32], (m, k, n): (usize, usi
     check_gemm(a, b, c, (m, k, n));
     match be {
         #[cfg(target_vendor = "apple")]
-        Backend::Accelerate => {
-            if m == 0 || n == 0 {
-                return;
-            }
-            if k == 0 {
-                c.iter_mut().for_each(|x| *x += 0.0);
-                return;
-            }
-            assert!(m.max(k).max(n) < i32::MAX as usize, "gemm: dimension too large");
-            let tile = use_non_sme_row_tile() && m > NON_SME_MAX_M;
-            let needs_pad = m == 1 || (tile && m % NON_SME_MAX_M == 1);
-            // Allocate 2-row scratch only when a 1-row slab is present, and strictly before
-            // entering `with_signals_blocked` / `with_blas_single_threaded`.
-            let (mut a_pad, mut c_pad) = if needs_pad {
-                (
-                    vec![0f32; k.checked_mul(2).expect("gemm: a_pad overflow")],
-                    vec![0f32; n.checked_mul(2).expect("gemm: c_pad overflow")],
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let trans_b_flag = if trans_b { 112 } else { 111 };
-            let ldb = if trans_b { k } else { n } as i32;
-            // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
-            with_signals_blocked(|| {
-                with_blas_single_threaded(|| {
-                    if !tile {
-                        if m == 1 {
-                            a_pad[..k].copy_from_slice(a);
-                            c_pad[..n].copy_from_slice(c);
-                            #[cfg(test)]
-                            blas_single::record_call_site_threading();
-                            // SAFETY: `a_pad` has `2 * k`, `b` has `k * n`, and `c_pad` has `2 * n` f32s;
-                            // dimensions fit in `i32` (asserted above).
-                            unsafe {
-                                cblas_sgemm(
-                                    101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
-                                    b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
-                                );
-                            }
-                            c.copy_from_slice(&c_pad[..n]);
-                        } else {
-                            #[cfg(test)]
-                            blas_single::record_call_site_threading();
-                            // SAFETY: `a` has `m * k`, `b` has `k * n`, and `c` has `m * n` f32s;
-                            // dimensions fit in `i32` (asserted above).
-                            unsafe {
-                                cblas_sgemm(
-                                    101, 111, trans_b_flag, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32,
-                                    b.as_ptr(), ldb, 1.0, c.as_mut_ptr(), n as i32,
-                                );
-                            }
-                        }
-                    } else {
-                        for row in (0..m).step_by(NON_SME_MAX_M) {
-                            let chunk_m = (m - row).min(NON_SME_MAX_M);
-                            let a_slab = &a[row * k..(row + chunk_m) * k];
-                            let c_slab = &mut c[row * n..(row + chunk_m) * n];
-                            if chunk_m == 1 {
-                                a_pad[..k].copy_from_slice(a_slab);
-                                c_pad[..n].copy_from_slice(c_slab);
-                                #[cfg(test)]
-                                blas_single::record_call_site_threading();
-                                // SAFETY: `NON_SME_MAX_M >= 2` guarantees `chunk_m == 1` only occurs on the
-                                // final tail slab (`m % NON_SME_MAX_M == 1`), so `needs_pad == true`,
-                                // `a_pad` has `2 * k` f32s (`a_pad[k..]` is 0.0), `b` has `k * n`, and
-                                // `c_pad` has `2 * n` f32s (`c_pad[n..]` is 0.0); dimensions fit in `i32`.
-                                unsafe {
-                                    cblas_sgemm(
-                                        101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
-                                        b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
-                                    );
-                                }
-                                c_slab.copy_from_slice(&c_pad[..n]);
-                            } else {
-                                #[cfg(test)]
-                                blas_single::record_call_site_threading();
-                                // SAFETY: `a_slab` has `chunk_m * k`, `b` has `k * n`, and `c_slab` has
-                                // `chunk_m * n` f32s; `2 <= chunk_m <= NON_SME_MAX_M` and all dimensions fit
-                                // in `i32` (asserted above).
-                                unsafe {
-                                    cblas_sgemm(
-                                        101, 111, trans_b_flag, chunk_m as i32, n as i32, k as i32, 1.0,
-                                        a_slab.as_ptr(), k as i32, b.as_ptr(), ldb, 1.0, c_slab.as_mut_ptr(), n as i32,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-        }
+        Backend::Accelerate => sgemm_accelerate(a, b, if trans_b { k } else { n }, c, n, (m, k, n), trans_b),
         Backend::Plain => {
             let ran = gemm_kernel(selected_kernel(), a, b, c, (m, k, n), trans_b);
             assert!(ran, "the selected kernel is one this CPU has");
         }
     }
+}
+
+/// The Accelerate body of `gemm` with explicit leading dimensions: row `i` of `c` starts at `c[i * ldc]` and holds `n` outputs, and
+/// row `p` of `b` starts at `b[p * ldb]`. `gemm` passes the natural ones (`ldb` = `n`, or `k` when `trans_b`; `ldc` = `n`); `mul_cols`
+/// passes a column block of the output (`ldc` = the full width). Callers check the lengths.
+#[cfg(target_vendor = "apple")]
+fn sgemm_accelerate(a: &[f32], b: &[f32], ldb: usize, c: &mut [f32], ldc: usize, (m, k, n): (usize, usize, usize), trans_b: bool) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for i in 0..m {
+            c[i * ldc..i * ldc + n].iter_mut().for_each(|x| *x += 0.0);
+        }
+        return;
+    }
+    assert!(m.max(k).max(n).max(ldb).max(ldc) < i32::MAX as usize, "gemm: dimension too large");
+    let tile = use_non_sme_row_tile() && m > NON_SME_MAX_M;
+    let needs_pad = m == 1 || (tile && m % NON_SME_MAX_M == 1);
+    // Allocate 2-row scratch only when a 1-row slab is present, and strictly before
+    // entering `with_signals_blocked` / `with_blas_single_threaded`.
+    let (mut a_pad, mut c_pad) = if needs_pad {
+        (
+            vec![0f32; k.checked_mul(2).expect("gemm: a_pad overflow")],
+            vec![0f32; n.checked_mul(2).expect("gemm: c_pad overflow")],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let trans_b_flag = if trans_b { 112 } else { 111 };
+    let ldb = ldb as i32;
+    // CblasRowMajor 101, CblasNoTrans 111, CblasTrans 112
+    with_signals_blocked(|| {
+        with_blas_single_threaded(|| {
+            if !tile {
+                if m == 1 {
+                    a_pad[..k].copy_from_slice(a);
+                    c_pad[..n].copy_from_slice(&c[..n]);
+                    #[cfg(test)]
+                    blas_single::record_call_site_threading();
+                    // SAFETY: `a_pad` has `2 * k` f32s, `b` holds the `k x n` (or `n x k`) matrix at leading dimension `ldb`,
+                    // and `c_pad` has `2 * n` f32s; dimensions fit in `i32` (asserted above).
+                    unsafe {
+                        cblas_sgemm(
+                            101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
+                            b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
+                        );
+                    }
+                    c[..n].copy_from_slice(&c_pad[..n]);
+                } else {
+                    #[cfg(test)]
+                    blas_single::record_call_site_threading();
+                    // SAFETY: `a` has `m * k` f32s, `b` holds the matrix at leading dimension `ldb`, and `c` holds `m` rows of
+                    // `n` at stride `ldc` (`(m - 1) * ldc + n` f32s, checked by the caller); dimensions fit in `i32`.
+                    unsafe {
+                        cblas_sgemm(
+                            101, 111, trans_b_flag, m as i32, n as i32, k as i32, 1.0, a.as_ptr(), k as i32,
+                            b.as_ptr(), ldb, 1.0, c.as_mut_ptr(), ldc as i32,
+                        );
+                    }
+                }
+            } else {
+                for row in (0..m).step_by(NON_SME_MAX_M) {
+                    let chunk_m = (m - row).min(NON_SME_MAX_M);
+                    let a_slab = &a[row * k..(row + chunk_m) * k];
+                    let c_slab = &mut c[row * ldc..(row + chunk_m - 1) * ldc + n];
+                    if chunk_m == 1 {
+                        a_pad[..k].copy_from_slice(a_slab);
+                        c_pad[..n].copy_from_slice(c_slab);
+                        #[cfg(test)]
+                        blas_single::record_call_site_threading();
+                        // SAFETY: `NON_SME_MAX_M >= 2` guarantees `chunk_m == 1` only occurs on the
+                        // final tail slab (`m % NON_SME_MAX_M == 1`), so `needs_pad == true`,
+                        // `a_pad` has `2 * k` f32s (`a_pad[k..]` is 0.0), `b` holds the matrix at `ldb`, and
+                        // `c_pad` has `2 * n` f32s (`c_pad[n..]` is 0.0); dimensions fit in `i32`.
+                        unsafe {
+                            cblas_sgemm(
+                                101, 111, trans_b_flag, 2, n as i32, k as i32, 1.0, a_pad.as_ptr(), k as i32,
+                                b.as_ptr(), ldb, 1.0, c_pad.as_mut_ptr(), n as i32,
+                            );
+                        }
+                        c_slab.copy_from_slice(&c_pad[..n]);
+                    } else {
+                        #[cfg(test)]
+                        blas_single::record_call_site_threading();
+                        // SAFETY: `a_slab` has `chunk_m * k` f32s, `b` holds the matrix at `ldb`, and `c_slab` holds
+                        // `chunk_m` rows of `n` at stride `ldc`; `2 <= chunk_m <= NON_SME_MAX_M` and all dimensions fit
+                        // in `i32` (asserted above).
+                        unsafe {
+                            cblas_sgemm(
+                                101, 111, trans_b_flag, chunk_m as i32, n as i32, k as i32, 1.0,
+                                a_slab.as_ptr(), k as i32, b.as_ptr(), ldb, 1.0, c_slab.as_mut_ptr(), ldc as i32,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Largest f32 block of one weight matrix that `mul` restores at a time on Apple (`WeightScratch::w_f32`), in bytes. Restoring a whole
+/// matrix held 4 MiB for the shipped `fc1` (512 x 2048) through every key of typing; a 1 MiB block keeps the peak at the size of the int8
+/// read buffer.
+#[cfg(target_vendor = "apple")]
+const W_F32_BLOCK_BYTES: usize = 1 << 20;
+
+/// Column-block width for `mul_cols`: the whole width when it fits in `W_F32_BLOCK_BYTES`, else the widest block that fits, divides
+/// `n` evenly, is a multiple of 16 and is at least 64 columns; when no such width exists, the whole matrix (more than one block's bytes).
+/// Shipped `d = 512`: 512 columns for `qkv`, `proj` and `fc1`, 128 for `fc2`.
+///
+/// A column block is not the same `cblas_sgemm` call as the whole matrix, and Accelerate does not promise the same rounding for it. Observed
+/// on the M1 CI runner (no SME): the `d = 768` synthetic model's route A scores differed between its int8 form (blocks of 288, 256 and 64
+/// columns) and its f32 twin (whole-matrix products), while main, where both forms made whole-matrix products, passed the same test; that
+/// the blocking is the cause is inferred from this, the products themselves were not compared at those widths. The shipped `d = 512` blocks
+/// match the whole-matrix product bit for bit on that runner and on SME Macs (`column_blocks_match_the_whole_matrix_bit_for_bit`, which reads
+/// whatever model ships). So int8 and f32 matrices both go through `mul_cols` with the same blocks: the two forms of one model make the same
+/// calls on every chip, and a new shipped shape is checked against the whole-matrix product by that test.
+#[cfg(target_vendor = "apple")]
+fn col_block(k: usize, n: usize) -> usize {
+    let max = W_F32_BLOCK_BYTES / (k.max(1) * 4);
+    if n <= max {
+        return n;
+    }
+    (64..=max).rev().find(|&b| b % 16 == 0 && n % b == 0).unwrap_or(n)
+}
+
+/// `c (m x n) += a (m x k) . W` for a `k x n` matrix `W`, one block of columns at a time (`col_block` wide): `fill(col0, cur, block)` writes
+/// columns `col0..col0 + cur` of `W` into the `k x cur` block (`w_f32`), which goes to `sgemm_accelerate` with the output's full width as
+/// `ldc`. An int8 `W` restores its columns (`restore_cols`), an f32 `W` copies them, so both make the same calls on the same values.
+#[cfg(target_vendor = "apple")]
+fn mul_cols(a: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize), mut fill: impl FnMut(usize, usize, &mut [f32])) {
+    assert!(m.checked_mul(k) == Some(a.len()) && m.checked_mul(n) == Some(c.len()), "gemm: matrix lengths do not match");
+    if m == 0 || n == 0 {
+        return;
+    }
+    let block = col_block(k, n);
+    for col0 in (0..n).step_by(block) {
+        let cur = (n - col0).min(block);
+        let w = w_f32.ensure_len(mul_checked(k, cur));
+        fill(col0, cur, w);
+        sgemm_accelerate(a, w, cur, &mut c[col0..], n, (m, k, cur), false);
+    }
+}
+
+/// Columns `col0..col0 + cur` of an int8 `k x n` matrix (row `p` times `scales[p]`) restored into `out` (`k x cur`).
+#[cfg(target_vendor = "apple")]
+fn restore_cols(q: &[u8], scales: &[f32], n: usize, col0: usize, cur: usize, out: &mut [f32]) {
+    assert!(scales.len().checked_mul(n) == Some(q.len()) && scales.len().checked_mul(cur) == Some(out.len()), "restore: lengths do not match");
+    for ((row, o), s) in q.chunks_exact(n).zip(out.chunks_exact_mut(cur)).zip(scales) {
+        o.iter_mut().zip(&row[col0..col0 + cur]).for_each(|(o, &x)| *o = x as i8 as f32 * s);
+    }
+}
+
+/// Columns `col0..col0 + cur` of an f32 `k x n` matrix copied into `out` (`k x cur`).
+#[cfg(target_vendor = "apple")]
+fn copy_cols(b: &[f32], n: usize, col0: usize, cur: usize, out: &mut [f32]) {
+    assert!(b.len() / n.max(1) * cur == out.len(), "copy: lengths do not match");
+    for (row, o) in b.chunks_exact(n).zip(out.chunks_exact_mut(cur)) {
+        o.copy_from_slice(&row[col0..col0 + cur]);
+    }
+}
+
+/// `mul_cols` for an int8 `W`.
+#[cfg(target_vendor = "apple")]
+fn mul_q8_cols(a: &[f32], q: &[u8], scales: &[f32], w_f32: &mut ScratchBuf, c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+    assert!(k.checked_mul(n) == Some(q.len()) && scales.len() == k, "gemm: matrix lengths do not match");
+    mul_cols(a, w_f32, c, (m, k, n), |col0, cur, out| restore_cols(q, scales, n, col0, cur, out));
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -1592,7 +1669,8 @@ compile_error!("PurgeableSlab requires 64-bit Apple targets");
 /// restores again. The state read back from the kernel is masked with `VM_PURGABLE_STATE_MASK` (the higher bits carry order, behavior and
 /// group). A Mach call that does not return `KERN_SUCCESS`, or a pin count that would overflow, never reads the region: the pin is refused
 /// (`None`), `fallbacks` counts it, and the caller computes that product on the portable path instead.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(test, target_vendor = "apple"))]
+#[allow(dead_code)]
 mod purgeable {
     use std::sync::{Mutex, MutexGuard};
 
@@ -1969,45 +2047,53 @@ fn exp_into(be: Backend, x: &[f32], y: &mut [f32]) {
     }
 }
 
-/// Staged `.sjtl` bytes before `seal()`: a `StagedMapped` read-only mapping (`load`/`load_paired`) or owned memory (`parse`).
-enum StagedSjtl {
-    Map(StagedMapped),
-    Mem(Vec<u8>),
-}
-
-impl StagedSjtl {
-    fn seal(self) -> SjtlBytes {
-        match self {
-            StagedSjtl::Map(m) => SjtlBytes::Map(m.seal()),
-            StagedSjtl::Mem(v) => SjtlBytes::Mem(v),
-        }
-    }
-}
-
-impl std::ops::Deref for StagedSjtl {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            StagedSjtl::Map(m) => m,
-            StagedSjtl::Mem(v) => v,
-        }
-    }
-}
-
-/// Where the `.sjtl` bytes live (docs/spec/semantic-rerank.md §2.2): the sealed read-only mapping `load` and `load_paired` make, or a copy (`parse`). The
-/// int8 matrices are read from here for as long as the model lives.
+/// Where the `.sjtl` bytes live (`docs/spec/semantic-rerank.md` §2.2, Slice 3B-1 Mode A):
+/// - `File(BlockFile)`: open regular file handle read via positioned I/O (`read_direct_exact_at`,
+///   bypassing `BlockCache` so hot bigram/lexicon/predidx blocks are never evicted; 0 persistent VMA).
+/// - `Mem(Vec<u8>)`: in-memory copy constructed by `TinyLm::parse`.
 enum SjtlBytes {
-    Map(Mapped),
+    File(crate::block_cache::BlockFile),
     Mem(Vec<u8>),
 }
 
-impl std::ops::Deref for SjtlBytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+impl SjtlBytes {
+    #[inline]
+    fn is_file(&self) -> bool {
+        matches!(self, SjtlBytes::File(_))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
         match self {
-            SjtlBytes::Map(m) => m,
-            SjtlBytes::Mem(v) => v,
+            SjtlBytes::File(bf) => bf.len(),
+            SjtlBytes::Mem(v) => v.len(),
         }
+    }
+
+    #[inline]
+    fn read_exact_at(&self, off: usize, dst: &mut [u8]) {
+        match self {
+            SjtlBytes::File(bf) => bf.read_direct_exact_at(off, dst),
+            SjtlBytes::Mem(v) => {
+                let Some(slice) = off.checked_add(dst.len()).and_then(|end| v.get(off..end)) else {
+                    panic!("{}", crate::block_cache::IO_PANIC_MSG);
+                };
+                dst.copy_from_slice(slice);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn read_vec(&self, off: usize, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        self.read_exact_at(off, &mut out);
+        out
+    }
+
+    #[cfg(test)]
+    fn read_all_for_test(&self) -> Vec<u8> {
+        self.read_vec(0, self.len())
     }
 }
 
@@ -2018,31 +2104,15 @@ struct Matrix {
     w: Weights,
 }
 
-/// Immutable layout of a `PurgeableSlab` (ITEM-E §3.7 F8a): chosen once at model load and never mixed.
-#[cfg(target_vendor = "apple")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlabKind {
-    /// Expanded row-major `f32` matrix (`rows * cols` elements) for `cblas_sgemm`.
-    F32Dense,
-    /// Prepacked int8 SME panel (`[n_panels, cols, 64]` bytes stored as `panel_bytes / 4` f32s).
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    SmeQ8Panel,
-}
-
 enum Weights {
     /// wtype 0 (test and golden files, never shipped): the f32 values, copied out of the file and checked finite.
     F32(Vec<f32>),
-    /// wtype 1: the int8 rows stay in the file bytes (`at`, rows * cols bytes into `TinyLm::raw`); the per-row scales are copied to the heap
-    /// (never a `&[f32]` cast of the bytes, which need not be aligned) and were checked so that every int8 value restores finite.
+    /// wtype 1: the int8 rows stay in the file (`at`, rows * cols bytes into `TinyLm::raw`, read on demand
+    /// via positioned I/O into `WeightScratchSlot`); the per-row scales are copied to the heap (never a `&[f32]`
+    /// cast of the bytes, which need not be aligned) and were checked so that every int8 value restores finite.
     Q8 {
         at: usize,
         scales: Vec<f32>,
-        /// docs/spec/semantic-rerank.md §2.4: where the Apple path keeps this matrix restored/packed, purgeable between uses (B1).
-        #[cfg(target_vendor = "apple")]
-        slab: purgeable::PurgeableSlab,
-        /// ITEM-E §3.7 F8a: fixed at model construction so dense f32 and SME int8 panel slabs are never confused.
-        #[cfg(target_vendor = "apple")]
-        slab_kind: SlabKind,
     },
 }
 
@@ -2478,6 +2548,214 @@ impl Drop for ScratchLoan<'_> {
     }
 }
 
+/// Growable `u8` scratch buffer for streaming read-only Q8 model weights (`SEC-3B-05`):
+/// - On Unix (`#[cfg(unix)]`): backed by demand-zeroed `AnonBuf<u8>` so `trim_memory()` unmaps
+///   immediately and never leaves freed buffers in macOS `xzone_malloc` Deferred Reclaim.
+/// - On non-Unix (Windows) or Unix `mmap` fallback: backed by `Vec<u8>`.
+enum ScratchStorageU8 {
+    #[cfg(unix)]
+    Anon(crate::mmap::AnonBuf<u8>),
+    Heap(Vec<u8>),
+}
+
+impl ScratchStorageU8 {
+    #[inline]
+    fn cap(&self) -> usize {
+        match self {
+            #[cfg(unix)]
+            ScratchStorageU8::Anon(a) => a.len(),
+            ScratchStorageU8::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            #[cfg(unix)]
+            ScratchStorageU8::Anon(a) => a.as_mut_slice(),
+            ScratchStorageU8::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+struct ScratchBufU8 {
+    storage: ScratchStorageU8,
+}
+
+impl ScratchBufU8 {
+    fn with_heap_capacity(cap: Option<usize>) -> Self {
+        let mut v = Vec::new();
+        if let Some(n) = cap {
+            let _ = v.try_reserve(n);
+        }
+        Self { storage: ScratchStorageU8::Heap(v) }
+    }
+
+    fn with_capacity(cap: Option<usize>) -> Self {
+        #[cfg(unix)]
+        {
+            let storage = match cap {
+                Some(n) if n > 0 => match crate::mmap::AnonBuf::try_new_zeroed(n) {
+                    Some(a) => ScratchStorageU8::Anon(a),
+                    None => return Self::with_heap_capacity(None),
+                },
+                _ => ScratchStorageU8::Anon(crate::mmap::AnonBuf::try_new_zeroed(0).expect("zero-len AnonBuf")),
+            };
+            Self { storage }
+        }
+        #[cfg(not(unix))]
+        {
+            Self::with_heap_capacity(cap)
+        }
+    }
+
+    fn grow_to(&mut self, need: usize) {
+        match &mut self.storage {
+            #[cfg(unix)]
+            ScratchStorageU8::Anon(a) => {
+                if need <= a.len() {
+                    return;
+                }
+                let new_cap = need.max(a.len().saturating_mul(2));
+                if let Some(next) = crate::mmap::AnonBuf::try_new_zeroed(new_cap) {
+                    self.storage = ScratchStorageU8::Anon(next);
+                } else {
+                    self.storage = ScratchStorageU8::Heap(vec![0u8; need]);
+                }
+            }
+            ScratchStorageU8::Heap(v) => {
+                if need > v.len() {
+                    v.resize(need, 0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, need: usize) -> &mut [u8] {
+        if need > self.storage.cap() {
+            self.grow_to(need);
+        }
+        &mut self.storage.as_mut_slice()[..need]
+    }
+}
+
+/// Reusable per-model weight streaming working memory (`docs/spec/privacy.md` §5.2, `SEC-3B-01`, `SEC-3B-05`).
+///
+/// Strictly holds static read-only model weight bytes / restored f32 weights ONLY — NEVER user-derived
+/// activations or logits (`c_chunk` stays strictly local on the caller's stack/heap and drops before return).
+/// Intentionally does NOT implement `Debug`.
+struct WeightScratch {
+    q_buf: ScratchBufU8,
+    #[cfg(target_vendor = "apple")]
+    w_f32: ScratchBuf,
+}
+
+impl WeightScratch {
+    fn new(d: usize) -> Self {
+        let mat_elems = d.checked_mul(d).and_then(|dd| dd.checked_mul(4));
+        Self {
+            q_buf: ScratchBufU8::with_capacity(mat_elems),
+            // Both users restore at most `W_F32_BLOCK_BYTES` at a time (`mul_cols`, `mul_logits_route_a_stream`).
+            #[cfg(target_vendor = "apple")]
+            w_f32: ScratchBuf::with_capacity(Some(W_F32_BLOCK_BYTES / 4)),
+        }
+    }
+}
+
+/// Reusable model-owned weight streaming scratch and its trim flag (`SEC-3B-05`).
+/// Mirrors `ScratchSlot`: non-blocking `try_lock`, unwind-safe `drop_on_return`, and `Poisoned` reset.
+struct WeightScratchSlot {
+    cell: std::sync::Mutex<Option<WeightScratch>>,
+    drop_on_return: std::sync::atomic::AtomicBool,
+}
+
+impl WeightScratchSlot {
+    fn new() -> Self {
+        Self {
+            cell: std::sync::Mutex::new(None),
+            drop_on_return: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn drop_or_arm(&self) {
+        self.drop_on_return.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.cell.try_lock() {
+            Ok(mut g) => {
+                *g = None;
+                self.drop_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut g = p.into_inner();
+                *g = None;
+                self.cell.clear_poison();
+                self.drop_on_return.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn has(&self) -> bool {
+        match self.cell.try_lock() {
+            Ok(g) => g.is_some(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    #[cfg(test)]
+    fn poison_for_test(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = self.cell.lock().unwrap();
+            *g = Some(WeightScratch::new(64));
+            panic!("synthetic weight_scratch poison");
+        }));
+    }
+
+    #[cfg(test)]
+    fn is_poisoned_for_test(&self) -> bool {
+        self.cell.is_poisoned()
+    }
+}
+
+enum WeightScratchLoan<'a> {
+    Locked {
+        slot: &'a WeightScratchSlot,
+        guard: Option<std::sync::MutexGuard<'a, Option<WeightScratch>>>,
+    },
+    Temp(WeightScratch),
+}
+
+impl WeightScratchLoan<'_> {
+    fn as_mut(&mut self) -> &mut WeightScratch {
+        match self {
+            WeightScratchLoan::Locked { guard, .. } => {
+                guard.as_mut().and_then(|g| g.as_mut()).expect("tinylm weight scratch initialized on lock")
+            }
+            WeightScratchLoan::Temp(s) => s,
+        }
+    }
+}
+
+impl Drop for WeightScratchLoan<'_> {
+    fn drop(&mut self) {
+        if let WeightScratchLoan::Locked { slot, guard } = self {
+            if let Some(mut g) = guard.take() {
+                if slot.drop_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    *g = None;
+                    drop(g);
+                    return;
+                }
+                drop(g);
+                if slot.drop_on_return.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    slot.drop_or_arm();
+                }
+            }
+        }
+    }
+}
+
 pub struct TinyLm {
     n_head: usize,
     pub(crate) d: usize,
@@ -2525,6 +2803,9 @@ pub struct TinyLm {
     /// docs/spec/prediction.md §3.3 step 8: the prediction row's own scratch (`ll_pred`), made on first use; never lent to a rerank job; reclaimed by
     /// `TinyLm::trim_memory` like `scratch`.
     pred_scratch: ScratchSlot,
+    /// Reusable per-model weight streaming buffers (static model weights only; `SEC-3B-01`, `SEC-3B-05`).
+    /// Reclaimed by `TinyLm::trim_memory` alongside `scratch` and `pred_scratch`.
+    weight_scratch: WeightScratchSlot,
     /// docs/spec/prediction.md §3.3 step 8: how many rerank jobs (of every engine sharing this model) are planned, waiting or running (`RerankPending`).
     rerank_pending: std::sync::atomic::AtomicUsize,
     /// docs/spec/privacy.md §5.2: moves on every `forget_pred_prefix`; the row's cache keeps only this epoch's text, and a row job planned in an
@@ -2561,31 +2842,12 @@ impl Cursor<'_> {
         s
     }
     /// A 2-D matrix: f32 copied out; int8 left in the file (its offset) with its scales on the heap.
-    /// `sme_panel` selects the compact int8 SME panel slab layout for `emb` on SME-enabled macOS (F8a).
-    fn mat(&mut self, rows: usize, cols: usize, sme_panel: bool) -> Matrix {
-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-        let _ = sme_panel;
+    fn mat(&mut self, rows: usize, cols: usize) -> Matrix {
         let w = if self.int8 {
             let at = self.at;
             self.at += rows * cols;
             let scales = self.scales(rows);
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            let (slab, slab_kind) = if sme_panel {
-                let elem_len = tinylm_sme::panel_slab_f32_len(rows, cols).expect("sme emb panel size overflow");
-                (purgeable::PurgeableSlab::new(elem_len), SlabKind::SmeQ8Panel)
-            } else {
-                (purgeable::PurgeableSlab::new(rows * cols), SlabKind::F32Dense)
-            };
-            #[cfg(all(target_vendor = "apple", not(all(target_arch = "aarch64", target_os = "macos"))))]
-            let (slab, slab_kind) = (purgeable::PurgeableSlab::new(rows * cols), SlabKind::F32Dense);
-            Weights::Q8 {
-                at,
-                scales,
-                #[cfg(target_vendor = "apple")]
-                slab,
-                #[cfg(target_vendor = "apple")]
-                slab_kind,
-            }
+            Weights::Q8 { at, scales }
         } else {
             Weights::F32(self.f32s(rows * cols))
         };
@@ -2603,17 +2865,6 @@ impl Cursor<'_> {
         restore_rows(&self.b[at..at + rows * cols], &scales, cols, &mut out);
         out
     }
-}
-
-/// docs/spec/semantic-rerank.md §2.2: maps a regular file of at most `MAX_FILE` bytes read-only for staging (`StagedMapped::open_bounded`:
-/// one open, the checks on that handle, no `O_NOFOLLOW`). `Io`: unopenable, not a regular file, or the mapping failed; `Format`: empty or over the cap.
-fn map_bounded(path: &Path) -> Result<StagedMapped, TinyLmError> {
-    // SAFETY: the model files are never rewritten in place while loaded: every install path replaces them by rename or with the host stopped
-    // (docs/spec/models.md §2.2); the mapping lives as long as the model.
-    unsafe { StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(|e| match e {
-        MapError::Io => TinyLmError::Io,
-        MapError::Empty | MapError::TooLarge => TinyLmError::Format,
-    })
 }
 
 /// The exact length of a file of these sizes (`int8`: wtype 1), in u64 with every step checked: `None` when it does not even fit in 64 bits.
@@ -2646,14 +2897,59 @@ fn sjtl_len(header: usize, n_chars: usize, n_layer: usize, d: usize, ctx: usize,
         .try_fold(0u64, u64::checked_add)
 }
 
+/// Validated `.sjtl` metadata and 1D/F32 tensors returned by `TinyLm::parse_bytes_only` before
+/// binding either `SjtlBytes::File(BlockFile)` (0-VMA) or `SjtlBytes::Mem(Vec<u8>)`.
+struct ParsedSjtl {
+    n_head: usize,
+    d: usize,
+    ctx: usize,
+    chat: [(f64, f64, f64); 3],
+    formal: [(f64, f64, f64); 3],
+    levels: bool,
+    ng_sha: [u8; 32],
+    file_sha: String,
+    kn_sha: Option<[u8; 32]>,
+    left_len: Option<usize>,
+    boundary_k: Option<usize>,
+    ids: HashMap<char, u32>,
+    v: usize,
+    emb: Matrix,
+    pos: Vec<f32>,
+    lnf_w: Vec<f32>,
+    lnf_b: Vec<f32>,
+    layers: Vec<Layer>,
+}
+
 impl TinyLm {
-    /// Maps only a regular file of at most `MAX_FILE` bytes (`map_bounded`), parses and checks that staged mapping in place,
-    /// optionally computes `file_sha`, and seals the mapping before returning.
-    fn load_staged(path: &Path, hash_file: bool) -> Result<TinyLm, TinyLmError> {
-        TinyLm::parse_staged_with_backend(StagedSjtl::Map(map_bounded(path)?), hash_file, default_logits_backend())
+    /// Opens a regular file of at most `MAX_FILE` bytes (`mmap::open_regular_file`, preserving flags
+    /// without `O_NOFOLLOW`, `SEC-3B-09`), creates a transient `TempMapped` in an inner lexical scope
+    /// so it drops strictly before `file` on every normal and error path (`SEC-3A-02`, `SEC-3B-09`),
+    /// validates headers/scales and optionally computes SHA-256, unmaps the VMA completely, and
+    /// retains `SjtlBytes::File(BlockFile)` for positioned-I/O streaming (0 persistent VMA).
+    fn load_file_with_backend(path: &Path, hash_file: bool, logits_backend: LogitsBackend) -> Result<TinyLm, TinyLmError> {
+        let map_err = |e: MapError| match e {
+            MapError::Io => TinyLmError::Io,
+            MapError::Empty | MapError::TooLarge => TinyLmError::Format,
+        };
+        let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(map_err)?;
+        let parsed = {
+            // SAFETY: `file` is an already-opened regular file of checked length `0 < len <= MAX_FILE`;
+            // model files are never rewritten in place while loaded (replaced atomically by rename,
+            // docs/spec/models.md §2.2). `TempMapped` is `!Send + !Sync` and drops strictly before
+            // `file` leaves this function on both `Ok` and `Err` paths.
+            let mapped = unsafe { TempMapped::from_open_file(&file, len) }.map_err(map_err)?;
+            TinyLm::parse_bytes_only(&mapped, hash_file)?
+        };
+        let raw = SjtlBytes::File(crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(file), len));
+        Ok(TinyLm::finish_model(parsed, logits_backend, raw))
     }
 
-    /// Maps only a regular file of at most `MAX_FILE` bytes (`map_bounded`), parses that mapping in place, and seals it; the model keeps it.
+    fn load_staged(path: &Path, hash_file: bool) -> Result<TinyLm, TinyLmError> {
+        TinyLm::load_file_with_backend(path, hash_file, default_logits_backend())
+    }
+
+    /// Opens only a regular file of at most `MAX_FILE` bytes, validates via a transient mapping,
+    /// unmaps the VMA before returning, and retains a 0-VMA `BlockFile` handle.
     pub fn load(path: &Path) -> Result<TinyLm, TinyLmError> {
         TinyLm::load_staged(path, false)
     }
@@ -2661,10 +2957,8 @@ impl TinyLm {
     /// The one loader of the engine and the evaluation CLI (S7c-2a): `load`'s checks, then the pairing with `lm` — the n-gram
     /// model hash the file records must be `lm`'s, and the Kneser-Ney side file hash it records (docs/spec/models.md §3.5, §8.1: none for
     /// versions 1 to 3 and for an all-zero version 4 field) must be the one `lm` has loaded, all 32 bytes, or none when `lm` has none ("loaded" is about the file beside the model, not whether the formal profile scores with it).
-    /// A pairing check only, not an integrity check of the `.sjtl`. `file_sha256` is the hash of exactly the bytes parsed: computed on the staged
-    /// mapping strictly before `seal()` (one open, so the file hashed is the file parsed, hashed in place 64 bytes at a time with no copy and
-    /// zero post-seal re-fault). Measured: release build, the real tinylm.sjtl (14,638,352 bytes), 7 runs: the core's software SHA-256 takes
-    /// 35 to 52 ms (median about 37 ms), `parse` 5 to 9 ms.
+    /// A pairing check only, not an integrity check of the `.sjtl`. `file_sha256` is the hash of exactly the bytes parsed: computed on the
+    /// transient mapping strictly before it unmaps (one open, so the file hashed is the file parsed and retained by `BlockFile`, zero persistent VMA).
     pub fn load_paired(path: &Path, lm: &Lm) -> Result<TinyLm, TinyLmError> {
         let model = TinyLm::load_staged(path, true)?;
         if model.ngram_sha256() != lm.sha256() {
@@ -2679,36 +2973,41 @@ impl TinyLm {
     }
 
     /// Every check of the format; a bad file is an error, never a partial model. The model keeps a copy of `bytes` (its int8 matrices are read
-    /// from there); `load` maps the file instead.
+    /// from there); `load` keeps a 0-VMA `BlockFile` instead.
     pub fn parse(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
-        TinyLm::parse_staged_with_backend(StagedSjtl::Mem(bytes.to_vec()), false, default_logits_backend())
+        TinyLm::parse_mem_with_backend(bytes, default_logits_backend())
+    }
+
+    fn parse_mem_with_backend(bytes: &[u8], logits_backend: LogitsBackend) -> Result<TinyLm, TinyLmError> {
+        let parsed = TinyLm::parse_bytes_only(bytes, false)?;
+        Ok(TinyLm::finish_model(parsed, logits_backend, SjtlBytes::Mem(bytes.to_vec())))
     }
 
     #[cfg(all(test, target_vendor = "apple"))]
     fn parse_with_route_a(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
-        TinyLm::parse_staged_with_backend(StagedSjtl::Mem(bytes.to_vec()), false, LogitsBackend::RouteA)
+        TinyLm::parse_mem_with_backend(bytes, LogitsBackend::RouteA)
     }
 
     #[cfg(all(test, target_vendor = "apple"))]
     fn load_with_route_a(path: &Path) -> Result<TinyLm, TinyLmError> {
-        TinyLm::parse_staged_with_backend(StagedSjtl::Map(map_bounded(path)?), false, LogitsBackend::RouteA)
+        TinyLm::load_file_with_backend(path, false, LogitsBackend::RouteA)
     }
 
-    #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(test)]
     fn parse_with_sme(bytes: &[u8]) -> Result<TinyLm, TinyLmError> {
         assert!(tinylm_sme::sme_available(), "parse_with_sme requires SME hardware");
-        TinyLm::parse_staged_with_backend(StagedSjtl::Mem(bytes.to_vec()), false, LogitsBackend::Sme)
+        TinyLm::parse_mem_with_backend(bytes, LogitsBackend::Sme)
     }
 
-    #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(test)]
     fn load_with_sme(path: &Path) -> Result<TinyLm, TinyLmError> {
         assert!(tinylm_sme::sme_available(), "load_with_sme requires SME hardware");
-        TinyLm::parse_staged_with_backend(StagedSjtl::Map(map_bounded(path)?), false, LogitsBackend::Sme)
+        TinyLm::load_file_with_backend(path, false, LogitsBackend::Sme)
     }
 
-    fn parse_staged_with_backend(raw: StagedSjtl, hash_file: bool, logits_backend: LogitsBackend) -> Result<TinyLm, TinyLmError> {
-        let (n_head, d, ctx, chat, formal, levels, ng_sha, file_sha, kn_sha, left_len, boundary_k, ids, v, emb, pos, lnf_w, lnf_b, layers) = {
-        let bytes: &[u8] = &raw;
+    fn parse_bytes_only(bytes: &[u8], hash_file: bool) -> Result<ParsedSjtl, TinyLmError> {
         let bad = TinyLmError::Format;
         if bytes.len() < 12 {
             return Err(bad);
@@ -2791,23 +3090,22 @@ impl TinyLm {
             }
         }
         let mut r = Cursor { b: bytes, at: header + 4 * n_chars, int8, ok: true };
-        let emb_sme_panel = logits_backend == LogitsBackend::Sme;
         // The tensor order of export_sjtl.py: emb, pos, lnf_w, lnf_b, then for each layer ln1_w, ln1_b, qkv_w, qkv_b, proj_w, proj_b,
         // ln2_w, ln2_b, fc1_w, fc1_b, fc2_w, fc2_b (tinylm.LAYER_KEYS). Struct fields evaluate in source order.
-        let (emb, pos, lnf_w, lnf_b) = (r.mat(v, d, emb_sme_panel), r.dense(ctx, d), r.f32s(d), r.f32s(d));
+        let (emb, pos, lnf_w, lnf_b) = (r.mat(v, d), r.dense(ctx, d), r.f32s(d), r.f32s(d));
         let layers = (0..n_layer)
             .map(|_| Layer {
                 ln1_w: r.f32s(d),
                 ln1_b: r.f32s(d),
-                qkv_w: r.mat(d, 3 * d, false),
+                qkv_w: r.mat(d, 3 * d),
                 qkv_b: r.f32s(3 * d),
-                proj_w: r.mat(d, d, false),
+                proj_w: r.mat(d, d),
                 proj_b: r.f32s(d),
                 ln2_w: r.f32s(d),
                 ln2_b: r.f32s(d),
-                fc1_w: r.mat(d, 4 * d, false),
+                fc1_w: r.mat(d, 4 * d),
                 fc1_b: r.f32s(4 * d),
-                fc2_w: r.mat(4 * d, d, false),
+                fc2_w: r.mat(4 * d, d),
                 fc2_b: r.f32s(d),
             })
             .collect();
@@ -2816,9 +3114,7 @@ impl TinyLm {
         }
         let ng_sha = bytes[68..100].try_into().unwrap();
         let file_sha = if hash_file { crate::eval::sha256_hex(bytes) } else { String::new() };
-        (n_head, d, ctx, chat, formal, levels, ng_sha, file_sha, kn_sha, left_len, boundary_k, ids, v, emb, pos, lnf_w, lnf_b, layers)
-        };
-        Ok(TinyLm {
+        Ok(ParsedSjtl {
             n_head,
             d,
             ctx,
@@ -2837,6 +3133,29 @@ impl TinyLm {
             lnf_w,
             lnf_b,
             layers,
+        })
+    }
+
+    fn finish_model(p: ParsedSjtl, logits_backend: LogitsBackend, raw: SjtlBytes) -> TinyLm {
+        TinyLm {
+            n_head: p.n_head,
+            d: p.d,
+            ctx: p.ctx,
+            chat: p.chat,
+            formal: p.formal,
+            levels: p.levels,
+            ng_sha: p.ng_sha,
+            file_sha: p.file_sha,
+            kn_sha: p.kn_sha,
+            left_len: p.left_len,
+            boundary_k: p.boundary_k,
+            ids: p.ids,
+            v: p.v,
+            emb: p.emb,
+            pos: p.pos,
+            lnf_w: p.lnf_w,
+            lnf_b: p.lnf_b,
+            layers: p.layers,
             logits_backend,
             #[cfg(target_vendor = "apple")]
             logits_sme: std::sync::atomic::AtomicUsize::new(0),
@@ -2848,16 +3167,17 @@ impl TinyLm {
             inject_sme_error: std::sync::atomic::AtomicU8::new(0),
             scratch: ScratchSlot::new(),
             pred_scratch: ScratchSlot::new(),
+            weight_scratch: WeightScratchSlot::new(),
             rerank_pending: std::sync::atomic::AtomicUsize::new(0),
             pred_epoch: std::sync::atomic::AtomicU64::new(0),
-            raw: raw.seal(),
-        })
+            raw,
+        }
     }
 
-    /// Raw mapped/memory bytes for OS-level residency tests.
-    #[cfg(test)]
-    pub(crate) fn raw_bytes(&self) -> &[u8] {
-        &self.raw
+    /// Whether this model reads Q8 weight matrices from a 0-VMA `BlockFile` handle (`load` / `load_paired`),
+    /// rather than an in-memory `Vec<u8>` (`parse`).
+    pub fn is_file_backed(&self) -> bool {
+        self.raw.is_file()
     }
 
     /// Which logits matrix-multiply backend this model uses (ITEM-E §3.7 F8; immutable after load).
@@ -3145,16 +3465,13 @@ impl TinyLm {
         self.rerank_ll_with_hook(be, cands, k, || {})
     }
 
-    /// Reclaim cached inference working memory (the rerank jobs' `Scratch` and the prediction row's, docs/spec/prediction.md §3.3 step 8) and, on Apple platforms, mark all
-    /// unpinned purgeable weight slabs `VM_PURGABLE_EMPTY` (`docs/spec/semantic-rerank.md` §2.4,
-    /// `SEC-3A-01`, `SEC-3A-04`). Non-blocking and safe to call concurrently with reranks.
+    /// Reclaim cached inference working memory (`Scratch`, `pred_scratch`, and `WeightScratchSlot`;
+    /// `docs/spec/semantic-rerank.md` §2.4, `SEC-3A-01`, `SEC-3B-05`). Non-blocking and safe to call
+    /// concurrently with reranks.
     pub fn trim_memory(&self) {
         self.scratch.drop_or_arm();
         self.pred_scratch.drop_or_arm();
-        #[cfg(target_vendor = "apple")]
-        for slab in self.slabs() {
-            slab.empty_if_unpinned();
-        }
+        self.weight_scratch.drop_or_arm();
     }
 
     #[cfg(test)]
@@ -3171,6 +3488,29 @@ impl TinyLm {
     #[cfg(test)]
     pub(crate) fn has_pred_scratch(&self) -> bool {
         self.pred_scratch.has()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_weight_scratch(&self) -> bool {
+        self.weight_scratch.has()
+    }
+
+    fn borrow_weight_scratch(&self) -> WeightScratchLoan<'_> {
+        let make = || WeightScratch::new(self.d);
+        match self.weight_scratch.cell.try_lock() {
+            Ok(mut g) => {
+                g.get_or_insert_with(make);
+                WeightScratchLoan::Locked { slot: &self.weight_scratch, guard: Some(g) }
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut g = e.into_inner();
+                *g = None;
+                self.weight_scratch.cell.clear_poison();
+                g.get_or_insert_with(make);
+                WeightScratchLoan::Locked { slot: &self.weight_scratch, guard: Some(g) }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => WeightScratchLoan::Temp(make()),
+        }
     }
 
     fn borrow_scratch(&self) -> ScratchLoan<'_> {
@@ -3909,84 +4249,78 @@ impl TinyLm {
         layer_norm_into(x, &self.lnf_w, &self.lnf_b, ln);
     }
 
-    /// The int8 matrices in file order: the embedding, then each layer's qkv, proj, fc1 and fc2.
-    #[cfg(target_vendor = "apple")]
-    fn slabs(&self) -> impl Iterator<Item = &purgeable::PurgeableSlab> {
-        std::iter::once(&self.emb)
-            .chain(self.layers.iter().flat_map(|l| [&l.qkv_w, &l.proj_w, &l.fc1_w, &l.fc2_w]))
-            .filter_map(|m| match &m.w {
-                Weights::Q8 { slab, .. } => Some(slab),
-                Weights::F32(_) => None,
-            })
-    }
-
-    /// docs/spec/semantic-rerank.md §2.4: the B1 counters summed over this model's slabs (`PurgeableStats`), for the SEC-12 probe and the tests.
+    /// docs/spec/semantic-rerank.md §2.4: logits dispatch counters (plus zeroed legacy B1 slab fields
+    /// under Mode A unified streaming, where per-matrix `PurgeableSlab`s are retired in favor of
+    /// `WeightScratchSlot`).
     #[cfg(target_vendor = "apple")]
     pub fn purgeable_stats(&self) -> PurgeableStats {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut s = self.slabs().fold(PurgeableStats::default(), |mut s, slab| {
-            let c = slab.counts();
-            s.slab_count += 1;
-            s.alloc_ok += c.alloc_ok;
-            s.pin_ok += c.pin_ok;
-            s.volatile_ok += c.volatile_ok;
-            s.empty_rebuilds += c.empty_rebuilds;
-            s.fallbacks += c.fallbacks;
-            s.currently_volatile += usize::from(c.volatile_now);
-            s
-        });
-        s.logits_sme = self.logits_sme.load(Relaxed);
-        s.logits_sme_fallback = self.logits_sme_fallback.load(Relaxed);
-        s.logits_route_a = self.logits_route_a.load(Relaxed);
-        s
+        PurgeableStats {
+            logits_sme: self.logits_sme.load(Relaxed),
+            logits_sme_fallback: self.logits_sme_fallback.load(Relaxed),
+            logits_route_a: self.logits_route_a.load(Relaxed),
+            ..PurgeableStats::default()
+        }
     }
 
-    #[cfg(all(test, target_vendor = "apple"))]
-    fn total_restore_calls(&self) -> usize {
-        self.slabs().map(|s| s.restore_calls()).sum()
-    }
-
-    #[cfg(all(test, target_vendor = "apple"))]
-    fn slab_pin_counts(&self) -> Vec<usize> {
-        self.slabs().map(|s| s.counts().pin_ok).collect()
-    }
-
-    /// Row `id` of the embedding (d values) into `out`. An int8 embedding restores just that row from the file (SEC-09: the lookup never pins
-    /// the 20 MiB restored embedding); the values are the ones the whole restored matrix holds.
+    /// Row `id` of the embedding (d values) into `out`. An int8 embedding reads just that one row
+    /// (`d` bytes) via positioned I/O and restores it (`SEC-09`, `SEC-3B-01`).
     fn emb_row(&self, id: usize, out: &mut [f32]) {
         let d = self.d;
         match &self.emb.w {
             Weights::F32(w) => out.copy_from_slice(&w[id * d..][..d]),
-            Weights::Q8 { at, scales, .. } => restore_rows(&self.raw[at + id * d..][..d], &scales[id..id + 1], d, out),
+            Weights::Q8 { at, scales } => {
+                let off = at
+                    .checked_add(mul_checked(id, d))
+                    .unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                if d <= 512 {
+                    let mut row_q = [0u8; 512];
+                    let dst = &mut row_q[..d];
+                    self.raw.read_exact_at(off, dst);
+                    restore_rows(dst, &scales[id..id + 1], d, out);
+                } else {
+                    let mut row_q = vec![0u8; d];
+                    self.raw.read_exact_at(off, &mut row_q);
+                    restore_rows(&row_q, &scales[id..id + 1], d, out);
+                }
+            }
         }
     }
 
-    /// c (m x n) += a (m x k) . w, as `gemm` with the matrix `w` (k x n, or n x k transposed when `trans_b`). docs/spec/semantic-rerank.md §2.4:
-    /// an f32 matrix goes to `gemm` as it is. An int8 matrix: on Accelerate, restored whole into its purgeable slab (B1) and pinned for exactly this
-    /// one `cblas_sgemm`, the same call on the same values as with the expanded matrix; one pin at a time, released before return. When the slab is
-    /// not available (a Mach call failed, counted in `purgeable_stats().fallbacks`), and always on `Backend::Plain`, `gemm_q8`.
+    /// c (m x n) += a (m x k) . w, as `gemm` with the matrix `w` (k x n, or n x k transposed when `trans_b`).
+    /// Mode A unified streaming (`SEC-3B-01`, `SEC-3B-05`): reads Q8 bytes via positioned I/O into
+    /// `WeightScratchSlot::q_buf` (reclaimed by `trim_memory()`), restores column blocks into `w_f32` on Apple
+    /// Accelerate (`mul_cols`, which an f32 matrix goes through too, so the two forms give the same bits), or runs
+    /// unchanged `gemm_q8`/`rowpool::gemm_q8` on `Backend::Plain`.
     fn mul(&self, be: Backend, a: &[f32], w: &Matrix, c: &mut [f32], dims: (usize, usize, usize), trans_b: bool) {
         match &w.w {
-            Weights::F32(b) => gemm(be, a, b, c, dims, trans_b),
-            Weights::Q8 {
-                at,
-                scales,
+            Weights::F32(b) => {
+                // The same column blocks as an int8 matrix (`col_block`), so the two forms of one model give the same scores.
                 #[cfg(target_vendor = "apple")]
-                slab,
+                if be == Backend::Accelerate && !trans_b && col_block(dims.1, dims.2) < dims.2 {
+                    // Not split (`col_block` = n): `gemm` below on the resident rows is the call an unsplit int8 matrix makes.
+                    check_gemm(a, b, c, dims);
+                    let mut loan = self.borrow_weight_scratch();
+                    return mul_cols(a, &mut loan.as_mut().w_f32, c, dims, |col0, cur, out| copy_cols(b, dims.2, col0, cur, out));
+                }
+                gemm(be, a, b, c, dims, trans_b)
+            }
+            Weights::Q8 { at, scales } => {
+                let n_elems = mul_checked(w.rows, w.cols);
+                let mut loan = self.borrow_weight_scratch();
+                let ws = loan.as_mut();
+                let q = ws.q_buf.ensure_len(n_elems);
+                self.raw.read_exact_at(*at, q);
                 #[cfg(target_vendor = "apple")]
-                slab_kind,
-            } => {
-                let q = &self.raw[*at..*at + w.rows * w.cols];
+                if be == Backend::Accelerate && !trans_b {
+                    return mul_q8_cols(a, q, scales, &mut ws.w_f32, c, dims);
+                }
                 #[cfg(target_vendor = "apple")]
                 if be == Backend::Accelerate {
-                    assert_eq!(*slab_kind, SlabKind::F32Dense, "F8a: dense Accelerate mul requires F32Dense slab");
-                    if let Some(pin) = slab.pin(|dst| restore_rows(q, scales, w.cols, dst)) {
-                        return gemm(be, a, &pin, c, dims, trans_b);
-                    }
+                    let w_f32 = ws.w_f32.ensure_len(n_elems);
+                    restore_rows(q, scales, w.cols, w_f32);
+                    return gemm(be, a, w_f32, c, dims, trans_b);
                 }
-                // docs/spec/semantic-rerank.md §2.4: the not-transposed product splits by rows when this thread is in a pool's scope, on
-                // the portable path only: Accelerate's fallback here (a slab that could not be pinned) stays on one thread, so on Apple the
-                // pool stays idle unless the caller asked for Backend::Plain (the bench).
                 let ran = match rowpool::current() {
                     Some(pool) if !trans_b && be == Backend::Plain => pool.gemm_q8(selected_kernel(), a, q, scales, c, dims),
                     _ => gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b),
@@ -3997,15 +4331,70 @@ impl TinyLm {
         }
     }
 
-    /// Logits matrix product `c (m x V) += a (m x d) . emb^T` (ITEM-E §3.5, §3.6, §3.7 F1–F8b).
-    /// On `Backend::Plain` (Linux/Windows or explicit plain calls), runs the unchanged portable path.
-    /// On Apple (`Backend::Accelerate`), dispatches by this model's immutable `logits_backend`:
-    /// - `LogitsBackend::Sme` (macOS aarch64 with FEAT_SME, FEAT_SME2, SVL==64): uses the hand-written
-    ///   SME/SME2 fixed-order FMA kernel over the compact int8 panel slab (or direct mmap SME if
-    ///   `pin()` is refused; or SME F32 for `Weights::F32`). On runtime SME failure (`TPIDR2_EL0 != 0`
-    ///   or `SVL != 64`), drops any pin, counts `logits_sme_fallback`, restores `emb` into a temporary
-    ///   heap buffer, and runs Route A (F8b).
-    /// - `LogitsBackend::RouteA`: counts `logits_route_a` and runs `mul` (where `gemm` pads `m == 1` to `2`).
+    /// Bounded-memory Route A logits streaming helper for Apple (`Backend::Accelerate`, `SEC-3B-01`, `SEC-3B-05`):
+    /// streams `emb` in `chunk_n`-row chunks (an int8 `emb` restored into `<= 1 MiB` f32 in `WeightScratchSlot::w_f32`, an f32
+    /// `emb` sliced from its resident rows), keeping
+    /// user-derived `c_chunk` strictly local (dropped before return, never cached in `WeightScratchSlot`),
+    /// with copy-in/copy-out preserving exact `c += a · b^T` (`beta = 1.0`, `-0.0`) semantics.
+    #[cfg(target_vendor = "apple")]
+    fn mul_logits_route_a_stream(&self, a: &[f32], c: &mut [f32], (m, k, n): (usize, usize, usize)) {
+        assert!(
+            m.checked_mul(k) == Some(a.len())
+                && m.checked_mul(n) == Some(c.len())
+                && self.emb.rows == n
+                && self.emb.cols == k
+                && match &self.emb.w {
+                    Weights::F32(b) => n.checked_mul(k) == Some(b.len()),
+                    Weights::Q8 { scales, .. } => scales.len() == n,
+                },
+            "gemm: matrix lengths do not match"
+        );
+        if m == 0 || n == 0 {
+            return;
+        }
+        // An f32 `emb` goes through the same chunks as an int8 one (see `col_block`): the two forms of one model give the same scores.
+        let chunk_n = ((1usize << 20) / k.max(1).saturating_mul(4)).clamp(1, 512);
+        let mut c_chunk = vec![0f32; mul_checked(m, chunk_n)];
+        // Only an int8 `emb` needs the weight scratch; an f32 one is sliced in place.
+        let mut loan = matches!(self.emb.w, Weights::Q8 { .. }).then(|| self.borrow_weight_scratch());
+        for col0 in (0..n).step_by(chunk_n) {
+            let cur_n = (n - col0).min(chunk_n);
+            let chunk_elems = mul_checked(cur_n, k);
+            let w_f32: &[f32] = match &self.emb.w {
+                Weights::F32(b) => &b[col0 * k..col0 * k + chunk_elems],
+                Weights::Q8 { at, scales } => {
+                    let ws = loan.as_mut().expect("an int8 emb holds the weight scratch").as_mut();
+                    let q = ws.q_buf.ensure_len(chunk_elems);
+                    let off = at
+                        .checked_add(mul_checked(col0, k))
+                        .unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                    self.raw.read_exact_at(off, q);
+                    let w_f32 = ws.w_f32.ensure_len(chunk_elems);
+                    restore_rows(q, &scales[col0..col0 + cur_n], k, w_f32);
+                    w_f32
+                }
+            };
+            let cc = &mut c_chunk[..mul_checked(m, cur_n)];
+            for i in 0..m {
+                let row_off = i * n + col0;
+                cc[i * cur_n..(i + 1) * cur_n].copy_from_slice(&c[row_off..row_off + cur_n]);
+            }
+            gemm(Backend::Accelerate, a, w_f32, cc, (m, k, cur_n), true);
+            for i in 0..m {
+                let row_off = i * n + col0;
+                c[row_off..row_off + cur_n].copy_from_slice(&cc[i * cur_n..(i + 1) * cur_n]);
+            }
+        }
+    }
+
+    /// Logits matrix product `c (m x V) += a (m x d) . emb^T` (ITEM-E §3.5–§3.7, Slice 3B-1 Mode A).
+    /// - Apple (`Backend::Accelerate`):
+    ///   - `LogitsBackend::Sme`: streams Q8 `emb` via `tinylm_sme::gemm_q8_direct_stream` into `WeightScratchSlot::q_buf`
+    ///     (`<= 1 MiB` for `d <= 2048`). On runtime SME failure (`TPIDR2_EL0 != 0` / `SVL != 64`), resets `c` and
+    ///     falls back to bounded-memory `mul_logits_route_a_stream` (`SEC-3B-01`).
+    ///   - `LogitsBackend::RouteA`: streams via `mul_logits_route_a_stream`.
+    /// - `Backend::Plain` (Windows, Linux, explicit Plain calls): streams Q8 `emb` in `per`-aligned chunks
+    ///   into `WeightScratchSlot::q_buf` with inner `per`-row tiles directly into `c` (0 ULP match to `gemm_q8`, `SEC-3B-05`).
     fn mul_logits(&self, #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))] be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
         #[cfg(target_vendor = "apple")]
         if be == Backend::Accelerate {
@@ -4022,33 +4411,40 @@ impl TinyLm {
                     #[cfg(not(test))]
                     let injected: Option<tinylm_sme::SmeStatus> = None;
 
-                    let w = &self.emb;
-                    match &w.w {
-                        Weights::Q8 { at, scales, slab, slab_kind } => {
-                            assert_eq!(*slab_kind, SlabKind::SmeQ8Panel, "F8a: SME logits requires SmeQ8Panel slab");
-                            let q = &self.raw[*at..*at + w.rows * w.cols];
+                    match &self.emb.w {
+                        Weights::Q8 { at, scales } => {
                             let status = if let Some(err) = injected {
                                 err
-                            } else if let Some(guard) = slab.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(q, w.rows, w.cols, dst)) {
-                                let panel = tinylm_sme::slab_as_bytes(&guard);
-                                let st = tinylm_sme::gemm_q8_panel(a, panel, scales, c, dims);
-                                drop(guard);
-                                st
                             } else {
-                                // §3.5: slab pin refused; run exact same SME definition directly on mapped bytes.
-                                tinylm_sme::gemm_q8_direct(a, &self.raw, *at, scales, c, dims)
+                                let (_, k, _) = dims;
+                                let chunk_rows = tinylm_sme::stream_chunk_rows(k);
+                                let chunk_bytes = mul_checked(chunk_rows, k);
+                                let mut loan = self.borrow_weight_scratch();
+                                let q_buf = loan.as_mut().q_buf.ensure_len(chunk_bytes);
+                                tinylm_sme::gemm_q8_direct_stream(
+                                    a,
+                                    q_buf,
+                                    |row0, rows, dst| {
+                                        let off = at
+                                            .checked_add(mul_checked(row0, k))
+                                            .unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                                        debug_assert_eq!(dst.len(), rows * k);
+                                        self.raw.read_exact_at(off, dst);
+                                    },
+                                    scales,
+                                    c,
+                                    dims,
+                                )
                             };
                             if status == tinylm_sme::SmeStatus::Ok {
                                 self.logits_sme.fetch_add(1, Relaxed);
                                 return;
                             }
-                            // §3.6 / §3.7 F8b: SME returned failure code (TPIDR2_EL0 != 0 or SVL != 64);
-                            // guard is already dropped, restore f32 emb into temporary heap buffer and run Route A.
+                            // §3.6 / §3.7 F8b / SEC-3B-01: SME returned failure code (TPIDR2_EL0 != 0 or SVL != 64);
+                            // loan is already dropped, reset `c` and fall back to bounded-memory streaming Route A.
                             self.logits_sme_fallback.fetch_add(1, Relaxed);
                             c.fill(0.0);
-                            let mut tmp = vec![0f32; w.rows * w.cols];
-                            restore_rows(q, scales, w.cols, &mut tmp);
-                            gemm(Backend::Accelerate, a, &tmp, c, dims, true);
+                            self.mul_logits_route_a_stream(a, c, dims);
                             return;
                         }
                         Weights::F32(b) => {
@@ -4063,7 +4459,8 @@ impl TinyLm {
                             }
                             self.logits_sme_fallback.fetch_add(1, Relaxed);
                             c.fill(0.0);
-                            gemm(Backend::Accelerate, a, b, c, dims, true);
+                            // The same Route A chunks as an int8 `emb` (see `col_block`).
+                            self.mul_logits_route_a_stream(a, c, dims);
                             return;
                         }
                     }
@@ -4074,18 +4471,63 @@ impl TinyLm {
                 }
                 LogitsBackend::RouteA => {
                     self.logits_route_a.fetch_add(1, Relaxed);
-                    return self.mul(Backend::Accelerate, a, &self.emb, c, dims, true);
+                    self.mul_logits_route_a_stream(a, c, dims);
+                    return;
                 }
                 LogitsBackend::Plain => {}
             }
         }
-        // Portable / Backend::Plain path: unchanged for Linux, Windows, and explicit Backend::Plain calls.
+        // Portable / Backend::Plain path: stream Q8 `emb` in `per`-aligned chunks with inner `per`-row
+        // tiles directly into `c` (zero `c_chunk`, 0 ULP bit-identical to `gemm_q8`, `SEC-3B-05`).
         match &self.emb.w {
             Weights::F32(b) => gemm(Backend::Plain, a, b, c, dims, true),
-            Weights::Q8 { at, scales, .. } => {
-                let q = &self.raw[*at..*at + self.emb.rows * self.emb.cols];
-                let ran = gemm_q8(selected_kernel(), a, q, scales, c, dims, true);
-                assert!(ran, "the selected kernel is one this CPU has");
+            Weights::Q8 { at, scales } => {
+                let (m, k, n) = dims;
+                assert!(
+                    m.checked_mul(k) == Some(a.len())
+                        && m.checked_mul(n) == Some(c.len())
+                        && self.emb.rows == n
+                        && self.emb.cols == k
+                        && scales.len() == n,
+                    "gemm: matrix lengths do not match"
+                );
+                if m == 0 || n == 0 {
+                    return;
+                }
+                let kernel = selected_kernel();
+                let per = (32_768 / k.max(1)).clamp(1, 32);
+                let chunk_rows_raw = ((512usize << 10) / k.max(1)).clamp(per, 1024);
+                let chunk_rows = (chunk_rows_raw / per) * per;
+                let mut loan = self.borrow_weight_scratch();
+                let q_buf = loan.as_mut().q_buf.ensure_len(mul_checked(chunk_rows, k));
+                let mut tile = vec![0f32; mul_checked(per, k)];
+                for chunk0 in (0..n).step_by(chunk_rows) {
+                    let cur_rows = (n - chunk0).min(chunk_rows);
+                    let q_chunk = &mut q_buf[..mul_checked(cur_rows, k)];
+                    let off = at
+                        .checked_add(mul_checked(chunk0, k))
+                        .unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                    self.raw.read_exact_at(off, q_chunk);
+                    for local_r0 in (0..cur_rows).step_by(per) {
+                        let local_r1 = (local_r0 + per).min(cur_rows);
+                        let r0 = chunk0 + local_r0;
+                        let r1 = chunk0 + local_r1;
+                        let rows_in_tile = local_r1 - local_r0;
+                        let t = &mut tile[..rows_in_tile * k];
+                        restore_rows(&q_chunk[local_r0 * k..local_r1 * k], &scales[r0..r1], k, t);
+                        for i in 0..m {
+                            let ran = gemm_kernel(
+                                kernel,
+                                &a[i * k..][..k],
+                                t,
+                                &mut c[i * n + r0..i * n + r1],
+                                (1, k, rows_in_tile),
+                                true,
+                            );
+                            assert!(ran, "the selected kernel is one this CPU has");
+                        }
+                    }
+                }
             }
         }
     }
@@ -5106,7 +5548,12 @@ mod tests {
             assert_eq!(bits(&a), bits(&b), "{be:?}");
         }
         #[cfg(target_vendor = "apple")]
-        q.purgeable_stats().check().unwrap();
+        {
+            assert_eq!(q.purgeable_stats().slab_count, 0);
+            assert!(q.has_weight_scratch());
+            q.trim_memory();
+            assert!(!q.has_weight_scratch());
+        }
     }
 
     /// Apple platforms (macOS, and iOS for the simulator run) multiply through Accelerate, never the portable path.
@@ -5448,6 +5895,7 @@ mod tests {
             assert_eq!(m.rerank_ll_with(be, &["", ""], "\u{4e01}\u{4e02}").unwrap(), [0.0, 0.0]);
         }
         assert!(m.scratch.lock().unwrap().is_none(), "no Scratch was created for empty candidates");
+        assert!(!m.has_weight_scratch(), "no WeightScratch was created for empty candidates");
         #[cfg(target_vendor = "apple")]
         assert_eq!(m.purgeable_stats().pin_ok, 0, "no slab was pinned");
         // a batch with one scored candidate still scores it, and the empty one stays 0
@@ -5471,59 +5919,43 @@ mod tests {
         assert!(TinyLm::load(&path).unwrap().file_sha256().is_empty(), "`load` pairs with nothing");
     }
 
-    /// The slab of every int8 matrix of `m`.
-    #[cfg(target_vendor = "apple")]
-    fn slabs(m: &TinyLm) -> Vec<&purgeable::PurgeableSlab> {
-        m.slabs().collect()
-    }
-
-    /// SEC-03: a slab the system emptied (forced here; only an unpinned one, as the system only empties volatile memory) is restored on its next pin;
-    /// the scores stay bit for bit those before, and the B1 judge still passes (at least one restore per forcibly emptied slab counted; under parallel
-    /// test load macOS may also purge volatile slabs between batches of `ll_many`, so `empty_rebuilds` is checked as a delta >= `slab_count`).
+    /// Legacy `PurgeableStats::check()` unit checks (retained for API compatibility while Mode A retires
+    /// per-matrix slabs in favor of `WeightScratchSlot`).
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn b1_purge_empty_recovers_bit_for_bit() {
-        let m = TinyLm::parse(&random_file(true)).unwrap();
-        let items = test_items();
-        let pairs = as_pairs(&items);
-        let first = bits(&m.ll_many(&pairs).unwrap());
-        let s0 = m.purgeable_stats();
-        assert_eq!(s0.slab_count, 1 + 4 * 2, "unexpected slab_count={} ({s0:?})", s0.slab_count);
-        assert_eq!(s0.check(), Ok(()), "first purgeable_stats check failed: {s0:?}");
-        let e0 = s0.empty_rebuilds;
-        assert!(slabs(&m).iter().all(|s| s.force_empty()), "every slab emptied");
-        assert_eq!(bits(&m.ll_many(&pairs).unwrap()), first, "scores changed after forced purge");
-        let s1 = m.purgeable_stats();
-        let rebuilt = s1.empty_rebuilds.checked_sub(e0).unwrap_or_else(|| {
-            panic!("empty_rebuilds went backwards: {} < e0 {} ({s1:?})", s1.empty_rebuilds, e0);
-        });
-        assert!(
-            rebuilt >= s1.slab_count,
-            "empty_rebuilds {} - e0 {} = {} < slab_count {} ({s1:?})",
-            s1.empty_rebuilds,
-            e0,
-            rebuilt,
-            s1.slab_count
-        );
-        assert_eq!(s1.check(), Ok(()), "second purgeable_stats check failed: {s1:?}");
+    fn purgeable_stats_judge_rejects_fallbacks_and_empty_count() {
+        let synthetic = PurgeableStats {
+            slab_count: 33,
+            alloc_ok: 33,
+            pin_ok: 66,
+            volatile_ok: 66,
+            empty_rebuilds: 0,
+            fallbacks: 1,
+            currently_volatile: 33,
+            ..PurgeableStats::default()
+        };
+        assert_eq!(synthetic.check(), Err("fallbacks"));
+        assert_eq!(PurgeableStats { fallbacks: 0, ..synthetic }.check(), Ok(()));
+        assert_eq!(PurgeableStats { currently_volatile: 32, fallbacks: 0, ..synthetic }.check(), Err("currently_volatile"));
+        assert_eq!(PurgeableStats::default().check(), Err("slab_count"));
     }
 
-    /// SEC-03: 6 threads scoring through one model while another empties every unpinned slab as fast as it can: every result is bit for bit the
-    /// single-thread one, nothing falls back, and slabs really were emptied and restored.
-    #[cfg(target_vendor = "apple")]
+    /// Mode A streaming (`SEC-3B-05`): 6 threads scoring through one Q8 model concurrently while
+    /// another thread calls `trim_memory()` as fast as it can; every result stays bit-exact.
     #[test]
-    fn b1_concurrent_threads_and_purge_stress() {
+    fn mode_a_concurrent_threads_and_trim_stress() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let m = TinyLm::parse(&random_file(true)).unwrap();
         let items = test_items();
         let pairs = as_pairs(&items);
         let want = bits(&m.ll_many(&pairs).unwrap());
         let stop = AtomicBool::new(false);
-        let emptied = std::thread::scope(|sc| {
-            let purger = sc.spawn(|| {
+        let trims = std::thread::scope(|sc| {
+            let trimmer = sc.spawn(|| {
                 let mut n = 0usize;
                 while !stop.load(Ordering::Relaxed) {
-                    n += slabs(&m).iter().filter(|s| s.force_empty()).count();
+                    m.trim_memory();
+                    n += 1;
                     std::thread::yield_now();
                 }
                 n
@@ -5539,74 +5971,15 @@ mod tests {
                 .collect();
             let ok = workers.into_iter().all(|w| w.join().is_ok());
             stop.store(true, Ordering::Relaxed);
-            let n = purger.join().unwrap();
+            let n = trimmer.join().unwrap();
             assert!(ok, "a worker saw other scores");
             n
         });
-        let s = m.purgeable_stats();
-        s.check().unwrap();
-        assert!(emptied > 0 && s.empty_rebuilds > 0, "emptied {emptied}, rebuilt {}", s.empty_rebuilds);
-    }
-
-    /// SEC-03: a panic out of a restore (half the region already overwritten) poisons that slab's lock; it is recovered, the slab restores
-    /// again on the next pin, and the scores are bit for bit those of a model that never panicked.
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn b1_populate_panic_unwind_recovers() {
-        let items = test_items();
-        let pairs = as_pairs(&items);
-        let want = bits(&TinyLm::parse(&random_file(true)).unwrap().ll_many(&pairs).unwrap());
-        let m = TinyLm::parse(&random_file(true)).unwrap();
-        for at in [0, 3] {
-            slabs(&m)[at].inject(|i| i.panic_restore = true);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.ll_many(&pairs)));
-            assert!(r.is_err(), "slab {at}: the restore panicked");
-            slabs(&m)[at].inject(|i| i.panic_restore = false);
-            assert_eq!(bits(&m.ll_many(&pairs).unwrap()), want, "slab {at}");
-            // the next round finds slab `at` populated again: empty it so the injected panic is reached on the next one
-            slabs(&m).iter().for_each(|s| assert!(s.force_empty()));
-        }
-        assert_eq!(m.purgeable_stats().fallbacks, 0);
-    }
-
-    /// SEC-03, SEC-12: when the kernel refuses (`vm_allocate`, or `vm_purgable_control` on a later pin), the pin is refused, the product runs on the
-    /// portable path (the scores stay within the 1e-5 of docs/spec/semantic-rerank.md §2.4), `fallbacks` counts it, and the B1 judge rejects the
-    /// stats; synthetic stats with one fallback are rejected as well, and the same stats without it pass.
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn b1_kernel_error_falls_back_to_plain() {
-        let items = test_items();
-        let pairs = as_pairs(&items);
-        let want = TinyLm::parse(&random_file(true)).unwrap().ll_many(&pairs).unwrap();
-        let close = |got: &[f64]| got.iter().zip(&want).all(|(x, y)| (x - y).abs() < 1e-5);
-        let m = TinyLm::parse(&random_file(true)).unwrap();
-        slabs(&m).iter().for_each(|s| s.inject(|i| i.fail_alloc = true));
-        assert!(close(&m.ll_many(&pairs).unwrap()));
-        let s = m.purgeable_stats();
-        assert!(s.fallbacks > 0 && s.alloc_ok == 0 && s.pin_ok == 0, "{s:?}");
-        assert_eq!(s.check(), Err("fallbacks"));
-        slabs(&m).iter().for_each(|s| s.inject(|i| i.fail_alloc = false));
-        assert!(close(&m.ll_many(&pairs).unwrap()));
-        let before = m.purgeable_stats().fallbacks;
-        slabs(&m).iter().for_each(|s| s.inject(|i| i.fail_control = true));
-        assert!(close(&m.ll_many(&pairs).unwrap()));
-        let s = m.purgeable_stats();
-        assert!(s.fallbacks > before, "{s:?}");
-        assert_eq!(s.check(), Err("fallbacks"));
-        let synthetic = PurgeableStats {
-            slab_count: 33,
-            alloc_ok: 33,
-            pin_ok: 66,
-            volatile_ok: 66,
-            empty_rebuilds: 0,
-            fallbacks: 1,
-            currently_volatile: 33,
-            ..PurgeableStats::default()
-        };
-        assert_eq!(synthetic.check(), Err("fallbacks"));
-        assert_eq!(PurgeableStats { fallbacks: 0, ..synthetic }.check(), Ok(()));
-        assert_eq!(PurgeableStats { currently_volatile: 32, fallbacks: 0, ..synthetic }.check(), Err("currently_volatile"));
-        assert_eq!(PurgeableStats::default().check(), Err("slab_count"));
+        assert!(trims > 0);
+        m.trim_memory();
+        assert!(!m.has_scratch());
+        assert!(!m.has_weight_scratch());
+        assert_eq!(bits(&m.ll_many(&pairs).unwrap()), want);
     }
 
     // ---- ITEM-E Commit 1 (§0, §3.6, §3.7 F1–F9b, §5 #3): permanent probes, SME/Route A & security checks ----
@@ -5629,7 +6002,8 @@ mod tests {
                 Weights::F32(v) => v.clone(),
                 Weights::Q8 { at, scales, .. } => {
                     let mut out = vec![0f32; m.rows * m.cols];
-                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    let q = tl.raw.read_vec(*at, m.rows * m.cols);
+                    restore_rows(&q, scales, m.cols, &mut out);
                     out
                 }
             }
@@ -5740,6 +6114,49 @@ mod tests {
         assert_eq!(e1[0].to_bits(), ref_exp.unwrap()[0], "vvexpf len=1 mismatch");
     }
 
+    /// `mul_q8_cols` (column blocks of at most `W_F32_BLOCK_BYTES`, `ldc` = full width) gives the same bits as `gemm` on the whole
+    /// restored matrix for the four shipped linear shapes, on this host's default path and with the non-SME row tiling forced, at row
+    /// counts that hit the padded single row, the 16-row slabs and their 1-row tails. `fc2` (k = 2048) is the shape split into 4 blocks of
+    /// 128 columns; the others are 1–4 blocks of 512.
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn column_blocks_match_the_whole_matrix_bit_for_bit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tl = TinyLm::load(&root.join("data/lm/tinylm.sjtl")).unwrap();
+        let bits32 = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        // Widths: shipped d = 512, the d = 768 synthetic model, and a width with no even split (whole matrix).
+        for (k, n, want) in [(512, 1536, 512), (512, 512, 512), (512, 2048, 512), (2048, 512, 128), (768, 2304, 288), (768, 768, 256),
+            (768, 3072, 256), (3072, 768, 64), (512, 1031, 1031)]
+        {
+            assert_eq!(col_block(k, n), want, "col_block({k}, {n})");
+        }
+        let mut st = 0x3b1c_01b1_0c45_5eedu64;
+        for (li, l) in tl.layers.iter().enumerate().filter(|(i, _)| *i == 0 || *i == tl.layers.len() - 1) {
+            for (name, mat, bias) in [("qkv", &l.qkv_w, &l.qkv_b), ("proj", &l.proj_w, &l.proj_b), ("fc1", &l.fc1_w, &l.fc1_b), ("fc2", &l.fc2_w, &l.fc2_b)] {
+                let Weights::Q8 { at, scales, .. } = &mat.w else { panic!("{name}: the shipped model is int8") };
+                let (k, n) = (mat.rows, mat.cols);
+                let q = tl.raw.read_vec(*at, k * n);
+                let mut whole = vec![0f32; k * n];
+                restore_rows(&q, scales, n, &mut whole);
+                let mut w_f32 = ScratchBuf::with_capacity(Some(W_F32_BLOCK_BYTES / 4));
+                for force in [false, true] {
+                    for m in [1usize, 2, 3, 16, 17, 33, 64, 65, 130] {
+                        let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut st, 1.5)).collect();
+                        let mut want = bias_rows(bias, m);
+                        let mut got = want.clone();
+                        let _g = force.then(ForceNonSmeTileGuard::enter);
+                        gemm(Backend::Accelerate, &a, &whole, &mut want, (m, k, n), false);
+                        mul_q8_cols(&a, &q, scales, &mut w_f32, &mut got, (m, k, n));
+                        assert_eq!(bits32(&got), bits32(&want), "layer {li} {name} m={m} forced_tile={force}");
+                    }
+                }
+                // One block at most, or the whole matrix when no even split exists.
+                assert!(w_f32.len() * 4 <= W_F32_BLOCK_BYTES.max(k * n * 4), "{name}: w_f32 grew past one block");
+                assert_eq!(n % col_block(k, n), 0, "{name}: blocks split the width evenly");
+            }
+        }
+    }
+
     /// Issue #401 regression & parity test for non-SME Apple `NON_SME_MAX_M = 16` row-tiling:
     /// (a) On SME macOS hosts, forced-tiled `gemm` matches default untiled SME `gemm` bit-for-bit
     ///     (0 ULP) across all 5 shipping shapes (`qkv`, `proj`, `fc1`, `fc2`, `emb`).
@@ -5787,7 +6204,8 @@ mod tests {
                 Weights::F32(v) => v.clone(),
                 Weights::Q8 { at, scales, .. } => {
                     let mut out = vec![0f32; m.rows * m.cols];
-                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    let q = tl.raw.read_vec(*at, m.rows * m.cols);
+                    restore_rows(&q, scales, m.cols, &mut out);
                     out
                 }
             }
@@ -6123,8 +6541,9 @@ mod tests {
         let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
         let (k, n) = (tl.d, tl.v);
         assert_eq!((k, n), (512, 10378));
+        let raw_bytes = tl.raw.read_all_for_test();
         let (at, bq, scales) = match &tl.emb.w {
-            Weights::Q8 { at, scales, .. } => (*at, &tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::Q8 { at, scales, .. } => (*at, &raw_bytes[*at..*at + n * k], scales.as_slice()),
             Weights::F32(_) => panic!("expected Q8 emb"),
         };
         let mut emb_f32 = vec![0f32; n * k];
@@ -6174,7 +6593,7 @@ mod tests {
 
                     if m <= 72 || m == 256 {
                         let mut c_dir = c_nz_all[..m * n].to_vec();
-                        assert_eq!(tinylm_sme::gemm_q8_direct(a, &tl.raw, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                        assert_eq!(tinylm_sme::gemm_q8_direct(a, &raw_bytes, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
                         assert_eq!(bits32(&c_dir), want_nz, "real emb q8_direct m={m}");
                         let mut c_f32 = c_nz_all[..m * n].to_vec();
                         assert_eq!(tinylm_sme::gemm_f32_trans_b(a, &emb_f32, &mut c_f32, (m, k, n)), tinylm_sme::SmeStatus::Ok);
@@ -6231,8 +6650,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
         let (k, n) = (tl.d, tl.v);
+        let raw_bytes = tl.raw.read_all_for_test();
         let (at, bq, scales) = match &tl.emb.w {
-            Weights::Q8 { at, scales, .. } => (*at, &tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::Q8 { at, scales, .. } => (*at, &raw_bytes[*at..*at + n * k], scales.as_slice()),
             Weights::F32(_) => panic!("expected Q8 emb"),
         };
         let mut emb_f32 = vec![0f32; n * k];
@@ -6261,7 +6681,7 @@ mod tests {
 
             if matches!(m, 2 | 17 | 65) {
                 let mut c_dir = vec![0f32; m * n];
-                assert_eq!(tinylm_sme::gemm_q8_direct(a, &tl.raw, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
+                assert_eq!(tinylm_sme::gemm_q8_direct(a, &raw_bytes, at, scales, &mut c_dir, (m, k, n)), tinylm_sme::SmeStatus::Ok);
                 assert_eq!(bits32(&c_dir), want, "SME q8_direct vs Accelerate(m={m}) mismatch");
                 let mut c_f32 = vec![0f32; m * n];
                 assert_eq!(tinylm_sme::gemm_f32_trans_b(a, &emb_f32, &mut c_f32, (m, k, n)), tinylm_sme::SmeStatus::Ok);
@@ -6284,7 +6704,8 @@ mod tests {
                 Weights::F32(v) => v.clone(),
                 Weights::Q8 { at, scales, .. } => {
                     let mut out = vec![0f32; m.rows * m.cols];
-                    restore_rows(&tl.raw[*at..*at + m.rows * m.cols], scales, m.cols, &mut out);
+                    let q = tl.raw.read_vec(*at, m.rows * m.cols);
+                    restore_rows(&q, scales, m.cols, &mut out);
                     out
                 }
             }
@@ -6388,7 +6809,7 @@ mod tests {
             assert_eq!(sme_bits, ra_bits, "SME and Route A must produce identical LL bits on all §3.6(iv) cases");
             let s = sme.purgeable_stats();
             assert!(s.logits_sme > 0 && s.logits_sme_fallback == 0 && s.logits_route_a == 0, "{s:?}");
-            s.check().unwrap();
+            assert_eq!(s.slab_count, 0, "{s:?}");
         }
     }
 
@@ -6475,14 +6896,9 @@ mod tests {
                 assert!(m_sme.purgeable_stats().logits_sme_fallback > prev, "{label}: expected logits_sme_fallback increment on {err_name}");
             }
 
-            // §3.5: emb slab pin()==None -> SME direct-mmap variant (0 bit diffs, counts slab fallback + logits_sme)
+            // Mode A: SME always streams via `gemm_q8_direct_stream` with 0 per-matrix slabs.
             if label == "Q8" {
-                let m_dir = TinyLm::parse_with_sme(&bytes).unwrap();
-                slabs(&m_dir)[0].inject(|i| i.fail_alloc = true); // emb slab is index 0
-                let got_dir = bits(&m_dir.ll_many(&pairs).unwrap());
-                assert_eq!(got_dir, want_sme, "Q8 direct-mmap SME fallback mismatch");
-                let sd = m_dir.purgeable_stats();
-                assert!(sd.fallbacks > 0 && sd.logits_sme > 0 && sd.logits_sme_fallback == 0, "{sd:?}");
+                assert_eq!(m_sme.purgeable_stats().slab_count, 0);
             }
         }
     }
@@ -6975,8 +7391,9 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let tl = TinyLm::load_with_sme(&root.join("data/lm/tinylm.sjtl")).unwrap();
         let (k, n) = (tl.d, tl.v);
+        let raw_bytes = tl.raw.read_all_for_test();
         let (bq, scales) = match &tl.emb.w {
-            Weights::Q8 { at, scales, .. } => (&tl.raw[*at..*at + n * k], scales.as_slice()),
+            Weights::Q8 { at, scales, .. } => (&raw_bytes[*at..*at + n * k], scales.as_slice()),
             Weights::F32(_) => panic!("expected Q8 emb"),
         };
         let slab = purgeable::PurgeableSlab::new(tinylm_sme::panel_slab_f32_len(n, k).unwrap());
@@ -7042,7 +7459,10 @@ mod tests {
         let (k, n) = (tl.d, tl.v);
         let mut emb_f32 = vec![0f32; n * k];
         match &tl.emb.w {
-            Weights::Q8 { at, scales, .. } => restore_rows(&tl.raw[*at..*at + n * k], scales, k, &mut emb_f32),
+            Weights::Q8 { at, scales, .. } => {
+                let q = tl.raw.read_vec(*at, n * k);
+                restore_rows(&q, scales, k, &mut emb_f32);
+            }
             Weights::F32(v) => emb_f32.copy_from_slice(v),
         }
 
@@ -7246,7 +7666,7 @@ mod tests {
         });
 
         let s = tl.purgeable_stats();
-        s.check().unwrap();
+        assert_eq!(s.slab_count, 0, "{s:?}");
         assert!(s.logits_sme >= (1 + n_threads * rounds) * 2, "{s:?}");
         assert_eq!(s.logits_sme_fallback, 0, "{s:?}");
         assert_eq!(s.logits_route_a, 0, "{s:?}");
@@ -7851,11 +8271,10 @@ mod tests {
         }
     }
 
-    /// ITEM-E §5 #3 (e): after warmup on a `d = 512` (`>= APPLE_PREFIX_KV_MIN_D`) int8 model, two
-    /// subsequent `rerank_ll` calls exercise the shared prefix-KV path, allocate no new slabs,
-    /// trigger no unprompted restores (`restore_calls` delta <= `empty_rebuilds` delta, immune to
-    /// real OS memory pressure), keep `fallbacks == 0`, and stay within the §3.2/§3.5 pin-count
-    /// bounds (`<= 2` pins per linear matrix per call, `<= 1` pin for `emb` per call).
+    /// ITEM-E §5 #3 (e) under Mode A: after warmup on a `d = 512` (`>= APPLE_PREFIX_KV_MIN_D`)
+    /// int8 model, two subsequent `rerank_ll` calls exercise the shared prefix-KV path, keep
+    /// `slab_count == 0` / `fallbacks == 0`, reuse `WeightScratchSlot`, and invoke logits at most
+    /// once per `rerank_ll` call (`<= 2` across 2 calls).
     #[cfg(target_vendor = "apple")]
     #[test]
     fn prefix_kv_no_extra_restore() {
@@ -7878,7 +8297,7 @@ mod tests {
                 "{label}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
             );
 
-            // Warmup call: allocates and populates every slab once via the shared prefix-KV path.
+            // Warmup call via the shared prefix-KV path.
             let c_warm0 = prefix_kv_counter::count();
             let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
             let c_warm1 = prefix_kv_counter::count();
@@ -7889,25 +8308,15 @@ mod tests {
                 c_warm1 - c_warm0
             );
             let s0 = m.purgeable_stats();
-            assert_eq!(s0.check(), Ok(()), "{label}: warmup s0.check() failed: {s0:?}");
-            let r0 = m.total_restore_calls();
-            let pins0 = m.slab_pin_counts();
-            assert_eq!(
-                pins0.len(),
-                s0.slab_count,
-                "{label}: pins0.len()={} != slab_count={}",
-                pins0.len(),
-                s0.slab_count
-            );
+            assert_eq!(s0.slab_count, 0, "{label}: Mode A must allocate 0 slabs: {s0:?}");
+            assert!(m.has_weight_scratch(), "{label}: WeightScratchSlot should be populated");
 
-            // Two more reranks with no injected purge.
+            // Two more reranks.
             let c0 = prefix_kv_counter::count();
             let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
             let _ = m.rerank_ll_with(Backend::Accelerate, &cands, &k).unwrap();
             let c1 = prefix_kv_counter::count();
             let s1 = m.purgeable_stats();
-            let r1 = m.total_restore_calls();
-            let pins1 = m.slab_pin_counts();
 
             assert_eq!(
                 c1 - c0,
@@ -7915,42 +8324,15 @@ mod tests {
                 "{label}: expected 2 shared prefix-KV calls across 2 reranks: counter {c0}->{c1} (delta={})",
                 c1 - c0
             );
-            assert_eq!(
-                s1.alloc_ok,
-                s0.alloc_ok,
-                "{label}: unexpected slab allocation after warmup: alloc_ok {} -> {} (delta={})",
-                s0.alloc_ok,
-                s1.alloc_ok,
-                s1.alloc_ok.saturating_sub(s0.alloc_ok)
-            );
-            assert_eq!(s1.fallbacks, 0, "{label}: unexpected Mach fallback: fallbacks={} (stats={s1:?})", s1.fallbacks);
-            assert_eq!(s1.check(), Ok(()), "{label}: post-rerank s1.check() failed: {s1:?}");
+            assert_eq!(s1.slab_count, 0, "{label}: unexpected slab under Mode A: {s1:?}");
+            assert_eq!(s1.fallbacks, 0, "{label}: unexpected fallback: {s1:?}");
+            let logits0 = s0.logits_sme + s0.logits_route_a;
+            let logits1 = s1.logits_sme + s1.logits_route_a;
             assert!(
-                r1 - r0 <= s1.empty_rebuilds - s0.empty_rebuilds,
-                "{label}: extra restore without kernel purge: restore_delta={} ({r0}->{r1}), empty_rebuilds_delta={} ({}->{})",
-                r1 - r0,
-                s1.empty_rebuilds - s0.empty_rebuilds,
-                s0.empty_rebuilds,
-                s1.empty_rebuilds
+                logits1 - logits0 <= 2,
+                "{label}: emb logits delta={} ({logits0}->{logits1}) > 2",
+                logits1 - logits0
             );
-            // §3.5: emb slab pinned at most 1x per rerank_ll (<= 2 across 2 calls);
-            // §3.2: every linear matrix pinned at most 2x per rerank_ll (<= 4 across 2 calls).
-            assert!(
-                pins1[0] - pins0[0] <= 2,
-                "{label}: emb pin delta={} ({}->{}) > 2",
-                pins1[0] - pins0[0],
-                pins0[0],
-                pins1[0]
-            );
-            for idx in 1..pins1.len() {
-                assert!(
-                    pins1[idx] - pins0[idx] <= 4,
-                    "{label}: linear slab {idx} pin delta={} ({}->{}) > 4",
-                    pins1[idx] - pins0[idx],
-                    pins0[idx],
-                    pins1[idx]
-                );
-            }
         };
 
         check("default", &TinyLm::parse(&bytes).unwrap());
@@ -7962,10 +8344,9 @@ mod tests {
         }
     }
 
-    /// ITEM-E §5 #3 (f): forcing slabs empty (both `emb` — SME int8 panel on SME path / f32 on
-    /// Route A — and layer 0 `qkv`) between the prefix pass and the suffix pass on a `d = 512`
-    /// (`>= APPLE_PREFIX_KV_MIN_D`) int8 model recovers cleanly and stays bit-for-bit identical
-    /// to per-candidate `ll_many_with`.
+    /// ITEM-E §5 #3 (f) under Mode A: calling `trim_memory()` between the prefix pass and the suffix
+    /// pass (reclaiming `WeightScratchSlot` mid-forward-pass and arming `drop_on_return` on `ScratchSlot`)
+    /// recovers cleanly and stays bit-for-bit identical to per-candidate `ll_many_with`.
     #[cfg(target_vendor = "apple")]
     #[test]
     fn prefix_kv_survives_purge_between_passes() {
@@ -7989,18 +8370,15 @@ mod tests {
                 "{label}: test input saved={saved} < MIN_SAVED_PREFIX_ROWS={MIN_SAVED_PREFIX_ROWS}"
             );
 
-            // Compute per-candidate reference (also allocates & warms all slabs).
             let want = bits(&m.ll_many_with(Backend::Accelerate, &items).unwrap());
-            let eb0 = m.purgeable_stats().empty_rebuilds;
 
             let c0 = prefix_kv_counter::count();
             let mut hook_ran = false;
             let got = m
                 .rerank_ll_with_hook(Backend::Accelerate, &cands, &k, || {
                     hook_ran = true;
-                    let sl = slabs(m);
-                    assert!(sl[0].force_empty(), "{label}: emb slab must be volatile between passes");
-                    assert!(sl[1].force_empty(), "{label}: layer 0 qkv slab must be volatile between passes");
+                    m.trim_memory();
+                    assert!(!m.has_weight_scratch(), "{label}: WeightScratchSlot must drop immediately between passes");
                 })
                 .unwrap();
             let c1 = prefix_kv_counter::count();
@@ -8012,17 +8390,9 @@ mod tests {
                 c1 - c0
             );
             assert!(hook_ran, "{label}: between_passes hook must execute on shared-prefix path");
-            assert_eq!(bits(&got), want, "{label}: purge between passes altered LL bits");
-            let s = m.purgeable_stats();
-            assert!(
-                s.empty_rebuilds >= eb0 + 2,
-                "{label}: expected >= 2 empty rebuilds (emb + layer0 qkv), got {} -> {} (delta={})",
-                eb0,
-                s.empty_rebuilds,
-                s.empty_rebuilds.saturating_sub(eb0)
-            );
-            assert_eq!(s.fallbacks, 0, "{label}: unexpected Mach fallback: fallbacks={} (stats={s:?})", s.fallbacks);
-            assert_eq!(s.check(), Ok(()), "{label}: post-purge s.check() failed: {s:?}");
+            assert_eq!(bits(&got), want, "{label}: trim_memory between passes altered LL bits");
+            assert!(!m.has_scratch(), "{label}: ScratchSlot armed drop_on_return must drop when rerank returns");
+            assert_eq!(m.purgeable_stats().slab_count, 0);
         };
 
         check("route-a", &TinyLm::parse_with_route_a(&bytes).unwrap());
@@ -8750,61 +9120,211 @@ mod tests {
         for h in hs {
             h.join().expect("worker thread panicked");
         }
-        // Final idle trim leaves scratch == None and (on Apple) PurgeableStats::check() valid.
+        // Final idle trim leaves scratch == None and weight_scratch == None.
         m.trim_memory();
         assert!(!m.has_scratch(), "final idle trim must reclaim Scratch");
+        assert!(!m.has_weight_scratch(), "final idle trim must reclaim WeightScratch");
         #[cfg(target_vendor = "apple")]
         {
-            m.purgeable_stats().check().expect("PurgeableStats::check() after concurrent trim_memory");
+            assert_eq!(m.purgeable_stats().slab_count, 0);
             let after = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}\u{4e01}").unwrap());
             assert_eq!(after, want);
-            m.purgeable_stats().check().expect("PurgeableStats::check() after post-trim rerank");
+            assert!(m.has_weight_scratch());
+            m.trim_memory();
+            assert!(!m.has_weight_scratch());
         }
     }
 
-    /// SEC-3A-04 (Apple): `PurgeableSlab::empty_if_unpinned` skips pinned slabs, empties unpinned
-    /// slabs (`VM_PURGABLE_EMPTY`), recovers poisoned mutex with `clear_poison()`, preserves
-    /// `alloc_ok`/`PurgeableStats::check()`, and rebuilds bit-exact outputs on next rerank.
-    #[cfg(target_vendor = "apple")]
+    /// `SEC-3B-05` + `SEC-3B-09`: `WeightScratchSlot` non-blocking contention, mid-loan `trim_memory()`
+    /// arming `drop_on_return`, poison reset (`*g = None` + `clear_poison()`), and `SjtlBytes::Mem` OOB
+    /// panicking with static pathless `IO_PANIC_MSG`.
     #[test]
-    fn apple_purgeable_slab_empty_if_unpinned_respects_pin_recovers_poison_and_passes_stats() {
+    fn weight_scratch_slot_trim_poison_recovery_and_mem_oob() {
         let bytes = random_file_dims(Store::Int8, 1, 2, 32, 16, 64);
         let m = TinyLm::parse(&bytes).unwrap();
+        assert!(!m.is_file_backed(), "TinyLm::parse must be memory-backed");
         let cands = ["\u{4e00}\u{4e01}", "\u{4e01}\u{4e00}"];
         let want = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
-        let s0 = m.purgeable_stats();
-        s0.check().expect("premise: initial stats check");
+        assert!(m.has_weight_scratch());
 
-        // Pin one slab; empty_if_unpinned must NOT empty it while pinned.
-        let first_slab = m.slabs().next().expect("at least one slab");
+        // 1. Mid-loan trim_memory() arms drop_on_return (non-blocking) and drops on loan return.
         {
-            let _guard = first_slab.pin(|dst| dst.fill(0.0)).expect("pin first slab");
-            first_slab.empty_if_unpinned();
-            assert!(!first_slab.is_empty_now(), "pinned slab must never be emptied");
+            let _loan = m.borrow_weight_scratch();
+            m.trim_memory();
+            // While loan is held, a concurrent caller receives a Temp WeightScratch without blocking.
+            let mut concurrent = m.borrow_weight_scratch();
+            assert!(matches!(concurrent, WeightScratchLoan::Temp(_)));
+            let _ = concurrent.as_mut().q_buf.ensure_len(128);
         }
+        assert!(!m.has_weight_scratch(), "armed drop_on_return must clear WeightScratch on loan return");
 
-        // Poison the slab mutex; empty_if_unpinned must recover, clear poison, and empty it.
-        first_slab.poison_for_test();
-        assert!(first_slab.is_poisoned_for_test());
-        first_slab.empty_if_unpinned();
-        assert!(!first_slab.is_poisoned_for_test(), "empty_if_unpinned must call clear_poison()");
-        assert!(first_slab.is_empty_now(), "unpinned slab must transition to VM_PURGABLE_EMPTY");
-
-        // Full model trim empties all slabs while preserving alloc_ok and PurgeableStats::check().
+        // 2. Poisoned WeightScratchSlot: drop_or_arm() clears poison & resets *g = None.
+        m.weight_scratch.poison_for_test();
+        assert!(m.weight_scratch.is_poisoned_for_test());
         m.trim_memory();
-        let s1 = m.purgeable_stats();
-        s1.check().expect("stats check right after trim_memory");
-        assert_eq!(s1.alloc_ok, s0.alloc_ok, "trim_memory must not deallocate/reallocate slab VM");
-        for slab in m.slabs() {
-            assert!(slab.is_empty_now(), "every unpinned slab should be VM_PURGABLE_EMPTY after trim");
+        assert!(!m.weight_scratch.is_poisoned_for_test(), "trim_memory must call clear_poison()");
+        assert!(!m.has_weight_scratch(), "trim_memory must reset poisoned slot to None");
+
+        // 3. Poisoned WeightScratchSlot: borrow_weight_scratch() resets *g = None + clear_poison() and scores bit-exact.
+        m.weight_scratch.poison_for_test();
+        assert!(m.weight_scratch.is_poisoned_for_test());
+        let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
+        assert_eq!(got, want, "rerank after poisoned WeightScratchSlot must be bit-exact");
+        assert!(!m.weight_scratch.is_poisoned_for_test(), "borrow_weight_scratch must call clear_poison()");
+
+        // 4. SEC-3B-09: SjtlBytes::Mem OOB panics with static pathless IO_PANIC_MSG.
+        for (off, len) in [(m.raw.len(), 1usize), (usize::MAX, 1usize), (m.raw.len().saturating_sub(2), 4usize)] {
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dst = vec![0u8; len];
+                m.raw.read_exact_at(off, &mut dst);
+            }))
+            .expect_err("SjtlBytes::Mem OOB must panic");
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("");
+            assert_eq!(msg, crate::block_cache::IO_PANIC_MSG);
+        }
+    }
+
+    /// `SEC-3B-01` + `SEC-3B-05`: 0-ULP bit-for-bit parity of Mode A streaming `mul_logits` across
+    /// `Backend::Plain`, Apple `RouteA`, and Apple `Sme` for both zero and non-zero pre-filled `c`
+    /// (including `-0.0` entries) across `m in {1, 2, 17, 65}` on a vocabulary (`V = 2186`) past one SME chunk (`stream_chunk_rows(512)` = 2048 rows): SME reads a second, 138-row chunk and Route A (512-column chunks) ends on a 138-column tail, the tail width of the shipped `V = 10378`. A much narrower Route A tail is not in this class: `V = 2051` (3 columns) differs by 2-5 ULP on M6 (`docs/spec/semantic-rerank.md` §2.4).
+    #[test]
+    fn mode_a_mul_logits_zero_ulp_parity_zero_and_nonzero_c() {
+        let (n_layer, n_head, d, ctx, v) = (1usize, 8usize, 512usize, 16usize, 2186usize);
+        let bytes = random_file_dims(Store::Int8, n_layer, n_head, d, ctx, v);
+        let m_plain = TinyLm::parse(&bytes).unwrap();
+        let (at, scales) = match &m_plain.emb.w {
+            Weights::Q8 { at, scales } => (*at, scales.as_slice()),
+            Weights::F32(_) => panic!("expected Q8 emb"),
+        };
+        let emb_q = m_plain.raw.read_vec(at, v * d);
+        let mut emb_f32 = vec![0f32; v * d];
+        restore_rows(&emb_q, scales, d, &mut emb_f32);
+
+        let bits32 = |s: &[f32]| -> Vec<u32> { s.iter().map(|x| x.to_bits()).collect() };
+        let mut st = 0x51a7_3b01_3b05_0001u64;
+        let a_all: Vec<f32> = (0..65 * d).map(|_| rnd(&mut st, 1.5)).collect();
+        let c_nz_all: Vec<f32> = (0..65 * v)
+            .map(|idx| if idx % 11 == 0 { -0.0 } else { rnd(&mut st, 0.5) })
+            .collect();
+
+        #[cfg(target_vendor = "apple")]
+        let m_ra = TinyLm::parse_with_route_a(&bytes).unwrap();
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let m_sme = tinylm_sme::sme_available().then(|| TinyLm::parse_with_sme(&bytes).unwrap());
+
+        for &m in &[1usize, 2, 17, 65] {
+            let a = &a_all[..m * d];
+            for (c_label, c_init) in [("zero", vec![0.0f32; m * v]), ("nonzero", c_nz_all[..m * v].to_vec())] {
+                // Plain: must match unchunked `gemm_q8(..., trans_b = true)` 0 ULP.
+                let mut ref_plain = c_init.clone();
+                assert!(gemm_q8(selected_kernel(), a, &emb_q, scales, &mut ref_plain, (m, d, v), true));
+                let mut got_plain = c_init.clone();
+                m_plain.mul_logits(Backend::Plain, a, &mut got_plain, (m, d, v));
+                assert_eq!(bits32(&got_plain), bits32(&ref_plain), "Plain mul_logits parity mismatch m={m} c={c_label}");
+
+                // Apple Route A: must match unchunked `gemm(Backend::Accelerate, ..., trans_b = true)` 0 ULP.
+                #[cfg(target_vendor = "apple")]
+                {
+                    let mut ref_ra = c_init.clone();
+                    gemm(Backend::Accelerate, a, &emb_f32, &mut ref_ra, (m, d, v), true);
+                    let mut got_ra = c_init.clone();
+                    m_ra.mul_logits(Backend::Accelerate, a, &mut got_ra, (m, d, v));
+                    assert_eq!(bits32(&got_ra), bits32(&ref_ra), "RouteA mul_logits parity mismatch m={m} c={c_label}");
+                }
+
+                // Apple SME: must match pure-Rust scalar FMA reference 0 ULP.
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                if let Some(ref sme) = m_sme {
+                    let mut ref_sme = c_init.clone();
+                    scalar_fma_trans_b_q8(a, &emb_q, scales, &mut ref_sme, (m, d, v));
+                    let mut got_sme = c_init.clone();
+                    sme.mul_logits(Backend::Accelerate, a, &mut got_sme, (m, d, v));
+                    assert_eq!(bits32(&got_sme), bits32(&ref_sme), "SME mul_logits parity mismatch m={m} c={c_label}");
+                }
+            }
+        }
+    }
+
+    /// `SEC-3B-01`: synthetic `d = 768` (`> 512`, exercising `emb_row` heap path + dynamic `WeightScratch`
+    /// growth + `chunk_rows`/`chunk_n` scaling) Q8 model matches its Dequant F32 twin bit-for-bit across
+    /// `Plain`, Apple `RouteA`, Apple `Sme`, and injected `TPIDR2!=0` / `SVL!=64` SME fallbacks.
+    #[test]
+    fn mode_a_synthetic_d768_q8_matches_dequant_and_sme_fallback() {
+        let (n_layer, n_head, d, ctx, v) = (1usize, 12usize, 768usize, 16usize, 800usize);
+        let q8_bytes = random_file_dims(Store::Int8, n_layer, n_head, d, ctx, v);
+        let f32_bytes = random_file_dims(Store::Dequant, n_layer, n_head, d, ctx, v);
+        let q = TinyLm::parse(&q8_bytes).unwrap();
+        let f = TinyLm::parse(&f32_bytes).unwrap();
+
+        let pairs = [
+            ("\u{4e00}\u{4e01}", "\u{4e02}\u{4e03}"),
+            ("\u{4e04}", "\u{4e05}"),
+            ("", "\u{4e06}\u{4e07}\u{4e08}"),
+        ];
+        let want_plain = bits(&f.ll_many_with(Backend::Plain, &pairs).unwrap());
+        let got_plain = bits(&q.ll_many_with(Backend::Plain, &pairs).unwrap());
+        assert_eq!(got_plain, want_plain, "d=768 Plain Q8 vs Dequant mismatch");
+
+        #[cfg(target_vendor = "apple")]
+        {
+            let q_ra = TinyLm::parse_with_route_a(&q8_bytes).unwrap();
+            let f_ra = TinyLm::parse_with_route_a(&f32_bytes).unwrap();
+            let want_ra = bits(&f_ra.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+            let got_ra = bits(&q_ra.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+            assert_eq!(got_ra, want_ra, "d=768 RouteA Q8 vs Dequant mismatch");
+            assert!(q_ra.purgeable_stats().logits_route_a > 0);
+            q_ra.trim_memory();
+            assert!(!q_ra.has_weight_scratch());
         }
 
-        // Subsequent rerank rebuilds slabs transparently and matches bit-for-bit.
-        let got = bits(&m.rerank_ll_with(Backend::DEFAULT, &cands, "\u{4e00}").unwrap());
-        assert_eq!(got, want, "rerank after VM_PURGABLE_EMPTY rebuild must be bit-exact");
-        let s2 = m.purgeable_stats();
-        s2.check().expect("stats check after rebuild");
-        assert!(s2.empty_rebuilds >= s0.slab_count, "expected rebuilds after emptying slabs: {s2:?}");
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() {
+            let q_sme = TinyLm::parse_with_sme(&q8_bytes).unwrap();
+            let f_sme = TinyLm::parse_with_sme(&f32_bytes).unwrap();
+            let want_sme = bits(&f_sme.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+            let got_sme = bits(&q_sme.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+            assert_eq!(got_sme, want_sme, "d=768 SME Q8 vs Dequant mismatch");
+            assert!(q_sme.purgeable_stats().logits_sme > 0);
+
+            for (err_code, label) in [(1u8, "TPIDR2!=0"), (2u8, "SVL!=64")] {
+                let before = q_sme.purgeable_stats().logits_sme_fallback;
+                q_sme.inject_sme_error.store(err_code, std::sync::atomic::Ordering::Relaxed);
+                let got_fb = bits(&q_sme.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+                q_sme.inject_sme_error.store(0, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(got_fb, want_sme, "d=768 SME {label} fallback mismatch");
+                assert!(q_sme.purgeable_stats().logits_sme_fallback > before, "d=768 SME {label} fallback counter");
+                // The f32 twin falls back through the same Route A chunks, so the two forms still agree.
+                let before = f_sme.purgeable_stats().logits_sme_fallback;
+                f_sme.inject_sme_error.store(err_code, std::sync::atomic::Ordering::Relaxed);
+                let got_f_fb = bits(&f_sme.ll_many_with(Backend::Accelerate, &pairs).unwrap());
+                f_sme.inject_sme_error.store(0, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(got_f_fb, got_fb, "d=768 SME {label} fallback: f32 vs Q8");
+                assert!(f_sme.purgeable_stats().logits_sme_fallback > before, "d=768 SME {label} f32 fallback counter");
+            }
+            q_sme.trim_memory();
+            assert!(!q_sme.has_weight_scratch());
+        }
+    }
+
+    /// Standalone `PurgeableSlab::empty_if_unpinned` test (unit coverage for test-only helper).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_purgeable_slab_empty_if_unpinned_respects_pin_and_recovers_poison() {
+        let slab = purgeable::PurgeableSlab::new(256);
+        {
+            let _guard = slab.pin(|dst| dst.fill(1.0)).expect("pin slab");
+            slab.empty_if_unpinned();
+            assert!(!slab.is_empty_now(), "pinned slab must never be emptied");
+        }
+        slab.poison_for_test();
+        assert!(slab.is_poisoned_for_test());
+        slab.empty_if_unpinned();
+        assert!(!slab.is_poisoned_for_test(), "empty_if_unpinned must call clear_poison()");
+        assert!(slab.is_empty_now(), "unpinned slab must transition to VM_PURGABLE_EMPTY");
     }
 }
 

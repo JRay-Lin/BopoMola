@@ -10,8 +10,9 @@ import UniformTypeIdentifiers
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let shell: Shell
-    /// Built on the first `show()`, so a user who never opens the window pays nothing.
-    private var model: SettingsModel?
+    /// Built on the first `show()` and released asynchronously after close or on `Shell.onTrimMemory` (`SEC-3B-02`).
+    private let lifecycle = SettingsWindowLifecycle()
+    private var model: SettingsModel? { lifecycle.model }
     private var window: NSWindow?
     private var previous: NSRunningApplication?
     /// The 個別設定的 App names and icons, kept across window updates (docs/spec/macos-shell.md §9.3).
@@ -36,8 +37,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let front = NSWorkspace.shared.frontmostApplication, front != NSRunningApplication.current {
             previous = front
         }
-        let m = model ?? SettingsModel(shell: shell)
-        model = m
+        let m = lifecycle.model(for: shell)
         m.refreshExternal()
         let w = window ?? makeWindow(m)
         window = w
@@ -185,11 +185,32 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         model?.refreshExternal()
     }
 
+    /// Releases the closed settings window and its SwiftUI hosting hierarchy/model once AppKit
+    /// finishes closing, or on `Shell.onTrimMemory` (`SEC-3B-02`). Never called synchronously inside
+    /// `windowWillClose(_:)`.
+    func releaseIfClosed() {
+        lifecycle.releaseIfClosed(
+            isVisible: window?.isVisible == true,
+            importPanelOpen: importPanel != nil
+        ) {
+            if let w = window {
+                w.delegate = nil
+                w.contentView = nil
+                window = nil
+            }
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         endImport()
         // Only while we are still the active app: otherwise the user has moved on and this would steal focus.
         if NSApp.isActive { previous?.activate() }
         previous = nil
+        // SEC-3B-02: never release `window`, `contentView`, or `model` synchronously inside
+        // `windowWillClose(_:)` while AppKit is still tearing down the window/sheet.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.releaseIfClosed() }
+        }
     }
 }
 

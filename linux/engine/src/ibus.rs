@@ -193,6 +193,57 @@ pub(crate) fn shuangpin_payload(s: &shanjie_win_proto::settings::Settings) -> en
     }
 }
 
+/// Returns freed glibc heap pages back to the OS (`SEC-3B-07`). No-op on non-glibc targets.
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free heap pages to the OS.
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
+    }
+}
+
+/// How long a key waits out `Busy` (another holder of `SHARED`, such as the idle trim) before it is answered as such: a key
+/// answered `Busy` goes to the app. IBus and the fcitx5 socket (`serve.rs`, inside the client's 500 ms reply deadline) both use it;
+/// the Windows TIP retries the same way within its 500 ms reply deadline.
+pub(crate) const KEY_BUSY_BUDGET: Duration = Duration::from_millis(200);
+pub(crate) const KEY_BUSY_BACKOFF: Duration = Duration::from_millis(2);
+
+/// Whether the process's idle memory-trim thread is running (or being started).
+static TRIM_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// Starts the process's single idle memory-trim thread (`SEC-3B-07`). Shared by both `--ibus-worker` and `--socket`: called once
+/// by `load_and_install` and again on every key, so a spawn the OS refused at startup is retried; a running thread makes it one
+/// atomic load. At most one thread ever runs: the flag is claimed before the spawn and given back only when the spawn failed.
+pub(crate) fn spawn_idle_trim_thread() {
+    if TRIM_THREAD.load(Ordering::Acquire) || TRIM_THREAD.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().spawn(|| {
+        let mut last_trimmed_activity: Option<u64> = None;
+        loop {
+            crate::guard::run((), || {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                // Recorded by sequence number (read before the stamp), not seconds: an activity in the same second as a
+                // trim stays untrimmed (`SEC-3B-06`).
+                let seq = engine::activity_seq();
+                let last = engine::last_activity_secs();
+                if engine::now_secs().saturating_sub(last) >= 60
+                    && last_trimmed_activity != Some(seq)
+                    && engine::trim_memory(false)
+                {
+                    trim_allocator();
+                    last_trimmed_activity = Some(seq);
+                }
+            });
+        }
+    });
+    if spawned.is_err() {
+        TRIM_THREAD.store(false, Ordering::Release);
+    }
+}
+
 /// Loads, sets the rerank threads, opens learning under the lock, installs, and starts the settings watcher (LINUX-C2S §2.2 item 5,
 /// §2.3; LINUX-MT-2). Also the `--socket` entry's loading thread (LINUX-C4 §2.1 item 1). `s` and `stamp` come from `config::load()`
 /// read by the caller: on IBus, `run` reads them before any engine object can exist (LINUX-C8: `SCHEME2` is set from them first).
@@ -282,6 +333,9 @@ pub(crate) fn load_and_install(
             }
         }
     }
+    // After `READY_AT` and the replay are settled, so the trim's time never counts against a buffered key's deadline.
+    trim_allocator();
+    spawn_idle_trim_thread();
     if let Some(path) = config::path() {
         if restarted.is_some() {
             let ch = reload::WriteChannel::new();
@@ -939,6 +993,7 @@ impl Engine {
     /// its learning authority sampled at the call (LINUX-C2S) and the full-width state riding along (LINUX-C8); noted for the
     /// restart diagnostics (`restartlog::send_key`). `None`: the key goes to the app and the core was not called.
     fn send_key(&mut self, key: impl FnOnce() -> Option<Key>) -> Option<(Answer, bool)> {
+        spawn_idle_trim_thread();
         let owner = self.owner;
         let passthrough = self.gate.passthrough();
         let full_width = self.full_width;
@@ -957,7 +1012,9 @@ impl Engine {
                     shift_enter_commit_only(),
                 );
                 let auth = self.auth();
-                let (mut a, fw) = engine::key_with_full_width(owner, core_key, policy(), &[], auth, full_width);
+                let (mut a, fw) = bopomola_engine::keys::retry_busy(KEY_BUSY_BUDGET, KEY_BUSY_BACKOFF, |a| matches!(a, Answer::Busy), || {
+                    engine::key_with_full_width(owner, core_key, policy(), &[], auth, full_width)
+                });
                 if let Answer::Out(ref mut o) = a {
                     keys::shift_enter_apply(o, commit_only);
                 }

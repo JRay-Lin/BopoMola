@@ -138,7 +138,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Owned engine handle; freed on drop (ALWAYS outside the `SHARED` lock).
@@ -390,18 +390,60 @@ static KEY_SCHEME: AtomicU8 = AtomicU8::new(1);
 /// Lock-free mirror of `Shared.client_config.simplified_output` (F1, F6).
 static SIMPLIFIED_OUTPUT: AtomicBool = AtomicBool::new(false);
 
+/// Monotonic clock epoch for idle memory trimming (`SEC-3B-06`).
+static START: OnceLock<Instant> = OnceLock::new();
+/// Monotonic seconds (since `START`) of the last authorized user activity (`SEC-3B-06`).
+static LAST_ACTIVITY_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic seconds elapsed since `START` (never goes backward on wall-clock jumps, `SEC-3B-06`).
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+pub fn now_secs() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Count of authorized activities: tells "this activity was already trimmed" apart across activities in the same
+/// `now_secs()` second, which the seconds stamp alone cannot (`SEC-3B-06`).
+static ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn touch_activity() {
+    LAST_ACTIVITY_SECS.store(now_secs(), Ordering::Release);
+    ACTIVITY_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Sequence number of the last authorized activity; the trim loops record it as "trimmed" (`SEC-3B-06`).
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+pub fn activity_seq() -> u64 {
+    ACTIVITY_SEQ.load(Ordering::Acquire)
+}
+
+/// Monotonic timestamp (in `now_secs()` units) of the last authorized activity (`SEC-3B-06`).
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+pub fn last_activity_secs() -> u64 {
+    LAST_ACTIVITY_SECS.load(Ordering::Acquire)
+}
+
 const MAX_CONVERTED_COMMIT_UTF16: usize = 8_192;
+
+enum SimplifiedState {
+    Unloaded,
+    Loaded(Arc<SimplifiedConverter>),
+    Failed,
+}
 
 struct SimplifiedLoader {
     dir: OnceLock<PathBuf>,
-    conv: OnceLock<Option<SimplifiedConverter>>,
+    state: Mutex<SimplifiedState>,
+    /// Bumped (under `state`) by every trim's `unload_if_loaded`, loaded or not: a load that started before a trim and finds
+    /// Simplified output off when it ends is stale and must not publish over that trim (`SEC-3B-04`).
+    evict_epoch: AtomicU64,
 }
 
 impl SimplifiedLoader {
     const fn new() -> Self {
         Self {
             dir: OnceLock::new(),
-            conv: OnceLock::new(),
+            state: Mutex::new(SimplifiedState::Unloaded),
+            evict_epoch: AtomicU64::new(0),
         }
     }
 
@@ -409,23 +451,92 @@ impl SimplifiedLoader {
         let _ = self.dir.set(dir.to_path_buf());
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, SimplifiedState> {
+        self.state.lock().unwrap_or_else(|_| exit(EXIT_POISONED))
+    }
+
+    /// Loads bundled OpenCC tables strictly outside `SIMPLIFIED` and `SHARED` locks (`SEC-3B-04`).
+    /// Missing/corrupt tables transition to single-shot `Failed` with one `record_opencc_load_failed()`.
     fn ensure_loaded(&self) -> bool {
+        self.ensure_loaded_with(SimplifiedConverter::load_from_install_dir, || SIMPLIFIED_OUTPUT.load(Ordering::Acquire))
+    }
+
+    /// `ensure_loaded` with the table read and the Simplified-output state passed in (tests drive the trim race with them).
+    fn ensure_loaded_with<E>(
+        &self,
+        load: impl FnOnce(&Path) -> Result<SimplifiedConverter, E>,
+        output_on: impl Fn() -> bool,
+    ) -> bool {
         let Some(dir) = self.dir.get() else {
             return false;
         };
-        self.conv
-            .get_or_init(|| match SimplifiedConverter::load_from_install_dir(dir) {
-                Ok(conv) => Some(conv),
-                Err(_) => {
-                    crate::diag::record_opencc_load_failed();
-                    None
+        {
+            let g = self.lock_state();
+            match &*g {
+                SimplifiedState::Loaded(_) => return true,
+                SimplifiedState::Failed => return false,
+                SimplifiedState::Unloaded => {}
+            }
+        }
+        let epoch = self.evict_epoch.load(Ordering::Acquire);
+        let loaded = load(dir);
+        let mut record_failed = false;
+        let (ok, displaced) = {
+            let mut g = self.lock_state();
+            match &*g {
+                SimplifiedState::Loaded(_) => (true, loaded.ok().map(Arc::new)),
+                SimplifiedState::Failed => (false, loaded.ok().map(Arc::new)),
+                // A trim ran during the read and Simplified output is off now: this load is stale. Drop it unpublished; a
+                // later commit of Simplified on reloads (`recheck_simplified_after_commit`).
+                SimplifiedState::Unloaded if self.evict_epoch.load(Ordering::Acquire) != epoch && !output_on() => {
+                    (false, loaded.ok().map(Arc::new))
                 }
-            })
-            .is_some()
+                SimplifiedState::Unloaded => match loaded {
+                    Ok(conv) => {
+                        *g = SimplifiedState::Loaded(Arc::new(conv));
+                        (true, None)
+                    }
+                    Err(_) => {
+                        *g = SimplifiedState::Failed;
+                        record_failed = true;
+                        (false, None)
+                    }
+                },
+            }
+        };
+        // Drop any redundant converter strictly outside `SIMPLIFIED`.
+        drop(displaced);
+        if record_failed {
+            crate::diag::record_opencc_load_failed();
+        }
+        ok
     }
 
-    fn get(&self) -> Option<&SimplifiedConverter> {
-        self.conv.get().and_then(Option::as_ref)
+    fn get(&self) -> Option<Arc<SimplifiedConverter>> {
+        let g = self.lock_state();
+        match &*g {
+            SimplifiedState::Loaded(arc) => Some(Arc::clone(arc)),
+            SimplifiedState::Unloaded | SimplifiedState::Failed => None,
+        }
+    }
+
+    fn is_unloaded(&self) -> bool {
+        matches!(*self.lock_state(), SimplifiedState::Unloaded)
+    }
+
+    /// Transitions `Loaded(arc) -> Unloaded`, leaving `Failed` untouched (`SEC-3B-04`).
+    /// Returns the displaced `Arc` so the caller drops it strictly outside `SIMPLIFIED` and `SHARED`.
+    fn unload_if_loaded(&self) -> Option<Arc<SimplifiedConverter>> {
+        let mut g = self.lock_state();
+        self.evict_epoch.fetch_add(1, Ordering::AcqRel);
+        match std::mem::replace(&mut *g, SimplifiedState::Unloaded) {
+            SimplifiedState::Loaded(arc) => Some(arc),
+            SimplifiedState::Failed => {
+                *g = SimplifiedState::Failed;
+                None
+            }
+            SimplifiedState::Unloaded => None,
+        }
     }
 }
 
@@ -437,10 +548,109 @@ pub fn init_data_dir(dir: &Path) {
     SIMPLIFIED.init_dir(dir);
 }
 
-/// Loads bundled OpenCC tables strictly outside `SHARED` at most once per host lifetime (F1).
+/// Loads bundled OpenCC tables strictly outside `SHARED` (`SEC-3B-04`, F1).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn ensure_simplified_loaded() {
     let _ = SIMPLIFIED.ensure_loaded();
+}
+
+/// Closes the post-`ensure_simplified_loaded()` -> pre-`SHARED` TOCTOU window (`SEC-3B-04`):
+/// if `trim_memory()` evicted `SIMPLIFIED` while `g.client_config.simplified_output` was still `false`,
+/// re-loading after `SHARED` commits `simplified_output == true` is now protected against eviction.
+fn recheck_simplified_after_commit(committed_simplified: bool) {
+    if committed_simplified && SIMPLIFIED.is_unloaded() {
+        ensure_simplified_loaded();
+    }
+}
+
+/// Asks Windows to empty the current process's working set (`SEC-3B-06`).
+/// Must be called strictly OUTSIDE `SHARED`.
+#[cfg(windows)]
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `GetCurrentProcess()` is the current-process pseudo-handle; `(usize::MAX, usize::MAX)`
+    // with flags `0` requests working-set trimming without imposing hard limits.
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+/// Reclaims freed OS working set / glibc heap pages strictly when an old engine was displaced
+/// (`displaced_any == true`, `SEC-3B-06`, `SEC-3B-07`). Must be called strictly OUTSIDE `SHARED`.
+fn trim_os_after_engine_drop(displaced_any: bool) {
+    if !displaced_any {
+        return;
+    }
+    #[cfg(test)]
+    probe::OS_TRIM_AFTER_DROP_CALLS.fetch_add(1, Ordering::SeqCst);
+    #[cfg(windows)]
+    trim_process_working_set();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free heap pages to the OS.
+        unsafe {
+            let _ = libc::malloc_trim(0);
+        }
+    }
+}
+
+/// Drops displaced engines strictly OUTSIDE `SHARED` and triggers OS reclaim iff at least one
+/// engine was actually displaced (`SEC-3B-06`, `SEC-3B-07`).
+fn drop_displaced_engines(a: Option<EngineBox>, b: Option<EngineBox>) {
+    let displaced_any = a.is_some() || b.is_some();
+    drop(a);
+    drop(b);
+    trim_os_after_engine_drop(displaced_any);
+}
+
+/// Reclaims cached core working memory (`shanjie_engine_trim_memory`) and, when Simplified Chinese
+/// output is disabled, unloads the OpenCC converter (`SEC-3B-04`).
+/// - `!force` (periodic idle trim): uses `SHARED.try_lock()` and skips if an active composition,
+///   parked rebuild engine, or any queued/running/unapplied `RR`/`PRED` job is present. A focused
+///   owner alone does not block it: after a commit the owner stays set until focus leaves, and
+///   `shanjie_engine_trim_memory` leaves composition, context and ownership untouched.
+/// - `force` (OS low-memory notification): acquires `SHARED.lock()` and trims non-destructively.
+/// Returns `true` when trim ran, `false` when skipped (busy or not idle).
+#[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
+pub fn trim_memory(force: bool) -> bool {
+    let displaced_simplified = {
+        let g = if force {
+            lock_wait()
+        } else {
+            match SHARED.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::WouldBlock) => return false,
+                Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+            }
+        };
+        if !force {
+            // SEC-3B-04: evaluate `RR` and `PRED` in separate statements (strictly non-nested lock order).
+            let rr_quiet = rr().is_quiet();
+            let pred_quiet = pred::is_quiet();
+            if g.composing || g.pending_eng.is_some() || !rr_quiet || !pred_quiet {
+                return false;
+            }
+        }
+        if let Some(ref e) = g.eng {
+            // SAFETY: live engine under `SHARED`; `shanjie_engine_trim_memory` is non-destructive and
+            // safe even while background rerank or prediction jobs are in flight.
+            let _ = unsafe { core_ffi::shanjie_engine_trim_memory(e.as_ptr()) };
+        }
+        if !g.client_config.simplified_output {
+            SIMPLIFIED.unload_if_loaded()
+        } else {
+            None
+        }
+    };
+    // Drop any displaced `Arc<SimplifiedConverter>` strictly OUTSIDE both `SIMPLIFIED` and `SHARED` (`SEC-3B-04`).
+    drop(displaced_simplified);
+    true
 }
 
 /// Current lock-free `SIMPLIFIED_OUTPUT` mirror (for tests).
@@ -472,7 +682,12 @@ fn config_cache() -> &'static RwLock<ConfigCache> {
 
 /// Refreshes `CONFIG_CACHE` from `Shared` (MUST be called strictly under `SHARED`).
 fn sync_config_cache(g: &Shared) {
-    SIMPLIFIED_OUTPUT.store(g.client_config.simplified_output, Ordering::Release);
+    let was = SIMPLIFIED_OUTPUT.swap(g.client_config.simplified_output, Ordering::AcqRel);
+    if was && !g.client_config.simplified_output {
+        // Turning Simplified output off counts as activity: the idle-trim loops skip an activity stamp they already trimmed (one
+        // that kept OpenCC while it was on), and this new stamp gives the next idle trim its chance to unload it (`SEC-3B-04`).
+        touch_activity();
+    }
     let mut cache = config_cache().write().unwrap_or_else(|_| exit(EXIT_POISONED));
     cache.client_config = g.client_config;
     cache.profile_mode = g.settings.as_ref().map_or(0, |s| s.profile_mode);
@@ -618,51 +833,57 @@ pub fn update_in_place_field(mutate: impl Fn(&mut Settings)) -> u64 {
     if probe.simplified_output {
         ensure_simplified_loaded();
     }
-    let mut g = lock_wait();
-    let old = g.settings.clone().unwrap_or_default();
-    let mut updated = old.clone();
-    // If the watcher turned rerank/prediction on in between, its own path already started that thread.
-    mutate(&mut updated);
-    let setters_changed = affects_in_place_setter(&old, &updated);
-    let flags = compute_learning_status_flags(&g);
-    let mut next_cfg = updated.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
-    next_cfg.layout = g.live_layout;
-    next_cfg.loaded_packs_mask = g.live_packs_mask;
-    next_cfg.update_avail = g.update_avail;
-    let cfg_changed = next_cfg != g.client_config;
-    if setters_changed {
-        if let Some(eng) = g.eng.as_ref() {
-            // SAFETY: live engine under `SHARED`.
-            unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, &updated) };
-        }
-        if let Some(pending) = g.pending_eng.as_ref() {
-            // SAFETY: live parked engine under `SHARED`.
-            unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, &updated) };
-        }
-        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
-        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
-        if !updated.rerank {
-            drop(rr().discard());
-            RR_CHANGED.notify_all();
-        }
-        if !updated.prediction {
-            pred::discard();
-            if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
-                g.snap = None;
+    #[cfg(test)]
+    probe::run_before_update_in_place_lock();
+    let (config_gen, committed_simplified) = {
+        let mut g = lock_wait();
+        let old = g.settings.clone().unwrap_or_default();
+        let mut updated = old.clone();
+        // If the watcher turned rerank/prediction on in between, its own path already started that thread.
+        mutate(&mut updated);
+        let setters_changed = affects_in_place_setter(&old, &updated);
+        let flags = compute_learning_status_flags(&g);
+        let mut next_cfg = updated.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
+        next_cfg.layout = g.live_layout;
+        next_cfg.loaded_packs_mask = g.live_packs_mask;
+        next_cfg.update_avail = g.update_avail;
+        let cfg_changed = next_cfg != g.client_config;
+        if setters_changed {
+            if let Some(eng) = g.eng.as_ref() {
+                // SAFETY: live engine under `SHARED`.
+                unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, &updated) };
+            }
+            if let Some(pending) = g.pending_eng.as_ref() {
+                // SAFETY: live parked engine under `SHARED`.
+                unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, &updated) };
+            }
+            // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+            next_cfg.learning_status_flags = compute_learning_status_flags(&g);
+            if !updated.rerank {
+                drop(rr().discard());
+                RR_CHANGED.notify_all();
+            }
+            if !updated.prediction {
+                pred::discard();
+                if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
+                    g.snap = None;
+                }
             }
         }
-    }
-    g.settings = Some(strip_plaintext_profiles(&updated));
-    if setters_changed || cfg_changed {
-        g.config_gen = g.config_gen.wrapping_add(1).max(1);
-        next_cfg.config_gen = g.config_gen;
-        g.client_config = next_cfg;
-        CONFIG_GEN.store(g.config_gen, Ordering::Release);
-        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
-        RERANK.store(updated.rerank, Ordering::Release);
-    }
-    sync_config_cache(&g);
-    g.config_gen
+        g.settings = Some(strip_plaintext_profiles(&updated));
+        if setters_changed || cfg_changed {
+            g.config_gen = g.config_gen.wrapping_add(1).max(1);
+            next_cfg.config_gen = g.config_gen;
+            g.client_config = next_cfg;
+            CONFIG_GEN.store(g.config_gen, Ordering::Release);
+            KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+            RERANK.store(updated.rerank, Ordering::Release);
+        }
+        sync_config_cache(&g);
+        (g.config_gen, g.client_config.simplified_output)
+    };
+    recheck_simplified_after_commit(committed_simplified);
+    config_gen
 }
 
 /// Refreshes per-boot hashed `AppProfiles` in place without touching `SharedHandle` or other settings (WIN-W12 S3/S7).
@@ -782,7 +1003,7 @@ pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learnin
     let hashed_profiles = profile::build_hashed_profiles(&settings.app_profiles);
     // SAFETY: uniquely owned handle from `load_with_settings` / `warmed_with_settings`, created with `layout` and `packs_mask`.
     let eng_box = unsafe { EngineBox::from_raw_layout_packs(e, layout, packs_mask) };
-    let (old, old_pending) = {
+    let (old, old_pending, committed_simplified) = {
         let mut g = lock_wait();
         let old_pending = g.pending_eng.take().map(|p| p.eng);
         g.live_layout = layout;
@@ -808,11 +1029,12 @@ pub fn install_with_learning(e: *mut ShanjieEngine, settings: &Settings, learnin
         KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
         RERANK.store(settings.rerank, Ordering::Release);
         sync_config_cache(&g);
-        (old, old_pending)
+        (old, old_pending, g.client_config.simplified_output)
     };
     // Old engines (if any, e.g. in tests) dropped strictly OUTSIDE `SHARED`.
-    drop(old);
-    drop(old_pending);
+    drop_displaced_engines(old, old_pending);
+    recheck_simplified_after_commit(committed_simplified);
+    touch_activity();
     READY.store(true, Ordering::Release);
 }
 
@@ -1138,58 +1360,63 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
         pred::ensure_pred_thread();
     }
     let new_hashed = profile::build_hashed_profiles(&new.app_profiles);
-    let mut g = lock_wait();
-    let old = g.settings.clone().unwrap_or_default();
-    let setters_changed = affects_in_place_setter(&old, new);
-    let flags = compute_learning_status_flags(&g);
-    let mut next_cfg = new.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
-    // Invariant (b): `ClientConfig.layout` and `loaded_packs_mask` always reflect the currently installed `g.eng`.
-    next_cfg.layout = g.live_layout;
-    next_cfg.loaded_packs_mask = g.live_packs_mask;
-    next_cfg.update_avail = g.update_avail;
-    let cfg_changed = next_cfg != g.client_config;
-    let profiles_changed = g.app_profiles_hashed.as_ref().map_or(!new_hashed.is_empty(), |old_h| *old_h != new_hashed);
-    if !setters_changed && !cfg_changed && !profiles_changed {
-        g.settings = Some(strip_plaintext_profiles(new));
-        return g.config_gen;
-    }
-    if setters_changed {
-        if let Some(eng) = g.eng.as_ref() {
-            // SAFETY: live engine under `SHARED`.
-            unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, new) };
-        }
-        if let Some(pending) = g.pending_eng.as_ref() {
-            // SAFETY: live parked engine under `SHARED`.
-            unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, new) };
-        }
-        if old.affects_shuangpin(new) {
-            apply_shuangpin_locked(&mut g, payload, true);
-        }
-        // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
-        next_cfg.learning_status_flags = compute_learning_status_flags(&g);
-        if !new.rerank {
-            drop(rr().discard());
-            RR_CHANGED.notify_all();
-        }
-        if !new.prediction {
-            pred::discard();
-            if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
-                g.snap = None;
+    let (config_gen, committed_simplified) = {
+        let mut g = lock_wait();
+        let old = g.settings.clone().unwrap_or_default();
+        let setters_changed = affects_in_place_setter(&old, new);
+        let flags = compute_learning_status_flags(&g);
+        let mut next_cfg = new.to_client_config(g.client_config.config_gen, g.rerank_levels_mask, flags);
+        // Invariant (b): `ClientConfig.layout` and `loaded_packs_mask` always reflect the currently installed `g.eng`.
+        next_cfg.layout = g.live_layout;
+        next_cfg.loaded_packs_mask = g.live_packs_mask;
+        next_cfg.update_avail = g.update_avail;
+        let cfg_changed = next_cfg != g.client_config;
+        let profiles_changed = g.app_profiles_hashed.as_ref().map_or(!new_hashed.is_empty(), |old_h| *old_h != new_hashed);
+        if !setters_changed && !cfg_changed && !profiles_changed {
+            g.settings = Some(strip_plaintext_profiles(new));
+            (g.config_gen, g.client_config.simplified_output)
+        } else {
+            if setters_changed {
+                if let Some(eng) = g.eng.as_ref() {
+                    // SAFETY: live engine under `SHARED`.
+                    unsafe { apply_changed_setters_raw(eng.as_ptr(), &old, new) };
+                }
+                if let Some(pending) = g.pending_eng.as_ref() {
+                    // SAFETY: live parked engine under `SHARED`.
+                    unsafe { apply_changed_setters_raw(pending.eng.as_ptr(), &old, new) };
+                }
+                if old.affects_shuangpin(new) {
+                    apply_shuangpin_locked(&mut g, payload, true);
+                }
+                // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
+                next_cfg.learning_status_flags = compute_learning_status_flags(&g);
+                if !new.rerank {
+                    drop(rr().discard());
+                    RR_CHANGED.notify_all();
+                }
+                if !new.prediction {
+                    pred::discard();
+                    if g.snap.as_ref().is_some_and(|s| !s.from_rerank) {
+                        g.snap = None;
+                    }
+                }
             }
+            g.app_profiles_hashed = Some(new_hashed);
+            g.settings = Some(strip_plaintext_profiles(new));
+            if setters_changed || cfg_changed {
+                g.config_gen = g.config_gen.wrapping_add(1).max(1);
+                next_cfg.config_gen = g.config_gen;
+                g.client_config = next_cfg;
+                CONFIG_GEN.store(g.config_gen, Ordering::Release);
+                KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
+                RERANK.store(new.rerank, Ordering::Release);
+            }
+            sync_config_cache(&g);
+            (g.config_gen, g.client_config.simplified_output)
         }
-    }
-    g.app_profiles_hashed = Some(new_hashed);
-    g.settings = Some(strip_plaintext_profiles(new));
-    if setters_changed || cfg_changed {
-        g.config_gen = g.config_gen.wrapping_add(1).max(1);
-        next_cfg.config_gen = g.config_gen;
-        g.client_config = next_cfg;
-        CONFIG_GEN.store(g.config_gen, Ordering::Release);
-        KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
-        RERANK.store(new.rerank, Ordering::Release);
-    }
-    sync_config_cache(&g);
-    g.config_gen
+    };
+    recheck_simplified_after_commit(committed_simplified);
+    config_gen
 }
 
 /// Builds a replacement engine from `shared` OUTSIDE the `SHARED` lock (WIN-W1 §1.3, W1-04; WIN-W2 §1.1; WIN-W3; WIN-W6; WIN-W7 §1.1).
@@ -1273,7 +1500,7 @@ pub(crate) fn install_rebuilt_with_payload(new_eng: EngineBox, settings: &Settin
     let new_layout = new_eng.layout();
     let new_packs_mask = new_eng.loaded_packs_mask();
     let hashed_profiles = profile::build_hashed_profiles(&settings.app_profiles);
-    let (config_gen, old_a, old_b) = {
+    let (config_gen, old_a, old_b, committed_simplified) = {
         let mut g = lock_wait();
         let old_settings = g.settings.clone().unwrap_or_default();
         if g.owner.is_none() || !g.composing {
@@ -1297,7 +1524,7 @@ pub(crate) fn install_rebuilt_with_payload(new_eng: EngineBox, settings: &Settin
             KEY_SCHEME.store(g.client_config.key_scheme, Ordering::Release);
             RERANK.store(settings.rerank, Ordering::Release);
             sync_config_cache(&g);
-            (g.config_gen, old_eng, old_pending)
+            (g.config_gen, old_eng, old_pending, g.client_config.simplified_output)
         } else {
             // While active composition keeps `g.eng` live, sync any changed non-rebuild setters onto `g.eng`
             // without changing `ClientConfig.layout` or `loaded_packs_mask` (Invariant (b)).
@@ -1340,12 +1567,12 @@ pub(crate) fn install_rebuilt_with_payload(new_eng: EngineBox, settings: &Settin
             g.settings = Some(strip_plaintext_profiles(settings));
             sync_config_cache(&g);
             let old_pending = g.pending_eng.replace(PendingEngine { eng: new_eng, levels_mask }).map(|p| p.eng);
-            (g.config_gen, old_pending, None)
+            (g.config_gen, old_pending, None, g.client_config.simplified_output)
         }
     };
     // Drop old engines strictly OUTSIDE `SHARED`.
-    drop(old_a);
-    drop(old_b);
+    drop_displaced_engines(old_a, old_b);
+    recheck_simplified_after_commit(committed_simplified);
     config_gen
 }
 
@@ -1793,8 +2020,14 @@ fn wire_with(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bo
 
 fn wire(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bool, pred_pending: bool) -> Out {
     let simplified_on = SIMPLIFIED_OUTPUT.load(Ordering::Acquire);
-    let conv = if simplified_on { SIMPLIFIED.get() } else { None };
-    wire_with(config_gen, took_over, out, pending, pred_pending, simplified_on, conv)
+    let mut conv = if simplified_on { SIMPLIFIED.get() } else { None };
+    // Runs outside `SHARED`. A trim can evict the converter between a settings path's preload and its commit of
+    // `simplified_output == true`; until that path's post-commit reload lands, a commit here loads the tables itself rather than
+    // send unconverted text. A failed load stays the existing Traditional fallback (`SEC-3B-04`).
+    if conv.is_none() && simplified_on && out.as_ref().is_some_and(|o| !o.commit.is_empty()) && SIMPLIFIED.ensure_loaded() {
+        conv = SIMPLIFIED.get();
+    }
+    wire_with(config_gen, took_over, out, pending, pred_pending, simplified_on, conv.as_deref())
 }
 
 fn space_commits_ready_from(o: &CoreOut) -> bool {
@@ -2083,6 +2316,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     if g.eng.is_none() {
         return Answer::NotReady;
     }
+    touch_activity();
     g.snap = None;
     let mut old_a: Option<EngineBox> = None;
     let wait_rerank = if matches!(g.live_layout, 2 | 3) {
@@ -2103,7 +2337,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     // Always re-read `g.eng` fresh after `catch_up` (which may have released `SHARED`).
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         drop(g);
-        drop(old_a);
+        drop_displaced_engines(old_a, None);
         return Answer::NotReady;
     };
     let took_over = g.owner != Some(me);
@@ -2142,8 +2376,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
             let old_b = promote_pending(&mut g);
             let cfg_gen = g.config_gen;
             drop(g);
-            drop(old_a);
-            drop(old_b);
+            drop_displaced_engines(old_a, old_b);
             return Answer::Out(wire(cfg_gen, took_over, None, false, false));
         }
     }
@@ -2242,8 +2475,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
         let old_b = promote_pending(&mut g);
         let cfg_gen = g.config_gen;
         drop(g);
-        drop(old_a);
-        drop(old_b);
+        drop_displaced_engines(old_a, old_b);
         return Answer::Out(wire(cfg_gen, took_over, None, false, false));
     };
     shift_enter_apply(&mut o, commit_only);
@@ -2259,8 +2491,7 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     let cfg_gen = g.config_gen;
     drop(g);
     // Old engines dropped strictly OUTSIDE `SHARED`.
-    drop(old_a);
-    drop(old_b);
+    drop_displaced_engines(old_a, old_b);
     Answer::Out(wire(cfg_gen, took_over, Some(o), pending, pred_pending))
 }
 
@@ -2308,6 +2539,7 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         return Answer::NotReady;
     };
+    touch_activity();
     let allow_write = auth.write && g.ctx_allow_learning;
     // SAFETY: `e` is the live `g.eng` under `SHARED`.
     unsafe {
@@ -2341,7 +2573,7 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
             let pred_pending = if jobs_ok && old_eng.is_none() { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
             let cfg_gen = g.config_gen;
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             Answer::Out(wire(cfg_gen, false, out, pending, pred_pending))
         }
         2 => {
@@ -2367,7 +2599,7 @@ pub fn pick_with_auth(me: Owner, index: u32, auth: LearnAuth) -> Answer {
             let old_eng = promote_pending(&mut g);
             let cfg_gen = g.config_gen;
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             Answer::Out(wire(cfg_gen, false, None, false, false))
         }
     }
@@ -2415,6 +2647,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
     let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
         return Answer::NotReady;
     };
+    touch_activity();
     let allow_write = auth.write && g.ctx_allow_learning;
     // SAFETY: `e` is the live `g.eng` under `SHARED`.
     unsafe {
@@ -2465,7 +2698,7 @@ pub fn page_with_auth(me: Owner, delta: i8, auth: LearnAuth) -> Answer {
             let old_eng = promote_pending(&mut g);
             let cfg_gen = g.config_gen;
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             Answer::Out(wire(cfg_gen, false, None, false, false))
         }
     }
@@ -2497,6 +2730,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     if g.owner != Some(me) {
         return Answer::Out(wire(cfg_gen, true, None, false, false));
     }
+    touch_activity();
     g.snap = None;
     drop(rr().discard());
     RR_CHANGED.notify_all();
@@ -2547,7 +2781,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
         let old_b = promote_pending(&mut g);
         let cfg_gen = g.config_gen;
         drop(g);
-        drop(old_b);
+        drop_displaced_engines(old_b, None);
         return Answer::Out(wire(cfg_gen, false, None, false, false));
     }
     let mut old_b: Option<EngineBox> = None;
@@ -2580,7 +2814,7 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
     };
     let cfg_gen = g.config_gen;
     drop(g);
-    drop(old_b);
+    drop_displaced_engines(old_b, None);
     Answer::Out(wire(cfg_gen, false, out, false, pred_pending))
 }
 
@@ -2612,6 +2846,8 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
     if g.owner != Some(me) {
         return not_yours(cfg_gen);
     }
+    // SEC-3B-06: update idle activity strictly after verifying `g.owner == Some(me)`.
+    touch_activity();
     match &g.snap {
         Some(s) if s.owner == me && s.id != acked => {
             let pending = s.from_rerank || rr().pending(me);
@@ -2640,8 +2876,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             if !pred_ok {
                 cfg_gen = g.config_gen;
                 drop(g);
-                drop(old_eng);
-                drop(displaced2);
+                drop_displaced_engines(old_eng, displaced2);
                 return not_yours(cfg_gen);
             }
             let pred_pending = unsafe { pred_pending_raw(e) } || pred::pending(me);
@@ -2649,13 +2884,12 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), true, pred_pending));
             g.snap = Some(Snapshot { owner: me, id, from_rerank: true, out: out.clone() });
             drop(g);
-            drop(old_eng);
-            drop(displaced2);
+            drop_displaced_engines(old_eng, displaced2);
             return Polled { config_gen: cfg_gen, pending: true, pred_pending, what: PollResult::Snapshot { snap: id, out } };
         }
         if g.owner != Some(me) {
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             return not_yours(cfg_gen);
         }
     }
@@ -2679,12 +2913,12 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
             let (id, out) = (g.snaps, wire(cfg_gen, false, Some(o), pending, pred_pending));
             g.snap = Some(Snapshot { owner: me, id, from_rerank: false, out: out.clone() });
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             return Polled { config_gen: cfg_gen, pending, pred_pending, what: PollResult::Snapshot { snap: id, out } };
         }
         if g.owner != Some(me) {
             drop(g);
-            drop(old_eng);
+            drop_displaced_engines(old_eng, None);
             return not_yours(cfg_gen);
         }
     }
@@ -2698,7 +2932,7 @@ pub fn poll(me: Owner, acked: u64) -> Polled {
         not_yours(cfg_gen)
     };
     drop(g);
-    drop(old_eng);
+    drop_displaced_engines(old_eng, None);
     res
 }
 
@@ -2708,6 +2942,7 @@ pub fn release(me: Owner) {
         let mut g = lock_wait();
         g.snap = None;
         if g.owner == Some(me) {
+            touch_activity();
             if let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) {
                 // SAFETY: live engine, lock held.
                 unsafe {
@@ -2721,8 +2956,8 @@ pub fn release(me: Owner) {
             None
         }
     };
-    // Dropped strictly OUTSIDE `SHARED`.
-    drop(old);
+    // Dropped strictly OUTSIDE `SHARED`; OS trim runs ONLY when an engine was displaced (`SEC-3B-06`, `SEC-3B-07`).
+    drop_displaced_engines(old, None);
 }
 
 /// `Reset` or connection close: discards this connection's state, resets learning write off (F4), and promotes any parked rebuilt engine.
@@ -2744,8 +2979,8 @@ pub fn drop_connection(conn: u64) {
             None
         }
     };
-    // Dropped strictly OUTSIDE `SHARED`.
-    drop(old);
+    // Dropped strictly OUTSIDE `SHARED`; OS trim runs ONLY when an engine was displaced (`SEC-3B-06`, `SEC-3B-07`).
+    drop_displaced_engines(old, None);
 }
 
 /// Test probes (docs/spec/windows-tip.md §5.11, WIN-W1 §3.1).
@@ -2771,6 +3006,45 @@ pub mod probe {
     pub static GATE: Mutex<()> = Mutex::new(());
     pub static PRED_GATE: Mutex<()> = Mutex::new(());
     pub static LAST_LEFT_CTX_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    pub static OS_TRIM_AFTER_DROP_CALLS: AtomicU64 = AtomicU64::new(0);
+    static BEFORE_UPDATE_IN_PLACE_LOCK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    pub fn set_before_update_in_place_lock(hook: impl FnOnce() + Send + 'static) {
+        *BEFORE_UPDATE_IN_PLACE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    pub fn run_before_update_in_place_lock() {
+        let hook = BEFORE_UPDATE_IN_PLACE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    pub fn simplified_is_loaded() -> bool {
+        SIMPLIFIED.get().is_some()
+    }
+
+    pub fn simplified_is_unloaded() -> bool {
+        SIMPLIFIED.is_unloaded()
+    }
+
+    /// Unloads the converter whatever `simplified_output` says: the state a trim leaves between a settings path's commit of
+    /// `simplified_output == true` and its post-commit reload.
+    pub fn evict_simplified() {
+        drop(SIMPLIFIED.unload_if_loaded());
+    }
+
+    pub fn set_last_activity_secs(secs: u64) {
+        LAST_ACTIVITY_SECS.store(secs, Ordering::SeqCst);
+    }
+
+    pub fn rr_quiet() -> bool {
+        rr().is_quiet()
+    }
+
+    pub fn pred_quiet() -> bool {
+        pred::is_quiet()
+    }
 
     pub struct Running;
     impl Running {
@@ -3593,6 +3867,57 @@ mod tests {
         check(affects_anything(&a, &b), "shift_enter_commit_only change affects host");
         a.shift_enter_commit_only = true;
         check(!affects_anything(&a, &b), "unchanged shift_enter_commit_only is a no-op");
+    }
+
+    /// `SEC-3B-04`: a load that a trim overtook does not publish once Simplified output is off; it still publishes while it is on,
+    /// and a load no trim overtook publishes either way (the settings paths preload before they commit Simplified on).
+    #[test]
+    fn simplified_loader_stale_load_does_not_undo_a_trim() {
+        let tables = || SimplifiedConverter::from_tables("乾隆\t乾隆", "乾\t干");
+        let loader = SimplifiedLoader::new();
+        loader.init_dir(Path::new("/unused"));
+
+        let raced = |_: &Path| {
+            assert!(loader.unload_if_loaded().is_none());
+            tables()
+        };
+        assert!(!loader.ensure_loaded_with(raced, || false), "stale load with Simplified off");
+        assert!(loader.is_unloaded(), "the trim stands: nothing published");
+
+        let raced = |_: &Path| {
+            assert!(loader.unload_if_loaded().is_none());
+            tables()
+        };
+        assert!(loader.ensure_loaded_with(raced, || true), "overtaken load with Simplified on");
+        assert!(loader.get().is_some());
+
+        assert!(loader.unload_if_loaded().is_some());
+        assert!(loader.ensure_loaded_with(|_: &Path| tables(), || false), "preload before the commit");
+        assert!(loader.get().is_some());
+    }
+
+    /// `SEC-3B-04`: missing OpenCC directory transitions `SimplifiedLoader` to single-shot `Failed`,
+    /// never resets on `unload_if_loaded()`, and records `record_opencc_load_failed()` only once.
+    #[test]
+    fn simplified_loader_missing_dir_is_single_shot_failed() {
+        let loader = SimplifiedLoader::new();
+        loader.init_dir(Path::new("/nonexistent/shanjie-opencc-missing-dir"));
+
+        assert!(loader.is_unloaded());
+        assert!(loader.get().is_none());
+
+        assert!(!loader.ensure_loaded(), "missing dir returns false");
+        assert!(!loader.is_unloaded(), "state transitioned from Unloaded to Failed");
+        assert!(loader.get().is_none());
+
+        // `trim_memory` (`unload_if_loaded`) MUST leave `Failed` untouched.
+        assert!(loader.unload_if_loaded().is_none());
+        assert!(!loader.is_unloaded(), "Failed state survives unload_if_loaded()");
+
+        // Subsequent `ensure_loaded()` stays `Failed` without retrying disk I/O.
+        assert!(!loader.ensure_loaded());
+        assert!(!loader.is_unloaded());
+        assert!(loader.get().is_none());
     }
 
     #[test]
