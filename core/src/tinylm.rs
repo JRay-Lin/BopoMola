@@ -1632,8 +1632,7 @@ compile_error!("PurgeableSlab requires 64-bit Apple targets");
 /// restores again. The state read back from the kernel is masked with `VM_PURGABLE_STATE_MASK` (the higher bits carry order, behavior and
 /// group). A Mach call that does not return `KERN_SUCCESS`, or a pin count that would overflow, never reads the region: the pin is refused
 /// (`None`), `fallbacks` counts it, and the caller computes that product on the portable path instead.
-#[cfg(all(test, target_vendor = "apple"))]
-#[allow(dead_code)]
+#[cfg(target_vendor = "apple")]
 mod purgeable {
     use std::sync::{Mutex, MutexGuard};
 
@@ -1882,6 +1881,7 @@ mod purgeable {
         }
 
         #[cfg(test)]
+        #[allow(dead_code)] // the Mach-failure injection tests went with the memory-first rewrite; kept for the speed-first slabs
         pub(super) fn inject(&self, f: impl FnOnce(&mut Inject)) {
             f(&mut self.lock().inject)
         }
@@ -1894,6 +1894,7 @@ mod purgeable {
         /// Test only: empty the region as the system would under memory pressure (only when unpinned: the system only empties volatile
         /// memory); true when the kernel then reports it empty.
         #[cfg(test)]
+        #[allow(dead_code)] // see `inject`
         pub(super) fn force_empty(&self) -> bool {
             let g = self.lock();
             if g.addr == 0 || g.pins > 0 {
@@ -2014,9 +2015,12 @@ fn exp_into(be: Backend, x: &[f32], y: &mut [f32]) {
 /// - `File(BlockFile)`: open regular file handle read via positioned I/O (`read_direct_exact_at`,
 ///   bypassing `BlockCache` so hot bigram/lexicon/predidx blocks are never evicted; 0 persistent VMA).
 /// - `Mem(Vec<u8>)`: in-memory copy constructed by `TinyLm::parse`.
+/// - `Map(Mapped)`: speed first (docs/spec/c-abi.md §5.6): the checked read-only mapping `load_mode` keeps for the model's life, read in place
+///   (the int8 matrices from the mapping, on Apple restored into per-matrix `PurgeableSlab`s; `TinyLm::slabs`).
 enum SjtlBytes {
     File(crate::block_cache::BlockFile),
     Mem(Vec<u8>),
+    Map(crate::mmap::Mapped),
 }
 
 impl SjtlBytes {
@@ -2025,12 +2029,22 @@ impl SjtlBytes {
         matches!(self, SjtlBytes::File(_))
     }
 
+    /// The whole file when it is kept mapped (speed first); `None` for the streamed and in-memory forms.
+    #[inline]
+    fn mapped(&self) -> Option<&[u8]> {
+        match self {
+            SjtlBytes::Map(m) => Some(m),
+            SjtlBytes::File(_) | SjtlBytes::Mem(_) => None,
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     fn len(&self) -> usize {
         match self {
             SjtlBytes::File(bf) => bf.len(),
             SjtlBytes::Mem(v) => v.len(),
+            SjtlBytes::Map(m) => m.len(),
         }
     }
 
@@ -2040,6 +2054,12 @@ impl SjtlBytes {
             SjtlBytes::File(bf) => bf.read_direct_exact_at(off, dst),
             SjtlBytes::Mem(v) => {
                 let Some(slice) = off.checked_add(dst.len()).and_then(|end| v.get(off..end)) else {
+                    panic!("{}", crate::block_cache::IO_PANIC_MSG);
+                };
+                dst.copy_from_slice(slice);
+            }
+            SjtlBytes::Map(m) => {
+                let Some(slice) = off.checked_add(dst.len()).and_then(|end| m.get(off..end)) else {
                     panic!("{}", crate::block_cache::IO_PANIC_MSG);
                 };
                 dst.copy_from_slice(slice);
@@ -2077,6 +2097,25 @@ enum Weights {
         at: usize,
         scales: Vec<f32>,
     },
+}
+
+/// Immutable layout of a speed-first `PurgeableSlab` (ITEM-E §3.7 F8a): chosen once at model load and never mixed.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlabKind {
+    /// Expanded row-major `f32` matrix (`rows * cols` elements) for `cblas_sgemm`.
+    F32Dense,
+    /// Prepacked int8 SME panel (`[n_panels, cols, 64]` bytes stored as `panel_bytes / 4` f32s).
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    SmeQ8Panel,
+}
+
+/// Speed first on Apple (docs/spec/semantic-rerank.md §2.4, B1): one purgeable slab per int8 matrix, in file order (the embedding, then each
+/// layer's qkv, proj, fc1 and fc2), holding that matrix restored (or the embedding packed for SME), volatile between uses. `None` entries are
+/// f32 matrices (test files), which `gemm` reads as they are.
+#[cfg(target_vendor = "apple")]
+struct MappedSlabs {
+    slabs: Vec<Option<(purgeable::PurgeableSlab, SlabKind)>>,
 }
 
 struct Layer {
@@ -2774,6 +2813,9 @@ pub struct TinyLm {
     /// docs/spec/privacy.md §5.2: moves on every `forget_pred_prefix`; the row's cache keeps only this epoch's text, and a row job planned in an
     /// earlier one does not run the model.
     pred_epoch: std::sync::atomic::AtomicU64,
+    /// Speed first on Apple: the per-matrix purgeable slabs (`MappedSlabs`); `None` in memory first and for in-memory models.
+    #[cfg(target_vendor = "apple")]
+    slabs: Option<MappedSlabs>,
     /// The file the int8 matrices point into; declared last so it outlives nothing that reads it.
     raw: SjtlBytes,
 }
@@ -2911,6 +2953,36 @@ impl TinyLm {
         TinyLm::load_file_with_backend(path, hash_file, default_logits_backend())
     }
 
+    /// Speed first (docs/spec/c-abi.md §5.6): maps the regular file of at most `MAX_FILE` bytes read-only (`StagedMapped::open_bounded`: one
+    /// open, the checks on that handle), runs every check of the format on that mapping, then seals and keeps it: the bytes the model reads for
+    /// its life are the bytes the checks read. On Apple each int8 matrix gets its purgeable slab (`attach_slabs`).
+    fn load_mapped_with_backend(path: &Path, hash_file: bool, logits_backend: LogitsBackend) -> Result<TinyLm, TinyLmError> {
+        let map_err = |e: MapError| match e {
+            MapError::Io => TinyLmError::Io,
+            MapError::Empty | MapError::TooLarge => TinyLmError::Format,
+        };
+        // SAFETY: the file must not be truncated or rewritten in place while the mapping lives (the model's life in this mode): a page past
+        // a new end is a SIGBUS, this mode's stated posture (docs/spec/models.md §2.2). Model files are replaced by rename. Every read of the
+        // mapped bytes is a checked `get` (`SjtlBytes::read_exact_at`) or a slice of a range `parse_bytes_only` checked against the length.
+        let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
+        let parsed = TinyLm::parse_bytes_only(&staged, hash_file)?;
+        #[allow(unused_mut)]
+        let mut model = TinyLm::finish_model(parsed, logits_backend, SjtlBytes::Map(staged.seal()));
+        #[cfg(target_vendor = "apple")]
+        model.attach_slabs();
+        Ok(model)
+    }
+
+    /// `load_paired` reading the file as `mode` says (docs/spec/c-abi.md §5.6): memory first streams it (`load_paired`), speed first keeps it
+    /// mapped. The checks and the pairing are the same; so are the scores.
+    pub fn load_paired_mode(path: &Path, lm: &Lm, mode: crate::engine::AssetMode) -> Result<TinyLm, TinyLmError> {
+        let model = match mode {
+            crate::engine::AssetMode::MemoryFirst => TinyLm::load_staged(path, true)?,
+            crate::engine::AssetMode::SpeedFirst => TinyLm::load_mapped_with_backend(path, true, default_logits_backend())?,
+        };
+        TinyLm::pair(model, lm)
+    }
+
     /// Opens only a regular file of at most `MAX_FILE` bytes, validates via a transient mapping,
     /// unmaps the VMA before returning, and retains a 0-VMA `BlockFile` handle.
     pub fn load(path: &Path) -> Result<TinyLm, TinyLmError> {
@@ -2923,7 +2995,11 @@ impl TinyLm {
     /// A pairing check only, not an integrity check of the `.sjtl`. `file_sha256` is the hash of exactly the bytes parsed: computed on the
     /// transient mapping strictly before it unmaps (one open, so the file hashed is the file parsed and retained by `BlockFile`, zero persistent VMA).
     pub fn load_paired(path: &Path, lm: &Lm) -> Result<TinyLm, TinyLmError> {
-        let model = TinyLm::load_staged(path, true)?;
+        TinyLm::pair(TinyLm::load_staged(path, true)?, lm)
+    }
+
+    /// The pairing checks of `load_paired` on a loaded model.
+    fn pair(model: TinyLm, lm: &Lm) -> Result<TinyLm, TinyLmError> {
         if model.ngram_sha256() != lm.sha256() {
             return Err(TinyLmError::OtherNgram);
         }
@@ -3133,8 +3209,58 @@ impl TinyLm {
             weight_scratch: WeightScratchSlot::new(),
             rerank_pending: std::sync::atomic::AtomicUsize::new(0),
             pred_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_vendor = "apple")]
+            slabs: None,
             raw,
         }
+    }
+
+    /// The int8 matrices in file order: the embedding, then each layer's qkv, proj, fc1 and fc2 (the order of `MappedSlabs`).
+    fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        std::iter::once(&self.emb).chain(self.layers.iter().flat_map(|l| [&l.qkv_w, &l.proj_w, &l.fc1_w, &l.fc2_w]))
+    }
+
+    /// Speed first on Apple: one slab per int8 matrix (`MappedSlabs`); the embedding packed for SME when this model's logits run there.
+    #[cfg(target_vendor = "apple")]
+    fn attach_slabs(&mut self) {
+        let sme_emb = matches!(self.logits_backend, LogitsBackend::Sme);
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        let _ = sme_emb;
+        let slabs = self
+            .matrices()
+            .enumerate()
+            .map(|(i, m)| match m.w {
+                Weights::F32(_) => None,
+                Weights::Q8 { .. } => {
+                    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                    if i == 0 && sme_emb {
+                        let elem_len = tinylm_sme::panel_slab_f32_len(m.rows, m.cols).expect("sme emb panel size overflow");
+                        return Some((purgeable::PurgeableSlab::new(elem_len), SlabKind::SmeQ8Panel));
+                    }
+                    let _ = i;
+                    Some((purgeable::PurgeableSlab::new(mul_checked(m.rows, m.cols)), SlabKind::F32Dense))
+                }
+            })
+            .collect();
+        self.slabs = Some(MappedSlabs { slabs });
+    }
+
+    /// The speed-first slab of `w` (one of this model's matrices, found by address), if any.
+    #[cfg(target_vendor = "apple")]
+    fn slab_of(&self, w: &Matrix) -> Option<&(purgeable::PurgeableSlab, SlabKind)> {
+        let i = self.matrices().position(|m| std::ptr::eq(m, w))?;
+        self.slabs.as_ref()?.slabs.get(i)?.as_ref()
+    }
+
+    /// Every speed-first slab (none in memory first).
+    #[cfg(target_vendor = "apple")]
+    fn slab_iter(&self) -> impl Iterator<Item = &purgeable::PurgeableSlab> {
+        self.slabs.iter().flat_map(|s| s.slabs.iter().filter_map(|x| x.as_ref().map(|(slab, _)| slab)))
+    }
+
+    /// Whether this model keeps its file mapped (speed first, `load_mode`).
+    pub fn is_mapped(&self) -> bool {
+        self.raw.mapped().is_some()
     }
 
     /// Whether this model reads Q8 weight matrices from a 0-VMA `BlockFile` handle (`load` / `load_paired`),
@@ -3431,10 +3557,16 @@ impl TinyLm {
     /// Reclaim cached inference working memory (`Scratch`, `pred_scratch`, and `WeightScratchSlot`;
     /// `docs/spec/semantic-rerank.md` §2.4, `SEC-3A-01`, `SEC-3B-05`). Non-blocking and safe to call
     /// concurrently with reranks.
+    /// Speed first on Apple also marks every unpinned slab `VM_PURGABLE_EMPTY` (its pages go back at once and the next use restores it); the
+    /// mapping stays (clean file pages the system reclaims itself; the reranks and predictions in flight hold slices of it).
     pub fn trim_memory(&self) {
         self.scratch.drop_or_arm();
         self.pred_scratch.drop_or_arm();
         self.weight_scratch.drop_or_arm();
+        #[cfg(target_vendor = "apple")]
+        for slab in self.slab_iter() {
+            slab.empty_if_unpinned();
+        }
     }
 
     #[cfg(test)]
@@ -4218,12 +4350,22 @@ impl TinyLm {
     #[cfg(target_vendor = "apple")]
     pub fn purgeable_stats(&self) -> PurgeableStats {
         use std::sync::atomic::Ordering::Relaxed;
-        PurgeableStats {
-            logits_sme: self.logits_sme.load(Relaxed),
-            logits_sme_fallback: self.logits_sme_fallback.load(Relaxed),
-            logits_route_a: self.logits_route_a.load(Relaxed),
-            ..PurgeableStats::default()
-        }
+        // Speed first: the B1 counters summed over this model's slabs; memory first has none and they stay 0.
+        let mut s = self.slab_iter().fold(PurgeableStats::default(), |mut s, slab| {
+            let c = slab.counts();
+            s.slab_count += 1;
+            s.alloc_ok += c.alloc_ok;
+            s.pin_ok += c.pin_ok;
+            s.volatile_ok += c.volatile_ok;
+            s.empty_rebuilds += c.empty_rebuilds;
+            s.fallbacks += c.fallbacks;
+            s.currently_volatile += usize::from(c.volatile_now);
+            s
+        });
+        s.logits_sme = self.logits_sme.load(Relaxed);
+        s.logits_sme_fallback = self.logits_sme_fallback.load(Relaxed);
+        s.logits_route_a = self.logits_route_a.load(Relaxed);
+        s
     }
 
     /// Row `id` of the embedding (d values) into `out`. An int8 embedding reads just that one row
@@ -4260,6 +4402,10 @@ impl TinyLm {
             Weights::F32(b) => gemm(be, a, b, c, dims, trans_b),
             Weights::Q8 { at, scales } => {
                 let n_elems = mul_checked(w.rows, w.cols);
+                if let Some(map) = self.raw.mapped() {
+                    let q = map.get(*at..at.checked_add(n_elems).unwrap_or(usize::MAX)).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                    return self.mul_mapped(be, a, w, q, scales, c, dims, trans_b);
+                }
                 let mut loan = self.borrow_weight_scratch();
                 let ws = loan.as_mut();
                 let q = ws.q_buf.ensure_len(n_elems);
@@ -4279,6 +4425,124 @@ impl TinyLm {
                     _ => gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b),
                 };
                 // In release too: a kernel that did not run would leave `c` at the bias and pass it on as the result.
+                assert!(ran, "the selected kernel is one this CPU has");
+            }
+        }
+    }
+
+    /// Speed first (`de894d8e`'s `mul`, docs/spec/semantic-rerank.md §2.4): `q` is the int8 matrix `w` in the kept mapping. On Accelerate it is
+    /// restored whole into its purgeable slab (B1) and pinned for exactly this one `cblas_sgemm`, the same call on the same values as with the
+    /// expanded matrix; one pin at a time, released before return. When the slab is not available (a Mach call failed, counted in
+    /// `purgeable_stats().fallbacks`), and always on `Backend::Plain`, `gemm_q8` on the mapped bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn mul_mapped(&self, be: Backend, a: &[f32], w: &Matrix, q: &[u8], scales: &[f32], c: &mut [f32], dims: (usize, usize, usize), trans_b: bool) {
+        #[cfg(target_vendor = "apple")]
+        if be == Backend::Accelerate {
+            if let Some((slab, kind)) = self.slab_of(w) {
+                assert_eq!(*kind, SlabKind::F32Dense, "F8a: dense Accelerate mul requires F32Dense slab");
+                if let Some(pin) = slab.pin(|dst| restore_rows(q, scales, w.cols, dst)) {
+                    return gemm(be, a, &pin, c, dims, trans_b);
+                }
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = w;
+        // docs/spec/semantic-rerank.md §2.4: the not-transposed product splits by rows when this thread is in a pool's scope, on the portable
+        // path only.
+        let ran = match rowpool::current() {
+            Some(pool) if !trans_b && be == Backend::Plain => pool.gemm_q8(selected_kernel(), a, q, scales, c, dims),
+            _ => gemm_q8(selected_kernel(), a, q, scales, c, dims, trans_b),
+        };
+        // In release too: a kernel that did not run would leave `c` at the bias and pass it on as the result.
+        assert!(ran, "the selected kernel is one this CPU has");
+    }
+
+    /// Speed first (`de894d8e`'s `mul_logits`): `c (m x V) += a (m x d) . emb^T` from the kept mapping. Apple dispatches by `logits_backend`:
+    /// `Sme` over the compact int8 panel slab (or the mapped bytes directly when the pin is refused; on a runtime SME failure, the embedding
+    /// restored into a temporary heap buffer and Route A); `RouteA` through `mul_mapped`. `Backend::Plain`: `gemm_q8` on the mapped bytes.
+    fn mul_logits_mapped(&self, #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))] be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
+        let w = &self.emb;
+        let n_elems = mul_checked(w.rows, w.cols);
+        let q_of = |at: usize| -> &[u8] {
+            let map = self.raw.mapped().expect("mul_logits_mapped on a mapped model");
+            map.get(at..at.checked_add(n_elems).unwrap_or(usize::MAX)).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG))
+        };
+        #[cfg(target_vendor = "apple")]
+        if be == Backend::Accelerate {
+            use std::sync::atomic::Ordering::Relaxed;
+            match self.logits_backend {
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                LogitsBackend::Sme => {
+                    #[cfg(test)]
+                    let injected = match self.inject_sme_error.load(Relaxed) {
+                        1 => Some(tinylm_sme::SmeStatus::Tpidr2NonZero),
+                        2 => Some(tinylm_sme::SmeStatus::UnsupportedSvl),
+                        _ => None,
+                    };
+                    #[cfg(not(test))]
+                    let injected: Option<tinylm_sme::SmeStatus> = None;
+                    match &w.w {
+                        Weights::Q8 { at, scales } => {
+                            let q = q_of(*at);
+                            let slab = self.slab_of(w);
+                            if let Some((_, kind)) = slab {
+                                assert_eq!(*kind, SlabKind::SmeQ8Panel, "F8a: SME logits requires SmeQ8Panel slab");
+                            }
+                            let status = if let Some(err) = injected {
+                                err
+                            } else if let Some(guard) = slab.and_then(|(s, _)| s.pin(|dst| tinylm_sme::pack_q8_panel_into_slab(q, w.rows, w.cols, dst))) {
+                                let panel = tinylm_sme::slab_as_bytes(&guard);
+                                let st = tinylm_sme::gemm_q8_panel(a, panel, scales, c, dims);
+                                drop(guard);
+                                st
+                            } else {
+                                // §3.5: slab pin refused; run exact same SME definition directly on mapped bytes.
+                                tinylm_sme::gemm_q8_direct(a, self.raw.mapped().expect("mapped"), *at, scales, c, dims)
+                            };
+                            if status == tinylm_sme::SmeStatus::Ok {
+                                self.logits_sme.fetch_add(1, Relaxed);
+                                return;
+                            }
+                            // §3.6 / §3.7 F8b: SME returned failure code; the pin is dropped: restore the embedding into a temporary heap
+                            // buffer and run Route A.
+                            self.logits_sme_fallback.fetch_add(1, Relaxed);
+                            c.fill(0.0);
+                            let mut tmp = vec![0f32; n_elems];
+                            restore_rows(q, scales, w.cols, &mut tmp);
+                            gemm(Backend::Accelerate, a, &tmp, c, dims, true);
+                            return;
+                        }
+                        Weights::F32(b) => {
+                            let status = if let Some(err) = injected { err } else { tinylm_sme::gemm_f32_trans_b(a, b, c, dims) };
+                            if status == tinylm_sme::SmeStatus::Ok {
+                                self.logits_sme.fetch_add(1, Relaxed);
+                                return;
+                            }
+                            self.logits_sme_fallback.fetch_add(1, Relaxed);
+                            c.fill(0.0);
+                            gemm(Backend::Accelerate, a, b, c, dims, true);
+                            return;
+                        }
+                    }
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+                LogitsBackend::Sme => {
+                    unreachable!("LogitsBackend::Sme is only constructible on macOS aarch64");
+                }
+                LogitsBackend::RouteA => {
+                    self.logits_route_a.fetch_add(1, Relaxed);
+                    return match &w.w {
+                        Weights::F32(b) => gemm(Backend::Accelerate, a, b, c, dims, true),
+                        Weights::Q8 { at, scales } => self.mul_mapped(Backend::Accelerate, a, w, q_of(*at), scales, c, dims, true),
+                    };
+                }
+                LogitsBackend::Plain => {}
+            }
+        }
+        match &w.w {
+            Weights::F32(b) => gemm(Backend::Plain, a, b, c, dims, true),
+            Weights::Q8 { at, scales } => {
+                let ran = gemm_q8(selected_kernel(), a, q_of(*at), scales, c, dims, true);
                 assert!(ran, "the selected kernel is one this CPU has");
             }
         }
@@ -4342,6 +4606,9 @@ impl TinyLm {
     /// - `Backend::Plain` (Windows, Linux, explicit Plain calls): streams Q8 `emb` in `per`-aligned chunks
     ///   into `WeightScratchSlot::q_buf` with inner `per`-row tiles directly into `c` (0 ULP match to `gemm_q8`, `SEC-3B-05`).
     fn mul_logits(&self, #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))] be: Backend, a: &[f32], c: &mut [f32], dims: (usize, usize, usize)) {
+        if self.raw.mapped().is_some() {
+            return self.mul_logits_mapped(be, a, c, dims);
+        }
         #[cfg(target_vendor = "apple")]
         if be == Backend::Accelerate {
             use std::sync::atomic::Ordering::Relaxed;
@@ -9256,6 +9523,89 @@ mod tests {
         slab.empty_if_unpinned();
         assert!(!slab.is_poisoned_for_test(), "empty_if_unpinned must call clear_poison()");
         assert!(slab.is_empty_now(), "unpinned slab must transition to VM_PURGABLE_EMPTY");
+    }
+
+    /// The shipped model, or `None` when this checkout has no `data/lm` (the tests that need it then do nothing).
+    fn shipped_sjtl() -> Option<std::path::PathBuf> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("data/lm/tinylm.sjtl");
+        p.exists().then_some(p)
+    }
+
+    /// The logits backends this host can run (the default one first).
+    fn host_logits_backends() -> Vec<LogitsBackend> {
+        #[allow(unused_mut)]
+        let mut v = vec![default_logits_backend()];
+        #[cfg(target_vendor = "apple")]
+        for lb in [LogitsBackend::RouteA, LogitsBackend::Plain] {
+            if !v.contains(&lb) {
+                v.push(lb);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if tinylm_sme::sme_available() && !v.contains(&LogitsBackend::Sme) {
+            v.push(LogitsBackend::Sme);
+        }
+        v
+    }
+
+    /// MEM-MODE-SWITCH-1 §2.1 (docs/spec/c-abi.md §5.6): the shipped model read speed first (kept mapped; on Apple through the purgeable
+    /// slabs) gives the same bits as read memory first (streamed), for every logits backend this host has, on the default and the portable
+    /// backend, for the rerank and the prediction row; and again after a trim emptied the slabs (they restore on the next use).
+    #[test]
+    fn speed_first_scores_match_memory_first_bit_for_bit() {
+        let Some(path) = shipped_sjtl() else { return };
+        let cands = ["\u{4eca}\u{5929}\u{5929}\u{6c23}\u{771f}\u{597d}", "\u{4eca}\u{5929}\u{5929}\u{5668}\u{771f}\u{597d}", "\u{91d1}\u{5929}\u{5929}\u{6c23}"];
+        let key = "\u{6211}\u{89ba}\u{5f97}";
+        for lb in host_logits_backends() {
+            let streamed = TinyLm::load_file_with_backend(&path, false, lb).unwrap();
+            let mapped = TinyLm::load_mapped_with_backend(&path, false, lb).unwrap();
+            assert!(mapped.is_mapped() && !mapped.is_file_backed(), "{lb:?}: speed first keeps the file mapped");
+            assert!(streamed.is_file_backed() && !streamed.is_mapped(), "{lb:?}: memory first streams it");
+            for round in 0..2 {
+                for be in [Backend::DEFAULT, Backend::Plain] {
+                    let want = bits(&streamed.rerank_ll_with(be, &cands, key).unwrap());
+                    assert_eq!(bits(&mapped.rerank_ll_with(be, &cands, key).unwrap()), want, "{lb:?} {be:?} round {round}: rerank");
+                }
+                let want = streamed.ll_pred(&cands, key).map(|r| bits(&r.unwrap()));
+                assert_eq!(mapped.ll_pred(&cands, key).map(|r| bits(&r.unwrap())), want, "{lb:?} round {round}: prediction row");
+                mapped.trim_memory();
+                streamed.trim_memory();
+            }
+        }
+    }
+
+    /// MEM-MODE-SWITCH-1 §2.5: speed first on Apple has one purgeable slab per int8 matrix (33 for the shipped model) and no weight scratch;
+    /// a rerank pins them (no fallback); `trim_memory` empties every unpinned slab at once and leaves the mapping in place; memory first has no
+    /// slab and its trim drops the weight scratch.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn speed_first_trim_empties_unpinned_slabs_and_keeps_the_mapping() {
+        let Some(path) = shipped_sjtl() else { return };
+        let cands = ["\u{4eca}\u{5929}\u{5929}\u{6c23}", "\u{91d1}\u{5929}\u{5929}\u{6c23}"];
+        let key = "\u{6211}";
+        let mapped = TinyLm::load_mapped_with_backend(&path, false, default_logits_backend()).unwrap();
+        assert_eq!(mapped.purgeable_stats().slab_count, 1 + 4 * mapped.layers.len());
+        mapped.rerank_ll_with(Backend::DEFAULT, &cands, key).unwrap();
+        let s = mapped.purgeable_stats();
+        assert!(s.pin_ok > 0 && s.fallbacks == 0, "{s:?}");
+        assert!(!mapped.has_weight_scratch(), "speed first never builds the weight scratch");
+        mapped.trim_memory();
+        let allocated: Vec<_> = mapped.slab_iter().filter(|slab| slab.counts().alloc_ok > 0).collect();
+        assert!(!allocated.is_empty(), "the rerank allocated slabs");
+        assert!(allocated.iter().all(|slab| slab.is_empty_now()), "trim empties every unpinned slab");
+        assert!(mapped.is_mapped(), "trim keeps the mapping");
+        assert!(!mapped.has_scratch(), "trim drops the scratch");
+        // The next use restores the emptied slabs (same bits).
+        let restores = mapped.slab_iter().map(|slab| slab.restore_calls()).sum::<usize>();
+        let want = bits(&TinyLm::load_file_with_backend(&path, false, default_logits_backend()).unwrap().rerank_ll_with(Backend::DEFAULT, &cands, key).unwrap());
+        assert_eq!(bits(&mapped.rerank_ll_with(Backend::DEFAULT, &cands, key).unwrap()), want);
+        assert!(mapped.slab_iter().map(|slab| slab.restore_calls()).sum::<usize>() > restores, "emptied slabs restore on the next use");
+
+        let streamed = TinyLm::load_file_with_backend(&path, false, default_logits_backend()).unwrap();
+        assert_eq!(streamed.purgeable_stats().slab_count, 0, "memory first has no slab");
+        streamed.rerank_ll_with(Backend::DEFAULT, &cands, key).unwrap();
+        streamed.trim_memory();
+        assert!(!streamed.has_weight_scratch(), "memory first's trim drops the weight scratch");
     }
 }
 

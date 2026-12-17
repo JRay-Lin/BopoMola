@@ -767,7 +767,7 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
                 &owned_buf[..]
             }
         };
-        decode_with_bytes(b, CoreBytes::Owned(Box::new([])))?
+        decode_with_bytes(b, CoreBytes::Owned(crate::OwnedBytes::Heap(Box::new([]))))?
     };
     core.bytes = bytes;
     Ok(core)
@@ -987,34 +987,53 @@ fn open_source(path: &Path) -> OpenSource {
     OpenSource::File(f, meta)
 }
 
-/// The core loaded from `path` (docs/spec/lexicon-binary.md §5): opened once and temporarily mapped read-only (`TempMapped`),
-/// checked (container, hash, decode, `validate_on`, build settings `names`/`neutral_delta`, source sizes in `data_dir`, and with
-/// `verify_hashes` their SHA-256; an optional source `digits.tsv` the header marks absent must not be there (`NotFound`; anything
-/// else is `Stale`), one it marks present must be), then `TempMapped` is dropped completely (zero persistent VMA) and the exact same
-/// open `File` handle is wrapped in `CoreBytes::Cached(BlockFile)`. Any difference is an error: never the text route instead.
-pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
-    let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(|e| match e {
+/// The core loaded from `path` (docs/spec/lexicon-binary.md §5), read as `mode` says (docs/spec/c-abi.md §5.6). Both modes open the file
+/// once, map it read-only and run the same checks on that mapping (`check_mapped`). Memory first: the mapping is temporary (`TempMapped`),
+/// dropped completely after the checks (zero persistent VMA), and the exact same open `File` handle is wrapped in `CoreBytes::Cached(BlockFile)`.
+/// Speed first: the checked mapping itself is sealed and kept (`StagedMapped` -> `seal()` -> `Mapped`), so the bytes read for as long as the
+/// core lives are the bytes the checks read; nothing is mapped a second time. Any difference is an error: never the text route instead.
+pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool, mode: crate::engine::AssetMode) -> R<Core> {
+    let map_err = |e| match e {
         crate::mmap::MapError::Io => LexbinError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => LexbinError::Size,
-    })?;
+    };
+    if mode == crate::engine::AssetMode::SpeedFirst {
+        // SAFETY: the file must not be truncated or rewritten in place while the mapping lives (the engine's life in this mode): a page past a
+        // new end is a SIGBUS, which is this mode's stated posture (docs/spec/models.md §2.2). The App's copy is replaced with the whole bundle,
+        // by rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Every read of the
+        // mapped bytes goes through checked indexing (`get`, `le32`/`le64`), so changed contents give wrong scores, never an out-of-bounds read.
+        let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
+        crate::lap!("lexbin_map");
+        let mut core = check_mapped(&staged, data_dir, names, neutral_delta, verify_hashes)?;
+        core.bytes = CoreBytes::Owned(crate::OwnedBytes::Map(staged.seal()));
+        return Ok(core);
+    }
+    let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(map_err)?;
     // SAFETY: the file must not be rewritten in place or truncated while `TempMapped` is alive. The App's copy is replaced with the whole
     // bundle, by rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Everything
     // else is the operator's promise, not something this code can enforce. `temp` is declared strictly after `file` so error-path drop
     // unmaps before closing `file` (`SEC-3A-02`).
-    let temp = unsafe { crate::mmap::TempMapped::from_open_file(&file, len) }.map_err(|e| match e {
-        crate::mmap::MapError::Io => LexbinError::Io,
-        crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => LexbinError::Size,
-    })?;
+    let temp = unsafe { crate::mmap::TempMapped::from_open_file(&file, len) }.map_err(map_err)?;
     crate::lap!("lexbin_map");
-    container(&temp)?;
-    let image_hash: [u8; 32] = temp[HASH_AT..HASH_AT + 32].try_into().map_err(|_| LexbinError::Size)?;
-    if image_hash != content_hash(&temp) {
+    let mut core = check_mapped(&temp, data_dir, names, neutral_delta, verify_hashes)?;
+    drop(temp);
+    core.bytes = CoreBytes::Cached(crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(file), len));
+    Ok(core)
+}
+
+/// The checks of `open` on the mapped image `b`: container, hash, decode, `validate_on`, build settings `names`/`neutral_delta`, source sizes
+/// in `data_dir`, and with `verify_hashes` their SHA-256; an optional source `digits.tsv` the header marks absent must not be there
+/// (`NotFound`; anything else is `Stale`), one it marks present must be. The core returned has empty placeholder bytes and its image hash set.
+fn check_mapped(b: &[u8], data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
+    container(b)?;
+    let image_hash: [u8; 32] = b.get(HASH_AT..HASH_AT + 32).and_then(|h| h.try_into().ok()).ok_or(LexbinError::Size)?;
+    if image_hash != content_hash(b) {
         return Err(LexbinError::Hash);
     }
     crate::lap!("lexbin_hash");
-    let mut core = decode_with_bytes(&temp, CoreBytes::Owned(Box::new([])))?;
+    let mut core = decode_with_bytes(b, CoreBytes::Owned(crate::OwnedBytes::Heap(Box::new([]))))?;
     crate::lap!("lexbin_decode");
-    core.validate_on(&temp)?;
+    core.validate_on(b)?;
     crate::lap!("lexbin_validate");
     if core.meta.names != names || core.meta.neutral_delta_bits != neutral_delta.to_bits() {
         return Err(LexbinError::Settings);
@@ -1051,9 +1070,7 @@ pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64
         }
     }
     crate::lap!("lexbin_sources");
-    drop(temp);
     core.image_hash = Some(image_hash);
-    core.bytes = CoreBytes::Cached(crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(file), len));
     Ok(core)
 }
 
@@ -1090,7 +1107,7 @@ pub fn build_image(data_dir: &Path) -> Result<Vec<u8>, String> {
         }
     }
     let image = encode(parts, &meta);
-    parse(CoreBytes::Owned(image.clone().into_boxed_slice())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
+    parse(CoreBytes::Owned(image.clone().into_boxed_slice().into())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }
 
@@ -1125,7 +1142,7 @@ pub fn write_atomic(out: &Path, image: &[u8]) -> Result<(), String> {
 
 /// `parse` of `bytes` (a copy): `Ok` when a loader would accept the image (the build settings and source files aside).
 pub fn check_image(bytes: &[u8]) -> Result<(), LexbinError> {
-    parse(CoreBytes::Owned(bytes.into())).map(|_| ())
+    parse(CoreBytes::Owned(crate::OwnedBytes::Heap(bytes.into()))).map(|_| ())
 }
 
 #[cfg(test)]

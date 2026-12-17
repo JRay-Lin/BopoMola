@@ -183,10 +183,35 @@ struct CoreParts {
 }
 
 /// The bytes a core reads its large tables from: one `SJLX0001` image (docs/spec/lexicon-binary.md), built in memory from the text
-/// (`Core::from_parts`) or read on demand through the global `BlockCache` from `lexicon-core.sjlx` (`lexbin::open`).
+/// (`Core::from_parts`), read on demand through the global `BlockCache` from `lexicon-core.sjlx` (`lexbin::open`, memory first), or that
+/// file kept mapped (`OwnedBytes::Map`, speed first; docs/spec/c-abi.md §5.6).
 enum CoreBytes {
-    Owned(Box<[u8]>),
+    Owned(OwnedBytes),
     Cached(block_cache::BlockFile),
+}
+
+/// The bytes of an in-place core: on the heap (the text route, tests) or the persistent read-only mapping of `lexicon-core.sjlx` that
+/// `lexbin::open` keeps in speed-first mode (docs/spec/c-abi.md §5.6). Both read zero-copy as `&[u8]`.
+pub(crate) enum OwnedBytes {
+    Heap(Box<[u8]>),
+    Map(mmap::Mapped),
+}
+
+impl std::ops::Deref for OwnedBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            OwnedBytes::Heap(b) => b,
+            OwnedBytes::Map(m) => m,
+        }
+    }
+}
+
+impl From<Box<[u8]>> for OwnedBytes {
+    fn from(b: Box<[u8]>) -> Self {
+        OwnedBytes::Heap(b)
+    }
 }
 
 /// A word string returned from the lexicon or digit table: borrowed zero-copy when backed by an in-memory buffer or layer,
@@ -785,7 +810,7 @@ fn key_hash(ids: &[u32]) -> usize {
 
 /// The words added by hand (`manual` rows of overlay-add.tsv) and the rerank-protect words (`Lexicon::with_protected`) as (word, reading):
 /// the small model's rerank must not take one out of the n-gram's first choice (`tinylm::manual_mask`). Built where the lexicon is loaded
-/// (`Lexicon::parse_with`, then `engine::load_lexicon_split` adds the protect rows), so the engine and the evaluation CLI share it.
+/// (`Lexicon::parse_with`, then `engine::load_lexicon_extra_mode` adds the protect rows), so the engine and the evaluation CLI share it.
 /// A row whose word does not have one character per syllable is not kept (the lexicon guarantees it for the shipped rows).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ManualSet {
@@ -1342,7 +1367,7 @@ impl Core {
     fn from_parts(parts: CoreParts) -> Result<Core, Error> {
         let max_len = parts.max_len;
         let image = lexbin::encode_unhashed(parts, &lexbin::Meta::default());
-        let mut core = lexbin::decode(CoreBytes::Owned(image.into_boxed_slice())).map_err(Error::LexiconCap)?;
+        let mut core = lexbin::decode(CoreBytes::Owned(image.into_boxed_slice().into())).map_err(Error::LexiconCap)?;
         core.build_lookup_dirs_owned();
         debug_assert_eq!(core.max_len, max_len, "the decoded max_len is the builder's");
         Ok(core)
@@ -1461,7 +1486,8 @@ impl Core {
     }
     /// Whether the image is backed by a `lexicon-core.sjlx` file (`lexicon: source=mmap`) rather than built from the text in memory.
     fn is_mapped(&self) -> bool {
-        matches!(self.bytes, CoreBytes::Cached(_))
+        // Speed first keeps the file mapped (`OwnedBytes::Map`): backed by the file too.
+        matches!(self.bytes, CoreBytes::Cached(_) | CoreBytes::Owned(OwnedBytes::Map(_)))
     }
     /// Whether the image is read on demand through `BlockFile`/`BlockCache` (no persistent `mmap` VMA).
     #[cfg(test)]

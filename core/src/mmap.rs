@@ -308,20 +308,22 @@ impl Drop for OwnedSection {
 ///
 /// The caller validates headers, invariants, and any file SHA-256 through `&StagedMapped`, then consumes it via `seal(self) -> Mapped`.
 /// Rust's move semantics guarantee at compile time that no `&[u8]` derived from `StagedMapped` can outlive `seal()`, and that the long-lived
-/// `Mapped` returned afterwards retains no open file descriptor or section handle.
-#[allow(dead_code)]
+/// `Mapped` returned afterwards retains no open file descriptor or section handle (on Windows it keeps the checked `File` handle, `Mapped`).
 pub(crate) struct StagedMapped {
     ptr: *mut c_void,
     len: usize,
     /// Apple/BSD: open file descriptor retained until `seal()` remaps the same inode and drops it.
     #[cfg(all(unix, not(target_os = "linux")))]
     file: std::fs::File,
-    /// Windows: section handle retained until `seal()` maps a fresh view and closes it; the `File` handle is already closed.
+    /// Windows: section handle retained until `seal()` maps a fresh view and closes it.
     #[cfg(windows)]
     section: OwnedSection,
+    /// Windows: the checked `File` handle (`FILE_SHARE_READ` only), moved into the `Mapped` that `seal()` returns, so no other process can
+    /// open the file for writing while it is mapped (MEM-MODE-SWITCH-1 §7 F2).
+    #[cfg(windows)]
+    file: std::fs::File,
 }
 
-#[allow(dead_code)]
 impl StagedMapped {
     /// `open_bounded` without a cap (test-only uncapped helper): with no cap `TooLarge` can only mean past `isize::MAX`.
     ///
@@ -364,8 +366,8 @@ impl StagedMapped {
     }
 
     /// Windows: the same contract through a file mapping: `CreateFileMappingW(PAGE_READONLY)` of the checked length (high and low
-    /// 32 bits) and `MapViewOfFile(FILE_MAP_READ)` of that many bytes. The `File` handle is closed immediately after `CreateFileMappingW`;
-    /// the section handle is wrapped in `OwnedSection` until `seal()` remaps and closes it.
+    /// 32 bits) and `MapViewOfFile(FILE_MAP_READ)` of that many bytes. The section handle is wrapped in `OwnedSection` until `seal()`
+    /// remaps and closes it; the `File` handle is kept and handed to the `Mapped`, which closes it after unmapping.
     ///
     /// # Safety
     /// As the Unix `open_bounded`.
@@ -382,14 +384,13 @@ impl StagedMapped {
             return Err(MapError::Io);
         }
         let section = OwnedSection(map);
-        drop(f);
         // SAFETY: `section.0` is the mapping object just created, of `len` bytes; the view is exactly those bytes from offset 0.
         let view = unsafe { MapViewOfFile(section.0, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
-            // `section` drops here and calls `CloseHandle`.
+            // `section` and `f` drop here and close their handles.
             return Err(MapError::Io);
         }
-        Ok(StagedMapped { ptr: view.Value, len, section })
+        Ok(StagedMapped { ptr: view.Value, len, section, file: f })
     }
 
     /// Consumes the staged mapping, closes any staged descriptor/section handle, makes a best-effort release of post-verification
@@ -446,6 +447,8 @@ impl StagedMapped {
             // SAFETY: `me` is wrapped in `ManuallyDrop`, so moving `me.section` out via `ptr::read` takes unique ownership once;
             // `section` is dropped (closing the handle) at the end of this block in both success and fallback paths.
             let section = unsafe { std::ptr::read(&me.section) };
+            // SAFETY: as `section` above: `me` is `ManuallyDrop`, so `file` is moved out exactly once, into the returned `Mapped`.
+            let file = unsafe { std::ptr::read(&me.file) };
             #[cfg(test)]
             let injected_fail = take_remap_fail_for_test();
             #[cfg(not(test))]
@@ -465,7 +468,7 @@ impl StagedMapped {
                 old_ptr
             };
             drop(section);
-            Mapped { ptr, len }
+            Mapped { ptr, len, _file: file }
         }
     }
 }
@@ -494,14 +497,16 @@ impl Drop for StagedMapped {
 
 /// A whole file mapped read-only, sealed after verification. The pages are clean file-backed pages: the system can drop them under memory
 /// pressure and read them back, and they are not part of the process's phys_footprint (docs/spec/decoder.md §3.5).
-/// Holds only `{ ptr, len }` — zero file descriptors, zero section handles, no interior mutability.
-/// If the file is truncated or rewritten in place while it is mapped, reading a page past the new end is a SIGBUS. The install
-/// paths never do that: scripts/install-ime.sh, the installer and the Homebrew cask replace the whole bundle by rename; the Windows
-/// installer stops the host before it replaces a file.
-#[allow(dead_code)]
+/// Holds `{ ptr, len }` and no interior mutability; on Unix no file descriptor and no section handle. On Windows it also keeps the checked
+/// `File` handle (`FILE_SHARE_READ` only) until it is dropped, after the view is unmapped, so the file cannot be opened for writing while it
+/// is mapped (MEM-MODE-SWITCH-1 §7 F2). If the file is truncated or rewritten in place while it is mapped, reading a page past the new
+/// end is a SIGBUS. The install paths never do that (docs/spec/models.md §2.2): the macOS installer, scripts/install-ime.sh and the
+/// Homebrew cask replace the whole bundle by rename; the Windows MSI renames a file in use aside; Linux packages rename a new file in.
 pub(crate) struct Mapped {
     ptr: *mut c_void,
     len: usize,
+    #[cfg(windows)]
+    _file: std::fs::File,
 }
 
 // SAFETY: this handle only reads, so sharing it between threads is a plain shared read; that the bytes stay the same is the
@@ -805,7 +810,11 @@ mod tests {
 
     #[test]
     fn mapped_layout_holds_no_fd_or_handle() {
+        // Windows keeps the checked `File` handle on purpose (MEM-MODE-SWITCH-1 §7 F2); Unix holds no descriptor.
+        #[cfg(not(windows))]
         assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>());
+        #[cfg(windows)]
+        assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>() + std::mem::size_of::<std::fs::File>());
         assert_eq!(std::mem::size_of::<TempMapped>(), 2 * std::mem::size_of::<usize>());
     }
 
@@ -1530,6 +1539,7 @@ mod tests {
             true,
             crate::tone3::neutral_delta(),
             true,
+            crate::engine::AssetMode::MemoryFirst,
         )
         .unwrap();
         assert!(core.is_block_cached(), "synth lexicon-core.sjlx must be block-cached");
@@ -1647,7 +1657,7 @@ mod tests {
         crate::lexbin::write_atomic(&dir.join(crate::engine::PREDIDX_BIN_FILE), &sjpi).unwrap();
         drop((sjlx, sjpi));
 
-        let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), &dir, true, crate::tone3::neutral_delta(), true).unwrap();
+        let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), &dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::MemoryFirst).unwrap();
         assert!(core.is_block_cached(), "real lexicon-core.sjlx must be block-cached");
 
         let base = Arc::new(crate::Lexicon::over(Arc::new(core)));

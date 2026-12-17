@@ -2857,16 +2857,17 @@ pub fn load_lexicon_packs_detailed(data_dir: &Path, packs: Option<(&Path, u32)>)
 /// the same way. `None`: exactly `load_lexicon_packs_detailed`. A missing or unreadable file is a load failure naming it.
 /// `names` false (the CLI's evaluation-only `--no-names`) leaves `names-add.tsv` out of the lexicon; the engine always passes true.
 pub fn load_lexicon_extra_detailed(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool) -> Result<(Arc<Lexicon>, String), LoadError> {
-    load_lexicon_split(data_dir, packs, extra_file, names)
+    load_lexicon_extra_mode(data_dir, packs, extra_file, names, AssetMode::MemoryFirst)
+}
+
+/// `load_lexicon_extra_detailed` reading `lexicon-core.sjlx` as `mode` says (docs/spec/c-abi.md §5.6; the evaluation CLI's `--asset-mode`).
+pub fn load_lexicon_extra_mode(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool, mode: AssetMode) -> Result<(Arc<Lexicon>, String), LoadError> {
+    load_lexicon_over(None, data_dir, packs, extra_file, names, mode)
 }
 
 /// The variant-order table in the data directory (docs/spec/decoder.md §2.3): `reading<TAB>less-typed<TAB>more-typed<TAB>source` rows.
 pub const VARIANT_ORDER_FILE: &str = "variant-order.tsv";
 
-/// `load_lexicon_extra_detailed` is this: the always-on lexicon (`load_lexicon_core`) with the packs' rows and the extra rows over it as a layer.
-fn load_lexicon_split(data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool) -> Result<(Arc<Lexicon>, String), LoadError> {
-    load_lexicon_over(None, data_dir, packs, extra_file, names)
-}
 
 /// The precompiled always-on lexicon in the data directory (docs/spec/lexicon-binary.md): optional; when it is there the core is mapped from it
 /// instead of built from the text, and a file that fails any check (or is stale) is a load failure, never the text route.
@@ -2938,8 +2939,9 @@ pub fn load_digit_table(lex: &Lexicon, data_dir: &Path) -> Option<Arc<DigitTable
 }
 
 /// The always-on lexicon of `data_dir` (see `load_lexicon_core_text`): mapped from `LEXICON_BIN_FILE` when the data directory has one (or from
-/// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`); otherwise built from the text.
-fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError> {
+/// the `set_lexicon_bin` file), held against this run's settings and the source files (`lexbin::open`, read as `mode` says); otherwise built
+/// from the text (the same in both modes).
+fn load_lexicon_core(data_dir: &Path, names: bool, mode: AssetMode) -> Result<Lexicon, LoadError> {
     let forced = LEXICON_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let path = forced.clone().unwrap_or_else(|| data_dir.join(LEXICON_BIN_FILE));
     // `symlink_metadata`: only no entry at all means the text route; a dangling link is a file that fails to open.
@@ -2947,7 +2949,7 @@ fn load_lexicon_core(data_dir: &Path, names: bool) -> Result<Lexicon, LoadError>
         return load_lexicon_core_text(data_dir, names);
     }
     let source = if forced.is_some() { LoadSource::LexiconBin } else { LoadSource::DataDir };
-    let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some()).map_err(|e| LoadError::Parse { source, file: load_file_name(&path), detail: e.to_string() })?;
+    let core = crate::lexbin::open(&path, data_dir, names, crate::tone3::neutral_delta(), forced.is_some(), mode).map_err(|e| LoadError::Parse { source, file: load_file_name(&path), detail: e.to_string() })?;
     Ok(Lexicon::over(Arc::new(core)))
 }
 
@@ -2969,16 +2971,16 @@ pub(crate) fn load_lexicon_core_text(data_dir: &Path, names: bool) -> Result<Lex
     b.finish(Some(&variants), crate::apply_variant_order).map_err(|e| LoadError::Parse { source: LoadSource::DataDirRoot, file: load_file_name(data_dir), detail: e.to_string() })
 }
 
-/// `load_lexicon_split` over an always-on lexicon that is already loaded (`core`: a lexicon without a layer; `None` reads it): the packs' rows and the
+/// `load_lexicon_extra_mode` over an always-on lexicon that is already loaded (`core`: a lexicon without a layer; `None` reads it): the packs' rows and the
 /// evaluation-only extra rows become a layer over it (`Lexicon::with_layer_parts`: the `PACK_OOV` prefix of the pack text as `PackOov` rows, the
 /// rest as `PackOther`, the extra file as `Extra`), then the rerank-protect rows and each loaded pack's `<pack>-protect.tsv` are checked against the whole. A colloquial row among the packs'
 /// rows fails the load, naming the pack file and the row in it (`pack_row_site`).
-fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool) -> Result<(Arc<Lexicon>, String), LoadError> {
+fn load_lexicon_over(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>, extra_file: Option<&Path>, names: bool, mode: AssetMode) -> Result<(Arc<Lexicon>, String), LoadError> {
     let loaded;
     let core = match core {
         Some(c) => c,
         None => {
-            loaded = load_lexicon_core(data_dir, names)?;
+            loaded = load_lexicon_core(data_dir, names, mode)?;
             &loaded
         }
     };
@@ -3040,12 +3042,12 @@ fn apply_rerank_protect(lex: Lexicon, data_dir: &Path, packs: Option<(&Path, u32
 
 /// Engine-only lexicon load (`Engine::build`): streams enabled pack files line by line into `LayerBuilder`
 /// without allocating the concatenated `extra` text string that `Engine::build` discards.
-fn load_lexicon_engine(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>) -> Result<Arc<Lexicon>, LoadError> {
+fn load_lexicon_engine(core: Option<&Lexicon>, data_dir: &Path, packs: Option<(&Path, u32)>, mode: AssetMode) -> Result<Arc<Lexicon>, LoadError> {
     let loaded;
     let core = match core {
         Some(c) => c,
         None => {
-            loaded = load_lexicon_core(data_dir, true)?;
+            loaded = load_lexicon_core(data_dir, true, mode)?;
             &loaded
         }
     };
@@ -3342,7 +3344,7 @@ impl Engine {
         }
         let packs = packs.filter(|&(_, m)| m != 0);
         // The packs' text is never concatenated in memory: `load_lexicon_engine` streams enabled packs line by line into the layer.
-        let lex = load_lexicon_engine(shared.map(|s| &*s.lex_core), data_dir, packs).map_err(|_| EngineError::LoadFailed)?;
+        let lex = load_lexicon_engine(shared.map(|s| &*s.lex_core), data_dir, packs, mode).map_err(|_| EngineError::LoadFailed)?;
         let mut e = Engine::with_lexicon(lex, layout);
         e.asset_mode = mode;
         crate::lap!("with_lexicon");
@@ -3690,7 +3692,8 @@ impl Engine {
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: `set_tinylm` clears `left_full`, which the row reads; an owed row is computed first
         self.invalidate();
         let st = self.lm.as_ref().ok_or(EngineError::LoadFailed)?;
-        let model = TinyLm::load_paired(path, &st.lm).map_err(|_| EngineError::LoadFailed)?;
+        // The engine's load mode (docs/spec/c-abi.md §5.6): streamed (memory first) or kept mapped (speed first); the same checks and scores.
+        let model = TinyLm::load_paired_mode(path, &st.lm, self.asset_mode).map_err(|_| EngineError::LoadFailed)?;
         self.set_tinylm(Some(Arc::new(model)));
         Ok(())
     }

@@ -42,7 +42,7 @@
 
 ### 2.2 載入期暫時映射與定位讀取（`TempMapped -> BlockFile`）
 
-`core/src/mmap.rs` 的跨平台唯讀檔載入路徑（Unix 與 Windows 語意相同，共用 `open_regular_file`）；出貨資產都不留持久映射：
+`core/src/mmap.rs` 的跨平台唯讀檔載入路徑（Unix 與 Windows 語意相同，共用 `open_regular_file`）；載入模式是記憶體優先（預設，`docs/spec/c-abi.md` §5.6）時，出貨資產都不留持久映射（速度優先時 `lexicon-core.sjlx` 與 `tinylm.sjtl` 是常駐的 `Mapped`：Windows 上它保留驗過的 `File` handle（`FILE_SHARE_READ`）到解除映射為止，引擎存活期間別的程序開不了寫入；會意的 int8 矩陣直接從映射運算）：
 1. **會意模型 `tinylm.sjtl`（`open_regular_file` → `TempMapped::from_open_file` → `drop(temp)` → `BlockFile`）**：驗證與雜湊在暫時映射上算完後立即解除映射，int8 矩陣由 `BlockFile::read_direct_exact_at` 定位讀進 `WeightScratchSlot`（不經 `BlockCache`，`docs/spec/semantic-rerank.md` §2.4）。
 2. **載入期暫時映射＋區塊快取（`open_regular_file` → `TempMapped::from_open_file` → `drop(temp)` → `BlockFile`＋`BlockCache`）**：用於其餘八組唯讀模型／索引檔——主詞庫預編譯檔 `lexicon-core.sjlx`（`docs/spec/lexicon-binary.md`，第 2 版起含數字表）、通語／常談 `.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、兩張 trigram 表 `trigram*.sjt3`（經 `trigram.rs` 的 `StagedBytes::open_staged` → `into_cached()`）、通語索引檔 `bigram.sjli`（`docs/spec/models.md` §2.4，上限「模型檔長 + 128」）與預測索引主詞庫部分 `predidx-core.sjpi`（`docs/spec/prediction-index-binary.md`，上限 `MAX_FILE`）。驗證完成後立即解除暫時映射，同一已開 `File` handle 改由 `core/src/block_cache.rs`（純安全 Rust、零 `unsafe`）透過標準函式庫同步定位 I/O（Windows 用 `FileExt::seek_read`、Unix 用 `FileExt::read_at`）讀入行程內共用 4 KiB 固定容量 `BlockCache`（≤ 4 MiB 桌面）。
 
@@ -52,7 +52,7 @@
 
 ### 2.3 小模型與其他檔案讀取
 
-- `core/src/mmap.rs`：`O_NONBLOCK` 與它的使用只在 `cfg(unix)`（Linux 0o4000，其他 Unix 0x0004）；全核心 10 組隨附二進位資產（9 組經 `BlockCache` 隨需讀取，以及會意 `tinylm.sjtl` 經 `BlockFile::read_direct_exact_at` 直接定位串流讀取以繞過 `BlockCache`）在各平台皆於載入期以 `TempMapped` 驗證後完全解除映射並轉為 `BlockFile`（0 持久 `mmap` VMA），並由 `block_cache.rs` 透過標準函式庫 `FileExt::read_at`/`seek_read` 讀取。會意 int8 矩陣不展開成常駐表，可攜路徑透過 `WeightScratchSlot` 分塊串流讀取、每次只還原幾列到至多 128 KiB 的堆積暫存（`docs/spec/semantic-rerank.md` §2.4），結果和展開時逐位元相同，所以 Linux 對 Windows 的 rowstats 逐位元組比對不變。
+- `core/src/mmap.rs`：`O_NONBLOCK` 與它的使用只在 `cfg(unix)`（Linux 0o4000，其他 Unix 0x0004）；全核心 10 組隨附二進位資產（9 組經 `BlockCache` 隨需讀取，以及會意 `tinylm.sjtl` 經 `BlockFile::read_direct_exact_at` 直接定位串流讀取以繞過 `BlockCache`）在記憶體優先時於各平台皆於載入期以 `TempMapped` 驗證後完全解除映射並轉為 `BlockFile`（0 持久 `mmap` VMA；速度優先見上），並由 `block_cache.rs` 透過標準函式庫 `FileExt::read_at`/`seek_read` 讀取。會意 int8 矩陣不展開成常駐表，可攜路徑透過 `WeightScratchSlot` 分塊串流讀取、每次只還原幾列到至多 128 KiB 的堆積暫存（`docs/spec/semantic-rerank.md` §2.4），結果和展開時逐位元相同，所以 Linux 對 Windows 的 rowstats 逐位元組比對不變。
 - Accelerate 只在 Apple 平台（macOS；iOS 在 CI 只檢查編譯，測試只在本機模擬器跑）；Windows 與 Linux 一樣走 Plain 路徑（x86-64 上依執行期偵測用 AVX2 或 AVX-512F 的核心函式，結果和純量逐位元相同；`docs/spec/semantic-rerank.md` §2.4）。
 
 ### 2.4 當地日期

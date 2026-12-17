@@ -94,6 +94,9 @@ final class CoreEngine {
         self.free = free
     }
 
+    /// The load mode this engine was created with (docs/spec/c-abi.md §5.6): 0 memory first, 1 speed first. On the main thread, like every call on it.
+    var assetMode: UInt32 { shanjie_engine_asset_mode(handle) }
+
     /// The bits of the packs mask (`SHANJIE_PACK_*` in shanjie.h).
     static let packACG = UInt32(SHANJIE_PACK_ACG)
     static let packQuotes = UInt32(SHANJIE_PACK_QUOTES)

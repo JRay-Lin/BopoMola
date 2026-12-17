@@ -596,7 +596,7 @@ fn judge_v2_layers() {
     assert!(!Judge2::new(&f, &l, "串聯沉", &other, &[]).ok("串連沈"), "the character pair needs its reading");
 }
 
-/// A lexicon built layer by layer (`Builder::feed_*`), as `engine::load_lexicon_split` does.
+/// A lexicon built layer by layer (`Builder::feed_*`), as `engine::load_lexicon_extra_mode` does.
 fn layered(base: &str, layers: &[(&str, OverlayLayer)]) -> Result<Lexicon, Error> {
     let mut b = Builder::default();
     b.feed_base(base);

@@ -1,6 +1,6 @@
 use cli::common::{dev_rows, dev_rows_raw, fmt_load_error, format_rowstats, levenshtein, load_accept, load_forms, load_forms_v2, load_lenient, read_rows, read_rows_raw, root, three_field_rows};
 use core::colloquial::{self, Colloquial};
-use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_detailed, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
+use core::engine::{AssetMode, Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_mode, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
 use core::eval::*;
 use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
@@ -229,9 +229,9 @@ fn colloquial_checked(path: Option<String>) -> Result<Option<PathBuf>, String> {
 /// The lexicon with the chosen packs and the `--extra-overlay` rows, and the overlay text that caps the LM scores (the
 /// same helpers as the engine's `new` and `load_lm`). The extra rows travel with the pack rows, so they are capped too.
 /// `names` false is `--no-names`: names-add.tsv stays out of the lexicon (its words are then in no lexicon entry, so capping them changes nothing).
-fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, lexicon_bin: Option<&Path>, names: bool) -> Result<(std::sync::Arc<Lexicon>, String), String> {
+fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, lexicon_bin: Option<&Path>, names: bool, mode: AssetMode) -> Result<(std::sync::Arc<Lexicon>, String), String> {
     // The pack rows are read once and reused for the cap; overlay-add.tsv is read again by capping_overlay, as load_lm does.
-    let (lex, pack_text) = load_lexicon_extra_detailed(dir, Some((pdir, packs)), extra, names).map_err(|e| fmt_load_error(e, dir, Some(pdir), extra, lexicon_bin))?;
+    let (lex, pack_text) = load_lexicon_extra_mode(dir, Some((pdir, packs)), extra, names, mode).map_err(|e| fmt_load_error(e, dir, Some(pdir), extra, lexicon_bin))?;
     eprintln!("lexicon: source={}", lex.core_source());
     let overlay = capping_overlay_detailed(dir, &pack_text).map_err(|e| fmt_load_error(e, dir, None, None, None))?;
     Ok((lex, overlay))
@@ -241,12 +241,12 @@ fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, le
 /// table on, and the Kneser-Ney side file it records, or none: docs/spec/models.md §3.5, §8.1). A different model hash, another side file
 /// state, `--no-classes` or `--no-demote` is refused before anything is printed. The file is read, checked and paired by the
 /// engine's loader (`TinyLm::load_paired`, S7c-2a). Returns the model, the load time (read + parse + the pairing checks and the file's hash) and the sha8 of the bytes it parsed.
-fn load_tinylm(path: &str, lm: &Lm, classes: bool, demote: bool) -> Result<(TinyLm, Duration, String), String> {
+fn load_tinylm(path: &str, lm: &Lm, classes: bool, demote: bool, mode: AssetMode) -> Result<(TinyLm, Duration, String), String> {
     if !classes || !demote {
         return Err("--tinylm: this .sjtl was tuned with the class term and the demotion table on (drop --no-classes / --no-demote)".into());
     }
     let t0 = Instant::now();
-    let tl = TinyLm::load_paired(Path::new(path), lm).map_err(|e| match e {
+    let tl = TinyLm::load_paired_mode(Path::new(path), lm, mode).map_err(|e| match e {
         // docs/spec/models.md §3.5, §8.1: each mismatch has its own remedy; --no-kn helps only when the file was tuned without KN.
         TinyLmError::KneserNey(KnPairing::TunedWithout) => {
             format!("--tinylm: {e} (use --no-kn, or a .sjtl exported with --kn-side for this kn.sjkn)")
@@ -430,6 +430,10 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // docs/spec/lexicon-and-packs.md §1.1, §3: the names layer is always on; `--no-names` (evaluation only: the per-layer breakdown, and
     // tools/build_names.py, which passes its own candidate list as --extra-overlay) leaves it out.
     let mut names = true;
+    // `--asset-mode memory|speed` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1): how lexicon-core.sjlx and the --tinylm file are read; the
+    // output is the same in both modes, stderr says `asset_mode: …`. Do not rewrite data/lm or data/lexicon in place while a speed-first run
+    // is going: its mapping makes that a SIGBUS (docs/spec/models.md §2.2).
+    let mut asset_mode = AssetMode::MemoryFirst;
     // `--lexicon-bin FILE` (evaluation only, docs/spec/lexicon-binary.md §5): the always-on lexicon mapped from this `.sjlx` instead of built from
     // the text, its source files' SHA-256 held against data/lexicon; the output is unchanged, stderr says `lexicon: source=mmap`.
     let mut lexicon_bin = None::<String>;
@@ -539,6 +543,13 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             "--no-kn" => kn = false,
             "--no-tri" => tri = false,
             "--no-names" => names = false,
+            "--asset-mode" => {
+                asset_mode = match val()?.as_str() {
+                    "memory" => AssetMode::MemoryFirst,
+                    "speed" => AssetMode::SpeedFirst,
+                    _ => return Err("--asset-mode must be memory or speed".into()),
+                }
+            }
             "--lexicon-bin" => lexicon_bin = Some(val()?),
             "--packs" => packs |= pack_flag(&val()?)?,
             "--packs-dir" => packs_dir = Some(val()?),
@@ -704,7 +715,8 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     let lm = Lm::load_opts(std::path::Path::new(&lm_path), classes, kn, tri_profiles).map_err(|e| e.to_string())?;
     let scoring = lm.scoring(prof);
     let rss_before = tinylm.is_some().then(rss_kb).flatten();
-    let tl = tinylm.as_deref().map(|p| load_tinylm(p, &lm, classes, demote)).transpose()?;
+    eprintln!("asset_mode: {}", if asset_mode == AssetMode::SpeedFirst { "speed" } else { "memory" });
+    let tl = tinylm.as_deref().map(|p| load_tinylm(p, &lm, classes, demote, asset_mode)).transpose()?;
     // docs/spec/semantic-rerank.md §2.1: a version 1 or 2 file has only the standard set; another level would silently measure the standard one.
     if level != RerankLevel::Standard && tl.as_ref().is_some_and(|(m, _, _)| !m.has_levels()) {
         eprintln!("error: --rerank-level: this .sjtl (version 1 or 2) has only the standard set; use a version 3 or 4 file or --rerank-level standard");
@@ -712,7 +724,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     }
     let rss_after = tinylm.is_some().then(rss_kb).flatten();
     let dir = root().join("data/lexicon");
-    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, extra_overlay.as_deref(), lexicon_bin.as_deref(), names)?;
+    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, extra_overlay.as_deref(), lexicon_bin.as_deref(), names, asset_mode)?;
     // The colloquial table and the word sets of its k term, read off the lexicon just built (the engine's own way: its pack rows are the `--packs` rows,
     // `--extra-overlay` rows do not count).
     let colloq = match &colloquial_core {
@@ -1287,7 +1299,7 @@ fn run_predict(args: &[String]) -> Result<(), String> {
     // The trigram table is never read here: the prediction row scores with the bigram whatever the profile (docs/spec/decoder.md §3.4 (d)).
     let lm = Lm::load_opts(Path::new(&lm_path.ok_or("--lm is required")?), true, kn, &[]).map_err(|e| e.to_string())?;
     let dir = root().join("data/lexicon");
-    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, None, None, true)?;
+    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, None, None, true, AssetMode::MemoryFirst)?;
     // Prediction scores use the capped lp only; demotion applies to decoding (docs/spec/decoder.md §2.4).
     let pack_rows = read_packs_detailed(&pdir, packs & PACK_OOV).map_err(|e| fmt_load_error(e, &pdir, Some(&pdir), None, None))?;
     let capped = CappedLexicon::with_packs(lex.clone(), &overlay, &pack_rows, &lm, None).ok_or("cannot build the capped lexicon")?;
@@ -2293,7 +2305,7 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     // The tool's own lexicon, for cutting words and for style B's offline sets: built as `--predict` builds it (the engine's is private, and its
     // model with it, so the model file is read twice). The row and the full rank come from the engine alone.
     let lm = Lm::load(&lm_path).map_err(|e| e.to_string())?;
-    let (lex, overlay) = load_with_packs(&root().join("data/lexicon"), packs, &pdir, None, None, true)?;
+    let (lex, overlay) = load_with_packs(&root().join("data/lexicon"), packs, &pdir, None, None, true, AssetMode::MemoryFirst)?;
     let pack_rows = read_packs_detailed(&pdir, packs & PACK_OOV).map_err(|e| fmt_load_error(e, &pdir, Some(&pdir), None, None))?;
     let capped = CappedLexicon::with_packs(lex, &overlay, &pack_rows, &lm, None).ok_or("cannot build the capped lexicon")?;
     let sets = if style == Abbr::B { abbr_b_sets(capped.readings(&lm), false) } else { HashMap::new() };
@@ -2928,7 +2940,7 @@ mod tests {
         let (dir, pdir) = (root().join("data/lexicon"), root().join("data/packs"));
         let key = ["ㄒㄧㄢ".to_string(), "ㄓㄥ".to_string()];
         let score = |extra: Option<&Path>| {
-            let (lex, overlay) = load_with_packs(&dir, 0, &pdir, extra, None, false).unwrap();
+            let (lex, overlay) = load_with_packs(&dir, 0, &pdir, extra, None, false, AssetMode::MemoryFirst).unwrap();
             CappedLexicon::new(lex, &overlay, &lm, None).unwrap().best_lp(&key, "鮮爭")
         };
         let (with, without) = (score(Some(&file)), score(None));

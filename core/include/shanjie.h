@@ -717,8 +717,9 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   zero for none; versions 1 to 3 count as none; the loaded kn.sjkn, or none, must match all 32 bytes; docs/spec/models.md §6.2
 //   docs/spec/semantic-rerank.md §2.3) (a pairing check only, not an integrity check of the .sjtl); the engine keeps its previous model (or none) and
 //   the n-gram keeps working. 1 for a NULL engine or path, 2 for a path that is not UTF-8. Does not change the rerank setting
-//   (set_rerank) or the current display. The file is validated via a temporary read-only mapping (`TempMapped`), then unmapped
-//   and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA; docs/spec/models.md §2.2): while the
+//   (set_rerank) or the current display. Memory first (the engine's load mode, below): the file is validated via a temporary read-only
+//   mapping (`TempMapped`), then unmapped and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA;
+//   docs/spec/models.md §2.2). Speed first: the mapping the checks read is kept for the model's life (docs/spec/c-abi.md §5.6). Either way, while the
 //   small model lives (this engine, and any ShanjieShared or engine built from it, and any rerank or prediction job not yet freed)
 //   it must not be truncated or rewritten in place. On Unix replace it by a rename on the same file system; on Windows the open
 //   handle (FILE_SHARE_READ) refuses a rename over the file, so replace it only after all of them are freed
@@ -842,12 +843,13 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   always-on lexicon again.
 //   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
 //   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
-//   a BlockFile handle read via positioned direct I/O bypassing BlockCache, never a persistent mmap: the same no-rewrite-in-place
-//   rule as load_tinylm), the colloquial table (its .sjlm file is
+//   a BlockFile handle read via positioned direct I/O bypassing BlockCache in memory-first mode, its kept mapping in speed-first mode: the
+//   same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
 //   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
-//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache, never a persistent mmap) and its
+//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache in memory-first mode, the file kept mapped in
+//   speed-first mode) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.

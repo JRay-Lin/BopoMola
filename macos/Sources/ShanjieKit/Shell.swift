@@ -231,6 +231,19 @@ public final class MemorySimplifiedOutputStore: SimplifiedOutputStore {
     public init(_ simplifiedOutput: Bool? = nil) { self.simplifiedOutput = simplifiedOutput }
 }
 
+/// Where the load mode is kept (docs/spec/c-abi.md §5.6, docs/spec/macos-shell.md §2.1): `"speed"` is speed first; `nil` (never chosen),
+/// `"memory"` or anything else is memory first, the product default.
+@MainActor
+public protocol AssetModeStore: AnyObject {
+    var assetMode: String? { get set }
+}
+
+@MainActor
+public final class MemoryAssetModeStore: AssetModeStore {
+    public var assetMode: String?
+    public init(_ assetMode: String? = nil) { self.assetMode = assetMode }
+}
+
 /// Where the "可省略韻母" switch is kept (docs/spec/prediction.md §6): `nil` means never chosen, which is off.
 /// Same arrangement as `PredictionStore`.
 @MainActor
@@ -789,6 +802,11 @@ public final class Shell {
     private let resources: URL
     private let simplifiedOutputStore: SimplifiedOutputStore
     private(set) var simplifiedOutputOn: Bool
+    /// The 速度優先 switch (docs/spec/c-abi.md §5.6): the load mode every engine built from now on is created with.
+    private let assetModeStore: AssetModeStore
+    private(set) var speedFirstOn: Bool
+    /// `speedFirstOn` as the C ABI's mode value.
+    var assetModeCode: UInt32 { speedFirstOn ? 1 : 0 }
     private enum SimplifiedConverterState {
         case unloaded
         case loaded(SimplifiedConverter)
@@ -1439,13 +1457,16 @@ public final class Shell {
                 predRunner: PredRunner = QueuePredRunner(),
                 shuangpinStore: ShuangpinStore = MemoryShuangpinStore(),
                 shuangpinFileStore: ShuangpinFileStore? = nil,
-                simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore()) {
+                simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore(),
+                assetModeStore: AssetModeStore = MemoryAssetModeStore()) {
         self.resources = resources
         self.shuangpinStore = shuangpinStore
         self.shuangpinFileStore = shuangpinFileStore
         shuangpinScheme = shuangpinStore.shuangpinScheme.flatMap(ShuangpinScheme.init(rawValue:)) ?? .microsoft
         self.simplifiedOutputStore = simplifiedOutputStore
         simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
+        self.assetModeStore = assetModeStore
+        speedFirstOn = assetModeStore.assetMode == "speed"
         self.predictionAsyncStore = predictionAsyncStore
         self.predRunner = predRunner
         diag = DiagLog(store: diagLogStore)
@@ -1774,6 +1795,17 @@ public final class Shell {
     func setSpacing(_ on: Bool) {
         spacingOn = on
         spacingStore.spacing = on
+        changed()
+    }
+
+    /// The 速度優先 switch (docs/spec/c-abi.md §5.6): stored at once; the engine is built again in the background with the new mode and swapped in
+    /// once the composition is empty (`reconcile`, `installIfReady`), as a pack switch is. Until then the current engine keeps serving.
+    func setSpeedFirst(_ on: Bool) {
+        guard on != speedFirstOn else { return }
+        speedFirstOn = on
+        assetModeStore.assetMode = on ? "speed" : "memory"
+        discardReady()  // a finished build waiting for the composition to end has the old mode
+        reconcile()
         changed()
     }
 
@@ -2280,6 +2312,8 @@ public final class Shell {
         loadedPackMask = 0
         engineRequested = nil
         engineAllLoaded = false
+        // docs/spec/c-abi.md §5.6: the engine takes the process-wide mode when it is created.
+        _ = shanjie_set_asset_mode(assetModeCode)
         let result = PackBuild.run(makePlan(shared: nil))
         engineBuilds += result.attempts
         packBuildShared.append(false)
@@ -2593,13 +2627,17 @@ public final class Shell {
     /// Builds the engine for what is wanted now (mask and layout) when the current one was asked for something else and no build is running.
     private func reconcile() {
         guard !buildInFlight else { return }
-        if let r = engineRequested, r.mask == packMask, r.layout == mode.layout { return }
+        // docs/spec/c-abi.md §5.6, the shell rule: the engine's own load mode is compared with the setting, here and wherever the shell
+        // chooses between a rebuild and new_shared; a different mode is a full rebuild (new_shared would keep the old engine's mode).
+        let sameMode = engine?.assetMode == assetModeCode
+        if let r = engineRequested, r.mask == packMask, r.layout == mode.layout, sameMode { return }
         // The shared parts are taken here, on the engine's own thread (a few reference copies); the build owns them from now on.
         var shared: SharedParts?
-        if let engine, engineAllLoaded {
+        if let engine, engineAllLoaded, sameMode {
             let free = sharedFree
             shared = engine.share(free: free).0
         }
+        _ = shanjie_set_asset_mode(assetModeCode)
         buildInFlight = true
         let plan = makePlan(shared: shared)
         packBuilder.run({ PackBuild.run(plan) }, done: { [weak self] result in self?.buildDone(result) })
@@ -2612,7 +2650,7 @@ public final class Shell {
         engineBuilds += result.attempts
         packBuildShared.append(result.usedShared)
         Shell.log(result.notes)
-        guard result.requestedMask == packMask, result.layout == mode.layout else {
+        guard result.requestedMask == packMask, result.layout == mode.layout, !result.hasEngine || result.assetMode == assetModeCode else {
             if let e = result.takeEngine() { packBuilder.dispose(consume e) }
             return reconcile()
         }

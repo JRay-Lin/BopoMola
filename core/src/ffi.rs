@@ -2316,7 +2316,7 @@ mod tests {
         std::fs::write(d.join("variant-order.tsv"), "").unwrap();
         // load_lm reads the reading-decode exemptions too (docs/spec/decoder.md §5): none here.
         std::fs::write(d.join("std-exempt.tsv"), "").unwrap();
-        // load_lexicon_split reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
+        // load_lexicon_extra_mode reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
         std::fs::write(d.join("rerank-protect.tsv"), "").unwrap();
         d
     }

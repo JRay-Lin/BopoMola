@@ -71,7 +71,7 @@ fn write_dir(name: &str, base: &str) -> PathBuf {
 }
 
 fn mapped_base(dir: &Path) -> Arc<Lexicon> {
-    let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), dir, true, crate::tone3::neutral_delta(), true).unwrap();
+    let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::MemoryFirst).unwrap();
     Arc::new(Lexicon::over(Arc::new(core)))
 }
 
