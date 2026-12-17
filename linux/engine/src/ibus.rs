@@ -299,6 +299,10 @@ pub(crate) fn load_and_install(
         Prepared::Ready { engine, threads } => (engine, threads),
     };
     eprintln!("bopomola-engine: rerank threads {threads} (parallelism {cpus})");
+    // MEM-MODE-SWITCH-1: the load mode the engine took, as one line to stderr and the journal (docs/spec/linux.md §2).
+    engine::set_asset_mode_sink(asset_mode_sink);
+    // SAFETY: `e` is live and used by this thread only, not installed yet.
+    unsafe { engine::report_asset_mode(e, &s, "startup") };
     // The process's sole `ShanjieShared`, for rebuilds on hot reload (held by the watcher thread), taken before install.
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
@@ -472,6 +476,11 @@ fn record(line: String) {
             let _ = s.send_to(t::journal_datagram(&line).as_bytes(), JOURNAL_SOCKET);
         }
     }
+}
+
+/// The `ASSET-MODE` line (fixed words and numbers) through the same path as the journal lines.
+fn asset_mode_sink(line: &str) {
+    record(line.to_string());
 }
 
 fn since_joined() -> Duration {

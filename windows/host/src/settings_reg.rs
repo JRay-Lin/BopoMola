@@ -471,7 +471,7 @@ impl ReloadDriver {
                 }
             }
             self.last_rebuild = Some(Instant::now());
-            let rebuilt = self.shared.as_ref().and_then(|s| engine::rebuild_from_shared_with_payload(s, &self.dir, &next, payload));
+            let rebuilt = self.shared.as_mut().and_then(|s| engine::rebuild_for_settings(s, &self.dir, &next, payload));
             if let Some(new_eng) = rebuilt {
                 let gen = engine::install_rebuilt_with_payload(new_eng, &next, payload);
                 diag::record_settings_reload(gen, next.key_scheme, next.rerank, engine::active_packs_mask(&next), true);
@@ -483,6 +483,8 @@ impl ReloadDriver {
             let mut kept = next;
             kept.copy_pack_flags_from(&self.current);
             kept.layout = self.current.layout;
+            // MEM-MODE-SWITCH-1: the live engine keeps its load mode, and the next settings change that reaches this pass retries the rebuild.
+            kept.asset_mode = self.current.asset_mode;
             let gen = engine::apply_settings_in_place_with_payload(&kept, payload);
             diag::record_settings_reload(gen, kept.key_scheme, kept.rerank, engine::active_packs_mask(&kept), false);
             self.current = kept;

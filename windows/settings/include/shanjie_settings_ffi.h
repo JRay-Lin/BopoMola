@@ -49,7 +49,8 @@ const char* sj_settings_app_version(void);
 //     "diag_log": bool,
 //     "shuangpin_scheme": 0|1|2,              // 0 Microsoft (default), 1 GB/T 34947-2017, 2 custom
 //     "shuangpin_custom_installed": bool,     // a stored custom file the host would accept
-//     "shuangpin_custom_name": "..." | null   // sanitized basename, only when installed
+//     "shuangpin_custom_name": "..." | null,  // sanitized basename, only when installed
+//     "asset_mode": 0|1                       // 0 memory first (default), 1 speed first
 //   },
 //   "update": {
 //     "auto_check": bool, "notify": bool,
