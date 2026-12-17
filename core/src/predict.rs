@@ -252,6 +252,15 @@ fn compat_toned<'a>(units: &[Unit], syls: &KeyIds<'_>, syl: impl Fn(u32) -> Opti
     !units.is_empty() && syls.len() == units.len() && units.iter().zip(syls.iter()).all(|(u, s)| syl(s).is_some_and(|y| toned_ok(u, y)))
 }
 
+/// Whether a reading with syllables `syls` is one `tiered` lists for `units` in `mode`.
+fn compat_in<'a>(units: &[Unit], mode: Mode, syls: &KeyIds<'_>, syl: impl Fn(u32) -> Option<&'a Syl> + Copy) -> bool {
+    if mode == Mode::PT {
+        compat_toned(units, syls, syl)
+    } else {
+        compat_prefix(units, syls, syl) || (mode == Mode::PA && compat_abbr(units, syls, syl))
+    }
+}
+
 /// One lexicon entry of the index, 24 bytes with no padding on 32-bit and 64-bit targets (all fields are full `f64`/`u32`, nothing is packed).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Ent {
@@ -870,7 +879,8 @@ impl IndexCore {
             + c.leaf_by_wid.len() * 2
             + c.pos_by_wid.len() * 4
             + c.first_by_wix.len() * 4
-            + c.chain.len() * 8;
+            + c.chain.len() * 8
+            + c.chain_leaf.len() * 2;
         vec![("ents", ents.0, ents.1), ("rd_to_lex", rd.0, rd.1), ("by_prefix", by_prefix.0, by_prefix.1), ("syls", syls, "heap"), ("toneless", toneless, "heap"), ("lpz", lpz, "heap"), ("words", words, "heap")]
     }
 
@@ -907,6 +917,7 @@ impl IndexCore {
         eq("lpz.pos_by_wid", &a.pos_by_wid, &b.pos_by_wid)?;
         eq("lpz.first_by_wix", &a.first_by_wix, &b.first_by_wix)?;
         eq("lpz.chain", &a.chain, &b.chain)?;
+        eq("lpz.chain_leaf", &a.chain_leaf, &b.chain_leaf)?;
         eq("lpz.fast", a.fast, b.fast)
     }
 
@@ -1679,6 +1690,9 @@ pub(crate) struct LpzCore {
     /// position)` sorted by position (the next entry has the same or a lower score).
     first_by_wix: Box<[u32]>,
     chain: Box<[(u32, u32)]>,
+    /// By the index of `chain`: the number of the full first syllable of the entry the link leads to (`leaf_by_wid`'s numbering), so walking a
+    /// word's chain tests an entry's first syllable without reading its reading (PERKEY-LOOKUP-1 §1.5; 2 bytes a link, about 42 KiB shipped).
+    chain_leaf: Box<[u16]>,
     /// False when the prefixes do not fit the lookups' numbers; `Scorer::lp_z` then sums the whole bucket.
     fast: bool,
 }
@@ -1711,6 +1725,11 @@ impl LpzCore {
 
     fn next(&self, pos: u32) -> Option<u32> {
         self.chain.binary_search_by_key(&pos, |c| c.0).ok().map(|i| self.chain[i].1)
+    }
+
+    /// `next`, with the first-syllable leaf of the entry it leads to.
+    fn next_leaf(&self, pos: u32) -> Option<(u32, u32)> {
+        self.chain.binary_search_by_key(&pos, |c| c.0).ok().map(|i| (self.chain[i].1, self.chain_leaf[i] as u32))
     }
 
     pub(crate) fn build_from_with_view(
@@ -1765,6 +1784,7 @@ impl LpzCore {
         }
         drop(last);
         chain.sort_unstable_by_key(|c| c.0);
+        let chain_leaf: Box<[u16]> = chain.iter().map(|c| leaf_of[c.1 as usize]).collect();
         let nid = ents.iter().filter(|e| e.wid != u32::MAX).map(|e| e.wid as usize + 1).max().unwrap_or(0);
         let (mut leaf_by_wid, mut pos_by_wid) = (vec![LEAF_NONE; nid], vec![NO_ENT; nid]);
         for (pos, e) in ents.iter().enumerate().filter(|(_, e)| e.wid != u32::MAX) {
@@ -1787,6 +1807,7 @@ impl LpzCore {
             pos_by_wid: pos_by_wid.into_boxed_slice(),
             first_by_wix: first_by_wix.into_boxed_slice(),
             chain: chain.into_boxed_slice(),
+            chain_leaf,
             fast: true,
         };
         // The tables: every entry, in index order, is the first of its word in the bucket of each of its prefixes that no earlier entry of the word
@@ -2125,6 +2146,28 @@ impl Index {
         self.hsyl_ids(h).first().and_then(|s| self.syl(s)).is_some_and(|y| y.chars.starts_with(p)).then_some(h.0.lp)
     }
 
+    /// `core_lp` for the prefix numbered `pid` (below `tabs.len()`), when it is already known whether the entry at `first` has a first
+    /// syllable starting with it (`first_ok`) and whether more entries follow it on the chain (`multi`): the entries after it are tested by the
+    /// leaf the chain keeps for them (`LpzCore::chain_leaf`), so no entry's reading is read.
+    fn core_lp_from(&self, first: u32, first_ok: bool, multi: bool, pid: u32) -> Option<f64> {
+        let c = &self.core.lpz;
+        let dead = |pos: u32| self.layer.as_ref().is_some_and(|l| l.dead_ents[pos as usize / 64] >> (pos % 64) & 1 == 1);
+        if !dead(first) && first_ok {
+            return Some(self.core.ents.get(first as usize).lp);
+        }
+        if !multi {
+            return None;
+        }
+        let mut pos = first;
+        loop {
+            let (next, leaf) = c.next_leaf(pos)?;
+            if !dead(next) && c.is_prefix(pid, leaf) {
+                return Some(self.core.ents.get(next as usize).lp);
+            }
+            pos = next;
+        }
+    }
+
     /// The best score of the live core entries of the word whose best entry is at `first`, among those whose first syllable starts with `p`.
     fn core_lp(&self, first: u32, p: &[char]) -> Option<f64> {
         let mut pos = first;
@@ -2151,6 +2194,27 @@ impl Index {
         let mut best = None;
         if let Some(&v) = c.leaf_by_wid.get(wid as usize).filter(|&&v| v != LEAF_NONE) {
             // Without further entries only the best can match, and its leaf says so.
+            // The leaf is the first syllable of the word's best entry, so `is_prefix` is `core_lp`'s syllable test for that entry; with one
+            // entry nothing follows it on the chain (PERKEY-LOOKUP-1: the entry's `rd_to_lex`, reading and key are not read).
+            let leaf_ok = pid < c.tabs.len() as u32 && c.is_prefix(pid, (v & !LEAF_MULTI) as u32);
+            if pid < c.tabs.len() as u32 && (v & LEAF_MULTI != 0 || leaf_ok) {
+                best = self.core_lp_from(c.pos_by_wid[wid as usize], leaf_ok, v & LEAF_MULTI != 0, pid);
+            }
+        }
+        if let Some(l) = self.layer.as_ref().filter(|l| l.lpz.has_wid(wid)) {
+            if let Some(x) = self.layer_lp(l, l.lpz.of_wid(wid), p) {
+                best = Some(best.map_or(x, |b: f64| b.max(x)));
+            }
+        }
+        best
+    }
+
+    /// `seen_lp` as it was before PERKEY-LOOKUP-1 (every core entry's first syllable read from its key): what the tests compare it to.
+    #[cfg(test)]
+    pub(crate) fn seen_lp_reference(&self, wid: u32, p: &[char], pid: u32) -> Option<f64> {
+        let c = &self.core.lpz;
+        let mut best = None;
+        if let Some(&v) = c.leaf_by_wid.get(wid as usize).filter(|&&v| v != LEAF_NONE) {
             if pid < c.tabs.len() as u32 && (v & LEAF_MULTI != 0 || c.is_prefix(pid, (v & !LEAF_MULTI) as u32)) {
                 best = self.core_lp(c.pos_by_wid[wid as usize], p);
             }
@@ -2161,6 +2225,17 @@ impl Index {
             }
         }
         best
+    }
+
+    /// For the tests: the model ids `seen_lp` takes, and whether the core part's `rd_to_lex` is read through the shared cache (the scans then
+    /// read ahead through block copies).
+    #[cfg(test)]
+    pub(crate) fn test_wid_count(&self) -> u32 {
+        self.core.lpz.leaf_by_wid.len() as u32
+    }
+    #[cfg(test)]
+    pub(crate) fn test_core_cached(&self) -> bool {
+        matches!(self.core.rd_to_lex.all(), U32View::Cached { .. })
     }
 
     /// Whether `seen_lp` walks a chain for the word `wid` (it has more than one entry in the core, or entries in the layer), not only the best leaf
@@ -2225,6 +2300,7 @@ impl Index {
             ("core: by model id, position of the best entry (u32)", c.pos_by_wid.len() * 4),
             ("core: by word, position of the best entry (u32)", c.first_by_wix.len() * 4),
             ("core: by word, chain of further entries", c.chain.len() * 8),
+            ("core: by chain link, leaf of the entry it leads to (u16)", c.chain_leaf.len() * 2),
         ];
         let layer = self.layer.as_ref().map_or_else(Vec::new, |l| {
             let l = &l.lpz;
@@ -2462,8 +2538,24 @@ fn tiered<'i>(
     // so a single unfinished unit in `Mode::P`/`Mode::PA` is unconditionally compatible without reading `rd_to_lex`.
     let bucket_always_compat = mode != Mode::PT && units.len() == 1 && !units[0].done;
     let syl = |s: u32| idx.syl(s);
-    while let Some(p) = bucket.next_pos() {
-        let h = bucket.hit_scan(p);
+    // A long bucket is read ahead (`Ahead`) with the compatibility of its core readings; the same length checks as the scan's below, which
+    // come before `pre_filter` (whose answer depends on the scan's order).
+    let mut ahead = (!bucket_always_compat && bucket.use_stream).then(Ahead::new);
+    let keep = |e: &Ent| {
+        let w = e.wlen as usize;
+        !(max_chars.is_some_and(|mc| w > mc) || (core_mapped && if mode == Mode::PT { w != units.len() } else { w < units.len() }))
+    };
+    loop {
+        let (p, h) = match ahead.as_mut() {
+            Some(a) => match a.next(&mut bucket, idx, units, mode, keep) {
+                Some(x) => x,
+                None => break,
+            },
+            None => match bucket.next_pos() {
+                Some(p) => (p, bucket.hit_scan(p)),
+                None => break,
+            },
+        };
         let e = &h.0;
         if max_chars.is_some_and(|mc| e.wlen as usize > mc) {
             continue;
@@ -2480,18 +2572,20 @@ fn tiered<'i>(
         if !pre_filter(h, max_tier) {
             continue;
         }
+        let pre = ahead.as_ref().and_then(|a| a.get(&h));
         let ok = if bucket_always_compat {
             true
+        } else if let Some((ok, _)) = pre {
+            ok
         } else {
-            let syls = bucket.syl_ids(&h);
-            if mode == Mode::PT {
-                compat_toned(units, &syls, syl)
-            } else {
-                compat_prefix(units, &syls, syl) || (mode == Mode::PA && compat_abbr(units, &syls, syl))
-            }
+            compat_in(units, mode, &bucket.syl_ids(&h), syl)
         };
         // Before the dedupe: a left-out reading must not take the word's place from one of its other readings (docs/spec/prediction.md §2.6).
-        if ok && !bucket.excluded(&h) && seen.insert(e.wix) {
+        let excluded = |bucket: &Merge<'_>| match pre {
+            Some((_, r)) => idx.excl.has_word(e.wix) && idx.excl.contains(e.wix, r),
+            None => bucket.excluded(&h),
+        };
+        if ok && !excluded(&bucket) && seen.insert(e.wix) {
             if let Some((t, s)) = classify(h, max_tier) {
                 tiers[t].push((s, p));
                 if t == 0 && tiers[0].len() >= limit {
@@ -2531,15 +2625,117 @@ impl Index {
     }
 }
 
+/// Whether each reading of the core's part among a stretch of a bucket scan's entries is compatible with `units` (and the reading's lexicon
+/// index), worked out for the whole stretch in reading order before the scan goes through it (PERKEY-LOOKUP-1 §1.2). The scan visits its entries
+/// by score, so their readings come in no order and reading each one's key through the shared cache costs three lookups per entry; sorted, the
+/// readings, their `rd_to_lex` and their keys are runs of neighbouring values, read through a few block copies. Compatibility depends on the
+/// reading alone, so the scan's results are unchanged.
+struct CoreCompat {
+    /// The core part's reading numbers, ascending, distinct.
+    rds: Vec<u32>,
+    ok: Vec<bool>,
+    lex_r: Vec<u32>,
+}
+
+/// Block copies `CoreCompat::of` reads through (4 × 4 KiB): the reads run in order through `rd_to_lex`, then through the readings and their keys.
+const COMPAT_BLOCKS: usize = 4;
+
+/// Entries a bucket scan reads ahead before going through them (`Ahead`): 2,048 × 40 bytes = 80 KiB, dropped with the scan. Long enough that
+/// a stretch's readings share their blocks, short enough to stay a small transient buffer (a bucket holds up to tens of thousands of entries).
+const SCAN_AHEAD: usize = 2048;
+
+impl CoreCompat {
+    /// The readings of `ents` (core part), or `None` when the core's part is not read through the shared cache.
+    fn of<'e>(idx: &Index, units: &[Unit], mode: Mode, ents: impl Iterator<Item = &'e Ent>) -> Option<CoreCompat> {
+        let U32View::Cached { file, off, n } = idx.core.rd_to_lex.all() else { return None };
+        let mut rds: Vec<u32> = ents.map(|e| e.rd).collect();
+        rds.sort_unstable();
+        rds.dedup();
+        let mut lb = crate::block_cache::LocalBlocks::new(COMPAT_BLOCKS);
+        let mut by_lex: Vec<(u32, u32)> = rds
+            .iter()
+            .enumerate()
+            .map(|(i, &rd)| {
+                assert!((rd as usize) < n, "u32 index out of bounds");
+                (lb.read_u32_le(file, off + rd as usize * 4), i as u32)
+            })
+            .collect();
+        by_lex.sort_unstable();
+        let keys = idx.lex.keys();
+        let (mut ok, mut lex_r) = (vec![false; rds.len()], vec![0u32; rds.len()]);
+        for (r, i) in by_lex {
+            ok[i as usize] = compat_in(units, mode, &keys.key_of_local(&mut lb, r as usize), |s| idx.syl(s));
+            lex_r[i as usize] = r;
+        }
+        Some(CoreCompat { rds, ok, lex_r })
+    }
+
+    /// (compatible, lexicon index) of the core part's reading `rd`; `None` for a reading the stretch left out.
+    #[inline]
+    fn get(&self, rd: u32) -> Option<(bool, u32)> {
+        self.rds.binary_search(&rd).ok().map(|i| (self.ok[i], self.lex_r[i]))
+    }
+}
+
+/// A bucket scan's entries read ahead `SCAN_AHEAD` at a time, each stretch with the `CoreCompat` of the core entries `keep` lets through (at
+/// least those the scan checks; a reading left out is read the scan's own way). Every entry is read once, as the scan alone would read it.
+struct Ahead {
+    buf: Vec<(Pos, Hit)>,
+    at: usize,
+    compat: Option<CoreCompat>,
+}
+
+impl Ahead {
+    fn new() -> Ahead {
+        Ahead { buf: Vec::new(), at: 0, compat: None }
+    }
+
+    /// The scan's next entry, and the compatibility of its stretch.
+    fn next(&mut self, b: &mut Merge<'_>, idx: &Index, units: &[Unit], mode: Mode, keep: impl Fn(&Ent) -> bool) -> Option<(Pos, Hit)> {
+        if self.at == self.buf.len() {
+            self.buf.clear();
+            self.at = 0;
+            while self.buf.len() < SCAN_AHEAD {
+                let Some(p) = b.next_pos() else { break };
+                let h = b.hit_scan(p);
+                self.buf.push((p, h));
+            }
+            if self.buf.is_empty() {
+                return None;
+            }
+            self.compat = CoreCompat::of(idx, units, mode, self.buf.iter().filter(|(_, h)| !h.1 && keep(&h.0)).map(|(_, h)| &h.0));
+        }
+        self.at += 1;
+        Some(self.buf[self.at - 1])
+    }
+
+    /// (compatible, lexicon index) of a core entry's reading, from its stretch.
+    #[inline]
+    fn get(&self, h: &Hit) -> Option<(bool, u32)> {
+        if h.1 { None } else { self.compat.as_ref().and_then(|c| c.get(h.0.rd)) }
+    }
+}
+
 /// The words compatible (prefix reading) with `units`, one entry per word in bucket order: (word, score, model id). The first compatible
 /// entry of a word is its best, so the score is the word's best compatible lp (predict3.reference of the Python baseline).
 pub fn compat_words<'i>(idx: &'i Index, units: &[Unit]) -> Vec<(WordBuf<'i>, f64, Option<u32>)> {
     let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
+    let mut ahead = bucket.use_stream.then(Ahead::new);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    while let Some(h) = bucket.next() {
-        let syls = bucket.syl_ids(&h);
-        if compat_prefix(units, &syls, |s| idx.syl(s)) && seen.insert(h.0.wix) {
+    loop {
+        let h = match ahead.as_mut() {
+            Some(a) => match a.next(&mut bucket, idx, units, Mode::P, |_| true) {
+                Some(x) => x.1,
+                None => break,
+            },
+            None => match bucket.next() {
+                Some(h) => h,
+                None => break,
+            },
+        };
+        let ok = ahead.as_ref().and_then(|a| a.get(&h)).map(|x| x.0);
+        if ok.unwrap_or_else(|| compat_prefix(units, &bucket.syl_ids(&h), |s| idx.syl(s))) && seen.insert(h.0.wix) {
             out.push((idx.hword(h), h.0.lp, (h.0.wid != u32::MAX).then_some(h.0.wid)));
         }
     }
