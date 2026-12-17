@@ -110,8 +110,8 @@ public final class Updates: ObservableObject {
 
     /// Starts Sparkle's information-only check (no window).
     public var probe: () -> ProbeStart = { .unavailable }
-    /// Closes the settings window. It floats above ordinary app windows (`SettingsWindowController.level`) and covered
-    /// 善解更新's dialog in a VM run (the settings window floats above ordinary app windows), so it goes before the helper opens.
+    /// Closes the settings window (the settings program, SETTINGS-PROC-1: `SettingsLauncher.close`, which does not wait). It floats
+    /// above ordinary app windows (`.floating`) and covered 善解更新's dialog in a VM run, so it goes before the helper opens.
     public var closeSettings: () -> Void = {}
     /// Opens 善解更新.app, where the download, the notes, the install and the relaunch happen (docs/spec/install-and-update.md §4).
     /// A second open while it runs only activates it (LaunchServices).

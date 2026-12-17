@@ -483,7 +483,7 @@ func runServer() -> Never {
     // docs/spec/install-and-update.md §3.8: the notification center's delegate is set before app.run(), because a click on a
     // notification while this process was not running starts it and delivers the click right at launch.
     let notifier = UpdateNotifier(updates: updates)
-    let settings = SettingsWindowController(shell: App.shell)
+    let settings = SettingsLauncher(shell: App.shell)
     App.shell?.onOpenSettings = { settings.show() }
     App.shell?.onOpenCandidateSettings = { settings.show(page: .candidates) }  // docs/spec/english-mixed.md §10.3
     updates.closeSettings = { settings.close() }

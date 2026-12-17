@@ -1,0 +1,229 @@
+import Darwin
+import Foundation
+import ShanjieSettingsKit
+
+/// The input method's end of the two pipes to the settings program (SETTINGS-PROC-1 §1.2). Everything runs on the main queue.
+///
+/// Never blocks on the pipe (P1-1): the write end is `O_NONBLOCK`; a snapshot keeps only the newest one, other events queue in
+/// order up to `maxQueued`; on `EAGAIN` the unwritten rest of one event waits for a write-ready source, and a main-queue timer
+/// gives up when no byte has gone out for `stallLimit` (whatever arrives meanwhile). Giving up closes both pipes and sends
+/// SIGTERM to the child while it is not reaped. `EPIPE` is the child gone (P1-2: `F_SETNOSIGPIPE` on the write end, never a
+/// process-wide `SIG_IGN`). Reading has a line cap; a line that is too long, does not decode, or comes before the child's `hello`
+/// and is not one, closes the connection (P1-3, P2-5). It logs nothing.
+@MainActor
+public final class SettingsPipe {
+    /// PIPE_STALL_LIMIT (§1.2): provisional 2 s, ten times or more a snapshot's read in the settings program (step 0 measured a pipe
+    /// capacity of 65,536 bytes; a snapshot is about 2 KB).
+    public static let stallLimit: TimeInterval = 2
+    /// Non-snapshot events in order; more than this is a stuck reader too.
+    public static let maxQueued = 64
+
+    public let pid: pid_t
+    private var toChild: Int32
+    private var fromChild: Int32
+    private let stallLimit: TimeInterval
+    private var readSource: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var stallTimer: DispatchSourceTimer?
+    private var splitter = LineSplitter(cap: SettingsWire.maxLineToInputMethod)
+    private var pendingSnapshot: Data?
+    private var queued: [Data] = []
+    private var partial: Data?
+    private var stalledSince: Date?
+    public private(set) var handshakeDone = false
+    /// False after a mismatched `hello`: the child shows 請重新開啟輸入法 and ends by itself (§1.2), so no SIGTERM cuts that line off.
+    public var terminateOnClose = true
+    /// Set by the owner once `waitpid` returned the pid: no signal goes to a pid that may have been reused.
+    public var reaped = false
+    public private(set) var isOpen = true
+
+    /// The child's `hello`: true accepts it (then events flow), false closes the connection.
+    public var onHello: ((Int, String) -> Bool)?
+    /// Both `hello`s matched: events may flow now.
+    public var onHandshake: (() -> Void)?
+    /// The commands of one read after the handshake, in order.
+    public var onCommands: (([SettingsCommand]) -> Void)?
+    /// The connection closed (given up, the child's EOF, a protocol error). Called once.
+    public var onClosed: (() -> Void)?
+
+    public init(pid: pid_t, toChild: Int32, fromChild: Int32, stallLimit: TimeInterval = 2) {
+        self.pid = pid
+        self.toChild = toChild
+        self.fromChild = fromChild
+        self.stallLimit = stallLimit
+        _ = fcntl(toChild, F_SETNOSIGPIPE, 1)
+        _ = fcntl(toChild, F_SETFL, fcntl(toChild, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(fromChild, F_SETFL, fcntl(fromChild, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(toChild, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fromChild, F_SETFD, FD_CLOEXEC)
+    }
+
+    /// Starts reading. The first thing written is this side's `hello` (`send` it before or after; it is not a snapshot).
+    public func start() {
+        let r = DispatchSource.makeReadSource(fileDescriptor: fromChild, queue: .main)
+        r.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.readAvailable() } }
+        readSource = r
+        r.resume()
+    }
+
+    /// Queues one event; returns at once. Before the handshake only `hello` goes out (§1.2: no snapshot before both sides checked).
+    public func send(_ e: SettingsEvent) {
+        guard isOpen else { return }
+        if !handshakeDone, case .hello = e {} else if !handshakeDone { return }
+        var line = e.encoded()
+        line.append(0x0A)
+        if case .snapshot = e {
+            pendingSnapshot = line
+        } else {
+            guard queued.count < Self.maxQueued else { return close() }
+            queued.append(line)
+        }
+        flush()
+    }
+
+    /// Gives up on the child: both pipes closed, SIGTERM to it unless reaped. Idempotent.
+    public func close() {
+        guard isOpen else { return }
+        isOpen = false
+        readSource?.cancel()
+        writeSource?.cancel()
+        stallTimer?.cancel()
+        readSource = nil
+        writeSource = nil
+        stallTimer = nil
+        Darwin.close(toChild)
+        Darwin.close(fromChild)
+        toChild = -1
+        fromChild = -1
+        pendingSnapshot = nil
+        queued = []
+        partial = nil
+        if !reaped, terminateOnClose { kill(pid, SIGTERM) }
+        onClosed?()
+        onClosed = nil
+    }
+
+    // MARK: writing
+
+    private func flush() {
+        while isOpen {
+            if partial == nil {
+                if let s = pendingSnapshot {
+                    partial = s
+                    pendingSnapshot = nil
+                } else if !queued.isEmpty {
+                    partial = queued.removeFirst()
+                } else {
+                    stalledSince = nil
+                    stopStallTimer()
+                    return
+                }
+            }
+            guard let data = partial else { return }
+            let n = data.withUnsafeBytes { write(toChild, $0.baseAddress!, $0.count) }
+            if n > 0 {
+                stalledSince = nil
+                partial = n < data.count ? data.subdata(in: n..<data.count) : nil
+                continue
+            }
+            if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN {
+                if stalledSince == nil { stalledSince = Date() }
+                armWriteSource()
+                startStallTimer()
+                return
+            }
+            return close()  // EPIPE or any other error: the child is gone
+        }
+    }
+
+    private func armWriteSource() {
+        guard writeSource == nil else { return }
+        let w = DispatchSource.makeWriteSource(fileDescriptor: toChild, queue: .main)
+        w.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.writeSource?.cancel()
+                self.writeSource = nil
+                self.flush()
+            }
+        }
+        writeSource = w
+        w.resume()
+    }
+
+    /// A timer, not the next message, decides (§1.2): it fires with only snapshots arriving, or with nothing arriving at all.
+    private func startStallTimer() {
+        guard stallTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        let tick = max(stallLimit / 8, 0.01)
+        t.schedule(deadline: .now() + tick, repeating: tick)
+        t.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let since = self.stalledSince else { return }
+                if Date().timeIntervalSince(since) >= self.stallLimit { self.close() }
+            }
+        }
+        stallTimer = t
+        t.resume()
+    }
+
+    private func stopStallTimer() {
+        stallTimer?.cancel()
+        stallTimer = nil
+    }
+
+    // MARK: reading
+
+    private func readAvailable() {
+        guard isOpen else { return }
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        var commands: [SettingsCommand] = []
+        while isOpen {
+            let n = read(fromChild, &buf, buf.count)
+            if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN { break }
+            if n <= 0 { return close() }  // EOF: the child closed its end or ended
+            guard let lines = try? splitter.feed(Data(buf[0..<n])) else { return close() }
+            for line in lines {
+                guard let c = try? SettingsCommand.decode(line) else { return close() }
+                if !handshakeDone {
+                    guard case .hello(let v, let b) = c, onHello?(v, b) == true else { return close() }
+                    handshakeDone = true
+                    onHandshake?()
+                    continue
+                }
+                if case .hello = c { return close() }
+                commands.append(c)
+            }
+        }
+        if !commands.isEmpty { onCommands?(Self.coalesced(commands)) }
+    }
+
+    /// §1.2: within one read, the same setting keeps only its newest value (a tint drag sends dozens); other commands keep their order.
+    public static func coalesced(_ commands: [SettingsCommand]) -> [SettingsCommand] {
+        var lastIndex: [String: Int] = [:]
+        for (i, c) in commands.enumerated() { if let k = settingKey(c) { lastIndex[k] = i } }
+        return commands.enumerated().compactMap { i, c in
+            guard let k = settingKey(c) else { return c }
+            return lastIndex[k] == i ? c : nil
+        }
+    }
+
+    private static func settingKey(_ c: SettingsCommand) -> String? {
+        guard case .set(let s) = c else { return nil }
+        switch s {
+        case .bool(let k, _): return "b." + k.rawValue
+        case .layout: return "layout"
+        case .rerankLevel: return "rerankLevel"
+        case .shiftSide: return "shiftSide"
+        case .punctLayout: return "punctLayout"
+        case .shuangpinScheme: return "shuangpinScheme"
+        case .spaceBehavior: return "spaceBehavior"
+        case .profileMode: return "profileMode"
+        case .fuzzy(let bit, _): return "fuzzy.\(bit)"
+        case .halfPunctBit(let bit, _): return "half.\(bit)"
+        case .glassTint: return "glassTint"
+        }
+    }
+}

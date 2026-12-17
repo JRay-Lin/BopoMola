@@ -25,6 +25,8 @@ public final class SettingsHost {
     private var updatesSink: AnyCancellable?
     /// The 雙拼 import (docs/spec/macos-shell.md §9.3): one at a time; a read that comes back to another generation is dropped.
     private var importBusy = false
+    /// The input method's file panel for the import is up (SETTINGS-PROC-1 §1.3): the window's controls are locked as during a read.
+    private var importPanelOpen = false
     private var importError: ShuangpinImportFailure?
     private var importGeneration = 0
     private static let importQueue = DispatchQueue(label: "shanjie.shuangpin-import", qos: .userInitiated)
@@ -95,7 +97,7 @@ public final class SettingsHost {
         s.shuangpinScheme = shell.shuangpinScheme
         s.hasCustomShuangpin = shell.hasCustomShuangpin
         s.shuangpinCustomName = shell.shuangpinCustomName
-        s.shuangpinImportBusy = importBusy
+        s.shuangpinImportBusy = importBusy || importPanelOpen
         s.shuangpinError = importError
         s.spaceBehavior = shell.spaceBehavior
         s.spaceBehaviorEnabled = shell.spaceBehaviorEnabled
@@ -171,7 +173,7 @@ public final class SettingsHost {
             u.install()
         case .openNotificationSettings: shell.updates?.openNotificationSettings()
         case .importShuangpin:
-            guard !importBusy else { return }
+            guard !importBusy, !importPanelOpen else { return }
             onImportRequest?()
         case .cancelShuangpinImport: cancelShuangpinImport()
         case .resetShuangpinScheme:
@@ -273,6 +275,13 @@ public final class SettingsHost {
         }
         sendSnapshot()
         done?(importError == nil)
+    }
+
+    /// The app's file panel opened or closed (its response, if any, comes through `importShuangpinCustom(from:)`).
+    public func setImportPanelOpen(_ open: Bool) {
+        guard open != importPanelOpen else { return }
+        importPanelOpen = open
+        sendSnapshot()
     }
 
     /// The window closed or its import was cancelled: a read still running is dropped when it comes back.

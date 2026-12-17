@@ -52,6 +52,13 @@ let package = Package(
             linkerSettings: [.linkedFramework("Carbon"), .linkedFramework("InputMethodKit"),
                              .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks/Updater"])]
         ),
+        // 善解設定.app (SETTINGS-PROC-1), embedded at Contents/Helpers of the input method: the settings window, SwiftUI, in its own
+        // process. No libcore, no Sparkle (scripts/check-app.sh checks both).
+        .executableTarget(
+            name: "ShanjieSettings",
+            dependencies: ["ShanjieSettingsKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         // 安裝善解輸入法.app; AppKit only, the window is built in code.
         .executableTarget(
             name: "ShanjieInstaller",
