@@ -93,28 +93,37 @@ fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<(HashMap
         return Ok((HashMap::new(), no_count));
     }
     let rows = multi_rows_reader(base, |c| by_char.contains_key(&c))?;
-    let mut extra: HashMap<(u32, char), Vec<f64>> = HashMap::new();
+    // Per (syllable, character): the plain sum of 10^score in file order, and the same sum kept shifted by its largest score (largest, shifted).
+    let none = (0.0, f64::NEG_INFINITY, 0.0);
+    let mut extra: HashMap<(u32, char), (f64, f64, f64)> = HashMap::new();
     for (reading, word, score) in rows {
         for (c, syl) in word.chars().zip(reading.split('-')) {
             if let (true, Some(id)) = (by_char.contains_key(&c), lex.syl_id(syl)) {
-                extra.entry((id, c)).or_default().push(score);
+                let (plain, top, shifted) = extra.entry((id, c)).or_insert(none);
+                *plain += 10f64.powf(score);
+                if score > *top {
+                    *shifted = *shifted * 10f64.powf(*top - score) + 1.0;
+                    *top = score;
+                } else {
+                    *shifted += 10f64.powf(score - *top);
+                }
             }
         }
     }
-    // log10 M(r, w): the plain sum in file order; only when every 10^s underflows (scores below about -308) the same sum shifted by its largest
-    // score, so the value stays finite and the table `dump_table` writes still loads.
-    let log_mass = |s: f64, more: &[f64]| {
-        let plain = (10f64.powf(s) + more.iter().fold(0.0, |a, &x| a + 10f64.powf(x))).log10();
-        if plain.is_finite() {
-            return plain;
+    // log10 M(r, w): the plain sum; only when every 10^s underflows (scores below about -308) the shifted one, so the value stays finite and the
+    // table `dump_table` writes still loads.
+    let log_mass = |s: f64, (plain, top, shifted): (f64, f64, f64)| {
+        let m = (10f64.powf(s) + plain).log10();
+        if m.is_finite() {
+            return m;
         }
-        let top = more.iter().copied().fold(s, f64::max);
-        top + (10f64.powf(s - top) + more.iter().fold(0.0, |a, &x| a + 10f64.powf(x - top))).log10()
+        let t = top.max(s);
+        t + (shifted * 10f64.powf(top - t) + 10f64.powf(s - t)).log10()
     };
     let mut out = HashMap::new();
     for (c, readings) in &by_char {
         let best_lex = readings.iter().map(|&(_, s)| s).fold(f64::NEG_INFINITY, f64::max);
-        let m: Vec<f64> = readings.iter().map(|&(syl, s)| log_mass(s, extra.get(&(syl, *c)).map_or(&[][..], Vec::as_slice))).collect();
+        let m: Vec<f64> = readings.iter().map(|&(syl, s)| log_mass(s, extra.get(&(syl, *c)).copied().unwrap_or(none))).collect();
         let best = m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (&(syl, s), m) in readings.iter().zip(&m) {
             if is_floor_pair(s, best_lex, no_count) {
@@ -589,6 +598,9 @@ mod tests {
         let dump = rd.dump_table(&lex);
         let back = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\n").1.with_table(&lex, &dump).unwrap();
         close(back.logp(&lex, "b", "甲").unwrap(), -1.0);
+        // with multi-character masses that underflow too (甲甲 reads b then a, 甲乙 reads b twice for 甲 once): M(b) = 3·10^-400, M(a) = 1.1·10^-399
+        let (lex, rd) = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\nb-a 甲甲 -400\nb-b 甲乙 -400\n");
+        close(rd.logp(&lex, "b", "甲").unwrap(), 3f64.log10() - 1.0 - 1.1f64.log10());
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
