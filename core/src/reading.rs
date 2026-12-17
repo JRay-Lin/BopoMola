@@ -359,8 +359,10 @@ impl ReadingDecode {
                 continue;
             }
             for &s in readings {
-                // Saturated like the other t sources: a mass that overflows to inf (a score above about 308) would give -inf here.
-                let t = ((m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS)).log10().max(f64::MIN);
+                // A mass that overflows to inf (a score above about 308): inf/inf is the largest mass itself, so t = 0 (not NaN); x/inf saturates
+                // like the other t sources instead of giving -inf.
+                let ratio = (m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS);
+                let t = if ratio.is_nan() { 0.0 } else { ratio.log10().max(f64::MIN) };
                 let syl = lex.syl_names()[s as usize].as_str();
                 let exempt = SANDHI.contains(&(syl, c.to_string().as_str())) || self.exempt.contains(&(syl.to_string(), *c));
                 if mass_adopts(t) && !exempt {
@@ -616,6 +618,9 @@ mod tests {
         let dump = rd.dump_table(&lex);
         assert!(dump.lines().all(|l| l.rsplit('\t').next().unwrap().parse::<f64>().unwrap().is_finite()), "{dump}");
         mk(base).1.with_table(&lex, &dump).unwrap();
+        // the reading with the overflowing mass (b) is the most attested one: it is not penalised, and not below a
+        assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), 0.0);
+        assert!(rd.logp(&lex, "b", "甲").unwrap() >= rd.logp(&lex, "a", "甲").unwrap());
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
