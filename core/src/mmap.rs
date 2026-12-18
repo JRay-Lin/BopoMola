@@ -1,10 +1,12 @@
 //! Read-only file mapping primitives (docs/spec/decoder.md §3.5, docs/spec/semantic-rerank.md §2.2):
-//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings retained by
-//!   `tinylm.sjtl` (`tinylm.rs`). The loader validates and hashes the file through `&StagedMapped`, then calls `seal()`
+//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings, used in speed first
+//!   (docs/spec/c-abi.md §5.6) by `tinylm.sjtl` (`tinylm.rs`), `lexicon-core.sjlx` (`lexbin.rs`) and the other model/index files listed below
+//!   (`trigram::StagedBytes::open_staged_mode`, `predidx::open_mode`; kept as `BlockFile::from_mapped`). The loader validates
+//!   and hashes the file through `&StagedMapped`, then calls `seal()`
 //!   to close any staged descriptor/section handle and make a best-effort release of post-verification PTEs back to the
 //!   OS page cache / Standby List while retaining clean pages in kernel cache.
-//! - `open_regular_file` + `TempMapped`: load-time temporary read-only mapping over an already-opened regular `File` used
-//!   by the 8 block-cached model/index assets (`lexicon-core.sjlx`, `bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`,
+//! - `open_regular_file` + `TempMapped`: in memory first, load-time temporary read-only mapping over an already-opened regular
+//!   `File` used by the 8 block-cached model/index assets (`lexicon-core.sjlx`, `bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`,
 //!   `trigram*.sjt3`, `colloquial.sjlm`, `predidx-core.sjpi`). After validation, `TempMapped` is dropped (unmapping the VMA
 //!   completely) and the exact same open `File` handle is handed to `block_cache::BlockFile`.
 //!
@@ -201,6 +203,8 @@ pub(crate) fn open_regular_file(path: &Path, max: Option<u64>) -> Result<(std::f
 pub(crate) struct TempMapped {
     ptr: *mut c_void,
     len: usize,
+    /// Speed first (`from_block_file` over a whole-file mapping): a view into that mapping, kept alive by this reference and not unmapped here.
+    keep: Option<std::sync::Arc<Mapped>>,
 }
 
 impl TempMapped {
@@ -222,7 +226,7 @@ impl TempMapped {
         if ptr == MAP_FAILED || ptr.is_null() {
             return Err(MapError::Io);
         }
-        Ok(TempMapped { ptr, len })
+        Ok(TempMapped { ptr, len, keep: None })
     }
 
     /// Windows `TempMapped::from_open_file`: creates a read-only section for `len` bytes, maps one view, and
@@ -255,14 +259,18 @@ impl TempMapped {
         if view.Value.is_null() {
             return Err(MapError::Io);
         }
-        Ok(TempMapped { ptr: view.Value, len })
+        Ok(TempMapped { ptr: view.Value, len, keep: None })
     }
 
     /// Transient load/startup-time direct read-only view over a validated `BlockFile`'s open
     /// regular `File` descriptor (unmapped immediately on `Drop`; `!Send + !Sync`).
     /// Mirrors `Lm::startup_view()` so one-shot startup/build sweeps read in-memory without
     /// populating or fragmenting the global `BlockCache`.
+    /// A whole-file mapped `BlockFile` (speed first) gives a view into its own mapping, which the view keeps alive; nothing is mapped again.
     pub(crate) fn from_block_file(bf: &crate::block_cache::BlockFile) -> Option<TempMapped> {
+        if let Some(m) = bf.mapped_arc() {
+            return Some(TempMapped { ptr: m.as_ptr() as *mut c_void, len: m.len(), keep: Some(m.clone()) });
+        }
         // SAFETY: `bf` holds the exact validated regular immutable file opened at load time under
         // the caller's no-in-place-mutation contract; `TempMapped` is `!Send + !Sync` and drops
         // before the enclosing startup/build function returns.
@@ -281,6 +289,9 @@ impl Deref for TempMapped {
 
 impl Drop for TempMapped {
     fn drop(&mut self) {
+        if self.keep.is_some() {
+            return; // a view into a `Mapped` this does not own
+        }
         // SAFETY: unmaps only the temporary mapping; never closes the caller's `File`.
         #[cfg(unix)]
         let _ = unsafe { munmap(self.ptr, self.len) };
@@ -816,7 +827,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>());
         #[cfg(windows)]
         assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>() + std::mem::size_of::<std::fs::File>());
-        assert_eq!(std::mem::size_of::<TempMapped>(), 2 * std::mem::size_of::<usize>());
+        // `TempMapped`: the view and, over a speed-first `BlockFile`, an `Arc` of the `Mapped` it borrows (one pointer; no descriptor of its own).
+        assert_eq!(std::mem::size_of::<TempMapped>(), 3 * std::mem::size_of::<usize>());
     }
 
     #[test]

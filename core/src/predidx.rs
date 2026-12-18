@@ -168,6 +168,14 @@ impl Image {
         matches!(self, Image::Cached(_))
     }
 
+    #[cfg(test)]
+    pub(crate) fn whole_mapped(&self) -> Option<bool> {
+        match self {
+            Image::Cached(bf) => Some(bf.is_mapped()),
+            Image::Owned(_) => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn read_exact_at(&self, off: usize, dst: &mut [u8]) {
         match self {
@@ -652,7 +660,26 @@ pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, demote: Optio
 /// `load` of the file at `path`, opened once and temporarily mapped read-only (`TempMapped`): all checks, `demote` resolution,
 /// and `LpzCore::build_from` run on `&TempMapped`, then `TempMapped` drops completely and the exact same open `File` handle is
 /// wrapped in `Image::Cached(BlockFile)`.
+#[cfg(test)]
 pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
+    open_mode(path, base, lm, demote, crate::engine::AssetMode::MemoryFirst)
+}
+
+/// `open` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` the file is mapped whole, checked on that mapping
+/// with the same checks, and kept mapped for the core's life (`Image::Cached` over a mapped `BlockFile`; SPEEDFIRST-FULLMAP §1.1).
+pub(crate) fn open_mode(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>, mode: crate::engine::AssetMode) -> R<CappedCore> {
+    let map_err = |e| match e {
+        crate::mmap::MapError::Io => PredidxError::Io,
+        crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
+    };
+    if mode == crate::engine::AssetMode::SpeedFirst {
+        // SAFETY: as below, for as long as the core lives: a page past a new end is a SIGBUS, this mode's stated posture (docs/spec/models.md §2.2).
+        let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
+        crate::lap!("predidx_map");
+        let validated = validate_and_precompute(&staged, &base, lm, demote)?;
+        let image = Arc::new(Image::Cached(crate::block_cache::BlockFile::from_mapped(staged.seal())));
+        return Ok(finish_load(validated, image, base, lm));
+    }
     let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(|e| match e {
         crate::mmap::MapError::Io => PredidxError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,

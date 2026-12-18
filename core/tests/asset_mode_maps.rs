@@ -1,5 +1,6 @@
-//! MEM-MODE-SWITCH-1 §2.3 (docs/spec/c-abi.md §5.6): the load mode really changes how the two large files are read. An engine built speed
-//! first has `lexicon-core.sjlx` and `tinylm.sjtl` in the process's list of mapped files; one built memory first has neither, once loaded.
+//! MEM-MODE-SWITCH-1 §2.3, SPEEDFIRST-FULLMAP §2.2 (docs/spec/c-abi.md §5.6): the load mode really changes how the large files are read. An
+//! engine built speed first has `lexicon-core.sjlx`, `tinylm.sjtl` and every model file it loaded in the process's list of mapped files; one
+//! built memory first has none of them, once loaded.
 //! The mode is passed explicitly (`Engine::new_with_mode`); the process-wide value is never touched here.
 use core::engine::AssetMode;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -64,26 +65,38 @@ fn lexicon_with_bin(root: &Path) -> PathBuf {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn speed_first_maps_the_two_large_files_and_memory_first_maps_neither() {
+fn speed_first_maps_the_large_files_and_memory_first_maps_none() {
     let root = repo_root();
-    let (lm, tl) = (root.join("data/lm/bigram.sjlm"), root.join("data/lm/tinylm.sjtl"));
-    if !lm.exists() || !tl.exists() {
+    let (lm, tl, co) = (root.join("data/lm/bigram.sjlm"), root.join("data/lm/tinylm.sjtl"), root.join("data/lm/colloquial.sjlm"));
+    if !lm.exists() || !tl.exists() || !co.exists() {
         return;
     }
     let dir = lexicon_with_bin(&root);
     let has = |files: &[String], name: &str| files.iter().any(|f| f.ends_with(name));
     for mode in [AssetMode::MemoryFirst, AssetMode::SpeedFirst] {
         let mut e = Engine::new_with_mode(&dir, Layout::Standard, None, mode).unwrap();
+        e.set_profile(core::lm::Profile::Chat).unwrap();
         e.load_lm(&lm).unwrap();
         e.load_tinylm(&tl).unwrap();
+        e.load_colloquial(&co).unwrap();
         assert_eq!(e.asset_mode(), mode);
         assert_eq!(e.lexicon_source(), "mmap", "premise: the lexicon comes from the binary file");
         let files = mapped_files();
         let speed = mode == AssetMode::SpeedFirst;
         assert_eq!(has(&files, LEXICON_BIN_FILE), speed, "{mode:?}: lexicon-core.sjlx mapped");
         assert_eq!(has(&files, "tinylm.sjtl"), speed, "{mode:?}: tinylm.sjtl mapped");
+        for name in ["bigram.sjlm", "classes.sjc", "kn.sjkn", "trigram-chat.sjt3", "colloquial.sjlm"] {
+            assert_eq!(has(&files, name), speed, "{mode:?}: {name} mapped");
+        }
+        // The other profile's table is opened on the switch (`Lm::ensure_tri`), in the same mode.
+        assert!(!has(&files, "/trigram.sjt3"), "{mode:?}: the other profile's table waits for the switch");
+        e.set_profile(core::lm::Profile::Formal).unwrap();
+        assert_eq!(has(&mapped_files(), "/trigram.sjt3"), speed, "{mode:?}: trigram.sjt3 mapped after the switch");
         drop(e);
-        assert!(!has(&mapped_files(), "tinylm.sjtl"), "{mode:?}: freeing the engine unmaps its files");
+        let after = mapped_files();
+        for name in ["tinylm.sjtl", "bigram.sjlm", "classes.sjc", "kn.sjkn", "trigram-chat.sjt3", "/trigram.sjt3", "colloquial.sjlm"] {
+            assert!(!has(&after, name), "{mode:?}: freeing the engine unmaps {name}");
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

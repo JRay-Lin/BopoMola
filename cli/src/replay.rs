@@ -1,6 +1,6 @@
 //! E-E real-engine replay (docs/spec/evaluation.md §4): rows typed key by key through one `core::engine::Engine`
 //! built like the App's `Shell.build()`, with the user's re-picks simulated on request. Numbers only come out of here.
-use core::engine::{Engine, Key, KeyKind, Layout, Output, SinitStats, MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE};
+use core::engine::{AssetMode, Engine, Key, KeyKind, Layout, Output, SinitStats, MOD_SHIFT, PACK_ACG, PACK_BEAUTY, PACK_IT, PACK_MEME, PAGE_SIZE};
 use core::eval::{pyround, sha256_hex, Lenient};
 use core::lm::Profile;
 use core::tinylm::RerankLevel;
@@ -151,11 +151,32 @@ pub fn build_engine_opts(root: &Path, lm: &Path, tinylm: Option<&Path>, colloqui
 /// `build_engine_opts` with the pack mask given (`PACK_*` bits; research: `shanjie-replay --packs`), where the other builders use `PACKS`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_engine_packs(root: &Path, lm: &Path, tinylm: Option<&Path>, colloquial: Option<&Path>, profile: Profile, learn: bool, no_english_next: bool, packs_mask: u32) -> Result<Engine, String> {
+    build_engine_mode(root, lm, tinylm, colloquial, profile, learn, no_english_next, packs_mask, AssetMode::MemoryFirst)
+}
+
+/// `--asset-mode memory|speed` (docs/spec/c-abi.md §5.6): the engine's load mode for `build_engine_mode`.
+pub fn parse_asset_mode(v: &str) -> Result<AssetMode, String> {
+    match v {
+        "memory" => Ok(AssetMode::MemoryFirst),
+        "speed" => Ok(AssetMode::SpeedFirst),
+        _ => Err("--asset-mode must be memory or speed".into()),
+    }
+}
+
+/// The `asset_mode: …` stderr word of `mode` (the evaluation CLI prints the same line).
+pub fn asset_mode_name(mode: AssetMode) -> &'static str {
+    if mode == AssetMode::SpeedFirst { "speed" } else { "memory" }
+}
+
+/// `build_engine_packs` with the engine built in load mode `mode` (`Engine::new_with_mode`): with `AssetMode::SpeedFirst` every large
+/// bundled file the engine reads is mapped whole (docs/spec/c-abi.md §5.6). The picks are the same in both modes.
+#[allow(clippy::too_many_arguments)]
+pub fn build_engine_mode(root: &Path, lm: &Path, tinylm: Option<&Path>, colloquial: Option<&Path>, profile: Profile, learn: bool, no_english_next: bool, packs_mask: u32, mode: AssetMode) -> Result<Engine, String> {
     fn fail<T>(what: &'static str) -> impl Fn(T) -> String {
         move |_| format!("{what} failed")
     }
     let packs = root.join("data/packs");
-    let mut e = Engine::new_with_packs(&root.join("data/lexicon"), Layout::Standard, Some((&packs, packs_mask))).map_err(fail("engine build"))?;
+    let mut e = Engine::new_with_mode(&root.join("data/lexicon"), Layout::Standard, Some((&packs, packs_mask)), mode).map_err(fail("engine build"))?;
     if no_english_next {
         e.set_english_next(None);
     }

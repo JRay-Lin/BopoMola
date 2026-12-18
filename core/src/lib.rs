@@ -4002,3 +4002,6 @@ impl Lexicon {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fullmap_tests;

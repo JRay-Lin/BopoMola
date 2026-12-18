@@ -361,11 +361,22 @@ fn read_exact_pos(file: &File, offset: u64, dst: &mut [u8]) -> Result<(), BlockE
     read_exact_loop(offset, dst, |buf, off| file.seek_read(buf, off))
 }
 
-/// Handle to an immutable regular file read on demand through the global fixed-capacity 4 KiB `BlockCache`.
-/// Keeps the exact open `File` descriptor/handle validated at load time (anti-TOCTOU).
+/// Where a `BlockFile`'s bytes come from (SPEEDFIRST-FULLMAP §1.1, docs/spec/c-abi.md §5.6).
+#[derive(Clone)]
+enum Src {
+    /// Memory first: the exact open `File` validated at load time, read on demand through the global `BlockCache`.
+    File(Arc<File>),
+    /// Speed first: the whole file mapped read-only for the handle's life (validated on the staged mapping, then sealed). Reads copy
+    /// straight out of the mapping: no `BlockCache` slot, no lock, no hit or miss counted.
+    Map(Arc<crate::mmap::Mapped>),
+}
+
+/// Handle to an immutable regular file: read on demand through the global fixed-capacity 4 KiB `BlockCache` (memory first), or
+/// straight out of a whole-file read-only mapping (speed first). Keeps the exact open `File` descriptor/handle validated at load time
+/// (anti-TOCTOU), or the mapping made from it.
 #[derive(Clone)]
 pub(crate) struct BlockFile {
-    file: Arc<File>,
+    src: Src,
     len: usize,
     file_id: u64,
     file_hash: u64,
@@ -375,16 +386,59 @@ impl BlockFile {
     pub(crate) fn from_open_file(file: Arc<File>, len: usize) -> BlockFile {
         let file_id = alloc_file_id();
         BlockFile {
-            file,
+            src: Src::File(file),
             len,
             file_id,
             file_hash: splitmix64(file_id),
         }
     }
 
+    /// Speed first (SPEEDFIRST-FULLMAP §1.1): a handle over a sealed whole-file mapping. Every read API returns what it returns for the
+    /// same bytes behind `from_open_file`, with the same bounds checks and the same `IO_PANIC_MSG`, without touching `BlockCache`.
+    pub(crate) fn from_mapped(map: crate::mmap::Mapped) -> BlockFile {
+        let file_id = alloc_file_id();
+        BlockFile {
+            len: map.len(),
+            src: Src::Map(Arc::new(map)),
+            file_id,
+            file_hash: splitmix64(file_id),
+        }
+    }
+
+    /// The whole file when it is mapped (speed first), for one-shot startup sweeps that borrow a slice instead of mapping the file again.
+    #[inline]
+    pub(crate) fn mapped_slice(&self) -> Option<&[u8]> {
+        match &self.src {
+            Src::Map(m) => Some(m),
+            Src::File(_) => None,
+        }
+    }
+
+    /// The whole-file mapping itself (speed first), for a startup view that keeps it alive (`TempMapped::from_block_file`).
+    #[inline]
+    pub(crate) fn mapped_arc(&self) -> Option<&Arc<crate::mmap::Mapped>> {
+        match &self.src {
+            Src::Map(m) => Some(m),
+            Src::File(_) => None,
+        }
+    }
+
+    /// Whether the bytes are a whole-file mapping (speed first) rather than read through `BlockCache`.
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.src, Src::Map(_))
+    }
+
+    /// The open file of a memory-first handle. Callers check `mapped_slice()` first: a mapped handle has no file to give (it fails closed).
     #[inline]
     pub(crate) fn file_ref(&self) -> &File {
-        &self.file
+        match &self.src {
+            Src::File(f) => f,
+            Src::Map(_) => {
+                debug_assert!(false, "file_ref on a mapped BlockFile");
+                panic!("{IO_PANIC_MSG}")
+            }
+        }
     }
 
     #[inline]
@@ -402,7 +456,13 @@ impl BlockFile {
         if dst.is_empty() {
             return Ok(());
         }
-        read_exact_pos(&self.file, off as u64, dst)
+        match &self.src {
+            Src::File(f) => read_exact_pos(f, off as u64, dst),
+            Src::Map(m) => {
+                dst.copy_from_slice(&m[off..end]);
+                Ok(())
+            }
+        }
     }
 
     #[inline]
@@ -421,6 +481,13 @@ impl BlockFile {
             return Err(BlockError::Io);
         }
         let expected = (file_len - block_off).min(BLOCK_SIZE as u64) as usize;
+        let file = match &self.src {
+            Src::File(f) => f,
+            Src::Map(m) => {
+                let start = block_off as usize;
+                return Ok(f(&m[start..start + expected]));
+            }
+        };
         let key = (self.file_id, block_idx);
         let h = hash_key_with_file_hash(self.file_hash, block_idx);
         let cache = global_cache();
@@ -441,7 +508,7 @@ impl BlockFile {
             }
         }
 
-        self.with_block_miss(block_off, expected, key, h, cache, shard_mutex, f)
+        self.with_block_miss(file, block_off, expected, key, h, cache, shard_mutex, f)
     }
 
     #[cold]
@@ -449,6 +516,7 @@ impl BlockFile {
     #[allow(clippy::too_many_arguments)]
     fn with_block_miss<R>(
         &self,
+        file: &File,
         block_off: u64,
         expected: usize,
         key: (u64, u64),
@@ -461,7 +529,7 @@ impl BlockFile {
         _cache.misses.fetch_add(1, AtomicOrdering::Relaxed);
 
         let mut buf = [0u8; BLOCK_SIZE];
-        read_exact_pos(&self.file, block_off, &mut buf[..expected])?;
+        read_exact_pos(file, block_off, &mut buf[..expected])?;
 
         let mut g = lock_shard(shard_mutex);
         if let Some(slot) = g.insert_or_evict(key, h, &buf, expected as u16) {
@@ -798,11 +866,15 @@ impl BlockFile {
     /// heap-allocated 64 KiB buffer, computing SHA-256 without touching `BlockCache`.
     pub(crate) fn stream_sha256_hex(&self) -> Result<String, BlockError> {
         let mut hasher = crate::eval::Sha256::new();
+        if let Src::Map(m) = &self.src {
+            hasher.update(m);
+            return Ok(hasher.finish_hex());
+        }
         let mut buf = vec![0u8; 65_536];
         let mut off = 0usize;
         while off < self.len {
             let take = (self.len - off).min(buf.len());
-            read_exact_pos(&self.file, off as u64, &mut buf[..take])?;
+            self.try_read_direct_exact_at(off, &mut buf[..take])?;
             hasher.update(&buf[..take]);
             off += take;
         }
@@ -837,6 +909,11 @@ impl LocalBlocks {
         let end = off.checked_add(dst.len()).unwrap_or_else(|| panic!("{IO_PANIC_MSG}"));
         if end > f.len {
             panic!("{IO_PANIC_MSG}");
+        }
+        // Speed first: the mapping is already the whole file; a local copy of a block would only add a copy.
+        if let Some(m) = f.mapped_slice() {
+            dst.copy_from_slice(&m[off..end]);
+            return;
         }
         let mut pos = off;
         let mut written = 0usize;

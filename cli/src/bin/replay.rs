@@ -5,6 +5,11 @@
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
 //!                [--no-recur] [--no-pool-recur] [--no-tone3] [--no-word-boost | --word-boost V] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE]
+//!                [--asset-mode memory|speed]
+//!
+//! `--asset-mode memory|speed` (measurement only, default memory; docs/spec/c-abi.md §5.6) builds the engine in that load mode (`Engine::new_with_mode`):
+//! with `speed` every large bundled file the engine reads is mapped whole for the run. The output is the same in both modes; every run prints
+//! `asset_mode: memory` or `asset_mode: speed` on stderr. Do not rewrite data/lm or data/lexicon in place while a speed run is going (docs/spec/models.md §2.2).
 //!
 //! `--lexicon-bin FILE` (measurement only, docs/spec/lexicon-binary.md §5) maps the always-on lexicon from that `.sjlx` (its source files' SHA-256 held against
 //! the checkout's data/lexicon, the folder the replay always reads) instead of building it from the text; the output is unchanged. Every run prints
@@ -57,7 +62,7 @@
 //! Third-tone and colloquial sandhi (docs/spec/decoder.md §6.6) are on, as in the App, and the tag ends `+t3c` after the reading marks; `--no-tone3` (evaluation only,
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
-use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
+use cli::replay::{build_engine_mode, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
 use core::engine::{PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 use core::eval::sha256_hex;
 use core::learn_store::{Opened, FILE};
@@ -112,6 +117,7 @@ fn run() -> Result<(), String> {
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
     let mut level = None::<RerankLevel>;
     let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let mut asset_mode = core::engine::AssetMode::MemoryFirst;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| "missing option value".to_string());
@@ -164,6 +170,7 @@ fn run() -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
                     "conservative" => RerankLevel::Conservative,
@@ -298,7 +305,8 @@ fn run() -> Result<(), String> {
     // The engine's error carries no reason; on a failure the lexicon is loaded once more on its own to name it (`bad lexicon-core.sjlx (Hash)`,
     // a stale or other source file), as shanjie-eval does.
     let lex_dir = root.join("data/lexicon");
-    let mut e = build_engine_packs(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask).map_err(|err| {
+    eprintln!("asset_mode: {}", cli::replay::asset_mode_name(asset_mode));
+    let mut e = build_engine_mode(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask, asset_mode).map_err(|err| {
         match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
             Err(why) => format!("{err}: {}", cli::common::fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
             Ok(_) => err,
