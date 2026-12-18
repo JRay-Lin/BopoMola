@@ -784,6 +784,16 @@ pub(crate) fn decide_test_key_down(
     }
 }
 
+/// `OnTestKeyDown`'s answer once `client::ready()` connected (empty composition, no window, no pending key): the key is routed
+/// again from its raw `Mods` under the live `cfg.key_scheme` (WIN-CAPS-SHIFT-1 §2.2), so a scheme changed while the pipe was idle
+/// cannot leave Caps cleared for a key `OnKeyDown` then routes with Caps kept (an IMM32 host would lose it).
+pub(crate) fn eat_after_ready(vk: u32, raw_mods: Mods, cfg: &ClientConfig, ascii_mode: bool, page_keys_open: bool) -> bool {
+    match keys::caps_route(raw_mods, vk, Some(cfg.key_scheme), ascii_mode, false, false, false) {
+        keys::CapsRoute::FullWidth(_) => true,
+        keys::CapsRoute::Keys(m) => map_key(vk, m, page_keys_open).is_some_and(|k| may_eat(cfg, false, false, k)),
+    }
+}
+
 /// True for bare `Ctrl` / `Alt` modifier key-downs (`!mods.win && !mods.shift`) that must preserve
 /// `CjkSpacing`'s `last_char_kind` across `Ctrl+Alt+G` sequences instead of resetting `Han` to `Unknown`.
 pub(crate) const fn preserves_last_char_kind(vk: u32, mods: Mods) -> bool {
@@ -3885,8 +3895,12 @@ impl TextService_Impl {
                 // Cold-start / post-60s-idle reconnect: Welcome just populated `LAST_CONFIG`;
                 // zero-syscall mismatch check updates taskbar "解" <-> "簡" outside any edit session.
                 self.sync_langbar_if_simplified_mismatched();
-                // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one.
-                let eat = client::config().is_some_and(|cfg| may_eat(&cfg, false, false, k));
+                // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one,
+                // routing Caps Lock again from the raw Mods under its key scheme (WIN-CAPS-SHIFT-1: `k` was mapped under the last-seen one).
+                let _ = k;
+                let eat = client::config().is_some_and(|cfg| {
+                    eat_after_ready(vk, raw_mods, &cfg, ascii_mode, self.page_keys_open.get())
+                });
                 if eat {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
@@ -4047,7 +4061,13 @@ impl TextService_Impl {
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
         // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown` (full-width inserted here, never sent to the core), then Caps-off Mods.
         let mods = match keys::caps_route(mods, vk, last_key_scheme(), ascii_mode, self.comp.borrow().is_some(), self.sel_open.get(), client::has_pending_key()) {
-            keys::CapsRoute::FullWidth(ch) => return Ok(self.insert_caps_fullwidth(&ctx, ch)),
+            keys::CapsRoute::FullWidth(ch) => {
+                let eaten = self.insert_caps_fullwidth(&ctx, ch);
+                if eaten {
+                    self.maybe_show_passthrough_idle_hint(&ctx, vk, Mods { caps: false, ..mods }, false);
+                }
+                return Ok(eaten);
+            }
             keys::CapsRoute::Keys(m) => m,
         };
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
@@ -6408,6 +6428,22 @@ mod tests {
         assert!(decide_test_key_down(0x41, Mods { shift: true, ..caps }, false, false, false, false, true, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
         // Ctrl+Caps+, stays refused.
         assert!(d(0xBC, Mods { ctrl: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+    }
+
+    #[test]
+    fn eat_after_ready_routes_again_under_the_live_scheme() {
+        let caps = Mods { caps: true, ..Mods::default() };
+        let s1 = ClientConfig { key_scheme: 1, ..ClientConfig::default() };
+        let s0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        // Zhuyin key with Caps on: eaten under scheme 1 (Caps cleared), refused under scheme 0 (rule 1), whatever scheme decided first.
+        assert!(eat_after_ready(0x41, caps, &s1, false, false));
+        assert!(!eat_after_ready(0x41, caps, &s0, false, false));
+        // Full-width set: eaten under scheme 1, refused under scheme 0.
+        assert!(eat_after_ready(0x41, Mods { shift: true, ..caps }, &s1, false, false));
+        assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &s0, false, false));
+        // Caps off: the plain may_eat answer in both schemes.
+        assert!(eat_after_ready(0x41, Mods::default(), &s1, false, false));
+        assert!(eat_after_ready(0x41, Mods::default(), &s0, false, false));
     }
 
     #[test]
