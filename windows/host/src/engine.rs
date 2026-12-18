@@ -218,8 +218,9 @@ impl Drop for EngineBox {
     }
 }
 
-/// Owned `ShanjieShared` handle held exclusively by the single settings watcher thread (or test caller).
-pub struct SharedHandle(*mut ShanjieShared);
+/// Owned `ShanjieShared` handle held exclusively by the single settings watcher thread (or test caller), with the load mode
+/// (docs/spec/c-abi.md §5.6) of the engine it was taken from: every engine `new_shared` builds from it gets that mode.
+pub struct SharedHandle(*mut ShanjieShared, u32);
 // SAFETY: `shanjie.h`: `shanjie_engine_new_shared` and `shanjie_shared_free` may run on any thread,
 // one call at a time on a given handle; `SharedHandle` is not `Sync` and is held by a single thread.
 unsafe impl Send for SharedHandle {}
@@ -1005,9 +1006,17 @@ pub unsafe fn share(e: *mut ShanjieEngine) -> Option<SharedHandle> {
     // SAFETY: caller contract; `s` is a valid out pointer.
     let rc = unsafe { core_ffi::shanjie_engine_share(e, &mut s) };
     if rc == 0 && !s.is_null() {
-        Some(SharedHandle(s))
+        // SAFETY: caller contract (live engine on this thread); MEM-MODE-SWITCH-1 thread rule: read where the engine is used.
+        Some(SharedHandle(s, unsafe { core_ffi::shanjie_engine_asset_mode(e) }))
     } else {
         None
+    }
+}
+
+impl SharedHandle {
+    /// The load mode of the engines this handle builds (0 memory first, 1 speed first).
+    pub fn asset_mode(&self) -> u32 {
+        self.1
     }
 }
 
@@ -1086,7 +1095,16 @@ pub fn install(e: *mut ShanjieEngine, scheme: u32, rerank: bool) {
 /// lists takes a rebuild to match a fresh start; the registry clamps `KeyScheme` and `PunctLayout` to 1, so on Windows it never changes).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn affects_rebuild(a: &Settings, b: &Settings) -> bool {
-    active_packs_mask(a) != active_packs_mask(b) || a.layout.min(3) != b.layout.min(3) || chewing_lists(a) != chewing_lists(b)
+    active_packs_mask(a) != active_packs_mask(b)
+        || a.layout.min(3) != b.layout.min(3)
+        || chewing_lists(a) != chewing_lists(b)
+        || asset_mode_of(a) != asset_mode_of(b)
+}
+
+/// The load mode `s` asks for (docs/spec/c-abi.md §5.6): 1 speed first; 0 memory first for 0 and for anything out of range, the
+/// same rule `Settings::from_lookup` applies to the stored value.
+pub(crate) fn asset_mode_of(s: &Settings) -> u32 {
+    u32::from(s.asset_mode == settings::ASSET_MODE_MAX)
 }
 
 /// Whether the core lists libchewing's `↓` rows (docs/spec/keys-and-composition.md §8.3: key scheme 2 with punctuation layout 2,
@@ -1481,6 +1499,62 @@ pub(crate) fn rebuild_from_shared_with_payload(shared: &SharedHandle, dir: &Path
     Some(unsafe { EngineBox::from_raw_layout_packs(e, layout, packs) })
 }
 
+/// MEM-MODE-SWITCH-1 (docs/spec/c-abi.md §5.6): the engine a settings change installs. When `shared` builds engines in
+/// `settings.asset_mode`, this is [`rebuild_from_shared_with_payload`]; otherwise it is a full load in the new mode (`new_packs` and the
+/// three `load_*`), whose tables then replace `shared` so later rebuilds stay in that mode. `None` on any failure leaves `shared` as it was.
+/// Runs outside `SHARED`; the caller installs the result (parked while composing, `install_rebuilt_with_payload`).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn rebuild_for_settings(shared: &mut SharedHandle, dir: &Path, settings: &Settings, payload: &ShuangpinPayload) -> Option<EngineBox> {
+    if shared.asset_mode() == asset_mode_of(settings) {
+        let b = rebuild_from_shared_with_payload(shared, dir, settings, payload)?;
+        // SAFETY: fresh engine on this thread, not installed.
+        unsafe { report_asset_mode(b.as_ptr(), settings, "rebuild") };
+        return Some(b);
+    }
+    let e = load_with_settings_with_payload(dir, settings, payload)?;
+    // SAFETY: `e` is the fresh engine just loaded on this thread, not installed.
+    let Some(next) = (unsafe { share(e) }) else {
+        // SAFETY: failed fresh engine, freed once, never installed.
+        unsafe { core_ffi::shanjie_engine_free(e) };
+        return None;
+    };
+    *shared = next;
+    // SAFETY: fresh engine on this thread, not installed.
+    unsafe { report_asset_mode(e, settings, "rebuild") };
+    // SAFETY: live, uniquely owned engine created with these layout and packs.
+    Some(unsafe { EngineBox::from_raw_layout_packs(e, settings.layout.min(3), active_packs_mask(settings)) })
+}
+
+/// Serializes setting the process-wide load mode with the `new_packs` that reads it (the start-up load and the watcher's full rebuild).
+static ASSET_MODE_LOAD: Mutex<()> = Mutex::new(());
+
+/// MEM-MODE-SWITCH-1: where the `ASSET-MODE` line goes (set once by the platform entry: a file in the measurement folder on Windows,
+/// stderr and the journal on Linux). Unset, nothing is written.
+static ASSET_MODE_SINK: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Sets the sink of the `ASSET-MODE` line (the first call wins).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn set_asset_mode_sink(f: fn(&str)) {
+    let _ = ASSET_MODE_SINK.set(f);
+}
+
+/// The line a measurement reads to see the load mode an engine actually took: ASCII, numbers and a fixed site word only (R2).
+pub(crate) fn asset_mode_line(engine: u32, setting: u32, site: &str) -> String {
+    format!("ASSET-MODE engine={engine} setting={setting} site={site}")
+}
+
+/// Writes the `ASSET-MODE` line for `e` (built for `settings`; `site` is `startup` or `rebuild`) to the sink.
+///
+/// # Safety
+/// `e` is a live engine used on this thread only (the thread rule of `shanjie_engine_asset_mode`), not installed yet.
+pub(crate) unsafe fn report_asset_mode(e: *const ShanjieEngine, settings: &Settings, site: &str) {
+    if let Some(f) = ASSET_MODE_SINK.get() {
+        // SAFETY: caller contract.
+        let engine = unsafe { core_ffi::shanjie_engine_asset_mode(e) };
+        f(&asset_mode_line(engine, asset_mode_of(settings), site));
+    }
+}
+
 /// Single unified engine swap helper executed strictly under `SHARED` (WIN-W4 §1.1):
 /// covers BOTH immediate idle replacement (`install_rebuilt`) and deferred replacement (`promote_pending`).
 /// If this host holds `host.lock` (`g.learning_dir` is `Some`), opens learning on the unexposed `new_eng`
@@ -1724,7 +1798,15 @@ pub(crate) fn load_with_settings_with_payload(dir: &Path, settings: &Settings, p
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     // SAFETY: valid NUL-terminated strings and a live handle; freed on the first failing call.
     unsafe {
-        if core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), layout, packs_dir.as_ptr(), packs, &mut e) != 0 || e.is_null() {
+        // MEM-MODE-SWITCH-1: the engine takes the process-wide mode at `new_packs` (docs/spec/c-abi.md §5.6).
+        let rc = {
+            let _g = ASSET_MODE_LOAD.lock().unwrap_or_else(|p| p.into_inner());
+            if core_ffi::shanjie_set_asset_mode(asset_mode_of(settings)) != 0 {
+                return None;
+            }
+            core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), layout, packs_dir.as_ptr(), packs, &mut e)
+        };
+        if rc != 0 || e.is_null() {
             return None;
         }
         let ok = core_ffi::shanjie_engine_load_lm(e, lm.as_ptr()) == 0

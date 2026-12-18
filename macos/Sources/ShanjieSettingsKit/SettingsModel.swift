@@ -52,6 +52,8 @@ public final class SettingsModel: ObservableObject {
     public var layout: InputMode { snapshot.layout }
     public var prediction: Bool { snapshot.bool(.prediction) }
     public var simplifiedOutput: Bool { snapshot.bool(.simplifiedOutput) }
+    /// 速度優先 (docs/spec/c-abi.md §5.6).
+    public var speedFirst: Bool { snapshot.bool(.speedFirst) }
     public var browserFirstSyllable: Bool { snapshot.bool(.browserFirstSyllable) }
     public var browserFirstSyllableEnabled: Bool { snapshot.browserFirstSyllableEnabled }
     public var abbreviation: Bool { snapshot.bool(.abbreviation) }
@@ -172,6 +174,7 @@ public final class SettingsModel: ObservableObject {
     public func setAbbreviation(_ on: Bool) { set(.bool(.abbreviation, on)) }
     public func setSpacing(_ on: Bool) { set(.bool(.spacing, on)) }
     public func setSimplifiedOutput(_ on: Bool) { set(.bool(.simplifiedOutput, on)) }
+    public func setSpeedFirst(_ on: Bool) { set(.bool(.speedFirst, on)) }
     public func setBrowserFirstSyllable(_ on: Bool) { set(.bool(.browserFirstSyllable, on)) }
     public func setEnglish(_ on: Bool) { set(.bool(.english, on)) }
     public func setEnglishRawPreedit(_ on: Bool) { set(.bool(.englishRawPreedit, on)) }

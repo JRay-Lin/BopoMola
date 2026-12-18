@@ -1419,6 +1419,14 @@ mux::UIElement MainWindow::BuildPage0General() {
         root.Children().Append(MakeCard(cardStack));
     }
 
+    // MEM-MODE-SWITCH-1: registry `AssetMode` (0 memory first, the default; 1 speed first); the host rebuilds its engine on a change.
+    root.Children().Append(MakeBoolToggleCard(
+        L"速度優先",
+        L"開啟後，主詞庫與會意模型在輸入法執行期間留在記憶體裡；關閉時用到才讀取。切換後輸入法會重新載入。",
+        250,  // 220–246 are the half-width punctuation checkboxes on this page.
+        s.asset_mode_speed,
+        "AssetMode"));
+
     return root;
 }
 

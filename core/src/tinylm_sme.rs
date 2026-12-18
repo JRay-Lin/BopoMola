@@ -56,13 +56,11 @@ fn panel_n_pad(n: usize) -> Option<usize> {
 }
 
 /// Byte size of the prepacked `[n_panels, k, 64]` int8 panel, checked for overflow.
-#[allow(dead_code)]
 fn panel_bytes(n: usize, k: usize) -> Option<usize> {
     panel_n_pad(n)?.checked_mul(k)
 }
 
 /// Number of `f32` elements to allocate in `PurgeableSlab` for the prepacked int8 panel (§3.5).
-#[cfg(test)]
 pub(super) fn panel_slab_f32_len(n: usize, k: usize) -> Option<usize> {
     let bytes = panel_bytes(n, k)?;
     debug_assert_eq!(bytes % 4, 0);
@@ -72,7 +70,6 @@ pub(super) fn panel_slab_f32_len(n: usize, k: usize) -> Option<usize> {
 /// Packs row-major int8 weights `q` (`[n, k]`) into the `[n_panels, k, 64]` SME panel stored
 /// inside a `PurgeableSlab`'s `&mut [f32]` using safe `f32::from_bits` (zero `unsafe`, §3.5 / F7).
 /// Padded columns `n..n_pad` are explicitly written as `0` on every restore.
-#[cfg(test)]
 pub(super) fn pack_q8_panel_into_slab(q: &[u8], n: usize, k: usize, dst_f32: &mut [f32]) {
     let n_pad = panel_n_pad(n).expect("pack_q8_panel: n_pad overflow");
     let total_bytes = n_pad.checked_mul(k).expect("pack_q8_panel: byte length overflow");
@@ -121,7 +118,6 @@ pub(super) fn pack_q8_panel_into_slab(q: &[u8], n: usize, k: usize, dst_f32: &mu
 
 /// Named read-only byte view of a pinned `PurgeableSlab` holding a packed int8 SME panel (§3.5, F7).
 /// The returned slice's lifetime is bound strictly to `guard`.
-#[cfg(test)]
 pub(super) fn slab_as_bytes<'a>(guard: &'a super::purgeable::PinGuard<'_>) -> &'a [u8] {
     let words: &'a [f32] = guard;
     let byte_len = words.len().checked_mul(4).expect("slab_as_bytes: byte length overflow");
@@ -316,7 +312,6 @@ extern "C" {
 /// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `panel.len() == n_pad * k`.
 /// - `m == 0` / `n == 0` / `k == 0` return before entering assembly (`smstart` never runs).
 /// - `.as_ptr()` / `.as_mut_ptr()` appear strictly on the single `unsafe` assembly call lines (F7).
-#[allow(dead_code)]
 pub(super) fn gemm_q8_panel(
     a: &[f32],
     panel: &[u8],
@@ -501,7 +496,6 @@ where
 ///
 /// Preconditions (checked in release per F3):
 /// - `a.len() == m * k`, `c.len() == m * n`, `scales.len() == n`, `at + n * k <= raw.len()`.
-#[allow(dead_code)]
 pub(super) fn gemm_q8_direct(
     a: &[f32],
     raw: &[u8],

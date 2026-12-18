@@ -75,6 +75,15 @@ final class DefaultsPredictionStore: PredictionStore {
     }
 }
 
+/// The 速度優先 switch (docs/spec/c-abi.md §5.6): UserDefaults `assetMode`, `"memory"` or `"speed"`; unset is memory first.
+@MainActor
+final class DefaultsAssetModeStore: AssetModeStore {
+    var assetMode: String? {
+        get { UserDefaults.standard.string(forKey: "assetMode") }
+        set { UserDefaults.standard.set(newValue, forKey: "assetMode") }
+    }
+}
+
 @MainActor
 final class DefaultsSimplifiedOutputStore: SimplifiedOutputStore {
     var simplifiedOutput: Bool? {
@@ -475,7 +484,7 @@ func runServer() -> Never {
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
         shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
-        simplifiedOutputStore: DefaultsSimplifiedOutputStore())
+        simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

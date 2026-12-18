@@ -76,6 +76,12 @@ pub const CANDIDATE_SIZE_MAX: u8 = 2;
 // Diagnostics page
 pub const VAL_DIAG_LOG: &str = "DiagLog";
 
+// Loading mode (MEM-MODE-SWITCH-1; docs/spec/c-abi.md §5.6): 0 memory first (`SHANJIE_ASSET_MEMORY_FIRST`), 1 speed first
+// (`SHANJIE_ASSET_SPEED_FIRST`). A missing or out-of-range value loads as 0, on Windows (registry DWORD) and Linux (settings file) alike.
+pub const VAL_ASSET_MODE: &str = "AssetMode";
+/// Highest valid `AssetMode`.
+pub const ASSET_MODE_MAX: u8 = 1;
+
 // Update subkey (reserved for W9; NEVER stores any URL)
 pub const SUBKEY_UPDATE: &str = "Update";
 pub const VAL_UPDATE_AUTO_CHECK: &str = "UpdateAutoCheck";
@@ -218,6 +224,10 @@ pub struct Settings {
 
     // Diagnostics
     pub diag_log: bool,
+
+    // Loading mode
+    /// 0 memory first / 1 speed first (default 0); changing it rebuilds the engine (`docs/spec/c-abi.md` §5.6).
+    pub asset_mode: u8,
 }
 
 impl Default for Settings {
@@ -265,6 +275,7 @@ impl Default for Settings {
             candidate_vertical: true,
             candidate_size: 0,
             diag_log: true,
+            asset_mode: 0,
         }
     }
 }
@@ -435,6 +446,7 @@ impl Settings {
             candidate_vertical: clamp_bool(get(VAL_CANDIDATE_VERTICAL), def.candidate_vertical),
             candidate_size: clamp_enum(get(VAL_CANDIDATE_SIZE), CANDIDATE_SIZE_MAX, def.candidate_size),
             diag_log: clamp_bool(get(VAL_DIAG_LOG), def.diag_log),
+            asset_mode: clamp_enum(get(VAL_ASSET_MODE), ASSET_MODE_MAX, def.asset_mode),
         }
     }
 
@@ -580,6 +592,16 @@ mod tests {
         assert!(s.candidate_vertical);
         assert_eq!(s.candidate_size, 0);
         assert!(s.diag_log);
+        assert_eq!(s.asset_mode, 0);
+    }
+
+    /// MEM-MODE-SWITCH-1: `AssetMode` loads 0 and 1 as written; a missing value or anything above 1 loads as 0 (memory first).
+    #[test]
+    fn asset_mode_loads_0_and_1_and_clamps_the_rest_to_memory_first() {
+        for (v, want) in [(Some(0u32), 0u8), (Some(1), 1), (Some(2), 0), (Some(u32::MAX), 0), (None, 0)] {
+            let s = Settings::from_lookup(|k| if k == VAL_ASSET_MODE { v } else { None }, std::iter::empty());
+            assert_eq!(s.asset_mode, want, "AssetMode {v:?}");
+        }
     }
 
     /// LINUX-C8: key scheme 2 and punctuation layout 2 exist only on Linux (`linux/engine/src/config.rs` sets them itself). A registry value of 2 is out of range here, so Windows

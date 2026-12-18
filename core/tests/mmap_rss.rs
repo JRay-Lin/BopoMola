@@ -252,9 +252,13 @@ fn tinylm_file_backed_and_external_truncation_returns_ffi_code_4() {
     let lm_c = CString::new(lm_path.to_str().unwrap()).unwrap();
     let tl_c = CString::new(copy_tl.to_str().unwrap()).unwrap();
 
+    // This test is about the memory-first read path (docs/spec/c-abi.md §5.6): only core/tests/asset_mode_global.rs changes the
+    // process-wide mode, so it must still be 0 here and on the engine.
+    assert_eq!(shanjie_asset_mode(), 0, "only asset_mode_global.rs may change the process-wide load mode");
     let mut e: *mut ShanjieEngine = ptr::null_mut();
     assert_eq!(unsafe { shanjie_engine_new(lex_c.as_ptr(), 0, &mut e) }, 0);
     assert!(!e.is_null());
+    assert_eq!(unsafe { shanjie_engine_asset_mode(e) }, 0, "the truncation test runs on a memory-first engine");
     assert_eq!(unsafe { shanjie_engine_load_lm(e, lm_c.as_ptr()) }, 0);
     assert_eq!(unsafe { shanjie_engine_load_tinylm(e, tl_c.as_ptr()) }, 0);
 

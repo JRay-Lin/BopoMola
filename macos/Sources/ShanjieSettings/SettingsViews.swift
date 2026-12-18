@@ -170,6 +170,12 @@ struct SettingsPageForm: View {
     private static let tintIconSpacing: CGFloat = 8
     /// The app icons in the 個別設定的 App list: one line of body text; not measured against any reference.
     private static let appIconSize: CGFloat = 16
+    /// The load-mode row (docs/spec/c-abi.md §5.6; the same wording on Windows and Linux). The measured memory and latency of both modes are
+    /// added to the popover per machine once measured; until then it says what the switch does, not that it is faster or smaller.
+    static let speedFirstTitle = "速度優先"
+    static let speedFirstInfo = "開啟後，主詞庫與會意模型在輸入法執行期間留在記憶體裡；關閉時用到才讀取。切換後輸入法會重新載入。"
+    /// The ⓘ popover's text width: about 24 CJK characters of body text a line; not measured against any reference.
+    private static let infoPopoverWidth: CGFloat = 300
     /// The four pair checkboxes, in the order of the bits of `shanjie_engine_set_fuzzy` (docs/spec/decoder.md §6.2).
     private static let fuzzyPairs = ["ㄣ／ㄥ", "ㄓ／ㄗ", "ㄔ／ㄘ", "ㄕ／ㄙ"]
     /// Chosen by eye to arrange the 27 symbol checkboxes in two columns inside `formWidth`; not measured against any reference.
@@ -188,6 +194,8 @@ struct SettingsPageForm: View {
     /// Opens the 匯入自訂方案… sheet (`SettingsWindowController.importShuangpin`).
     /// The 可省略韻母 try field's text; not saved.
     @State private var tryText = ""
+    /// Whether the 速度優先 row's ⓘ popover is open.
+    @State private var assetModeInfo = false
 
     var body: some View {
         Form {
@@ -326,6 +334,21 @@ struct SettingsPageForm: View {
                                     .accessibilityLabel("移除")
                             }
                         }
+                    }
+                }
+                // docs/spec/macos-shell.md §9.2, docs/spec/c-abi.md §5.6: one row; what it does is one level down, in the ⓘ popover.
+                Section {
+                    HStack {
+                        Toggle(Self.speedFirstTitle, isOn: Binding(get: { model.speedFirst }, set: { model.setSpeedFirst($0) }))
+                        Button { assetModeInfo = true } label: { Image(systemName: "info.circle") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("說明")
+                            .popover(isPresented: $assetModeInfo, arrowEdge: .trailing) {
+                                Text(Self.speedFirstInfo)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(width: Self.infoPopoverWidth, alignment: .leading)
+                                    .padding()
+                            }
                     }
                 }
             case .candidates:

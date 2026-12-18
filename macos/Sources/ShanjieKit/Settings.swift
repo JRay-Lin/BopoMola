@@ -63,7 +63,7 @@ public final class SettingsHost {
         var s = SettingsSnapshot()
         s.layout = shell.layout
         let bools: [(BoolSetting, Bool)] = [
-            (.prediction, shell.predictionOn), (.simplifiedOutput, shell.simplifiedOutputOn),
+            (.prediction, shell.predictionOn), (.simplifiedOutput, shell.simplifiedOutputOn), (.speedFirst, shell.speedFirstOn),
             (.browserFirstSyllable, shell.browserFirstSyllableOn), (.abbreviation, shell.abbreviationOn),
             (.english, shell.englishOn), (.englishRawPreedit, shell.englishRawPreeditOn), (.tone3, shell.tone3On),
             (.englishOverwrite, shell.englishOverwriteOn), (.englishKeyOrder, shell.englishKeyOrderOn),
@@ -216,6 +216,7 @@ public final class SettingsHost {
         switch k {
         case .prediction: shell.applyPrediction(on)
         case .simplifiedOutput: shell.setSimplifiedOutput(on)
+        case .speedFirst: shell.setSpeedFirst(on)
         case .browserFirstSyllable: shell.setBrowserFirstSyllable(on)
         case .abbreviation: shell.applyAbbreviation(on)
         case .english: shell.applyEnglish(on)
