@@ -601,7 +601,7 @@ mod tests {
         close(rd.logp(&lex, "b", "甲").unwrap(), -1.0);
         close(rd.logp(&lex, "a", "甲").unwrap(), 0.0);
         let dump = rd.dump_table(&lex);
-        let back = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\n").1.with_table(&lex, &dump).unwrap();
+        let back = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\n").1.with_table(&lex, &dump).unwrap_or_else(|_| panic!("the dump does not load back"));
         close(back.logp(&lex, "b", "甲").unwrap(), -1.0);
         // with multi-character masses that underflow too (甲甲 reads b then a, 甲乙 reads b twice for 甲 once): M(b) = 3·10^-400, M(a) = 1.1·10^-399
         let (lex, rd) = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\nb-a 甲甲 -400\nb-b 甲乙 -400\n");
@@ -610,17 +610,18 @@ mod tests {
         let base = "a 甲 1e308\nb 甲 -1e308\nc 乙 -1e308\nd 丙 -1e308\n";
         let (lex, rd) = mk(base);
         assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), f64::MIN);
-        let back = mk(base).1.with_table(&lex, &rd.dump_table(&lex)).unwrap();
+        let back = mk(base).1.with_table(&lex, &rd.dump_table(&lex)).unwrap_or_else(|_| panic!("the dump does not load back"));
         assert_eq!(back.logp(&lex, "b", "甲").unwrap(), f64::MIN);
         // a multi-character mass that overflows to inf (score 400) puts 甲 into with_mass: every value of the full build stays finite and reloads
         let base = "a 甲 0\nb 甲 -6.8\nb-b 甲甲 400\n";
         let (lex, rd) = mk(base);
         let dump = rd.dump_table(&lex);
-        assert!(dump.lines().all(|l| l.rsplit('\t').next().unwrap().parse::<f64>().unwrap().is_finite()), "{dump}");
-        mk(base).1.with_table(&lex, &dump).unwrap();
+        let bad = dump.lines().filter(|l| !l.rsplit('\t').next().and_then(|t| t.parse::<f64>().ok()).is_some_and(f64::is_finite)).count();
+        assert_eq!(bad, 0, "dump values that are not finite numbers");
+        assert!(mk(base).1.with_table(&lex, &dump).is_ok(), "the dump does not load back");
         // the reading with the overflowing mass (b) is the most attested one: it is not penalised, and not below a
         assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), 0.0);
-        assert!(rd.logp(&lex, "b", "甲").unwrap() >= rd.logp(&lex, "a", "甲").unwrap());
+        assert!(rd.logp(&lex, "b", "甲").unwrap() >= rd.logp(&lex, "a", "甲").unwrap(), "reading order mismatch");
     }
 
     /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
