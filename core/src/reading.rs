@@ -18,6 +18,11 @@ pub const CAP: f64 = 4.0;
 /// A pair at this score (or at the lexicon's `no_count` mode score below `LEX_FLOOR` when the character has a counted reading) is estimated from the
 /// multi-character words instead (`ReadingDecode::new`); the value is not capped there (only the term's `CAP` clips it).
 pub const LEX_FLOOR: f64 = -6.8;
+/// The English-or-Zhuyin comparison reads a floor pair's `floor_mc` value clipped at `-AUTO_FLOOR_CAP` (`term_for_auto`; docs/spec/english-mixed.md
+/// §16.3). The comparison's cell (theta, kappa, kappa_dup, §16.4) was chosen while every floor value was capped at 1.5; the cap went for the decoder's
+/// choices (contract floor-mc uncap), and without a new grid the comparison keeps reading the old scale. Without it `o s 3` and `o s 4` (reversed
+/// ㄋㄟˇ, ㄋㄟˋ, whose most likely word 那 or 哪 reads them at `LEX_FLOOR`) became the English `os` (OS-REV-1).
+pub const AUTO_FLOOR_CAP: f64 = 1.5;
 /// The tone-sandhi readings that cost nothing (the research's `SANDHI`): 一 read ㄧˊ or ㄧˋ and 不 read ㄅㄨˊ are the standard readings before the
 /// right tones (docs/spec/decoder.md §8.1), not rare ones. Whatever the next syllable: the rule that picks the sandhi tone is not checked.
 pub const SANDHI: [(&str, &str); 3] = [("ㄧˊ", "一"), ("ㄧˋ", "一"), ("ㄅㄨˊ", "不")];
@@ -419,7 +424,8 @@ impl ReadingDecode {
     /// log10 P(reading | word) of the single-character word `word` read `syl`, relative to the word's best reading (<= 0): the lexicon's score
     /// minus the word's best score (the research's `lex_logp`), the mc value for an uncounted floor pair (`LEX_FLOOR` or secondary `no_count`),
     /// the mass value for a pair `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 for a `SANDHI` or exempt pair; last, on a
-    /// syllable `with_syllable_norm` recorded a k for, `min(0, t - k)`. `None` when the
+    /// syllable `with_syllable_norm` recorded a k for, `min(0, t - k)`. `floor_cap` clips the mc value of a floor pair where it is read
+    /// (`f64::INFINITY`: not clipped; `term_for_auto` passes `AUTO_FLOOR_CAP`). `None` when the
     /// lexicon has no such pair. The scores are the raw lexicon's (largest over duplicate rows), before capping, demotion and learning.
     fn logp_with(
         &self,
@@ -428,6 +434,7 @@ impl ReadingDecode {
         word: &str,
         syl_score: impl FnOnce(&str, &str) -> Option<f64>,
         best_score: impl FnOnce(&str) -> Option<f64>,
+        floor_cap: f64,
     ) -> Option<f64> {
         if let Some(tb) = &self.table {
             syl_score(syl, word)?;
@@ -449,7 +456,7 @@ impl ReadingDecode {
         };
         if let Some(c) = single {
             if is_floor_pair(s, best, self.no_count) {
-                t = lex.syl_id(syl).and_then(|id| self.floor_mc.get(&(id, c))).copied().unwrap_or(t);
+                t = lex.syl_id(syl).and_then(|id| self.floor_mc.get(&(id, c))).map(|v| v.max(-floor_cap)).unwrap_or(t);
             }
             if !self.mass.is_empty() {
                 t = lex.syl_id(syl).and_then(|id| self.mass.get(&(id, c))).copied().unwrap_or(t);
@@ -465,11 +472,21 @@ impl ReadingDecode {
     }
 
     fn logp_view(&self, lv: &crate::LexStartupView<'_>, syl: &str, word: &str) -> Option<f64> {
-        self.logp_with(lv.lex(), syl, word, |s, w| lv.syllable_score(s, w), |w| lv.best_word_score(w))
+        self.logp_with(lv.lex(), syl, word, |s, w| lv.syllable_score(s, w), |w| lv.best_word_score(w), f64::INFINITY)
     }
 
     pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
-        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w))
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w), f64::INFINITY)
+    }
+
+    /// The term the English-or-Zhuyin comparison reads (docs/spec/english-mixed.md §16.3): `term`, except that a floor pair's `floor_mc` value is
+    /// clipped at `-AUTO_FLOOR_CAP` at the step `logp_with` reads it, before the mass rule, the exemptions and the syllable normalisation (whose k
+    /// stays as built). With a table read from a file (`with_table`, research only) there is no floor information and it equals `term`.
+    pub fn term_for_auto(&self, lex: &Lexicon, syl: &str, word: &str) -> f64 {
+        if word.chars().count() != 1 {
+            return 0.0;
+        }
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w), AUTO_FLOOR_CAP).map_or(0.0, |t| LAMBDA * t.max(-CAP))
     }
 
     /// The term one single-character word adds to a path: `LAMBDA * max(logp, -CAP)`; 0 for a pair the lexicon lacks and for any word of
@@ -591,6 +608,39 @@ mod tests {
         // with no multi-character word at all the pair costs its lexicon difference
         let (lex, rd) = mk("a 長 -1.0\nb 長 -6.8\n");
         close(rd.logp(&lex, "b", "長").unwrap(), (10f64.powf(-6.8)).log10() - (10f64.powf(-1.0)).log10());
+    }
+
+    /// OS-REV-1: the comparison's term clips a floor pair's mc value at -AUTO_FLOOR_CAP where it is read, before the syllable normalisation.
+    #[test]
+    fn the_comparison_reads_floor_values_clipped_before_the_norm() {
+        assert_eq!(AUTO_FLOOR_CAP, 1.5);
+        // (a) no k on the syllable: c 長 is a floor pair no multi-character word reads, about -5.79 against the best; term clips at -CAP,
+        // the comparison at -AUTO_FLOOR_CAP
+        let base = "a 長 -1.0\nb 長 -6.8\nc 長 -6.8\nb-a 長長 -3.0\nb-a 長長 -2.0\nd 短 -6.8\nd-a 短短 -2.0\n_x _y 0\n# c\n";
+        let (lex, rd) = mk(base);
+        close(rd.term(&lex, "c", "長"), -LAMBDA * CAP);
+        close(rd.term_for_auto(&lex, "c", "長"), -LAMBDA * AUTO_FLOOR_CAP);
+        // b 長 is a floor pair above the clip: both read the same value
+        close(rd.term_for_auto(&lex, "b", "長"), rd.term(&lex, "b", "長"));
+        // (b) a floor pair on a syllable with k < 0: under b, 乙 is counted at -2 against its best and 長 is a floor pair whose mc is about -5.8,
+        // so k(b) = -2; term = LAMBDA * max(min(0, mc - k), -CAP), the comparison min(0, max(mc, -1.5) - k) = 0 (clipping the final value would give -3.0)
+        let base = "a 長 -1.0\nb 長 -6.8\nb-a 長乙 -9.0\na 乙 -1.0\nb 乙 -3.0\nc 丙 -7.9\nd 丁 -7.9\ne 戊 -7.9\n";
+        let (lex, rd) = mk(base);
+        let mc = (10f64.powf(-6.8) + 10f64.powf(-9.0)).log10() - (-1.0);
+        let k: f64 = -2.0;
+        close(rd.logp(&lex, "b", "乙").unwrap(), (-2.0 - k).min(0.0));
+        close(rd.term(&lex, "b", "長"), LAMBDA * (mc - k).min(0.0).max(-CAP));
+        close(rd.term_for_auto(&lex, "b", "長"), LAMBDA * (mc.max(-AUTO_FLOOR_CAP) - k).min(0.0));
+        close(rd.term_for_auto(&lex, "b", "長"), 0.0);
+        // (c) everything that is not a floor pair reads the same: a rare counted reading, a sandhi reading, an exempt pair, a multi-character word
+        let (lex, rd) = mk(LEX);
+        for (syl, w) in [("b", "甲"), ("c", "甲"), ("a", "甲"), ("a", "甲甲"), ("z", "甲")] {
+            assert_eq!(rd.term_for_auto(&lex, syl, w), rd.term(&lex, syl, w), "{syl} {w}");
+        }
+        let (lex, rd) = mk("ㄧ 一 -1.0\nㄧˊ 一 -6.8\nㄧˋ 一 -6.8\nㄧ-a 一丙 -2.0\na 丙 -1.0\n");
+        assert_eq!(rd.term_for_auto(&lex, "ㄧˊ", "一"), rd.term(&lex, "ㄧˊ", "一"));
+        let (lex, rd) = built(LEX, None, "b\t甲\n");
+        assert_eq!(rd.term_for_auto(&lex, "b", "甲"), 0.0);
     }
 
     /// Scores so low that every 10^s underflows to 0 still give a finite floor value (the masses are summed shifted by their largest score), and the

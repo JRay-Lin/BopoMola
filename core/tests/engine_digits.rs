@@ -1355,7 +1355,7 @@ fn the_cursor_in_the_middle() {
 /// docs/spec/english-mixed.md §16: a reversed order is a decision point, and with an English table in the data folder the comparison may read one as the
 /// English word its keys spell (`l s` Space as `ls`): that is the comparison's choice (`Revert::Auto`), counted and printed here, not a trigger of the
 /// guard's. Without a table there is no comparison and the count must be 0.
-const AUTO_REVERSED_MAX: usize = 56;
+const AUTO_REVERSED_MAX: usize = 54;
 
 #[test]
 fn every_reversed_key_order_is_never_an_english_run_with_the_digit_layer_on() {
@@ -1403,14 +1403,28 @@ fn every_reversed_key_order_is_never_an_english_run_with_the_digit_layer_on() {
     println!("typed {typed} reversed orders; {} English, {digits} not the syllable (digits), {auto} English by the comparison", english.len());
     assert!(auto == 0 || root().join("data/lexicon/english.tsv").exists(), "{auto} comparisons without a table");
     // Pinned: 55 measured with english.tsv sha256 86ca1ac5... and again with the 200,000-word table 380500fa... (still 55) at the cell the grid chose (theta 1, kappa 2, kappa_dup 3), on main
-    // with the per-syllable reading normalisation (+rn); the first cell (theta 3, kappa 1, kappa_dup 0) gave 26 there. Re-pinned at 56 when the
-    // reading term's floor_mc deduction lost its cap: 54 before on the same tree, the two new ones are `o s 3` and `o s 4` (the reversed
-    // `ㄋㄟˇ` and `ㄋㄟˋ`) read as `os`. More means the
-    // table or the constants now read more reversed orders as English: look at the new ones, then re-pin.
+    // with the per-syllable reading normalisation (+rn); the first cell (theta 3, kappa 1, kappa_dup 0) gave 26 there. The reading term's floor_mc
+    // deduction losing its cap made it 56 (`o s 3` and `o s 4`, the reversed `ㄋㄟˇ` and `ㄋㄟˋ`, read as `os`); the comparison reading floor values
+    // clipped at AUTO_FLOOR_CAP (OS-REV-1) brought it back to 54, the same 54 orders. More means the table or the constants now read more
+    // reversed orders as English: look at the new ones, then re-pin.
     assert!(auto <= AUTO_REVERSED_MAX, "{auto} reversed orders read as English by the comparison, pinned at most {AUTO_REVERSED_MAX}");
     assert!(typed > 3000, "only {typed} reversed orders");
     assert!(english.is_empty(), "{} English, first {:?}", english.len(), &english[..english.len().min(8)]);
     assert!(digits <= 410, "{digits} reversed orders stay numbers: the constants lost ground");
+}
+
+/// OS-REV-1 (docs/spec/english-mixed.md §16.3): the reversed ㄋㄟˇ and ㄋㄟˋ stay Zhuyin with the shipped table (the comparison reads the floor
+/// value of 那／哪 clipped at AUTO_FLOOR_CAP), while `l s` Space is still the English `ls` and the keys in order are untouched.
+#[test]
+fn the_reversed_nei_stays_zhuyin() {
+    let mut e = app();
+    for (script, want) in [("o s 3", "餒｜ㄋㄟˇ"), ("o s 4", "內｜ㄋㄟˋ"), ("s o 3", "餒｜ㄋㄟˇ"), ("s o 4", "內｜ㄋㄟˋ")] {
+        let last = shots(&mut e, "", script).pop().unwrap();
+        assert_eq!(last, want, "{script}");
+        assert!(e.english_reverted().is_none(), "{script}: {:?}", e.english_reverted());
+    }
+    let last = shots(&mut e, "", "l s _").pop().unwrap();
+    assert_eq!(e.english_reverted(), Some(Revert::Auto), "l s: {last}");
 }
 
 /// The tool hook `set_reorder_penalty`: not called, or called with the constants, every key is the same.
