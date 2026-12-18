@@ -7,10 +7,11 @@
 ## 1. 範圍與總則
 
 - 輸入法程序（`善解輸入法.app/Contents/MacOS/shanjie`）會碰到的使用者資料只有：組字與候選、游標前的文字、前景 App 的 bundle ID、學習檔、偏好設定。
-- 目前的程式裡沒有任何雲端功能、帳號、遙測，也不讀剪貼簿、不發 Apple events、不建 XPC 連線、不啟動子程序、不用鑰匙圈。核心（Rust）沒有網路程式碼。
+- 目前的程式裡沒有任何雲端功能、帳號、遙測，也不讀剪貼簿、不發 Apple events、不建 XPC 連線、不用鑰匙圈。核心（Rust）沒有網路程式碼。
+- 輸入法只啟動一個子程序：使用者開「善解設定…」時的設定程式 `善解設定.app`（`docs/spec/macos-shell.md` §9）。它繼承輸入法的沙盒（§2），只經兩條 pipe 和輸入法交換資料，不寫檔、不寫日誌、不碰剪貼簿。它收到的使用者資料是設定的快照：偏好設定的值、各 App 設定裡的 bundle ID、模型清單，以及診斷紀錄的全文，後者只在診斷預覽開著時傳送（§11）。視窗關上，設定程式就結束，這些資料也跟著它的記憶體消失。
 - 唯一的對外連線是更新探測（§8）。
 - 殼不需要任何權限，會讀兩個系統層級的數值：距離上一次滑鼠按下的時間（判斷 Shift 是不是單按，`Shell.mouseAgo`），以及修飾鍵事件的累計數（診斷紀錄 §11，只在記憶體裡和輸入法收到的數量比成「全部、部分、沒有」三個值）。兩者都不含按了哪個鍵、打了什麼字。
-- 診斷紀錄（§11）只在輸入法程序的記憶體裡；只有使用者按「複製診斷紀錄…」、看過全文、按「複製」時才寫進剪貼簿。
+- 診斷紀錄（§11）存在輸入法程序的記憶體裡；預覽開著時，全文另有一份在設定程式的記憶體裡供顯示。只有使用者按「複製診斷紀錄…」、看過全文、按「複製」時，輸入法才把它寫進剪貼簿。
 - 組字、候選、前文、送出的文字、路徑、bundle ID 不進任何日誌、錯誤訊息、當機報告（§3、§4）。診斷紀錄（§11）不是日誌：它在記憶體裡記 bundle ID，只經使用者的複製離開程序。
 - 寫到磁碟的使用者內容只有學習檔（§6）、使用者匯入的雙拼方案檔（§6.1）與偏好設定（§7）；都只在使用者本機，不上傳。
 - 輸入法在 App 沙盒裡執行，entitlements 只有四個鍵（§2）。對外不說「輸入內容無法外流」，因為沙盒擋不住把輸入內容送出去；對外的說法是：輸入法在 App 沙盒裡執行；更新由另一個不在沙盒裡、只會更新已安裝那一份善解的小程式完成。
@@ -22,6 +23,7 @@
   - `com.apple.security.network.client = true`（只為了更新探測）；
   - `com.apple.security.files.user-selected.read-only = true`（只讀：「匯入自訂方案…」開啟面板選到的那一個檔；不給寫入、不存 security-scoped bookmark，授權在程序結束時失效）；
   - `com.apple.security.temporary-exception.mach-register.global-name = [<bundle ID>_Connection]`，必須逐字等於 Info.plist 的 `InputMethodConnectionName`，由 `BUNDLE_ID` 產生，不寫死。
+- 設定程式 `善解設定.app` 的 entitlements 恰好兩個鍵，同樣逐鍵比對：`com.apple.security.app-sandbox = true` 與 `com.apple.security.inherit = true`。它因此繼承輸入法程序的沙盒與上面四項權限，自己不另外加任何權限。
 - Sparkle 的程式碼位置與 `善解更新.app` 沒有 entitlements；安裝程式（`com.nyanako.shanjie.installer`）沒有 entitlements。
 - 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`、雙拼方案資料夾 `~/Library/Application Support/shanjie-schemes`（兩者在沙盒版實際都在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外只讀使用者在開啟面板選的那一個檔（§6.1），從不寫。沒有其他快取、暫存檔或日誌檔。
 - 讀取：模型、詞庫與詞包都來自 bundle 的 `Resources`；全部隨附二進位資產（主詞庫預編譯檔 `lexicon-core.sjlx`、會意模型 `tinylm.sjtl`、通語 `bigram.sjlm`、索引 `bigram.sjli`、常談 `colloquial.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、三元表 `trigram*.sjt3` 與預測索引主詞庫部分 `predidx-core.sjpi`）在記憶體優先（預設）時皆僅於載入期建立暫時唯讀映射（`TempMapped`，位於內層作用域、保證早於 `File` 釋放）完成驗證，驗證後立即解除映射（0 個持久 `mmap` VMA）並保留同一已開 `File` handle 改由 `BlockFile` 讀取——其中 `tinylm.sjtl` 以直接定位 I/O 繞過 `BlockCache` 串流進可回收匿名 `WeightScratchSlot`（模式 A 已退役 Apple 33 塊逐矩陣 Mach 可清除記憶體 slab，`docs/spec/semantic-rerank.md` §2.4），其餘資產經行程內共用 4 KiB 固定容量 `BlockCache` 隨需讀取；速度優先時 `lexicon-core.sjlx` 與 `tinylm.sjtl` 改為持久唯讀映射（`docs/spec/c-abi.md` §5.6）；系統標點表來自 `/System/Library/PrivateFrameworks/CoreChineseEngine.framework`，不寫任何檔。
@@ -31,7 +33,7 @@
 ## 3. 日誌
 
 - **白名單**：輸入法的 Swift 程式只能用 `os.Logger`，訊息只能是靜態字串與 C ABI 回傳碼。不得內插任何其他值（keyCode、字元、游標位置、數量、路徑、bundle ID、組字、候選、送出內容都不行）；不得用 `.public`，也不得用 hash 遮罩；不得用 `print`、`NSLog`、`debugPrint`、`dump`。
-- 日誌的 `Logger` 只有幾個：外殼 `Log.shell`（category `shell`）、更新（`Updater.swift`，category `update`）、安裝程式、`善解更新`。
+- 日誌的 `Logger` 只有幾個：外殼 `Log.shell`（category `shell`）、設定程式的啟動器（`SettingsLauncher.swift`，category `settings`，只有 `docs/spec/macos-shell.md` §6.1 列的兩行固定訊息）、更新（`Updater.swift`，category `update`）、安裝程式、`善解更新`。設定程式本身不寫日誌。
 - 例外兩處：
   - `善解更新` 的 `exitQuietly` 以 `.public` 記一個 `StaticString`（編譯期字面值，不可能帶使用者內容）；
   - Sparkle 自己的日誌（`SULog`）用 `%{public}` 並寫到磁碟，內容是路徑、網址與錯誤，沒有輸入內容；這不是善解的程式碼，無法改。
@@ -134,7 +136,7 @@
 
 規格在 `docs/spec/macos-shell.md` §13。隱私上的規則：
 - 欄位只有列舉、布林與清理過的 bundle ID（1–255 個 `[A-Za-z0-9._-]`，其他記 `?`）；不記打的字、組字、候選、前文、按鍵字元或鍵碼、修飾鍵事件的次數。
-- 只在記憶體：Shift 最多 200 筆、其他最多 800 筆；不寫檔、不用 `Logger`／`print`／檔案 I/O；程序結束就沒了。
+- 只在記憶體：Shift 最多 200 筆、其他最多 800 筆；不寫檔、不用 `Logger`／`print`／檔案 I/O；程序結束就沒了。預覽開著時，全文經 pipe 送進設定程式顯示，預覽關上或連線結束就丟棄；寫剪貼簿的只有輸入法（`docs/spec/macos-shell.md` §13.3）。
 - 安全輸入期間不記 Shift（逐次的 Shift 會透露密碼裡有幾個要按 Shift 的字、用哪一側）；切換中英、換 App 這類狀態照記，所以安全輸入時的單按 Shift 仍留下一筆 `toggle`。不在安全輸入時，有 Shift 按著時打過鍵（大寫），到兩個 Shift 都放開、或下一次乾淨的按放為止只記真的切換；乾淨的按放之後的紀錄和更早打的鍵無關（`ShiftTapTests` 窮舉長度 7 以內的按鍵序列；理由是乾淨的按放之後狀態整個歸零）。
 - `flags` 事件（每個 App 的每段啟用期間，修飾鍵事件有沒有都送到輸入法）只記 `all`、`some`、`none` 三個值：不記次數、不記是哪個修飾鍵。每一段的兩個起點（系統的累計數與輸入法收到的數量當下的值）只以整數存在記憶體裡，區間結束、開關關掉或改變時捨棄；輸入法收到的累計數本身留在記憶體裡到程序結束。這些數字都不進日誌與匯出，也不參與三值以外的計算。「單按 Shift 切換中英」關著時不記。輸入法在那段期間的任何一個觀察點（任何 session 的每一次按鍵與修飾鍵事件、啟用、停用）看到安全輸入，那一段就不記。殘留的風險：安全輸入期間輸入法如果完全收不到事件，也沒有任何啟用或停用，就察覺不到那段安全輸入，那一段的修飾鍵活動仍會被比成三值之一（一段期間一個值，不含次數）。
 - 時間是匯出前幾秒，加上第一行的匯出時刻就能換算成時刻；紀錄留到輸入法結束，可能涵蓋好幾天，說明文字照寫。
