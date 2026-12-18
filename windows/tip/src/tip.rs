@@ -755,10 +755,11 @@ pub(crate) fn decide_test_key_down(
     // Caps on with no live connection: the last-seen scheme is missing (a thread that never connected) or may be stale (changed while
     // the pipe was idle-closed). Decide as scheme 1 and connect first; `eat_after_ready` then settles the key under the live scheme,
     // so a cold thread composes with Caps on instead of passing every key through until a Caps-off key connects it.
-    let cold_caps = mods.caps && live_cfg.is_none() && !has_comp && !window && !has_pending_key;
+    let idle = !has_comp && !window && !has_pending_key;
+    let cold_caps = mods.caps && live_cfg.is_none() && idle;
     let route_scheme = if cold_caps { Some(1) } else { scheme };
     let mods = match keys::caps_route(mods, vk, route_scheme, ascii_mode, has_comp, window, has_pending_key) {
-        keys::CapsRoute::FullWidth(_) => return if cold_caps { TestKeyDecision::NeedReadyCheck } else { TestKeyDecision::Eat },
+        keys::CapsRoute::FullWidth(_) => return if idle { TestKeyDecision::NeedReadyCheck } else { TestKeyDecision::Eat },
         keys::CapsRoute::Keys(m) => m,
     };
     let composing = has_comp || window || has_pending_key;
@@ -3873,6 +3874,10 @@ impl TextService_Impl {
             keys::CapsRoute::Keys(m) => m,
             keys::CapsRoute::FullWidth(_) => raw_mods,
         };
+        let route_mods = |s: Option<u8>| match keys::caps_route(raw_mods, vk, s, ascii_mode, has_comp, self.sel_open.get(), has_pending) {
+            keys::CapsRoute::Keys(m) => m,
+            keys::CapsRoute::FullWidth(_) => raw_mods,
+        };
         match decide_test_key_down(
             vk,
             raw_mods,
@@ -3894,8 +3899,9 @@ impl TextService_Impl {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
-                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
+                    let fail_mods = route_mods(last_key_scheme());
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, fail_mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, fail_mods, ascii_mode);
                     return Ok(false);
                 }
                 // Cold-start / post-60s-idle reconnect: Welcome just populated `LAST_CONFIG`;
@@ -3911,8 +3917,9 @@ impl TextService_Impl {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 } else {
-                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
+                    let live_mods = route_mods(client::config().map(|c| c.key_scheme));
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, live_mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, live_mods, ascii_mode);
                 }
                 Ok(eat)
             }
@@ -6414,10 +6421,11 @@ mod tests {
             assert!(d(vk, plain, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "idle Caps off vk {vk:#x}");
             assert!(d(vk, caps, true, false, false, None, Some(1)) == TestKeyDecision::Eat, "composing vk {vk:#x}");
         }
-        // Full-width set, empty composition, live connection: eaten at once.
+        // Full-width set, empty composition, live connection: goes through NeedReadyCheck like other idle keys so a restarted host
+        // with a different key_scheme is caught before eating.
         let fw = [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x20, Mods { shift: true, ..caps })];
         for (vk, m) in fw {
-            assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::Eat, "full-width vk {vk:#x}");
+            assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "full-width vk {vk:#x}");
         }
         // No live connection (a thread that never connected, or the pipe idle-closed with a possibly stale scheme): a Caps-on key that
         // scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
