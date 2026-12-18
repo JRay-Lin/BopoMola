@@ -44,7 +44,11 @@ public final class SettingsPipe {
     private var pendingSnapshot: Data?
     private var queued: [Data] = []
     private var partial: Data?
-    private var stalledSince: Date?
+    /// Monotonic (`systemUptime`): a wall-clock change must not stretch or shorten the stall limit.
+    private var stalledSince: TimeInterval?
+    /// Reads `drainAndClose` makes at most: more than the 64 KiB a pipe holds.
+    static let drainReads = 8
+    private var draining = false
     public private(set) var handshakeDone = false
     /// False after a mismatched `hello`: the child shows 請重新開啟輸入法 and ends by itself (§1.2), so no SIGTERM cuts that line off.
     public var terminateOnClose = true
@@ -95,7 +99,7 @@ public final class SettingsPipe {
 
     /// Queues one event; returns at once. Before the handshake only `hello` goes out (§1.2: no snapshot before both sides checked).
     public func send(_ e: SettingsEvent) {
-        guard isOpen else { return }
+        guard isOpen, !draining else { return }  // the child has ended: it reads nothing more
         if !handshakeDone, case .hello = e {} else if !handshakeDone { return }
         var line = e.encoded()
         line.append(0x0A)
@@ -139,6 +143,18 @@ public final class SettingsPipe {
         onClosed = nil
     }
 
+    /// The child ended and was reaped (set `reaped` first): what it wrote before ending is still in the pipe, and its exit event
+    /// can come before the read event. Reads it (bounded), applies it through `onCommands`, then closes. Nothing is sent back.
+    public func drainAndClose() {
+        draining = true
+        var reads = 0
+        while isOpen, reads < Self.drainReads {
+            readAvailable()
+            reads += 1
+        }
+        close()
+    }
+
     // MARK: writing
 
     private func flush() {
@@ -164,7 +180,7 @@ public final class SettingsPipe {
             }
             if n < 0, errno == EINTR { continue }
             if n < 0, errno == EAGAIN {
-                if stalledSince == nil { stalledSince = Date() }
+                if stalledSince == nil { stalledSince = ProcessInfo.processInfo.systemUptime }
                 armWriteSource()
                 startStallTimer()
                 return
@@ -199,7 +215,7 @@ public final class SettingsPipe {
         t.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let since = self.stalledSince else { return }
-                if Date().timeIntervalSince(since) >= self.stallLimit { self.close() }
+                if ProcessInfo.processInfo.systemUptime - since >= self.stallLimit { self.close() }
             }
         }
         stallTimer = t

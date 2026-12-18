@@ -310,6 +310,7 @@ public final class SettingsHost {
     /// The connection is gone (window closed, program ended or abandoned): drop what belonged to it.
     public func disconnected() {
         preview = nil
+        importError = nil  // the next window starts without the last one's import error (the scheme itself stays)
         if importBusy { cancelShuangpinImport() }
     }
 }

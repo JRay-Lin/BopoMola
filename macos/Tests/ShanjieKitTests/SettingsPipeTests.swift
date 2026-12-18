@@ -53,6 +53,18 @@ final class SettingsPipeTests: XCTestCase {
         for i in 0..<6 { p.send(.diagPreview(id: i, text: text)) }
     }
 
+    /// The child's exit event can come before the read event: what it wrote before ending is still applied, then the pipe closes.
+    func testDrainAndCloseAppliesWhatTheChildWroteBeforeEnding() throws {
+        let e = try make(stall: 2)
+        var got: [SettingsCommand] = []
+        e.pipe.onCommands = { got += $0 }
+        write(e, .checkNow)
+        write(e, .refreshExternal)
+        e.pipe.drainAndClose()  // synchronous: no run-loop turn, so the read source has not fired
+        XCTAssertEqual(got.count, 2)
+        XCTAssertFalse(e.pipe.isOpen)
+    }
+
     func testAReaderThatTakesNothingIsGivenUpAfterTheLimit() throws {
         let e = try make(stall: 0.3)
         let closed = expectation(description: "closed")
@@ -142,7 +154,9 @@ final class SettingsPipeTests: XCTestCase {
         defer { posix_spawnattr_destroy(&attr) }
         let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("30"), nil]
         defer { argv.forEach { free($0) } }
-        XCTAssertEqual(posix_spawn(&pid, "/bin/sleep", nil, &attr, argv, [nil]), 0)
+        let rc = posix_spawn(&pid, "/bin/sleep", nil, &attr, argv, [nil])
+        XCTAssertEqual(rc, 0)
+        guard rc == 0, pid > 0 else { return }  // never signal a pid this test did not start (0 would be the process group)
         var reaped = false
         defer { if !reaped { kill(pid, SIGKILL); var st: Int32 = 0; waitpid(pid, &st, 0) } }
         let p = SettingsPipe(pid: pid, toChild: a[1], fromChild: b[0], stallLimit: 0.3)

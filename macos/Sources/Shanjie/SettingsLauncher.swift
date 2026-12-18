@@ -41,9 +41,10 @@ final class SettingsLauncher {
     private var exitSource: DispatchSourceProcess?
     private var pendingPage: SettingsPage?
     private var importPanel: NSOpenPanel?
-    private var lastLayout = Date.distantPast
+    /// Throttle times are `systemUptime` (monotonic): setting the clock back must not stall commands or the layout change.
+    private var lastLayout = -TimeInterval.infinity
     private var pendingLayout: InputMode?
-    private var last: [String: Date] = [:]
+    private var last: [String: TimeInterval] = [:]
     /// `close(then:)` continuations, run once the child is reaped or the grace ran out, whichever comes first.
     private var afterClose: [@MainActor () -> Void] = []
     /// The app that was in front when the import panel activated this process; activated again when the panel goes.
@@ -78,12 +79,15 @@ final class SettingsLauncher {
         guard child != 0 else { return then() }
         afterClose.append(then)
         closeImportPanel()
-        pipe?.send(.close)
+        // Before the handshake the window is not up yet and `close` would be dropped (only `hello` goes out), so a late `hello`
+        // would still bring it up: end the child instead.
+        if pipe?.handshakeDone == false { pipe?.close() } else { pipe?.send(.close) }
         let pid = child
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeGrace) { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.child == pid { self.pipe?.close() }  // SIGTERM; `disconnected` arms the SIGKILL
+                // Reaped already: the reap ran the continuations, and any now queued belong to a newer child.
+                guard let self, self.child == pid else { return }
+                self.pipe?.close()  // SIGTERM; `disconnected` arms the SIGKILL
                 self.runAfterClose()
             }
         }
@@ -192,7 +196,7 @@ final class SettingsLauncher {
             Self.log.error("the settings program ended abnormally")
         }
         pipe?.reaped = true
-        pipe?.close()
+        pipe?.drainAndClose()  // a change made just before the window closed is still in the pipe
         pipe = nil
         runAfterClose()
     }
@@ -201,7 +205,7 @@ final class SettingsLauncher {
         if pipe?.rejected == true { Self.log.error("the settings program sent a value that does not decode") }
         closeImportPanel()
         host.disconnected()
-        lastLayout = .distantPast
+        lastLayout = -.infinity
         pendingLayout = nil
         last = [:]
         // The pipe sent SIGTERM (or, after a mismatched hello, left the child its line): a child still here after the grace is
@@ -260,17 +264,17 @@ final class SettingsLauncher {
         case .set: key = "shuangpinScheme"
         default: key = "\(c)"
         }
-        let now = Date()
-        if let t = last[key], now.timeIntervalSince(t) < interval { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let t = last[key], now - t < interval { return true }
         last[key] = now
         return false
     }
 
     private func applyLayout(_ m: InputMode) {
-        let wait = Self.layoutInterval - Date().timeIntervalSince(lastLayout)
+        let wait = Self.layoutInterval - (ProcessInfo.processInfo.systemUptime - lastLayout)
         if wait <= 0 {
             pendingLayout = nil  // an older choice still waiting on the timer must not land after this one
-            lastLayout = Date()
+            lastLayout = ProcessInfo.processInfo.systemUptime
             host.apply(.set(.layout(m)))
             return
         }
@@ -281,7 +285,7 @@ final class SettingsLauncher {
             MainActor.assumeIsolated {
                 guard let self, let m = self.pendingLayout, self.pipe?.isOpen == true else { return }
                 self.pendingLayout = nil
-                self.lastLayout = Date()
+                self.lastLayout = ProcessInfo.processInfo.systemUptime
                 self.host.apply(.set(.layout(m)))
             }
         }
@@ -304,6 +308,8 @@ final class SettingsLauncher {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         importPanel = panel
         host.setImportPanelOpen(true)
+        // That snapshot may have met the child gone (EPIPE): the cleanup then already took the panel; open nothing.
+        guard importPanel === panel, pipe?.isOpen == true else { return }
         if let front = NSWorkspace.shared.frontmostApplication, front != NSRunningApplication.current { previous = front }
         NSApp.activate()
         panel.begin { [weak self] response in
@@ -312,7 +318,8 @@ final class SettingsLauncher {
                 self.importPanel = nil
                 self.host.setImportPanelOpen(false)
                 self.restorePrevious()
-                guard response == .OK, let url = panel.url else { return }
+                // Nothing of a closed connection is applied, and the snapshot above may have closed it.
+                guard response == .OK, let url = panel.url, self.pipe?.isOpen == true else { return }
                 self.host.importShuangpinCustom(from: url)
             }
         }
