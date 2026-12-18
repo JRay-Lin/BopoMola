@@ -4,7 +4,8 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# docs/spec/windows-tip.md §3.1: the TSF text service DLL. Empty on non-Windows targets (lib.rs is #![cfg(windows)]).
+# docs/spec/windows-tip.md §3.1: the TSF text service DLL. Off Windows only its portable modules build (lib.rs gates the rest with
+# cfg(windows)); timing.rs is one of them, and on Linux it reads CLOCK_MONOTONIC through libc (docs/spec/linux.md §2.2).
 # Since docs/spec/windows-tip.md §5 it is a thin client of shanjie-host.exe: it links no core and loads no model. It draws the candidate window
 # itself with Direct2D and DirectWrite (`cand.rs`): d2d1.dll and dwrite.dll are plain static imports, never delay-loaded.
 [lib]
@@ -18,6 +19,9 @@ release-ids = ["shanjie-win-proto/release-ids"]
 
 [dependencies]
 shanjie-win-proto = { path = "../proto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"

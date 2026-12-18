@@ -9,6 +9,11 @@ use crate::lm::{CapMask, CappedCore, CappedLexicon, Lm};
 use crate::{Lexicon, OverlayLayer, VariantOrder};
 use std::sync::Arc;
 
+/// `super::open` in memory-first mode, the mode every test here is about unless it names the other (docs/spec/c-abi.md §5.6).
+fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
+    super::open(path, data_dir, names, neutral_delta, verify_hashes, crate::engine::AssetMode::MemoryFirst)
+}
+
 const BASE: &str = "ㄅㄚ 八 -3\nㄅㄚ 巴 -3.5\nㄅㄚ 吧 -4\nㄇㄚ 媽 -3\nㄇㄚ 馬 -3.2\nㄅㄚ-ㄇㄚ 巴媽 -5\nㄅㄚ-ㄅㄚ 爸爸 -4\nㄆㄚ 怕 -3.3\nㄉㄚ 大 -2.9\nㄉㄚ 打 -3.1\nㄇㄚ˙ 嗎 -3\n";
 const OVERLAY: &str = "ㄅㄚ\t叭\t-4.5\tmanual\nㄇㄚ\t八\t-6\twikt\nㄋㄧˇ-ㄏㄠˇ\t你好\t-4\tmanual\nㄋㄧˇ\t你\t-3\t0\nㄏㄠˇ\t好\t-3\t0\nㄗㄚ˙\t咋\t-5\tcolloq\nㄇㄚ\t嘛\t-5\tcolloq\nㄇㄚ\t麼\t-5.5\tcolloq\n";
 /// Two rows, the second's reading before the first's: the rows stay in the table's order.
@@ -50,7 +55,7 @@ fn decode_case(f: impl FnOnce(&mut CoreParts)) -> Result<(), LexbinError> {
     let l = small();
     let mut p = l.core.to_parts();
     f(&mut p);
-    decode(CoreBytes::Owned(encode(p, &l.core.meta).into_boxed_slice())).map(|_| ())
+    decode(CoreBytes::Owned(encode(p, &l.core.meta).into_boxed_slice().into())).map(|_| ())
 }
 
 fn seg(b: &[u8], i: usize) -> (usize, usize) {
@@ -95,7 +100,7 @@ fn an_image_round_trips_and_the_text_core_passes_the_same_checks() {
     let b = image_of(&l);
     assert_eq!(encode_unhashed(l.core.to_parts(), &l.core.meta), &*l.core.image(), "the text core's own image is the encoding of its tables");
     assert!(l.core.image()[HASH_AT..HASH_AT + 32].iter().all(|&c| c == 0) && b[HEADER_LEN..] == l.core.image()[HEADER_LEN..], "the in-memory image differs from the file's only in the hash");
-    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice())).unwrap();
+    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())).unwrap();
     assert_eq!(encode(core.to_parts(), &core.meta), b, "serialize(parse(f)) == f");
     let m = Lexicon::over(Arc::new(core));
     for r in 0..l.reading_count() {
@@ -244,7 +249,7 @@ fn keys_are_ordered_by_number_not_by_bytes() {
     let base: String = (0..300).map(|i| format!("s{i} 字 -{}\n", 1 + i % 7)).collect();
     let l = Lexicon::parse(&base).unwrap();
     let b = image_of(&l);
-    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice())).unwrap();
+    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())).unwrap();
     let m = Lexicon::over(Arc::new(core));
     for i in 0..300 {
         assert_eq!(m.entries(&[format!("s{i}")]).len(), 1, "s{i} found");
@@ -440,7 +445,7 @@ fn random_byte_mutations_are_refused_or_safe() {
             b[i] ^= 1 << rng.below(8);
         }
         rehash(&mut b);
-        if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice())) {
+        if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())) {
             accepted += 1;
             changed += (b != base) as usize;
             assert_eq!(encode(core.to_parts(), &core.meta), b, "an accepted image round trips");
@@ -474,7 +479,7 @@ fn structured_mutations_are_refused_or_safe() {
         }
         put32(&mut b, at, v);
         rehash(&mut b);
-        if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice())) {
+        if let Ok(core) = parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())) {
             accepted += 1;
             changed += (b != base) as usize;
             assert_eq!(encode(core.to_parts(), &core.meta), b, "an accepted image round trips");
@@ -628,7 +633,14 @@ fn the_shipped_core_mapped_equals_the_core_built_from_the_text() {
     assert_eq!(from_text.sections(), from_file.sections(), "the digit sections' bytes");
     assert_eq!((mapped.meta.src_present, mapped.meta.sources[5].0), (1, std::fs::metadata(dir.join(DIGITS_FILE)).unwrap().len()));
     println!("lexbin: the digit table is {} bytes in the file", from_file.sections().iter().map(|s| s.len()).sum::<usize>());
-    drop((from_file, mapped));
+    // Speed first (docs/spec/c-abi.md §5.6): the same checks on the mapping it then keeps; the same image, tables and digit table.
+    let kept = Arc::new(super::open(&bin, &dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::SpeedFirst).unwrap());
+    assert!(kept.is_mapped() && !kept.is_block_cached(), "speed first keeps the file mapped, not block-cached");
+    assert!(mapped.is_block_cached(), "memory first reads through BlockFile");
+    assert_eq!(encode(kept.to_parts(), &kept.meta), image, "speed first: serialize(parse(f)) == f");
+    assert_eq!(&*kept.image(), &*mapped.image(), "the two modes read the same image");
+    crate::digits::DigitTable::of_core(kept.clone()).unwrap().same_as(&from_file).unwrap();
+    drop((from_file, mapped, kept));
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -669,7 +681,7 @@ fn digit_case(f: impl FnOnce(&mut [Vec<u8>; 8])) -> Result<(), LexbinError> {
 
 /// The table an accepted image holds (`None`: no table).
 fn digit_table_of(b: Vec<u8>) -> Option<crate::digits::DigitTable> {
-    crate::digits::DigitTable::of_core(Arc::new(parse(CoreBytes::Owned(b.into_boxed_slice())).unwrap()))
+    crate::digits::DigitTable::of_core(Arc::new(parse(CoreBytes::Owned(b.into_boxed_slice().into())).unwrap()))
 }
 
 fn swap_rows(s: &mut [u8], size: usize, a: usize, b: usize) {
@@ -682,7 +694,7 @@ fn swap_rows(s: &mut [u8], size: usize, a: usize, b: usize) {
 #[test]
 fn a_digit_table_round_trips_through_the_image() {
     let b = digit_image(|_| {});
-    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice())).unwrap();
+    let core = parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())).unwrap();
     assert_eq!(encode(core.to_parts(), &core.meta), b, "serialize(parse(f)) == f");
     assert_eq!((core.meta.src_present, core.meta.sources[5].0), (1, DIGITS.len() as u64));
     let (text, image) = (crate::digits::DigitTable::parse(DIGITS).unwrap(), crate::digits::DigitTable::of_core(Arc::new(core)).unwrap());
@@ -831,7 +843,7 @@ fn digit_mutations_are_refused_or_safe_within_the_time_limit() {
             }
             rehash(&mut b);
             let changed = b != base;
-            let accepted = match parse(CoreBytes::Owned(b.clone().into_boxed_slice())) {
+            let accepted = match parse(CoreBytes::Owned(b.clone().into_boxed_slice().into())) {
                 Ok(core) => {
                     assert_eq!(encode(core.to_parts(), &core.meta), b, "an accepted image round trips");
                     let has_digits = core.digits[0].1 > 0;

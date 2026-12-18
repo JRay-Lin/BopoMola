@@ -5,13 +5,14 @@
 #[cfg(panic = "abort")]
 compile_error!("C ABI requires panic=unwind");
 
-use crate::engine::{Engine, EngineError, Key, KeyKind, Layout, Output, PredJob, PredResult, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
+use crate::engine::{AssetMode, Engine, EngineError, Key, KeyKind, Layout, Output, PredJob, PredResult, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
 use crate::lm::Profile;
 use crate::tinylm::RerankLevel;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 
 pub const SHANJIE_OK: i32 = 0;
@@ -275,7 +276,9 @@ pub unsafe extern "C" fn shanjie_engine_new_packs(
             };
             Some((Path::new(p), packs))
         };
-        match Engine::new_with_packs(Path::new(dir), layout, pdir) {
+        // docs/spec/c-abi.md §5.6: the process-wide mode is read once here and kept on the engine.
+        let mode = AssetMode::from_u32(ASSET_MODE.load(Ordering::Relaxed)).unwrap_or_default();
+        match Engine::new_with_mode(Path::new(dir), layout, pdir, mode) {
             Ok(e) => {
                 // SAFETY: `out` checked non-NULL above.
                 unsafe { *out = Box::into_raw(Box::new(ShanjieEngine(e))) };
@@ -285,6 +288,57 @@ pub unsafe extern "C" fn shanjie_engine_new_packs(
             Err(EngineError::Internal) => SHANJIE_ERR_INTERNAL,
         }
     })
+}
+
+/// docs/spec/c-abi.md §5.6: the load mode engines created from now on by `shanjie_engine_new` / `shanjie_engine_new_packs` take. Starts at 0
+/// (`MemoryFirst`), whatever the shell's product default is.
+static ASSET_MODE: AtomicU32 = AtomicU32::new(AssetMode::MemoryFirst as u32);
+
+/// docs/spec/c-abi.md §5.6: sets the process-wide load mode for engines created afterwards (0 memory first, 1 speed first). Any thread.
+/// 0 on success; 2 for another value, and for 1 on iOS (the keyboard extension stays memory first), the value unchanged. Engines that exist
+/// keep their own mode.
+#[no_mangle]
+pub extern "C" fn shanjie_set_asset_mode(mode: u32) -> i32 {
+    guard(|| {
+        let Some(m) = AssetMode::from_u32(mode) else {
+            return SHANJIE_ERR_INVALID;
+        };
+        if cfg!(target_os = "ios") && m != AssetMode::MemoryFirst {
+            return SHANJIE_ERR_INVALID;
+        }
+        ASSET_MODE.store(m as u32, Ordering::Relaxed);
+        SHANJIE_OK
+    })
+}
+
+/// docs/spec/c-abi.md §5.6: the process-wide load mode `shanjie_set_asset_mode` last set (0 at start). Any thread.
+#[no_mangle]
+pub extern "C" fn shanjie_asset_mode() -> u32 {
+    // Cannot panic; `guard` keeps the rule that every export runs under it. A caught panic (code 4) is not a mode, so it reads as 0.
+    match guard(|| ASSET_MODE.load(Ordering::Relaxed) as i32) {
+        1 => 1,
+        _ => 0,
+    }
+}
+
+/// docs/spec/c-abi.md §5.6: the load mode `engine` was created with (0 memory first, 1 speed first); 0 for NULL. Same thread rule as the
+/// other engine calls (§5.2).
+///
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_asset_mode(engine: *const ShanjieEngine) -> u32 {
+    let rc = guard(|| {
+        if engine.is_null() {
+            return 0;
+        }
+        // SAFETY: live handle per the caller contract; a shared reference only.
+        unsafe { &(*engine).0 }.asset_mode() as i32
+    });
+    match rc {
+        1 => 1,
+        _ => 0,
+    }
 }
 
 /// docs/spec/c-abi.md §5.4: takes the reusable parts of `engine` (only `Arc`s are copied, no file is read). Call it on the engine's own thread.
@@ -2262,7 +2316,7 @@ mod tests {
         std::fs::write(d.join("variant-order.tsv"), "").unwrap();
         // load_lm reads the reading-decode exemptions too (docs/spec/decoder.md §5): none here.
         std::fs::write(d.join("std-exempt.tsv"), "").unwrap();
-        // load_lexicon_split reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
+        // load_lexicon_extra_mode reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
         std::fs::write(d.join("rerank-protect.tsv"), "").unwrap();
         d
     }

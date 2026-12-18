@@ -3914,3 +3914,64 @@ fn trim_memory_guards_quiet_activity_and_release_os_trim() {
     finished(end_owner);
     s.end(&[end_owner]);
 }
+
+/// MEM-MODE-SWITCH-1 (docs/spec/c-abi.md §5.6): a settings change rebuilds into the load mode it asks for. Same mode as the shared
+/// tables: `new_shared` (the handle is kept). Another mode: a full load in that mode, whose tables then replace the handle, so the
+/// next rebuild stays in it. A rebuild that fails leaves the handle and its mode as they were. `AssetMode` counts as a rebuild setting.
+#[test]
+fn a_mode_change_rebuilds_into_the_new_mode_and_keeps_it() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    quiet();
+    let root = repo_root();
+    let mode_of = |b: &engine::EngineBox| {
+        // SAFETY: test-owned engine, not installed, used on this thread only.
+        unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(b.as_ptr()) }
+    };
+
+    let mut memory = Settings::default();
+    memory.prediction = false;
+    let mut speed = memory.clone();
+    speed.asset_mode = 1;
+    check(engine::affects_rebuild(&memory, &speed), "AssetMode 0 -> 1 triggers a rebuild");
+    check(engine::asset_mode_line(1, 0, "rebuild") == "ASSET-MODE engine=1 setting=0 site=rebuild", "the ASSET-MODE line format");
+    check(engine::affects_anything(&memory, &speed), "AssetMode 0 -> 1 counts as a change");
+
+    let e = engine::load_with_settings(root, &memory).need("load memory-first engine");
+    // SAFETY: `e` is unexposed and used on this thread.
+    check(unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(e) } == 0, "the default settings load memory first");
+    // SAFETY: as above.
+    let mut shared = unsafe { engine::share(e) }.need("share memory-first engine");
+    // SAFETY: test-owned engine, freed once.
+    unsafe { shanjie_core::ffi::shanjie_engine_free(e) };
+    check(shared.asset_mode() == 0, "the handle remembers memory first");
+
+    let same = engine::rebuild_for_settings(&mut shared, root, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).need("same-mode rebuild");
+    check(mode_of(&same) == 0 && shared.asset_mode() == 0, "same mode stays memory first");
+
+    let fast = engine::rebuild_for_settings(&mut shared, root, &speed, &engine::ShuangpinPayload::builtin_of(&speed)).need("rebuild into speed first");
+    check(mode_of(&fast) == 1, "the rebuilt engine is speed first");
+    check(shared.asset_mode() == 1, "the handle now builds speed-first engines");
+    // The next rebuild (a pack change) goes through `new_shared` and keeps speed first.
+    let mut speed_packs = speed.clone();
+    speed_packs.pack_quotes = !speed_packs.pack_quotes;
+    let again = engine::rebuild_for_settings(&mut shared, root, &speed_packs, &engine::ShuangpinPayload::builtin_of(&speed_packs)).need("pack rebuild in speed first");
+    check(mode_of(&again) == 1, "a later rebuild stays speed first");
+
+    // A failed full rebuild (missing data directory) keeps the handle and its mode.
+    let bad = root.join("no-such-dir-for-mem-mode-switch");
+    check(engine::rebuild_for_settings(&mut shared, &bad, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).is_none(), "a rebuild from a missing directory fails");
+    check(shared.asset_mode() == 1, "a failed rebuild keeps the speed-first handle");
+
+    let back = engine::rebuild_for_settings(&mut shared, root, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).need("rebuild back to memory first");
+    check(mode_of(&back) == 0 && shared.asset_mode() == 0, "switching back rebuilds memory first");
+
+    // An out-of-range value loads as memory first, the rule `Settings::from_lookup` applies to the stored value.
+    let mut wild = memory.clone();
+    wild.asset_mode = 7;
+    check(!engine::affects_rebuild(&memory, &wild), "an out-of-range value counts as memory first");
+    let e = engine::load_with_settings(root, &wild).need("load with an out-of-range mode");
+    // SAFETY: test-owned engine, used on this thread, freed once.
+    check(unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(e) } == 0, "a value above 1 loads memory first");
+    // SAFETY: as above.
+    unsafe { shanjie_core::ffi::shanjie_engine_free(e) };
+}

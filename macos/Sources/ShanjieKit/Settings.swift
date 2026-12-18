@@ -83,6 +83,8 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var layout = InputMode.standard
     @Published public private(set) var prediction = true
     @Published public private(set) var simplifiedOutput = false
+    /// 速度優先 (docs/spec/c-abi.md §5.6): the load mode of the engines built from now on.
+    @Published public private(set) var speedFirst = false
     /// 在瀏覽器裡，第一個字不顯示預測 (docs/spec/prediction.md §9.4), greyed while the prediction row is off or in Flypy/Pinyin.
     @Published public private(set) var browserFirstSyllable = false
     @Published public private(set) var browserFirstSyllableEnabled = true
@@ -241,6 +243,7 @@ public final class SettingsModel: ObservableObject {
         layout = shell.layout
         prediction = shell.predictionOn
         simplifiedOutput = shell.simplifiedOutputOn
+        speedFirst = shell.speedFirstOn
         browserFirstSyllable = shell.browserFirstSyllableOn
         browserFirstSyllableEnabled = shell.browserFirstSyllableEnabled
         abbreviation = shell.abbreviationOn
@@ -332,6 +335,7 @@ public final class SettingsModel: ObservableObject {
     public func setAbbreviation(_ on: Bool) { shell.applyAbbreviation(on) }
     public func setSpacing(_ on: Bool) { shell.setSpacing(on) }
     public func setSimplifiedOutput(_ on: Bool) { shell.setSimplifiedOutput(on) }
+    public func setSpeedFirst(_ on: Bool) { shell.setSpeedFirst(on) }
     public func setBrowserFirstSyllable(_ on: Bool) { shell.setBrowserFirstSyllable(on) }
     public func setEnglish(_ on: Bool) { shell.applyEnglish(on) }
     public func setEnglishRawPreedit(_ on: Bool) { shell.applyEnglishRawPreedit(on) }
