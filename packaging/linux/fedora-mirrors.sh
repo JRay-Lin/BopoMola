@@ -1,4 +1,5 @@
-# Sourced by build.sh (phase 1) and install-test.sh in Fedora containers, before the first dnf call (docs/spec/linux.md §9).
+# Sourced by build.sh (phase 1) and install-test.sh in Fedora containers, and prepended by repo-verify.sh to its Fedora
+# install script, before the first dnf call (docs/spec/linux.md §9).
 # The stock repos pick a mirror through the metalink; a mirror picked that way once stalled until the job's time limit. This
 # overrides the fedora and updates repos with four fixed mirrors registered with Fedora, tried in order, turns the Cisco
 # openh264 repo off (nothing here needs it, and it is the only other metalink), and makes dnf drop a mirror that sends less
@@ -21,8 +22,8 @@ fedora_mirrors() {
   p="$(dnf --dump-repo-config=fedora,updates)" || { echo "fedora_mirrors: dnf --dump-repo-config failed" >&2; return 1; }
   if ! grep -q 'mirrors\.kernel\.org' <<<"$p" || grep -q 'mirrors\.fedoraproject\.org/metalink' <<<"$p"; then
     echo "fedora_mirrors: the override did not take; dnf would still use the metalink:" >&2
-    printf '%s\n' "$p" | grep -E '^\[|baseurl|metalink' >&2
+    printf '%s\n' "$p" | grep -E '^=+ "|baseurl|metalink' >&2
     return 1
   fi
-  printf '%s\n' "$p" | grep -E '^\[|^(baseurl|metalink) ' || true
+  printf '%s\n' "$p" | grep -E '^=+ "|^(baseurl|metalink) ' || true   # dnf5 heads each repo with ======== "<id>" repository configuration
 }
