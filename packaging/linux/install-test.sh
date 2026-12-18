@@ -49,6 +49,8 @@ else
       | awk '{print $1}' \
       | LC_ALL=C sort -u || true
   )
+  . "$T/fedora-mirrors.sh"
+  fedora_mirrors
   dnf install -y "${deps[@]}" \
     ibus ibus-libs fcitx5 python3 python3-gobject /usr/bin/dbus-run-session /usr/sbin/useradd /usr/sbin/runuser findutils diffutils
 fi
