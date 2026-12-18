@@ -344,7 +344,7 @@ unsafe fn insert_units_at_selection(ec: u32, ctx: &ITfContext, units: &[u16]) ->
     }
 }
 
-/// Inserts a single BMP character `ch` (ASCII, or a WIN-CAPS-SHIFT-1 full-width character) at the selection and moves the caret after it.
+/// Inserts a single ASCII character `ch` at the selection and moves the caret after it.
 pub fn insert_plain_ascii(ec: u32, ctx: &ITfContext, ch: char) -> Result<()> {
     let units = [ch as u16];
     // SAFETY: live `ctx` inside synchronous write edit session `ec`.
