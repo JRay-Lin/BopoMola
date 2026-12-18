@@ -44,6 +44,8 @@ final class SettingsLauncher {
     /// Throttle times are `systemUptime` (monotonic): setting the clock back must not stall commands or the layout change.
     private var lastLayout = -TimeInterval.infinity
     private var pendingLayout: InputMode?
+    /// Bumped by every layout apply: a timer armed before it finds a different value and does nothing.
+    private var layoutGen = 0
     private var last: [String: TimeInterval] = [:]
     /// `close(then:)` continuations, run once the child is reaped or the grace ran out, whichever comes first.
     private var afterClose: [@MainActor () -> Void] = []
@@ -205,8 +207,8 @@ final class SettingsLauncher {
         if pipe?.rejected == true { Self.log.error("the settings program sent a value that does not decode") }
         closeImportPanel()
         host.disconnected()
-        lastLayout = -.infinity
-        pendingLayout = nil
+        // The layout's 2 s spacing and a choice still waiting on it outlive the connection: the choice was accepted, and the
+        // rebuild it guards runs in this process whichever window asked for it.
         last = [:]
         // The pipe sent SIGTERM (or, after a mismatched hello, left the child its line): a child still here after the grace is
         // killed, so the one slot frees. The reap clears `child`, which ends this.
@@ -274,21 +276,28 @@ final class SettingsLauncher {
         let wait = Self.layoutInterval - (ProcessInfo.processInfo.systemUptime - lastLayout)
         if wait <= 0 {
             pendingLayout = nil  // an older choice still waiting on the timer must not land after this one
-            lastLayout = ProcessInfo.processInfo.systemUptime
-            host.apply(.set(.layout(m)))
+            commitLayout(m)
             return
         }
         let armed = pendingLayout != nil
         pendingLayout = m
         guard !armed else { return }
+        let gen = layoutGen
+        // Runs whether or not a window is still connected: the choice was accepted (closing the window right after it must not
+        // lose it). An apply since then bumped `layoutGen`, and its timer is void.
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, let m = self.pendingLayout, self.pipe?.isOpen == true else { return }
+                guard let self, self.layoutGen == gen, let m = self.pendingLayout else { return }
                 self.pendingLayout = nil
-                self.lastLayout = ProcessInfo.processInfo.systemUptime
-                self.host.apply(.set(.layout(m)))
+                self.commitLayout(m)
             }
         }
+    }
+
+    private func commitLayout(_ m: InputMode) {
+        layoutGen &+= 1
+        lastLayout = ProcessInfo.processInfo.systemUptime
+        host.apply(.set(.layout(m)))
     }
 
     // MARK: 匯入自訂方案…
@@ -296,7 +305,9 @@ final class SettingsLauncher {
     /// The input method's own panel (SETTINGS-PROC-1 §1.3): not a sheet (the window is another process's), one level above the window,
     /// non-modal so other apps keep working; while it is up the window's controls are locked through the snapshot's `importBusy`.
     private func openImportPanel() {
-        guard importPanel == nil, pipe?.isOpen == true else { return }
+        // Not from a drained command: the child that asked has ended, and activating this process for a panel nobody will see
+        // could leave the foreground app behind.
+        guard importPanel == nil, let p = pipe, p.isOpen, !p.draining else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false

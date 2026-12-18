@@ -48,7 +48,8 @@ public final class SettingsPipe {
     private var stalledSince: TimeInterval?
     /// Reads `drainAndClose` makes at most: more than the 64 KiB a pipe holds.
     static let drainReads = 8
-    private var draining = false
+    /// Inside `drainAndClose`: the child has ended; commands still apply, nothing goes back.
+    public private(set) var draining = false
     public private(set) var handshakeDone = false
     /// False after a mismatched `hello`: the child shows 請重新開啟輸入法 and ends by itself (§1.2), so no SIGTERM cuts that line off.
     public var terminateOnClose = true
