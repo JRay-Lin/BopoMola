@@ -1527,10 +1527,14 @@ public final class Shell {
 
     /// The current layout (the menu's checkmark).
     public var layout: InputMode { mode }
+    /// Counts `selectLayout` calls from any path (input menu, settings window): a layout choice still waiting on the settings
+    /// window's throttle is older than any selection made after it was queued.
+    public private(set) var layoutSelections = 0
 
     /// The menu's choice (docs/spec/macos-shell.md §7): the existing switch (commit, rebuild), then the choice is
     /// stored.
     public func selectLayout(_ newMode: InputMode) {
+        layoutSelections &+= 1
         switchMode(to: newMode)
         layoutStore.layout = newMode.rawValue
         changed()

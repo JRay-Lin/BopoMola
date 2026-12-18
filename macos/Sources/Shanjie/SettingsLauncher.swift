@@ -46,6 +46,9 @@ final class SettingsLauncher {
     private var pendingLayout: InputMode?
     /// Bumped by every layout apply: a timer armed before it finds a different value and does nothing.
     private var layoutGen = 0
+    /// `Shell.layoutSelections` when `pendingLayout` was last set: a selection from the input menu after that is newer and wins.
+    private var pendingSelections = 0
+    private let shell: Shell
     private var last: [String: TimeInterval] = [:]
     /// `close(then:)` continuations, run once the child is reaped or the grace ran out, whichever comes first.
     private var afterClose: [@MainActor () -> Void] = []
@@ -53,6 +56,7 @@ final class SettingsLauncher {
     private var previous: NSRunningApplication?
 
     init(shell: Shell) {
+        self.shell = shell
         host = SettingsHost(shell: shell)
         host.models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
         host.location = Bundle.main.bundleURL.deletingLastPathComponent().path == "/Library/Input Methods" ? .system : .user
@@ -281,14 +285,18 @@ final class SettingsLauncher {
         }
         let armed = pendingLayout != nil
         pendingLayout = m
+        pendingSelections = shell.layoutSelections
         guard !armed else { return }
         let gen = layoutGen
         // Runs whether or not a window is still connected: the choice was accepted (closing the window right after it must not
         // lose it). An apply since then bumped `layoutGen`, and its timer is void.
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.layoutGen == gen, let m = self.pendingLayout else { return }
+                guard let self, self.layoutGen == gen else { return }
+                let waiting = self.pendingLayout
                 self.pendingLayout = nil
+                // The input menu chose a layout after this one was queued: the menu's is newer and stays.
+                guard let m = waiting, self.shell.layoutSelections == self.pendingSelections else { return }
                 self.commitLayout(m)
             }
         }
