@@ -2010,6 +2010,8 @@ impl Client {
         let env = |down: (bool, bool)| ShiftEnv {
             other_mods: states & others != 0,
             caps_lock: states & ks::CAPS != 0,
+            // Linux keeps rejecting every tap while Caps Lock is on (the Windows-only system setting is WIN-CAPS-SHIFT-1).
+            shift_unlocks_caps: true,
             mouse_down: states & ks::MOUSE != 0,
             left_down: down.0,
             right_down: down.1,

@@ -36,6 +36,9 @@ pub struct ShiftEnv {
     pub other_mods: bool,
     /// Caps Lock toggle is currently on (`GetKeyState(VK_CAPITAL) & 1 != 0`).
     pub caps_lock: bool,
+    /// The system turns Caps Lock off with Shift (`HKCU\Keyboard Layout` `Attributes & KLF_SHIFTLOCK`), so a Shift tap with Caps on
+    /// belongs to Windows. Read only while `caps_lock` is on; absent value = `false`, read failure = `true` (WIN-CAPS-SHIFT-1 §2.1).
+    pub shift_unlocks_caps: bool,
     /// Any mouse button (`VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`) currently down.
     pub mouse_down: bool,
     /// Left Shift currently down.
@@ -66,6 +69,23 @@ pub fn resolve_down_side(msg_side: Option<ShiftSide>, zero_sc: bool, env: ShiftE
         (true, false) => Some(ShiftSide::Left),
         (false, true) => Some(ShiftSide::Right),
         _ => None,
+    }
+}
+
+/// Caps Lock is on and the system setting makes this Shift press turn it off: the tap is Windows', not a mode toggle.
+const fn caps_takes_shift(env: ShiftEnv) -> bool {
+    env.caps_lock && env.shift_unlocks_caps
+}
+
+/// `KLF_SHIFTLOCK` in `HKCU\Keyboard Layout` `Attributes`.
+pub const KLF_SHIFTLOCK: u32 = 0x0001_0000;
+
+/// Maps the `Attributes` read to `shift_unlocks_caps`: `Ok(None)` (value or key absent) is the Windows default (Caps Lock key
+/// turns it off), `Err(())` (access denied, wrong type) keeps the pre-WIN-CAPS-SHIFT-1 behaviour of yielding to the system.
+pub fn shift_unlocks_caps_from(read: Result<Option<u32>, ()>) -> bool {
+    match read {
+        Ok(v) => v.unwrap_or(0) & KLF_SHIFTLOCK != 0,
+        Err(()) => true,
     }
 }
 
@@ -103,7 +123,7 @@ impl ShiftTap {
             ShiftSide::Left => env.right_down,
             ShiftSide::Right => env.left_down,
         };
-        let bad_env = env.other_mods || env.caps_lock || env.mouse_down || other_down;
+        let bad_env = env.other_mods || caps_takes_shift(env) || env.mouse_down || other_down;
         if is_repeat {
             if let Some(p) = &mut self.press {
                 if bad_env {
@@ -144,7 +164,7 @@ impl ShiftTap {
         if p.other_down != other_down || other_down {
             return None;
         }
-        if env.other_mods || env.caps_lock || env.mouse_down {
+        if env.other_mods || caps_takes_shift(env) || env.mouse_down {
             return None;
         }
         if now_ms.saturating_sub(p.at_ms) > SHIFT_TAP_MAX_MS {
@@ -197,7 +217,11 @@ pub fn scancode_from_lparam(lparam: isize) -> u32 {
 
 #[cfg(windows)]
 mod win {
-    use super::{scancode_from_lparam, ShiftEnv, ShiftSide};
+    use super::{scancode_from_lparam, shift_unlocks_caps_from, ShiftEnv, ShiftSide};
+    use std::ffi::c_void;
+    use windows::core::w;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_LBUTTON, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
@@ -248,13 +272,31 @@ mod win {
         unsafe { GetKeyState(i32::from(vk)) < 0 }
     }
 
-    /// Reads live modifier, Caps Lock, mouse-button, and left/right Shift states.
+    /// Reads `HKCU\Keyboard Layout` `Attributes` (read-only, uncached: the setting applies without sign-out).
+    fn read_keyboard_attributes() -> Result<Option<u32>, ()> {
+        let mut data = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `data` and `size` are live locals sized for one DWORD; strings are NUL-terminated literals.
+        let rc = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, w!("Keyboard Layout"), w!("Attributes"), RRF_RT_REG_DWORD, None, Some((&mut data as *mut u32).cast::<c_void>()), Some(&mut size))
+        };
+        if rc.is_ok() {
+            Ok(Some(data))
+        } else if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Reads live modifier, Caps Lock, mouse-button, and left/right Shift states; the Caps Lock shift-lock setting only while Caps is on.
     pub fn read_env() -> ShiftEnv {
         // SAFETY: plain GetKeyState query; bit 0 is toggle state.
         let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0;
         ShiftEnv {
             other_mods: key_down(VK_CONTROL.0) || key_down(VK_MENU.0) || key_down(VK_LWIN.0) || key_down(VK_RWIN.0),
             caps_lock,
+            shift_unlocks_caps: caps_lock && shift_unlocks_caps_from(read_keyboard_attributes()),
             mouse_down: key_down(VK_LBUTTON.0) || key_down(VK_RBUTTON.0) || key_down(VK_MBUTTON.0),
             left_down: key_down(VK_LSHIFT.0),
             right_down: key_down(VK_RSHIFT.0),
@@ -329,7 +371,7 @@ mod tests {
         let mut st = ShiftTap::default();
         let bad_envs = [
             ShiftEnv { other_mods: true, left_down: true, ..Default::default() },
-            ShiftEnv { caps_lock: true, left_down: true, ..Default::default() },
+            ShiftEnv { caps_lock: true, shift_unlocks_caps: true, left_down: true, ..Default::default() },
             ShiftEnv { mouse_down: true, left_down: true, ..Default::default() },
         ];
         // Rejected when present at press (even if cleared before release).
@@ -340,12 +382,42 @@ mod tests {
         // Rejected when present at release (even if clean at press).
         for bad in [
             ShiftEnv { other_mods: true, ..Default::default() },
-            ShiftEnv { caps_lock: true, ..Default::default() },
+            ShiftEnv { caps_lock: true, shift_unlocks_caps: true, ..Default::default() },
             ShiftEnv { mouse_down: true, ..Default::default() },
         ] {
             st.on_shift_down(ShiftSide::Left, false, env_left(), 1000);
             assert_eq!(st.on_shift_up(ShiftSide::Left, bad, 1050), None);
         }
+    }
+
+    #[test]
+    fn caps_lock_on_taps_unless_the_system_turns_caps_off_with_shift() {
+        // WIN-CAPS-SHIFT-1 §2.1: Windows default (Caps Lock key turns it off) -> the tap toggles with Caps on.
+        let mut st = ShiftTap::default();
+        let caps = ShiftEnv { caps_lock: true, ..Default::default() };
+        st.on_shift_down(ShiftSide::Left, false, ShiftEnv { left_down: true, ..caps }, 1000);
+        assert_eq!(st.on_shift_up(ShiftSide::Left, caps, 1050), Some(ShiftSide::Left));
+        st.on_shift_down(ShiftSide::Right, false, ShiftEnv { right_down: true, ..caps }, 2000);
+        assert_eq!(st.on_shift_up(ShiftSide::Right, caps, 2050), Some(ShiftSide::Right));
+        // "Press Shift" setting (and the read-failure value, also `true`): the press belongs to Windows, at press or at release.
+        let unlock = ShiftEnv { shift_unlocks_caps: true, ..caps };
+        st.on_shift_down(ShiftSide::Left, false, ShiftEnv { left_down: true, ..unlock }, 3000);
+        assert_eq!(st.on_shift_up(ShiftSide::Left, env_up(), 3050), None);
+        st.on_shift_down(ShiftSide::Left, false, env_left(), 4000);
+        assert_eq!(st.on_shift_up(ShiftSide::Left, unlock, 4050), None);
+        // The setting alone (Caps off) never rejects.
+        st.on_shift_down(ShiftSide::Left, false, ShiftEnv { shift_unlocks_caps: true, left_down: true, ..Default::default() }, 5000);
+        assert_eq!(st.on_shift_up(ShiftSide::Left, ShiftEnv { shift_unlocks_caps: true, ..Default::default() }, 5050), Some(ShiftSide::Left));
+    }
+
+    #[test]
+    fn keyboard_attributes_map_to_shift_unlocks_caps() {
+        assert!(!shift_unlocks_caps_from(Ok(None)), "absent = Windows default");
+        assert!(!shift_unlocks_caps_from(Ok(Some(0))));
+        assert!(shift_unlocks_caps_from(Ok(Some(KLF_SHIFTLOCK))));
+        assert!(shift_unlocks_caps_from(Ok(Some(KLF_SHIFTLOCK | 1))));
+        assert!(!shift_unlocks_caps_from(Ok(Some(!KLF_SHIFTLOCK))));
+        assert!(shift_unlocks_caps_from(Err(())), "read failure yields to the system");
     }
 
     #[test]
@@ -401,7 +473,7 @@ mod tests {
         // Duplicate down with bad_env (modifier / caps / mouse / other_down) on 2nd call still spoils.
         for bad in [
             ShiftEnv { other_mods: true, left_down: true, ..Default::default() },
-            ShiftEnv { caps_lock: true, left_down: true, ..Default::default() },
+            ShiftEnv { caps_lock: true, shift_unlocks_caps: true, left_down: true, ..Default::default() },
             ShiftEnv { mouse_down: true, left_down: true, ..Default::default() },
             ShiftEnv { left_down: true, right_down: true, ..Default::default() },
         ] {

@@ -365,6 +365,11 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     ascii_mode: bool,
     t0_us: u64,
 ) -> NextKeyOutcome<S> {
+    // WIN-CAPS-SHIFT-1 §2.2: scheme 1 Chinese mode sees Caps off; with a key pending there is never a full-width insert.
+    let mods = match keys::caps_route(mods, vk, last_key_scheme(), ascii_mode, true, false, true) {
+        keys::CapsRoute::Keys(m) => m,
+        keys::CapsRoute::FullWidth(_) => mods,
+    };
     let outcome_n = match port.reap_pending_key(Some(client::REPLY_MS)) {
         ReapResult::Failed { .. } => {
             let _ = port.take_pending_meta();
@@ -685,6 +690,11 @@ pub(crate) fn should_show_break_hint(out: &Out, ascii_mode: bool) -> bool {
 }
 
 #[cfg(windows)]
+/// `key_scheme` of the live or last-seen config; `None` before any `Welcome` (treated as not scheme 1).
+fn last_key_scheme() -> Option<u8> {
+    client::last_config().map(|c| c.key_scheme)
+}
+
 fn ascii_on_last_config() -> bool {
     client::last_config().is_none_or(|c| c.ascii_on())
 }
@@ -729,6 +739,7 @@ pub(crate) fn decide_test_key_down(
     ascii_mode: bool,
     cjk_spacing_han: bool,
     live_cfg: Option<ClientConfig>,
+    scheme: Option<u8>,
 ) -> TestKeyDecision {
     if has_pending_key && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
         return TestKeyDecision::Eat;
@@ -736,6 +747,11 @@ pub(crate) fn decide_test_key_down(
     if preserves_last_char_kind(vk, mods) {
         return TestKeyDecision::PassKeepKind;
     }
+    // WIN-CAPS-SHIFT-1 §2.2: full-width first, on the raw Mods; only then is Caps cleared (scheme 1 Chinese mode).
+    let mods = match keys::caps_route(mods, vk, scheme, ascii_mode, has_comp, window, has_pending_key) {
+        keys::CapsRoute::FullWidth(_) => return TestKeyDecision::Eat,
+        keys::CapsRoute::Keys(m) => m,
+    };
     let composing = has_comp || window || has_pending_key;
     if ascii_mode && !composing {
         if cjk_spacing_han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
@@ -3829,9 +3845,15 @@ impl TextService_Impl {
         let ascii_mode = self.is_ascii_mode(ctx);
         let cjk_spacing_han = self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han;
         let live_cfg = if has_pending { None } else { client::config() };
+        let scheme = last_key_scheme();
+        let raw_mods = mods;
+        let mods = match keys::caps_route(raw_mods, vk, scheme, ascii_mode, has_comp, self.sel_open.get(), has_pending) {
+            keys::CapsRoute::Keys(m) => m,
+            keys::CapsRoute::FullWidth(_) => raw_mods,
+        };
         match decide_test_key_down(
             vk,
-            mods,
+            raw_mods,
             has_comp,
             self.sel_open.get(),
             self.page_keys_open.get(),
@@ -3839,6 +3861,7 @@ impl TextService_Impl {
             ascii_mode,
             cjk_spacing_han,
             live_cfg,
+            scheme,
         ) {
             TestKeyDecision::Eat => {
                 // SAFETY: no preconditions.
@@ -3874,6 +3897,28 @@ impl TextService_Impl {
                 Ok(false)
             }
         }
+    }
+
+    /// Inserts a Caps-on full-width character (WIN-CAPS-SHIFT-1 §2.2) through the passthrough insert path; `Other` on success,
+    /// `Unknown` and not eaten on failure (as `insert_passthrough_ascii`).
+    fn insert_caps_fullwidth(&self, ctx: &ITfContext, ch: char) -> bool {
+        let tid = self.tid.get();
+        let svc = self.to_object();
+        let ctx2 = ctx.clone();
+        let ok = Rc::new(Cell::new(false));
+        let ok2 = ok.clone();
+        let granted = doc::request(ctx, tid, doc::SYNC_WRITE, move |ec| {
+            let svc = svc.get();
+            let r = doc::insert_plain_ascii(ec, &ctx2, ch);
+            svc.last_char_kind.set(if r.is_ok() { LastCharKind::Other } else { LastCharKind::Unknown });
+            ok2.set(r.is_ok());
+            r
+        });
+        if let Err(e) = &granted {
+            self.last_char_kind.set(LastCharKind::Unknown);
+            timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+        }
+        granted.is_ok() && ok.get()
     }
 
     /// Handles a Shift key-up (from either `OnTestKeyUp` or `OnKeyUp`).
@@ -3994,6 +4039,11 @@ impl TextService_Impl {
         }
         let ascii_mode = !open || self.is_ascii_mode(&ctx);
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
+        // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown` (full-width inserted here, never sent to the core), then Caps-off Mods.
+        let mods = match keys::caps_route(mods, vk, last_key_scheme(), ascii_mode, self.comp.borrow().is_some(), self.sel_open.get(), client::has_pending_key()) {
+            keys::CapsRoute::FullWidth(ch) => return Ok(self.insert_caps_fullwidth(&ctx, ch)),
+            keys::CapsRoute::Keys(m) => m,
+        };
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
@@ -6267,19 +6317,19 @@ mod tests {
 
         // Baseline idle (no PendingKey): Space/Backspace/Enter pass through; 's' needs ready() check.
         assert!(matches!(
-            decide_test_key_down(0x20, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x20, plain, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x08, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x08, plain, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x0D, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x0D, plain, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::NeedReadyCheck(_)
         ));
 
@@ -6288,7 +6338,7 @@ mod tests {
         for vk in [0x20u32, 0x08, 0x0D, 0x25, 0x27, 0x1B, 0x53, 0x55, 0x33, 0x21, 0x22] {
             assert!(
                 matches!(
-                    decide_test_key_down(vk, plain, false, false, false, true, false, false, ms_cfg),
+                    decide_test_key_down(vk, plain, false, false, false, true, false, false, ms_cfg, None),
                     TestKeyDecision::Eat
                 ),
                 "vk {vk:#x} must be eaten during idle PendingKey without calling client::ready()"
@@ -6296,22 +6346,100 @@ mod tests {
         }
         // Even if ascii_mode is toggled, active PendingKey stays Eat (Wait/reap handles K+1 safely).
         assert!(matches!(
-            decide_test_key_down(0x20, plain, false, false, false, true, true, false, ms_cfg),
+            decide_test_key_down(0x20, plain, false, false, false, true, true, false, ms_cfg, None),
             TestKeyDecision::Eat
         ));
         // CapsLock, Alt/Win shortcuts, and unmapped keys (F1) still pass through without clobbering last_char_kind.
         assert!(matches!(
-            decide_test_key_down(0x41, Mods { caps: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x41, Mods { caps: true, ..plain }, false, false, false, true, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x41, Mods { alt: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x41, Mods { alt: true, ..plain }, false, false, false, true, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x70, plain, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x70, plain, false, false, false, true, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
+    }
+
+    /// Sets this test thread's `client::last_config()` and restores the previous value on drop.
+    struct CapsCfgGuard(Option<ClientConfig>);
+    impl CapsCfgGuard {
+        fn set(cfg: Option<ClientConfig>) -> Self {
+            let prev = client::last_config();
+            client::set_test_last_config(cfg);
+            Self(prev)
+        }
+    }
+    impl Drop for CapsCfgGuard {
+        fn drop(&mut self) {
+            client::set_test_last_config(self.0);
+        }
+    }
+
+    #[test]
+    fn caps_on_scheme_1_test_key_down_decides_like_caps_off_except_the_full_width_set() {
+        // WIN-CAPS-SHIFT-1 §3: raw Caps-on Mods go in; full-width is computed before Caps is cleared.
+        let plain = Mods::default();
+        let caps = Mods { caps: true, ..plain };
+        let ms_cfg = Some(ClientConfig { key_scheme: 1, ..ClientConfig::default() });
+        let d = |vk, m, has_comp, window, pending, live, scheme| decide_test_key_down(vk, m, has_comp, window, false, pending, false, false, live, scheme);
+        // Zhuyin keys: same decision as Caps off (idle -> NeedReadyCheck; composing -> Eat).
+        for vk in [0x41u32, 0x31, 0xBC, 0xBE, 0xBF, 0xBD, 0xBA] {
+            assert!(matches!(d(vk, caps, false, false, false, ms_cfg, Some(1)), TestKeyDecision::NeedReadyCheck(_)), "idle vk {vk:#x}");
+            assert!(matches!(d(vk, plain, false, false, false, ms_cfg, Some(1)), TestKeyDecision::NeedReadyCheck(_)), "idle Caps off vk {vk:#x}");
+            assert!(d(vk, caps, true, false, false, None, Some(1)) == TestKeyDecision::Eat, "composing vk {vk:#x}");
+        }
+        // Full-width set, empty composition, no connection: eaten without NeedReadyCheck.
+        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x20, Mods { shift: true, ..caps })] {
+            assert!(d(vk, m, false, false, false, None, Some(1)) == TestKeyDecision::Eat, "full-width vk {vk:#x}");
+        }
+        // Composing Shift+A (English off): eaten like Caps off (rule 21 then inserts `A`), not full-width.
+        let no_en = Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() });
+        assert!(d(0x41, Mods { shift: true, ..caps }, true, false, false, no_en, Some(1)) == TestKeyDecision::Eat);
+        // A window or a pending key: Caps cleared, Shift+A decided as with Caps off.
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, true, false, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, true, false, None, Some(1)));
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, true, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, false, true, None, Some(1)));
+        // No config yet, or scheme 0: today's rule 1 (Caps keys pass through, no full-width).
+        for scheme in [None, Some(0u8)] {
+            for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x41, caps)] {
+                assert!(d(vk, m, false, false, false, ms_cfg, scheme) == TestKeyDecision::PassUpdateKind, "scheme {scheme:?} vk {vk:#x}");
+            }
+        }
+        // English mode: passes through.
+        assert!(decide_test_key_down(0x41, Mods { shift: true, ..caps }, false, false, false, false, true, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+        // Ctrl+Caps+, stays refused.
+        assert!(d(0xBC, Mods { ctrl: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+    }
+
+    #[test]
+    fn caps_on_scheme_1_pending_next_key_sends_and_inserts_like_caps_off() {
+        let _g = CapsCfgGuard::set(Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() }));
+        let run = |vk: u32, mods: Mods, handled: bool| {
+            let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+            let mut reply = out_with("ㄇ", "", -1, 0, vec![]);
+            if !handled {
+                reply = out_with("", "他", -1, 0, vec![]);
+                reply.handled = false;
+            }
+            port.send_reply = Reply::Out(reply);
+            let _ = process_next_key_during_pending(&mut port, vk, mods, false, 2_000);
+            let sent: Vec<(u32, u32, u32)> = port.sent_keys.iter().map(|(k, ..)| (k.kind, k.ch, k.modifiers)).collect();
+            (sent, port.inserted_ascii.clone())
+        };
+        let plain = Mods::default();
+        // A Zhuyin key: same key to the core as with Caps off (no MOD_CAPS), nothing inserted.
+        let off = run(0x41, plain, true);
+        assert_eq!(run(0x41, Mods { caps: true, ..plain }, true), off);
+        assert_eq!(off.0.len(), 1);
+        assert_eq!(off.0[0].2 & keys::MOD_CAPS, 0);
+        // Shift+A while composing with English off: rule 21 inserts `A` exactly as with Caps off, never a full-width `ａ`.
+        let shift = Mods { shift: true, ..plain };
+        let off = run(0x41, shift, false);
+        assert_eq!(run(0x41, Mods { caps: true, ..shift }, false), off);
+        assert_eq!(off.1, vec!['A']);
     }
 
     #[test]
@@ -6784,7 +6912,7 @@ mod tests {
                 assert!(preserves_last_char_kind(vk, mods), "bare Ctrl/Alt vk {vk:#x}");
                 for ascii_mode in [false, true] {
                     assert!(
-                        decide_test_key_down(vk, mods, false, false, false, false, ascii_mode, true, cfg)
+                        decide_test_key_down(vk, mods, false, false, false, false, ascii_mode, true, cfg, None)
                             == TestKeyDecision::PassKeepKind,
                         "vk {vk:#x} ascii={ascii_mode} must keep LastCharKind::Han"
                     );

@@ -53,6 +53,8 @@ impl ShiftKeys {
         let env = ShiftEnv {
             other_mods: state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK | IBUS_MOD5_MASK | IBUS_SUPER_MASK | IBUS_HYPER_MASK | IBUS_META_MASK) != 0,
             caps_lock: state & IBUS_LOCK_MASK != 0,
+            // Linux keeps rejecting every tap while Caps Lock is on (the Windows-only system setting is WIN-CAPS-SHIFT-1).
+            shift_unlocks_caps: true,
             mouse_down: state & BUTTONS != 0,
             left_down: self.left,
             right_down: self.right,

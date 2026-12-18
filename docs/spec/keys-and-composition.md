@@ -676,10 +676,10 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 
 - 殼的 `recognizedEvents` 含 `flagsChanged`；`Session.handle` 對它永遠回 false，App 看到的 Shift 和沒有輸入法時一樣。
 - 每個事件都從旗標重建「哪個 Shift 按著」（左 `0x2`、右 `0x4` 的裝置位元；事件沒有裝置位元時用通用的 Shift 位元），漏掉一個放開事件不會留下過期的狀態。
-- **按下**：左或右 Shift 從放開變按下，而且當下沒有其他修飾鍵（Control、Option、Command、Fn）、Caps Lock 燈沒亮。記下按下的時間和另一側 Shift 此刻的狀態。別的修飾鍵動了就取消這次候選。
+- **按下**：左或右 Shift 從放開變按下，而且當下沒有其他修飾鍵（Control、Option、Command、Fn）、Caps Lock 燈沒亮（Windows 不同：Caps Lock 亮時照切，只有系統設成以 Shift 取消 Caps Lock 時不算，見 `docs/spec/windows-tip.md` §3.14）。記下按下的時間和另一側 Shift 此刻的狀態。別的修飾鍵動了就取消這次候選。
 - **放開**：同一個 Shift 放開時，下面全部成立才切換：
   1. 按下到放開之間沒有任何 `keyDown`（Shift＋字母、Shift＋方向鍵都不算）；
-  2. 沒有按過別的修飾鍵、Caps Lock 沒亮；
+  2. 沒有按過別的修飾鍵、Caps Lock 沒亮（Windows 見 `docs/spec/windows-tip.md` §3.14）；
   3. 期間沒有滑鼠按下（用 `CGEventSource.secondsSinceLastEventType` 查左、右、其他鍵的滑鼠按下距今秒數，比「處理放開事件的時間減按下時間」短就是期間按過；Shift＋點擊不切換；不需要額外權限）；
   4. 另一側 Shift 的狀態和按下時相同：早就殘留在旗標裡、沒有變的位元不擋（藍牙漏了放開、遊戲吃掉事件時，另一側的位元會殘留），按下到放開之間變了才不算；
   5. 按住的時間 ≤ `SHIFT_TAP_MAX` = 0.5 秒；
@@ -697,7 +697,7 @@ Option 表（規則 1o；修飾鍵恰為 Option，或 Option 加 Shift）：
 - **英數模式下帶 Option 的鍵**（Option 或 Option+Shift，沒有 Command、Control、Caps Lock，鍵是 `KeyMap` 的字元鍵，也就是規則 1o 的那些鍵）：Option 沒有效果，出的是那個鍵不帶 Option 的字元，照蘋果注音的半形英文模式（實測 Option 加 `; , . / a` 出 `; , . / a`，再加 Shift 出 `: < > ? A`，直接送出、之後的 Return 照常換行；其他鍵照同一個規律，沒有量）。字元用 `event.characters(byApplyingModifiers:)` 取，修飾鍵只給事件的 Shift（照目前鍵盤配置、保留 Shift、去掉 Option；美式配置下 Option+Shift+; 是 `:`）；不用 `event.charactersIgnoringModifiers`：實測（虛擬機、HID 層的按鍵事件）Option 與 Shift 同時按著時它連 Shift 也沒有套用（Option+Shift+; 是 `;`）。取到的不是一個 ASCII `0x21`–`0x7E` 的字元時照原本的規則。組字區空：殼自己用 `insertText` 送出那個字元並吃掉這一鍵（`handle` 回 true），不經核心。組字區有字、核心的 ASCII 狀態可用（§9.3：標準排列且可省略韻母關，或小鶴雙拼；殼的 `asciiOn`）：和下一條一樣送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`。組字區有字、ASCII 狀態不可用（`asciiOn` 為 false；只有設定或 App 在組字中途改變時才到得了）：殼吃掉這一鍵，不出字、組字區不變（沒有量過，蘋果注音沒有對應的狀態）。帶 Option 的其他鍵（方向鍵、Backspace、空白、Enter 等）與再加 Command、Control、Caps Lock 的組合照舊。
 - **組字區有字、英數模式**：殼照常把鍵送進核心，但可印字元的鍵（`event.characters` 是一個 ASCII `0x21`–`0x7E` 的字元，沒有 Control、Option、Command、Caps Lock；帶 Option 的見上一條）送 `ShanjieKey(kind: char, ch: 那個字元, modifiers: 0)`；字元照目前鍵盤配置從 `event.characters` 取（Shift＋`1` 是 `!`），不是鍵帽。空白鍵、Enter、Backspace、Esc、方向鍵照組字區的規則。核心的 ASCII 狀態不可用時（`asciiOn` 為 false：倚天排列、漢語拼音或標準可省略韻母）不送 ASCII 字元。中英混打關不關不影響這一條。
 - **切到英數時組字區有字**：核心的 ASCII 狀態可用時（標準排列且可省略韻母關，或小鶴雙拼 `Layout::Flypy`，不看中英混打）組字區留著，不送出；之後打的英文留在同一個組字區，再單按 Shift 回中文繼續打（標準排列按 Enter 整串送出；小鶴雙拼於回中文後以 `Space` 確認並送出混打組字，`Enter` 僅在英數狀態仍開著且無未完成鍵時送出已確認組字，否則送出原始鍵）。標準排列下未完成音節在中英混打開著時變成英文段的開頭，關著時丟掉（§9.3）；小鶴雙拼先確認已解碼中文前綴，尾端未完成按鍵於中英混打開著時移入英文段、關著時丟掉。ASCII 狀態不可用時（倚天排列、漢語拼音、標準可省略韻母開著），殼先送出組字區再進英數模式，用 `reset` 模式 2（§7.2）：未完成音節丟掉、不送進文件，只有未完成音節時什麼都不送。
-- 回中文：再單按 Shift。Caps Lock 燈亮時單按 Shift 不切換；英數模式不改變 Caps Lock 鍵的行為（規則 1 直通）。安全輸入（密碼欄）時殼不送鍵給核心，英數模式不改變這一點。
+- 回中文：再單按 Shift。Caps Lock 燈亮時單按 Shift 不切換（Windows 不同，見 `docs/spec/windows-tip.md` §3.14）；英數模式不改變 Caps Lock 鍵的行為（規則 1 直通）。安全輸入（密碼欄）時殼不送鍵給核心，英數模式不改變這一點。
 - 驗證：`ShiftToggleSessionTests`（`testTapSwitchesAndShowsTheHintAtTheInsertionPoint`、`testEnglishWithNothingComposedPassesEveryKeyThrough`、`testComposedTextIsKeptAndTheNextCharactersAreEnglish`、`testShiftOneIsTheCharacterTheKeyboardMadeNotTheKeycap`、`testEachAppRemembersItsOwnState`、`testANilBundleReadToggleUsesTheKnownApp`、`testAnEmptyBundleReadToggleUsesTheKnownApp`、`testSessionsActivatedWithTheToggleOffStillKnowTheirApp`、`testAClientThatNeverReadABundleIDSharesTheEmptyEntry`、`testWithoutAShadowTheCompositionIsSentFirst`、`testWithMixingOffTheCompositionIsKept`、`testWithMixingOffTheUnfinishedSyllableIsDropped`、`testTheCompositionSentFirstLeavesOutTheUnfinishedSyllable`、`testOptionInEnglishWithMixingOffSendsTheCharacterToTheCore`、`testSettingOffStopsTheTapAndClearsEveryApp`、`testAsciiKeysAreNotSentWithoutAShadow`、`testARightShiftTapSwitchesToo`、`testOptionInEnglishWithNothingComposedTypesTheKeyWithoutOption`、`testOptionInEnglishWithACompositionSendsTheCharacterToTheCore`、`testOptionInEnglishWithoutAShadowIsEatenAndChangesNothing`、`testOptionInChineseComposesTheFullWidthCharacter`）。
 
 ### 9.3 核心的 ASCII 狀態（`set_ascii`）

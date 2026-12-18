@@ -15,7 +15,7 @@ use shanjie_win_proto::settings::HALF_PUNCT_ALL_MASK;
 use shanjie_win_proto::ClientConfig;
 
 /// Modifier state read by the sink with `GetKeyState`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods {
     pub shift: bool,
     pub ctrl: bool,
@@ -360,6 +360,50 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
         return Some(' ');
     }
     None
+}
+
+/// What a key with Caps Lock on becomes in key scheme 1 (WIN-CAPS-SHIFT-1 §2.2, docs/spec/windows-tip.md §3.6). No `Debug`: it carries a typed character (R2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CapsRoute {
+    /// The TIP inserts this full-width character itself; the core never sees the key.
+    FullWidth(char),
+    /// Handle as usual with these modifiers (Caps cleared in scheme 1 Chinese mode without Ctrl).
+    Keys(Mods),
+}
+
+/// Caps Lock on, key scheme 1 (the Windows default), Chinese mode: plain keys compose as with Caps off, while with an empty
+/// composition `Shift+` a letter, digit or `OEM` keycap, Space and `Shift+Space` give full-width characters, matching the measured
+/// Windows Bopomofo IME. Computed on the raw `Mods` first; only when no full-width character applies is Caps cleared. Every
+/// other case (scheme 0/2 or `None`, English mode, Ctrl) returns `raw` untouched, so `may_eat` keeps refusing `MOD_CAPS` (rule 1).
+pub fn caps_route(raw: Mods, vk: u32, scheme: Option<u8>, effective_ascii: bool, composing: bool, sel_open: bool, pending: bool) -> CapsRoute {
+    if !raw.caps || scheme != Some(1) || effective_ascii || raw.ctrl {
+        return CapsRoute::Keys(raw);
+    }
+    if !raw.alt && !raw.win && !composing && !sel_open && !pending {
+        if let Some(c) = caps_fullwidth_char(vk, raw.shift) {
+            return CapsRoute::FullWidth(c);
+        }
+    }
+    CapsRoute::Keys(Mods { caps: false, ..raw })
+}
+
+/// The full-width character for `vk` (`shift` held) in the Caps-on Chinese-mode set, or `None` when the key is not in it.
+fn caps_fullwidth_char(vk: u32, shift: bool) -> Option<char> {
+    if vk == 0x20 {
+        return Some(if shift { ' ' } else { '\u{3000}' });
+    }
+    if !shift {
+        return None;
+    }
+    let ascii = if (0x41..=0x5A).contains(&vk) {
+        char::from_u32(vk + 0x20)?
+    } else if (0x30..=0x39).contains(&vk) {
+        shift_ascii_char(char::from_u32(vk)?)?
+    } else {
+        let &(_, base) = OEM.iter().find(|(v, _)| *v == vk)?;
+        shift_ascii_char(base)?
+    };
+    char::from_u32(u32::from(ascii) + 0xFEE0)
 }
 
 /// Returns `true` for typing keys (printable ASCII letters/digits/symbols without Ctrl/Alt/Win/Caps,
@@ -1097,6 +1141,75 @@ mod tests {
         }
         for vk in [0x00u32, 0x10, 0xA0, 0xA1, 0x14, 0x20, 0x47, 0x5B, 0x5C, 0x70] {
             assert!(!is_ctrl_or_alt_vk(vk), "unexpected non-Ctrl/Alt vk {vk:#x}");
+        }
+    }
+
+    /// WIN-CAPS-SHIFT-1 §2.2: the 47 `Shift+` keys of the full-width table, with the character each one gives.
+    const CAPS_FULLWIDTH: [(u32, char); 47] = [
+        (0x41, 'ａ'), (0x42, 'ｂ'), (0x43, 'ｃ'), (0x44, 'ｄ'), (0x45, 'ｅ'), (0x46, 'ｆ'), (0x47, 'ｇ'), (0x48, 'ｈ'), (0x49, 'ｉ'),
+        (0x4A, 'ｊ'), (0x4B, 'ｋ'), (0x4C, 'ｌ'), (0x4D, 'ｍ'), (0x4E, 'ｎ'), (0x4F, 'ｏ'), (0x50, 'ｐ'), (0x51, 'ｑ'), (0x52, 'ｒ'),
+        (0x53, 'ｓ'), (0x54, 'ｔ'), (0x55, 'ｕ'), (0x56, 'ｖ'), (0x57, 'ｗ'), (0x58, 'ｘ'), (0x59, 'ｙ'), (0x5A, 'ｚ'),
+        (0x31, '！'), (0x32, '＠'), (0x33, '＃'), (0x34, '＄'), (0x35, '％'), (0x36, '＾'), (0x37, '＆'), (0x38, '＊'), (0x39, '（'), (0x30, '）'),
+        (0xBA, '：'), (0xBF, '？'), (0xC0, '～'), (0xDB, '｛'), (0xDC, '｜'), (0xDD, '｝'), (0xDE, '＂'), (0xBB, '＋'), (0xBD, '＿'), (0xBC, '＜'), (0xBE, '＞'),
+    ];
+
+    #[test]
+    fn caps_route_gives_every_full_width_key_of_the_table() {
+        let caps_shift = Mods { caps: true, shift: true, ..plain() };
+        for (vk, want) in CAPS_FULLWIDTH {
+            assert!(caps_route(caps_shift, vk, Some(1), false, false, false, false) == CapsRoute::FullWidth(want), "vk {vk:#x}");
+        }
+        let caps = Mods { caps: true, ..plain() };
+        assert!(caps_route(caps, 0x20, Some(1), false, false, false, false) == CapsRoute::FullWidth('\u{3000}'));
+        assert!(caps_route(caps_shift, 0x20, Some(1), false, false, false, false) == CapsRoute::FullWidth(' '));
+    }
+
+    #[test]
+    fn caps_route_clears_caps_only_in_scheme_1_chinese_mode_without_ctrl() {
+        let caps = Mods { caps: true, ..plain() };
+        let caps_shift = Mods { shift: true, ..caps };
+        let cleared = |m: Mods| CapsRoute::Keys(Mods { caps: false, ..m });
+        // Plain Zhuyin keys compose as with Caps off (no full-width for unshifted keys other than Space).
+        for vk in [0x41, 0x31, 0xBC, 0xBE, 0xBF, 0xBD, 0xBA] {
+            assert!(caps_route(caps, vk, Some(1), false, false, false, false) == cleared(caps), "vk {vk:#x}");
+        }
+        // Composing, a window, or a key pending: Caps cleared, never full-width (rule 21 then sends `A` as with Caps off).
+        for (composing, sel, pending) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(caps_route(caps_shift, 0x41, Some(1), false, composing, sel, pending) == cleared(caps_shift));
+            assert!(caps_route(caps, 0x20, Some(1), false, composing, sel, pending) == cleared(caps));
+        }
+        // Scheme 0, scheme 2, no config yet, English mode, Ctrl: untouched (rule 1 keeps refusing `MOD_CAPS`).
+        for (scheme, ascii, m) in [
+            (Some(0), false, caps_shift),
+            (Some(2), false, caps_shift),
+            (None, false, caps_shift),
+            (Some(1), true, caps_shift),
+            (Some(1), false, Mods { ctrl: true, ..caps_shift }),
+            (Some(1), false, Mods { ctrl: true, ..caps }),
+        ] {
+            assert!(caps_route(m, 0x41, scheme, ascii, false, false, false) == CapsRoute::Keys(m), "scheme {scheme:?} ascii {ascii}");
+            assert!(caps_route(m, 0x20, scheme, ascii, false, false, false) == CapsRoute::Keys(m));
+        }
+        // Alt or Win: no full-width; Caps cleared like any other non-Ctrl key.
+        for m in [Mods { alt: true, ..caps_shift }, Mods { win: true, ..caps_shift }] {
+            assert!(caps_route(m, 0x41, Some(1), false, false, false, false) == cleared(m));
+        }
+        // Caps off: untouched whatever the scheme.
+        assert!(caps_route(Mods { shift: true, ..plain() }, 0x41, Some(1), false, false, false, false) == CapsRoute::Keys(Mods { shift: true, ..plain() }));
+        // Keys outside the table with Shift (Enter, keypad, arrows): cleared, no full-width.
+        for vk in [0x0D, 0x60, 0x25, 0x70] {
+            assert!(caps_route(caps_shift, vk, Some(1), false, false, false, false) == cleared(caps_shift), "vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn scheme_0_caps_keys_stay_refused() {
+        // WIN-CAPS-SHIFT-1 §3: scheme 0 keeps today's rule 1 (passthrough, no full-width).
+        let c0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        let caps = Mods { caps: true, ..plain() };
+        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps)] {
+            let CapsRoute::Keys(routed) = caps_route(m, vk, Some(0), false, false, false, false) else { panic!("vk {vk:#x}") };
+            assert!(!may_eat(&c0, false, false, key(vk, routed)), "vk {vk:#x}");
         }
     }
 }
