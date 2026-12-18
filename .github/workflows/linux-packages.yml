@@ -302,7 +302,11 @@ jobs:
         arch: [x86_64, aarch64]
     name: install (${{ matrix.cell.distro }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # A cell normally takes 2-4 minutes. On 2026-12-18 aarch64 Fedora cells were cancelled at the old 30-minute limit four times
+    # (fedora-44 twice, fedora-45 twice) while dnf was still fetching from metalink-picked mirrors: one fedora-45 run was at package
+    # 83 of 311 after a mirror answered HTTP 500, the other printed nothing for 29 minutes after the fedora repo loaded.
+    # packaging/linux/fedora-mirrors.sh now pins the mirrors and makes dnf drop a stalled one; 45 minutes leaves room for retries.
+    timeout-minutes: 45
     env:
       IMAGE: ${{ matrix.cell.image }}
       FMT: ${{ matrix.cell.fmt }}
@@ -331,7 +335,7 @@ jobs:
         run: |
           mkdir -p "$T"
           cp "$RUNNER_TEMP"/engine/*."$FMT" "$RUNNER_TEMP"/data/*."$FMT" "$T/"
-          cp packaging/linux/install-test.sh linux/engine/e2e/e2e-installed.sh linux/engine/e2e/ibus_e2e.py linux/fcitx5/e2e/fcitx5-e2e-installed.sh "$T/"
+          cp packaging/linux/install-test.sh packaging/linux/fedora-mirrors.sh linux/engine/e2e/e2e-installed.sh linux/engine/e2e/ibus_e2e.py linux/fcitx5/e2e/fcitx5-e2e-installed.sh "$T/"
           for name in bopomola-engine bopomola-settings bopomola-fcitx5 bopomola-data; do
             bash packaging/linux/build.sh expected "$FMT" "$name" > "$T/expected-$name.txt"
           done
