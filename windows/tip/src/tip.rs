@@ -239,6 +239,8 @@ pub(crate) trait PendingKeySessionPort<S> {
     fn reap_pending_key(&mut self, wait_ms: Option<u64>) -> ReapResult;
     fn escape_pending_key(&mut self);
     fn ascii_on_cfg(&self) -> bool;
+    /// `key_scheme` of the live or last-seen config (`None` before any `Welcome`), for `keys::caps_route`.
+    fn key_scheme(&self) -> Option<u8>;
     fn allows_left_context_for(&self, k: Key) -> bool;
     fn sample_allow_learning(&mut self) -> bool;
     fn read_left_context(&mut self) -> Vec<u16>;
@@ -366,7 +368,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     t0_us: u64,
 ) -> NextKeyOutcome<S> {
     // WIN-CAPS-SHIFT-1 §2.2: scheme 1 Chinese mode sees Caps off; with a key pending there is never a full-width insert.
-    let mods = match keys::caps_route(mods, vk, last_key_scheme(), ascii_mode, true, false, true) {
+    let mods = match keys::caps_route(mods, vk, port.key_scheme(), ascii_mode, true, false, true) {
         keys::CapsRoute::Keys(m) => m,
         keys::CapsRoute::FullWidth(_) => mods,
     };
@@ -695,6 +697,7 @@ fn last_key_scheme() -> Option<u8> {
     client::last_config().map(|c| c.key_scheme)
 }
 
+#[cfg(windows)]
 fn ascii_on_last_config() -> bool {
     client::last_config().is_none_or(|c| c.ascii_on())
 }
@@ -1834,6 +1837,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     }
     fn ascii_on_cfg(&self) -> bool {
         ascii_on_last_config()
+    }
+    fn key_scheme(&self) -> Option<u8> {
+        last_key_scheme()
     }
     fn allows_left_context_for(&self, k: Key) -> bool {
         self.svc.active.get() && leftctx::should_read_for_key(k) && client::allows_left_context()
@@ -5619,6 +5625,7 @@ mod tests {
         read_left_calls: u32,
         left_context_value: Vec<u16>,
         ascii_on_cfg: bool,
+        key_scheme: Option<u8>,
         now_us: u64,
         timings: Vec<(u32, u64, u64)>,
         kind_reset_calls: u32,
@@ -5648,6 +5655,7 @@ mod tests {
                 read_left_calls: 0,
                 left_context_value: "前文".encode_utf16().collect(),
                 ascii_on_cfg: true,
+                key_scheme: None,
                 now_us: 1_800_000,
                 timings: Vec::new(),
                 kind_reset_calls: 0,
@@ -5737,6 +5745,9 @@ mod tests {
         }
         fn ascii_on_cfg(&self) -> bool {
             self.ascii_on_cfg
+        }
+        fn key_scheme(&self) -> Option<u8> {
+            self.key_scheme
         }
         fn allows_left_context_for(&self, k: Key) -> bool {
             crate::leftctx::should_read_for_key(k)
@@ -6364,21 +6375,6 @@ mod tests {
         ));
     }
 
-    /// Sets this test thread's `client::last_config()` and restores the previous value on drop.
-    struct CapsCfgGuard(Option<ClientConfig>);
-    impl CapsCfgGuard {
-        fn set(cfg: Option<ClientConfig>) -> Self {
-            let prev = client::last_config();
-            client::set_test_last_config(cfg);
-            Self(prev)
-        }
-    }
-    impl Drop for CapsCfgGuard {
-        fn drop(&mut self) {
-            client::set_test_last_config(self.0);
-        }
-    }
-
     #[test]
     fn caps_on_scheme_1_test_key_down_decides_like_caps_off_except_the_full_width_set() {
         // WIN-CAPS-SHIFT-1 §3: raw Caps-on Mods go in; full-width is computed before Caps is cleared.
@@ -6416,9 +6412,9 @@ mod tests {
 
     #[test]
     fn caps_on_scheme_1_pending_next_key_sends_and_inserts_like_caps_off() {
-        let _g = CapsCfgGuard::set(Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() }));
         let run = |vk: u32, mods: Mods, handled: bool| {
             let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+            port.key_scheme = Some(1);
             let mut reply = out_with("ㄇ", "", -1, 0, vec![]);
             if !handled {
                 reply = out_with("", "他", -1, 0, vec![]);
