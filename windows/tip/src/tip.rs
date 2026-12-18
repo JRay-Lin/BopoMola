@@ -752,12 +752,12 @@ pub(crate) fn decide_test_key_down(
         return TestKeyDecision::PassKeepKind;
     }
     // WIN-CAPS-SHIFT-1 §2.2: full-width first, on the raw Mods; only then is Caps cleared (scheme 1 Chinese mode).
-    // Caps on with no live connection: the last-seen scheme is missing (a thread that never connected) or may be stale (changed while
-    // the pipe was idle-closed). Decide as scheme 1 and connect first; `eat_after_ready` then settles the key under the live scheme,
-    // so a cold thread composes with Caps on instead of passing every key through until a Caps-off key connects it.
+    // Caps on with no live connection, or a cached connection that may be stale (`key_scheme == 0` when the host restarted as 1):
+    // decide as scheme 1 while idle and connect first; `eat_after_ready` then settles the key under the live scheme,
+    // so neither a cold thread nor a stale scheme-0 slot passes Caps keys through when the live host is scheme 1.
     let idle = !has_comp && !window && !has_pending_key;
-    let cold_caps = mods.caps && live_cfg.is_none() && idle;
-    let route_scheme = if cold_caps { Some(1) } else { scheme };
+    let route_as_s1 = mods.caps && idle && live_cfg.is_none_or(|cfg| cfg.key_scheme != 1);
+    let route_scheme = if route_as_s1 { Some(1) } else { scheme };
     let mods = match keys::caps_route(mods, vk, route_scheme, ascii_mode, has_comp, window, has_pending_key) {
         keys::CapsRoute::FullWidth(_) => return if idle { TestKeyDecision::NeedReadyCheck } else { TestKeyDecision::Eat },
         keys::CapsRoute::Keys(m) => m,
@@ -774,6 +774,8 @@ pub(crate) fn decide_test_key_down(
     };
     let eat = if composing {
         may_eat(&ClientConfig::default(), true, window, k)
+    } else if route_as_s1 {
+        may_eat(&ClientConfig { key_scheme: 1, ..live_cfg.unwrap_or_default() }, false, false, k)
     } else {
         match live_cfg {
             Some(cfg) => may_eat(&cfg, false, false, k),
@@ -3899,9 +3901,8 @@ impl TextService_Impl {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
-                    let fail_mods = route_mods(last_key_scheme());
-                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, fail_mods));
-                    self.maybe_show_passthrough_idle_hint(ctx, vk, fail_mods, ascii_mode);
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, raw_mods, ascii_mode);
                     return Ok(false);
                 }
                 // Cold-start / post-60s-idle reconnect: Welcome just populated `LAST_CONFIG`;
@@ -6440,11 +6441,14 @@ mod tests {
         // A window or a pending key: Caps cleared, Shift+A decided as with Caps off.
         assert!(d(0x41, Mods { shift: true, ..caps }, false, true, false, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, true, false, None, Some(1)));
         assert!(d(0x41, Mods { shift: true, ..caps }, false, false, true, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, false, true, None, Some(1)));
-        // Live connection with scheme 0: today's rule 1 (Caps keys pass through, no full-width).
+        // Live connection with scheme 0 while idle: goes through NeedReadyCheck for Caps keys that scheme 1 would eat (so a
+        // restarted host now on scheme 1 is discovered via `client::ready()` and `eat_after_ready` settles scheme 0 vs 1).
         let s0_cfg = Some(ClientConfig { key_scheme: 0, ..ClientConfig::default() });
         for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x41, caps)] {
-            assert!(d(vk, m, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind, "scheme 0 vk {vk:#x}");
+            assert!(d(vk, m, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::NeedReadyCheck, "scheme 0 idle vk {vk:#x}");
         }
+        // In scheme 0 with a live connection, an idle Ctrl+Caps key still passes through.
+        assert!(d(0x41, Mods { ctrl: true, ..caps }, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind);
         // English mode: passes through.
         assert!(decide_test_key_down(0x41, Mods { shift: true, ..caps }, false, false, false, false, true, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
         // Ctrl+Caps+, stays refused.
