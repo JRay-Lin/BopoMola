@@ -4,6 +4,7 @@
 
 use crate::learn::{context_key, fine_key, mid_key, is_single, newword_score, record_key, Learner, Level, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX};
 use crate::lmidx::{self, LmIdxError};
+use crate::engine::AssetMode;
 use crate::trigram::{MapError, MappedBytes, StagedBytes, Tri, TriCtx, TriMemo};
 use crate::{Error, Lexicon, PER_KEY};
 use std::collections::{HashMap, HashSet};
@@ -155,10 +156,11 @@ fn kn_beta(kn: &Kn, profile: Option<Profile>) -> f64 {
 /// Opens `path` once and maps it temporarily for load-time validation, turning a 0-byte regular file into an empty `Mem`
 /// buffer so `parse_staged*` reports `Format` (matching `std::fs::read`), while missing, non-regular, unreadable, or
 /// past-`isize::MAX` paths remain `LmError::Io`.
-fn staged_or_empty(path: &Path) -> Result<StagedBytes, LmError> {
-    // SAFETY: callers follow the read-only staging contract (no in-place rewrite or truncation while `TempMapped` is alive;
-    // build_lm.py, build_classes.py, kn_cont.py, build_trigram.py and install paths replace files by rename).
-    match unsafe { StagedBytes::open_staged(path, None) } {
+/// With `AssetMode::SpeedFirst` the file is mapped whole and kept mapped (SPEEDFIRST-FULLMAP §1.1).
+fn staged_or_empty(path: &Path, mode: AssetMode) -> Result<StagedBytes, LmError> {
+    // SAFETY: callers follow the read-only staging contract (no in-place rewrite or truncation while `TempMapped` is alive, and in speed
+    // first while the `Lm` lives; build_lm.py, build_classes.py, kn_cont.py, build_trigram.py and install paths replace files by rename).
+    match unsafe { StagedBytes::open_staged_mode(path, None, mode) } {
         Ok(s) => Ok(s),
         Err(MapError::Empty) => Ok(StagedBytes::Mem(Vec::new())),
         Err(MapError::Io | MapError::TooLarge) => Err(LmError::Io),
@@ -433,6 +435,8 @@ enum TriSlot {
     /// Inactive profile path beside `bigram.sjlm`; opened, mapped and parsed at most once on first `Lm::ensure_tri`.
     Deferred {
         path: std::path::PathBuf,
+        /// How the table is read once opened: the load mode of the `Lm` it belongs to.
+        mode: AssetMode,
         cell: OnceLock<Result<Option<Tri>, ()>>,
     },
 }
@@ -880,6 +884,24 @@ impl Lm {
         self.tri_of_profile(profile).map(Tri::is_block_cached)
     }
 
+    /// Per file this `Lm` reads (SPEEDFIRST-FULLMAP §2.2): `Some(true)` a whole-file mapping, `Some(false)` read through `BlockCache`,
+    /// `None` not loaded or in memory.
+    #[cfg(test)]
+    pub(crate) fn file_backings(&self) -> Vec<(&'static str, Option<bool>)> {
+        let idx = match &self.layout {
+            LmLayout::V1 { voff: IdxTab::Mapped { img, .. }, .. } => img.whole_mapped(),
+            _ => None,
+        };
+        vec![
+            ("bigram.sjlm", self.raw.whole_mapped()),
+            ("bigram.sjli", idx),
+            ("classes.sjc", self.classes.as_ref().and_then(|c| c.raw.whole_mapped())),
+            ("kn.sjkn", self.kn.as_ref().and_then(|k| k.raw.whole_mapped())),
+            ("trigram.sjt3", self.tri_of_profile(Profile::Formal).and_then(Tri::whole_mapped)),
+            ("trigram-chat.sjt3", self.tri_of_profile(Profile::Chat).and_then(Tri::whole_mapped)),
+        ]
+    }
+
     /// The model at `path` and the `classes.sjc` beside it (docs/spec/models.md §2.2). A missing or mismatching class
     /// file is an error, never a silent fallback. A `kn.sjkn` beside the model switches the Kneser-Ney term on
     /// (docs/spec/decoder.md §3.3); one that does not match the model is an error too.
@@ -906,23 +928,29 @@ impl Lm {
     ///
     /// The model's index file is never read here (`load_indexed` and `load_indexed_for_profile` are the entries that read it): a `.sjli` beside the model plays no part.
     pub fn load_opts(path: &Path, classes: bool, kn: bool, tri: &[Profile]) -> Result<Lm, LmError> {
-        Lm::load_full(path, classes, kn, tri, None)
+        Lm::load_full(path, classes, kn, tri, None, AssetMode::MemoryFirst)
     }
 
     /// `load` for the engine's main model, with the word offsets and the back-off weights read in place from the model's index file
     /// (`idx`; docs/spec/models.md §2.4) instead of built on the heap. The parse checks every element of the file against the model; a
     /// file that fails anything is `LmError::Index(kind)`, never the heap tables instead.
     pub fn load_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
-        Lm::load_full(path, true, true, &[Profile::Chat, Profile::Formal], Some(idx))
+        Lm::load_full(path, true, true, &[Profile::Chat, Profile::Formal], Some(idx), AssetMode::MemoryFirst)
+    }
+
+    /// `load_opts` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` every file it reads is mapped whole for the
+    /// `Lm`'s life (the evaluation CLI's `--asset-mode`, `ColloquialTable::load_mode`). The checks and every value read are the same.
+    pub fn load_opts_mode(path: &Path, classes: bool, kn: bool, tri: &[Profile], mode: AssetMode) -> Result<Lm, LmError> {
+        Lm::load_full(path, classes, kn, tri, None, mode)
     }
 
     /// `load_indexed` of the model alone (no class file, no Kneser-Ney side file, no trigram table): what checks an index file.
     pub(crate) fn load_plain_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
-        Lm::load_full(path, false, false, &[], Some(idx))
+        Lm::load_full(path, false, false, &[], Some(idx), AssetMode::MemoryFirst)
     }
 
-    fn load_full(path: &Path, classes: bool, kn: bool, tri: &[Profile], idx: Option<LmIdxFrom<'_>>) -> Result<Lm, LmError> {
-        let model = staged_or_empty(path)?;
+    fn load_full(path: &Path, classes: bool, kn: bool, tri: &[Profile], idx: Option<LmIdxFrom<'_>>, mode: AssetMode) -> Result<Lm, LmError> {
+        let model = staged_or_empty(path, mode)?;
         // SEC-SJLM2-05: detect SJLM0002 before touching any `.sjli` file.
         // Beside ignores `.sjli` (zero stat/open); explicit File/Image rejects with UnsupportedModel.
         let is_v2 = model.starts_with(MAGIC_V2);
@@ -935,7 +963,7 @@ impl Lm {
             match idx {
                 None => None,
                 Some(LmIdxFrom::Image(b)) => Some(StagedBytes::Mem(b)),
-                Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64).map_err(LmError::Index)?),
+                Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64, mode).map_err(LmError::Index)?),
                 Some(LmIdxFrom::Beside) => {
                     let side = path.with_extension(lmidx::EXT);
                     if side == path {
@@ -944,7 +972,7 @@ impl Lm {
                         // `symlink_metadata`: only no entry at all means the heap tables (as for the lexicon file).
                         match std::fs::symlink_metadata(&side) {
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                            _ => Some(lmidx::open(&side, model.len() as u64).map_err(LmError::Index)?),
+                            _ => Some(lmidx::open(&side, model.len() as u64, mode).map_err(LmError::Index)?),
                         }
                     }
                 }
@@ -955,7 +983,7 @@ impl Lm {
         // (e.g. 0-byte model + missing `classes.sjc` -> `LmError::Io`).
         let lm_res = Lm::parse_staged_idx(model, idx);
         let mut lm = if classes {
-            let c = staged_or_empty(&path.with_file_name("classes.sjc"))?;
+            let c = staged_or_empty(&path.with_file_name("classes.sjc"), mode)?;
             let mut lm = lm_res?;
             lm.add_classes_staged(c)?;
             lm
@@ -965,17 +993,17 @@ impl Lm {
         if kn {
             if let Some(side) = beside(path, "kn.sjkn").map_err(|_| LmError::KnSide)? {
                 // SAFETY: same read-only staging contract as the model and trigram tables; tools/kn_cont.py and install paths replace by rename.
-                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::KnSide)?;
+                let staged = unsafe { StagedBytes::open_staged_mode(&side, None, mode) }.map_err(|_| LmError::KnSide)?;
                 lm.add_kn_staged(staged)?;
             }
         }
         for &profile in tri {
-            // Validated via TempMapped then switched to BlockFile + BlockCache (docs/spec/decoder.md §3.5). The same "exists" test as `beside`.
+            // Validated via TempMapped then switched to BlockFile + BlockCache (docs/spec/decoder.md §3.5), or speed first kept mapped. The same "exists" test as `beside`.
             if let Some(side) = beside(path, tri_file(profile)).map_err(|_| LmError::TriTable)? {
                 // SAFETY: nothing rewrites this file in place while `TempMapped` is alive. The App's Resources and a user's data/lm are
                 // replaced only by rename (scripts/install-ime.sh, the installer, the Homebrew cask), and tools/build_trigram.py writes a
                 // temp file and renames it onto the target.
-                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::TriTable)?;
+                let staged = unsafe { StagedBytes::open_staged_mode(&side, None, mode) }.map_err(|_| LmError::TriTable)?;
                 lm.add_tri_staged(profile, staged)?;
             }
         }
@@ -1042,27 +1070,34 @@ impl Lm {
     ///
     /// Retained as a public/test API without `.sjli` index loading; `Engine::load_lm` uses [`Lm::load_indexed_for_profile`].
     pub fn load_for_profile(path: &Path, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, true, true, active, None)
+        Lm::load_lazy(path, true, true, active, None, AssetMode::MemoryFirst)
     }
 
     /// `load_for_profile` with the model's index file read as `load_indexed` reads it (docs/spec/models.md §2.4): the engine's main model.
     pub fn load_indexed_for_profile(path: &Path, idx: LmIdxFrom<'_>, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, true, true, active, Some(idx))
+        Lm::load_indexed_for_profile_mode(path, idx, active, AssetMode::MemoryFirst)
+    }
+
+    /// `load_indexed_for_profile` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` the model, its index file,
+    /// classes.sjc, kn.sjkn and both trigram tables (the deferred one too, when `ensure_tri` opens it) are mapped whole for the `Lm`'s
+    /// life instead of read through `BlockCache` (SPEEDFIRST-FULLMAP §1.1). The checks and every value read are the same in both modes.
+    pub fn load_indexed_for_profile_mode(path: &Path, idx: LmIdxFrom<'_>, active: Profile, mode: AssetMode) -> Result<Lm, LmError> {
+        Lm::load_lazy(path, true, true, active, Some(idx), mode)
     }
 
     /// `load_opts` for a single active profile with the inactive profile deferred (`TriSlot::Deferred`, zero syscalls/mmap until `ensure_tri`).
     #[cfg(test)]
     pub(crate) fn load_opts_lazy(path: &Path, classes: bool, kn: bool, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, classes, kn, active, None)
+        Lm::load_lazy(path, classes, kn, active, None, AssetMode::MemoryFirst)
     }
 
-    fn load_lazy(path: &Path, classes: bool, kn: bool, active: Profile, idx: Option<LmIdxFrom<'_>>) -> Result<Lm, LmError> {
-        let mut lm = Lm::load_full(path, classes, kn, &[active], idx)?;
+    fn load_lazy(path: &Path, classes: bool, kn: bool, active: Profile, idx: Option<LmIdxFrom<'_>>, mode: AssetMode) -> Result<Lm, LmError> {
+        let mut lm = Lm::load_full(path, classes, kn, &[active], idx, mode)?;
         let other = match active {
             Profile::Chat => Profile::Formal,
             Profile::Formal => Profile::Chat,
         };
-        let slot = TriSlot::Deferred { path: path.with_file_name(tri_file(other)), cell: OnceLock::new() };
+        let slot = TriSlot::Deferred { path: path.with_file_name(tri_file(other)), mode, cell: OnceLock::new() };
         match other {
             Profile::Chat => lm.tri_chat = slot,
             Profile::Formal => lm.tri_formal = slot,
@@ -1080,13 +1115,13 @@ impl Lm {
         };
         match slot {
             TriSlot::Loaded(_) => Ok(()),
-            TriSlot::Deferred { path, cell } => {
+            TriSlot::Deferred { path, mode, cell } => {
                 let res = cell.get_or_init(|| match std::fs::symlink_metadata(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(_) => Err(()),
                     Ok(_) => {
                         // SAFETY: same read-only staging contract as `load_opts` (docs/spec/models.md §2.2).
-                        let staged = unsafe { StagedBytes::open_staged(path, None) }.map_err(|_| ())?;
+                        let staged = unsafe { StagedBytes::open_staged_mode(path, None, *mode) }.map_err(|_| ())?;
                         let tri = Tri::parse_staged(staged, self.v, &self.sha).map_err(|_| ())?;
                         Ok(Some(tri))
                     }
@@ -2366,6 +2401,10 @@ impl Lm {
                 return Some(SliceOrTemp::Borrowed(s));
             }
             let bf = m.block_file()?;
+            // Speed first: the file is already mapped whole for the `Lm`'s life.
+            if let Some(s) = bf.mapped_slice() {
+                return Some(SliceOrTemp::Borrowed(s));
+            }
             // SAFETY: `bf` holds the exact validated regular immutable file opened at load time under
             // the caller's no-in-place-mutation contract; `TempMapped` is `!Send + !Sync` and drops
             // before startup returns.
@@ -3412,6 +3451,15 @@ impl CappedCore {
     #[cfg(test)]
     pub(crate) fn is_block_cached(&self) -> bool {
         matches!(&self.ents, CappedEnts::Mapped { image, .. } if image.is_block_cached())
+    }
+
+    /// `predidx-core.sjpi`'s backing, as `Lm::file_backings` gives it (`None`: built, no file).
+    #[cfg(test)]
+    pub(crate) fn image_whole_mapped(&self) -> Option<bool> {
+        match &self.ents {
+            CappedEnts::Mapped { image, .. } => image.whole_mapped(),
+            CappedEnts::Built(_) => None,
+        }
     }
 
     /// Resolves `demote` over borrowed little-endian `capped_ents` bytes (over `TempMapped` before unmapping into `BlockFile`).

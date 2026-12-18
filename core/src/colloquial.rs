@@ -77,7 +77,12 @@ pub struct ColloquialTable {
 impl ColloquialTable {
     /// The table at `path` read as a plain bigram (no classes, no Kneser-Ney, no trigram, whatever sits beside the file).
     pub fn load(path: &Path) -> Result<ColloquialTable, ColloquialError> {
-        let lm = Lm::load_opts(path, false, false, &[]).map_err(|_: LmError| ColloquialError::Table)?;
+        ColloquialTable::load_mode(path, crate::engine::AssetMode::MemoryFirst)
+    }
+
+    /// `load` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` the file is mapped whole for the table's life.
+    pub fn load_mode(path: &Path, mode: crate::engine::AssetMode) -> Result<ColloquialTable, ColloquialError> {
+        let lm = Lm::load_opts_mode(path, false, false, &[], mode).map_err(|_: LmError| ColloquialError::Table)?;
         // `Lm` has no vocabulary-size accessor: `identity().1` is V + 1 (the length of the word-offset table), so N + V + 1 is
         // N + identity().1.
         let n1 = lm.total() as f64 + lm.identity().1 as f64;
@@ -166,7 +171,12 @@ impl Colloquial {
 
     /// `with_table_lexicon` on the table at `table`.
     pub fn load_with_lexicon(table: &Path, lex: Arc<Lexicon>) -> Result<Colloquial, ColloquialError> {
-        Ok(Colloquial::with_table_lexicon(Arc::new(ColloquialTable::load(table)?), lex))
+        Colloquial::load_with_lexicon_mode(table, lex, crate::engine::AssetMode::MemoryFirst)
+    }
+
+    /// `load_with_lexicon` with the table read in load mode `mode` (`ColloquialTable::load_mode`; the evaluation CLI's `--asset-mode`).
+    pub fn load_with_lexicon_mode(table: &Path, lex: Arc<Lexicon>, mode: crate::engine::AssetMode) -> Result<Colloquial, ColloquialError> {
+        Ok(Colloquial::with_table_lexicon(Arc::new(ColloquialTable::load_mode(table, mode)?), lex))
     }
 
     /// `load` with the base lexicon and the overlay read from `lexicon_dir` (`mcbpmf-data.txt`, `overlay-add.tsv`): the one place the engine

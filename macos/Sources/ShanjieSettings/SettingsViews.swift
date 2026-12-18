@@ -173,7 +173,7 @@ struct SettingsPageForm: View {
     /// The load-mode row (docs/spec/c-abi.md §5.6; the same wording on Windows and Linux). The measured memory and latency of both modes are
     /// added to the popover per machine once measured; until then it says what the switch does, not that it is faster or smaller.
     static let speedFirstTitle = "速度優先"
-    static let speedFirstInfo = "開啟後，主詞庫與會意模型在輸入法執行期間留在記憶體裡；關閉時用到才讀取。切換後輸入法會重新載入。"
+    static let speedFirstInfo = "開啟後，詞庫與模型檔在輸入法執行期間留在記憶體裡；關閉時用到才讀取。切換後輸入法會重新載入。"
     /// The ⓘ popover's text width: about 24 CJK characters of body text a line; not measured against any reference.
     private static let infoPopoverWidth: CGFloat = 300
     /// The four pair checkboxes, in the order of the bits of `shanjie_engine_set_fuzzy` (docs/spec/decoder.md §6.2).

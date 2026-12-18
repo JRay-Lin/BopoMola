@@ -14,8 +14,8 @@
 //!   next_u24[E] + cnt_low[E] + cnt_ov, hi_idx[n_hi_back] + hi_back:f64[n_hi_back] (deg >= 16).
 //!
 //! Both formats are kept on disk (nothing is copied into heap arrays) and validated through a temporary read-only mapping (`TempMapped`),
-//! then unmapped and read on demand through `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5) or, in tests,
-//! a `Vec<u8>`. `parse_staged` checks all invariants the lookups rely on before unmapping; runtime reads fail closed if the file
+//! then unmapped and read on demand through `BlockFile` + the shared 4 KiB `BlockCache` (docs/spec/decoder.md §3.5), or, speed first
+//! (docs/spec/c-abi.md §5.6), validated on a whole-file mapping that is then kept as `BlockFile`'s mapped backing; in tests, a `Vec<u8>`. `parse_staged` checks all invariants the lookups rely on before unmapping; runtime reads fail closed if the file
 //! is externally truncated. R2: errors carry no content.
 
 use crate::block_cache::BlockFile;
@@ -28,11 +28,13 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 /// Where a table's bytes live during load-time validation: a temporary read-only file mapping (`TempMapped`)
-/// paired with the same open `File` handle, or memory (`Vec<u8>`).
+/// paired with the same open `File` handle, a whole-file mapping kept afterwards (speed first), or memory (`Vec<u8>`).
 ///
 /// Field order (`SEC-BC-01`): `map` is declared strictly before `file` so error-path drop unmaps before closing `file`.
 pub(crate) enum StagedBytes {
     Staged { map: TempMapped, file: Arc<File>, len: usize },
+    /// Speed first (SPEEDFIRST-FULLMAP §1.1): the whole file mapped read-only; validated on this mapping, then sealed and kept.
+    Whole(crate::mmap::StagedMapped),
     Mem(Vec<u8>),
 }
 
@@ -48,6 +50,19 @@ impl StagedBytes {
         Ok(StagedBytes::Staged { map, file: Arc::new(file), len })
     }
 
+    /// `open_staged`, or with `AssetMode::SpeedFirst` a whole-file mapping kept for the handle's life (docs/spec/c-abi.md §5.6).
+    ///
+    /// # Safety
+    /// As `open_staged`; in speed first for as long as the handle lives: a page past a new end is a SIGBUS (docs/spec/models.md §2.2).
+    pub(crate) unsafe fn open_staged_mode(path: &Path, max: Option<u64>, mode: crate::engine::AssetMode) -> Result<StagedBytes, MapError> {
+        if mode == crate::engine::AssetMode::SpeedFirst {
+            // SAFETY: caller's read-only contract passed on, extended to the handle's life.
+            return Ok(StagedBytes::Whole(unsafe { crate::mmap::StagedMapped::open_bounded(path, max)? }));
+        }
+        // SAFETY: caller's read-only contract passed on.
+        unsafe { StagedBytes::open_staged(path, max) }
+    }
+
     /// Drops the temporary mapping completely and hands the same open `File` handle to `BlockFile`.
     pub(crate) fn into_cached(self) -> MappedBytes {
         match self {
@@ -55,6 +70,7 @@ impl StagedBytes {
                 drop(map);
                 MappedBytes::Cached(BlockFile::from_open_file(file, len))
             }
+            StagedBytes::Whole(m) => MappedBytes::Cached(BlockFile::from_mapped(m.seal())),
             StagedBytes::Mem(v) => MappedBytes::Mem(v),
         }
     }
@@ -66,12 +82,13 @@ impl Deref for StagedBytes {
     fn deref(&self) -> &[u8] {
         match self {
             StagedBytes::Staged { map, .. } => map,
+            StagedBytes::Whole(m) => m,
             StagedBytes::Mem(v) => v,
         }
     }
 }
 
-/// Where a table's bytes live after validation: `BlockFile` backed by the shared 4 KiB `BlockCache` (shipping path),
+/// Where a table's bytes live after validation: `BlockFile` (backed by the shared 4 KiB `BlockCache`, or speed first by a kept mapping),
 /// or memory (tests, `Lm::parse`, `Lm::add_kn`, `Lm::add_tri_for`, 0-byte empty).
 pub(crate) enum MappedBytes {
     Cached(BlockFile),
@@ -87,6 +104,12 @@ impl MappedBytes {
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
         self.is_block_cached()
+    }
+
+    /// `Some(true)`: a `BlockFile` over a whole-file mapping (speed first); `Some(false)`: a `BlockFile` read through `BlockCache`; `None`: memory.
+    #[cfg(test)]
+    pub(crate) fn whole_mapped(&self) -> Option<bool> {
+        self.block_file().map(BlockFile::is_mapped)
     }
 
     #[inline]
@@ -727,6 +750,11 @@ impl Tri {
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
         self.raw.is_mapped()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn whole_mapped(&self) -> Option<bool> {
+        self.raw.whole_mapped()
     }
 
     /// Format version (`1` for `SJT30001`, `2` for `SJT30002`).
