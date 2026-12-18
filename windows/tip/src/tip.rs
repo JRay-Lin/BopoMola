@@ -363,12 +363,10 @@ pub(crate) enum NextKeyOutcome<S> {
 pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     port: &mut P,
     vk: u32,
-    mods: Mods,
+    raw_mods: Mods,
     ascii_mode: bool,
     t0_us: u64,
 ) -> NextKeyOutcome<S> {
-    // WIN-CAPS-SHIFT-1 §2.2: scheme 1 Chinese mode clears Caps before map_key/may_eat/passthrough_ascii.
-    let mods = keys::route_caps(mods, port.key_scheme(), ascii_mode);
     let outcome_n = match port.reap_pending_key(Some(client::REPLY_MS)) {
         ReapResult::Failed { .. } => {
             let _ = port.take_pending_meta();
@@ -399,6 +397,8 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
             }
         }
     };
+    // WIN-CAPS-SHIFT-1 §2.2: route Caps after reaping so a `config_gen` refresh on `Out(N)` takes effect for K+1.
+    let mods = keys::route_caps(raw_mods, port.key_scheme(), ascii_mode);
 
     let composing_after = port.has_comp();
     let (page_keys_after, sel_after) = match &outcome_n {
@@ -4036,8 +4036,9 @@ impl TextService_Impl {
         }
         let ascii_mode = !open || self.is_ascii_mode(&ctx);
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
+        let raw_mods = mods;
         // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown`: scheme 1 Chinese mode clears `caps` so keys behave like Caps off.
-        let mods = keys::route_caps(mods, last_key_scheme(), ascii_mode);
+        let mods = keys::route_caps(raw_mods, last_key_scheme(), ascii_mode);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
@@ -4083,7 +4084,7 @@ impl TextService_Impl {
             let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
                 let svc = svc.get();
                 let mut port = RealPendingKeyPort::new(svc, ec, &ctx2, tid, me, atoms, &sink, spacing_on);
-                let res = process_next_key_during_pending(&mut port, vk, mods, ascii_mode, t0);
+                let res = process_next_key_during_pending(&mut port, vk, raw_mods, ascii_mode, t0);
                 let out = match res {
                     NextKeyOutcome::Applied { applied, emit_ev_key } => Outcome {
                         ran: applied.ran,
@@ -5614,6 +5615,7 @@ mod tests {
         left_context_value: Vec<u16>,
         ascii_on_cfg: bool,
         key_scheme: Option<u8>,
+        key_scheme_after_reap: Option<Option<u8>>,
         now_us: u64,
         timings: Vec<(u32, u64, u64)>,
         kind_reset_calls: u32,
@@ -5644,6 +5646,7 @@ mod tests {
                 left_context_value: "前文".encode_utf16().collect(),
                 ascii_on_cfg: true,
                 key_scheme: None,
+                key_scheme_after_reap: None,
                 now_us: 1_800_000,
                 timings: Vec::new(),
                 kind_reset_calls: 0,
@@ -5726,6 +5729,9 @@ mod tests {
             self.timings.push((event, a, b));
         }
         fn reap_pending_key(&mut self, _wait_ms: Option<u64>) -> ReapResult {
+            if let Some(next) = self.key_scheme_after_reap {
+                self.key_scheme = next;
+            }
             self.reap_result.clone()
         }
         fn escape_pending_key(&mut self) {
@@ -6461,6 +6467,18 @@ mod tests {
         let off = run(0x41, shift, false);
         assert_eq!(run(0x41, Mods { caps: true, ..shift }, false), off);
         assert_eq!(off.1, vec!['A']);
+
+        // If `reap_pending_key` refreshes `key_scheme` from scheme 1 to scheme 0, K+1 routes under live scheme 0 (keeps MOD_CAPS).
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+        port.key_scheme = Some(1);
+        port.key_scheme_after_reap = Some(Some(0));
+        port.reap_result = ReapResult::Out(out_with("ㄇ", "", -1, 0, vec![]));
+        let mut reply_k1 = out_with("ㄇ", "", -1, 0, vec![]);
+        reply_k1.handled = false;
+        port.send_reply = Reply::Out(reply_k1);
+        let _ = process_next_key_during_pending(&mut port, 0x41, Mods { caps: true, ..plain }, false, 2_000);
+        assert_eq!(port.sent_keys.len(), 1);
+        assert_ne!(port.sent_keys[0].0.modifiers & keys::MOD_CAPS, 0);
     }
 
     #[test]
