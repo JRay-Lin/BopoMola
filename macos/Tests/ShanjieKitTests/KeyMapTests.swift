@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Acceptance 4, key translation (docs/spec/macos-shell.md §3). The expected tables are built
 /// from Carbon's kVK_* constants, independently of KeyMap's literal numbers.

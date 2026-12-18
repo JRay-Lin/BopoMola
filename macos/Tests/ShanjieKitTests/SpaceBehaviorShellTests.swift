@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, docs/spec/macos-shell.md §9.3): the preference, its default, the settings window, every engine
 /// `build()` makes, the Space that waits for the rerank, and the left context without trailing spaces (docs/spec/learning.md §2.2). What Space does is

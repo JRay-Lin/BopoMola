@@ -6,7 +6,11 @@
 #   com.apple.security.network.client                                  true (the feed probe)
 #   com.apple.security.files.user-selected.read-only                   true (the 雙拼 scheme import's open panel; read-only)
 #   com.apple.security.temporary-exception.mach-register.global-name   [<ID>_Connection]
-# <ID> is the bundle's own CFBundleIdentifier, and the connection name must also equal its InputMethodConnectionName. The
+# <ID> is the bundle's own CFBundleIdentifier, and the connection name must also equal its InputMethodConnectionName.
+# Contents/Helpers/善解設定.app (SETTINGS-PROC-1) must carry exactly these two, nothing more:
+#   com.apple.security.app-sandbox                                     true
+#   com.apple.security.inherit                                         true (it runs in the input method's sandbox)
+# The
 # comparison is the whole plutil-normalized property list, so an extra key fails. Reads only; never runs
 # anything in the bundle. release.yml's verify() makes the same comparison inline (its sign job runs no repository code); a
 # change here goes there too.
@@ -48,4 +52,26 @@ cmp -s "$T/actual.plist" "$T/expected.plist" || {
   echo "actual:" >&2; cat "$T/actual.plist" >&2
   fail "the entitlements of $APP are not exactly the four keys for $ID"
 }
-echo "entitlements: ok ($ID)"
+
+SETTINGS_APP="$APP/Contents/Helpers/善解設定.app"
+[ -d "$SETTINGS_APP" ] || fail "$SETTINGS_APP is missing"
+codesign -d --entitlements - --xml "$SETTINGS_APP" > "$T/settings-actual.plist" 2>/dev/null || true
+[ -s "$T/settings-actual.plist" ] || fail "$SETTINGS_APP carries no entitlements"
+cat > "$T/settings-expected.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+</dict>
+</plist>
+EOF
+plutil -convert xml1 "$T/settings-actual.plist" || fail "the entitlements of $SETTINGS_APP are not a property list"
+plutil -convert xml1 "$T/settings-expected.plist"
+cmp -s "$T/settings-actual.plist" "$T/settings-expected.plist" || {
+  echo "expected:" >&2; cat "$T/settings-expected.plist" >&2
+  echo "actual:" >&2; cat "$T/settings-actual.plist" >&2
+  fail "the entitlements of $SETTINGS_APP are not exactly app-sandbox and inherit"
+}
+echo "entitlements: ok ($ID, $ID.settings)"

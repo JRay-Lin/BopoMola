@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §14: the prediction row computed in the background, with the real core and the real n-gram model in a chat app. The runner and the wait timer
 /// are held by the test. The definitions of the two events the timing log counts are those of contract pred-latency-2 §3 item 6: a timeout hide is the wait's 100 ms

@@ -22,9 +22,13 @@ let package = Package(
     targets: [
         // Header-only module over core/include/shanjie.h; see Sources/CShanjie/module.modulemap.
         .systemLibrary(name: "CShanjie", path: "Sources/CShanjie"),
+        // What the settings program and the input method share without the core (SETTINGS-PROC-1 §1.1): the setting value types,
+        // the fixed strings, the candidate bar's cells and glass, the wire protocol and the settings view model. AppKit only: no
+        // libcore, no Sparkle, no SwiftUI (the input method links it and must stay free of SwiftUI, A2).
+        .target(name: "ShanjieSettingsKit"),
         .target(
             name: "ShanjieKit",
-            dependencies: ["CShanjie"],
+            dependencies: ["CShanjie", "ShanjieSettingsKit"],
             // Accelerate: core/src/tinylm.rs declares its symbols, and Rust's #[link(kind = "framework")] does not travel in the staticlib.
             linkerSettings: [.unsafeFlags([libcore]), .linkedFramework("Accelerate")]
         ),
@@ -48,6 +52,13 @@ let package = Package(
             linkerSettings: [.linkedFramework("Carbon"), .linkedFramework("InputMethodKit"),
                              .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks/Updater"])]
         ),
+        // 善解設定.app (SETTINGS-PROC-1), embedded at Contents/Helpers of the input method: the settings window, SwiftUI, in its own
+        // process. No libcore, no Sparkle (scripts/check-app.sh checks both).
+        .executableTarget(
+            name: "ShanjieSettings",
+            dependencies: ["ShanjieSettingsKit"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         // 安裝善解輸入法.app; AppKit only, the window is built in code.
         .executableTarget(
             name: "ShanjieInstaller",
@@ -69,7 +80,7 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         .testTarget(name: "UpdateHostTests", dependencies: ["UpdateHost"]),
-        .testTarget(name: "ShanjieKitTests", dependencies: ["ShanjieKit"]),
+        .testTarget(name: "ShanjieKitTests", dependencies: ["ShanjieKit", "ShanjieSettingsKit"]),
         .testTarget(name: "ShanjieInstallTests", dependencies: ["ShanjieInstall"]),
     ]
 )

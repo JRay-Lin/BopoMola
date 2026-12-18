@@ -288,14 +288,20 @@ jobs:
           ENABLE="$APP/Contents/Helpers/善解輸入法"
           SPARKLE="$APP/Contents/Frameworks/Updater/Sparkle.framework"
           HSPARKLE="$HELPER/Contents/Frameworks/Sparkle.framework"
+          SETTINGS_ENT='<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>com.apple.security.app-sandbox</key><true/>
+          <key>com.apple.security.inherit</key><true/>
+          </dict></plist>'
           # layout <app>
           layout() {
             local S="$1/Contents/Frameworks/Updater/Sparkle.framework" HS="$1/Contents/Helpers/善解更新.app/Contents/Frameworks/Sparkle.framework"
             local E="$1/Contents/Helpers/善解輸入法"
             [ -z "$(find "$1" -name '*.xpc')" ] || fail "the bundle contains an .xpc: $1"
-            [ -d "$1/Contents/Helpers/善解更新.app" ] && [ -e "$E" ] \
-              && [ "$(find "$1/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 2 ] \
-              || fail "Contents/Helpers is not exactly 善解更新.app and 善解輸入法: $1"
+            [ -d "$1/Contents/Helpers/善解更新.app" ] && [ -e "$E" ] && [ -d "$1/Contents/Helpers/善解設定.app" ] \
+              && [ "$(find "$1/Contents/Helpers" -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 3 ] \
+              || fail "Contents/Helpers is not exactly 善解更新.app, 善解輸入法 and 善解設定.app: $1"
             [ -f "$E" ] && [ ! -L "$E" ] && [ -x "$E" ] && [ "$(stat -f '%Lp' "$E")" = 755 ] \
               || fail "the enable helper is not a regular executable with mode 755: $E"
             [[ "$(file -b "$E")" == Mach-O*" executable "* ]] || fail "the enable helper is not a Mach-O executable: $E"
@@ -318,6 +324,12 @@ jobs:
           done
           codesign --force --options runtime --timestamp --identifier com.nyanako.inputmethod.shanjie.enable \
             --sign "$IDENTITY" --keychain "$KC" "$ENABLE"
+          # 善解設定.app (docs/spec/macos-shell.md §9.1, §9.4): exactly app-sandbox and inherit, from literals (scripts/check-entitlements.sh).
+          SETTINGS_APP="$APP/Contents/Helpers/善解設定.app"
+          printf '%s\n' "$SETTINGS_ENT" > "$T/sign-settings-entitlements.plist"
+          plutil -lint "$T/sign-settings-entitlements.plist" > /dev/null
+          codesign --force --options runtime --timestamp --entitlements "$T/sign-settings-entitlements.plist" \
+            --sign "$IDENTITY" --keychain "$KC" "$SETTINGS_APP"
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
             '<plist version="1.0"><dict>' \
@@ -442,6 +454,31 @@ jobs:
             done
             grep -qx 'Identifier=com.nyanako.inputmethod.shanjie.enable' <<<"$(codesign -dv --verbose=2 "$E" 2>&1)" \
               || fail "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable: $E"
+            # 善解設定.app: the team, the runtime, its ID and exactly app-sandbox and inherit (scripts/check-entitlements.sh, check-app.sh).
+            SA="$V/Contents/Helpers/善解設定.app"
+            SA_INFO=$(codesign -dv --verbose=2 "$SA" 2>&1)
+            grep -qx "TeamIdentifier=$EXPECTED_TEAM" <<<"$SA_INFO" || fail "team identifier is not $EXPECTED_TEAM: $SA"
+            grep -Eq 'flags=0x[0-9a-f]+\([^)]*runtime' <<<"$SA_INFO" || fail "hardened runtime flag missing: $SA"
+            grep -qx 'Identifier=com.nyanako.inputmethod.shanjie.settings' <<<"$SA_INFO" \
+              || fail "the settings program's signing identifier is not com.nyanako.inputmethod.shanjie.settings: $SA"
+            codesign --verify --strict "$SA" || fail "codesign --verify --strict: $SA"
+            rm -f "$T/sent-actual.plist" "$T/sent-expected.plist"
+            codesign -d --entitlements - --xml "$SA" > "$T/sent-actual.plist" 2>/dev/null || true
+            [ -s "$T/sent-actual.plist" ] || fail "the settings program carries no entitlements: $SA"
+            printf '%s\n' "$SETTINGS_ENT" > "$T/sent-expected.plist"
+            plutil -convert xml1 "$T/sent-actual.plist" || fail "the settings program's entitlements are not a property list: $SA"
+            plutil -convert xml1 "$T/sent-expected.plist"
+            cmp -s "$T/sent-actual.plist" "$T/sent-expected.plist" \
+              || fail "the settings program's entitlements are not exactly app-sandbox and inherit: $(plutil -p "$T/sent-actual.plist")"
+            # Its Info.plist (scripts/check-app.sh): its own ID, LSUIElement, the input method's build ID, no URL scheme, document type or service.
+            SA_PLIST=$(python3 -I -c 'import plistlib, sys
+          s = plistlib.load(open(sys.argv[1], "rb")); m = plistlib.load(open(sys.argv[2], "rb"))
+          bad = [k for k in ("CFBundleURLTypes", "CFBundleDocumentTypes", "NSServices") if k in s]
+          ok = (s.get("CFBundleIdentifier") == "com.nyanako.inputmethod.shanjie.settings" and s.get("LSUIElement") is True
+                and s.get("ShanjieBuildID") and s.get("ShanjieBuildID") == m.get("ShanjieBuildID") and not bad)
+          print("ok" if ok else "bad " + repr({k: s.get(k) for k in ("CFBundleIdentifier", "LSUIElement", "ShanjieBuildID")}) + " " + " ".join(bad))' \
+              "$SA/Contents/Info.plist" "$V/Contents/Info.plist") || fail "the settings program's Info.plist cannot be read: $SA"
+            [ "$SA_PLIST" = ok ] || fail "the settings program's Info.plist: $SA_PLIST"
             HP="$H/Contents/Info.plist"
             [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$HP")" = com.nyanako.inputmethod.shanjie.updater ] \
               || fail "the helper's bundle ID is not com.nyanako.inputmethod.shanjie.updater: $V"

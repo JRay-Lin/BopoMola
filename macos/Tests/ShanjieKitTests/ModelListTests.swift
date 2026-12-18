@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/models.md §1 acceptance 3.
 final class ModelListTests: XCTestCase {

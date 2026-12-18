@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §8.6.3, the Swift side through the real C core: the orientation reaches every
 /// engine the Shell builds, the panel is told what the core output says, Page Up / Down go to the core only while the

@@ -341,11 +341,12 @@ func resetEnglishDefaults(bundleID: String) {
     for (key, value) in writes { defaults.set(value, forKey: key) }
 }
 
-/// The candidate glass tint slider (docs/spec/macos-shell.md §8.7), key `glassTint` (Double); absent means 0.
+/// The candidate glass tint slider (docs/spec/macos-shell.md §8.7), key `glassTint` (Double); absent or not finite means 0.
 @MainActor
 final class DefaultsGlassTintStore: GlassTintStore {
     var glassTint: Double? {
-        get { UserDefaults.standard.object(forKey: "glassTint") as? Double }
+        // A non-finite value (only a hand-written `defaults write`) is treated as absent: the snapshot's JSON cannot carry it.
+        get { (UserDefaults.standard.object(forKey: "glassTint") as? Double).flatMap { $0.isFinite ? $0 : nil } }
         set { UserDefaults.standard.set(newValue, forKey: "glassTint") }
     }
 }
@@ -492,11 +493,10 @@ func runServer() -> Never {
     // docs/spec/install-and-update.md §3.8: the notification center's delegate is set before app.run(), because a click on a
     // notification while this process was not running starts it and delivers the click right at launch.
     let notifier = UpdateNotifier(updates: updates)
-    let settings = SettingsWindowController(shell: App.shell)
+    let settings = SettingsLauncher(shell: App.shell)
     App.shell?.onOpenSettings = { settings.show() }
     App.shell?.onOpenCandidateSettings = { settings.show(page: .candidates) }  // docs/spec/english-mixed.md §10.3
-    App.shell?.onTrimMemory = { settings.releaseIfClosed() }  // SEC-3B-02, SEC-3B-08
-    updates.closeSettings = { settings.close() }
+    updates.closeSettings = { then in settings.close(then: then) }
     // SEC-3A-07: reclaim cached working memory and rebuildable caches on macOS memory pressure
     // warnings/critical events (only in the long-lived IMK server, never in install/--selftest).
     let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)

@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/c-abi.md §5.6, docs/spec/macos-shell.md §2.1 (MEM-MODE-SWITCH-1 P-mac): the 速度優先 switch. Real Resources and the real core; the
 /// background builds are completed by hand (`HeldPackBuilder`), as in `PackSwitchTests`.
@@ -47,6 +48,23 @@ final class AssetModeTests: XCTestCase {
         let r = try rig(stored: "speed")
         XCTAssertTrue(r.shell.speedFirstOn)
         XCTAssertEqual(r.shell.engine?.assetMode, 1, "a stored speed choice builds the first engine speed first")
+    }
+
+    // The settings program's 速度優先 row (docs/spec/macos-shell.md §9.2, SETTINGS-PROC-1): off by default, and the switch goes through the
+    // settings protocol to the same setter and store as `setSpeedFirst`, with the snapshot following.
+    func testSettingsProgramSwitchReachesTheShellAndStore() throws {
+        let r = try rig()
+        let model = SettingsModel(shell: r.shell)
+        XCTAssertFalse(model.speedFirst, "memory first by default")
+        model.setSpeedFirst(true)
+        XCTAssertTrue(r.shell.speedFirstOn)
+        XCTAssertEqual(r.store.assetMode, "speed")
+        XCTAssertTrue(model.speedFirst, "the snapshot follows")
+        r.builder.complete()
+        XCTAssertEqual(r.shell.engine?.assetMode, 1)
+        model.setSpeedFirst(false)
+        XCTAssertEqual(r.store.assetMode, "memory")
+        XCTAssertFalse(model.speedFirst)
     }
 
     // (a) Switching builds a whole new engine with the new mode (never new_shared, which would keep the old engine's mode) and stores the choice.

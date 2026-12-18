@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, docs/spec/macos-shell.md §9.3): the preference, its default, the settings
 /// window and every engine `build()` makes. The keys themselves are the core's (core/tests/engine_ctrl_punct.rs).

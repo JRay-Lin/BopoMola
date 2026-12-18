@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Acceptance 4 (docs/spec/macos-shell.md §11): fake clients driving the shell through the
 /// real C core and the real LM. No engine is ever faked.

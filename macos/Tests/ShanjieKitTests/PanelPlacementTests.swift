@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 final class PanelPlacementTests: XCTestCase {
     let screen = NSRect(x: 0, y: 0, width: 1000, height: 800)

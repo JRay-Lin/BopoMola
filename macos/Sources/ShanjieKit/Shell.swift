@@ -145,12 +145,7 @@ public protocol CandidatePanel: AnyObject {
 /// The keyboard layout. Since docs/spec/macos-shell.md §7 it is chosen in the input
 /// method's menu and kept in a `LayoutStore` under its raw value; Info.plist has a single input
 /// mode, `<bundle ID>.zhuyin`, which maps to no layout.
-public enum InputMode: String, Sendable {
-    case standard
-    case eten
-    case flypy
-    case pinyin
-
+extension InputMode {
     var layout: UInt32 {
         switch self {
         case .standard: 0
@@ -354,16 +349,7 @@ public final class MemoryHalfPunctStore: HalfPunctStore {
 }
 
 /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition. Stored by raw value; `code` is the C ABI's value.
-public enum SpaceBehavior: String, CaseIterable, Sendable {
-    /// The rules as they are (rule 15: Space opens the window).
-    case original
-    /// At the end of the composition, commit it and a space; elsewhere a space unit.
-    case commit
-    /// A space unit at the cursor; Down opens the window.
-    case compose
-
-    public init(stored: String?) { self = stored.flatMap(SpaceBehavior.init(rawValue:)) ?? .original }
-
+extension SpaceBehavior {
     var code: UInt32 {
         switch self {
         case .original: 0
@@ -547,17 +533,7 @@ public final class MemoryRerankStore: RerankStore {
 }
 
 /// 標點排列 (docs/spec/keys-and-composition.md §8.1): stored by raw value; `code` is the C ABI's `set_punct_layout` value.
-public enum PunctLayout: String, CaseIterable, Sendable {
-    /// Apple Zhuyin's punctuation keys (the default).
-    case apple
-    /// McBopomofo's: ten cells differ.
-    case mcbopomofo
-    /// Pinyin / Shuangpin punctuation keys (`3`, active under `.flypy` / `.pinyin`).
-    case pinyin
-
-    /// The stored preference: absent or unknown is `apple`.
-    public init(stored: String?) { self = stored.flatMap(PunctLayout.init(rawValue:)) ?? .apple }
-
+extension PunctLayout {
     var code: UInt32 {
         switch self {
         case .apple: return 0
@@ -568,11 +544,7 @@ public enum PunctLayout: String, CaseIterable, Sendable {
 }
 
 /// 語意校正的強度 (docs/spec/semantic-rerank.md §8.2): stored by raw value; `code` is the C ABI's level, fixed per case.
-public enum RerankLevel: String, CaseIterable, Sendable {
-    case conservative
-    case standard
-    case aggressive
-
+extension RerankLevel {
     var code: UInt32 {
         switch self {
         case .conservative: return 0
@@ -670,14 +642,6 @@ public final class QueuePredRunner: PredRunner {
             DispatchQueue.main.async { done(code) }
         }
     }
-}
-
-/// How the chat or formal profile is chosen (docs/spec/macos-shell.md §5.1): by the app (`chatApps` and the
-/// user's per-app choices), or always one of the two.
-public enum ProfileMode: String, Sendable {
-    case auto
-    case chat
-    case formal
 }
 
 /// Where the profile mode is kept (docs/spec/macos-shell.md §5.2): the raw value of a `ProfileMode`; `nil` or any other string is
@@ -1563,10 +1527,14 @@ public final class Shell {
 
     /// The current layout (the menu's checkmark).
     public var layout: InputMode { mode }
+    /// Counts `selectLayout` calls from any path (input menu, settings window): a layout choice still waiting on the settings
+    /// window's throttle is older than any selection made after it was queued.
+    public private(set) var layoutSelections = 0
 
     /// The menu's choice (docs/spec/macos-shell.md §7): the existing switch (commit, rebuild), then the choice is
     /// stored.
     public func selectLayout(_ newMode: InputMode) {
+        layoutSelections &+= 1
         switchMode(to: newMode)
         layoutStore.layout = newMode.rawValue
         changed()

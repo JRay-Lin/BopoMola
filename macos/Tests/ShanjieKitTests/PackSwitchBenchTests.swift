@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §2.1 (measurement): the two times a pack switch costs the main thread, and the time from the switch to the new engine being the current one. With the
 /// app's queue builder, the real Resources (every pack file linked), the release core, and a learning file at its limits (50,000 ordinary records and 2,000 new words, made up

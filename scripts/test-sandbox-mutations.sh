@@ -24,7 +24,7 @@
 #  14 SUPublicEDKey in the helper's Info.plist        check-app.sh check 3 fails
 #  15 an SUEnable* key in the helper's Info.plist     check-app.sh check 3 fails
 #  16 SUEnableInstallerLauncherService true           check-app.sh check 2 fails
-#  17 a second item in Contents/Helpers               check-app.sh check 3 fails (exactly 善解更新.app)
+#  17 another item in Contents/Helpers               check-app.sh check 3 fails (exactly the three helpers)
 #  18 a file with mode 700                            check-app.sh check 3 fails (o+r)
 #  19 a directory without o+x                         check-app.sh check 3 fails
 #  20 an executable without o+x                       check-app.sh check 3 fails
@@ -33,6 +33,10 @@
 #  23 a setgid file                                   check-app.sh check 3 fails
 #  24 CFBundleLocalizations gone from the helper       check-app.sh check 3 fails (Sparkle's dialogs in English)
 #  25 user-selected.read-write added (write access)  check-entitlements.sh fails (exactly four keys)
+#  33 network.client on 善解設定.app                   check-entitlements.sh fails (exactly app-sandbox and inherit)
+#  34 善解設定.app gone                                check-app.sh check 3 fails (check-entitlements.sh: it is missing)
+#  35 a different ShanjieBuildID in 善解設定.app       check-app.sh check 3 fails (the handshake would refuse it)
+#  36 善解設定.app signed as another identifier         check-app.sh check 3 fails
 # release.yml's verify() has its own copy of the comparison and is not mutated here (`sign` runs only on main).
 set -euo pipefail
 
@@ -180,7 +184,7 @@ A="$(copy 26)"; sign --entitlements "$T/one.plist" "$A/$E"; resign_app "$A"
 app_fails 26 "$A" 3 "Helpers/善解輸入法 carries entitlements"
 
 A="$(copy 27)"; rm "$A/$E"; resign_app "$A"
-app_fails 27 "$A" 3 "Contents/Helpers is not exactly 善解更新.app and 善解輸入法"
+app_fails 27 "$A" 3 "Contents/Helpers is not exactly 善解更新.app, 善解輸入法 and 善解設定.app"
 
 A="$(copy 28)"; rm "$A/$E"; ln -s ../MacOS/shanjie "$A/$E"; resign_app "$A"
 app_fails 28 "$A" 3 "the enable helper is not a regular executable with mode 755"
@@ -195,4 +199,24 @@ app_fails 31 "$A" 3 "the enable helper's signing identifier is not com.nyanako.i
 A="$(copy 32)"; sign --identifier com.nyanako.inputmethod.shanjie "$A/$E"; resign_app "$A"
 app_fails 32 "$A" 3 "the enable helper's signing identifier is not com.nyanako.inputmethod.shanjie.enable"
 
-echo "sandbox mutations: all 32 as expected"
+# 善解設定.app (docs/spec/macos-shell.md §9.1, §9.4): its own two entitlements, its place among the helpers, the build ID, its identifier.
+SA=Contents/Helpers/善解設定.app
+sign_settings() { codesign --force --sign - --entitlements "$2" "${@:3}" "$1" 2>/dev/null || true; }
+A="$(copy 33)"; ents "$A/$SA" "$T/33.plist"
+/usr/libexec/PlistBuddy -c 'Add :com.apple.security.network.client bool true' "$T/33.plist"
+sign_settings "$A/$SA" "$T/33.plist"; resign_app "$A"
+ent_fails 33 "$A" "are not exactly app-sandbox and inherit"
+
+A="$(copy 34)"; rm -rf "${A:?}/$SA"; resign_app "$A"
+app_fails 34 "$A" 3 "Helpers/善解設定.app is missing"
+
+A="$(copy 35)"; ents "$A/$SA" "$T/35.plist"
+/usr/libexec/PlistBuddy -c 'Set :ShanjieBuildID other' "$A/$SA/Contents/Info.plist"
+sign_settings "$A/$SA" "$T/35.plist"; resign_app "$A"
+app_fails 35 "$A" 3 "ShanjieBuildID is missing or differs"
+
+A="$(copy 36)"; ents "$A/$SA" "$T/36.plist"
+sign_settings "$A/$SA" "$T/36.plist" --identifier com.nyanako.inputmethod.shanjie.other; resign_app "$A"
+app_fails 36 "$A" 3 "the settings program's signing identifier is not com.nyanako.inputmethod.shanjie.settings"
+
+echo "sandbox mutations: all 36 as expected"

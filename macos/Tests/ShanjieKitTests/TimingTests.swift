@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/semantic-rerank.md §8.6: the timing build's events. Compiled and run only with `-DSHANJIE_TIMING` (`make test-swift-timing`).
 /// The shell tests read `Timing.shared` themselves. Only `testTheTimerFlushesOffTheMainThread` runs a flush timer, for well under

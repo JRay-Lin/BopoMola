@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §9.2 左欄頁尾: the three icon-only links, in order, with their URLs and SF Symbols.
 final class SidebarLinksTests: XCTestCase {

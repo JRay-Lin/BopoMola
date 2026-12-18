@@ -1,11 +1,10 @@
 import AppKit
 import ShanjieKit
-import SwiftUI
 
 /// The explanation window of the English defaults change (docs/spec/english-mixed.md §10.3): a small panel of the
 /// input method's own, nonactivating and never key like `PanelWindow`, so the typing app keeps the keyboard focus, while its
 /// buttons and close button still take clicks. It places itself with `PanelPlacement.noticeOrigin`, away from the caret. System
-/// controls and the system's default window animation.
+/// controls and the system's default window animation. AppKit only: the input method loads no SwiftUI (SETTINGS-PROC-1).
 @MainActor
 final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate {
     /// The text column's width; a round first value for the device rounds, not measured.
@@ -25,12 +24,9 @@ final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate
 
     func show(caret: NSRect?, done: @escaping @MainActor (Bool) -> Void) {
         self.done = done
-        let host = FirstMouseHostingView(rootView: EnglishNoticeView(
-            width: Self.width,
-            onOpenSettings: { [weak self] in self?.finish(openSettings: true) },
-            onAcknowledge: { [weak self] in self?.finish(openSettings: false) }))
-        window.contentView = host
-        window.setContentSize(host.fittingSize)
+        let content = noticeView()
+        window.contentView = content
+        window.setContentSize(content.fittingSize)
         let screens = NSScreen.screens.map { PanelPlacement.Screen(frame: $0.frame, visibleFrame: $0.visibleFrame) }
         guard !screens.isEmpty else { return }
         let main = NSScreen.main.flatMap { m in NSScreen.screens.firstIndex(of: m) } ?? 0
@@ -48,34 +44,43 @@ final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate
         self.done = nil
         done(openSettings)
     }
-}
 
-private struct EnglishNoticeView: View {
-    let width: CGFloat
-    let onOpenSettings: () -> Void
-    let onAcknowledge: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(EnglishNoticeText.title).font(.headline)
-            Text(EnglishNoticeText.intro)
-            Text(EnglishNoticeText.overwrite)
-            Text(EnglishNoticeText.shift)
-            Text(EnglishNoticeText.how).foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button(EnglishNoticeText.openSettings, action: onOpenSettings)
-                Button(EnglishNoticeText.acknowledge, action: onAcknowledge)
-            }
+    /// Title (headline), four paragraphs (the last secondary), then 打開設定 and 知道了 on the right; 20 pt padding, 10 pt spacing.
+    private func noticeView() -> NSView {
+        let text = Self.width - 40
+        func label(_ s: String, font: NSFont = .systemFont(ofSize: NSFont.systemFontSize), color: NSColor = .labelColor) -> NSTextField {
+            let l = NSTextField(wrappingLabelWithString: s)
+            l.font = font
+            l.textColor = color
+            l.preferredMaxLayoutWidth = text
+            l.isSelectable = false
+            return l
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(20)
-        .frame(width: width)
+        let open = FirstMouseButton(title: EnglishNoticeText.openSettings, target: self, action: #selector(openSettings))
+        let ack = FirstMouseButton(title: EnglishNoticeText.acknowledge, target: self, action: #selector(acknowledge))
+        let buttons = NSStackView(views: [NSView(), open, ack])
+        buttons.orientation = .horizontal
+        let stack = NSStackView(views: [
+            label(EnglishNoticeText.title, font: .boldSystemFont(ofSize: NSFont.systemFontSize)),
+            label(EnglishNoticeText.intro), label(EnglishNoticeText.overwrite), label(EnglishNoticeText.shift),
+            label(EnglishNoticeText.how, color: .secondaryLabelColor), buttons,
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        buttons.widthAnchor.constraint(equalToConstant: text).isActive = true
+        stack.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
+        return stack
     }
+
+    @objc private func openSettings() { finish(openSettings: true) }
+    @objc private func acknowledge() { finish(openSettings: false) }
 }
 
 /// The panel can never become key and the app is never active, so the first click on a button must count (as the candidate cells do,
 /// CandidateCells.swift `acceptsFirstMouse`); otherwise 知道了 could need two clicks and the owed flag would stay.
-private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+private final class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

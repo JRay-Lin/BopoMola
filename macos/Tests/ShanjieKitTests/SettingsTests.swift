@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §9.3: the settings window's model drives the same Shell
 /// setters and stores as the menu, follows the menu through the Shell's notification, and the glass

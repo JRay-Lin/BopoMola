@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/decoder.md §6.6 (Swift): the 變調與口語讀音 checkbox is stored under `tone3Sandhi` (absent is on), sent to every engine the shell builds, and the
 /// checkbox reaches the core (typing ㄨㄛˊ ㄒㄧㄤˇ shows 我想, and ㄌㄧˋ ˙ㄏㄞ shows 厲害, only while it is on).

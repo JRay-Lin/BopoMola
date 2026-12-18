@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// A shell built with `showsAbbreviation: false` (the app passes `Shell.shipsAbbreviation`, true; see AbbreviationShellTests): the switch is in
 /// neither the menu nor the settings model, the composer stays off even when the store says on, and nothing writes the store.

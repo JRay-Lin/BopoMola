@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/semantic-rerank.md §10: the shell's rerank queue with the real core, the real n-gram model
 /// and the real small model, in a chat app (the selftest's sentence, dev302 row 65 since the 通語 SJ-LM-7-9.7M files). The runner is held by the test, except in
