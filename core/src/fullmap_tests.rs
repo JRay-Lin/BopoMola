@@ -37,6 +37,10 @@ fn panic_of(f: impl FnOnce()) -> Option<String> {
 /// edges, at the end of the file and across blocks; out of bounds and a length that overflows fail on both, with the same message.
 #[test]
 fn mapped_and_cached_backings_read_the_same_bytes() {
+    // `panic_of` swaps the process-wide panic hook: run alone in a child so no other test's hook is touched.
+    if !in_child("fullmap_tests::mapped_and_cached_backings_read_the_same_bytes") {
+        return;
+    }
     let dir = temp_dir("bytes");
     let len = BLOCK_SIZE * 3 + 137;
     let bytes: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(131)) ^ (i >> 5) ^ 0x5A) as u8).collect();
@@ -121,6 +125,10 @@ fn mapped_and_cached_backings_read_the_same_bytes() {
 /// table across block edges and at the end of the file.
 #[test]
 fn binary_searches_agree_on_both_backings() {
+    // `panic_of` swaps the process-wide panic hook: run alone in a child (see above).
+    if !in_child("fullmap_tests::binary_searches_agree_on_both_backings") {
+        return;
+    }
     let dir = temp_dir("bsearch");
     let n = 3000usize; // 4-byte entries span three blocks; 8-byte ones six
     let keys: Vec<u64> = (0..n as u64).map(|i| i * 7 + 3).collect();

@@ -1,10 +1,12 @@
 //! Read-only file mapping primitives (docs/spec/decoder.md §3.5, docs/spec/semantic-rerank.md §2.2):
-//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings retained by
-//!   `tinylm.sjtl` (`tinylm.rs`). The loader validates and hashes the file through `&StagedMapped`, then calls `seal()`
+//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings, used in speed first
+//!   (docs/spec/c-abi.md §5.6) by `tinylm.sjtl` (`tinylm.rs`), `lexicon-core.sjlx` (`lexbin.rs`) and the other model/index files listed below
+//!   (`trigram::StagedBytes::open_staged_mode`, `predidx::open_mode`; kept as `BlockFile::from_mapped`). The loader validates
+//!   and hashes the file through `&StagedMapped`, then calls `seal()`
 //!   to close any staged descriptor/section handle and make a best-effort release of post-verification PTEs back to the
 //!   OS page cache / Standby List while retaining clean pages in kernel cache.
-//! - `open_regular_file` + `TempMapped`: load-time temporary read-only mapping over an already-opened regular `File` used
-//!   by the 8 block-cached model/index assets (`lexicon-core.sjlx`, `bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`,
+//! - `open_regular_file` + `TempMapped`: in memory first, load-time temporary read-only mapping over an already-opened regular
+//!   `File` used by the 8 block-cached model/index assets (`lexicon-core.sjlx`, `bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`,
 //!   `trigram*.sjt3`, `colloquial.sjlm`, `predidx-core.sjpi`). After validation, `TempMapped` is dropped (unmapping the VMA
 //!   completely) and the exact same open `File` handle is handed to `block_cache::BlockFile`.
 //!
