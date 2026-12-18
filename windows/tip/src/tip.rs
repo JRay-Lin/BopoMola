@@ -774,10 +774,9 @@ pub(crate) fn decide_test_key_down(
     };
     let eat = if composing {
         may_eat(&ClientConfig::default(), true, window, k)
-    } else if route_as_s1 {
-        may_eat(&ClientConfig { key_scheme: 1, ..live_cfg.unwrap_or_default() }, false, false, k)
     } else {
         match live_cfg {
+            Some(cfg) if route_as_s1 => may_eat(&ClientConfig { key_scheme: 1, ..cfg }, false, false, k),
             Some(cfg) => may_eat(&cfg, false, false, k),
             None => may_eat_either(k),
         }
@@ -6429,9 +6428,10 @@ mod tests {
             assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "full-width vk {vk:#x}");
         }
         // No live connection (a thread that never connected, or the pipe idle-closed with a possibly stale scheme): a Caps-on key that
-        // scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
+        // any layout in scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
+        // Includes Eten `'` (0xDE, ㄘ) and `=` (0xBB, ㄦ), plus standard Zhuyin and full-width keys.
         for scheme in [None, Some(0u8), Some(1)] {
-            for (vk, m) in fw.into_iter().chain([(0x48, caps), (0x41, caps), (0x31, caps)]) {
+            for (vk, m) in fw.into_iter().chain([(0x48, caps), (0x41, caps), (0x31, caps), (0xDE, caps), (0xBB, caps)]) {
                 assert!(d(vk, m, false, false, false, None, scheme) == TestKeyDecision::NeedReadyCheck, "cold scheme {scheme:?} vk {vk:#x}");
             }
         }
