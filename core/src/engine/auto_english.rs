@@ -107,7 +107,7 @@ impl Engine {
         let units = units_of(&if tone == 0 { format!("{score} ") } else { score.to_string() });
         let (sum, best) = lp_z_words(&st.lm, st.capped.predict_index(&st.lm), st.lm.scoring(self.profile), &ctx, &units);
         let term = match (best, st.capped.reading_table().filter(|_| self.reading_decode)) {
-            (Some(w), Some(rd)) => rd.term(&self.lex, score, &w),
+            (Some(w), Some(rd)) => rd.term_for_auto(&self.lex, score, &w),
             _ => 0.0,
         };
         let z = lp_z(sum, term, n.0, n.1, n.2, &self.auto_params);

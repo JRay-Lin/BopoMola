@@ -632,7 +632,7 @@
 
 - `lpZ ＝ S ＋ t(s, w*) − κ·n_ow − κ_dup·n_dup − κ_rev·n_rev`（照這個順序相減）。
   - s＝照現行規則完成的音節（三聲變調收下的音節是它的 Xˇ，口語讀音的輕聲音節是分數最高的那個替代讀音）；`S ＝ log10 Σ P(w | C)`，對讀音以 s 開頭的每個詞 w 求和，P(w | C) 是模型的機率（不是 λ 混合分數）：和數字列 `Scorer::lp_z_whole` 在「完成的音節、前面沒有數字」那一支是同一段程式（`digits::lp_z_words`，候選順序、逐項相加；它還要回傳 P 最大的詞，所以不用 §7.3 的拆法，`Scorer::lp_z` 在單一未完成單位的尾段用拆法，值和它只差加法的順序）。
-  - w*＝其中 P(w | C) 最大的詞（相同時取候選順序在前的）；t(s, w*) 是讀音項（`core/src/reading.rs` 的 `term`；讀音解碼關著時為 0）。
+  - w*＝其中 P(w | C) 最大的詞（相同時取候選順序在前的）；t(s, w*) 是讀音項，但讀的是 `core/src/reading.rs` 的 `term_for_auto`（讀音解碼關著時為 0）：和解碼器的 `term` 只差一處，底分讀音（`docs/spec/decoder.md` §5 的 `is_floor_pair`）讀多字詞估值的那一步把值夾在 −`AUTO_FLOOR_CAP`（1.5），之後的質量規則、免扣與變調、音節歸零（k 照載入時算好的）、`λ·max(·, −CAP)` 照原順序。理由：§16.4 的格點是在底分有 1.5 上限時選的，解碼器拿掉上限後比較仍讀原本的尺度。沒有這一步時，打反的 `o s 3`、`o s 4`（ㄋㄟˇ、ㄋㄟˋ，w* 是讀這兩個音時屬底分讀音的「那」或「哪」）會取英文 `os`。用 `--reading-table` 讀進的表（研究用）沒有底分資訊，兩者相同。
 - **規則**：`lpE > lpZ ＋ θ` 才取英文（嚴格大於；平手取注音）。
 - **取英文**，和回退 (c) 在同一個鍵的行為完全相同（§3.2、§3.3）：
   - 空白：英文段＝e，立刻結束成一個英文 token（空白被吃掉），token 帶中文項（§3.3：e 的注音重播就是 s），另記「自動判斷」標記給 Esc（§16.6）。第 128 個單位使組字區整串送出時不記標記。
@@ -690,7 +690,7 @@
 
 ### 16.9 測試
 
-- `core/tests/engine_auto_english.rs`（App 的建法加合成小表）：`the_worked_examples_and_their_counts`（§16.1 四個例子的計數；核心開關關著時是中文音節；沒有模型的引擎也回報同樣的判斷點；「依按鍵順序判斷英文」關著時 `l s` 不是判斷點）、`what_is_no_decision_point`、`the_scores_are_the_formula`（引擎做的比較逐位元等於表、模型的和與讀音項代進公式；讀音解碼關著時 t＝0）、`space_makes_the_token_and_esc_right_after_brings_the_syllable_back`（token 與中文項；Esc 後是音節 s、游標在後、↓ 最後兩項；組字區中間；不改狀態的鍵保留標記、其他鍵與設定函式清掉後 Esc 清空組字區）、`a_tone_key_opens_the_run`（英文段、Esc 是注音重播、空白成 token 帶中文項、聲調提前照常）、`the_switch_off_and_no_table_are_the_engine_before`（每鍵輸出相同）、`the_table_comes_with_the_data_folder`（資料夾的表、壞表不載入、`new_shared`）、`the_data_folder_decides_what_ships`、`scores_match_the_python_golden_bit_for_bit`（只在 Apple 平台：macOS 與 iOS 模擬器）。`core/src/english_auto.rs` 的單元測試：字串規則、`P(e | E)` 三種情形、壞表、平手取注音。
+- `core/tests/engine_auto_english.rs`（App 的建法加合成小表）：`the_worked_examples_and_their_counts`（§16.1 四個例子的計數；核心開關關著時是中文音節；沒有模型的引擎也回報同樣的判斷點；「依按鍵順序判斷英文」關著時 `l s` 不是判斷點）、`what_is_no_decision_point`、`the_scores_are_the_formula`（引擎做的比較逐位元等於表、模型的和與讀音項代進公式；讀音解碼關著時 t＝0）、`core/tests/engine_digits.rs` 的 `the_reversed_nei_stays_zhuyin`（出貨的表上 `o s 3`、`o s 4` 是「餒」「內」，`l s` 空白照舊是 `ls`）、`core/src/reading.rs` 的單元測試 `the_comparison_reads_floor_values_clipped_before_the_norm`（夾在音節歸零之前、非底分讀音兩者相同）、`space_makes_the_token_and_esc_right_after_brings_the_syllable_back`（token 與中文項；Esc 後是音節 s、游標在後、↓ 最後兩項；組字區中間；不改狀態的鍵保留標記、其他鍵與設定函式清掉後 Esc 清空組字區）、`a_tone_key_opens_the_run`（英文段、Esc 是注音重播、空白成 token 帶中文項、聲調提前照常）、`the_switch_off_and_no_table_are_the_engine_before`（每鍵輸出相同）、`the_table_comes_with_the_data_folder`（資料夾的表、壞表不載入、`new_shared`）、`the_data_folder_decides_what_ships`、`scores_match_the_python_golden_bit_for_bit`（只在 Apple 平台：macOS 與 iOS 模擬器）。`core/src/english_auto.rs` 的單元測試：字串規則、`P(e | E)` 三種情形、壞表、平手取注音。
 - `cli/tests/english_sim.rs`：`auto_english_columns`（固定種子，強迫格 θ＝−100 時 `auto_english` > 0、`--auto-english off` 為 0 而判斷點數相同、每個英文都被復原、帶常數的旗標與不帶逐位元組相同、壞旗標被拒絕）、`keys_probe_auto_english`、`the_main_mode_takes_the_options_and_changes_nothing`。
 - `core/src/ffi.rs` 與 `core/tests/c/abi_smoke.c`：`set_english_auto` 的回傳碼。
 - `make test-python`：`tools/test_build_english.py`（token 規則與排除、推文帳號、文件頻次、手算的列、桶的切分與三份輸出沒有交集、大小門檻與 `A`、排序與重現、補字（計數 1、合併與去重、Ngram 排序與截斷、通用排除清單、6,000,000 位元組上限、兩份清單的每個字都是 `E` 列且筆數不低於下限）、探針的抽樣與判斷點類別、英文第一名率、可行集合與平手規則）、`reference/proto/test_english_score.py`（常數與核心相同、公式手算、壞表、golden 檔就是腳本的輸出）。
