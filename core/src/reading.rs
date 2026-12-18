@@ -635,7 +635,7 @@ mod tests {
         // (c) everything that is not a floor pair reads the same: a rare counted reading, a sandhi reading, an exempt pair, a multi-character word
         let (lex, rd) = mk(LEX);
         for (syl, w) in [("b", "甲"), ("c", "甲"), ("a", "甲"), ("a", "甲甲"), ("z", "甲")] {
-            assert_eq!(rd.term_for_auto(&lex, syl, w), rd.term(&lex, syl, w), "{syl} {w}");
+            assert_eq!(rd.term_for_auto(&lex, syl, w), rd.term(&lex, syl, w), "term_for_auto differs from term on a pair that is not a floor pair");
         }
         let (lex, rd) = mk("ㄧ 一 -1.0\nㄧˊ 一 -6.8\nㄧˋ 一 -6.8\nㄧ-a 一丙 -2.0\na 丙 -1.0\n");
         assert_eq!(rd.term_for_auto(&lex, "ㄧˊ", "一"), rd.term(&lex, "ㄧˊ", "一"));
