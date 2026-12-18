@@ -722,11 +722,12 @@ pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_ar
     !tracked_same_as_incoming.unwrap_or(false) || prev_arg_differs
 }
 
-/// Pure `OnTestKeyDown` decision after context/keyboard-open gates (R2: no `Debug` because variant carries `Key`).
+/// Pure `OnTestKeyDown` decision after context/keyboard-open gates. `NeedReadyCheck`: connect, then decide again with
+/// `eat_after_ready` under the live `ClientConfig` (R2: still no `Debug`, kept from when the variant carried a `Key`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestKeyDecision {
     Eat,
-    NeedReadyCheck(Key),
+    NeedReadyCheck,
     PassKeepKind,
     PassUpdateKind,
 }
@@ -751,8 +752,13 @@ pub(crate) fn decide_test_key_down(
         return TestKeyDecision::PassKeepKind;
     }
     // WIN-CAPS-SHIFT-1 §2.2: full-width first, on the raw Mods; only then is Caps cleared (scheme 1 Chinese mode).
-    let mods = match keys::caps_route(mods, vk, scheme, ascii_mode, has_comp, window, has_pending_key) {
-        keys::CapsRoute::FullWidth(_) => return TestKeyDecision::Eat,
+    // Caps on with no live connection: the last-seen scheme is missing (a thread that never connected) or may be stale (changed while
+    // the pipe was idle-closed). Decide as scheme 1 and connect first; `eat_after_ready` then settles the key under the live scheme,
+    // so a cold thread composes with Caps on instead of passing every key through until a Caps-off key connects it.
+    let cold_caps = mods.caps && live_cfg.is_none() && !has_comp && !window && !has_pending_key;
+    let route_scheme = if cold_caps { Some(1) } else { scheme };
+    let mods = match keys::caps_route(mods, vk, route_scheme, ascii_mode, has_comp, window, has_pending_key) {
+        keys::CapsRoute::FullWidth(_) => return if cold_caps { TestKeyDecision::NeedReadyCheck } else { TestKeyDecision::Eat },
         keys::CapsRoute::Keys(m) => m,
     };
     let composing = has_comp || window || has_pending_key;
@@ -774,7 +780,7 @@ pub(crate) fn decide_test_key_down(
         }
     };
     if eat && !composing {
-        TestKeyDecision::NeedReadyCheck(k)
+        TestKeyDecision::NeedReadyCheck
     } else if eat {
         TestKeyDecision::Eat
     } else if composing {
@@ -3884,7 +3890,7 @@ impl TextService_Impl {
                 timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 Ok(true)
             }
-            TestKeyDecision::NeedReadyCheck(k) => {
+            TestKeyDecision::NeedReadyCheck => {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
@@ -3896,8 +3902,8 @@ impl TextService_Impl {
                 // zero-syscall mismatch check updates taskbar "解" <-> "簡" outside any edit session.
                 self.sync_langbar_if_simplified_mismatched();
                 // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one,
-                // routing Caps Lock again from the raw Mods under its key scheme (WIN-CAPS-SHIFT-1: `k` was mapped under the last-seen one).
-                let _ = k;
+                // routing Caps Lock again from the raw Mods under its key scheme (WIN-CAPS-SHIFT-1: the first decision used the last-seen
+                // scheme, or scheme 1 for a Caps-on key on a thread without a live connection).
                 let eat = client::config().is_some_and(|cfg| {
                     eat_after_ready(vk, raw_mods, &cfg, ascii_mode, self.page_keys_open.get())
                 });
@@ -6361,7 +6367,7 @@ mod tests {
         ));
         assert!(matches!(
             decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, ms_cfg, None),
-            TestKeyDecision::NeedReadyCheck(_)
+            TestKeyDecision::NeedReadyCheck
         ));
 
         // Idle PendingKey (has_comp=false, window=false, has_pending_key=true):
@@ -6404,13 +6410,21 @@ mod tests {
         let d = |vk, m, has_comp, window, pending, live, scheme| decide_test_key_down(vk, m, has_comp, window, false, pending, false, false, live, scheme);
         // Zhuyin keys: same decision as Caps off (idle -> NeedReadyCheck; composing -> Eat).
         for vk in [0x41u32, 0x31, 0xBC, 0xBE, 0xBF, 0xBD, 0xBA] {
-            assert!(matches!(d(vk, caps, false, false, false, ms_cfg, Some(1)), TestKeyDecision::NeedReadyCheck(_)), "idle vk {vk:#x}");
-            assert!(matches!(d(vk, plain, false, false, false, ms_cfg, Some(1)), TestKeyDecision::NeedReadyCheck(_)), "idle Caps off vk {vk:#x}");
+            assert!(d(vk, caps, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "idle vk {vk:#x}");
+            assert!(d(vk, plain, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "idle Caps off vk {vk:#x}");
             assert!(d(vk, caps, true, false, false, None, Some(1)) == TestKeyDecision::Eat, "composing vk {vk:#x}");
         }
-        // Full-width set, empty composition, no connection: eaten without NeedReadyCheck.
-        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x20, Mods { shift: true, ..caps })] {
-            assert!(d(vk, m, false, false, false, None, Some(1)) == TestKeyDecision::Eat, "full-width vk {vk:#x}");
+        // Full-width set, empty composition, live connection: eaten at once.
+        let fw = [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x20, Mods { shift: true, ..caps })];
+        for (vk, m) in fw {
+            assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::Eat, "full-width vk {vk:#x}");
+        }
+        // No live connection (a thread that never connected, or the pipe idle-closed with a possibly stale scheme): a Caps-on key that
+        // scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
+        for scheme in [None, Some(0u8), Some(1)] {
+            for (vk, m) in fw.into_iter().chain([(0x48, caps), (0x41, caps), (0x31, caps)]) {
+                assert!(d(vk, m, false, false, false, None, scheme) == TestKeyDecision::NeedReadyCheck, "cold scheme {scheme:?} vk {vk:#x}");
+            }
         }
         // Composing Shift+A (English off): eaten like Caps off (rule 21 then inserts `A`), not full-width.
         let no_en = Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() });
@@ -6418,11 +6432,10 @@ mod tests {
         // A window or a pending key: Caps cleared, Shift+A decided as with Caps off.
         assert!(d(0x41, Mods { shift: true, ..caps }, false, true, false, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, true, false, None, Some(1)));
         assert!(d(0x41, Mods { shift: true, ..caps }, false, false, true, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, false, true, None, Some(1)));
-        // No config yet, or scheme 0: today's rule 1 (Caps keys pass through, no full-width).
-        for scheme in [None, Some(0u8)] {
-            for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x41, caps)] {
-                assert!(d(vk, m, false, false, false, ms_cfg, scheme) == TestKeyDecision::PassUpdateKind, "scheme {scheme:?} vk {vk:#x}");
-            }
+        // Live connection with scheme 0: today's rule 1 (Caps keys pass through, no full-width).
+        let s0_cfg = Some(ClientConfig { key_scheme: 0, ..ClientConfig::default() });
+        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps), (0x41, caps)] {
+            assert!(d(vk, m, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind, "scheme 0 vk {vk:#x}");
         }
         // English mode: passes through.
         assert!(decide_test_key_down(0x41, Mods { shift: true, ..caps }, false, false, false, false, true, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
