@@ -116,14 +116,17 @@ public final class PackBuildResult: @unchecked Sendable {
     /// Engines tried, as `Shell.engineBuilds` counts.
     let attempts: Int
     let usedShared: Bool
+    /// The load mode the engine was created with (`shanjie_engine_asset_mode`, read on the build's thread, which owns it then; 0 without an engine).
+    let assetMode: UInt32
     /// Whether the model, the small model and the colloquial table are all loaded: the next switch may share them.
     let allLoaded: Bool
     let tinyLoaded: Bool
     let notes: [PackBuildNote]
 
     init(engine: BuiltEngine?, requestedMask: UInt32, layout: UInt32, loadedMask: UInt32, attempts: Int, usedShared: Bool,
-         allLoaded: Bool, tinyLoaded: Bool, notes: [PackBuildNote]) {
+         allLoaded: Bool, tinyLoaded: Bool, notes: [PackBuildNote], assetMode: UInt32 = 0) {
         self.engine = engine
+        self.assetMode = assetMode
         self.requestedMask = requestedMask
         self.layout = layout
         self.loadedMask = loadedMask
@@ -164,7 +167,8 @@ enum PackBuild {
         }
         func result(_ engine: OpaquePointer?, loaded: UInt32, allLoaded: Bool, tiny: Bool) -> PackBuildResult {
             PackBuildResult(engine: engine.map { BuiltEngine($0, free: plan.engineFree) }, requestedMask: mask, layout: plan.layout, loadedMask: loaded,
-                            attempts: attempts, usedShared: plan.shared != nil, allLoaded: allLoaded, tinyLoaded: tiny, notes: notes)
+                            attempts: attempts, usedShared: plan.shared != nil, allLoaded: allLoaded, tinyLoaded: tiny, notes: notes,
+                            assetMode: engine.map { shanjie_engine_asset_mode($0) } ?? 0)
         }
         var (made, code) = make(packsDir: mask != 0 ? plan.packsDir : nil, packs: mask)
         if made == nil && mask != 0 {

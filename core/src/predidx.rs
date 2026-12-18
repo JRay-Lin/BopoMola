@@ -692,7 +692,7 @@ pub(crate) fn build_image_with(data_dir: &Path, lm: &Lm, tool: &str) -> Result<V
     if matches!(std::fs::symlink_metadata(&lex_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Err(format!("no {} in {}: build it first (shanjie-eval lexbin build)", crate::engine::LEXICON_BIN_FILE, file_name(data_dir)));
     }
-    let core = crate::lexbin::open(&lex_path, data_dir, true, crate::tone3::neutral_delta(), true).map_err(|e| format!("{}: {e}", crate::engine::LEXICON_BIN_FILE))?;
+    let core = crate::lexbin::open(&lex_path, data_dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::MemoryFirst).map_err(|e| format!("{}: {e}", crate::engine::LEXICON_BIN_FILE))?;
     let base = Arc::new(Lexicon::over(Arc::new(core)));
     let demote = std::fs::read_to_string(data_dir.join("demote.tsv")).map_err(|e| format!("cannot read demote.tsv ({:?})", e.kind()))?;
     let demote = crate::lm::Demote::parse(&demote).ok_or("cannot parse demote.tsv")?;

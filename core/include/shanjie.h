@@ -11,7 +11,8 @@
  *    whole handle is given to the thread that uses it; the first thread does not touch it afterwards. shanjie_engine_free may be called
  *    on any thread when no other call is using the handle. The calls that take no engine may run on any thread: shanjie_rerank_run
  *    and shanjie_rerank_free (S7c-2a, below), shanjie_pred_run and shanjie_pred_free (the prediction row's job, below), and
- *    shanjie_engine_new_shared and shanjie_shared_free (parts shared between engines, below).
+ *    shanjie_engine_new_shared and shanjie_shared_free (parts shared between engines, below), and shanjie_set_asset_mode and
+ *    shanjie_asset_mode (the load mode, below).
  *  - Any non-zero return of shanjie_engine_key / shanjie_engine_pick: treat the key as not handled (pass it
  *    through) and do not record it. The non-zero codes of shanjie_engine_rerank_take, shanjie_rerank_run,
  *    shanjie_engine_rerank_apply and the prediction row's shanjie_engine_pred_take, shanjie_pred_run, shanjie_engine_pred_apply do NOT
@@ -716,8 +717,9 @@ typedef struct ShanjieRerankJob ShanjieRerankJob;
 //   zero for none; versions 1 to 3 count as none; the loaded kn.sjkn, or none, must match all 32 bytes; docs/spec/models.md §6.2
 //   docs/spec/semantic-rerank.md §2.3) (a pairing check only, not an integrity check of the .sjtl); the engine keeps its previous model (or none) and
 //   the n-gram keeps working. 1 for a NULL engine or path, 2 for a path that is not UTF-8. Does not change the rerank setting
-//   (set_rerank) or the current display. The file is validated via a temporary read-only mapping (`TempMapped`), then unmapped
-//   and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA; docs/spec/models.md §2.2): while the
+//   (set_rerank) or the current display. Memory first (the engine's load mode, below): the file is validated via a temporary read-only
+//   mapping (`TempMapped`), then unmapped and read via positioned `BlockFile` direct I/O bypassing `BlockCache` (0 persistent VMA;
+//   docs/spec/models.md §2.2). Speed first: the mapping the checks read is kept for the model's life (docs/spec/c-abi.md §5.6). Either way, while the
 //   small model lives (this engine, and any ShanjieShared or engine built from it, and any rerank or prediction job not yet freed)
 //   it must not be truncated or rewritten in place. On Unix replace it by a rename on the same file system; on Windows the open
 //   handle (FILE_SHARE_READ) refuses a rename over the file, so replace it only after all of them are freed
@@ -841,12 +843,13 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 //   always-on lexicon again.
 //   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
 //   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
-//   a BlockFile handle read via positioned direct I/O bypassing BlockCache, never a persistent mmap: the same no-rewrite-in-place
-//   rule as load_tinylm), the colloquial table (its .sjlm file is
+//   a BlockFile handle read via positioned direct I/O bypassing BlockCache in memory-first mode, its kept mapping in speed-first mode: the
+//   same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
 //   a BlockFile handle read through BlockCache), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
-//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache, never a persistent mmap) and its
+//   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache in memory-first mode, the file kept mapped in
+//   speed-first mode) and its
 //   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.
@@ -871,12 +874,32 @@ int32_t shanjie_engine_share(ShanjieEngine *engine, ShanjieShared **out);
 //   succeed: any failure returns non-zero with *out NULL and no engine (never one without a model). Codes as shanjie_engine_new_packs:
 //   1 shared or out NULL (or packs_dir NULL with a non-zero mask); 2 layout or packs out of range, or packs_dir not UTF-8; 3 a
 //   file cannot be read or parsed; 4 internal. The new engine is in the state new_packs plus the three load calls leave: default
-//   settings, no choice memory file open; the shell sends every setting again.
+//   settings, no choice memory file open; the shell sends every setting again. It keeps the source engine's load mode (below), not the
+//   process-wide one: changing the mode always means a full shanjie_engine_new_packs.
 int32_t shanjie_engine_new_shared(const ShanjieShared *shared, uint32_t layout, const char *packs_dir, uint32_t packs, ShanjieEngine **out);
 // shared_free(NULL) does nothing. Call it only after every shanjie_engine_new_shared that uses the handle has returned. Undefined
 //   behaviour (nothing checks): releasing a handle while a new_shared that uses it is running, releasing it twice, using it after it
 //   is released, and releasing a pointer shanjie_engine_share did not hand out.
 void    shanjie_shared_free(ShanjieShared *shared);
+
+// Load mode (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1): how an engine reads its two large bundled files, lexicon-core.sjlx and
+//   tinylm.sjtl. SHANJIE_ASSET_MEMORY_FIRST reads them on demand into small reusable buffers; SHANJIE_ASSET_SPEED_FIRST keeps them mapped
+//   for the engine's life. Both give the same scores. The mode belongs to the engine: shanjie_engine_new and shanjie_engine_new_packs
+//   read the process-wide value once, when they create it, and every later shanjie_engine_load_* of that engine uses it; changing the
+//   process-wide value afterwards does not touch engines that exist. shanjie_engine_new_shared keeps its source's mode.
+//   Shell rule (every platform): wherever the shell decides between a rebuild and new_shared (a pack or setting change, the end of a
+//   composition with deferred work), it compares shanjie_engine_asset_mode(current engine) with its setting; when they differ it calls
+//   shanjie_set_asset_mode(setting) and builds the whole engine again with new_packs and the load calls, never new_shared. The old engine
+//   keeps serving until the new one is ready; the engine is not replaced in the middle of a composition.
+#define SHANJIE_ASSET_MEMORY_FIRST 0u
+#define SHANJIE_ASSET_SPEED_FIRST  1u
+// set_asset_mode: any thread. 0 on success; 2 for a value other than 0 and 1, and for 1 on iOS (the keyboard extension stays memory
+//   first), the value unchanged. The value starts at 0 in every process, whatever the shell's product default is.
+int32_t  shanjie_set_asset_mode(uint32_t mode);
+// asset_mode: any thread. The value set_asset_mode last set (0 at start).
+uint32_t shanjie_asset_mode(void);
+// engine_asset_mode: the mode engine was created with; 0 for NULL. Same thread rule as the other engine calls (the top of this file).
+uint32_t shanjie_engine_asset_mode(const ShanjieEngine *engine);
 
 // Double Pinyin scheme selection and custom import (docs/spec/c-abi.md §4.2, docs/spec/keys-and-composition.md §2.3):
 //   layout = 2 defaults to built-in Microsoft Double Pinyin (scheme_id = 0). Built-in scheme_id = 1 selects GB/T 34947-2017.

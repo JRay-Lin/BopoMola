@@ -59,6 +59,8 @@ pub fn apply<P, E>(
         let mut kept = next;
         kept.copy_pack_flags_from(current);
         kept.layout = current.layout;
+        // MEM-MODE-SWITCH-1: the live engine keeps its load mode, and the next settings change that reaches this pass retries the rebuild.
+        kept.asset_mode = current.asset_mode;
         // The punctuation table goes with the engine that was built, so the key habits stay with it too.
         if chewing_lists(current) != chewing_lists(&kept) {
             kept.key_scheme = current.key_scheme;

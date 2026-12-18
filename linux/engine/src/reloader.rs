@@ -37,7 +37,7 @@ impl Reloader {
         // held until this function returns, after the commit, so the idle trim cannot unload the converter in between.
         let _pin = engine::preload_simplified(next.simplified_output);
         let dir = &self.dir;
-        let shared = &self.shared;
+        let shared = &mut self.shared;
         let last_rebuild = &mut self.last_rebuild;
         let rerank_threads = self.rerank_threads;
         match reload_plan::apply(
@@ -57,7 +57,7 @@ impl Reloader {
                 }
                 *last_rebuild = Some(Instant::now());
             },
-            |next_s, payload| shared.as_ref().and_then(|s| engine::rebuild_from_shared_with_payload(s, dir, next_s, payload)),
+            |next_s, payload| shared.as_mut().and_then(|s| engine::rebuild_for_settings(s, dir, next_s, payload)),
             |new_eng, next_s, payload| {
                 if rerank_threads == 4 {
                     // SAFETY: `new_eng` is a fresh, uniquely owned engine, not installed yet. The process's pool already exists (the
