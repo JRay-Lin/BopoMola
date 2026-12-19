@@ -4040,6 +4040,12 @@ impl TextService_Impl {
         let raw_mods = mods;
         // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown`: scheme 1 Chinese mode clears `caps` so keys behave like Caps off.
         let idle = self.comp.borrow().is_none() && !self.sel_open.get() && !client::has_pending_key();
+        // A host can send `OnKeyDown` with no `OnTestKeyDown` before it (Win11 Notepad, the first key of a new process: 188 VM
+        // 2026-12-19). A thread that never connected then has no scheme, and a Caps-on letter would keep `caps` and pass through
+        // upper case. Connect first, as `OnTestKeyDown` does, so the key is routed under the live scheme.
+        if raw_mods.caps && idle && client::last_config().is_none() {
+            let _ = client::ready();
+        }
         let mods = keys::route_caps(vk, raw_mods, last_key_scheme(), ascii_mode, idle);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
