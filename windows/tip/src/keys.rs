@@ -15,7 +15,7 @@ use shanjie_win_proto::settings::HALF_PUNCT_ALL_MASK;
 use shanjie_win_proto::ClientConfig;
 
 /// Modifier state read by the sink with `GetKeyState`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mods {
     pub shift: bool,
     pub ctrl: bool,
@@ -360,6 +360,23 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
         return Some(' ');
     }
     None
+}
+
+/// Caps Lock on, key scheme 1 (the Windows default), Chinese mode (`!effective_ascii`), without Ctrl: clears `caps` so
+/// plain Zhuyin keys compose and un-claimed keys (such as `Shift+` symbols and `Space`) pass through to Windows as with
+/// Caps off, matching Microsoft Bopomofo's default half-width behaviour. Every other case (scheme 0/2 or `None`, English mode,
+/// or Ctrl) returns `raw` untouched so `may_eat` keeps refusing `MOD_CAPS` (rule 1).
+/// `Shift+` a letter (`vk` 0x41..=0x5A) also keeps `caps` while `idle` (empty composition, no window, no pending key), with or
+/// without mixed English: rule 1 passes it through and Windows types the lowercase letter, as Microsoft Bopomofo and v1.2.2 do
+/// with Caps on (clearing it would open an upper-case English run). While composing it is cleared like any other key, so the
+/// core's rule 2n handles it (an upper-case letter; Microsoft Bopomofo gives lower case there, which needs a core change).
+pub fn route_caps(vk: u32, raw: Mods, scheme: Option<u8>, effective_ascii: bool, idle: bool) -> Mods {
+    let shift_letter = idle && raw.shift && (0x41..=0x5A).contains(&vk);
+    if raw.caps && scheme == Some(1) && !effective_ascii && !raw.ctrl && !shift_letter {
+        Mods { caps: false, ..raw }
+    } else {
+        raw
+    }
 }
 
 /// Returns `true` for typing keys (printable ASCII letters/digits/symbols without Ctrl/Alt/Win/Caps,
@@ -1097,6 +1114,70 @@ mod tests {
         }
         for vk in [0x00u32, 0x10, 0xA0, 0xA1, 0x14, 0x20, 0x47, 0x5B, 0x5C, 0x70] {
             assert!(!is_ctrl_or_alt_vk(vk), "unexpected non-Ctrl/Alt vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn route_caps_clears_caps_only_in_scheme_1_chinese_mode_without_ctrl() {
+        let caps = Mods { caps: true, ..plain() };
+        let caps_shift = Mods { shift: true, ..caps };
+        let cleared = |m: Mods| Mods { caps: false, ..m };
+        // Scheme 1, Chinese mode, no Ctrl: Caps cleared for a Zhuyin key, Space and Shift+ a digit or symbol (incl. Alt, Win).
+        for (vk, m) in [
+            (0x41u32, caps),
+            (0x20, caps),
+            (0x31, caps_shift),
+            (0xBC, caps_shift),
+            (0x20, caps_shift),
+            (0xBC, Mods { alt: true, ..caps_shift }),
+            (0xBC, Mods { win: true, ..caps_shift }),
+        ] {
+            assert!(route_caps(vk, m, Some(1), false, true) == cleared(m), "vk {vk:#x}");
+        }
+        // Scheme 0, scheme 2, no config yet, English mode, Ctrl: untouched (rule 1 keeps refusing `MOD_CAPS`).
+        for (scheme, ascii, m) in [
+            (Some(0), false, caps_shift),
+            (Some(2), false, caps_shift),
+            (None, false, caps_shift),
+            (Some(1), true, caps_shift),
+            (Some(1), false, Mods { ctrl: true, ..caps_shift }),
+            (Some(1), false, Mods { ctrl: true, ..caps }),
+        ] {
+            assert!(route_caps(0xBC, m, scheme, ascii, true) == m, "scheme {scheme:?} ascii {ascii}");
+        }
+        // Caps off: untouched whatever the scheme.
+        assert!(route_caps(0x41, Mods { shift: true, ..plain() }, Some(1), false, true) == Mods { shift: true, ..plain() });
+    }
+
+    #[test]
+    fn caps_shift_letter_keeps_caps_and_passes_through_in_scheme_1() {
+        // WIN-CAPS-SHIFT-1 A1: Caps on + Shift+ a letter with an empty composition is refused (rule 1), so Windows types the
+        // lowercase letter as Microsoft Bopomofo and v1.2.2 do, with mixed English on or off; it never opens an English run.
+        let caps_shift = Mods { shift: true, caps: true, ..plain() };
+        for english in [true, false] {
+            let c1 = ClientConfig { key_scheme: 1, english, ..ClientConfig::default() };
+            for vk in [0x41u32, 0x4D, 0x5A] {
+                let routed = route_caps(vk, caps_shift, Some(1), false, true);
+                assert!(routed == caps_shift, "vk {vk:#x}");
+                assert!(!may_eat(&c1, false, false, key(vk, routed)), "vk {vk:#x} english {english}");
+            }
+        }
+        // While composing (not idle) the letter is routed like Caps off, so the core's rule 2n keeps handling it.
+        assert!(!route_caps(0x41, caps_shift, Some(1), false, false).caps);
+        // The keys around the letter range still clear Caps when idle.
+        for vk in [0x40u32, 0x5B] {
+            assert!(!route_caps(vk, caps_shift, Some(1), false, true).caps, "vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn scheme_0_caps_keys_stay_refused() {
+        // WIN-CAPS-SHIFT-1 §3: scheme 0 keeps rule 1 (passthrough).
+        let c0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        let caps = Mods { caps: true, ..plain() };
+        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps)] {
+            let routed = route_caps(vk, m, Some(0), false, true);
+            assert!(!may_eat(&c0, false, false, key(vk, routed)), "vk {vk:#x}");
         }
     }
 }
