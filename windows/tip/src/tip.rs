@@ -794,6 +794,28 @@ pub(crate) fn eat_after_ready(vk: u32, raw_mods: Mods, cfg: &ClientConfig, ascii
     map_key(vk, mods, page_keys_open).is_some_and(|k| may_eat(cfg, false, false, k))
 }
 
+/// `OnKeyDown` without an `OnTestKeyDown` before it (Win11 Notepad, the first key of a new process): connect first when the
+/// key's Caps routing depends on a scheme not confirmed by a live connection (none, or the live one is not scheme 1), the same
+/// condition `decide_test_key_down` connects on, and only for a key scheme 1 Chinese mode would hand to the core, so Caps+F1 or
+/// an English-mode key never wakes the host.
+pub(crate) fn key_down_needs_ready(
+    vk: u32,
+    raw_mods: Mods,
+    idle: bool,
+    ascii_mode: bool,
+    live_cfg: Option<ClientConfig>,
+    page_keys_open: bool,
+) -> bool {
+    if !raw_mods.caps || !idle || ascii_mode || live_cfg.is_some_and(|c| c.key_scheme == 1) {
+        return false;
+    }
+    let mods = keys::route_caps(vk, raw_mods, Some(1), false, true);
+    map_key(vk, mods, page_keys_open).is_some_and(|k| match live_cfg {
+        Some(cfg) => may_eat(&ClientConfig { key_scheme: 1, ..cfg }, false, false, k),
+        None => may_eat_either(k),
+    })
+}
+
 /// True for bare `Ctrl` / `Alt` modifier key-downs (`!mods.win && !mods.shift`) that must preserve
 /// `CjkSpacing`'s `last_char_kind` across `Ctrl+Alt+G` sequences instead of resetting `Han` to `Unknown`.
 pub(crate) const fn preserves_last_char_kind(vk: u32, mods: Mods) -> bool {
@@ -4041,9 +4063,10 @@ impl TextService_Impl {
         // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown`: scheme 1 Chinese mode clears `caps` so keys behave like Caps off.
         let idle = self.comp.borrow().is_none() && !self.sel_open.get() && !client::has_pending_key();
         // A host can send `OnKeyDown` with no `OnTestKeyDown` before it (Win11 Notepad, the first key of a new process: 188 VM
-        // 2026-12-19). A thread that never connected then has no scheme, and a Caps-on letter would keep `caps` and pass through
-        // upper case. Connect first, as `OnTestKeyDown` does, so the key is routed under the live scheme.
-        if raw_mods.caps && idle && client::last_config().is_none() {
+        // 2026-12-19). Without a live connection the scheme is unknown or cached from before an idle close (the host may have
+        // restarted with another), and a Caps-on letter would be routed under it. Connect first, as `OnTestKeyDown` does, so the
+        // key is routed under the live scheme.
+        if key_down_needs_ready(vk, raw_mods, idle, ascii_mode, client::config(), self.page_keys_open.get()) {
             let _ = client::ready();
         }
         let mods = keys::route_caps(vk, raw_mods, last_key_scheme(), ascii_mode, idle);
@@ -6448,6 +6471,28 @@ mod tests {
         // Caps off: the plain may_eat answer in both schemes.
         assert!(eat_after_ready(0x41, Mods::default(), &s1, false, false));
         assert!(eat_after_ready(0x41, Mods::default(), &s0, false, false));
+    }
+
+    #[test]
+    fn key_down_connects_first_only_for_a_core_key_without_a_live_scheme_1() {
+        let caps = Mods { caps: true, ..Mods::default() };
+        let s1 = ClientConfig { key_scheme: 1, ..ClientConfig::default() };
+        let s0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        let f = |vk, m, idle, ascii, live| key_down_needs_ready(vk, m, idle, ascii, live, false);
+        // Cold thread, or a cached scheme from before an idle close: a Zhuyin key connects first.
+        assert!(f(0x41, caps, true, false, None));
+        // Live scheme 0 may be stale relative to a scheme-1 decision: connect (a cheap peek on a live pipe), as OnTestKeyDown does.
+        assert!(f(0x41, caps, true, false, Some(s0)));
+        // Live scheme 1 already routes correctly.
+        assert!(!f(0x41, caps, true, false, Some(s1)));
+        // Keys the core never takes do not wake the host: F1, idle Space, Shift+letter.
+        assert!(!f(0x70, caps, true, false, None));
+        assert!(!f(0x20, caps, true, false, None));
+        assert!(!f(0x41, Mods { shift: true, ..caps }, true, false, None));
+        // Caps off, English mode, or not idle: no connect here.
+        assert!(!f(0x41, Mods::default(), true, false, None));
+        assert!(!f(0x41, caps, true, true, None));
+        assert!(!f(0x41, caps, false, false, None));
     }
 
     #[test]
