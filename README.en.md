@@ -83,7 +83,7 @@ Each clip below was recorded unedited (BopoMola v0.9.1) inside a macOS virtual m
 flowchart LR
   K["Keystrokes and cursor context
 (up to 64 chars on same line)"] --> D["Whole-sentence decoder
-(every keystroke, 3.17 ms p95 on M1)
+(every keystroke)
 Bigram, trigram, word-class, KN models"]
   D -->|"Top 64 paths"| M["Local selection memory
 (per-context corrections
@@ -100,7 +100,7 @@ Background pass, no unseen words"]
 2. **Background semantic reranking**: On a typing pause or before commit, the ~30.57M-parameter character language model (`SJ-SR-10-31M`) reads up to 62 characters before the cursor and reranks the top 8 candidates without introducing unseen characters.
 3. **Local selection memory**: Corrections made in the candidate window and picks from prediction are saved per context inside the local app sandbox and never leave the device.
 
-On v1.2.2 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 ms** (Chat) / **0.67 ms** (Formal) per-key p50, **3.17 ms** (Chat) / **3.16 ms** (Formal) per-key p95 latency, **16.41 ms** p50 / **22.84 ms** p95 semantic rerank per row, **229.5 MiB** (Chat) / **263.5 MiB** (Formal) replay-process peak RSS (`bench.py`, without TinyLM; same-run v1.2.0: `233.8 MiB` / `268.1 MiB`), and **95.7%** (Chat) / **96.4%** (Formal) whole-sentence accuracy. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
+On v1.3.0 the whole RSS of the real input-method process on macOS is about **120 MiB** while typing and **82–88 MiB** 100 seconds after typing stops (default memory-first mode, measured in a macOS VM on Apple silicon); `dev302` whole-sentence accuracy is **95.7%** (Chat) / **96.4%** (Formal). Latency is being re-measured for every version with a method closer to real typing. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
 
 ### Memory Breakdown (v1.2.0)
 

@@ -205,7 +205,7 @@
       const h = v.holdout_talk_chat;
       return h && h.top1 !== undefined && h.n !== undefined ? [h.rows_sha256, h.n, kpct(h.top1, h.n)] : null;
     }],
-    ["速度與記憶體（閒置窗）", (v) => {
+    ["速度與記憶體（舊量法：純解碼器重播，閒置窗）", (v) => {
       const s = v.speed;
       if (!s) return null;
       // 兩個規則（tools/kpi.py 的 speed_verdict）：有 rule: "window" 的列看速度量測前後的備份狀態與量完時的負載，其他的看開跑時的負載
