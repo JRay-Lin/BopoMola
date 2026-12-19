@@ -425,7 +425,7 @@ COLUMNS = [
     holdout_col("保留集新聞半邊（書面）", "holdout_news_formal"),
     kpi_col("wikitune-clean 書面 top1", ("wikitune_clean",), lambda b: pct(b["top1"], b["n"]) if "top1" in b and "n" in b else None),
     acc_col("lytune 書面 top1（只當警示）", "lytune/formal", "lytune"),
-    ("速度與記憶體（閒置窗）", speed),
+    ("速度與記憶體（舊量法：純解碼器重播，閒置窗）", speed),
 ]
 
 

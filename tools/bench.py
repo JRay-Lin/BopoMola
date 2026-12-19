@@ -723,7 +723,7 @@ def render_table(results, ref=None, static=None):
         for rec in res["versions"]:
             h = rec.get("holdout", {})
             L.append(f"| {rec['ref']}<br>`{rec['sha'][:7]}` | " + " | ".join(holdout_cell(h, c) for c in hcols) + " |")
-    L += ["", "## 速度與記憶體（同場）", "", "每版 3 輪輪流跑，p95 取三輪中位數，max 取三輪最大，載入（`Engine::new` + `load_lm`）取中位數，RSS 取最大。標準排列、chat profile、dev302 重播。速度只在同一列「同場」裡比較。", "",
+    L += ["", "## 速度與記憶體（舊量法：純解碼器重播）", "", "每版 3 輪輪流跑，p95 取三輪中位數，max 取三輪最大，載入（`Engine::new` + `load_lm`）取中位數，RSS 取最大。標準排列、chat profile、dev302 重播。速度只在同一列「同場」裡比較。", "",
           "| 版本 | 日期 | 機型／macOS／load avg | p95 | max | 載入 | RSS | 按鍵數 | 重播＝CLI |", "|---|---|---|---|---|---|---|---|---|"]
     for res in results:
         e = res["env"]
@@ -1468,7 +1468,7 @@ def render_v2(results):
         for rec in res["versions"]:
             h = rec.get("holdout", {})
             L.append(f"| {rec['version']}<br>`{h.get('commit', rec['sha'])[:7]}` | " + " | ".join(holdout_cell(h, c, oracle=False) for c in hcols) + " |")
-    L += ["", "### 速度與記憶體（同場）", "",
+    L += ["", "### 速度與記憶體（舊量法：純解碼器重播）", "",
           "重播程式用該版的 `bigram.sjlm` 與 `classes.sjc`，**不載詞包、沒有前文、沒有語意校正**（重播是同步打鍵，語意校正是非同步、不在按鍵路徑上）；標準排列、dev302，每版 3 輪輪流，p95 取中位數；每版兩列：聊天（版本名）與書面（版本名後加「書面」；重播程式的第五個參數 `formal`，舊的結果檔沒有這一列時顯示「—」）。有 trigram 表的版本，兩列都把表載進記憶體（只有書面用它）。「重播＝CLI」是和另跑的一格同設定 CLI（`--profile` 同該列，不帶 `--context`、`--packs`、`--tinylm`）逐列比。重排是 CLI 在 stderr 印的語意校正每列耗時（p50／p95：三輪重播都跑完之後再跑三次、取中位數，不和其他格同時跑）。", "",
           "| 版本 | 日期 | 機型／macOS／load avg | p95 | max | 載入 | RSS | 按鍵數 | 重播＝CLI | 重排 p50／p95 |", "|---|---|---|---|---|---|---|---|---|---|"]
     def speed_row(head, s, rr_text):
