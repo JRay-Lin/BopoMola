@@ -600,8 +600,9 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ### 14.1 開關與核心設定
 
-- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)` 與 `shanjie_engine_set_pred_model(1)`（背景的列由會意排序，`docs/spec/prediction.md` §3.3 第 8 步），關就留在核心的同步模式（也就不排序）；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
-- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為）；App 傳 `DefaultsPredictionAsyncStore`（沒有鍵算開）。
+- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)`，關就留在核心的同步模式；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
+- 診斷偏好鍵 `predictionModel`（Bool，UserDefaults，沒有這個鍵算關），同樣每次建引擎時讀：背景模式開著而且這個鍵為真時才另外送 `shanjie_engine_set_pred_model(1)`（背景的列由會意排序，`docs/spec/prediction.md` §3.3 第 8 步，`predictionModelOn` 記它回 0）；鍵不存在、為假或同步模式時不送，列維持第 7 步的順序。設定視窗不顯示這個鍵，只給量測用（`defaults write … predictionModel -bool true`）。
+- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為，`predictionModel` 也沒有）；App 傳 `DefaultsPredictionAsyncStore`（`predictionAsync` 沒有鍵算開，`predictionModel` 沒有鍵算關）。
 - 背景模式關著時，殼不取預測列的工作，輸出、畫面與之前逐位元組相同。
 
 ### 14.2 工作、佇列、套用

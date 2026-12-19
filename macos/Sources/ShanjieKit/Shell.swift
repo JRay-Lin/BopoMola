@@ -2340,9 +2340,11 @@ public final class Shell {
             predictionAsyncOn = false
             Log.shell.error("shanjie_engine_set_pred_async failed, code \(asyncCode)")
         }
-        // docs/spec/prediction.md §3.3 step 8: the small model orders the background row (measured on this shell only); off with the background mode.
-        if predictionAsyncOn {
-            let modelCode = e.setPredModel(true)
+        // docs/spec/prediction.md §3.3 step 8: the small model orders the background row only when the diagnostic preference `predictionModel` is true
+        // (absent means off, docs/spec/macos-shell.md §14.1); never without the background mode.
+        let modelWanted = predictionAsyncOn && predictionAsyncStore.predictionModel == true
+        if modelWanted {
+            let modelCode = e.setPredModel(modelWanted)
             predictionModelOn = modelCode == 0
             if modelCode != 0 {
                 Log.shell.error("shanjie_engine_set_pred_model failed, code \(modelCode)")

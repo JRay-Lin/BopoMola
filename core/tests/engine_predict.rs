@@ -993,7 +993,7 @@ fn timing_typing76_keys_with_taught_picks_and_50k_abbreviation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The two 50k passes above in the macOS shell's mode with the small model's order (`time_typing76_with`'s `model`): the plan copies the learner's
+/// The two 50k passes above in the macOS shell's mode with the small model's order (its `predictionModel` preference on; `time_typing76_with`'s `model`): the plan copies the learner's
 /// weights for the job (docs/spec/prediction.md §3.3 step 8), which the key path pays for.
 #[test]
 #[ignore]
@@ -1221,7 +1221,7 @@ fn timing_reversed_keys() {
     assert!(times[times.len() * 95 / 100] < key_budget::key_budget(), "p95 over the key budget (common/key_budget.rs)");
 }
 
-/// `model`: the macOS shell's background mode with the small model's order (`set_pred_async`, `set_pred_model`, the correction on): each key's jobs are
+/// `model`: the macOS shell's background mode with the small model's order, as with its `predictionModel` preference on (`set_pred_async`, `set_pred_model`, the correction on): each key's jobs are
 /// taken and dropped untimed, as the shell hands them to its runners, so only the key path is timed (docs/spec/prediction.md §3.3 step 8).
 fn time_typing76_with(dir: Option<&Path>, abbr: bool, digits: bool, model: bool) {
     let s = shared();
@@ -3543,7 +3543,7 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
 // ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
 
 /// The test engine with the shipped small model loaded, the semantic correction `rerank` (on in the App by default) and the background mode `async_on`
-/// with the model's order (`set_pred_model`; both on in the macOS shell, §12.2).
+/// with the model's order (`set_pred_model`; both on in the macOS shell when its `predictionModel` preference is, §12.2).
 fn model_engine(rerank: bool, async_on: bool) -> Engine {
     let mut e = engine();
     e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();

@@ -93,12 +93,17 @@ final class DefaultsSimplifiedOutputStore: SimplifiedOutputStore {
 }
 
 /// The diagnostic preferences of the prediction row's background mode (docs/spec/macos-shell.md §14.1, §14.4), not in the settings window; `defaults write` only.
-/// `predictionAsync`: absent means on, read when an engine is built. `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
+/// `predictionAsync`: absent means on, read when an engine is built. `predictionModel`: absent means off, read when an engine is built.
+/// `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
 @MainActor
 final class DefaultsPredictionAsyncStore: PredictionAsyncStore {
     var predictionAsync: Bool? {
         get { UserDefaults.standard.object(forKey: "predictionAsync") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "predictionAsync") }
+    }
+    var predictionModel: Bool? {
+        get { UserDefaults.standard.object(forKey: "predictionModel") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "predictionModel") }
     }
     var predictionTimingLog: Bool? {
         get { UserDefaults.standard.object(forKey: "predictionTimingLog") as? Bool }

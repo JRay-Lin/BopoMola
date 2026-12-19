@@ -712,7 +712,7 @@
           <a class="text-link" href="/updates">完整更新紀錄 →</a>
         </div>
         <ul class="recent-list">
-          <li><a href="/updates#v1.3.0">v1.3.0</a>・<time datetime="2026-12-19">2026-12-19</time>：第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；預測列改由會意小模型排序，選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；macOS 真 App 打字中記憶體（整個 RSS）約 325 → 120 MiB。</li>
+          <li><a href="/updates#v1.3.0">v1.3.0</a>・<time datetime="2026-12-19">2026-12-19</time>：第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；macOS 真 App 打字中記憶體（整個 RSS）約 325 → 120 MiB。</li>
           <li><a href="/updates#v1.2.2">v1.2.2</a>・<time datetime="2026-12-13">2026-12-13</time>：新增右方數字鍵盤完整支援（空組字直通、組字中輸入數字與運算子、候選窗選字）、雙拼組字內中英混打（@madmaxieee）、修正快打重複數字鍵誤判與 Windows 升級「檔案正在使用中」反覆彈出；重用會意工作區記憶體並消除啟動期大型暫存配置，AWS EC2 mac2（Apple M1）實測語意校正每列 p50 降 15.3%（19.38 → 16.41 ms）、p95 降 8.1%（24.86 → 22.84 ms）。</li>
           <li><a href="/updates#v1.2.1">v1.2.1</a>・<time datetime="2026-12-13">2026-12-13</time>：修正中英混打下直接打出的英文串（自動從注音退回英文、未先切英文模式或打大寫，例如「所以nvi」）沒有顯示英文補全預測列、只顯示「空白：英文斷開」的問題；macOS 與 Windows 同步修正。</li>
           <li><a href="/updates#v1.2.0">v1.2.0</a>・<time datetime="2026-12-13">2026-12-13</time>：新增雙拼（微軟雙拼、國標雙拼，可匯入自訂方案）與不打聲調的漢語拼音兩種鍵盤排列；Windows 版補齊醫學與藥品、法律與法規詞包，32 位元程式與 ARM64 上的 x64 程式也能用善解打字，單按 Shift 切換中英改為預設開啟並新增候選窗字級設定；macOS 版新增法律與法規詞包、用 Ctrl 打全形標點與從游標右側選字，並支援 macOS 14；連文模型改用無損精簡格式，安裝後少佔約 83 MiB，AWS EC2 mac2（Apple M1）實測重播子行程峰值記憶體（RSS）聊天由 383.2 MiB 降為 234.5 MiB、每鍵 p50 由 1.18 ms 降為 0.67 ms。</li>

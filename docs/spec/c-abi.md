@@ -208,7 +208,7 @@
 | `set_rerank` | 0 |
 | `set_rerank_level` | 1（標準） |
 | `set_pred_async` | 0（預測列在呼叫裡算；只有殼打開，`docs/spec/prediction.md` §12.2） |
-| `set_pred_model` | 0（交給工作的列不用小模型排序；只有 macOS 殼打開，`docs/spec/prediction.md` §3.3 第 8 步） |
+| `set_pred_model` | 0（交給工作的列不用小模型排序；只有 macOS 殼在診斷偏好鍵 `predictionModel` 為真時打開，`docs/spec/prediction.md` §3.3 第 8 步） |
 | `set_learning` | 0（失敗時關閉：沒有明確開就不學） |
 | `set_learning_read` | 1（允許解碼、候選窗、預測列與重排讀取記憶體中的學習資料；0 遮蔽所有讀取路徑而不清除記憶體） |
 | 標點候選表 | 核心內建的預設表（`set_punctuation` 成功後才換） |

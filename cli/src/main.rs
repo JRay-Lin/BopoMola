@@ -2078,7 +2078,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
-            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App (§3.3 step 8).
+            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App with its `predictionModel` preference on (§3.3 step 8; off by default).
             "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
             "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             _ => return Err("unknown argument".into()),

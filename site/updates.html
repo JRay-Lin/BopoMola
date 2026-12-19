@@ -65,14 +65,14 @@
 
 <article id="v1.3.0">
   <h3>v1.3.0 <time datetime="2026-12-19">2026-12-19</time></h3>
-  <p>第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；預測列改由會意小模型排序，選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；macOS 真 App 打字中記憶體（整個 RSS）約 325 → 120 MiB。</p>
+  <p>第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；macOS 真 App 打字中記憶體（整個 RSS）約 325 → 120 MiB。</p>
   <ul>
     <li>Linux 版正式發佈：支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45，<code>x86_64</code> 與 <code>arm64</code>／<code>aarch64</code>；GNOME 用 IBus，KDE Plasma 等用 fcitx5。官方套件庫 <code>pkg.bopomola.dev</code>（APT 與 DNF，Ed25519 簽章），之後的版本用 <code>apt</code>／<code>dnf</code> 直接更新，安裝步驟見<a href="/install#linux">安裝頁</a>。「善解設定」（GTK）與 macOS、Windows 的選項對齊，含九個詞包的開關。修正輸入法程式重新啟動的那幾秒內快打，字母會直接漏進 App。</li>
     <li>Windows 安裝檔有數位簽章：安裝檔、MSI 與程式檔都簽了 Authenticode 簽章。</li>
     <li>簡體中文輸出（預設關，macOS <a href="https://github.com/Nanako0129/BopoMola/pull/390">#390</a>、Windows <a href="https://github.com/Nanako0129/BopoMola/pull/451">#451</a>、Linux <a href="https://github.com/Nanako0129/BopoMola/pull/457">#457</a>）：送出時把文字轉成簡體（OpenCC 詞組轉換），組字區、候選窗與預測列照舊顯示繁體。macOS 按 ⌃⌘G 或在輸入選單、設定切換；Windows 與 Linux 按 Ctrl+Alt+G 或在設定切換，Windows 工作列圖示在簡體時顯示「簡」。</li>
     <li>Shift + Enter 只確認組字（預設關，macOS <a href="https://github.com/Nanako0129/BopoMola/pull/454">#454</a>、Windows <a href="https://github.com/Nanako0129/BopoMola/pull/465">#465</a>、Linux <a href="https://github.com/Nanako0129/BopoMola/pull/461">#461</a>）：開啟後，組字中按 Shift + Enter 只把字送出、不多一個換行。</li>
     <li>空白鍵的行為（<a href="https://github.com/Nanako0129/BopoMola/pull/406">#406</a>）：設定新增「空白鍵」三選一：選字（原本的規則，預設）、句尾送出並加空格、插入空格。</li>
-    <li>預測列：順序改由會意小模型依前文排序（macOS，語意校正開著時，<a href="https://github.com/Nanako0129/BopoMola/pull/410">#410</a>），跨鍵重用前文的計算、排序更快（<a href="https://github.com/Nanako0129/BopoMola/pull/466">#466</a>）；從預測列選了一個詞之後，接著預測下一個詞，可以一路按 Tab 選下去（標準與倚天排列，<a href="https://github.com/Nanako0129/BopoMola/pull/470">#470</a>）；英文段打到一半按 ↓，預測列的詞會留在候選窗裡（<a href="https://github.com/Nanako0129/BopoMola/pull/449">#449</a>）。</li>
+    <li>預測列：從預測列選了一個詞之後，接著預測下一個詞，可以一路按 Tab 選下去（標準與倚天排列，<a href="https://github.com/Nanako0129/BopoMola/pull/470">#470</a>）；英文段打到一半按 ↓，預測列的詞會留在候選窗裡（<a href="https://github.com/Nanako0129/BopoMola/pull/449">#449</a>）。</li>
     <li>新詞包（預設關，在設定的「詞包」開啟）：命理與占星詞；動畫迷因台詞，首波收海綿寶寶台灣配音與 MyGO!!!!!／Ave Mujica 繁中字幕的台詞，每句都另外核對公開台詞。</li>
     <li>詞庫讀音：補上詞庫裡既有字缺的標準讀音，加入台灣口語常用的語氣詞（呃、欸、誒、嗯…），修正變調讀音的計分；「落魄」「痙攣」「砝碼」「鸕鶿」「肉燥飯」這類詞的標準讀音也收進詞庫。</li>
     <li>雙拼與漢語拼音：新增「拼音／雙拼」標點排列（<a href="https://github.com/Nanako0129/BopoMola/pull/399">#399</a>）；按反引號 <code>`</code> 開標點候選窗（<a href="https://github.com/Nanako0129/BopoMola/pull/468">#468</a>）。</li>
@@ -89,7 +89,7 @@
   <ul>
     <li><a href="https://github.com/kay5124">kay5124</a>：macOS 簡體中文輸出（<a href="https://github.com/Nanako0129/BopoMola/pull/390">#390</a>）、命令列與 Homebrew 首次安裝免登出（<a href="https://github.com/Nanako0129/BopoMola/pull/391">#391</a>）</li>
     <li><a href="https://github.com/madmaxieee">madmaxieee</a>：拼音／雙拼標點排列（<a href="https://github.com/Nanako0129/BopoMola/pull/399">#399</a>）、雙拼與漢語拼音的反引號標點候選窗（<a href="https://github.com/Nanako0129/BopoMola/pull/468">#468</a>）</li>
-    <li><a href="https://github.com/jim-shih">jim-shih</a>：預測列由會意小模型排序（<a href="https://github.com/Nanako0129/BopoMola/pull/410">#410</a>）、預測列跨鍵重用前文（<a href="https://github.com/Nanako0129/BopoMola/pull/466">#466</a>）</li>
+    <li><a href="https://github.com/jim-shih">jim-shih</a>：預測列的會意小模型排序（<a href="https://github.com/Nanako0129/BopoMola/pull/410">#410</a>）與跨鍵重用前文（<a href="https://github.com/Nanako0129/BopoMola/pull/466">#466</a>），本版預設不開</li>
     <li><a href="https://github.com/skyeyvapor">skyeyvapor</a>：Option+Delete 刪字修正（<a href="https://github.com/Nanako0129/BopoMola/pull/413">#413</a>）、Shift + Enter 只確認組字（<a href="https://github.com/Nanako0129/BopoMola/pull/454">#454</a>）</li>
     <li><a href="https://github.com/stanfc">stanfc</a>：空白鍵行為設定（<a href="https://github.com/Nanako0129/BopoMola/pull/406">#406</a>）、原始按鍵顯示時的 Backspace（<a href="https://github.com/Nanako0129/BopoMola/pull/447">#447</a>）</li>
     <li><a href="https://github.com/kizaki-R">kizaki-R</a>：Windows 升級時不列出自家程序、完成頁重啟提示（<a href="https://github.com/Nanako0129/BopoMola/pull/442">#442</a>）</li>
