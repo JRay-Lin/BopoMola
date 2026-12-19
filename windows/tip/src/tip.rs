@@ -398,7 +398,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
         }
     };
     // WIN-CAPS-SHIFT-1 §2.2: route Caps after reaping so a `config_gen` refresh on `Out(N)` takes effect for K+1.
-    let mods = keys::route_caps(raw_mods, port.key_scheme(), ascii_mode);
+    let mods = keys::route_caps(vk, raw_mods, port.key_scheme(), ascii_mode, false);
 
     let composing_after = port.has_comp();
     let (page_keys_after, sel_after) = match &outcome_n {
@@ -755,7 +755,7 @@ pub(crate) fn decide_test_key_down(
     let idle = !has_comp && !window && !has_pending_key;
     let route_as_s1 = mods.caps && idle && live_cfg.is_none_or(|cfg| cfg.key_scheme != 1);
     let route_scheme = if route_as_s1 { Some(1) } else { scheme };
-    let mods = keys::route_caps(mods, route_scheme, ascii_mode);
+    let mods = keys::route_caps(vk, mods, route_scheme, ascii_mode, idle);
     let composing = has_comp || window || has_pending_key;
     if ascii_mode && !composing {
         if cjk_spacing_han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
@@ -790,7 +790,7 @@ pub(crate) fn decide_test_key_down(
 /// again from its raw `Mods` under the live `cfg.key_scheme` (WIN-CAPS-SHIFT-1 §2.2), so a scheme changed while the pipe was idle
 /// cannot leave Caps cleared for a key `OnKeyDown` then routes with Caps kept (an IMM32 host would lose it).
 pub(crate) fn eat_after_ready(vk: u32, raw_mods: Mods, cfg: &ClientConfig, ascii_mode: bool, page_keys_open: bool) -> bool {
-    let mods = keys::route_caps(raw_mods, Some(cfg.key_scheme), ascii_mode);
+    let mods = keys::route_caps(vk, raw_mods, Some(cfg.key_scheme), ascii_mode, true);
     map_key(vk, mods, page_keys_open).is_some_and(|k| may_eat(cfg, false, false, k))
 }
 
@@ -3863,8 +3863,9 @@ impl TextService_Impl {
         let live_cfg = if has_pending { None } else { client::config() };
         let scheme = last_key_scheme();
         let raw_mods = mods;
-        let mods = keys::route_caps(raw_mods, scheme, ascii_mode);
-        let route_mods = |s: Option<u8>| keys::route_caps(raw_mods, s, ascii_mode);
+        let idle = !has_comp && !self.sel_open.get() && !has_pending;
+        let mods = keys::route_caps(vk, raw_mods, scheme, ascii_mode, idle);
+        let route_mods = |s: Option<u8>| keys::route_caps(vk, raw_mods, s, ascii_mode, idle);
         match decide_test_key_down(
             vk,
             raw_mods,
@@ -4038,7 +4039,8 @@ impl TextService_Impl {
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
         let raw_mods = mods;
         // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown`: scheme 1 Chinese mode clears `caps` so keys behave like Caps off.
-        let mods = keys::route_caps(raw_mods, last_key_scheme(), ascii_mode);
+        let idle = self.comp.borrow().is_none() && !self.sel_open.get() && !client::has_pending_key();
+        let mods = keys::route_caps(vk, raw_mods, last_key_scheme(), ascii_mode, idle);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
@@ -6387,15 +6389,16 @@ mod tests {
             assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind, "idle passthrough vk {vk:#x}");
             assert!(d(vk, Mods { caps: false, ..m }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind, "idle Caps off vk {vk:#x}");
         }
-        // Shift+A while idle: obeys `english` (NeedReadyCheck when english=true, PassUpdateKind when english=false), identical to Caps off.
+        // Shift+A while idle (A1): Caps kept, refused with mixed English on or off, so Windows types `a` as Microsoft Bopomofo does.
         let no_en = Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() });
-        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck);
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
         assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, no_en, Some(1)) == TestKeyDecision::PassUpdateKind);
         // No live connection (a thread that never connected, or the pipe idle-closed with a possibly stale scheme): a Caps-on key that
         // any layout in scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
-        // Includes Eten `'` (0xDE, ㄘ) and `=` (0xBB, ㄦ), plus standard Zhuyin and Shift+A.
+        // Includes Eten `'` (0xDE, ㄘ) and `=` (0xBB, ㄦ), plus standard Zhuyin. Shift+A passes through cold too (A1).
         for scheme in [None, Some(0u8), Some(1)] {
-            for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0x48, caps), (0x41, caps), (0x31, caps), (0xDE, caps), (0xBB, caps)] {
+            assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, None, scheme) == TestKeyDecision::PassUpdateKind, "cold Shift+A scheme {scheme:?}");
+            for (vk, m) in [(0x48, caps), (0x41, caps), (0x31, caps), (0xDE, caps), (0xBB, caps)] {
                 assert!(d(vk, m, false, false, false, None, scheme) == TestKeyDecision::NeedReadyCheck, "cold scheme {scheme:?} vk {vk:#x}");
             }
             // Idle Space passes through in both schemes without triggering `client::ready()`, while Shift+, connects because scheme 0 eats it.
@@ -6410,9 +6413,9 @@ mod tests {
         // Live connection with scheme 0 while idle: goes through NeedReadyCheck for Caps keys that scheme 1 would eat (so a
         // restarted host now on scheme 1 is discovered via `client::ready()` and `eat_after_ready` settles scheme 0 vs 1).
         let s0_cfg = Some(ClientConfig { key_scheme: 0, ..ClientConfig::default() });
-        for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0x41, caps)] {
-            assert!(d(vk, m, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::NeedReadyCheck, "scheme 0 idle vk {vk:#x}");
-        }
+        assert!(d(0x41, caps, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::NeedReadyCheck, "scheme 0 idle Zhuyin key");
+        // Shift+A is refused in both schemes while idle, so it does not need the check.
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind);
         // In scheme 0 with a live connection, an idle Ctrl+Caps key still passes through.
         assert!(d(0x41, Mods { ctrl: true, ..caps }, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind);
         // English mode: passes through.
@@ -6429,8 +6432,8 @@ mod tests {
         // Zhuyin key with Caps on: eaten under scheme 1 (Caps cleared), refused under scheme 0 (rule 1), whatever scheme decided first.
         assert!(eat_after_ready(0x41, caps, &s1, false, false));
         assert!(!eat_after_ready(0x41, caps, &s0, false, false));
-        // Shift+A with english=true vs english=false under scheme 1; always refused under scheme 0.
-        assert!(eat_after_ready(0x41, Mods { shift: true, ..caps }, &s1, false, false));
+        // Shift+A (A1): refused under scheme 1 with english on or off, and under scheme 0.
+        assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &s1, false, false));
         assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &ClientConfig { english: false, ..s1 }, false, false));
         assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &s0, false, false));
         // Idle Space / Shift+, remain passed through in both schemes.
