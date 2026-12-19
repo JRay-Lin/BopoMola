@@ -65,7 +65,7 @@
 
 <article id="v1.3.0">
   <h3>v1.3.0 <time datetime="2026-12-19">2026-12-19</time></h3>
-  <p>第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；預測列改由會意小模型排序，選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；AWS EC2 mac2（Apple M1）實測尖峰記憶體聊天 228.2 → 189.0 MiB、書面 264.5 → 187.0 MiB。</p>
+  <p>第一個正式的 Linux 版（Ubuntu／Debian 用 APT、Fedora 用 DNF，IBus 與 fcitx5 都能用）；Windows 安裝檔開始有數位簽章；三個平台都能切換簡體中文輸出，並新增「Shift + Enter 只確認組字」與空白鍵行為設定；預測列改由會意小模型排序，選了預測詞之後接著預測下一個詞；新增「命理與占星詞」「動畫迷因台詞」兩個詞包（預設關）；補上詞庫缺的標準讀音；macOS 真 App 打字中記憶體（整個 RSS）約 325 → 120 MiB。</p>
   <ul>
     <li>Linux 版正式發佈：支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45，<code>x86_64</code> 與 <code>arm64</code>／<code>aarch64</code>；GNOME 用 IBus，KDE Plasma 等用 fcitx5。官方套件庫 <code>pkg.bopomola.dev</code>（APT 與 DNF，Ed25519 簽章），之後的版本用 <code>apt</code>／<code>dnf</code> 直接更新，安裝步驟見<a href="/install#linux">安裝頁</a>。「善解設定」（GTK）與 macOS、Windows 的選項對齊，含九個詞包的開關。修正輸入法程式重新啟動的那幾秒內快打，字母會直接漏進 App。</li>
     <li>Windows 安裝檔有數位簽章：安裝檔、MSI 與程式檔都簽了 Authenticode 簽章。</li>
@@ -79,8 +79,8 @@
     <li>macOS：組字中按 Option+Delete 刪掉的字不會在下一次輸入時又出現（<a href="https://github.com/Nanako0129/BopoMola/pull/413">#413</a>）；用命令列或 Homebrew 第一次安裝時，系統會跳出「允許」對話框，按下就能用、不必登出（<a href="https://github.com/Nanako0129/BopoMola/pull/391">#391</a>）；內建更新視窗裡的發版說明不再出現空白行與未轉換的提示框；Apple M1／M1 Pro 在 macOS 27 上，會意的計算結果和其他 Mac 相同。</li>
     <li>Windows：升級時「檔案正在使用中」不再列出善解自己的程式（<a href="https://github.com/Nanako0129/BopoMola/pull/442">#442</a>）；完成頁提醒要點「重新啟動」；在某些程式裡切到別的視窗再切回來，會卡在英文的問題已修正（<a href="https://github.com/Nanako0129/BopoMola/pull/493">#493</a>）；用安裝檔的「修復」重裝同一版後輸入法沒有啟動的問題已修正；Caps Lock 亮著時，單按 Shift 照常切換中英，中文模式打注音鍵照常組字，組字區空著時 Shift＋字母出小寫英文（<a href="https://github.com/Nanako0129/BopoMola/pull/508">#508</a>）。</li>
     <li>新設定「速度優先」（macOS、Windows，<a href="https://github.com/Nanako0129/BopoMola/pull/495">#495</a>）：在設定的「一般」頁最下面。關閉（預設，記憶體優先）時，詞庫和模型檔用到才讀取，平常佔的記憶體比較少；開啟時一直留在記憶體裡。兩種模式的選字結果相同，切換後輸入法會自己重新載入。Linux 沒有這個開關，一律是記憶體優先。</li>
-    <li>macOS 設定畫面改由獨立的「善解設定」程式顯示（<a href="https://github.com/Nanako0129/BopoMola/pull/503">#503</a>）：打開設定後可以直接打字、不必先點一下視窗；⌘Q 只關設定視窗，不會結束輸入法。</li>
-    <li>效能與記憶體：在 AWS EC2 mac2（Apple M1）與 v1.2.2 同場交錯 3 輪實測，尖峰記憶體（RSS）聊天 228.2 → 189.0 MiB（−17%）、書面 264.5 → 187.0 MiB（−29%）；每鍵 p95 聊天 3.15 → 2.10 ms、書面 3.16 → 2.14 ms，p50 聊天 0.66 → 0.74 ms、書面 0.67 → 0.75 ms，最長一鍵聊天 4.2 → 6.1 ms、書面 4.4 → 6.3 ms；語意校正每列持平（p50 16.31 → 16.55 ms、p95 21.76 → 21.79 ms）。</li>
+    <li>macOS 設定畫面改由獨立的「善解設定」程式顯示（<a href="https://github.com/Nanako0129/BopoMola/pull/503">#503</a>）：打開設定時原本在前面的 App 不會被換到後面，點一下欄位就能在設定視窗裡打字；⌘Q 只關設定視窗，不會結束輸入法。</li>
+    <li>記憶體（macOS）：在 MacBook Pro 上的 macOS 虛擬機（6 GB、macOS 26.6.2）裡用開發版 App 在「文字編輯」打 5 句，量輸入法程序的整個 RSS，每版兩趟：打字中尖峰 v1.2.2 325.8／325.0 MiB → v1.3.0 119.8／120.4 MiB；停手 100 秒後 302.1／314.9 → 81.8／87.6 MiB；開「速度優先」時打字中 323.8／322.6 MiB、停手 100 秒後 201.4／204.1 MiB。速度改用更貼近實際打字的量法，各版本重新量測中。</li>
     <li>正確率：套件 v2 的各集合聊天與書面兩種設定全部與 v1.2.2 逐句相同（+0／−0）；保留集口語（shard-3，131／150）、新聞（131／150）皆不變（+0／−0，p 1.0）；新評測集中，分類難題集書面 210 → 211／345、聊天 188／293 不變，四組長前文集全部相同。逐格數字見<a href="/benchmark">基準測試</a>。</li>
     <li>已知問題：Windows ARM64 上的 32 位元程式快速連打時，偶爾會掉一個鍵（<a href="https://github.com/Nanako0129/BopoMola/issues/402">issue #402</a>），調查中。</li>
     <li>更新後如果某個 App 打不出字：請把那個 App 完全結束（macOS 按 ⌘Q，Windows 關閉整個程式，Linux 重新登入桌面或執行 <code>ibus restart</code>）再打開。</li>

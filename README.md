@@ -136,7 +136,7 @@ brew install --cask nanako0129/tap/bopomola
 
 支援 Windows 10 22H2 與 Windows 11（64 位元，x64 與 ARM64；x64 與 ARM64 安裝檔都一併支援 64 位元 Windows 上執行的 32 位元應用程式，不支援 32 位元 Windows 作業系統）。
 
-> **注意：** v1.3.0 起安裝檔、MSI 與程式檔都有 Authenticode 數位簽章〔待填：乾跑實測的 SmartScreen 與 UAC 發行者顯示〕；安裝要系統管理員授權，關掉 UAC 的電腦不能用。
+> **注意：** v1.3.0 起安裝檔、MSI 與程式檔都有 Authenticode 數位簽章，UAC 視窗顯示「已驗證的發行者: Open Source Developer Tsung-Han Tsai」；安裝要系統管理員授權，關掉 UAC 的電腦不能用。
 
 **x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（單機安裝與升級建議用 `setup.exe`；大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`；若直接雙擊 `.msi` 覆蓋升級遇「檔案使用中」視窗，兩次都按「忽略」即可完成）。
 

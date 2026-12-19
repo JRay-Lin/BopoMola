@@ -109,24 +109,24 @@
 </div>
 <p class="note">口語半邊從公開語料切出、放在 repo 裡；新聞半邊是不公開的新聞句子，只在本機驗證。v1.2.2 → v1.3.0 與 v1.2.0 → v1.2.2：兩個半邊皆為改對 0 句、改壞 0 句（p 1.0）。v1.1.0 → v1.2.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）；口語半邊的前一份在 v1.1.0 用滿 8 次，v1.2.0 起換用新的一份，v1.1.0 在這一份是 131 句，和前一份的 135 句不能互相比。v1.0.0 → v1.1.0：兩個半邊都是改對 0 句、改壞 0 句（p 1.0）。v0.9.1 → v1.0.0：口語半邊改對 0 句、改壞 0 句（p 1.0），新聞半邊換用新的一份，改對 1 句、改壞 0 句（p 1.0）。v0.9.0 → v0.9.1 兩個半邊都是改對 0 句、改壞 0 句。v0.8.0 → v0.9.0 口語改對 6 句、改壞 3 句（p 0.51），新聞改對 4 句、改壞 0 句（p 0.13），都不顯著；v0.7.0 → v0.8.0 口語改對 2 句、改壞 0 句（p 0.50），新聞改對 1 句、改壞 0 句（p 1.0），都不顯著。口語半邊在 v0.7.0 之後換成新的一份，v0.7.0 在新的一份是 130 句，和舊的一份的 127 句不能互相比；新聞半邊的舊份量到 v0.9.1 用滿 8 次，v1.0.0 起換成新的一份，v0.9.1 在新的一份是 130 句，和舊的一份的 131 句不能互相比。舊的一份與新聞半邊的 150 句是 2026-10-29 換的，不能和更早的保留集數字比。</p>
 
-<h3>速度與記憶體（v1.3.0，2026-12-19，AWS EC2 mac2 Apple M1）</h3>
+<h3>記憶體（v1.3.0，2026-12-19，macOS 真 App）</h3>
 <div class="table">
 <table>
-<thead><tr><th>項目</th><th class="num">聊天設定</th><th class="num">書面設定</th></tr></thead>
+<thead><tr><th>版本</th><th class="num">打字中尖峰</th><th class="num">停手 100 秒後</th></tr></thead>
 <tbody>
-<tr><td>每個按鍵的處理時間（p50）</td><td class="num">0.74 ms</td><td class="num">0.75 ms</td></tr>
-<tr><td>每個按鍵的處理時間（p95）</td><td class="num">2.10 ms</td><td class="num">2.14 ms</td></tr>
-<tr><td>最長的一鍵</td><td class="num">6.1 ms</td><td class="num">6.3 ms</td></tr>
-<tr><td>引擎載入</td><td class="num">1,851 ms</td><td class="num">1,895 ms</td></tr>
-<tr><td>記憶體（RSS，重播子行程峰值，含唯讀 mmap 頁快取）</td><td class="num">189.0 MiB</td><td class="num">187.0 MiB</td></tr>
-<tr><td>語意校正每列（p50／p95，背景執行）</td><td class="num">16.55／21.79 ms</td><td class="num">—</td></tr>
+<tr><td>v1.3.0（預設：記憶體優先）</td><td class="num">119.8／120.4 MiB</td><td class="num">81.8／87.6 MiB</td></tr>
+<tr><td>v1.3.0（開「速度優先」）</td><td class="num">323.8／322.6 MiB</td><td class="num">201.4／204.1 MiB</td></tr>
+<tr><td>v1.2.2</td><td class="num">325.8／325.0 MiB</td><td class="num">302.1／314.9 MiB</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">重播開發集 dev302 共 8,336 個按鍵，不載詞包、沒有前文、不載會意模型（語意校正另於獨立子行程量耗時）；在獨立量測機 AWS EC2 mac2（Apple M1，macOS 26.7.3）和 v1.2.2 同場交錯輪流量，三輪取中位數、記憶體以 <code>ru_maxrss / 2^20</code>（MiB）取三輪最大值（不與舊版在另一台 Mac 上量的數字互比）。同場的 v1.2.2：聊天每鍵 p50 0.66 ms、p95 3.15 ms、最長 4.2 ms、載入 1,785 ms、記憶體 228.2 MiB；書面每鍵 p50 0.67 ms、p95 3.16 ms、最長 4.4 ms、載入 1,830 ms、記憶體 264.5 MiB；語意校正每列 p50／p95 16.31／21.76 ms。速度這一段開始與結束時負載 1.14、1.40。v1.3.0 的尖峰記憶體聊天降 17%、書面降 29%，每鍵 p95 縮短，中位數與最長一鍵略增；語意校正每列持平。語意校正略過把握度高的句子，在背景執行、不算在每個按鍵的時間裡。</p>
+<p class="note">在 MacBook Pro（Apple M6）上的 macOS 虛擬機（tart，6 GB、macOS 26.6.2）裡，用各版原始碼建的開發版 App，在「文字編輯」打 5 句聊天句，量輸入法程序的整個 RSS（含映射進來的模型與詞庫檔頁）：打字時每秒取樣取最大值，停手 100 秒後再量一次；每版兩趟、交錯量，表中兩個數字是兩趟。「速度優先」把詞庫和模型檔一直留在記憶體裡，換來較快的回應；兩種模式選字結果相同。</p>
+
+<h3>速度</h3>
+<p>每鍵速度改用更貼近實際打字的量法（按鍵到字出現、按鍵到畫面不再變），各版本重新量測中，量完補在這裡。</p>
 
 <h3 id="memory">記憶體組成比例（為什麼 RSS 比活動監視器看到的大）</h3>
-<p>常見疑問是「活動監視器顯示的記憶體不到 100 MiB，為什麼 RSS 大得多？」——因為 <strong>RSS（Resident Set Size）把作業系統從硬碟直接映射（<code>mmap</code>）進頁快取的唯讀模型與詞庫檔全部算了進去</strong>，而這些唯讀頁全部是 <code>0 KB dirty</code>，系統記憶體吃緊時作業系統會零成本直接回收，<strong>不計入 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）</strong>。上表的 189.0 MiB／187.0 MiB 是未載會意的重播子行程峰值 RSS；下圖與下表則是 v1.2.0 另行載入預設 4 詞包與會意、以聊天設定打完後同一行程的 <code>vmmap</code> 逐檔拆解（引擎常駐合計 <code>262.0 MiB</code>，不含 macOS 系統共用程式庫）。</p>
+<p>常見疑問是「活動監視器顯示的記憶體不到 100 MiB，為什麼 RSS 大得多？」——因為 <strong>RSS（Resident Set Size）把作業系統從硬碟直接映射（<code>mmap</code>）進頁快取的唯讀模型與詞庫檔全部算了進去</strong>，而這些唯讀頁全部是 <code>0 KB dirty</code>，系統記憶體吃緊時作業系統會零成本直接回收，<strong>不計入 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）</strong>。上表是真 App 的整個 RSS；下圖與下表則是 v1.2.0 另行載入預設 4 詞包與會意、以聊天設定打完後同一行程的 <code>vmmap</code> 逐檔拆解（引擎常駐合計 <code>262.0 MiB</code>，不含 macOS 系統共用程式庫）。</p>
 
 <figure class="mem-chart-card" aria-label="善解 v1.2.0 引擎記憶體組成比例圖">
   <div class="mem-bar-group">
