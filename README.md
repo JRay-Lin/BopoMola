@@ -105,7 +105,7 @@ flowchart LR
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換；Windows 與 Linux 按 `Ctrl+Alt+G` 或在設定切換（預設關，Windows 工作列圖示在簡體時顯示「簡」）。組字與候選仍顯示繁體，送出時才轉成簡體 |
 | 預測列 | 依前文即時列出接下來可能打的詞；macOS 開著語意校正時改由會意小模型依前文排序；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去（標準與倚天排列） |
 | 送出與記憶體設定 | 三個平台都可設「Shift + Enter 只確認組字」（預設關，只送出不多一個換行）與「空白鍵」行為（選字／句尾送出並加空格／插入空格）；macOS 與 Windows 另有「速度優先」（預設關：詞庫和模型檔用到才讀取、平常佔的記憶體較少；開啟時常駐記憶體，兩種模式選字結果相同） |
-| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
+| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；標準與倚天排列的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
 | macOS 組字編輯 | 標準注音、倚天、雙拼與漢語拼音組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
 | 本機隱私與跨平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS、Windows 與 Linux 共用同一核心引擎 |
 
