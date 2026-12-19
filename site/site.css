@@ -348,19 +348,16 @@ figure.shot figcaption strong { color: var(--ink); }
 .mem-seg { display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #FBF8F2; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
 .mem-seg-priv { background: var(--seal); color: var(--seal-ink); }
 .mem-seg-mmap { background: var(--ocean); color: #FBF8F2; }
-.mem-seg-tri { background: var(--ocean); color: #FBF8F2; }
 .mem-seg-bi { background: var(--ok); color: #FBF8F2; }
 .mem-seg-lex { background: var(--wip); color: #FBF8F2; }
 .mem-seg-sr { background: #6A635B; color: #FBF8F2; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .mem-seg-mmap,
-  :root:not([data-theme="light"]) .mem-seg-tri,
   :root:not([data-theme="light"]) .mem-seg-bi,
   :root:not([data-theme="light"]) .mem-seg-lex { color: #161413; }
   :root:not([data-theme="light"]) .mem-seg-sr { background: #8E857B; color: #161413; }
 }
 :root[data-theme="dark"] .mem-seg-mmap,
-:root[data-theme="dark"] .mem-seg-tri,
 :root[data-theme="dark"] .mem-seg-bi,
 :root[data-theme="dark"] .mem-seg-lex { color: #161413; }
 :root[data-theme="dark"] .mem-seg-sr { background: #8E857B; color: #161413; }
@@ -373,7 +370,6 @@ figure.shot figcaption strong { color: var(--ink); }
 .mem-legend li { display: flex; align-items: baseline; gap: 6px; }
 .mem-legend .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; flex-shrink: 0; transform: translateY(1px); }
 .mem-legend strong { color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.mem-purge-note { margin: 12px 0 0; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 13.5px; color: var(--ink-2); }
 @media (max-width: 640px) {
   .mem-legend { grid-template-columns: 1fr; }
   .mem-seg { font-size: 11px; }

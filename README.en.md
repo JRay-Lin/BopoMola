@@ -104,14 +104,14 @@ On v1.3.0 the whole RSS of the real input-method process on macOS is about **120
 
 ### Memory Breakdown (v1.3.0)
 
-v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer mapped into memory, and only the part in use is read, so the engine has `0 MiB` of mapped-file residency and the process RSS is close to macOS Activity Monitor's Memory column (`phys_footprint`). The table below was measured on a local Mac (Apple M6, macOS 27.2.1) with the data files shipped in the v1.3.0 App and the same version's core: default 4 packs and TinyLM loaded, `dev302` replayed in the Chat profile with a rerank after each row, `phys_footprint` read after each loading stage (median of three runs). The same probe gives `262.0 MiB` for v1.2.0 (`87.0` private plus `175.0` mapped files). The "Speed first" setting keeps the files mapped for the engine's life and uses more memory. The real App's whole RSS also includes the UI and system frameworks; see above. Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
+v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer mapped into memory, and only the part in use is read, so the engine has `0 MiB` of mapped-file residency and the process RSS is close to macOS Activity Monitor's Memory column (`phys_footprint`): `78.2` against `71.6 MiB` in this run. The table below was measured on a local Mac (Apple M6, macOS 27.2.1) with the data files shipped in the v1.3.0 App and the same version's core: default 4 packs and TinyLM loaded, `dev302` replayed in the Chat profile with the prediction row off and a rerank after each row, `phys_footprint` read after each loading stage (median of three runs). The same probe's single snapshot of v1.2.0 is `262.0 MiB` (`87.0` private plus `175.0` mapped files). The "Speed first" setting keeps the files mapped for the engine's life and uses more memory. The real App's whole RSS also includes the UI and system frameworks; see above. Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
 
 | Stage | Contents | Added (MiB) | Share |
 |---|---|---:|---:|
 | Process baseline | Before the engine is built | `1.8` | `2.5%` |
 | Engine and packs | Building the engine with the default 4 packs (`9.0` without packs) | `15.8` | `22.1%` |
-| Language models | Loading the bigram and trigram models, word classes, smoothing and colloquial tables | `31.0` | `43.3%` |
-| TinyLM | Loading the small model (weights are not kept resident; read during inference) | `0.2` | `0.3%` |
+| Language models | Loading the bigram and trigram models, word classes and smoothing tables, and loading the prediction index and building the reading table | `31.0` | `43.3%` |
+| TinyLM | Loading the small model (weights are not kept resident; read during inference); loading the colloquial table and applying settings afterwards added nothing | `0.2` | `0.3%` |
 | After typing | Added after replaying `dev302` (302 rows, 8,336 keys) with a rerank after each row | `22.8` | `31.8%` |
 | **Total** | Three runs `71.5`–`71.7`; Formal `71.9`; without packs `64.6`; mapped files `0` | **`71.6`** | `100%` |
 

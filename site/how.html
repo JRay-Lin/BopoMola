@@ -126,7 +126,7 @@
 <p>每鍵速度改用更貼近實際打字的量法（按鍵到字出現、按鍵到畫面不再變），各版本重新量測中，量完補在這裡。</p>
 
 <h3 id="memory">記憶體組成（v1.3.0）</h3>
-<p>v1.3.0 預設<strong>記憶體優先</strong>：模型與詞庫檔不再用 <code>mmap</code> 映射進記憶體，用到哪一段才讀那一段，所以引擎的映射檔常駐是 <strong>0 MiB</strong>，行程 RSS 和 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）幾乎相同。上表是真 App 的整個 RSS（另含介面與系統框架）；下圖與下表是 v1.3.0 引擎另行載入預設 4 詞包與會意、以聊天設定打完後，依載入順序量到的 <code>phys_footprint</code> 增量（合計 <strong>71.6 MiB</strong>；同一支量測程式量 v1.2.0 是 262.0 MiB，其中 175.0 MiB 是映射檔）。設定裡的「速度優先」會讓檔案在引擎存在期間一直映射著，記憶體較多。</p>
+<p>v1.3.0 預設<strong>記憶體優先</strong>：模型與詞庫檔不再用 <code>mmap</code> 映射進記憶體，用到哪一段才讀那一段，所以引擎的映射檔常駐是 <strong>0 MiB</strong>，行程 RSS 和 macOS 活動監視器顯示的「記憶體」（<code>phys_footprint</code>）相近（這次量到 78.2 對 71.6 MiB）。上表是真 App 的整個 RSS（另含介面與系統框架）；下圖與下表是 v1.3.0 引擎另行載入預設 4 詞包與會意、以聊天設定打完後，依載入順序量到的 <code>phys_footprint</code> 增量（合計 <strong>71.6 MiB</strong>；同一支量測程式量 v1.2.0 的單次快照是 262.0 MiB，其中 175.0 MiB 是映射檔）。設定裡的「速度優先」會讓檔案在引擎存在期間一直映射著，用的記憶體較多。</p>
 
 <figure class="mem-chart-card" aria-label="善解 v1.3.0 引擎記憶體組成比例圖">
   <div class="mem-bar-group">
@@ -144,7 +144,7 @@
     <ul class="mem-legend">
       <li><span class="sw mem-seg-sr"></span><span>程序基線：<strong>1.8 MiB</strong>（2.5%）</span></li>
       <li><span class="sw mem-seg-lex"></span><span>建引擎與預設 4 詞包：<strong>15.8 MiB</strong>（22.1%）</span></li>
-      <li><span class="sw mem-seg-bi"></span><span>二元／三元語言模型、詞類、平滑與口語表：<strong>31.0 MiB</strong>（43.3%）</span></li>
+      <li><span class="sw mem-seg-bi"></span><span>語言模型、預測索引與讀音表：<strong>31.0 MiB</strong>（43.3%）</span></li>
       <li><span class="sw mem-seg-mmap"></span><span>會意小模型（權重不常駐）：<strong>0.2 MiB</strong>（0.3%）</span></li>
       <li><span class="sw mem-seg-priv"></span><span>打字之後多出來的記憶體：<strong>22.8 MiB</strong>（31.8%）</span></li>
     </ul>
@@ -157,14 +157,14 @@
 <tbody>
 <tr><td>程序基線</td><td>建引擎之前</td><td class="num">1.8</td><td class="num">2.5%</td></tr>
 <tr><td>建引擎與詞包</td><td>建立引擎並載入預設 4 詞包（不載詞包時 9.0）</td><td class="num">15.8</td><td class="num">22.1%</td></tr>
-<tr><td>語言模型</td><td>載入二元與三元語言模型、詞類、平滑與口語表</td><td class="num">31.0</td><td class="num">43.3%</td></tr>
-<tr><td>會意</td><td>載入會意小模型（權重不常駐，推論時才讀）</td><td class="num">0.2</td><td class="num">0.3%</td></tr>
+<tr><td>語言模型</td><td>載入二元與三元語言模型、詞類與平滑表，並載入預測索引、建立讀音表</td><td class="num">31.0</td><td class="num">43.3%</td></tr>
+<tr><td>會意</td><td>載入會意小模型（權重不常駐，推論時才讀）；之後載入口語表與套用設定時沒有再增加</td><td class="num">0.2</td><td class="num">0.3%</td></tr>
 <tr><td>打字之後</td><td>重播 <code>dev302</code>（302 句、8,336 鍵）並每列重排之後多出來的記憶體</td><td class="num">22.8</td><td class="num">31.8%</td></tr>
 <tr><td><strong>合計</strong></td><td>三輪 71.5–71.7；書面設定 71.9；不載詞包 64.6；映射檔常駐 0</td><td class="num"><strong>71.6</strong></td><td class="num">100%</td></tr>
 </tbody>
 </table>
 </div>
-<p class="note">量測方法：取 v1.3.0 App 內附的資料檔，以同版核心在本機 Apple M6（macOS 27.2.1）建立引擎（預設的記憶體優先），載入預設 4 詞包與會意小模型、以聊天設定重播 <code>dev302</code> 並在每列打完後執行會意重排；每個載入階段之後以 <code>proc_pid_rusage</code> 讀 <code>phys_footprint</code>，重播完再以 <code>vmmap -wide</code> 確認沒有映射的模型或詞庫檔。三輪取中位數；書面設定三輪 71.3–72.0 MiB，不載詞包三輪 64.5–65.0 MiB。這和 v1.2.0 用的是同一支量測程式與同一台機器。</p>
+<p class="note">量測方法：取 v1.3.0 App 內附的資料檔，以同版核心在本機 Apple M6（macOS 27.2.1）建立引擎（預設的記憶體優先），載入預設 4 詞包與會意小模型、以聊天設定、預測列關閉重播 <code>dev302</code> 並在每列打完後執行會意重排；每個載入階段之後以 <code>proc_pid_rusage</code> 讀 <code>phys_footprint</code>，重播完再以 <code>vmmap -wide</code> 確認沒有映射的模型或詞庫檔。三輪取中位數；書面設定三輪 71.3–72.0 MiB，不載詞包三輪 64.5–65.0 MiB。這和 v1.2.0 用的是同一支量測程式與同一台機器。</p>
 <p>每一版、每個公開集合的數字在<a href="/benchmark">基準測試</a>；每一版的使用者指標在<a href="/kpi">每版 KPI</a>。每條公式、評測方法與沒過標準的做法，完整寫在<a href="/paper">論文</a>。</p>
 
 <h2 id="honest">怎麼避免背題目</h2>
