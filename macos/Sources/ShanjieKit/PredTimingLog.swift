@@ -2,10 +2,13 @@ import Foundation
 
 /// Where the prediction row's timing log is switched on and put (docs/spec/macos-shell.md §14.4). Diagnostic preferences, off in a shipped build; the app
 /// reads them with `defaults`, they are not in the settings window. `predictionAsync` (the row computed in the background, default on when the key is absent) is
-/// here too because it is the other diagnostic switch of the row: it is read when an engine is built, so a change waits for the next engine.
+/// here too because it is the other diagnostic switch of the row: it is read when an engine is built, so a change waits for the next engine. So is
+/// `predictionModel` (the small model orders the background row, docs/spec/prediction.md §3.3 step 8; off when the key is absent).
 @MainActor
 public protocol PredictionAsyncStore: AnyObject {
     var predictionAsync: Bool? { get set }
+    /// `true` lets the small model order the row computed in the background (nothing else does; absent means off). Read when an engine is built.
+    var predictionModel: Bool? { get set }
     /// `true` switches the timing log on (nothing else does; absent means off).
     var predictionTimingLog: Bool? { get set }
     /// The file the log is appended to while it is on; `nil` keeps it in memory only (the tests read it there).
@@ -17,10 +20,12 @@ public protocol PredictionAsyncStore: AnyObject {
 @MainActor
 public final class MemoryPredictionAsyncStore: PredictionAsyncStore {
     public var predictionAsync: Bool?
+    public var predictionModel: Bool?
     public var predictionTimingLog: Bool?
     public var predictionTimingLogFile: String?
-    public init(_ predictionAsync: Bool? = false, timingLog: Bool? = nil, file: String? = nil) {
+    public init(_ predictionAsync: Bool? = false, model: Bool? = nil, timingLog: Bool? = nil, file: String? = nil) {
         self.predictionAsync = predictionAsync
+        predictionModel = model
         predictionTimingLog = timingLog
         predictionTimingLogFile = file
     }

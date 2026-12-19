@@ -35,7 +35,7 @@
 //! row instead of computing it in the call. `now` takes the job after every key and every `apply_rerank`, runs and applies it before anything is recorded (the background thread is always in
 //! time); `drop` takes it and never applies it (never in time: only the catch-ups of the keys that read the row remain). Both must leave `--rowstats` byte for byte as `--pred` alone has
 //! it; the tag reads `+pred+async:now` or `+pred+async:drop` so a run is never taken for another.
-//! `--pred-model` (needs one of the two) also turns on `Engine::set_pred_model`, as the macOS shell does: with `now` the rows are ordered by the small model
+//! `--pred-model` (needs one of the two) also turns on `Engine::set_pred_model`, as the macOS shell does with its `predictionModel` preference: with `now` the rows are ordered by the small model
 //! (docs/spec/prediction.md §3.3 step 8), so `--rowstats` differs in order from `--pred` alone; with `drop` the jobs never run and only the key path is
 //! timed. The tag adds `+predmodel`.
 //!

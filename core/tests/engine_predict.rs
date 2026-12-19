@@ -3543,7 +3543,7 @@ fn review_regression_raw_preedit_active_span_covers_the_raw_keys() {
 // ---------- the small model's order (docs/spec/prediction.md §3.3 step 8) ----------
 
 /// The test engine with the shipped small model loaded, the semantic correction `rerank` (on in the App by default) and the background mode `async_on`
-/// with the model's order (`set_pred_model`; both on in the macOS shell, §12.2).
+/// with the model's order (`set_pred_model`; both on in the macOS shell when its `predictionModel` preference is, §12.2).
 fn model_engine(rerank: bool, async_on: bool) -> Engine {
     let mut e = engine();
     e.load_tinylm(&root().join("data/lm/tinylm.sjtl")).unwrap();
