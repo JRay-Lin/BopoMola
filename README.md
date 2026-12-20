@@ -126,7 +126,7 @@ brew install --cask nanako0129/tap/bopomola
 "$HOME/Library/Input Methods/善解輸入法.app/Contents/Helpers/善解輸入法"
 ```
 
-第二行登記並啟用善解：macOS 問要不要允許「善解輸入法」啟用時按「允許」，不用登出就能用。結束碼是 3、輸入選單裡也還沒有善解時，到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。
+第二行登記並啟用善解：macOS 問要不要允許「善解輸入法」啟用時按「允許」。結束碼是 3、輸入選單裡也還沒有善解時，到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。
 
 **手動安裝**（只裝在你的帳號）：從 Releases 下載 `bopomola-<版本>-macos.zip`（v1.0.0 為 `bopomola-<版本>.zip`，v0.9.1 及以前為 `shanjie-<版本>.zip`），用 Finder 解壓，在這個 repo 的根目錄執行 `scripts/install-ime.sh <解壓出來的 善解輸入法.app 路徑>`。
 
