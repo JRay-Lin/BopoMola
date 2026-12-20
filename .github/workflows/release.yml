@@ -2038,6 +2038,7 @@ jobs:
           submodules: false
 
       - name: "Step P0c: Verify product-name parity with shanjie.wxs"
+        id: product-parity
         env:
           WIN_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
         run: |
@@ -2055,6 +2056,7 @@ jobs:
           if ($wxsProduct -isnot [string] -or $allowedProductNames -cnotcontains $wxsProduct -or $wxsProduct -cne $env:WIN_PRODUCT_NAME) {
             throw "error: shanjie.wxs Product/@Name '$wxsProduct' does not match WIN_PRODUCT_NAME '$($env:WIN_PRODUCT_NAME)'"
           }
+          "product-name=$wxsProduct" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: "Step P0d: Setup pinned Temurin JDK 21.0.7"
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -2233,7 +2235,7 @@ jobs:
       - name: "Step B1: Pack signed PEs into x64 and ARM64 MSIs"
         env:
           SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
-          SHANJIE_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.product-parity.outputs.product-name }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -2259,6 +2261,7 @@ jobs:
       - name: "Step S2: Sign and verify 2 MSIs (x64 and arm64)"
         env:
           SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.product-parity.outputs.product-name }}
           WIN_SIGN_EMAIL: ${{ secrets.WIN_SIGN_EMAIL }}
           WIN_SIGN_TOTP_SECRET: ${{ secrets.WIN_SIGN_TOTP_SECRET }}
           WIN_SIGN_CARD: ${{ secrets.WIN_SIGN_CARD }}
@@ -2268,6 +2271,9 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:SHANJIE_PRODUCT_NAME)) {
+            throw 'error: SHANJIE_PRODUCT_NAME is empty'
+          }
           $msiFiles = @(
             "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-x64.msi",
             "build/win/signed-msi/bopomola-$($env:SHANJIE_VERSION)-arm64.msi"
@@ -2276,6 +2282,7 @@ jobs:
           ./scripts/windows/sign-windows.ps1 -Mode SignFiles `
             -JsignJar (Join-Path $env:RUNNER_TEMP 'jsign-jar\jsign.jar') `
             -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache') `
+            -ProgramName $env:SHANJIE_PRODUCT_NAME `
             -Files $msiFiles
           if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 (Step S2) exited with $LASTEXITCODE" }
 
@@ -2283,7 +2290,7 @@ jobs:
       - name: "Step B2: Build x64 and ARM64 setup.exe embedding signed MSIs (offline)"
         env:
           SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
-          SHANJIE_PRODUCT_NAME: ${{ needs.build-windows.outputs.product-name }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.product-parity.outputs.product-name }}
           CARGO_NET_OFFLINE: "true"
         run: |
           Set-StrictMode -Version Latest
@@ -2308,6 +2315,7 @@ jobs:
       - name: "Step S3: Sign and verify 2 setup.exe (x64 and arm64)"
         env:
           SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.product-parity.outputs.product-name }}
           WIN_SIGN_EMAIL: ${{ secrets.WIN_SIGN_EMAIL }}
           WIN_SIGN_TOTP_SECRET: ${{ secrets.WIN_SIGN_TOTP_SECRET }}
           WIN_SIGN_CARD: ${{ secrets.WIN_SIGN_CARD }}
@@ -2317,6 +2325,9 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:SHANJIE_PRODUCT_NAME)) {
+            throw 'error: SHANJIE_PRODUCT_NAME is empty'
+          }
           $setupFiles = @(
             "build/win/signed-setup/bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe",
             "build/win/signed-setup/bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
@@ -2325,6 +2336,7 @@ jobs:
           ./scripts/windows/sign-windows.ps1 -Mode SignFiles -WipeCacheOnExit `
             -JsignJar (Join-Path $env:RUNNER_TEMP 'jsign-jar\jsign.jar') `
             -CacheDir (Join-Path $env:RUNNER_TEMP 'jsign-cache') `
+            -ProgramName $env:SHANJIE_PRODUCT_NAME `
             -Files $setupFiles
           if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 (Step S3) exited with $LASTEXITCODE" }
           Write-Host "Step S3 end (UTC): $([DateTime]::UtcNow.ToString('o'))"
@@ -2344,10 +2356,14 @@ jobs:
         id: verify-and-stage
         env:
           SHANJIE_VERSION: ${{ steps.prep.outputs.version }}
+          SHANJIE_PRODUCT_NAME: ${{ steps.product-parity.outputs.product-name }}
           WIN_SIGN_CERT_SHA1: ${{ vars.WIN_SIGN_CERT_SHA1 }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:SHANJIE_PRODUCT_NAME)) {
+            throw 'error: SHANJIE_PRODUCT_NAME is empty'
+          }
           $v = $env:SHANJIE_VERSION
           $stagingRoot = [IO.Path]::GetFullPath('build/win/unsigned-staging', (Get-Location).Path)
           $stagingSums = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
@@ -2515,9 +2531,9 @@ jobs:
             throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
           }
 
-          # Re-run Verify-SignedFile on all 4 final staged release files.
+          # Re-run Verify-SignedFile on all 4 final staged release files (enforcing SPC_SP_OPUS_INFO programName).
           $global:LASTEXITCODE = 0
-          ./scripts/windows/sign-windows.ps1 -Mode VerifyFiles -Files $finalSignVerify.ToArray()
+          ./scripts/windows/sign-windows.ps1 -Mode VerifyFiles -ProgramName $env:SHANJIE_PRODUCT_NAME -Files $finalSignVerify.ToArray()
           if ($LASTEXITCODE -ne 0) { throw "sign-windows.ps1 -Mode VerifyFiles (final release) exited with $LASTEXITCODE" }
 
           # Compute sums-sha256 over the fixed-order concatenation of the 4 .sha256 files.

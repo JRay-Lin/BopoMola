@@ -20,6 +20,7 @@ param(
     [string]$CacheDir = '',
     [string[]]$Files = @(),
     [string]$ExpectedThumbprint = '',
+    [AllowNull()][AllowEmptyString()][string]$ProgramName,
     [switch]$WipeCacheOnExit
 )
 
@@ -86,13 +87,83 @@ function Clear-SigningEnvironment {
         'WIN_SIGN_TOTP_SECRET',
         'WIN_SIGN_CARD',
         'WIN_SIGN_STOREPASS',
+        'WIN_SIGN_PROGRAM_NAME_B64',
         'JAVA_TOOL_OPTIONS',
         '_JAVA_OPTIONS',
         'JDK_JAVA_OPTIONS',
+        '_JAVA_LAUNCHER_DEBUG',
         'CLASSPATH'
     )) {
         Remove-Item -LiteralPath "Env:$varName" -ErrorAction SilentlyContinue
     }
+}
+
+function Test-ValidatedProgramName {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ProgramName
+    )
+    if ($null -eq $ProgramName -or [string]::IsNullOrWhiteSpace($ProgramName)) {
+        throw 'error: ProgramName must not be null, empty, or whitespace-only'
+    }
+    if ($ProgramName.Length -lt 1 -or $ProgramName.Length -gt 128) {
+        throw "error: ProgramName length must be between 1 and 128 UTF-16 code units (got $($ProgramName.Length))"
+    }
+    if ($ProgramName.StartsWith('-')) {
+        throw 'error: ProgramName must not start with a hyphen (-)'
+    }
+    foreach ($c in $ProgramName.ToCharArray()) {
+        [int]$code = [int]$c
+        if ($code -lt 0x20 -or $code -eq 0x7F -or ($code -ge 0x80 -and $code -le 0x9F)) {
+            throw 'error: ProgramName contains disallowed control character'
+        }
+        if ([char]::IsSurrogate($c)) {
+            throw 'error: ProgramName contains disallowed UTF-16 surrogate character'
+        }
+        if ($code -eq 0x2028 -or $code -eq 0x2029 -or [Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -eq [Globalization.UnicodeCategory]::Format) {
+            throw 'error: ProgramName contains disallowed line/paragraph separator or Unicode format character'
+        }
+    }
+    return $ProgramName
+}
+
+function ConvertTo-ProgramNameBase64 {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ProgramName
+    )
+    $validated = Test-ValidatedProgramName -ProgramName $ProgramName
+    [byte[]]$utf8Bytes = [Text.UTF8Encoding]::new($false).GetBytes($validated)
+    return [Convert]::ToBase64String($utf8Bytes)
+}
+
+function Resolve-JsignNameLauncherPath {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$LauncherPath = ''
+    )
+    $candidate = if ([string]::IsNullOrWhiteSpace($LauncherPath)) {
+        Join-Path $PSScriptRoot 'JsignNameLauncher.java'
+    } else {
+        $LauncherPath
+    }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        throw "error: JsignNameLauncher.java not found: $candidate"
+    }
+    if (Test-IsReparsePoint -Path $candidate) {
+        throw "error: refusing to use reparse point as JsignNameLauncher.java: $candidate"
+    }
+    $resolved = (Resolve-Path -LiteralPath $candidate).Path
+    if (Test-IsReparsePoint -Path $resolved) {
+        throw "error: refusing to use reparse point as JsignNameLauncher.java: $resolved"
+    }
+    if ($resolved -cnotmatch '^[\x20-\x7E]+$') {
+        throw 'error: JsignNameLauncher path must contain only printable 7-bit ASCII characters'
+    }
+    if ($resolved.StartsWith('-')) {
+        throw 'error: JsignNameLauncher path must not start with a hyphen (-)'
+    }
+    if (-not $resolved.EndsWith('.java', [StringComparison]::Ordinal)) {
+        throw 'error: JsignNameLauncher path must end with .java (case-sensitive)'
+    }
+    return $resolved
 }
 
 function Test-ValidatedStoreType {
@@ -265,15 +336,38 @@ function New-JsignArgFile {
         [Parameter(Mandatory)][string]$CacheDir,
         [Parameter(Mandatory)][string]$JsignJar,
         [Parameter(Mandatory)][pscustomobject]$Config,
-        [Parameter(Mandatory)][string[]]$TargetFiles
+        [Parameter(Mandatory)][string[]]$TargetFiles,
+        [AllowNull()][AllowEmptyString()][string]$LauncherPath = ''
     )
     if ($TargetFiles.Count -lt 1) {
         throw 'error: New-JsignArgFile requires at least one target file'
     }
     $tokens = [Collections.Generic.List[string]]::new()
     $tokens.Add("-Djsign.cachedir=$CacheDir")
-    $tokens.Add('-jar')
-    $tokens.Add($JsignJar)
+    if ([string]::IsNullOrEmpty($LauncherPath)) {
+        $tokens.Add('-jar')
+        $tokens.Add($JsignJar)
+    } else {
+        if ($JsignJar -cnotmatch '^[\x20-\x7E]+$' -or $JsignJar.StartsWith('-')) {
+            throw 'error: JsignJar path must be printable 7-bit ASCII and must not start with a hyphen (-)'
+        }
+        if ($JsignJar.Contains([IO.Path]::PathSeparator) -or $JsignJar.Contains(';') -or $JsignJar.Contains('*')) {
+            throw 'error: JsignJar path contains disallowed classpath separator or asterisk (*)'
+        }
+        if ($JsignJar.Contains(':')) {
+            if ($JsignJar -cnotmatch '^[A-Za-z]:\\' -or $JsignJar.IndexOf(':', 2) -ge 0) {
+                throw 'error: JsignJar path contains disallowed colon outside Windows drive prefix'
+            }
+        }
+        if ($LauncherPath -cnotmatch '^[\x20-\x7E]+$' -or $LauncherPath.StartsWith('-') -or -not $LauncherPath.EndsWith('.java', [StringComparison]::Ordinal)) {
+            throw 'error: LauncherPath must be printable 7-bit ASCII, not start with a hyphen (-), and end with .java'
+        }
+        $tokens.Add('-cp')
+        $tokens.Add($JsignJar)
+        $tokens.Add('--source')
+        $tokens.Add('21')
+        $tokens.Add($LauncherPath)
+    }
     $tokens.Add('--storetype')
     $tokens.Add($Config.StoreType)
     $tokens.Add('--storepass')
@@ -526,13 +620,346 @@ function Test-AuthenticodeSignatureResult {
     }
 }
 
+function Initialize-OpusAsn1Types {
+    if (-not ('System.Security.Cryptography.Pkcs.SignedCms' -as [type])) {
+        Add-Type -AssemblyName System.Security.Cryptography.Pkcs
+    }
+    if (-not ('System.Formats.Asn1.AsnReader' -as [type])) {
+        Add-Type -AssemblyName System.Formats.Asn1
+    }
+}
+
+function Initialize-Crypt32OpusNative {
+    if (-not ('ShanjieWinSign.Crypt32OpusNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace ShanjieWinSign
+{
+    public static class Crypt32OpusNative
+    {
+        private const uint CERT_QUERY_OBJECT_FILE = 1u;
+        private const uint CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED = 10u;
+        private const uint CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 0x00000400u;
+        private const uint CERT_QUERY_FORMAT_BINARY = 1u;
+        private const uint CERT_QUERY_FORMAT_FLAG_BINARY = 0x00000002u;
+        private const uint CMSG_ENCODED_MESSAGE = 29u;
+        private const uint MAX_CMS_BYTES = 16777216u;
+
+        [DllImport("crypt32.dll", EntryPoint = "CryptQueryObject", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptQueryObject(
+            uint dwObjectType,
+            [MarshalAs(UnmanagedType.LPWStr)] string pvObject,
+            uint dwExpectedContentTypeFlags,
+            uint dwExpectedFormatTypeFlags,
+            uint dwFlags,
+            out uint pdwMsgAndCertEncodingType,
+            out uint pdwContentType,
+            out uint pdwFormatType,
+            out IntPtr phCertStore,
+            out IntPtr phMsg,
+            IntPtr ppvContext);
+
+        [DllImport("crypt32.dll", EntryPoint = "CryptMsgGetParam", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptMsgGetParam(
+            IntPtr hCryptMsg,
+            uint dwParamType,
+            uint dwIndex,
+            [Out] byte[] pvData,
+            ref uint pcbData);
+
+        [DllImport("crypt32.dll", EntryPoint = "CryptMsgClose", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CryptMsgClose(IntPtr hCryptMsg);
+
+        [DllImport("crypt32.dll", EntryPoint = "CertCloseStore", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CertCloseStore(IntPtr hCertStore, uint dwFlags);
+
+        public static byte[] ReadEmbeddedPkcs7(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath))
+            {
+                throw new ArgumentException("filePath must not be empty", "filePath");
+            }
+            uint encodingType = 0u;
+            uint contentType = 0u;
+            uint formatType = 0u;
+            IntPtr hCertStore = IntPtr.Zero;
+            IntPtr hMsg = IntPtr.Zero;
+            try
+            {
+                bool ok = CryptQueryObject(
+                    CERT_QUERY_OBJECT_FILE,
+                    filePath,
+                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                    CERT_QUERY_FORMAT_FLAG_BINARY,
+                    0u,
+                    out encodingType,
+                    out contentType,
+                    out formatType,
+                    out hCertStore,
+                    out hMsg,
+                    IntPtr.Zero);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("CryptQueryObject failed (Win32 error " + err + " / 0x" + err.ToString("X8") + ")");
+                }
+                if (contentType != CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED)
+                {
+                    throw new InvalidOperationException("Unexpected CryptQueryObject content type: " + contentType);
+                }
+                if (formatType != CERT_QUERY_FORMAT_BINARY)
+                {
+                    throw new InvalidOperationException("Unexpected CryptQueryObject format type: " + formatType);
+                }
+                if (hMsg == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException("CryptQueryObject returned null HCRYPTMSG");
+                }
+
+                uint cbData = 0u;
+                if (!CryptMsgGetParam(hMsg, CMSG_ENCODED_MESSAGE, 0u, null, ref cbData))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("CryptMsgGetParam size query failed (Win32 error " + err + " / 0x" + err.ToString("X8") + ")");
+                }
+                if (cbData < 1u || cbData > MAX_CMS_BYTES)
+                {
+                    throw new InvalidOperationException("Embedded PKCS#7 size out of bounds: " + cbData);
+                }
+
+                byte[] buf = new byte[cbData];
+                uint cbRead = cbData;
+                if (!CryptMsgGetParam(hMsg, CMSG_ENCODED_MESSAGE, 0u, buf, ref cbRead))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("CryptMsgGetParam read failed (Win32 error " + err + " / 0x" + err.ToString("X8") + ")");
+                }
+                if (cbRead != cbData)
+                {
+                    throw new InvalidOperationException("CryptMsgGetParam read length mismatch: got " + cbRead + ", expected " + cbData);
+                }
+                return buf;
+            }
+            finally
+            {
+                if (hMsg != IntPtr.Zero)
+                {
+                    CryptMsgClose(hMsg);
+                }
+                if (hCertStore != IntPtr.Zero)
+                {
+                    CertCloseStore(hCertStore, 0u);
+                }
+            }
+        }
+    }
+}
+'@
+    }
+}
+
+function Get-SpcSpOpusProgramNameFromCmsBytes {
+    param(
+        [Parameter(Mandatory)][byte[]]$CmsBytes,
+        [Parameter(Mandatory)][string]$ExpectedThumbprint
+    )
+    Initialize-OpusAsn1Types
+    $want = Test-ValidatedThumbprint -Thumbprint $ExpectedThumbprint
+    if ($null -eq $CmsBytes -or $CmsBytes.Length -lt 1) {
+        throw 'error: embedded PKCS#7 CMS bytes are empty'
+    }
+    $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+    $cms.Decode($CmsBytes)
+
+    $contentOid = if ($null -ne $cms.ContentInfo -and $null -ne $cms.ContentInfo.ContentType) {
+        $cms.ContentInfo.ContentType.Value
+    } else {
+        ''
+    }
+    if ($contentOid -cne '1.3.6.1.4.1.311.2.1.4') {
+        throw "error: Authenticode CMS ContentType OID mismatch (got '$contentOid', expected '1.3.6.1.4.1.311.2.1.4')"
+    }
+    if ($cms.SignerInfos.Count -ne 1) {
+        throw "error: expected exactly 1 CMS SignerInfo, found $($cms.SignerInfos.Count)"
+    }
+    $signer = $cms.SignerInfos[0]
+    if ($null -eq $signer.Certificate -or [string]::IsNullOrEmpty($signer.Certificate.Thumbprint)) {
+        throw 'error: CMS SignerInfo is missing embedded leaf certificate'
+    }
+    $gotThumb = $signer.Certificate.Thumbprint.ToUpperInvariant()
+    if ($gotThumb -cne $want) {
+        throw "error: CMS SignerInfo leaf certificate thumbprint mismatch (got $gotThumb, expected $want)"
+    }
+    foreach ($ua in $signer.UnsignedAttributes) {
+        if ($null -ne $ua.Oid -and $ua.Oid.Value -ceq '1.3.6.1.4.1.311.2.4.1') {
+            throw 'error: Authenticode CMS contains disallowed nested signature attribute (1.3.6.1.4.1.311.2.4.1)'
+        }
+    }
+
+    $opusAttrs = [Collections.Generic.List[object]]::new()
+    foreach ($sa in $signer.SignedAttributes) {
+        if ($null -ne $sa.Oid -and $sa.Oid.Value -ceq '1.3.6.1.4.1.311.2.1.12') {
+            $opusAttrs.Add($sa)
+        }
+    }
+    if ($opusAttrs.Count -ne 1) {
+        throw "error: expected exactly 1 SPC_SP_OPUS_INFO signed attribute (1.3.6.1.4.1.311.2.1.12), found $($opusAttrs.Count)"
+    }
+    $opusAttr = $opusAttrs[0]
+    if ($opusAttr.Values.Count -ne 1) {
+        throw "error: expected exactly 1 value in SPC_SP_OPUS_INFO signed attribute, found $($opusAttr.Values.Count)"
+    }
+    [byte[]]$rawAttrValue = $opusAttr.Values[0].RawData
+    if ($null -eq $rawAttrValue -or $rawAttrValue.Length -lt 2) {
+        throw 'error: SPC_SP_OPUS_INFO signed attribute DER value is empty'
+    }
+
+    $outerReader = [Formats.Asn1.AsnReader]::new([ReadOnlyMemory[byte]]::new($rawAttrValue), [Formats.Asn1.AsnEncodingRules]::DER)
+    $seq = $outerReader.ReadSequence()
+    if ($outerReader.HasData) {
+        throw 'error: SPC_SP_OPUS_INFO contains trailing bytes after outer SEQUENCE'
+    }
+
+    $seenProgramName = $false
+    $seenMoreInfo = $false
+    $programName = $null
+    while ($seq.HasData) {
+        $tag = $seq.PeekTag()
+        if ($tag.TagClass -ne [Formats.Asn1.TagClass]::ContextSpecific -or -not $tag.IsConstructed) {
+            throw "error: SPC_SP_OPUS_INFO contains disallowed tag class=$($tag.TagClass) value=$($tag.TagValue) constructed=$($tag.IsConstructed)"
+        }
+        if ($tag.TagValue -eq 0) {
+            if ($seenProgramName) {
+                throw 'error: SPC_SP_OPUS_INFO contains duplicate programName [0] field'
+            }
+            if ($seenMoreInfo) {
+                throw 'error: SPC_SP_OPUS_INFO programName [0] must appear before moreInfo [1]'
+            }
+            $seenProgramName = $true
+            $progReader = $seq.ReadSequence($tag)
+            if (-not $progReader.HasData) {
+                throw 'error: SPC_SP_OPUS_INFO programName [0] is empty'
+            }
+            $strTag = $progReader.PeekTag()
+            if ($strTag.TagClass -ne [Formats.Asn1.TagClass]::ContextSpecific -or $strTag.IsConstructed) {
+                throw "error: SpcString must be a primitive context-specific tag (got class=$($strTag.TagClass) value=$($strTag.TagValue) constructed=$($strTag.IsConstructed))"
+            }
+            if ($strTag.TagValue -eq 0) {
+                [byte[]]$strBytes = $progReader.ReadOctetString($strTag)
+                if ($null -eq $strBytes -or $strBytes.Length -lt 2 -or ($strBytes.Length % 2) -ne 0) {
+                    throw 'error: SpcString BMPString must have non-zero even byte length'
+                }
+                $decoded = [Text.Encoding]::BigEndianUnicode.GetString($strBytes)
+                foreach ($ch in $decoded.ToCharArray()) {
+                    if ([char]::IsSurrogate($ch) -or [int]$ch -eq 0) {
+                        throw 'error: SpcString BMPString contains disallowed surrogate or NUL code unit'
+                    }
+                }
+                $programName = $decoded
+            } elseif ($strTag.TagValue -eq 1) {
+                [byte[]]$strBytes = $progReader.ReadOctetString($strTag)
+                if ($null -eq $strBytes -or $strBytes.Length -lt 1) {
+                    throw 'error: SpcString IA5String must be non-empty'
+                }
+                foreach ($b in $strBytes) {
+                    if ($b -eq 0 -or $b -gt 0x7F) {
+                        throw 'error: SpcString IA5String contains disallowed NUL or non-ASCII byte'
+                    }
+                }
+                $programName = [Text.Encoding]::ASCII.GetString($strBytes)
+            } else {
+                throw "error: SpcString contains unexpected context-specific tag [$($strTag.TagValue)]"
+            }
+            if ($progReader.HasData) {
+                throw 'error: SPC_SP_OPUS_INFO programName [0] contains trailing bytes'
+            }
+        } elseif ($tag.TagValue -eq 1) {
+            if ($seenMoreInfo) {
+                throw 'error: SPC_SP_OPUS_INFO contains duplicate moreInfo [1] field'
+            }
+            $seenMoreInfo = $true
+            $moreReader = $seq.ReadSequence($tag)
+            if (-not $moreReader.HasData) {
+                throw 'error: SPC_SP_OPUS_INFO moreInfo [1] is empty'
+            }
+            $null = $moreReader.ReadEncodedValue()
+            if ($moreReader.HasData) {
+                throw 'error: SPC_SP_OPUS_INFO moreInfo [1] contains trailing bytes'
+            }
+        } else {
+            throw "error: SPC_SP_OPUS_INFO contains unexpected field tag [$($tag.TagValue)]"
+        }
+    }
+
+    if (-not $seenProgramName -or $null -eq $programName) {
+        throw 'error: SPC_SP_OPUS_INFO is missing required programName [0] field'
+    }
+    return $programName
+}
+
+function Get-AuthenticodeProgramName {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$ExpectedThumbprint
+    )
+    $want = Test-ValidatedThumbprint -Thumbprint $ExpectedThumbprint
+    if (-not $IsWindows) {
+        throw 'error: Get-AuthenticodeProgramName requires Windows (crypt32.dll)'
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "error: signed file not found: $Path"
+    }
+    if (Test-IsReparsePoint -Path $Path) {
+        throw "error: refusing to inspect reparse point: $Path"
+    }
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    Initialize-Crypt32OpusNative
+    [byte[]]$cmsBytes = [ShanjieWinSign.Crypt32OpusNative]::ReadEmbeddedPkcs7($resolved)
+    return (Get-SpcSpOpusProgramNameFromCmsBytes -CmsBytes $cmsBytes -ExpectedThumbprint $want)
+}
+
+function Format-Utf16HexCodeUnits {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Value
+    )
+    if ($null -eq $Value) { return '<null>' }
+    if ($Value.Length -eq 0) { return '<empty>' }
+    return ((@($Value.ToCharArray() | ForEach-Object { '{0:x4}' -f [int]$_ })) -join ' ')
+}
+
+function Test-AuthenticodeProgramName {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ActualProgramName,
+        [AllowNull()][AllowEmptyString()][string]$ExpectedProgramName,
+        [Parameter(Mandatory)][string]$FileLabel
+    )
+    $want = Test-ValidatedProgramName -ProgramName $ExpectedProgramName
+    if ($null -eq $ActualProgramName -or $ActualProgramName -cne $want) {
+        $gotHex = Format-Utf16HexCodeUnits -Value $ActualProgramName
+        $wantHex = Format-Utf16HexCodeUnits -Value $want
+        throw "error: Authenticode SPC_SP_OPUS_INFO programName mismatch for $FileLabel (got=[$gotHex], expected=[$wantHex])"
+    }
+}
+
 function Verify-SignedFile {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$ExpectedThumbprint,
-        [AllowNull()][AllowEmptyString()][string]$SignToolPath = ''
+        [AllowNull()][AllowEmptyString()][string]$SignToolPath = '',
+        [AllowNull()][AllowEmptyString()][string]$ExpectedProgramName
     )
     $want = Test-ValidatedThumbprint -Thumbprint $ExpectedThumbprint
+    $hasExpectedProgramName = $PSBoundParameters.ContainsKey('ExpectedProgramName')
+    $wantProgramName = $null
+    if ($hasExpectedProgramName) {
+        $wantProgramName = Test-ValidatedProgramName -ProgramName $ExpectedProgramName
+    }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "error: signed file not found: $Path"
     }
@@ -550,7 +977,14 @@ function Verify-SignedFile {
 
     $sig = Get-AuthenticodeSignature -LiteralPath $resolved
     Test-AuthenticodeSignatureResult -Signature $sig -ExpectedThumbprint $want -FileLabel $resolved
-    Write-Host "Verified signature: $([IO.Path]::GetFileName($resolved)) thumbprint=$want tsa=ok"
+
+    if ($hasExpectedProgramName) {
+        $actualProgramName = Get-AuthenticodeProgramName -Path $resolved -ExpectedThumbprint $want
+        Test-AuthenticodeProgramName -ActualProgramName $actualProgramName -ExpectedProgramName $wantProgramName -FileLabel $resolved
+        Write-Host "Verified signature: $([IO.Path]::GetFileName($resolved)) thumbprint=$want tsa=ok opus_name=ok"
+    } else {
+        Write-Host "Verified signature: $([IO.Path]::GetFileName($resolved)) thumbprint=$want tsa=ok"
+    }
 }
 
 function Invoke-JsignFile {
@@ -559,8 +993,17 @@ function Invoke-JsignFile {
         [Parameter(Mandatory)][string]$JsignJar,
         [Parameter(Mandatory)][string]$CacheDir,
         [Parameter(Mandatory)][pscustomobject]$Config,
+        [AllowNull()][AllowEmptyString()][string]$ProgramName,
+        [AllowNull()][AllowEmptyString()][string]$LauncherPath = '',
         [AllowNull()][scriptblock]$JavaRunner = $null
     )
+    $hasProgramName = $PSBoundParameters.ContainsKey('ProgramName')
+    $programNameB64 = $null
+    $resolvedLauncher = ''
+    if ($hasProgramName) {
+        $programNameB64 = ConvertTo-ProgramNameBase64 -ProgramName $ProgramName
+        $resolvedLauncher = Resolve-JsignNameLauncherPath -LauncherPath $LauncherPath
+    }
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
         throw "error: target file to sign not found: $FilePath"
     }
@@ -568,12 +1011,21 @@ function Invoke-JsignFile {
         throw "error: refusing to sign reparse point: $FilePath"
     }
     $resolvedFile = (Resolve-Path -LiteralPath $FilePath).Path
-    $argFile = New-JsignArgFile -CacheDir $CacheDir -JsignJar $JsignJar -Config $Config -TargetFiles @($resolvedFile)
+    $argFile = if ($hasProgramName) {
+        New-JsignArgFile -CacheDir $CacheDir -JsignJar $JsignJar -Config $Config -TargetFiles @($resolvedFile) -LauncherPath $resolvedLauncher
+    } else {
+        New-JsignArgFile -CacheDir $CacheDir -JsignJar $JsignJar -Config $Config -TargetFiles @($resolvedFile)
+    }
     $javaOut = @()
     $javaRc = -1
     $cleanupErr = $null
-    $env:WIN_SIGN_STOREPASS = $Config.StorePass
     try {
+        $env:WIN_SIGN_STOREPASS = $Config.StorePass
+        if ($hasProgramName) {
+            $env:WIN_SIGN_PROGRAM_NAME_B64 = $programNameB64
+        } else {
+            Remove-Item -LiteralPath Env:WIN_SIGN_PROGRAM_NAME_B64 -ErrorAction SilentlyContinue
+        }
         if ($null -eq $JavaRunner) {
             $global:LASTEXITCODE = 0
             $javaOut = @(& java "@$argFile" 2>&1)
@@ -585,6 +1037,7 @@ function Invoke-JsignFile {
         }
     } finally {
         Remove-Item -LiteralPath Env:WIN_SIGN_STOREPASS -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath Env:WIN_SIGN_PROGRAM_NAME_B64 -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $argFile) {
             try {
                 Remove-Item -LiteralPath $argFile -Force -ErrorAction Stop
@@ -621,8 +1074,14 @@ function Invoke-SignWindowsMain {
         [string]$CacheDir = '',
         [string[]]$Files = @(),
         [string]$ExpectedThumbprint = '',
+        [AllowNull()][AllowEmptyString()][string]$ProgramName,
         [switch]$WipeCacheOnExit
     )
+    $hasProgramName = $PSBoundParameters.ContainsKey('ProgramName')
+    $validatedProgramName = $null
+    if ($hasProgramName) {
+        $validatedProgramName = Test-ValidatedProgramName -ProgramName $ProgramName
+    }
     switch ($Mode) {
         'InitCache' {
             $dir = Initialize-SigningCacheDir -CacheDir $CacheDir
@@ -644,7 +1103,11 @@ function Invoke-SignWindowsMain {
             }
             $signtool = Find-SignTool
             foreach ($f in $Files) {
-                Verify-SignedFile -Path $f -ExpectedThumbprint $validatedThumb -SignToolPath $signtool
+                if ($hasProgramName) {
+                    Verify-SignedFile -Path $f -ExpectedThumbprint $validatedThumb -SignToolPath $signtool -ExpectedProgramName $validatedProgramName
+                } else {
+                    Verify-SignedFile -Path $f -ExpectedThumbprint $validatedThumb -SignToolPath $signtool
+                }
             }
         }
         'SignFiles' {
@@ -663,8 +1126,13 @@ function Invoke-SignWindowsMain {
                 $config = Read-SigningConfig
                 $signtool = Find-SignTool
                 foreach ($f in $Files) {
-                    $signedPath = Invoke-JsignFile -FilePath $f -JsignJar $resolvedJar -CacheDir $resolvedCache -Config $config
-                    Verify-SignedFile -Path $signedPath -ExpectedThumbprint $config.CertSha1 -SignToolPath $signtool
+                    if ($hasProgramName) {
+                        $signedPath = Invoke-JsignFile -FilePath $f -JsignJar $resolvedJar -CacheDir $resolvedCache -Config $config -ProgramName $validatedProgramName
+                        Verify-SignedFile -Path $signedPath -ExpectedThumbprint $config.CertSha1 -SignToolPath $signtool -ExpectedProgramName $validatedProgramName
+                    } else {
+                        $signedPath = Invoke-JsignFile -FilePath $f -JsignJar $resolvedJar -CacheDir $resolvedCache -Config $config
+                        Verify-SignedFile -Path $signedPath -ExpectedThumbprint $config.CertSha1 -SignToolPath $signtool
+                    }
                 }
             } finally {
                 Clear-SigningEnvironment
@@ -680,5 +1148,16 @@ function Invoke-SignWindowsMain {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-SignWindowsMain -Mode $Mode -JsignJar $JsignJar -CacheDir $CacheDir -Files $Files -ExpectedThumbprint $ExpectedThumbprint -WipeCacheOnExit:$WipeCacheOnExit
+    $mainParams = @{
+        Mode               = $Mode
+        JsignJar           = $JsignJar
+        CacheDir           = $CacheDir
+        Files              = $Files
+        ExpectedThumbprint = $ExpectedThumbprint
+        WipeCacheOnExit    = $WipeCacheOnExit.IsPresent
+    }
+    if ($PSBoundParameters.ContainsKey('ProgramName')) {
+        $mainParams['ProgramName'] = $ProgramName
+    }
+    Invoke-SignWindowsMain @mainParams
 }

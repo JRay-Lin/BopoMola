@@ -22,6 +22,7 @@ RELEASE_YML_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 CI_YML_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 SIGN_PS1_PATH = REPO_ROOT / "scripts" / "windows" / "sign-windows.ps1"
 TEST_SIGN_PS1_PATH = REPO_ROOT / "scripts" / "windows" / "test-sign-windows.ps1"
+LAUNCHER_JAVA_PATH = REPO_ROOT / "scripts" / "windows" / "JsignNameLauncher.java"
 CI_CHANGES_PATH = REPO_ROOT / "scripts" / "ci-changes.sh"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 
@@ -94,6 +95,7 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         cls.ci = load_yaml(CI_YML_PATH)
         cls.sign_ps1 = SIGN_PS1_PATH.read_text(encoding="utf-8-sig")
         cls.test_sign_ps1 = TEST_SIGN_PS1_PATH.read_text(encoding="utf-8-sig")
+        cls.launcher_java = LAUNCHER_JAVA_PATH.read_text(encoding="utf-8")
         cls.release_raw = RELEASE_YML_PATH.read_text(encoding="utf-8")
         cls.ci_changes = CI_CHANGES_PATH.read_text(encoding="utf-8")
         cls.makefile = MAKEFILE_PATH.read_text(encoding="utf-8")
@@ -416,9 +418,144 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
         )
         self.assertIn("tools/test_sign_windows_workflow.py", self.makefile)
         self.assertIn(
-            "scripts/windows/sign-windows.ps1 | scripts/windows/test-sign-windows.ps1) run=true; win=true; win_msi=true; python=true ;;",
+            "scripts/windows/sign-windows.ps1 | scripts/windows/test-sign-windows.ps1 | scripts/windows/JsignNameLauncher.java) run=true; win=true; win_msi=true; python=true ;;",
             self.ci_changes,
         )
+
+    # ---- WIN-SIGN-NAME-1: ProgramName workflow wiring, CI JDK 21 pin, and static security invariants ----
+    def test_win_sign_name_1_workflow_wiring_and_security(self) -> None:
+        sw_steps = self.release["jobs"]["sign-windows"]["steps"]
+
+        # Step P0c must have id: product-parity and export validated product-name to GITHUB_OUTPUT.
+        p0c_steps = [s for s in sw_steps if s.get("id") == "product-parity"]
+        self.assertEqual(len(p0c_steps), 1, "expected exactly one Step P0c with id: product-parity")
+        p0c_run = str(p0c_steps[0].get("run", ""))
+        self.assertIn("shanjie.wxs", p0c_run)
+        self.assertIn("product-name=$wxsProduct", p0c_run)
+        self.assertIn("GITHUB_OUTPUT", p0c_run)
+
+        expected_product_expr = "${{ steps.product-parity.outputs.product-name }}"
+
+        # Step S1 (12 internal PEs) must NOT pass -ProgramName.
+        signing_steps = [s for s in sw_steps if step_uses_win_sign_secret(s)]
+        self.assertEqual(len(signing_steps), 3)
+        s1, s2, s3 = signing_steps
+        self.assertNotIn("-ProgramName", str(s1.get("run", "")))
+
+        # Step B1 & B2 must consume steps.product-parity.outputs.product-name.
+        for label, needle in (("Step B1", "build-msi.ps1 msi"), ("Step B2", "build-msi.ps1 setup")):
+            matched = [s for s in sw_steps if needle in str(s.get("run", ""))]
+            self.assertEqual(len(matched), 1, f"expected 1 step for {label}")
+            self.assertEqual(
+                (matched[0].get("env") or {}).get("SHANJIE_PRODUCT_NAME"),
+                expected_product_expr,
+                f"{label} must bind SHANJIE_PRODUCT_NAME to {expected_product_expr}",
+            )
+
+        # Step S2 (2 MSIs) and Step S3 (2 setup.exe) must bind SHANJIE_PRODUCT_NAME, assert non-empty,
+        # and pass -ProgramName $env:SHANJIE_PRODUCT_NAME.
+        for label, step in (("Step S2", s2), ("Step S3", s3)):
+            env = step.get("env") or {}
+            run_body = str(step.get("run", ""))
+            self.assertEqual(
+                env.get("SHANJIE_PRODUCT_NAME"),
+                expected_product_expr,
+                f"{label} must bind SHANJIE_PRODUCT_NAME to {expected_product_expr}",
+            )
+            self.assertIn(
+                "[string]::IsNullOrWhiteSpace($env:SHANJIE_PRODUCT_NAME)",
+                run_body,
+                f"{label} must fail-closed if SHANJIE_PRODUCT_NAME is empty",
+            )
+            self.assertIn(
+                "-ProgramName $env:SHANJIE_PRODUCT_NAME",
+                run_body,
+                f"{label} must pass -ProgramName $env:SHANJIE_PRODUCT_NAME",
+            )
+
+        # Step V1 must bind SHANJIE_PRODUCT_NAME, assert non-empty, omit -ProgramName on extracted
+        # internal PEs ($toVerify), and enforce -ProgramName on final 4 installers ($finalSignVerify).
+        v1 = next(s for s in sw_steps if s.get("id") == "verify-and-stage")
+        self.assertEqual(
+            (v1.get("env") or {}).get("SHANJIE_PRODUCT_NAME"),
+            expected_product_expr,
+            "Step V1 must bind SHANJIE_PRODUCT_NAME to steps.product-parity.outputs.product-name",
+        )
+        v1_run = str(v1.get("run", ""))
+        self.assertIn("[string]::IsNullOrWhiteSpace($env:SHANJIE_PRODUCT_NAME)", v1_run)
+        verify_lines = [
+            line.strip()
+            for line in v1_run.splitlines()
+            if line.strip().startswith("./scripts/windows/sign-windows.ps1")
+            and "-Mode VerifyFiles" in line
+        ]
+        self.assertEqual(len(verify_lines), 2, f"expected 2 VerifyFiles calls in Step V1, got {verify_lines!r}")
+        self.assertIn("$toVerify.ToArray()", verify_lines[0])
+        self.assertNotIn("-ProgramName", verify_lines[0])
+        self.assertIn("$finalSignVerify.ToArray()", verify_lines[1])
+        self.assertIn("-ProgramName $env:SHANJIE_PRODUCT_NAME", verify_lines[1])
+
+        # ci.yml windows job must install pinned Temurin JDK 21.0.7 BEFORE test-sign-windows.ps1 (SEC-NAME-09).
+        win_steps = self.ci["jobs"]["windows"]["steps"]
+        java_indices = [
+            idx
+            for idx, s in enumerate(win_steps)
+            if s.get("uses") == PINNED_SETUP_JAVA
+            and (s.get("with") or {}).get("distribution") == "temurin"
+            and str((s.get("with") or {}).get("java-version")) == "21.0.7"
+        ]
+        test_indices = [
+            idx
+            for idx, s in enumerate(win_steps)
+            if "scripts/windows/test-sign-windows.ps1" in str(s.get("run", ""))
+        ]
+        self.assertEqual(len(java_indices), 1, "ci.yml windows job must pin Temurin JDK 21.0.7 once")
+        self.assertEqual(len(test_indices), 1, "ci.yml windows job must run test-sign-windows.ps1 once")
+        self.assertLess(
+            java_indices[0],
+            test_indices[0],
+            "ci.yml windows job must setup Temurin JDK 21.0.7 before running test-sign-windows.ps1",
+        )
+
+        # Static security invariants in scripts/windows/sign-windows.ps1.
+        for token in (
+            "'-cp'",
+            "'--source'",
+            "'21'",
+            "'WIN_SIGN_PROGRAM_NAME_B64'",
+            "'_JAVA_LAUNCHER_DEBUG'",
+            "$PSBoundParameters.ContainsKey('ProgramName')",
+            "$PSBoundParameters.ContainsKey('ExpectedProgramName')",
+            "1.3.6.1.4.1.311.2.1.12",
+            "1.3.6.1.4.1.311.2.1.4",
+            "1.3.6.1.4.1.311.2.4.1",
+            "0x00000400",
+            "AsnEncodingRules]::DER",
+            "ShanjieWinSign.Crypt32OpusNative",
+            "function Test-ValidatedProgramName",
+            "function Resolve-JsignNameLauncherPath",
+            "function Get-SpcSpOpusProgramNameFromCmsBytes",
+            "function Get-AuthenticodeProgramName",
+            "function Test-AuthenticodeProgramName",
+        ):
+            self.assertIn(token, self.sign_ps1, f"sign-windows.ps1 missing required invariant {token!r}")
+
+        # Static security invariants in scripts/windows/JsignNameLauncher.java.
+        for token in (
+            "WIN_SIGN_PROGRAM_NAME_B64",
+            "CodingErrorAction.REPORT",
+            "Base64.getEncoder().encodeToString(",
+            "isBlank()",
+            "Character.FORMAT",
+            "Character.isSurrogate(",
+            'arg.equals("-")',
+            'arg.equals("--")',
+            'arg.startsWith("-n")',
+            'arg.startsWith("--n")',
+            "net.jsign.JsignCLI.main(",
+        ):
+            self.assertIn(token, self.launcher_java, f"JsignNameLauncher.java missing required invariant {token!r}")
+        self.assertNotIn("WIN_SIGN_STOREPASS", self.launcher_java)
 
     # ---- REL-WINFEED-UBUNTU-1: sign-windows-feed on ubuntu-24.04 with OpenSSL 3 + memfd ----
     def test_sign_windows_feed_ubuntu_structure_and_isolation(self) -> None:
@@ -807,6 +944,16 @@ class TestSignWindowsWorkflowSecurity(unittest.TestCase):
                 all(b < 128 for b in raw[3:]),
                 f"{ps1.name} must be pure ASCII after UTF-8 BOM",
             )
+        launcher_raw = LAUNCHER_JAVA_PATH.read_bytes()
+        self.assertFalse(
+            launcher_raw.startswith(b"\xef\xbb\xbf"),
+            f"{LAUNCHER_JAVA_PATH.name} must not have UTF-8 BOM",
+        )
+        self.assertNotIn(b"\r", launcher_raw, f"{LAUNCHER_JAVA_PATH.name} must be LF-only")
+        self.assertTrue(
+            all(b < 128 for b in launcher_raw),
+            f"{LAUNCHER_JAVA_PATH.name} must be pure 7-bit ASCII",
+        )
         for non_bom in (
             RELEASE_YML_PATH,
             CI_YML_PATH,
