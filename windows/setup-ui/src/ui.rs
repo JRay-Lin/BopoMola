@@ -39,11 +39,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint,
-    FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE,
-    HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, OUT_OUTLINE_PRECIS,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    FillRect, GetStockObject, InvalidateRect, RedrawWindow, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
+    OUT_OUTLINE_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -405,23 +406,36 @@ impl Drop for LayoutBusyGuard {
 }
 
 /// RAII guard pairing `WM_SETREDRAW(0)` with `WM_SETREDRAW(1)` during page control rebuild.
+/// Only suspends already-visible windows: Win32 `DefWindowProcW` handles `WM_SETREDRAW(1)` by
+/// unconditionally setting `WS_VISIBLE` without activation, which would break `ShowWindow(SW_SHOW)`
+/// initial focus on startup and expose hidden test windows.
 struct RedrawGuard(HWND);
 
 impl RedrawGuard {
     fn suspend(hwnd: HWND) -> Self {
-        if !hwnd.is_null() {
-            // SAFETY: suspends redraw on our live window until drop restores it.
+        if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 } {
+            // SAFETY: suspends redraw on our live visible window until drop restores it.
             unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+            Self(hwnd)
+        } else {
+            Self(std::ptr::null_mut())
         }
-        Self(hwnd)
     }
 }
 
 impl Drop for RedrawGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: matches suspend call above.
-            unsafe { SendMessageW(self.0, WM_SETREDRAW, 1, 0) };
+            // SAFETY: matches suspend call above and refreshes client + non-client frame on visible window.
+            unsafe {
+                SendMessageW(self.0, WM_SETREDRAW, 1, 0);
+                RedrawWindow(
+                    self.0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
         }
     }
 }
@@ -3238,6 +3252,11 @@ mod win_dpi_tests {
             96,
         );
         rebuild_page_controls();
+        assert_eq!(
+            unsafe { IsWindowVisible(tw.hwnd) },
+            0,
+            "rebuild_page_controls must keep hidden window hidden (no WM_SETREDRAW(1) leak)"
+        );
         let pbs_before: Vec<HWND> = direct_children(tw.hwnd)
             .into_iter()
             .filter(|&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
@@ -3347,6 +3366,7 @@ mod win_dpi_tests {
             96,
         );
         rebuild_page_controls();
+        assert_eq!(unsafe { IsWindowVisible(tw.hwnd) }, 0);
         assert_eq!(
             direct_children(tw.hwnd)
                 .iter()
@@ -3413,6 +3433,7 @@ mod win_dpi_tests {
         let _lock = WIN_UI_TEST_LOCK.lock().unwrap();
         let tw = TestWindowGuard::new(Page::WelcomeInstall { expanded: false }, 96);
         rebuild_page_controls();
+        assert_eq!(unsafe { IsWindowVisible(tw.hwnd) }, 0);
 
         let suggested = RECT {
             left: 260,
