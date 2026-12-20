@@ -1791,7 +1791,9 @@ struct Replay {
 /// A shadow entry: the keycap and its arrival rank (see `Engine::shadow_key`).
 type Shadow = (char, u8);
 
-/// How an engine reads its two large bundled files, `lexicon-core.sjlx` and `tinylm.sjtl` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1).
+/// How an engine reads its ten large bundled files (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1, SPEEDFIRST-FULLMAP): `lexicon-core.sjlx`,
+/// `tinylm.sjtl` and the eight read through `BlockFile` (the model, its index, classes, Kneser-Ney side file, both trigram tables, the
+/// colloquial table and `predidx-core.sjpi`).
 /// Fixed when the engine is built and kept on it (and on its `Shared`): every later `load_*` of that engine uses it, and an engine built
 /// with `new_shared` has its source's. Changing the mode therefore means building a whole new engine. Both modes give the same scores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1800,7 +1802,7 @@ pub enum AssetMode {
     /// Read on demand into small reusable buffers (the shipped default of the core; the C ABI's process-wide value starts here).
     #[default]
     MemoryFirst = 0,
-    /// Keep the files mapped for the engine's life.
+    /// Keep the files mapped for the engine's life (checked on that mapping; read without `BlockCache`).
     SpeedFirst = 1,
 }
 
@@ -2915,12 +2917,18 @@ pub fn set_lmidx_bin(path: Option<PathBuf>) {
 /// Public for the engine tests, which build the engine's capped core without an engine.
 #[doc(hidden)]
 pub fn load_capped_core(core: &Lexicon, data_dir: &Path, lm: &Lm, demote: Option<&Demote>) -> Result<crate::lm::CappedCore, Option<crate::predidx::PredidxError>> {
+    load_capped_core_mode(core, data_dir, lm, demote, AssetMode::MemoryFirst)
+}
+
+/// `load_capped_core` in load mode `mode`: with `AssetMode::SpeedFirst` a `predidx-core.sjpi` is mapped whole for the core's life
+/// (`predidx::open_mode`, docs/spec/c-abi.md §5.6).
+pub(crate) fn load_capped_core_mode(core: &Lexicon, data_dir: &Path, lm: &Lm, demote: Option<&Demote>, mode: AssetMode) -> Result<crate::lm::CappedCore, Option<crate::predidx::PredidxError>> {
     let forced = PREDIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let path = forced.clone().unwrap_or_else(|| data_dir.join(PREDIDX_BIN_FILE));
     if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return capped_core_streamed(core, data_dir, lm, demote).map_err(|_| None);
     }
-    let mut mapped = crate::predidx::open(&path, Arc::new(core.core_view()), lm, demote).map_err(Some)?;
+    let mut mapped = crate::predidx::open_mode(&path, Arc::new(core.core_view()), lm, demote, mode).map_err(Some)?;
     let cap = stream_curated_word_bits(&core.core_view(), data_dir, true).map_err(|_| None)?;
     mapped.set_curated(&cap);
     Ok(mapped)
@@ -3413,6 +3421,16 @@ impl Engine {
         self.lm.as_ref().map_or("text", |st| st.capped.core().source())
     }
 
+    /// How each of the eight files read through `BlockFile` is backed now (SPEEDFIRST-FULLMAP §2.2): `Some(true)` a whole-file mapping,
+    /// `Some(false)` read through `BlockCache`, `None` not loaded. The colloquial table's model is `colloquial.sjlm`.
+    #[cfg(test)]
+    pub(crate) fn file_backings(&self) -> Vec<(&'static str, Option<bool>)> {
+        let mut v = self.lm.as_ref().map(|st| st.lm.file_backings()).unwrap_or_default();
+        v.push(("predidx-core.sjpi", self.lm.as_ref().and_then(|st| st.capped.core().image_whole_mapped())));
+        v.push(("colloquial.sjlm", self.colloquial.as_ref().and_then(|c| c.table().lm().file_backings()[0].1)));
+        v
+    }
+
     /// Where this engine's digit table came from (docs/spec/lexicon-binary.md §5): `mmap` (read in place from a mapped `lexicon-core.sjlx`),
     /// `text` (built from `digits.tsv`, also a table a test or a tool set) or `none` (no table: the digit feature is off). The evaluation
     /// CLI, the replay and `pack_switch_bench` print it as `digits: source=…`; the C ABI does not carry it.
@@ -3714,7 +3732,7 @@ impl Engine {
     pub fn load_colloquial(&mut self, path: &Path) -> Result<(), EngineError> {
         self.invalidate();
         self.data_dir.as_ref().ok_or(EngineError::LoadFailed)?;
-        let table = Arc::new(ColloquialTable::load(path).map_err(|_| EngineError::LoadFailed)?);
+        let table = Arc::new(ColloquialTable::load_mode(path, self.asset_mode).map_err(|_| EngineError::LoadFailed)?);
         self.colloquial = Some(Arc::new(self.colloquial_on(table)));
         Ok(())
     }
@@ -4560,7 +4578,7 @@ impl Engine {
         // Only the current profile's trigram table is mapped now; the other one waits for `set_profile` (TRIGRAM-SLIM-2A).
         let forced = LMIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let idx = forced.as_deref().map_or(crate::lm::LmIdxFrom::Beside, crate::lm::LmIdxFrom::File);
-        let lm = Lm::load_indexed_for_profile(path, idx, self.profile).map_err(|e| {
+        let lm = Lm::load_indexed_for_profile_mode(path, idx, self.profile, self.asset_mode).map_err(|e| {
             if let crate::lm::LmError::Index(kind) = e {
                 self.lmidx_error = Some(kind);
             }
@@ -4592,7 +4610,7 @@ impl Engine {
         self.predidx_error = None;
         let core = match shared.filter(|s| s.lex_core.same_core(&self.lex)) {
             Some(s) => s.capped_core.clone(),
-            None => match load_capped_core(&self.lex.core_view(), dir, &lm, Some(&demote)) {
+            None => match load_capped_core_mode(&self.lex.core_view(), dir, &lm, Some(&demote), self.asset_mode) {
                 Ok(core) => Arc::new(core),
                 Err(e) => {
                     self.predidx_error = e;

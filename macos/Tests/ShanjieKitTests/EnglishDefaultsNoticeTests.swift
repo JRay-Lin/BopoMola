@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/english-mixed.md §13.2: the one-time reset and the upgrade rule (pure), the new defaults, and the
 /// decisions of the explanation window through `Session` with a fake panel and a fake store, in both IMK event orders.

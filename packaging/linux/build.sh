@@ -187,9 +187,14 @@ phase1() {
       apt-get install -yq --no-install-recommends build-essential debhelper dpkg-dev lintian ca-certificates curl binutils xz-utils \
         pkg-config libgtk-4-dev libadwaita-1-dev cmake g++ libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev devscripts ;;
     rpm)
+      . "$(dirname "${BASH_SOURCE[0]}")/fedora-mirrors.sh"
+      fedora_mirrors
       dnf install -y rpm-build rpmlint gcc curl binutils cpio tar gzip findutils diffutils gawk \
         pkgconf-pkg-config gtk4-devel libadwaita-devel cmake gcc-c++ fcitx5-devel make ;;
-    data-rpm) dnf install -y rpm-build rpmlint binutils cpio tar gzip findutils diffutils gawk; return 0 ;;
+    data-rpm)
+      . "$(dirname "${BASH_SOURCE[0]}")/fedora-mirrors.sh"
+      fedora_mirrors
+      dnf install -y rpm-build rpmlint binutils cpio tar gzip findutils diffutils gawk; return 0 ;;
     *) fail "phase1: deb, rpm or data-rpm" ;;
   esac
   # rustup-init at a versioned URL, checked against the hash kept in the repository (§2.2 item 3); the toolchain's own integrity rests on

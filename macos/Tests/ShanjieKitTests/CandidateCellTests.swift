@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §8.5: the drawn cells, their reuse when the grid scrolls,
 /// and the per-key cost against the NSTextField cells they replaced.

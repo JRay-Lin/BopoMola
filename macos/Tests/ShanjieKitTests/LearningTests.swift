@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// S4 in the shell (docs/spec/learning.md §13.3, shell parts): left context,
 /// privacyGate, menu and the learning directory, through the real C core. Learning directories

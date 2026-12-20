@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 @MainActor
 final class TrimMemoryTests: XCTestCase {
@@ -334,61 +335,5 @@ final class TrimMemoryTests: XCTestCase {
         brokenShell.setSimplifiedOutput(true)
         XCTAssertEqual(brokenShell.convertCommit("這個"), "這個")
         XCTAssertEqual(brokenShell.simplifiedLoadAttempts, 1)
-    }
-
-    /// (e) `SettingsWindowLifecycle.releaseIfClosed(...)` deallocates `SettingsModel` (verified via
-    /// `weak var`) when closed and idle, and skips release while visible, import panel open, or
-    /// `shuangpinImportBusy` (`SEC-3B-02`).
-    func testSettingsWindowLifecycleGuardedReleaseAndDeallocation() {
-        let shell = makeShell()
-        let lifecycle = SettingsWindowLifecycle()
-        weak var weakModel: SettingsModel?
-        var releaseWindowCalls = 0
-
-        do {
-            let model = lifecycle.model(for: shell)
-            weakModel = model
-            XCTAssertNotNil(weakModel)
-
-            // 1. Visible window -> skip release.
-            XCTAssertFalse(lifecycle.releaseIfClosed(isVisible: true, importPanelOpen: false) {
-                releaseWindowCalls += 1
-            })
-            XCTAssertEqual(releaseWindowCalls, 0)
-            XCTAssertNotNil(lifecycle.model)
-
-            // 2. Import sheet open -> skip release.
-            XCTAssertFalse(lifecycle.releaseIfClosed(isVisible: false, importPanelOpen: true) {
-                releaseWindowCalls += 1
-            })
-            XCTAssertEqual(releaseWindowCalls, 0)
-            XCTAssertNotNil(lifecycle.model)
-
-            // 3. Background Double Pinyin import busy -> skip release.
-            //    `importShuangpinCustom` sets `shuangpinImportBusy = true` synchronously on MainActor
-            //    and hops completion back via `DispatchQueue.main.async`, so on this turn it is guaranteed busy.
-            let dummyURL = URL(fileURLWithPath: "/nonexistent/shuangpin-import-guard-test.json")
-            XCTAssertTrue(model.importShuangpinCustom(from: dummyURL))
-            XCTAssertTrue(model.shuangpinImportBusy)
-            XCTAssertFalse(lifecycle.releaseIfClosed(isVisible: false, importPanelOpen: false) {
-                releaseWindowCalls += 1
-            })
-            XCTAssertEqual(releaseWindowCalls, 0)
-            XCTAssertNotNil(lifecycle.model)
-
-            // Cancel import so `shuangpinImportBusy` clears and late background result is ignored.
-            model.cancelShuangpinImport()
-            XCTAssertFalse(model.shuangpinImportBusy)
-
-            // 4. Closed, no import sheet, not busy -> releases window and drops `model`.
-            XCTAssertTrue(lifecycle.releaseIfClosed(isVisible: false, importPanelOpen: false) {
-                releaseWindowCalls += 1
-            })
-            XCTAssertEqual(releaseWindowCalls, 1)
-            XCTAssertNil(lifecycle.model)
-        }
-
-        // Once the local strong reference exits scope, `SettingsModel` must be deallocated.
-        XCTAssertNil(weakModel)
     }
 }

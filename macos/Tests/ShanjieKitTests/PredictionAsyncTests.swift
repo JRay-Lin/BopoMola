@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §14: the prediction row computed in the background, with the real core and the real n-gram model in a chat app. The runner and the wait timer
 /// are held by the test. The definitions of the two events the timing log counts are those of contract pred-latency-2 §3 item 6: a timeout hide is the wait's 100 ms
@@ -227,8 +228,8 @@ final class PredictionAsyncTests: XCTestCase {
         var controller: Controller { c! }
     }
 
-    /// The background row ordered by the small model, and rerank on: both runners held by the test.
-    private func rerankRig(async: Bool = true) -> RerankRig {
+    /// The background row ordered by the small model (the diagnostic preference `predictionModel` on), and rerank on: both runners held by the test.
+    private func rerankRig(async: Bool = true, model: Bool? = true) -> RerankRig {
         let preds = HeldPredRunner(), reranks = HeldRerankRunner(), timers = HeldTimers(), rerankFrees = FreeCounter(), predFrees = PredFrees()
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
@@ -236,7 +237,7 @@ final class PredictionAsyncTests: XCTestCase {
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(true), rerankRunner: reranks,
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
-                          predictionAsyncStore: MemoryPredictionAsyncStore(async, timingLog: true), predRunner: preds)
+                          predictionAsyncStore: MemoryPredictionAsyncStore(async, model: model, timingLog: true), predRunner: preds)
         XCTAssertNotNil(shell.engine)
         shell.rerankFree = rerankFrees.free
         shell.predFree = predFrees.free
@@ -400,6 +401,17 @@ final class PredictionAsyncTests: XCTestCase {
         off.controller.type(NoChangeRow.standardKeys)
         XCTAssertFalse(off.shell.hasDeferredPred)
         balanced(off)
+
+        // (h) the preference `predictionModel` absent (the default) or off: the background row is not ordered by the model, nothing is ever held back.
+        for model in [nil, false] as [Bool?] {
+            let plain = rerankRig(model: model)
+            XCTAssertTrue(plain.shell.predictionAsyncOn)
+            XCTAssertFalse(plain.shell.predictionModelOn, "model \(String(describing: model))")
+            plain.controller.type(NoChangeRow.standardKeys)
+            XCTAssertEqual(plain.reranks.held.count, 1, "premise: a rerank job runs")
+            XCTAssertFalse(plain.shell.hasDeferredPred, "the row's job is not held back for the rerank")
+            balanced(plain)
+        }
     }
 
     /// A key with no rerank job coming (an unfinished symbol, or a confident syllable the core makes no job for) hands its row job to the runner at once.

@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/english-mixed.md §13.2: the pure function, then the shell through the real core.
 final class CJKSpacingFunctionTests: XCTestCase {

@@ -13,8 +13,10 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 | 目標 | 種類 | 內容 |
 |---|---|---|
 | `CShanjie` | systemLibrary | 只有 module map，直接引用 `core/include/shanjie.h`（不複製，免得和 `core/` 分岔） |
-| `ShanjieKit` | library | 按鍵翻譯、輸出套用、組字擁有者、設定判斷、候選資料、候選窗的純函式與格子、設定視窗的 view model、自測。透過 `TextClient`、`CandidatePanel` 等協定和 IMK、AppKit 視窗隔開；測試一律經由真正的 C 核心，不注入假引擎 |
-| `Shanjie` | executable | `IMKInputController` 子類別、`main.swift`、`NSPanel` 候選窗、設定視窗的 SwiftUI 畫面、UserDefaults 版的各個 store、Sparkle 的接線。Swift 5 語言模式（IMK 標頭沒有 actor 標註，`IMKInputController` 的 override 不能是 main actor isolated，每個回呼用 `MainActor.assumeIsolated` 在執行期檢查主執行緒） |
+| `ShanjieSettingsKit` | library | 不連核心的共用部分：設定值的列舉、選單與更新的文字、候選格子與玻璃、範例候選列、設定視窗的 view model（`SettingsModel`）與協定（`SettingsProtocol.swift`，§9.4）。輸入法與設定程式都連它；`ShanjieKit` 以 `@_exported import` 轉出，原本的型別名稱不變 |
+| `ShanjieKit` | library | 按鍵翻譯、輸出套用、組字擁有者、設定判斷、候選資料、候選窗的純函式與格子、設定視窗的輸入法端（`SettingsHost`、`SettingsPipe`）、自測。透過 `TextClient`、`CandidatePanel` 等協定和 IMK、AppKit 視窗隔開；測試一律經由真正的 C 核心，不注入假引擎 |
+| `ShanjieSettings` | executable | 設定程式，打包成 `Contents/Helpers/善解設定.app`（§9.1）：設定視窗的 SwiftUI 畫面與它的 `NSPanel`，只依賴 `ShanjieSettingsKit`（不連核心、不連 Sparkle）。Swift 5 語言模式 |
+| `Shanjie` | executable | `IMKInputController` 子類別、`main.swift`、`NSPanel` 候選窗、設定程式的啟動器（`SettingsLauncher`）、UserDefaults 版的各個 store、Sparkle 的接線；不載入 SwiftUI（英文預設值說明窗也是 AppKit）。Swift 5 語言模式（IMK 標頭沒有 actor 標註，`IMKInputController` 的 override 不能是 main actor isolated，每個回呼用 `MainActor.assumeIsolated` 在執行期檢查主執行緒） |
 | `ShanjieInstall` | library | 輸入來源的註冊（連結 Carbon），給 `shanjie install` 與安裝程式共用；`ShanjieKit` 不碰 TIS |
 | `ShanjieEnable` | executable | 啟用小指令，打包成 `Contents/Helpers/善解輸入法`，只依賴 `ShanjieInstall`（`docs/spec/install-and-update.md` §6.3） |
 | `ShanjieInstaller`、`UpdateHost`、`ShanjieUpdater` | executable／library | 安裝程式與獨立更新程式，見 `docs/spec/install-and-update.md` |
@@ -32,7 +34,8 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 - `Contents/MacOS/shanjie`：執行檔。
 - `Contents/Resources/`：詞庫與資料檔（`mcbpmf-data.txt`、`overlay-add.tsv`、`sandhi-add.tsv`、`names-add.tsv`、`lexicon-core.sjlx`、`predidx-core.sjpi`、`demote.tsv`、`variant-order.tsv`、`std-exempt.tsv`、`rerank-protect.tsv`、`word-boost.tsv`、`digits.tsv`、`mixed-words.tsv`、`english.tsv`，見 `docs/spec/lexicon-and-packs.md`、`docs/spec/english-mixed.md` §16.5；`lexicon-core.sjlx` 是建 App 時從複製進來的四份文字與 `variant-order.tsv` 預編譯的主詞庫，輸入法以載入期暫時映射驗證後解除映射並改由 `BlockFile`＋`BlockCache` 隨需讀取，`scripts/check-app.sh` 從 repo 的文字重建一次逐位元組比對，見 `docs/spec/lexicon-binary.md` §7；`predidx-core.sjpi` 是那份主詞庫的預測索引，建 App 時從複本的 `.sjlx` 與出貨的 `bigram.sjlm` 建，輸入法以載入期暫時映射驗證後解除映射並改由 `BlockFile`＋`BlockCache` 隨需讀取，`scripts/check-app.sh` 同樣重建比對，見 `docs/spec/prediction-index-binary.md` §5；`digits.tsv` 要在建 `lexicon-core.sjlx` 之前複製進來，因為第 2 版的 `.sjlx` 帶著數字表，見 `docs/spec/lexicon-binary.md` §7）、`packs/`（詞包）、`data/models.tsv` 列的每個模型檔加 `models.tsv`（見 `docs/spec/models.md`，§10）、通語的索引檔 `bigram.sjli`（建 App 時從複製進來的 `bigram.sjlm` 建，放在它旁邊，輸入法以載入期暫時映射逐筆驗證後解除映射並改由 `BlockFile`＋`BlockCache` 隨需讀取；不是模型、不在 `models.tsv`；`scripts/check-app.sh` 要求它存在並從 repo 的模型重建一次逐位元組比對，署名檔列出它，見 `docs/spec/models.md` §2.4）、`shanjie.tiff`（選單列圖示）、`Assets.car` 與 `AppIcon.icns`（App 圖示）、`zh-Hant.lproj` 與 `en.lproj` 的 `InfoPlist.strings`、`LICENSES/`。只有出貨的 bundle ID 另帶 `container-migration.plist`。
 - `Contents/Frameworks/Updater/Sparkle.framework`（沒有 XPC 服務）與 `Contents/Helpers/善解更新.app`，見 `docs/spec/install-and-update.md`。
-- 簽章帶四個 entitlements：App 沙盒、網路用戶端、使用者選取檔案的唯讀存取（雙拼的「匯入自訂方案…」）、以 `<bundle ID>_Connection` 為名的 mach-register 例外；沒有 `get-task-allow` 與 `disable-library-validation`。細節與檢查見 `docs/spec/install-and-update.md`、`docs/spec/release-and-ci.md`。
+- `Contents/Helpers/善解設定.app`：設定程式（§9.1），自己的簽章只帶 `com.apple.security.app-sandbox` 與 `com.apple.security.inherit` 兩個 entitlements；兩份 Info.plist 都帶同一個 `ShanjieBuildID`（§9.4）。
+- 輸入法本體的簽章帶四個 entitlements：App 沙盒、網路用戶端、使用者選取檔案的唯讀存取（雙拼的「匯入自訂方案…」）、以 `<bundle ID>_Connection` 為名的 mach-register 例外；沒有 `get-task-allow` 與 `disable-library-validation`。細節與檢查見 `docs/spec/install-and-update.md`、`docs/spec/release-and-ci.md`。
 
 `Info.plist`（由腳本產生）的鍵：
 
@@ -87,7 +90,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 
 ### 2.1 引擎的建立與重建
 
-- `main.swift` 的 `runServer()` 先跑英文預設值的一次性重設（`docs/spec/english-mixed.md`），建 `NSApplication`、`IMKServer`（名稱取 `InputMethodConnectionName`），之後才建 `Shell`；`Shell` 持有行程唯一的引擎、候選窗與組字擁有者。接著建 `Updates`／`Updater`（`docs/spec/install-and-update.md`）與設定視窗，設好 `onOpenSettings`、`onOpenCandidateSettings`。
+- `main.swift` 的 `runServer()` 先跑英文預設值的一次性重設（`docs/spec/english-mixed.md`），建 `NSApplication`、`IMKServer`（名稱取 `InputMethodConnectionName`），之後才建 `Shell`；`Shell` 持有行程唯一的引擎、候選窗與組字擁有者。接著建 `Updates`／`Updater`（`docs/spec/install-and-update.md`）與設定程式的啟動器（`SettingsLauncher`，§9.1；這時不啟動設定程式，點「善解設定…」才 spawn），設好 `onOpenSettings`、`onOpenCandidateSettings` 與 `Updates.closeSettings`。
 - **平常只有一個引擎**；切換詞包期間最多兩個：現行的，加上建置中或建好了還沒換上的。每個引擎的 footprint 量到 396 MiB，其中模型 256 MiB（2026-11-13，release 核心）；兩個引擎各載一份模型並存時 654–672 MiB，共用路徑不再有第二份模型（共用與各載一份兩條路徑並存時的數字由 `core/examples/pack_switch_bench.rs` 的 `memory` 模式量）。`Shell.init` 先讀鍵盤排列偏好，再呼叫唯一一次同步的 `build()`；先建再切會建兩次。
 - **同步的 `build()`**（第一次建置與換鍵盤排列，從檔案建）依序：釋放舊引擎；用目前的詞包遮罩建引擎（`shanjie_engine_new_packs`，沒有詞包用 `shanjie_engine_new`）；`load_lm(bigram.sjlm)`；成功才 `load_tinylm`，再成功才 `load_colloquial`（小模型與常談表載入失敗只記回傳碼，引擎照常，語意校正不啟用或不帶常談項）；然後把殼持有的每一個設定**每次重送一遍**（重建的引擎一律從核心預設值開始，背景詞包重建換上新引擎時亦同）：避免敏感字詞、即時預測、可省略韻母、中英混打與它的顯示、判定選項、ASCII 狀態、模糊輸入旗標、候選窗方向、標點排列（`set_punct_layout`，`docs/spec/keys-and-composition.md` §8.1）、部分符號使用半形（`set_half_punct(halfPunct ? halfPunctMask : 0)`，`docs/spec/keys-and-composition.md` §8.1）、從游標右側選字（`set_candidate_forward`）、用 Ctrl 打全形標點（`set_ctrl_punct`，`docs/spec/keys-and-composition.md` §4.1.1）、空白鍵（`set_space_behavior`，`docs/spec/keys-and-composition.md` §4.1.4）、語意校正與強度、聊天／書面、標點表、選字記憶資料夾。換鍵盤排列先把組字送回擁有者（沒有擁有者就丟棄），再改設定，再 `build()`，這一段在主執行緒阻塞約一秒以上，期間按鍵直通；排列很少切換，先接受。
 - 詞包載入失敗的退讓：合併建置失敗時，先建一個不帶詞包的引擎判斷是不是詞包的錯（只有一個啟用的詞包檔案在時沒有「少一個」可試，這個引擎成功就直接留下，`docs/spec/lexicon-and-packs.md` §4.3）；是，就對每個啟用中、檔案也在的詞包依設定順序各試「少這一個」，第一個成功的留下，其餘詞包照開；都不行就建不帶詞包的引擎。偏好值不動，也不顯示錯誤，下一次重建會再試。連不帶詞包的引擎都建不出來時記兩個回傳碼，結束。同步與背景兩條路徑用同一份退讓程式（`PackBuild.run`）。
@@ -106,7 +109,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 - **記憶體回收（系統壓力＋60 秒閒置計時器，`SEC-3B-02`、`SEC-3B-08`）**：
   - `main.swift` 的 `DispatchSource.makeMemoryPressureSource([.warning, .critical], queue: .main)` 與 `Shell` 的 60 秒閒置計時器（`idleTrimMS = 60_000`，以可注入的 `idleTrimSchedule` 與環繞世代號 `idleTrimGen &+= 1` 排程）皆觸發 `Shell.trimMemory()`。
   - 組字結束（`composing` 由 `true` 轉 `false`）或 `Session.deactivate()` 結束時 `!shell.composing` 皆掛上閒置計時器；簡體輸出由開轉關（`setSimplifiedOutput(false)`，設定視窗或快捷鍵）且沒有組字時也掛上（`ensureIdleTrimArmed()`），讓簡體開著時被保留的 OpenCC 轉換器不必等下次打字就卸掉；開始打字（`composing = true`）立即遞增 `idleTrimGen` 取消舊計時器。計時器到期時僅在 `idleTrimGen == gen && !composing && !hasActiveBackgroundWork`（無 `rerankRunning`、`rerankPending`、`predJobComing`、`predWaiting`、`buildInFlight` 或未安裝 `ready`）才呼叫 `trimMemory()`；組字中就不排（組字結束會再掛上），背景工作擋住時再掛一次 60 秒計時器（詞包建置安裝、重排或預測套用完成後都不會自己掛上，不再掛就會一直不回收）。
-  - `Shell.trimMemory()` 呼叫 `engine.trimMemory()`、在 `!composing` 時清空 `lineCache`／`levelCache`／`hintAnchor`、在 `!simplifiedOutputOn` 時將三態 OpenCC 轉換器 `SimplifiedConverterState` 由 `.loaded` 釋放回 `.unloaded`（缺檔或損毀的 `.failed` 維持單次失敗，不重試讀檔也不洗 log），最後呼叫 `onTrimMemory?()`（於 `main.swift` 接至 `SettingsWindowController.releaseIfClosed()`）。驗證：`TrimMemoryTests`（含 `HeldTimers` 60 秒觸發、重打取消、背景工作中略過、OpenCC 釋放／重載／單次失敗、`SettingsWindowLifecycle` 弱參照釋放）。
+  - `Shell.trimMemory()` 呼叫 `engine.trimMemory()`、在 `!composing` 時清空 `lineCache`／`levelCache`／`hintAnchor`、在 `!simplifiedOutputOn` 時將三態 OpenCC 轉換器 `SimplifiedConverterState` 由 `.loaded` 釋放回 `.unloaded`（缺檔或損毀的 `.failed` 維持單次失敗，不重試讀檔也不洗 log），最後呼叫 `onTrimMemory?()`（出貨的輸入法不接任何東西：設定視窗在獨立的設定程式裡，關窗時那個程式結束，記憶體隨它釋放，見 §9）。驗證：`TrimMemoryTests`（含 `HeldTimers` 60 秒觸發、重打取消、背景工作中略過、OpenCC 釋放／重載／單次失敗）。
 
 ### 2.2 組字擁有者
 
@@ -186,7 +189,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 ### 5.3 選單與設定視窗的切換
 
 - 選單項目「這個 App 用聊天設定」（固定字串，不含 App 名稱）：勾選＝這個 client 目前的結果是聊天；client 的 bundle ID 是 nil 或空字串時不顯示；模式不是 `auto` 時顯示成反灰（勾選照強制的設定）。按下去存的是目前結果的相反，然後走 `claim()` 再 `applyProfile()`（`set_profile` 重算組字並回傳快照），最後發 `didChangeSettings`。必須先 `claim()`：`applyProfile()` 沒有擁有者檢查，只呼叫它會把別的 App 的組字重算後送進這個 client。
-- 設定視窗改「切換方式」或移除一個 App：`Shell` 存下、發 `didChangeSettings`，並對目前的組字擁有者（有的話）重設 profile；擁有者本來就擁有組字，不需要 `claim()`。
+- 設定視窗改「切換方式」或移除一個 App（設定程式送 `set(profileMode)`／`removeAppProfile`，輸入法的 `SettingsHost` 呼叫和選單相同的 setter，§9.4）：`Shell` 存下、發 `didChangeSettings`，並對目前的組字擁有者（有的話）重設 profile；擁有者本來就擁有組字，不需要 `claim()`。
 - 「個別設定的 App」清單的畫面見 §9.3。
 
 ### 5.4 隱私
@@ -206,7 +209,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 - 日誌只用 `os.Logger`（subsystem `com.nyanako.inputmethod.shanjie`，category `shell`），訊息**只能是靜態字串與 C ABI 回傳碼**；不得內插任何其他值（含 keyCode、`ch`、游標位置、數量、路徑、bundle ID、組字、候選、送出內容）；不得用 `.public`，也不得用雜湊遮罩。不用 `print`、`NSLog`、`debugPrint`、`dump`。實際只用 `.error`（失敗碼）、`.notice`（標點表不可用；載入模式的 `ASSET-MODE` 行，八種組合各是一個靜態字串，§2.1）與 `.debug`（「input mode switched」）。回傳碼用預設隱私內插（整數預設公開）。
 - 當機報告：`fatalError`、`precondition` 不內插任何值；禁用 `try!`；裝著輸入文字的型別不是 `Error`，也不實作 `CustomStringConvertible`／`CustomDebugStringConvertible`。
-- 命令列模式的錯誤訊息用 `StaticString` 加數字寫到 stderr，型別上就不能內插輸入。候選窗與設定視窗的程式不記任何日誌。
+- 命令列模式的錯誤訊息用 `StaticString` 加數字寫到 stderr，型別上就不能內插輸入。候選窗、設定視窗（設定程式整個程序）與兩個程序之間的 pipe 都不記任何日誌；輸入法只在設定程式異常結束、或送來解不開的內容時各記一行固定文字（§9.4）。
 - 系統框架在輸入法程序裡自己記的 Debug 訊息（例如 LaunchServices 的前景 App 通知）不在這條規則內；規則管的是善解自己的 subsystem 與程式。
 
 驗證：`LogTests.testShellLogsNothingButStaticTextAndCodes`。
@@ -273,7 +276,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ## 8. 候選窗
 
-候選窗是自建的：IMK 的 `IMKCandidates` 用自己的字級畫整格文字、字型被忽略（名稱無法比標點小）、公開 API 沒有展開成網格，私有的 `IMKCandidate` 在實機上只畫出空框。改用 `NSGlassEffectView`（macOS 26 起公開），在一個不搶焦點的 `NSPanel` 裡畫 Liquid Glass。macOS 26 以前沒有它，`makeGlass()` 改交 `FallbackGlass`：`NSVisualEffectView`，材質與設定視窗的背景相同（`SettingsWindowController.backgroundMaterial`、`.behindWindow`、`.active`），圓角用可伸縮的遮罩圖，色調是內容後面的一層色塊；它和 `NSGlassEffectView` 都照協定 `GlassSurface`（`contentView`、`cornerRadius`、`tintColor`），面板只透過這三個屬性用玻璃。
+候選窗是自建的：IMK 的 `IMKCandidates` 用自己的字級畫整格文字、字型被忽略（名稱無法比標點小）、公開 API 沒有展開成網格，私有的 `IMKCandidate` 在實機上只畫出空框。改用 `NSGlassEffectView`（macOS 26 起公開），在一個不搶焦點的 `NSPanel` 裡畫 Liquid Glass。macOS 26 以前沒有它，`makeGlass()` 改交 `FallbackGlass`：`NSVisualEffectView`，材質與設定視窗的背景相同（`SettingsWindowStyle.backgroundMaterial`，在 `ShanjieSettingsKit`，兩個程序共用；`.behindWindow`、`.active`），圓角用可伸縮的遮罩圖，色調是內容後面的一層色塊；它和 `NSGlassEffectView` 都照協定 `GlassSurface`（`contentView`、`cornerRadius`、`tintColor`），面板只透過這三個屬性用玻璃。
 
 ### 8.1 視窗與資料流
 
@@ -351,7 +354,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 - 偏好：`CandidateOrientationStore`（`ShanjieKit`，記憶體版供測試），UserDefaults 鍵 `candidateVertical`（Bool，沒設過是 false＝橫排）；`Shell` 持有並快取。
 - 設定視窗「外觀」頁的分段控制「橫排／直排」，放在玻璃深淺之前；選單不加。核心 setter `shanjie_engine_set_candidate_vertical(engine, enabled, out)`（0 或 1，其他值回 2；回傳快照）在**每次建引擎**與設定改變時呼叫。
-- **候選窗的方向在開窗時固定**：setter 只影響下一次開啟的候選窗（含標點候選），開著的窗（含展開的網格）照它開啟時的方向繼續，setter 回傳的快照和呼叫前相同。預測列沒有「開窗」的時間點（每按一鍵重算），每個輸出都照引擎當下的方向，正在顯示的預測列會換成新方向；但設定只能在設定視窗改，而點設定視窗會讓輸入法程序到前景、原本的 App 失去焦點、組字被送出、面板收起（這一段是推論，沒量過），所以這條「換方向」路徑只有 API 與測試走得到。
+- **候選窗的方向在開窗時固定**：setter 只影響下一次開啟的候選窗（含標點候選），開著的窗（含展開的網格）照它開啟時的方向繼續，setter 回傳的快照和呼叫前相同。預測列沒有「開窗」的時間點（每按一鍵重算），每個輸出都照引擎當下的方向，正在顯示的預測列會換成新方向；但設定只能在設定視窗改，而設定視窗是另一個程序的面板，它成為 key window 時鍵盤焦點離開原本的 App、那個輸入 session 結束、組字被送出、面板收起（這一段是推論，沒量過），所以這條「換方向」路徑只有 API 與測試走得到。
 - 輸出帶方向標記：`ShanjieOutput` 尾端的 `candidate_vertical`：0 橫排（或沒有候選）、1 直排候選窗、2 直排預測列（進入或未進入）。`CoreOutput.vertical` 與 `CandidatePanel.show` 都帶這個 0／1／2 的值；殼的 Page 鍵只看值是 1。
 
 #### 8.6.2 核心的按鍵規則
@@ -411,7 +414,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 - 滑桿值 0…1 → 疊在玻璃上的色調：深色外觀疊黑、淺色外觀疊白，不透明度 = 值 × `GLASS_TINT_MAX`（0.5）；值 0（含 NaN、負數夾成 0）不設色調（`nil`），這時外觀和預設逐位元相同。材質不變，只調玻璃的色調。0.5 是看實機挑的口味值，沒有對蘋果截圖量過。
 - `GlassTint.tint(value:dark:)` 回 `Tint?`；`GlassTint.Applier` 記住上一次的色調，只在變了的時候交出 `.set(Tint)` 或 `.clear`（從大於 0 改回 0 要清除，把 `GlassSurface.tintColor` 設成 nil），沒變就不賦值（避免玻璃閃爍），所以從沒上過色的面板在 0 時完全不動。候選窗、英文段提示窗、設定視窗的範例列都用同一個 `GlassTint.isDark`。
-- 儲存：`GlassTintStore`，UserDefaults 鍵 `glassTint`（Double，沒設過是 0）；`Shell` 在 init 快取，`setGlassTint` 存、通知面板立即更新正在顯示的窗（`panel.setGlassTint`）、發 `didChangeSettings`。改值後下一次出現的候選窗用新的值；拖滑桿時候選窗通常看不到（點設定視窗會讓原 App 失去焦點，推論）。
+- 儲存：`GlassTintStore`，UserDefaults 鍵 `glassTint`（Double，沒設過或不是有限值都當 0）；`Shell` 在 init 快取，`setGlassTint` 存、通知面板立即更新正在顯示的窗（`panel.setGlassTint`）、發 `didChangeSettings`。改值後下一次出現的候選窗用新的值；拖滑桿時候選窗通常看不到（設定視窗是 key window 時原 App 沒有輸入 session，推論）。
 - 預覽：設定視窗滑桿下方有一列範例候選列（「1 善　2 解　3 輸入法」，第一個被選取），是 `SampleCandidateBar`（一個 `NSView`，唯一的子 view 是 `makeGlass()` 的玻璃：macOS 26 以前玻璃不能當父類別），用和真的候選窗相同的 `CandidateCells`、`Metrics` 的列高與間距與圓角、`GlassTint.Applier`；差別是沒有展開記號。外觀跟著它自己的 effective appearance；玻璃深淺本身的視覺要實機看。
 
 驗證：`SettingsTests`（`testGlassTintDefaultsToZeroAndIsHandedToEveryShow`、`testTintConversion`、`testIsDarkFollowsTheAppearance`、`testSliderReachesAVisiblePanelAtOnce`、`testApplierSetsClearsAndSkipsUnchanged`、`testGlassTintIsCachedFromTheStoreAtStart`）。
@@ -420,20 +423,22 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ### 9.1 視窗
 
-在輸入法自己的程序裡開一個 `NSWindow`（`SettingsWindowController`），內容是 SwiftUI。標題「善解設定」。從輸入選單的「善解設定…」開（`MenuEntry.Action.openSettings`）；SwiftUI 的 `Settings` scene 從 macOS 14 起無法從輸入選單打開，第三方輸入法也沒有公開的方法把設定放進「系統設定」，所以走自己的視窗。
+設定視窗在另一個程序：`Contents/Helpers/善解設定.app`（`ShanjieSettings` target，bundle ID `<ID>.settings`，`LSUIElement`，activation policy `.accessory`，不在 Dock 多一個圖示），內容是 SwiftUI；輸入法本體不載入 SwiftUI（`check-app.sh` 以 `otool -L` 斷言）。標題「善解設定」。從輸入選單的「善解設定…」開（`MenuEntry.Action.openSettings`）；SwiftUI 的 `Settings` scene 從 macOS 14 起無法從輸入選單打開，第三方輸入法也沒有公開的方法把設定放進「系統設定」，所以走自己的視窗。設定程式不擁有任何設定：它不讀也不寫偏好與容器裡的檔，每個值從輸入法送來的快照來，每個控制項變成一個指令送回輸入法（§9.4）。
 
-- 同時只開一個（`isReleasedWhenClosed = false`，再點選單就把已開的帶到前面）；`SettingsModel` 在第一次開窗時透過 `ShanjieKit` 內的 `SettingsWindowLifecycle` 建立。關窗後**絕不**在 `windowWillClose(_:)` 內同步釋放視窗、`contentView` 或 `model`（避免 AppKit 拆窗／sheet 競態，`SEC-3B-02`）；改於 `windowWillClose(_:)` 尾端經 `DispatchQueue.main.async` 非同步排程、並由 `Shell.onTrimMemory` 呼叫 `SettingsWindowController.releaseIfClosed()`，經 `SettingsWindowLifecycle.releaseIfClosed(isVisible:importPanelOpen:releaseWindow:)` 確認 `!isVisible && !importPanelOpen && model?.shuangpinImportBusy != true` 後才清空 `window.delegate`／`contentView`、`window = nil` 與 `model = nil`（保留 `navigation` 的上次分頁與 `appLabels`，再次開啟時重建 `SettingsModel` 與視窗）。
-- 樣式 `[.titled, .closable, .fullSizeContentView]`，`titlebarAppearsTransparent`，`isOpaque = false`、背景透明；層級 `.floating`。
+- **啟動**：輸入法的 `SettingsLauncher` 以 `posix_spawn` 啟動設定程式（`POSIX_SPAWN_CLOEXEC_DEFAULT`，只交出 fd 0 與 fd 1 兩條 pipe，fd 2 接 `/dev/null`，環境變數是空的；設 CLOEXEC、file actions 或 spawn 屬性的任何一步失敗就不啟動）；正式版在 spawn 前用 `SecStaticCodeCheckValidity` 核對它的 Developer ID 簽章（要求字串在 `SettingsLauncher.requirementText`，`docs/spec/install-and-update.md` §2.2）。設定程式以 `com.apple.security.inherit` 繼承輸入法的沙盒。
+- 同時只有一個設定程式：再點選單就送 `show` 把已開的帶到前面；上一個還沒結束（或正顯示握手失敗的那一行）時不再開第二個。
+- **視窗**：non-activating 的 `NSPanel`（`SettingsPanel`），樣式 `[.titled, .closable, .fullSizeContentView, .nonactivatingPanel]`，`titlebarAppearsTransparent`，`isOpaque = false`、背景透明；層級 `.floating`、`isFloatingPanel`；`canBecomeKey`、`canBecomeMain` 回 true，`becomesKeyOnlyIfNeeded = false`，`hidesOnDeactivate = false`；`collectionBehavior` 為 `[.moveToActiveSpace, .fullScreenAuxiliary]`（前景 App 全螢幕時出現在那個空間）；`isRestorable = false`，並註冊 `NSQuitAlwaysKeepsWindows = false`，AppKit 不替它寫任何東西。
 - **背景**：`NSVisualEffectView`（材質 `.popover`、`.behindWindow`、`state .active`）放在內容**後面**，填滿整個視窗並延伸到標題列底下；SwiftUI 的內容從標題列下面開始（上緣約束取 `NSWindow.frameRect(forContentRect:styleMask:)` 算出的標題列高，一般 32 pt；`host.safeAreaRegions = []`），`Form` 與左欄的 `List` 都 `.scrollContentBackground(.hidden)` 讓玻璃透出，兩欄質感相同。玻璃不包住內容，否則內容會套 vibrancy、文字變淡。材質 `.popover` 是看系統清單挑的，沒有量測；不用 Liquid Glass 是因為在設定視窗太透。
-- **帶到前面**：開窗時記下前景 App（不是自己才記），`NSApp.activate()`、`makeKeyAndOrderFront`，再 `orderFrontRegardless()`（`activate()` 從 macOS 14 起只是請求，實測被拒絕時視窗會留在前景 App 後面）；視窗因此一定在最前面，但不一定是 key window，點一下才是。不改成 `.regular`（會在 Dock 多一個圖示）。關窗時，只在輸入法仍是 active app 的情況下把焦點還給記下的 App（否則使用者已經去別處，不搶焦點）。`close()` 先丟掉記下的 App，讓更新程式要往前時不會先喚醒別的 App。
-- 視窗裡只有一個文字欄位：「選字」頁可省略韻母開關下方的試打框（`docs/spec/prediction.md` §6），輸入法照常替它組字，用來在設定頁直接試打；其餘都是選擇器、開關、滑桿與按鈕。輸入法沒有裝主選單（也就沒有 Edit 選單）。
-- **鍵盤**：視窗是 key window 時按 ⌘W 關窗，等同按關閉鈕（只認只有 Command 的 ⌘W，⌘⇧W、⌘⌥W、⌃⌘W 不算；照字元比對，和選單的 key equivalent 一樣）。沒有主選單可放「關閉」，所以由視窗的 `performKeyEquivalent(with:)` 接（`SettingsNSWindow`，判斷在 `isCloseWindowShortcut`）；不是 key window 時不接（AppKit 也會把 key equivalent 給 main window，別的視窗是 key window 時 ⌘W 不關設定視窗）。⌘Q 不綁任何動作：設定視窗在輸入法自己的程序裡，結束程序就等於關掉正在用的輸入法。驗證：`SettingsTests.testOnlyCommandWClosesTheSettingsWindow`（判斷函式）；實際按鍵路徑在 VM 實按。
+- **帶到前面**：`makeKeyAndOrderFront`、`orderFrontRegardless()`、`makeKey()`，不呼叫 `NSApp.activate()`。non-activating 面板不經使用者點擊就是 key window：點「善解設定…」之後直接可以打字，前景 App 與選單列不變，設定程式沒有自己的選單列。（舊做法是輸入法程序裡的一般 `NSWindow`：點輸入選單時前景 App 不變、輸入法本身不是 active，沒有 activation 可以讓出，視窗在最上層但要再點一下才是 key；VM 實測。）關窗後按鍵回到原本的 App，不必還焦點。
+- **結束**：設定程式只在三種情況結束：視窗關閉（`windowWillClose`；`applicationShouldTerminateAfterLastWindowClosed` 回 false，免得視窗出現前就結束）、fd 0 讀到 EOF 或讀取錯誤（輸入法已離開）、寫 fd 1 得到 `EPIPE`。
+- 視窗裡只有一個文字欄位：「選字」頁可省略韻母開關下方的試打框（`docs/spec/prediction.md` §6），輸入法照常替它組字，用來在設定頁直接試打；其餘都是選擇器、開關、滑桿與按鈕。試打框屬於 bundle ID `<ID>.settings` 的 App：學習照一般 App 的規則（不在 `Shell.learningDenylist`，非安全輸入時照常學，`docs/spec/learning.md` §3.1）；聊天／書面在「依 App 自動」下照沒設定過的 App 處理，也能從選單把這個 App 設成聊天或書面（會列進「個別設定的 App」）；診斷紀錄記這個 bundle ID。以前它是輸入法自己的 bundle ID，規則相同、只是 ID 不同。
+- **鍵盤**：設定程式沒有主選單，key equivalent 由面板的 `performKeyEquivalent(with:)` 接：⌘W（`isCloseWindowShortcut`：只認只有 Command 的 ⌘W，⌘⇧W、⌘⌥W、⌃⌘W 不算；照字元比對）與 ⌘Q 都關窗，等同按關閉鈕，結束的是設定程式，不是輸入法（照一般 App 的慣例，⌘Q 結束眼前這個程式）。文字框要用的編輯鍵 ⌘A、⌘C、⌘V、⌘X、⌘Z、⇧⌘Z 以 `NSApp.sendAction` 送給第一回應者（全選、複製、貼上、剪下、還原、重做）。驗證：`SettingsTests.testOnlyCommandWClosesTheSettingsWindow`（判斷函式）；每個鍵在 VM 實按。
 - 安全輸入期間輸入選單反灰（系統行為），開不了設定視窗。
 
 ### 9.2 版面與尺寸
 
 - **左側清單**：左欄是固定寬度 `sidebarWidth` = 160 pt 的 `List(selection:)`（`.sidebar` 樣式），每項是系統的 `Label`（文字加 SF Symbol）；右邊是選到那一頁的 `.grouped` `Form`，寬度 `formWidth` = 420 pt；視窗寬 580 pt。不用 `NavigationSplitView`：它的左欄可以收合，而這個視窗沒有工具列或「顯示方式」選單能把它叫回來。選取不會變成空的（點左欄空白處或 ⌘點不取消選取），換頁時右邊從最上面開始（`.id(page)`）。
-- **左欄頁尾**：左欄 `List` 的 `.safeAreaInset(edge: .bottom, spacing: 0)` 掛一塊固定的頁尾（不是 `List` 外的 `VStack`：放在外面會讀成不同的材質；頁尾不加自己的背景，頁數變多或視窗被夾矮時清單在頁尾上方捲動、頁尾不動）。版面照 Syrtis 設定視窗的 `sidebarFooter`（`SidebarFooter`，數值是具名常數）。第一行：App 圖示 26×26 pt、名稱（`.caption` 加 `.medium`；`Bundle.main.localizedInfoDictionary["CFBundleDisplayName"]`，讀不到退回 `infoDictionary` 的同一個鍵，再退回「善解」，不用 `CFBundleName`）與版本（`.caption2` 等寬數字、次要色；`Updates.versionText`，與關於頁共用 `model.updates?.versionText`）。第二行：三個只有圖示的連結（`SidebarLinks.all`，在 `ShanjieKit`）：網站 `globe` `https://bopomola.dev`、GitHub `chevron.left.forwardslash.chevron.right` `https://github.com/Nanako0129/BopoMola`、贊助 `heart` `https://www.patreon.com/cw/Nanako0129/membership`。每個是 SwiftUI `Link`（`.buttonStyle(.plain)`），平常次要色，滑過變主色並出現圓角 5、`primary.opacity(0.09)` 的底（`onHover`；`Link` 沒有滑過回饋），游標用 `.pointerStyle(.link)`；`.help` 與 `accessibilityLabel` 是中文名稱。關於頁的網站連結（`SettingsWindow.swift`）亦已指向 `https://bopomola.dev/`。驗證：`SidebarLinksTests`（網址與符號）；外觀與點擊開瀏覽器在 VM 看。
+- **左欄頁尾**：左欄 `List` 的 `.safeAreaInset(edge: .bottom, spacing: 0)` 掛一塊固定的頁尾（不是 `List` 外的 `VStack`：放在外面會讀成不同的材質；頁尾不加自己的背景，頁數變多或視窗被夾矮時清單在頁尾上方捲動、頁尾不動）。版面照 Syrtis 設定視窗的 `sidebarFooter`（`SidebarFooter`，數值是具名常數）。第一行：App 圖示 26×26 pt、名稱（`.caption` 加 `.medium`；輸入法讀自己的 `Bundle.main.localizedInfoDictionary["CFBundleDisplayName"]`，讀不到退回 `infoDictionary` 的同一個鍵，再退回「善解」，不用 `CFBundleName`，放進快照的 `displayName`；設定程式的 `Bundle.main` 是它自己，所以不在那邊讀）；圖示由設定程式唯讀讀宿主 bundle（往上三層）的 `Contents/Resources/AppIcon.icns`與版本（`.caption2` 等寬數字、次要色；`Updates.versionText`，與關於頁共用 `model.updates?.versionText`）。第二行：三個只有圖示的連結（`SidebarLinks.all`，在 `ShanjieSettingsKit`）：網站 `globe` `https://bopomola.dev`、GitHub `chevron.left.forwardslash.chevron.right` `https://github.com/Nanako0129/BopoMola`、贊助 `heart` `https://www.patreon.com/cw/Nanako0129/membership`。每個是 SwiftUI `Link`（`.buttonStyle(.plain)`），平常次要色，滑過變主色並出現圓角 5、`primary.opacity(0.09)` 的底（`onHover`；`Link` 沒有滑過回饋），游標用 `.pointerStyle(.link)`；`.help` 與 `accessibilityLabel` 是中文名稱。關於頁的網站連結（`ShanjieSettings/SettingsViews.swift`）亦已指向 `https://bopomola.dev/`。驗證：`SidebarLinksTests`（網址與符號）；外觀與點擊開瀏覽器在 VM 看。
 - 六頁依序：一般（`gearshape`）、選字（`character.cursor.ibeam`）、外觀（`paintpalette`）、選字記憶（`brain`）、診斷（`stethoscope`）、關於（`info.circle`）。預設選「一般」；同一次執行裡再開，停在上次的頁（不存到 UserDefaults）。`show(page:)` 可指定頁（英文預設值說明窗的「到設定看」開「選字」頁）。
 - **固定大小**：視窗的 frame 高度（內容加標題列）＝ min(`SettingsLayout.preferredHeight`, 螢幕 `visibleFrame` 的高度)，`preferredHeight` 是具名常數 620 pt，不隨內容長高，切換頁時大小不變；內容比視窗高的頁在視窗裡捲動（`Form` 不加 fixedSize；hosting view 不限制內容尺寸，`sizingOptions = []`）。620 是起點，不是對照某個參考量出來的；一台內建螢幕可見高度 1074.5 pt、外接 1409 pt 都留有上下空間。可見高度不到 620 的螢幕上視窗縮成可見高度，不超出上下緣。計算是 `SettingsLayout.frameHeight(visibleHeight:)`（純函式，`ShanjieKit`）。不再量內容高度（沒有隱藏的 `NSHostingView` 量測，也不因「個別設定的 App」清單列數改變而重算）。
 - **位置**：`show()` 設好大小之後置中在滑鼠所在螢幕的 `visibleFrame`（輸入法程序沒有 key window，`NSScreen.main` 不可用；使用者剛在滑鼠所在的螢幕點選單）。螢幕參數改變（解析度、Dock、文字大小、拔掉螢幕）時重算高度，並以 `settingsFrame(_:clampedInto:)` 把 frame 夾回視窗所在螢幕的 `visibleFrame`（超出下緣往上移、超出上緣往下移；高度已被夾住，所以兩者不會同時發生）。
@@ -446,7 +451,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 「簡體中文輸出」在「選字」頁的「中英文之間自動加空格」下方，與選單和 ⌃⌘G 同步（§7）。
 
-「速度優先」在「一般」頁最後一行（自己一個區塊），一級畫面只有那一個開關；右邊的 ⓘ 按鈕開系統 popover，說明它做什麼（開啟後主詞庫與會意模型在輸入法執行期間留在記憶體裡、關閉時用到才讀取、切換後輸入法會重新載入）；兩種模式量到的記憶體與延遲等量測完成再依機型補進 popover。標題與說明和 Windows 相同（Linux 沒有這個開關，一律記憶體優先）。
+「速度優先」在「一般」頁最後一行（自己一個區塊），一級畫面只有那一個開關；右邊的 ⓘ 按鈕開系統 popover，說明它做什麼（開啟後詞庫與模型檔在輸入法執行期間留在記憶體裡、關閉時用到才讀取、切換後輸入法會重新載入）；兩種模式量到的記憶體與延遲等量測完成再依機型補進 popover。標題與說明和 Windows 相同（Linux 沒有這個開關，一律記憶體優先）。
 
 | 頁 | 區塊與項目 |
 |---|---|
@@ -460,19 +465,35 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 - 開關類項目的文字、灰字說明與預設值各屬於所講功能的規格（`docs/spec/english-mixed.md`、`docs/spec/prediction.md`、`docs/spec/semantic-rerank.md`、`docs/spec/lexicon-and-packs.md`、`docs/spec/keys-and-composition.md`）；這裡只定它們放在哪一頁。
 - **「個別設定的 App」清單**：每列是 App 圖示（16 pt）、名稱、右邊「聊天」或「書面」、一個移除按鈕（圖示按鈕，VoiceOver 讀「移除」）。名稱與圖示用 `NSWorkspace.urlForApplication(withBundleIdentifier:)` 找，找不到（App 已刪除）時名稱顯示 bundle ID、用一般 App 圖示；畫面依名稱排序（`localizedStandardCompare`，同名再依 bundle ID），`SettingsModel` 依 bundle ID 排序（供測試固定順序，也不碰 `NSWorkspace`）。清單是空的時顯示灰字「在 App 裡打開善解選單，勾選「這個 App 用聊天設定」，就會列在這裡。」切換方式不是「依 App 自動」時清單照常顯示、聊天／書面文字轉淡（設定保留，切回自動時生效），**移除按鈕仍可按**。名稱與圖示依 bundle ID 快取（`AppLabels`），只在清單內容改變時查一次，不在每次重繪時查（拖玻璃滑桿也會重繪）。
 - **雙拼方案**（「一般 → 鍵盤」，只在排列是雙拼時顯示，其他排列隱藏；選單不放）：原生 `Picker("雙拼方案")` 列「微軟雙拼」（預設，`SHANJIE_SHUANGPIN_MICROSOFT`）、「國標雙拼」（`SHANJIE_SHUANGPIN_GB`），存了可載入的自訂方案檔時再多一個「自訂」，下面一行灰字「自訂方案：<檔名>」（清理過的檔名，只取最後一段，`docs/spec/privacy.md` §6.1）；「匯入自訂方案…」與「恢復預設」兩個按鈕；一行灰字說明；失敗時一行固定的錯誤句子。偏好鍵 `shuangpinScheme`（字串 `microsoft`／`gb`／`custom`，沒有或其他值當 `microsoft`）與 `shuangpinCustomName`（字串）；兩個都以 `object(forKey:) as? String` 讀，設 `nil` 時 `removeObject`。改了立刻生效：現行引擎是雙拼時呼叫 `shanjie_engine_set_shuangpin_scheme`／`set_shuangpin_custom`，核心清空組字並讓排隊中的工作過期；殼丟掉排隊的重排與預測工作、把清空後的快照交給組字擁有者（沒有擁有者就收起候選窗），正在跑的工作回來時核心回 5（不套用）；回 2（拒收、狀態不變）不重置組字，回 4 照一般失敗處理。別的排列不送，等切回雙拼建引擎時由 `setUp` 送：內建方案在 `setUp` 不讀磁碟（微軟雙拼是新引擎的預設，不送），只有自訂方案讀檔；讀不到或核心拒收就 fail closed 改用微軟雙拼（明確送出，只改記憶體裡的選擇）並由呼叫者發 `didChangeSettings`。「自訂」列不列看檔案本身（同步建引擎時讀一次），不看偏好設定。
-  - **匯入**：`NSOpenPanel` 以 `beginSheetModal(for:)` 掛在設定視窗上（不阻塞其他 App、跟著設定視窗的 `.floating` 層級、期間設定視窗的控制項鎖住）；只能選一個檔、不能選資料夾、不能建資料夾、套件不展開，不限副檔名（格式由核心判斷）。同一時間只有一個匯入：面板開著或讀檔中再按無效。選到的檔在序列背景佇列上讀（`startAccessingSecurityScopedResource` 包住，限制見 `docs/spec/privacy.md` §6.1）並交 `shanjie_shuangpin_validate`；回主執行緒後若沒被取消，依序：原子寫入方案檔 → 送給現行的雙拼引擎 → 存 `shuangpinCustomName` 與 `shuangpinScheme = custom`。關掉設定視窗時結束面板、丟掉還在讀的結果。失敗時存著的方案不動。
+  - **匯入**：設定程式只送 `importShuangpin` 指令，`NSOpenPanel` 由輸入法開（選檔的授權 `files.user-selected.read-only` 在輸入法身上，設定程式不碰檔案）：獨立的面板，以非模態的 `begin(completionHandler:)` 開（輸入法的主執行緒不跑模態迴圈，所以不阻塞其他 App 也不擋打字），層級 `.floating` + 1，在設定視窗之上；面板開著與讀檔中，快照的 `importBusy` 為真，設定程式據此鎖住設定視窗的控制項；只能選一個檔、不能選資料夾、不能建資料夾、套件不展開，不限副檔名（格式由核心判斷）。同一時間只有一個匯入：面板開著或讀檔中再按無效。選到的檔在序列背景佇列上讀（`startAccessingSecurityScopedResource` 包住，限制見 `docs/spec/privacy.md` §6.1）並交 `shanjie_shuangpin_validate`；回主執行緒後若沒被取消，依序：原子寫入方案檔 → 送給現行的雙拼引擎 → 存 `shuangpinCustomName` 與 `shuangpinScheme = custom`。設定程式結束或連線關閉時，輸入法結束自己開的面板、丟掉還在讀的結果。失敗時存著的方案不動。
   - **切回與恢復**：選微軟或國標時方案檔與檔名都保留，再選「自訂」不必重匯；「恢復預設」刪掉方案檔（與暫存檔）、清掉兩個偏好鍵、改回微軟雙拼。
 - 狀態列只有「學習已暫停（安全輸入）」與「選字記憶無法存檔」；「學習已暫停（此 App）」取自某一個輸入 session 的 client，設定視窗不屬於任何 session，所以只留在選單。
 
-**view model 與同步**：`SettingsModel`（`ShanjieKit/Settings.swift`，`ObservableObject`）是 view model：每個控制項都經過和選單相同的 `Shell` setter；SwiftUI 畫面只綁定它。`Shell` 在任何設定改變時發程序內通知 `didChangeSettings`，model 收到就重讀 `Shell` 已快取的設定值（`refreshSettings`，每次通知都跑，拖滑桿也是，所以不讀外部狀態）。外部狀態（安全輸入、備份旗標、核心的寫入狀態）沒有通知，只在開窗與視窗成為 key window 時讀（`refreshExternal`）；視窗自己改備份旗標或清除之後也立刻重讀。
+**view model 與同步**：`SettingsModel`（`ShanjieSettingsKit/SettingsModel.swift`，`ObservableObject`）是 view model，SwiftUI 畫面只綁定它；它依賴協定 `SettingsBackend`，自己不碰 `Shell`。它顯示的值全部來自最後一份快照，每個 setter 送一個指令。兩個實作：設定程式的 `RemoteBackend` 走 §9.4 的 pipe；`LocalSettingsBackend`（`ShanjieKit/Settings.swift`）在同一個程序裡直接呼叫 `SettingsHost`，只給 `ShanjieKitTests` 經由真正的 C 核心測。輸入法端的 `SettingsHost` 把每個指令交給和選單相同的 `Shell` setter；`Shell` 在任何設定改變時發程序內通知 `didChangeSettings`，`SettingsHost` 收到就送一份新快照（每次通知都送，拖滑桿也是，所以快照不讀外部狀態）。外部狀態（安全輸入、備份旗標、核心的寫入狀態、更新的通知權限）沒有通知，只在設定程式送 `refreshExternal`（視窗成為 key window 時）與連線剛建立時讀，結果放在 `status`；視窗改備份旗標、診斷紀錄開關或清除之後也立刻重送 `status`。
 
-驗證（`SettingsTests`）：每個控制項改的是和選單同一個 store 與 setter（`testPredictionFromTheWindowReachesStoreAndMenu`、`testAbbreviationFromTheWindowReachesStoreAndMenuAndFollowsPrediction`、`testEnglishFromTheWindowReachesStoreAndMenu`、`testEnglishIsGreyedInTheEtenLayout`、英文三個選項的案例、`testRerankFromTheWindowReachesMenuAndFollowsDemote`、`testDemoteFromTheWindowReachesStoreAndMenu`、`testLayoutPickerCallsSelectLayout`、詞包案例、`testBackupSwitchAndClear`）、`testStatusRows`、`testExternalStateIsReadOnRequest`；選單改了 model 跟著變。畫面本身（在 App target，沒有測試）只能實機看。
+驗證（`SettingsTests`）：每個控制項改的是和選單同一個 store 與 setter（`testPredictionFromTheWindowReachesStoreAndMenu`、`testAbbreviationFromTheWindowReachesStoreAndMenuAndFollowsPrediction`、`testEnglishFromTheWindowReachesStoreAndMenu`、`testEnglishIsGreyedInTheEtenLayout`、英文三個選項的案例、`testRerankFromTheWindowReachesMenuAndFollowsDemote`、`testDemoteFromTheWindowReachesStoreAndMenu`、`testLayoutPickerCallsSelectLayout`、詞包案例、`testBackupSwitchAndClear`）、`testStatusRows`、`testExternalStateIsReadOnRequest`；選單改了 model 跟著變。畫面本身（在設定程式的 target，沒有測試）只能實機看。
+
+### 9.4 輸入法與設定程式之間的協定
+
+- **傳輸**：兩條匿名 pipe，設定程式的 fd 0 是輸入法送來的事件、fd 1 是它送出的指令。每行一個 JSON 物件（UTF-8，以 `\n` 結尾）。行長上限：設定程式→輸入法 4 KiB（指令只有幾十位元組），輸入法→設定程式 128 KiB（診斷預覽最多 1000 行）；超過就當協定錯誤（`LineSplitter`）。
+- **握手**：兩邊一開始各送一次 `hello`，帶協定版本 `SettingsWire.protocolVersion` 與組建 ID。組建 ID 是 `scripts/build-app.sh` 每次組建產生的一個 UUID，同時寫進輸入法與設定程式的 Info.plist（鍵 `ShanjieBuildID`）；輸入法讀自己啟動時那份 bundle 的值，設定程式讀磁碟上的自己，所以更新後還在跑的舊輸入法開到新版的設定程式會被擋下（沒有這個鍵的組建，例如 `swift run` 與測試，兩邊都是 `dev`）。握手前只收 `hello`；輸入法在雙方核對成功之前不送任何快照或事件。對不上時設定程式停止讀取、顯示一行「請重新開啟輸入法」，按下後結束；輸入法關閉 pipe、不送 SIGTERM（讓那一行留得住），不採用它的任何指令，程序結束後回收。輸入法開始讀取後 10 秒內（`SettingsPipe.handshakeLimit`）沒收到 `hello`，就放棄這個設定程式（關閉兩條 pipe、送 SIGTERM，照下面的生命週期收尾）。**握手不是認證**：唯一的認證是持有這兩個 fd（只有輸入法 spawn 出來的那個子程序拿得到）；組建 ID 只防版本錯配，不可拿來當安全機制。
+- **不阻塞**（`SettingsPipe`）：輸入法的寫端是 `O_NONBLOCK`；快照只留最新一份，其他事件照順序排隊（最多 64 個，再多就當對方卡住）；遇到 `EAGAIN` 就把沒寫完的那一段留著、等 write-ready 的 dispatch source。主佇列上的計時器在 `PIPE_STALL_LIMIT`（暫定 2 秒）內沒有任何位元組寫出去時放棄連線，由計時器而不是下一個訊息決定（只來快照、或什麼都沒來時照樣會放棄）。放棄＝關閉兩條 pipe，對還沒回收的子程序送 SIGTERM。讀端也有上限：每次可讀事件只 `read` 一次、最多 `SettingsPipe.readChunk`（16 KiB），處理完就回到主佇列，還有資料時 dispatch source 會再觸發；讀到 EOF 前已解出的指令照樣套用。輸入法的主執行緒從不在 pipe 上等待。fd 在 dispatch source 的取消處理裡才關閉：寫端等它上面每一個 write source 都跑完取消處理才關（`WriteEndCloser`）。寫端的 `F_SETNOSIGPIPE`、兩端的 `O_NONBLOCK` 與 `FD_CLOEXEC` 任一設定失敗，連線一開始就關閉。
+- **SIGPIPE**：兩邊的寫端都 `fcntl(fd, F_SETNOSIGPIPE, 1)`，不設全程序的 `SIG_IGN`。`EPIPE` 一律當成對方已離開：輸入法關閉並回收，設定程式自行結束。設定程式那邊的寫入是阻塞的（輸入法一定在讀）。
+- **失敗一律關閉**：握手後收到過長的行、格式錯的 JSON、不認得的訊息種類、不認得或缺少的 key、型別錯或超出範圍的值、第二個 `hello`，輸入法就關閉連線並回收，不走「半信任繼續」；設定程式收到格式錯的事件就結束。
+- **輸入法→設定程式**：`hello`；`snapshot`（`SettingsModel` 讀的全部設定值，加上 `importBusy`、`models.tsv` 的模型列表、位置列舉（使用者安裝／系統安裝，不送路徑）與顯示名稱）；`status`（備份排除、安全輸入、學習不可用、診斷紀錄開關與是否為空）；`updates`（關於頁的更新狀態）；`show(page)`；`close`；`diagPreview(id, text)`（只回應明確的請求）。圖示不經 pipe：設定程式唯讀讀宿主 bundle（往上三層）的 `AppIcon.icns`。
+- **設定程式→輸入法**：`hello`；`set(key, value)`，key 是封閉列舉（各 `Bool` 開關、鍵盤排列、強度、Shift 側、標點排列、雙拼方案、空白鍵、聊天／書面、模糊音位元 0..<6、半形符號位元 0..<27、玻璃深淺 0…1 的有限值）；動作 `clearLearning`（只開輸入法現有的確認框）、`setBackupExcluded`、`removeAppProfile(bundle)`（只接受現有的 key、長度有上限）、`setDiagLog`、`diagPreview`、`copyDiag(id)`、`closeDiagPreview`、`checkNow`、`setAutoCheck`、`setNotify`、`install`（只在有可用更新時接受）、`openNotificationSettings`、`importShuangpin`、`cancelShuangpinImport`、`resetShuangpinScheme`、`resetHalfPunctMask`、`refreshExternal`。每個都不帶網址、路徑或自由文字；外部連結（網站、GitHub、贊助）由設定程式自己以 `NSWorkspace` 開編譯期常數。
+- **驗證**：每行在輸入法端先解碼成封閉的 Swift 型別（`SettingsCommand.decode`），轉不了就關閉連線；線上值永遠不會走到 `precondition`。雙拼方案選「自訂」而沒有可載入的方案檔時，`Shell.applyShuangpinScheme` 自己退回微軟雙拼（快照的 `hasCustomShuangpin` 可能比檔案舊）。同一次讀取裡同一個設定只留最新的值（`SettingsPipe.coalesced`，拖滑桿一次送幾十個）；鍵盤排列會在主執行緒同步重建引擎約一秒，所以最多 2 秒套用一次、最新的勝出（間隔跨連線計算；排著等的選擇在視窗關掉後仍照時套用，新一次的立即套用會讓舊的計時作廢；排進去之後若從輸入選單換過排列，選單的較新，排著的那個作廢）；`refreshExternal` 與 `checkNow` 間隔不到 1 秒的丟掉；會在主執行緒做同步工作的指令（雙拼方案、匯入、恢復預設、診斷預覽、安裝更新、開通知設定、清除選字記憶）同一種間隔不到 0.5 秒的丟掉（`SettingsLauncher.heavyInterval`）。連線一關閉，同一次讀取裡剩下的指令不再套用。診斷預覽的 id 是隨機數（1…2⁵³），下一個連線猜不到上一個的 id；預覽超過 128 KiB 的行長上限時，從最舊的紀錄丟起（第一行標頭保留），預覽與複製的是同一份文字。
+- **生命週期**：`close`（`Updates.closeSettings`，開「善解更新」與通知設定之前）送出後以主佇列計時器等，不阻塞：設定程式結束並回收後，或 1 秒到了還沒結束（此時送 SIGTERM），才接著開「善解更新」或通知設定（`SettingsLauncher.close(then:)`）。連線關閉後還沒結束的設定程式在 2 秒後收到 SIGKILL，送出後立刻再走一次回收；握手對不上而留著「請重新開啟輸入法」的那一個給 60 秒（暫定值，`SettingsLauncher.closeGrace`、`killGrace`、`mismatchGrace`）。握手完成前就要關時（視窗還沒出現，`close` 送不出去），直接關閉連線、送 SIGTERM，不讓晚到的 `hello` 再把視窗開出來。回收用程序的 dispatch source 加 `waitpid(WNOHANG)`，還不能回收時每 50 ms 再試，最多 40 次，不在主執行緒阻塞。回收後先把設定程式結束前寫進 pipe、還沒讀的指令讀完並套用（最多 8 次讀取，不再回送任何事件），再關閉連線：程序的結束事件可能比讀取事件先到，關窗前最後一個改動不會遺失。連線關閉時輸入法丟掉診斷預覽與上一次的匯入錯誤、取消匯入並關掉自己開的匯入面板；開匯入面板時送出的快照若發現設定程式已離開，就不開面板，面板關掉時連線已關閉也不讀檔；節流與停滯的計時都用單調時鐘（`systemUptime`），調系統時間不影響；匯入面板開時把輸入法叫到前面，面板關掉後把原本在前面的 App 叫回來。
+- **spawn**：兩條 pipe 一建立就設 close-on-exec；子程序的訊號遮罩清空，SIGTERM、SIGPIPE、SIGHUP、SIGINT 回到預設處理（`POSIX_SPAWN_SETSIGMASK`、`POSIX_SPAWN_SETSIGDEF`）。正式版 spawn 前的簽章核對用 `kSecCSStrictValidate`、`kSecCSCheckAllArchitectures`、`kSecCSCheckNestedCode`。
+- 兩個程序都照 §6.1 的日誌規則。設定程式不記任何東西；輸入法這一層只記兩行固定文字：設定程式異常結束（不是結束碼 0，也不是輸入法送的 SIGTERM／SIGKILL），以及設定程式送來解不開的內容而關閉連線。
+
+驗證：`SettingsProtocolTests`（每個指令與事件的編解碼往返；每個 key 的超範圍、型別錯、NaN、未知值、過長的行、未知 key、多出的 key 都拋錯不 trap）、`SettingsPipeTests`（設定程式結束前寫進的指令在回收時讀完並套用、讀端完全不讀時在上限後放棄、持續讀一點就不放棄、放棄時兩端都關閉且測試自己啟動的子程序收到 SIGTERM、大量指令分多次讀取且一則不少、診斷預覽不超過行長上限且保留標頭與最新紀錄、握手前只收相符的 `hello`、握手前除了 `hello` 不送任何事件、期限內沒有 `hello` 就關閉、同一次讀取的合併）、`LogTests`（帶標記的指令、診斷預覽與格式錯的行走過真的 pipe，日誌裡沒有任何標記）。
 
 ## 10. 關於頁的模型列表
 
-設定「關於」頁的「模型」一節列出這一版內附的每個模型，每列顯示中文名與對外名稱（`LabeledContent(中文名, value: 對外名稱)`）。資料來自 bundle 的 `Resources/models.tsv`（格式、建置檢查與雙向核對見 `docs/spec/models.md`），目前七列，依序是通語、辨類、承接、連文（書面）、連文（聊天）、會意、常談。
+設定「關於」頁的「模型」一節列出這一版內附的每個模型，每列顯示中文名與對外名稱（`LabeledContent(中文名, value: 對外名稱)`）。資料來自輸入法 bundle 的 `Resources/models.tsv`（格式、建置檢查與雙向核對見 `docs/spec/models.md`），由輸入法讀、放進快照送給設定程式（§9.4），目前七列，依序是通語、辨類、承接、連文（書面）、連文（聊天）、會意、常談。
 
-- `ModelList.parse(_:)`（`ShanjieKit`）：列的順序照檔案；檔案必須以換行結尾、沒有 CR、每行剛好四個非空欄位，任何一項不符整份視為不可讀，回 `[]`，這時整個「模型」一節不顯示。它不重複 shell 檢查的 SHA-256 與重複檔名規則。`ModelList.load(from:)` 在檔案不在或讀不了（開發環境、測試）時回 `[]`。
+- `ModelList.parse(_:)`（`ShanjieSettingsKit`）：列的順序照檔案；檔案必須以換行結尾、沒有 CR、每行剛好四個非空欄位，任何一項不符整份視為不可讀，回 `[]`，這時整個「模型」一節不顯示。它不重複 shell 檢查的 SHA-256 與重複檔名規則。`ModelList.load(from:)` 在檔案不在或讀不了（開發環境、測試）時回 `[]`。
 - 位置：「善解輸入法」（版本，`0.0.0` 顯示「開發版」）之後、「更新」之前；沒有說明文字，維持關於頁的簡潔。其餘各節（更新、網站連結、授權說明）見 `docs/spec/install-and-update.md`。
 
 驗證：`ModelListTests`（`testRowsInFileOrder`、`testEmptyFileHasNoRows`、`testRowWithTheWrongFieldCountMakesTheFileUnreadable`、`testMissingFileHasNoRows`、`testShapesTheBuildRefusesAreUnreadable`、`testTheRepoListHasTheSevenModels`）。名稱與 `docs/releases/README.md` 的命名表是否一致由審查核對（建置不檢查名稱）。
@@ -558,7 +579,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 ### 13.3 設定與複製
 
 - 設定視窗的「診斷」頁（§9.2）：開關「記錄偶發問題的診斷資料」，預設開，UserDefaults 鍵 `diagLog`（沒存過算開）；灰字說明「只存在這台 Mac 的記憶體裡，不會自動送出。會記下放開 Shift 時算不算單按（按著 Shift 打字時不記）、切換中英、換 App 的時間與 App 的識別碼（例如 com.apple.TextEdit），以及每段期間 Shift 等修飾鍵是否都送到了輸入法（和系統的總次數比對，只記全部、部分或沒有，不記次數與哪個鍵），不記你打的字。紀錄留到輸入法結束，可能涵蓋好幾天；安全輸入時不記 Shift；輸入法察覺到安全輸入的那一段，這一項也不記；切換中英照記。」關掉時兩個緩衝都清空、之後不再記；打開時也清空，從空的開始。在設定視窗以外改這個鍵（`defaults write` 寫容器的偏好檔）時，殼經 KVO 收到 UserDefaults 的變更通知（`DefaultsDiagLogStore`），不看新值、一律清空兩個緩衝（`DiagLog.storeChanged()`；關了又馬上打開，兩次寫入可能都在處理通知之前落地）；通知處理之前，關著就算空的（不匯出、按鈕反灰）。預覽開著時緩衝被清空過（`DiagLog.clears` 和開預覽時不同），按「複製」不寫剪貼簿、直接關掉。收不到通知的情形，舊紀錄會留到下一次清空：系統把「關再開」合併成沒有變更、直接改偏好檔而不經 `cfprefsd`、`defaults write <bundle id>` 寫到容器以外的一般網域（輸入法讀不到）。
-- 按鈕「複製診斷紀錄…」：先用 sheet 顯示要複製的全文（唯讀、不能選取的文字：選取後按 ⌘C 會走一般的複製、繞過下面兩項保護；加「取消」「複製」），按「複製」才把**同一份文字**寫進剪貼簿。緩衝是空的時按鈕反灰（緩衝沒有變更通知，空不空在開窗、視窗成為 key window 與切換開關時讀）。
+- 按鈕「複製診斷紀錄…」：設定程式送 `diagPreview`，輸入法匯出全文、記下這份預覽的 id 與當下的 `DiagLog.clears`，以 `diagPreview(id, text)` 送回；設定程式用 sheet 顯示要複製的全文（唯讀、不能選取的文字：選取後按 ⌘C 會走一般的複製、繞過下面兩項保護；加「取消」「複製」），按「複製」才送 `copyDiag(id)`（不帶文字），由輸入法把它記著的**同一份文字**寫進剪貼簿：id 不是它最後匯出的那份、或 `DiagLog.clears` 已經變了，就不寫；不論寫不寫，那份預覽都作廢（「取消」送 `closeDiagPreview`）。診斷紀錄的文字只由輸入法寫進剪貼簿；設定程式只在使用者於試打框自己拷貝、剪下、貼上時用到剪貼簿。緩衝是空的時按鈕反灰（緩衝沒有變更通知，空不空在開窗、視窗成為 key window 與切換開關時讀）。
 - 寫剪貼簿：`prepareForNewContents(with: .currentHostOnly)`（不經通用剪貼板同步到其他裝置），再用一次 `writeObjects` 寫一個同時帶純文字與 `org.nspasteboard.TransientType`（剪貼簿管理程式的慣例：不記進歷史）的項目，讀剪貼簿的程式不會先看到沒有標記的文字。之後由剪貼簿處理；系統自己的剪貼簿歷史（macOS 26 Spotlight）是否理會這個標記沒有文件，也沒有量過。
 - 介面都是系統元件（`Toggle`、`Button`、`sheet`、`NSPasteboard`）。不用存檔面板：那要多一個沙盒權限（`docs/spec/privacy.md` §2），剪貼簿不用。
 
@@ -579,8 +600,9 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ### 14.1 開關與核心設定
 
-- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)` 與 `shanjie_engine_set_pred_model(1)`（背景的列由會意排序，`docs/spec/prediction.md` §3.3 第 8 步），關就留在核心的同步模式（也就不排序）；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
-- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為）；App 傳 `DefaultsPredictionAsyncStore`（沒有鍵算開）。
+- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)`，關就留在核心的同步模式；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
+- 診斷偏好鍵 `predictionModel`（Bool，UserDefaults，沒有這個鍵算關），同樣每次建引擎時讀：背景模式開著而且這個鍵為真時才另外送 `shanjie_engine_set_pred_model(1)`（背景的列由會意排序，`docs/spec/prediction.md` §3.3 第 8 步，`predictionModelOn` 記它回 0）；鍵不存在、為假或同步模式時不送，列維持第 7 步的順序。設定視窗不顯示這個鍵，只給量測用（`defaults write … predictionModel -bool true`）。
+- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為，`predictionModel` 也沒有）；App 傳 `DefaultsPredictionAsyncStore`（`predictionAsync` 沒有鍵算開，`predictionModel` 沒有鍵算關）。
 - 背景模式關著時，殼不取預測列的工作，輸出、畫面與之前逐位元組相同。
 
 ### 14.2 工作、佇列、套用

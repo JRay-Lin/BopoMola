@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/keys-and-composition.md §9.2: the shell side of the Shift toggle, through `Session.handle` with real `NSEvent`s.
 @MainActor

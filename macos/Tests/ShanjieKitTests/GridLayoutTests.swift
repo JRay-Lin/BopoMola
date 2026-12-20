@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 final class GridLayoutTests: XCTestCase {
     private func layout(_ cells: [CGFloat], columns: Int = 3, current: [CGFloat] = []) -> GridLayout.Result {

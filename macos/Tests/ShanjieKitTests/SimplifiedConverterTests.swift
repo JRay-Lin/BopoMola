@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 final class SimplifiedConverterTests: XCTestCase {
     func testLongestPhraseWinsAndUsesFirstCandidate() throws {

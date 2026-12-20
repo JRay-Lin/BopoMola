@@ -842,15 +842,16 @@ int32_t shanjie_engine_pred_catch_ups(ShanjieEngine *engine, uint64_t *count);
 // Parts shared between engines (docs/spec/c-abi.md §5.4): a pack switch builds a new engine without reading the model files or building the
 //   always-on lexicon again.
 //   A ShanjieShared owns only data: the loaded n-gram model (the .sjlm file, optional .sjli index, classes.sjc, kn.sjkn and the
-//   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache), the small model (its .sjtl is
+//   two trigram tables inside it are BlockFile handles read through the shared 4 KiB BlockCache in memory-first mode, kept mappings in
+//   speed-first mode), the small model (its .sjtl is
 //   a BlockFile handle read via positioned direct I/O bypassing BlockCache in memory-first mode, its kept mapping in speed-first mode: the
 //   same no-rewrite-in-place rule as load_tinylm), the colloquial table (its .sjlm file is
-//   a BlockFile handle read through BlockCache), the digit table,
+//   a BlockFile handle read through BlockCache, a kept mapping in speed-first mode), the digit table,
 //   the English follower table and the reading table when it can be reused (no enabled pack of
 //   either engine holds a one-syllable reading), the always-on lexicon (base, overlay, sandhi and names rows; no pack row; when
 //   loaded from lexicon-core.sjlx its bytes are a BlockFile handle read through BlockCache in memory-first mode, the file kept mapped in
 //   speed-first mode) and its
-//   capped entries with their part of the prediction index and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
+//   capped entries with their part of the prediction index (predidx-core.sjpi, read as the n-gram files are) and of the legal tails, plus the data folder's path. No user input is in it (no left context, composition,
 //   candidates or choice memory). It borrows nothing from the engine, so it stays valid after the engine is freed, and it never changes.
 //   The path is never written to a log.
 typedef struct ShanjieShared ShanjieShared;
@@ -882,9 +883,11 @@ int32_t shanjie_engine_new_shared(const ShanjieShared *shared, uint32_t layout, 
 //   is released, and releasing a pointer shanjie_engine_share did not hand out.
 void    shanjie_shared_free(ShanjieShared *shared);
 
-// Load mode (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1): how an engine reads its two large bundled files, lexicon-core.sjlx and
-//   tinylm.sjtl. SHANJIE_ASSET_MEMORY_FIRST reads them on demand into small reusable buffers; SHANJIE_ASSET_SPEED_FIRST keeps them mapped
-//   for the engine's life. Both give the same scores. The mode belongs to the engine: shanjie_engine_new and shanjie_engine_new_packs
+// Load mode (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1, SPEEDFIRST-FULLMAP): how an engine reads its ten large bundled files,
+//   lexicon-core.sjlx, tinylm.sjtl, bigram.sjlm, bigram.sjli, classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, colloquial.sjlm and
+//   predidx-core.sjpi. SHANJIE_ASSET_MEMORY_FIRST reads them on demand into small reusable buffers (the 4 KiB BlockCache); SHANJIE_ASSET_SPEED_FIRST
+//   keeps each mapped for the engine's life (checked on that mapping as memory first checks it), including the other profile's trigram
+//   table when a profile switch opens it. Both give the same scores. The mode belongs to the engine: shanjie_engine_new and shanjie_engine_new_packs
 //   read the process-wide value once, when they create it, and every later shanjie_engine_load_* of that engine uses it; changing the
 //   process-wide value afterwards does not touch engines that exist. shanjie_engine_new_shared keeps its source's mode.
 //   Shell rule (every platform): wherever the shell decides between a rebuild and new_shared (a pack or setting change, the end of a

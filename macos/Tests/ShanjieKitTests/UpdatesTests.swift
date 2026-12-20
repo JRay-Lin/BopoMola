@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/install-and-update.md §10.1: the 關於 page's version string, the background check's decisions, the menu item
 /// only while an update is known, the install press (a silent check first), and the updater starting only from a release or
@@ -21,7 +22,7 @@ final class UpdatesTests: XCTestCase {
         let u = Updates(store: store, version: version)
         let c = Counter()
         u.probe = { c.probes += 1; return answer }
-        u.closeSettings = { c.events.append("close") }
+        u.closeSettings = { then in c.events.append("close"); then() }
         u.launchHelper = { c.events.append("launch") }
         return (u, c)
     }

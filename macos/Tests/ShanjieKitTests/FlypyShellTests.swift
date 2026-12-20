@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Double Pinyin (雙拼, default Microsoft Double Pinyin) integration inside `ShanjieKit`: menu selection, SettingsModel toggles,
 /// key dispatch / Space commit / Enter raw ASCII commit, and rerank wait rules.

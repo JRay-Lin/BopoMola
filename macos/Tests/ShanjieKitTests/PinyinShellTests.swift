@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// Hanyu Pinyin (漢語拼音 / `Layout::Pinyin = 3`) integration inside `ShanjieKit`:
 /// menu selection, SettingsModel toggles (including all 6 fuzzy bits, abbreviation, english,

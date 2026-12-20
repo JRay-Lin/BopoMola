@@ -74,8 +74,8 @@
 <h2 id="homebrew">Homebrew（macOS）</h2>
 <p>Homebrew 只裝在你的帳號。原本透過 <code>nanako0129/tap/shanjie</code> 安裝的使用者，執行 <code>brew update</code> 時會依 tap 的 <code>cask_renames.json</code> 自動移轉到 <code>bopomola</code>。</p>
 <pre><code>brew install --cask nanako0129/tap/bopomola
-"$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install</code></pre>
-<p>第二行在系統還不認得善解時註冊並啟用輸入方式；已經啟用的話什麼都不改。結束碼是 3 時，表示系統還沒接受：到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。</p>
+"$HOME/Library/Input Methods/善解輸入法.app/Contents/Helpers/善解輸入法"</code></pre>
+<p>第二行登記並啟用善解：macOS 問要不要允許「善解輸入法」啟用時按「允許」。結束碼是 3、輸入選單裡也還沒有善解時，表示系統還沒接受：到「系統設定 → 鍵盤 → 輸入方式」按「+」，選「繁體中文」裡的「善解輸入法」，按「加入」。</p>
 
 <section class="sponsor-box" id="sponsor" aria-labelledby="sponsor-heading">
   <div class="sponsor-box-copy">
@@ -120,8 +120,8 @@
 <p>需要 Windows 10 22H2 或 Windows 11 的 64 位元版本（x64 或 ARM64）；x64 與 ARM64 的安裝檔都一併支援 64 位元 Windows 上執行的 32 位元應用程式，ARM64 版另外支援 ARM64 機器上模擬執行的 x64 應用程式（不支援 32 位元 Windows 作業系統）。安裝要系統管理員授權，裝好後這台電腦的所有使用者都能用；UAC（使用者帳戶控制）不能關掉。</p>
 <ol>
 <li>到 GitHub Releases 下載 <code>bopomola-&lt;版本&gt;-x64-setup.exe</code>（ARM64 版 Windows 下載 <code>bopomola-&lt;版本&gt;-arm64-setup.exe</code>）。可以用旁邊的 <code>.sha256</code> 核對：在 PowerShell 執行 <code>Get-FileHash .\bopomola-&lt;版本&gt;-x64-setup.exe -Algorithm SHA256</code>（檔名換成你下載的那一個），結果要和 <code>.sha256</code> 裡的那一串相同（大小寫不計），對不上就不要裝。</li>
-<li>按兩下執行。這一版的安裝檔沒有數位簽章，會看到 SmartScreen 攔下：按「其他資訊」，再按「仍要執行」。</li>
-<li>歡迎頁顯示「善解輸入法 &lt;版本&gt;」，按「安裝」。UAC 視窗寫著「發行者: 未知」，確認是你剛開的安裝檔後按「是」。</li>
+<li>按兩下執行。v1.3.0 起安裝檔有數位簽章；如果 SmartScreen 攔下，按「其他資訊」確認發行者是 Open Source Developer Tsung-Han Tsai，再按「仍要執行」。</li>
+<li>歡迎頁顯示「善解輸入法 &lt;版本&gt;」，按「安裝」。UAC 視窗寫著「已驗證的發行者: Open Source Developer Tsung-Han Tsai」，按「是」。</li>
 <li>完成頁顯示「已經裝好了」。按 <kbd>Win</kbd>＋<kbd>空白鍵</kbd> 選「善解輸入法」；v1.1.0 起首次安裝會嘗試自動將善解加入安裝者帳號的「已安裝的鍵盤」清單。若是從舊版升級、其他本機帳號或清單裡沒看到，到「設定 → 時間與語言 → 語言與地區 → 中文（繁體，台灣）→ 語言選項 → 新增鍵盤」加入「善解輸入法」（Windows 10 是「設定 → 時間與語言 → 語言 → 繁體中文 (台灣) → 選項 → 新增鍵盤」）；清單裡還沒有善解時請勿先移除微軟注音。</li>
 </ol>
 <div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/latest">到 GitHub Releases 下載最新版</a></div>
@@ -130,7 +130,7 @@
 <li>和 Mac 版的差別：
   <ul>
     <li>按鍵預設照微軟注音習慣（設定的「按鍵習慣」可切回 Mac；小麥注音標點排列與自訂半形符號只在 Mac 習慣下生效）。</li>
-    <li>中英切換可直接單按 <kbd>Shift</kbd>（v1.2.0 起預設開，可在「善解輸入法設定 → 選字」調整開關或選擇兩側／左／右 <kbd>Shift</kbd>），也可用 <kbd>Ctrl</kbd>＋空白鍵或點工作列「解／英」圖示，三者雙向同步（開 Caps Lock 可打大寫英文）；切換輸入法仍用 <kbd>Win</kbd>＋空白鍵（Caps Lock 不切換輸入法）。</li>
+    <li>中英切換可直接單按 <kbd>Shift</kbd>（v1.2.0 起預設開，可在「善解輸入法設定 → 選字」調整開關或選擇兩側／左／右 <kbd>Shift</kbd>），也可用 <kbd>Ctrl</kbd>＋空白鍵或點工作列「解／英」圖示，三者雙向同步；v1.3.0 起，預設微軟注音按鍵習慣下，Caps Lock 開啟時在中文模式仍可輸入注音，切到英文模式後可打大寫英文；切換輸入法仍用 <kbd>Win</kbd>＋空白鍵（Caps Lock 不切換輸入法）。</li>
     <li>組字中途按 <kbd>Shift</kbd>＋字母只插入一個半形大寫字母（照微軟注音），不開英文段；要打整段英文，請在組字區空著時以 <kbd>Shift</kbd>＋字母起頭、切到英文（<kbd>Ctrl</kbd>＋空白鍵或工作列「解／英」圖示），或將按鍵習慣改回 Mac。</li>
     <li>沒有毛玻璃透明度設定；有新版時由系統通知、設定 → 關於或工作列「解／英」圖示右鍵選單提示，需自行從 GitHub Releases 下載安裝檔更新。</li>
     <li>Windows 系統設定的「鍵盤選項」開不了善解設定，請從工作列「解／英」圖示按右鍵或開始功能表的「善解輸入法設定」開啟。</li>

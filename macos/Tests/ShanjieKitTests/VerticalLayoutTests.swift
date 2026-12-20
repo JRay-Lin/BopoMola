@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §8.6.3: the vertical window's pure functions. The two measured values
 /// (28 pt row pitch, 226 pt) are asserted as numbers on purpose: they come from the docs/spec/macos-shell.md §8.6.5 (Apple Zhuyin,

@@ -780,7 +780,7 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     L.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The background mode with the model's order, as the macOS shell sets it, on the shared parts.
+/// The background mode with the model's order, as the macOS shell sets it when its `predictionModel` preference is on, on the shared parts.
 fn model_app() -> Engine {
     let mut e = Engine::new_shared(app_shared(), Layout::Standard, None).unwrap();
     e.set_rerank(true).unwrap();

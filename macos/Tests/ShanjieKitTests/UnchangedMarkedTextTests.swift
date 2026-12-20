@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/macos-shell.md §4: a key that leaves the composition unchanged (Tab into the prediction row) sends the
 /// client no marked text; a key that changes it, and the first composition after the marked text was cleared, still do.

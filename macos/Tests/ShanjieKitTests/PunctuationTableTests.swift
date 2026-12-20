@@ -1,5 +1,6 @@
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// docs/spec/keys-and-composition.md §8.3 acceptance 3, through the real C core.
 @MainActor

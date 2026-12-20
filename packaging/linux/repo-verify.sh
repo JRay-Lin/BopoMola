@@ -897,6 +897,7 @@ def verify_positive_containers(
     version: str,
     keyring_asc: pathlib.Path,
     test_keyring: bool,
+    fedora_mirrors_sh: str,
 ) -> None:
     with LoopbackRepoServer(repo_dir, test_keyring) as port:
         for cell in distros:
@@ -935,10 +936,12 @@ echo "PASS positive deb {distro} ({suite}): $GOT_VER"
 """
             else:
                 relver = cell["releasever"]
-                script = f"""
+                # fedora-mirrors.sh defines fedora_mirrors (pinned mirrors for the stock repos, as in build.sh and install-test.sh).
+                script = fedora_mirrors_sh + f"""
 set -euo pipefail
 . /etc/os-release
 [ "${{VERSION_ID:-}}" = "{relver}" ] || {{ echo "os-release VERSION_ID=${{VERSION_ID:-}} != {relver}" >&2; exit 1; }}
+fedora_mirrors
 install -D -m 0644 /tmp/bopomola-key.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola
 cat > /etc/yum.repos.d/bopomola.repo <<'EOF'
 [bopomola]
@@ -1453,7 +1456,9 @@ def main() -> None:
         )
 
     if not args.skip_containers:
-        verify_positive_containers(repo_dir, distros, args.version, keyring_asc, test_keyring)
+        verify_positive_containers(
+            repo_dir, distros, args.version, keyring_asc, test_keyring, (here / "fedora-mirrors.sh").read_text()
+        )
         verify_negative_tamper_tests(repo_dir, distros, args.data_version, keyring_asc, test_keyring)
 
     print(f"REPO VERIFY PASSED (version={args.version}, test_keyring={test_keyring}, containers={not args.skip_containers})")

@@ -2,6 +2,7 @@ import AppKit
 import CShanjie
 import XCTest
 @testable import ShanjieKit
+@testable import ShanjieSettingsKit
 
 /// The repository's data, laid out like the app's Resources (docs/spec/macos-shell.md §11):
 /// a temporary directory of symlinks to data/lexicon/*, lexicon-core.sjlx, predidx-core.sjpi and bigram.sjli (built from data/lexicon and data/lm/bigram.sjlm by

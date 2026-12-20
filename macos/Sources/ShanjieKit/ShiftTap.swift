@@ -13,21 +13,8 @@ public struct ShiftTap {
     /// kVK_Shift, kVK_RightShift.
     static let shiftKeys: Set<UInt16> = [56, 60]
 
-    /// Which Shift key's lone tap switches (docs/spec/keys-and-composition.md §9.1, the 用哪一側的 Shift choice); the raw value is the stored preference.
-    public enum Side: String, CaseIterable, Sendable {
-        case both, right, left
-
-        /// The stored preference: absent or unknown is `both`.
-        public init(stored: String?) { self = stored.flatMap(Side.init(rawValue:)) ?? .both }
-
-        func takes(_ keyCode: UInt16) -> Bool {
-            switch self {
-            case .both: return true
-            case .left: return keyCode == 56
-            case .right: return keyCode == 60
-            }
-        }
-    }
+    /// Which Shift key's lone tap switches (`ShiftSide`, in ShanjieSettingsKit with the other setting values).
+    public typealias Side = ShiftSide
 
     /// The side whose tap switches. The other side is tracked all the same (its bit, its press); only its release never switches.
     public var side = Side.both
@@ -121,5 +108,15 @@ public struct ShiftTap {
         // between a late-handled release and the release itself.
         guard mouseAgo() > processedAt - p.at else { return .mouse }
         return side.takes(keyCode) ? .toggled : .wrongSide
+    }
+}
+
+extension ShiftSide {
+    func takes(_ keyCode: UInt16) -> Bool {
+        switch self {
+        case .both: return true
+        case .left: return keyCode == 56
+        case .right: return keyCode == 60
+        }
     }
 }

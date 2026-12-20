@@ -83,7 +83,7 @@ Each clip below was recorded unedited (BopoMola v0.9.1) inside a macOS virtual m
 flowchart LR
   K["Keystrokes and cursor context
 (up to 64 chars on same line)"] --> D["Whole-sentence decoder
-(every keystroke, 3.17 ms p95 on M1)
+(every keystroke)
 Bigram, trigram, word-class, KN models"]
   D -->|"Top 64 paths"| M["Local selection memory
 (per-context corrections
@@ -100,20 +100,20 @@ Background pass, no unseen words"]
 2. **Background semantic reranking**: On a typing pause or before commit, the ~30.57M-parameter character language model (`SJ-SR-10-31M`) reads up to 62 characters before the cursor and reranks the top 8 candidates without introducing unseen characters.
 3. **Local selection memory**: Corrections made in the candidate window and picks from prediction are saved per context inside the local app sandbox and never leave the device.
 
-On v1.2.2 measured on AWS EC2 mac2 (Apple M1), replaying `dev302` gives **0.67 ms** (Chat) / **0.67 ms** (Formal) per-key p50, **3.17 ms** (Chat) / **3.16 ms** (Formal) per-key p95 latency, **16.41 ms** p50 / **22.84 ms** p95 semantic rerank per row, **229.5 MiB** (Chat) / **263.5 MiB** (Formal) replay-process peak RSS (`bench.py`, without TinyLM; same-run v1.2.0: `233.8 MiB` / `268.1 MiB`), and **95.7%** (Chat) / **96.4%** (Formal) whole-sentence accuracy. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
+On v1.3.0 the whole RSS of the real input-method process on macOS peaks at about **120 MiB** while typing and **82–88 MiB** 100 seconds after typing stops (default memory-first mode, measured in a macOS VM on Apple silicon); on Windows the background process has a working set of about **26 MiB** right after typing (about **80 MiB** private commit) and about **29 MiB** of private commit after typing stops, and on Linux the engine process RSS has a median of about **48 MiB** while typing and **36 MiB** after it stops (both measured in x64 VMs); counting the engine alone without the UI, RSS on a real Apple M1 is about **61 MiB** right after typing (v1.2.2: about **286 MiB**); `dev302` whole-sentence accuracy is **95.7%** (Chat) / **96.4%** (Formal). Latency is being re-measured for every version with a method closer to real typing. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
 
-### Memory Breakdown (v1.2.0)
+### Memory Breakdown (v1.3.0)
 
-Process RSS counts every clean read-only `mmap` page the OS has cached from the model and lexicon files; macOS Activity Monitor's Memory column (`phys_footprint`) only charges private memory. The table below is a `vmmap` breakdown of one process on a local Mac (Apple M6, macOS 27.2.1) with the default 4 packs and TinyLM loaded, after replaying `dev302` in the Chat profile with a rerank after each row (`262.0 MiB` engine resident sum, excluding macOS shared system libraries). v1.2.0 maps a trigram table on first use: a process that only uses Chat maps only `trigram-chat.sjt3`; Formal uses `trigram.sjt3` (`45.1 MiB` resident). Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
+v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer mapped into memory, and only the part in use is read, so the engine has `0 MiB` of mapped-file residency and the process RSS is close to macOS Activity Monitor's Memory column (`phys_footprint`): `78.2` against `71.6 MiB` in this run. The table below was measured on a local Mac (Apple M6, macOS 27.2.1) with the data files shipped in the v1.3.0 App and the same version's core: default 4 packs and TinyLM loaded, `dev302` replayed in the Chat profile with the prediction row off and a rerank after each row, `phys_footprint` read after each loading stage (median of three runs). The same probe's single snapshot of v1.2.0 is `262.0 MiB` (`87.0` private plus `175.0` mapped files). The "Speed first" setting keeps the files mapped for the engine's life and uses more memory. The real App's whole RSS also includes the UI and system frameworks; see above. Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
 
-| Component | Contents / Files | Resident (MiB) | Share | Nature |
-|---|---|---:|---:|---|
-| Private resident (`phys_footprint`) | Engine runtime, default 4 packs, English/digit tables, allocator pages (`27.2` live allocations, the rest mostly freed blocks and fragmentation the allocator keeps; three runs `87.0`–`87.6`; sampled every 10 rows over the first 613 dev-set rows, two runs `68.1`–`99.5`) | `87.0` | `33.2%` | Private (dirty), charged to Activity Monitor |
-| Trigram LM (`SJ-CX`) | `trigram-chat.sjt3` (Chat) | `8.7` | `3.3%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Bigram & statistical tables | `bigram.sjlm` (`71.4`) + `bigram.sjli` (`3.3`) + `classes.sjc` (`5.8`) + `colloquial.sjlm` (`4.5`) + `kn.sjkn` (`1.5`) | `86.5` | `33.0%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Precompiled lexicon & prediction index | `lexicon-core.sjlx` (`27.0`) + `predidx-core.sjpi` (`23.4`) | `50.4` | `19.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Semantic reranker weights (`SJ-SR`) | `tinylm.sjtl` (int8 weights) | `29.4` | `11.2%` | Read-only `mmap` (`0 KB dirty`, OS-reclaimable) |
-| Reranker working slabs | Apple Mach purgeable memory (`101.1 MiB` virtual; `0 KB` resident in this `vmmap` run) | `0.0` (this run) | — | Purgeable (excluded from `phys_footprint`, OS-reclaimable under pressure) |
+| Stage | Contents | Added (MiB) | Share |
+|---|---|---:|---:|
+| Process baseline | Before the engine is built | `1.8` | `2.5%` |
+| Engine and packs | Building the engine with the default 4 packs (`9.0` without packs) | `15.8` | `22.1%` |
+| Language models | Loading the bigram and trigram models, word classes and smoothing tables, and loading the prediction index and building the reading table | `31.0` | `43.3%` |
+| TinyLM | Loading the small model (weights are not kept resident; read during inference); loading the colloquial table and applying settings afterwards added nothing | `0.2` | `0.3%` |
+| After typing | Added after replaying `dev302` (302 rows, 8,336 keys) with a rerank after each row | `22.8` | `31.8%` |
+| **Total** | Three runs `71.5`–`71.7`; Formal `71.9`; without packs `64.6`; mapped files `0` | **`71.6`** | `100%` |
 
 ---
 
@@ -126,10 +126,12 @@ Process RSS counts every clean read-only `mmap` page the OS has cached from the 
 | **Decoding & Profiles** | Per-keystroke whole-sentence decoding with pronunciation priors, tone-sandhi and colloquial reading support, and Chat / Formal profiles (automatic per-app switching or manual override) |
 | **Semantic Reranking** | Background ~30.57M-parameter character LM (`SJ-SR-10-31M`) reranking the top 8 candidates with selectable strength: Conservative, Standard, Aggressive, or Off |
 | **Prediction & Fuzzy Input** | Live next-word and multi-syllable prediction (`Tab` to enter, `↓` to expand); optional omit-finals prediction (initials-only or toneless); optional fuzzy pairs (`ㄣ`/`ㄥ`, `ㄓ`/`ㄗ`, `ㄔ`/`ㄘ`, `ㄕ`/`ㄙ`), adjacent-key tolerance on Standard layout, and single-symbol typo recovery |
-| **Mixed English** | Inline English without switching input modes (`Shift`-started words with completions and automatic detection when keys cannot form Bopomofo), canonical casing for 200+ brands and acronyms, 82 EN–ZH hybrid terms (84 readings, `K書`, `CP值`), optional single-`Shift` toggle (left, right, or both on macOS and Windows), optional auto-spacing, and an optional "show raw keys for unfinished syllables" on both platforms (`未完成音節顯示原始按鍵`, off by default, Standard layout with omit-finals off; see the [mixing spec](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)) |
+| **Mixed English** | Inline English without switching input modes (`Shift`-started words with completions and automatic detection when keys cannot form Bopomofo), canonical casing for 200+ brands and acronyms, 82 EN–ZH hybrid terms (84 readings, `K書`, `CP值`), optional single-`Shift` toggle (left, right, or both on macOS, Windows, and Linux), optional auto-spacing, and an optional "show raw keys for unfinished syllables" on both platforms (`未完成音節顯示原始按鍵`, off by default, Standard layout with omit-finals off; see the [mixing spec](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)) |
 | **Lexicon & Domain Packs** | Built-in domain packs (Anime & Games, Tech & AI, Beauty & Skincare, Memes & Streaming, Classic Quotes, Medical & Drug Names, Legal & Regulations, Astrology & Divination, Anime Meme Quotes—the last five off by default) and an 8,516-entry proper-noun layer |
 | **Candidate Window & Memory** | Horizontal or vertical candidate window, light/dark appearance (plus Liquid Glass depth on macOS), per-context correction memory, 2–4 character word learning, `⌘⌫` (macOS) to forget an entry, and an optional "pick from the right of the cursor" on macOS and Windows under the Mac key scheme (`從游標右側選字`, off by default: Space and `↓` list candidates starting at the character after the cursor, as `↓` does in the Windows Microsoft Bopomofo key scheme; see the [key spec](docs/spec/keys-and-composition.md#61-候選範圍與排序)) |
-| **Simplified Chinese Output** | Optional macOS toggle (`簡體中文輸出`, off by default) via the input menu, Settings, or `⌃⌘G`. Composition and candidates remain Traditional; committed text is converted to Simplified using OpenCC `t2s` phrase and character tables |
+| **Simplified Chinese Output** | Optional toggle (`簡體中文輸出`, off by default): macOS via the input menu, Settings, or `⌃⌘G`; Windows and Linux via `Ctrl+Alt+G` or Settings (the Windows taskbar icon shows `簡` while it is on). Composition and candidates remain Traditional; committed text is converted to Simplified using OpenCC `t2s` phrase and character tables |
+| **Prediction Row** | Live suggestions for what you are likely to type next; after picking a word from the row it predicts the next one, so `Tab` can keep picking (Standard and ETen layouts) |
+| **Commit & Memory Settings** | On all three platforms: "Shift + Enter only confirms composition" (off by default: commit without an extra newline) and the Space key behaviour (pick candidates / commit with a trailing space at the end of a sentence / insert a space). macOS and Windows also have "Speed first" (off by default: lexicon and model files are read only when used, so less memory stays resident; when on they stay in memory; both modes pick the same candidates) |
 
 ---
 
@@ -148,10 +150,10 @@ Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. Choose one install
 
 ```sh
 brew install --cask nanako0129/tap/bopomola
-"$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install
+"$HOME/Library/Input Methods/善解輸入法.app/Contents/Helpers/善解輸入法"
 ```
 
-The second command registers and enables BopoMola if macOS has not registered it yet. If it exits with code `3`, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
+The second command registers and enables BopoMola: when macOS asks whether to allow "善解輸入法" to enable it, click **Allow**. If it exits with code `3` and BopoMola is still not in the input menu, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
 
 **Manual** (current user account only): Download `bopomola-<version>-macos.zip` (`bopomola-<version>.zip` for v1.0.0, `shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
 
@@ -161,7 +163,7 @@ After installing, select **善解輸入法** from the menu bar input menu and op
 
 Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**; both installers include 32-bit WOW64 support for 32-bit desktop apps on 64-bit Windows, and the ARM64 installer also covers x64 apps emulated on ARM64, while 32-bit Windows OS is unsupported). Installation requires administrator privileges and installs BopoMola for all users on the machine. **Systems with UAC disabled are not supported.**
 
-> **Unsigned installer notice:** The Windows installers are currently **unsigned**. Windows SmartScreen will block execution—click **"More info" → "Run anyway"**—and the UAC prompt will show **"Unknown publisher"**. Check the `.sha256` file on the release page before installing (`Get-FileHash .\<installer-file> -Algorithm SHA256` in PowerShell).
+> **Signed installers:** From v1.3.0 the installers, MSI packages, and program files carry Authenticode signatures; the UAC prompt shows the verified publisher **Open Source Developer Tsung-Han Tsai**. Check the `.sha256` file on the release page before installing (`Get-FileHash .\<installer-file> -Algorithm SHA256` in PowerShell).
 
 - **x64**: Download `bopomola-<version>-x64-setup.exe` from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and run it. For bulk deployment, use `bopomola-<version>-x64.msi` with `msiexec /i bopomola-<version>-x64.msi /qn`.
 - **ARM64**: Download `bopomola-<version>-arm64-setup.exe` from the same page and run it. For bulk deployment, use `bopomola-<version>-arm64.msi` with `msiexec /i bopomola-<version>-arm64.msi /qn`. On an ARM64 PC use the `arm64` files: the x64 installer shows a notice on ARM64 and exits.

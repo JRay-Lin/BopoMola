@@ -151,13 +151,13 @@ pub(crate) fn check_back(b: &[u8], v: usize, c: usize) -> R<usize> {
 
 /// The file at `path` opened once and temporarily mapped read-only (`TempMapped`), for a model file of `model_len` bytes (`max_len` is the cap).
 /// Nothing of it is checked here: `Lm::parse_staged_idx` checks all of it against the model and calls `into_cached()` afterwards to unmap and
-/// hand the same open `File` to `BlockFile`.
-pub(crate) fn open(path: &Path, model_len: u64) -> R<StagedBytes> {
+/// hand the same open `File` to `BlockFile` (speed first, `mode`: the whole file mapped, the mapping kept as `BlockFile`'s backing).
+pub(crate) fn open(path: &Path, model_len: u64, mode: crate::engine::AssetMode) -> R<StagedBytes> {
     // SAFETY: as for `lexbin::open`: the file must not be rewritten in place or truncated while `TempMapped` is alive. The App's copy is replaced
     // with the whole bundle, by rename, and `lexbin::write_atomic` (the only writer here) renames a new file over it; a file given to
     // `--lmidx-bin` is the operator's promise. After `into_cached()` drops `TempMapped`, every `BlockFile` read is bounds-checked and fails closed
     // with a static pathless panic on unexpected EOF or I/O error. Every element is compared with the model before `into_cached()`.
-    unsafe { StagedBytes::open_staged(path, Some(max_len(model_len))) }.map_err(|e| match e {
+    unsafe { StagedBytes::open_staged_mode(path, Some(max_len(model_len)), mode) }.map_err(|e| match e {
         crate::trigram::MapError::Io => LmIdxError::Io,
         crate::trigram::MapError::Empty | crate::trigram::MapError::TooLarge => LmIdxError::Size,
     })

@@ -723,7 +723,7 @@ def render_table(results, ref=None, static=None):
         for rec in res["versions"]:
             h = rec.get("holdout", {})
             L.append(f"| {rec['ref']}<br>`{rec['sha'][:7]}` | " + " | ".join(holdout_cell(h, c) for c in hcols) + " |")
-    L += ["", "## 速度與記憶體（同場）", "", "每版 3 輪輪流跑，p95 取三輪中位數，max 取三輪最大，載入（`Engine::new` + `load_lm`）取中位數，RSS 取最大。標準排列、chat profile、dev302 重播。速度只在同一列「同場」裡比較。", "",
+    L += ["", "## 速度與記憶體（舊量法：純解碼器重播）", "", "每版 3 輪輪流跑，p95 取三輪中位數，max 取三輪最大，載入（`Engine::new` + `load_lm`）取中位數，RSS 取最大。標準排列、chat profile、dev302 重播。速度只在同一列「同場」裡比較。", "",
           "| 版本 | 日期 | 機型／macOS／load avg | p95 | max | 載入 | RSS | 按鍵數 | 重播＝CLI |", "|---|---|---|---|---|---|---|---|---|"]
     for res in results:
         e = res["env"]
@@ -1007,6 +1007,14 @@ VERSIONS2 = {
     # chat `lm-chat+ctx+recur+pr+kn:880ee87c:θ1:β1+tl:ee109fb2+sep:4+acg+it+meme+beauty+tri:d7f992ac+colloq:81c2470d+rd+rx:d96f1e8f+rm+rn+wb:eaee7468+t3c`,
     # formal `lm-formal+ctx+recur+pr+kn:880ee87c:θ1:β0.75+tl:ee109fb2+sep:4+acg+it+meme+beauty+tri:eb42bc3c+rd+rx:d96f1e8f+rm+rn+wb:eaee7468+t3c`.
     "v1.2.2": {"release": "v1.2.2", "flags": ["--context", "--packs", "acg,it,meme,beauty"], "tinylm": True, "kn": True, "tri": True, "tri_chat": True, "colloquial": True,
+               "reading": True, "reading_norm": True, "word_boost": True, "recur": True, "pool_recur": True, "tone3": True, "colloq_sandhi": True,
+               "tag": "+ctx+kn:{kn8}:θ1:β1+tl:{tl8}+sep:4+acg+it+meme+beauty+tri:{trichat8}", "formal_tag": "+ctx+kn:{kn8}:θ1:β0.75+tl:{tl8}+sep:4+acg+it+meme+beauty+tri:{tri8}"},
+    # v1.3.0: v1.2.2's models and packs (acg,it,meme,beauty on; medical/legal/quotes and the new astro and anime-meme packs off by default,
+    # Settings.swift), with lexicon reading refills, the confident-skip rerank and deferred prediction jobs, and the prediction-row KV cache.
+    # Marks checked on the 12-row prefix of eval/dev/user-typing.txt at 7e13699b:
+    # chat `lm-chat+ctx+recur+pr+kn:880ee87c:θ1:β1+tl:ee109fb2+sep:4+acg+it+meme+beauty+tri:d7f992ac+colloq:81c2470d+rd+rx:d96f1e8f+rm+rn+wb:eaee7468+t3c`,
+    # formal `lm-formal+ctx+recur+pr+kn:880ee87c:θ1:β0.75+tl:ee109fb2+sep:4+acg+it+meme+beauty+tri:eb42bc3c+rd+rx:d96f1e8f+rm+rn+wb:eaee7468+t3c`.
+    "v1.3.0": {"release": "v1.3.0", "flags": ["--context", "--packs", "acg,it,meme,beauty"], "tinylm": True, "kn": True, "tri": True, "tri_chat": True, "colloquial": True,
                "reading": True, "reading_norm": True, "word_boost": True, "recur": True, "pool_recur": True, "tone3": True, "colloq_sandhi": True,
                "tag": "+ctx+kn:{kn8}:θ1:β1+tl:{tl8}+sep:4+acg+it+meme+beauty+tri:{trichat8}", "formal_tag": "+ctx+kn:{kn8}:θ1:β0.75+tl:{tl8}+sep:4+acg+it+meme+beauty+tri:{tri8}"},
 }
@@ -1460,7 +1468,7 @@ def render_v2(results):
         for rec in res["versions"]:
             h = rec.get("holdout", {})
             L.append(f"| {rec['version']}<br>`{h.get('commit', rec['sha'])[:7]}` | " + " | ".join(holdout_cell(h, c, oracle=False) for c in hcols) + " |")
-    L += ["", "### 速度與記憶體（同場）", "",
+    L += ["", "### 速度與記憶體（舊量法：純解碼器重播）", "",
           "重播程式用該版的 `bigram.sjlm` 與 `classes.sjc`，**不載詞包、沒有前文、沒有語意校正**（重播是同步打鍵，語意校正是非同步、不在按鍵路徑上）；標準排列、dev302，每版 3 輪輪流，p95 取中位數；每版兩列：聊天（版本名）與書面（版本名後加「書面」；重播程式的第五個參數 `formal`，舊的結果檔沒有這一列時顯示「—」）。有 trigram 表的版本，兩列都把表載進記憶體（只有書面用它）。「重播＝CLI」是和另跑的一格同設定 CLI（`--profile` 同該列，不帶 `--context`、`--packs`、`--tinylm`）逐列比。重排是 CLI 在 stderr 印的語意校正每列耗時（p50／p95：三輪重播都跑完之後再跑三次、取中位數，不和其他格同時跑）。", "",
           "| 版本 | 日期 | 機型／macOS／load avg | p95 | max | 載入 | RSS | 按鍵數 | 重播＝CLI | 重排 p50／p95 |", "|---|---|---|---|---|---|---|---|---|---|"]
     def speed_row(head, s, rr_text):

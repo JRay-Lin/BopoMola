@@ -430,7 +430,8 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // docs/spec/lexicon-and-packs.md §1.1, §3: the names layer is always on; `--no-names` (evaluation only: the per-layer breakdown, and
     // tools/build_names.py, which passes its own candidate list as --extra-overlay) leaves it out.
     let mut names = true;
-    // `--asset-mode memory|speed` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1): how lexicon-core.sjlx and the --tinylm file are read; the
+    // `--asset-mode memory|speed` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1, SPEEDFIRST-FULLMAP): how the model files this run loads (--lm with
+    // classes.sjc, kn.sjkn and the trigram table, --colloquial-core), lexicon-core.sjlx and the --tinylm file are read; the
     // output is the same in both modes, stderr says `asset_mode: …`. Do not rewrite data/lm or data/lexicon in place while a speed-first run
     // is going: its mapping makes that a SIGBUS (docs/spec/models.md §2.2).
     let mut asset_mode = AssetMode::MemoryFirst;
@@ -712,7 +713,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // (docs/spec/decoder.md §3.6) is the profile's own, read unless --no-tri: `trigram.sjt3` for formal, `trigram-chat.sjt3` for chat
     // (the other profile's file is not read, so a bad one does not matter here). Both profiles score with Kneser-Ney and their table.
     let tri_profiles: &[Profile] = if tri { std::slice::from_ref(&prof) } else { &[] };
-    let lm = Lm::load_opts(std::path::Path::new(&lm_path), classes, kn, tri_profiles).map_err(|e| e.to_string())?;
+    let lm = Lm::load_opts_mode(std::path::Path::new(&lm_path), classes, kn, tri_profiles, asset_mode).map_err(|e| e.to_string())?;
     let scoring = lm.scoring(prof);
     let rss_before = tinylm.is_some().then(rss_kb).flatten();
     eprintln!("asset_mode: {}", if asset_mode == AssetMode::SpeedFirst { "speed" } else { "memory" });
@@ -729,7 +730,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // `--extra-overlay` rows do not count).
     let colloq = match &colloquial_core {
         Some(f) => {
-            let mut co = Colloquial::load_with_lexicon(f, lex.clone()).map_err(|e| format!("--colloquial-core: {e}"))?;
+            let mut co = Colloquial::load_with_lexicon_mode(f, lex.clone(), asset_mode).map_err(|e| format!("--colloquial-core: {e}"))?;
             co.set_first_unigram(first_unigram);
             co.set_unseen_start_unigram(!no_unseen_start);
             Some(co)
@@ -2045,7 +2046,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE]`: types every
+/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE] [--asset-mode memory|speed]`: types every
 /// row key by key with the prediction row on and the abbreviation composer off (macOS composition-time prediction settings) and writes
 /// `row\tkey\tcand1\t…\n` after each key. Self-contained so a baseline branch can compile it unchanged.
 ///
@@ -2053,11 +2054,13 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 /// the core part of the prediction index from that `.sjpi` (docs/spec/prediction-index-binary.md §6) instead of building them: the output is
 /// unchanged; stderr says `lexicon: source=…`, `predidx: source=mmap|text`, `capped: source=mmap|text`, `digits: source=mmap|text|none` and
 /// `lmidx: source=mmap|text`. `--lmidx-bin FILE` maps the model's word offsets and back-off weights from that `.sjli` (docs/spec/models.md §2.4)
-/// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name.
+/// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name. `--asset-mode` (default memory,
+/// docs/spec/c-abi.md §5.6) builds the engine in that load mode; the output is the same in both, and stderr says `asset_mode: memory|speed`.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
     let mut tinylm = None::<PathBuf>;
     let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let mut asset_mode = AssetMode::MemoryFirst;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -2075,8 +2078,9 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
-            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App (§3.3 step 8).
+            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App with its `predictionModel` preference on (§3.3 step 8; off by default).
             "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
+            "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             _ => return Err("unknown argument".into()),
         }
     }
@@ -2104,7 +2108,8 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lmidx_bin(lmidx_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
+    eprintln!("asset_mode: {}", cli::replay::asset_mode_name(asset_mode));
+    let mut e = cli::replay::build_engine_mode(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS, asset_mode).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
         Err(why) => format!("{err}: {}", fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
         Ok(_) => err,
     })?;

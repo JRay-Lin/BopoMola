@@ -146,7 +146,7 @@
     fill("v2-holdout", [table(`${V2}/保留集`, ["版本", ...hc2.map(holdoutHead)],
       v2.map((r) => [`${r.version}<br>\`${((r.holdout_chat && r.holdout_chat.commit) || r.sha).slice(0, 7)}\``, ...hc2.map((c) => holdoutCell(r, c, false))]))]);
     // 套件 v2：速度與記憶體
-    fill("v2-speed", [table(`${V2}/速度與記憶體（同場）`, ["版本", "日期", "機型／macOS／load avg", "p95", "max", "載入", "RSS", "按鍵數", "重播＝CLI", "重排 p50／p95"],
+    fill("v2-speed", [table(`${V2}/速度與記憶體（舊量法：純解碼器重播）`, ["版本", "日期", "機型／macOS／load avg", "p95", "max", "載入", "RSS", "按鍵數", "重播＝CLI", "重排 p50／p95"],
       v2.flatMap((r) => {
         const s = r.speed || { failed: true };
         const rr = "rerank_p50_ms" in s ? `${fixed(s.rerank_p50_ms, 2)}／${fixed(s.rerank_p95_ms, 2)} ms` : "—（沒有語意校正）";
@@ -183,7 +183,7 @@
     const hc1 = holdoutCols(v1);
     fill("v1-holdout", [table("保留集", ["版本", ...hc1.map(holdoutHead)],
       v1.map((r) => [`${r.ref}<br>\`${r.sha.slice(0, 7)}\``, ...hc1.map((c) => holdoutCell(r, c, true))]))]);
-    fill("v1-speed", [table("速度與記憶體（同場）", ["版本", "日期", "機型／macOS／load avg", "p95", "max", "載入", "RSS", "按鍵數", "重播＝CLI"],
+    fill("v1-speed", [table("速度與記憶體（舊量法：純解碼器重播）", ["版本", "日期", "機型／macOS／load avg", "p95", "max", "載入", "RSS", "按鍵數", "重播＝CLI"],
       v1.map((r) => [r.ref, r.date, envText(r), ...(!r.speed || r.speed.failed ? ["失敗", "", "", "", "", ""] : speedCells(r.speed))]))]);
   }
 
@@ -205,7 +205,7 @@
       const h = v.holdout_talk_chat;
       return h && h.top1 !== undefined && h.n !== undefined ? [h.rows_sha256, h.n, kpct(h.top1, h.n)] : null;
     }],
-    ["速度與記憶體（閒置窗）", (v) => {
+    ["速度與記憶體（舊量法：純解碼器重播，閒置窗）", (v) => {
       const s = v.speed;
       if (!s) return null;
       // 兩個規則（tools/kpi.py 的 speed_verdict）：有 rule: "window" 的列看速度量測前後的備份狀態與量完時的負載，其他的看開跑時的負載
