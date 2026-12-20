@@ -517,7 +517,7 @@ fn window_keys_match_the_core() {
                     combos += 1;
                     if snap.handled {
                         handled_n += 1;
-                        check(may_eat(&cfg, false, true, k), &format!("layout {layout} scheme {scheme} vk {vk:#x} mods {bits}: the core handles it, OnTestKeyDown must say TRUE"));
+                        check(may_eat(&cfg, false, true, false, k), &format!("layout {layout} scheme {scheme} vk {vk:#x} mods {bits}: the core handles it, OnTestKeyDown must say TRUE"));
                     }
                     if page {
                         check(snap.handled, &format!("vk {vk:#x}: the core handles a page key with a window open"));
@@ -527,11 +527,11 @@ fn window_keys_match_the_core() {
             // The keys of rules 3v-8 are handled and may be eaten.
             for c in '1'..='9' {
                 prep(&core);
-                check(core.key(chr(c)).handled && may_eat(&cfg, false, true, chr(c)), "a digit");
+                check(core.key(chr(c)).handled && may_eat(&cfg, false, true, false, chr(c)), "a digit");
             }
             for k in [SPACE, ENTER, ESC, 4, DOWN, 9, 7, 8, 14, 15] {
                 prep(&core);
-                check(core.key(kind(k)).handled && may_eat(&cfg, false, true, kind(k)), "a window key");
+                check(core.key(kind(k)).handled && may_eat(&cfg, false, true, false, kind(k)), "a window key");
             }
             println!("layout {layout} scheme {scheme}: {combos} combinations with a window open, {handled_n} handled by the core, 0 where the core handles a key OnTestKeyDown refuses");
         }
@@ -600,7 +600,9 @@ fn may_eat_matches_the_core_in_both_schemes() {
                     check(setter_rc == 0, "shanjie_engine_set_ctrl_punct succeeds");
                     let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
                     if s.layout == 1 {
-                        check(!may_eat(&cfg, false, false, chr('5')) && !may_eat(&cfg, false, false, chr('6')), "ETen S0 5 and 6 must return false");
+                        for fw in [false, true] {
+                            check(!may_eat(&cfg, false, false, fw, chr('5')) && !may_eat(&cfg, false, false, fw, chr('6')), "ETen S0 5 and 6 must return false");
+                        }
                     }
                     let states: [(&str, fn(&Direct), bool, bool); 4] = match s.layout {
                         0 => [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)],
@@ -624,39 +626,61 @@ fn may_eat_matches_the_core_in_both_schemes() {
                         ],
                     };
                     let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
-                    for (name, prepare, composing, window) in states {
-                        for &vk in vks {
-                            for bits in 0..8u32 {
-                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
-                                let Some(k) = map_key(vk, mods, window) else { continue };
-                                prepare(&core);
-                                let snap = core.key(k);
-                                let core_takes = snap.handled || !snap.commit.is_empty();
-                                let eat = may_eat(&cfg, composing, window, k);
-                                combos += 1;
-                                eaten += u32::from(eat);
-                                taken += u32::from(core_takes);
-                                let what = format!(
-                                    "scheme {}, cp={}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
-                                    s.key_scheme, s.ctrl_punct, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
-                                );
-                                check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
-                                if mods.caps {
-                                    check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
-                                }
-                                if !composing && !window {
-                                    check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
-                                    check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any config eats"));
-                                } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
-                                    let is_printable_vk = (0x41..=0x5A).contains(&vk)
-                                        || (0x30..=0x39).contains(&vk)
-                                        || (!mods.shift && ((0x60..=0x69).contains(&vk) || matches!(vk, 0x6A | 0x6B | 0x6D | 0x6E | 0x6F)))
-                                        || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
-                                    if is_printable_vk {
-                                        check(
-                                            passthrough_ascii(vk, mods).is_some(),
-                                            &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
-                                        );
+                    for full_width in [false, true] {
+                        for (name, prepare, composing, window) in states {
+                            for &vk in vks {
+                                for bits in 0..8u32 {
+                                    let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                                    let Some(k) = map_key(vk, mods, window) else { continue };
+                                    prepare(&core);
+                                    let mut fw_out: *mut ShanjieOutput = ptr::null_mut();
+                                    // SAFETY: `core.0` is exclusively owned by this test loop; re-applied after `prepare` so a prior `Shift+Space` cannot leak.
+                                    let fw_rc = unsafe { core_ffi::shanjie_engine_set_full_width(core.0, u32::from(full_width), &mut fw_out) };
+                                    if !fw_out.is_null() {
+                                        // SAFETY: output returned by `shanjie_engine_set_full_width`.
+                                        unsafe { core_ffi::shanjie_output_free(fw_out) };
+                                    }
+                                    check(fw_rc == 0, "shanjie_engine_set_full_width succeeds");
+                                    let snap = core.key(k);
+                                    let core_takes = snap.handled || !snap.commit.is_empty();
+                                    let eat = may_eat(&cfg, composing, window, full_width, k);
+                                    combos += 1;
+                                    eaten += u32::from(eat);
+                                    taken += u32::from(core_takes);
+                                    let what = format!(
+                                        "scheme {}, cp={}, layout {}, punct {}, hp {:#x}, en={}, abbr={}, fw={full_width}, {name}, vk {vk:#x}, mods {bits}",
+                                        s.key_scheme, s.ctrl_punct, s.layout, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
+                                    );
+                                    check(!core_takes || eat, &format!("{what}: the core takes the key, OnTestKeyDown must say TRUE"));
+                                    let allow_caps_shift_letter = s.key_scheme == 1
+                                        && s.layout <= 1
+                                        && (composing || window)
+                                        && mods.shift
+                                        && !mods.ctrl
+                                        && (0x41..=0x5A).contains(&vk);
+                                    if mods.caps {
+                                        if allow_caps_shift_letter {
+                                            check(eat && core_takes, &format!("{what}: scheme 1 Zhuyin composing Caps+Shift+letter must be claimed and taken"));
+                                        } else {
+                                            check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must never be claimed in OnTestKeyDown or taken by the core"));
+                                        }
+                                    }
+                                    if !composing && !window {
+                                        check(!eat || core_takes, &format!("{what}: OnTestKeyDown says TRUE, the core passes the key on (an IMM32 host would lose it)"));
+                                        if !full_width {
+                                            check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either is TRUE whenever any half-width config eats"));
+                                        }
+                                    } else if eat && !snap.handled && snap.preedit.is_empty() && snap.selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                                        let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                                            || (0x30..=0x39).contains(&vk)
+                                            || (!mods.shift && ((0x60..=0x69).contains(&vk) || matches!(vk, 0x6A | 0x6B | 0x6D | 0x6E | 0x6F)))
+                                            || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                                        if is_printable_vk {
+                                            check(
+                                                passthrough_ascii(vk, mods).is_some(),
+                                                &format!("{what}: Rule 21 printable ASCII passthrough must be mapped by keys::passthrough_ascii"),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -927,6 +951,7 @@ fn out_of(s: &Snap) -> Out {
         handled: s.handled,
         pending: false,
         pred_pending: false,
+        full_width: false,
         commit: s.commit.clone(),
         preedit: s.preedit.clone(),
         cursor_utf16: s.cursor,
@@ -2070,7 +2095,7 @@ fn prediction_row_tab_digit_esc_and_t_pick_over_pipe() {
     // 5. `T_PICK` while `RR` is in flight (`GATE` held): returns immediately without `catch_up` (`ENTER_WAITS` unchanged).
     {
         let _rr_gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, unfinished_span_utf16_start: 0, unfinished_span_utf16_len: 0, candidates: Vec::new() };
+        let mut last = Out { ran: true, core_error: false, handled: true, took_over: false, config_gen: 0, pending: false, pred_pending: false, full_width: false, commit: Vec::new(), preedit: Vec::new(), cursor_utf16: 0, candidate_selected: -1, candidate_first: 0, candidate_total: 0, candidate_vertical: 0, candidate_columns: 0, english_run_utf16_start: 0, english_run_utf16_len: 0, active_span_utf16_start: 0, active_span_utf16_len: 0, unfinished_span_utf16_start: 0, unfinished_span_utf16_len: 0, candidates: Vec::new() };
         for k in parse_keys("j i 3 2 / 3 u space v u 8 4 y 9 4 e j i 4 f m 4") {
             last = a.keyk(ctx, k);
         }
@@ -2139,10 +2164,10 @@ fn prediction_may_eat_and_page_keys_match_the_core() {
     let cfg = shanjie_win_proto::ClientConfig { key_scheme: 0, prediction: true, ..shanjie_win_proto::ClientConfig::default() };
     for key_vk in [0x09u32, 0x0D, 0x1B, 0x25, 0x26, 0x27, 0x28, 0x31, 0x32, 0x39] {
         let k = map_key(key_vk, plain, p_open).need("non-page key maps");
-        check(may_eat(&cfg, true, entered.selected >= 0, k), &format!("vk {key_vk:#x} satisfies may_eat on entered prediction row"));
+        check(may_eat(&cfg, true, entered.selected >= 0, false, k), &format!("vk {key_vk:#x} satisfies may_eat on entered prediction row"));
     }
     check(core.key(kind(ESC)).selected == -1, "Esc returns entered row to passive");
-    check(may_eat(&cfg, true, false, tab_key) && core.key(tab_key).selected == 0, "Tab enters from passive and may_eat agrees");
+    check(may_eat(&cfg, true, false, false, tab_key) && core.key(tab_key).selected == 0, "Tab enters from passive and may_eat agrees");
 }
 
 /// WIN-W8 §3.1 (W8-05): `T_PAGE` with invalid `delta ∈ {-128, -2, 0, 2, 127}` is dropped by BOTH
@@ -3364,4 +3389,155 @@ fn candidate_forward_pipe_hot_reload_roundtrip() {
         "pipe candidate_forward=false restores left char 你",
     );
     c.send(&ClientMsg::Release { ctx: 1 });
+}
+
+/// WIN-S1-FW-CAPSHIFT-1 (SEC-03, SEC-05, SEC-06): named-pipe end-to-end verification of PROTO 18 `SetFullWidth`
+/// and authoritative `Out.full_width` stamping across all 6 `Out`-bearing paths, non-owner lockless isolation
+/// (`activity_seq()` unchanged), `Release` preservation, `Reset` / `config_gen` clearing, scheme 0 refusal,
+/// `FULL_WIDTH_MAX` 4096 cap, and cross-connection isolation.
+#[test]
+fn proto_18_full_width_pipe_lifecycle_and_sec03_isolation() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    server_name();
+    quiet();
+    crate::testkit::restore_test_baseline();
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::testkit::restore_test_baseline();
+        }
+    }
+    let _restore = Restore;
+
+    let mut s = shanjie_win_proto::settings::Settings::default();
+    s.key_scheme = 1;
+    s.layout = 0;
+    s.rerank = false;
+    s.prediction = true;
+    engine::apply_settings_in_place(&s);
+
+    let mut a = Client::welcomed();
+    let mut b = Client::welcomed();
+
+    // 1. Idle `SetFullWidth` succeeds without taking ownership and stamps `full_width = true`.
+    let fw_on = match a.call(&ClientMsg::SetFullWidth { ctx: 10, on: true }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("idle SetFullWidth did not return Out"),
+    };
+    check(fw_on.ran && !fw_on.core_error && !fw_on.took_over && fw_on.full_width && fw_on.preedit.is_empty(), "idle SetFullWidth(true) succeeds");
+
+    // Subsequent Key(Space) on ctx 10 commits U+3000 with authoritative `out.full_width == true`.
+    let sp = a.keyk(10, kind(SPACE));
+    check(sp.handled && sp.commit == w("\u{3000}") && sp.full_width, "full-width Space commits U+3000 with full_width=true");
+
+    // 2. Composing on ctx 10 + `SetFullWidth` on owner preserves preedit (SEC-05) and stamps `Out.full_width` across Pick/Page/SetAscii/Poll.
+    let typed = a.keyk(10, chr('s'));
+    check(typed.full_width && !typed.preedit.is_empty(), "Key stamps full_width=true while composing");
+    let _ = a.keyk(10, chr('u'));
+    let comp = a.keyk(10, chr('3'));
+    check(comp.full_width && !comp.preedit.is_empty(), "completed syllable stamps full_width=true");
+
+    // If passive prediction snapshot arrives via Poll, its Out.full_width MUST be stamped true.
+    if comp.pred_pending {
+        let snap = pipe_wait_pred_snapshot(&mut a, 10, 0, comp.clone());
+        check(snap.full_width, "Polled::Snapshot stamps authoritative full_width=true");
+    }
+
+    // SetFullWidth(false) then SetFullWidth(true) on owner preserves preedit (never clears ConnState.composing).
+    let fw_off_comp = match a.call(&ClientMsg::SetFullWidth { ctx: 10, on: false }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("owner SetFullWidth(false) did not return Out"),
+    };
+    check(!fw_off_comp.core_error && !fw_off_comp.full_width && !fw_off_comp.preedit.is_empty(), "owner SetFullWidth(false) preserves preedit");
+    let fw_on_comp = match a.call(&ClientMsg::SetFullWidth { ctx: 10, on: true }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("owner SetFullWidth(true) did not return Out"),
+    };
+    check(!fw_on_comp.core_error && fw_on_comp.full_width && !fw_on_comp.preedit.is_empty(), "owner SetFullWidth(true) preserves preedit");
+
+    // Open candidates, Page, Pick, SetAscii all stamp authoritative `full_width = true`.
+    let win = a.keyk(10, kind(DOWN));
+    check(win.candidate_selected >= 0 && win.full_width, "Down window stamps full_width=true");
+    let paged = match a.call(&ClientMsg::Page { ctx: 10, delta: 1 }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("Page did not return Out"),
+    };
+    check(!paged.core_error && paged.full_width, "Page stamps authoritative full_width=true");
+    let picked = match a.call(&ClientMsg::Pick { ctx: 10, index: 0, allow_learning: false }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("Pick did not return Out"),
+    };
+    check(!picked.core_error && picked.full_width, "Pick stamps authoritative full_width=true");
+    let ascii_out = match a.call(&ClientMsg::SetAscii { ctx: 10, on: true, allow_learning: false }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("SetAscii did not return Out"),
+    };
+    check(!ascii_out.core_error && ascii_out.full_width, "SetAscii stamps authoritative full_width=true");
+    let _ = a.call(&ClientMsg::SetAscii { ctx: 10, on: false, allow_learning: false });
+
+    // 3. SEC-03: non-owner (connection B) SetFullWidth MUST NOT increment `activity_seq()` and MUST NOT touch owner A's full_width!
+    let seq_before = engine::activity_seq();
+    let b_fw = match b.call(&ClientMsg::SetFullWidth { ctx: 99, on: false }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("non-owner SetFullWidth did not return Out"),
+    };
+    check(!b_fw.core_error && !b_fw.full_width, "non-owner SetFullWidth returns idle Out");
+    check(engine::activity_seq() == seq_before, "SEC-03: non-owner SetFullWidth MUST NOT increment activity_seq()");
+    let b_fw_on = match b.call(&ClientMsg::SetFullWidth { ctx: 99, on: true }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("non-owner SetFullWidth(true) did not return Out"),
+    };
+    check(b_fw_on.full_width, "non-owner connection B tracks its own ctx 99 full_width=true");
+    check(engine::activity_seq() == seq_before, "SEC-03: non-owner SetFullWidth(true) MUST NOT increment activity_seq()");
+    // Owner A's ctx 10 is still composing and still full-width (Space inserts U+3000 inside composition).
+    let a_sp = a.keyk(10, kind(SPACE));
+    check(a_sp.full_width && a_sp.preedit.ends_with(&w("\u{3000}")), "owner A full_width unaffected by non-owner B");
+    let _ = a.keyk(10, kind(ESC));
+
+    // 4. `Release` preserves per-context full_width; `Reset` clears it.
+    a.send(&ClientMsg::Release { ctx: 10 });
+    std::thread::sleep(Duration::from_millis(20));
+    let after_rel = a.keyk(10, kind(SPACE));
+    check(after_rel.handled && after_rel.commit == w("\u{3000}") && after_rel.full_width, "Release preserves ctx full_width");
+    a.send(&ClientMsg::Reset { ctx: 10 });
+    std::thread::sleep(Duration::from_millis(20));
+    let after_rst = a.keyk(10, kind(SPACE));
+    check(!after_rst.handled && after_rst.commit.is_empty() && !after_rst.full_width, "Reset clears connection full_width");
+
+    // 5. `Shift+Space` toggles full_width on and off over the pipe.
+    let sh_sp = Key { kind: SPACE, ch: 0, modifiers: 1 };
+    let t1 = a.keyk(10, sh_sp);
+    check(t1.handled && t1.full_width, "Shift+Space turns full_width on");
+    let t2 = a.keyk(10, sh_sp);
+    check(t2.handled && !t2.full_width, "Shift+Space turns full_width off");
+
+    // 6. Hot-reload to `key_scheme = 0` clears full_width and forces `SetFullWidth(true)` to return `false`.
+    let _ = a.call(&ClientMsg::SetFullWidth { ctx: 10, on: true });
+    s.key_scheme = 0;
+    engine::apply_settings_in_place(&s);
+    let s0_fw = match a.call(&ClientMsg::SetFullWidth { ctx: 10, on: true }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("scheme 0 SetFullWidth did not return Out"),
+    };
+    check(!s0_fw.full_width, "scheme 0 forces SetFullWidth(true) to false");
+    s.key_scheme = 1;
+    engine::apply_settings_in_place(&s);
+
+    // 7. 4096 cap (`FULL_WIDTH_MAX`) on connection B stays bounded and evicts prior entries cleanly.
+    for i in 1u64..=4097u64 {
+        let r = match b.call(&ClientMsg::SetFullWidth { ctx: i, on: true }) {
+            ServerMsg::Out(o) => o,
+            _ => fail("4096-cap SetFullWidth did not return Out"),
+        };
+        check(r.full_width, "SetFullWidth within/at cap succeeds");
+    }
+    // After inserting 4097th distinct ctx, ctx 1 was cleared while ctx 4097 stays active.
+    let c1_after_cap = b.keyk(1, kind(SPACE));
+    check(!c1_after_cap.full_width && !c1_after_cap.handled, "evicted ctx 1 is back to half-width after FULL_WIDTH_MAX clear");
+    let c4097_after_cap = b.keyk(4097, kind(SPACE));
+    check(c4097_after_cap.full_width && c4097_after_cap.commit == w("\u{3000}"), "newest ctx 4097 stays full-width after cap clear");
+
+    a.send(&ClientMsg::Release { ctx: 10 });
+    b.send(&ClientMsg::Release { ctx: 4097 });
 }

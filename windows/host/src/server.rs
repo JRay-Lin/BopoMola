@@ -24,7 +24,7 @@ use crate::token::{self, Facts};
 use shanjie_win_proto::ids::IDS;
 use shanjie_win_proto::settings;
 use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, MenuAction, ServerMsg};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -890,6 +890,63 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
     }
 }
 
+/// Per-connection cap on tracked `ctx` full-width entries (`WIN-S1-FW-CAPSHIFT-1`, SEC-03).
+const FULL_WIDTH_MAX: usize = 4096;
+
+/// Clears per-connection `full_width` when `out_gen` advances past `fw_cfg_gen`, and returns
+/// whether the live configuration allows full-width (`key_scheme ∈ {1, 2} && layout <= 1`).
+fn sync_full_width_gen(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, out_gen: u64) -> bool {
+    if out_gen != 0 && out_gen != *fw_cfg_gen {
+        full_width.clear();
+        *fw_cfg_gen = out_gen;
+    }
+    engine::full_width_allowed()
+}
+
+/// Stamps authoritative `Out.full_width` for `ctx` on any `Out`-bearing reply (`SEC-06`).
+fn stamp_out_full_width(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, ctx: u64, out: &mut proto::Out) {
+    let allowed = sync_full_width_gen(full_width, fw_cfg_gen, out.config_gen);
+    if !allowed {
+        full_width.remove(&ctx);
+    }
+    out.full_width = allowed && full_width.contains(&ctx);
+}
+
+/// Updates per-connection `full_width` after `engine::key_with_full_width` returns `(ans, fw)`
+/// and returns the authoritative post-key full-width flag for `ctx`.
+#[allow(clippy::too_many_arguments)]
+fn apply_post_key_full_width(
+    full_width: &mut HashSet<u64>,
+    fw_cfg_gen: &mut u64,
+    ctx: u64,
+    fw_in: bool,
+    fw: bool,
+    layout_ok: bool,
+    out_config_gen: Option<u64>,
+    post_layout_ok: impl FnOnce() -> bool,
+) -> bool {
+    let mut post_fw_ok = layout_ok;
+    let mut post_fw = fw;
+    if let Some(out_gen) = out_config_gen {
+        if out_gen != 0 && out_gen != *fw_cfg_gen {
+            full_width.clear();
+            *fw_cfg_gen = out_gen;
+            post_fw_ok = post_layout_ok();
+            post_fw = fw != fw_in;
+        }
+    }
+    if post_fw_ok && post_fw {
+        if full_width.len() >= FULL_WIDTH_MAX && !full_width.contains(&ctx) {
+            full_width.clear();
+        }
+        full_width.insert(ctx);
+        true
+    } else {
+        full_width.remove(&ctx);
+        false
+    }
+}
+
 fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     let Ok(first) = p.read_frame(soon(HELLO)) else { return };
     let mut session = HostSession::default();
@@ -927,6 +984,8 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     // may only narrow write authority, never widen it.
     let may_learn_write = startup::may_learn_write(client.app_container, client.restricted, client.elevated, client.integrity);
     let may_learn_read = startup::may_learn_read(client.app_container, client.restricted, client.integrity);
+    let mut full_width: HashSet<u64> = HashSet::new();
+    let mut fw_cfg_gen: u64 = engine::config_gen();
     loop {
         let Ok(f) = p.read_frame(None) else { return };
         let t0 = timing::now_us();
@@ -934,8 +993,29 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::Key { ctx, key, allow_learning, mut left_context }) => {
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let sanitized = proto::Key { modifiers: startup::sanitize_modifiers(key.modifiers), ..key };
-                let m = match engine::key_with_context_and_auth(Owner { conn, ctx }, sanitized, policy, &left_context, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                let cur_gen = engine::config_gen();
+                if cur_gen != fw_cfg_gen {
+                    full_width.clear();
+                    fw_cfg_gen = cur_gen;
+                }
+                let fw_ok = engine::full_width_allowed();
+                let fw_in = fw_ok && full_width.contains(&ctx);
+                let (ans, fw_out) = engine::key_with_full_width(Owner { conn, ctx }, sanitized, policy, &left_context, auth, fw_in);
+                let m = match ans {
+                    Answer::Out(mut o) => {
+                        let eff = apply_post_key_full_width(
+                            &mut full_width,
+                            &mut fw_cfg_gen,
+                            ctx,
+                            fw_in,
+                            fw_out,
+                            fw_ok,
+                            Some(o.config_gen),
+                            engine::full_width_allowed,
+                        );
+                        o.full_width = eff;
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -948,7 +1028,11 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => {
-                if !send(p, seq, &ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))) {
+                let mut polled = engine::poll(Owner { conn, ctx }, snap);
+                if let proto::PollResult::Snapshot { ref mut out, .. } = polled.what {
+                    stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, out);
+                }
+                if !send(p, seq, &ServerMsg::Polled(polled)) {
                     return;
                 }
             }
@@ -961,7 +1045,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 // PROTO 10: the client's flag only narrows the token's gate (the text service sends `true`).
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let m = match engine::pick_with_auth(Owner { conn, ctx }, index, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Out(mut o) => {
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -973,7 +1060,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
                 let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
                 let m = match engine::page_with_auth(Owner { conn, ctx }, delta, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Out(mut o) => {
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -985,10 +1075,35 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on, allow_learning }) => {
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let m = match engine::set_ascii_with_auth(Owner { conn, ctx }, on, auth) {
-                    Answer::Out(o) => {
+                    Answer::Out(mut o) => {
                         if !o.core_error && !o.took_over {
                             diag::record_ascii(if on { "ascii_on" } else { "ascii_off" });
                         }
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
+                    Answer::Busy => ServerMsg::Busy,
+                    Answer::NotReady => ServerMsg::NotReady,
+                };
+                if !send(p, seq, &m) {
+                    return;
+                }
+            }
+            Accept::Msg(seq, ClientMsg::SetFullWidth { ctx, on }) => {
+                // SEC-03: per-context volatile input state; zero learning/disk/diag writes; allowed for all authenticated clients.
+                let m = match engine::set_full_width(Owner { conn, ctx }, on) {
+                    Answer::Out(mut o) => {
+                        let allowed = sync_full_width_gen(&mut full_width, &mut fw_cfg_gen, o.config_gen);
+                        let eff = allowed && !o.core_error && o.full_width;
+                        if eff {
+                            if full_width.len() >= FULL_WIDTH_MAX && !full_width.contains(&ctx) {
+                                full_width.clear();
+                            }
+                            full_width.insert(ctx);
+                        } else {
+                            full_width.remove(&ctx);
+                        }
+                        o.full_width = eff;
                         ServerMsg::Out(o)
                     }
                     Answer::Busy => ServerMsg::Busy,
@@ -1034,7 +1149,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(_, ClientMsg::Release { ctx }) => engine::release(Owner { conn, ctx }),
-            Accept::Msg(_, ClientMsg::Reset { .. }) => engine::drop_connection(conn),
+            Accept::Msg(_, ClientMsg::Reset { .. }) => {
+                full_width.clear();
+                engine::drop_connection(conn);
+            }
             _ => return,
         }
     }

@@ -717,7 +717,9 @@ impl Engine {
         let by_screen = matches!(k.kind, KeyKind::Down | KeyKind::Enter)
             || (self.key_scheme == 1
                 && self.drun_is_s1()
-                && ((k.kind == KeyKind::Char && k.modifiers == MOD_SHIFT && k.ch.is_ascii_alphabetic())
+                && ((k.kind == KeyKind::Char
+                    && (k.modifiers == MOD_SHIFT || k.modifiers == (MOD_SHIFT | MOD_CAPSLOCK))
+                    && k.ch.is_ascii_alphabetic())
                     || (k.kind == KeyKind::Char && k.modifiers == 0 && k.ch == '`')
                     || self.ms_punct_of(k.ch, k.modifiers, k.kind == KeyKind::Char).is_some()));
         let (commit, _) = self.digit_end(by_screen)?;

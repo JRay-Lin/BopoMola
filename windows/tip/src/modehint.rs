@@ -21,6 +21,10 @@ pub const GLYPH_ENGLISH: u16 = 0x82F1;
 pub const GLYPH_SIMPLIFIED: u16 = 0x7C21;
 /// `'繁'` (`U+7E41`) shown when toggling Simplified Chinese output off (`Ctrl+Alt+G`).
 pub const GLYPH_TRADITIONAL: u16 = 0x7E41;
+/// `'全'` (`U+5168`) shown when toggling full-width mode on (`Shift+Space` / taskbar menu).
+pub const GLYPH_FULL_WIDTH: u16 = 0x5168;
+/// `'半'` (`U+534A`) shown when toggling full-width mode off (`Shift+Space` / taskbar menu).
+pub const GLYPH_HALF_WIDTH: u16 = 0x534A;
 
 /// Shanjie light-theme vermilion seal color (`#B83A2E`, matched to `windows/setup-ui/src/theme.rs`).
 pub const SEAL_VERMILION_LIGHT: u32 = 0xB83A2E;
@@ -65,6 +69,15 @@ pub const fn simplified_hint_glyph(simplified: bool) -> u16 {
         GLYPH_SIMPLIFIED
     } else {
         GLYPH_TRADITIONAL
+    }
+}
+
+/// Returns the UTF-16 code unit for the full-width / half-width toggle glyph (`'全'` when `full_width`, `'半'` otherwise).
+pub const fn full_width_hint_glyph(full_width: bool) -> u16 {
+    if full_width {
+        GLYPH_FULL_WIDTH
+    } else {
+        GLYPH_HALF_WIDTH
     }
 }
 
@@ -118,7 +131,7 @@ pub fn place_mode_hint(anchor: Rect, w: i32, h: i32, work: Rect) -> (i32, i32) {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{mode_hint_glyph, place_mode_hint, seal_style, simplified_hint_glyph};
+    use super::{full_width_hint_glyph, mode_hint_glyph, place_mode_hint, seal_style, simplified_hint_glyph};
     use crate::candlayout::{self, Metrics, Rect};
     use crate::dll;
     use crate::guard;
@@ -501,12 +514,14 @@ mod win_impl {
     enum HintKind {
         Mode { ascii: bool },
         Simplified { simplified: bool },
+        FullWidth { full_width: bool },
     }
 
     fn draw(d2d: &ID2D1Factory, dw: &IDWriteFactory, m: &Metrics, dpi: u32, kind: HintKind, light: bool) -> Option<Frame> {
         let (style, glyph_u16) = match kind {
             HintKind::Mode { ascii } => (seal_style(ascii, light), mode_hint_glyph(ascii)),
             HintKind::Simplified { simplified } => (seal_style(false, light), simplified_hint_glyph(simplified)),
+            HintKind::FullWidth { full_width } => (seal_style(!full_width, light), full_width_hint_glyph(full_width)),
         };
         let border_px = candlayout::scale(style.border_dip, dpi).max(1);
         let (w, h) = m.mode_hint_size();
@@ -597,6 +612,14 @@ mod win_impl {
     /// near `target`, auto-hiding after 1.0 s (closed API; R2 / S11).
     pub fn show_simplified(target: HintTarget, simplified: bool) {
         if !guard::run(false, || show_inner(target, HintKind::Simplified { simplified }), hide_now) {
+            hide();
+        }
+    }
+
+    /// Shows `"全"` (`full_width == true`, filled Vermilion Seal) or `"半"` (`full_width == false`, hollow seal)
+    /// near `target` (which MUST come from `capture_from_context`), auto-hiding after 1.0 s (closed API; R2 / S11).
+    pub fn show_full_width(target: HintTarget, full_width: bool) {
+        if !guard::run(false, || show_inner(target, HintKind::FullWidth { full_width }), hide_now) {
             hide();
         }
     }
@@ -694,7 +717,7 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{attempted, capture_from_context, destroy, hide, show, show_simplified, HintTarget};
+pub use win_impl::{attempted, capture_from_context, destroy, hide, show, show_full_width, show_simplified, HintTarget};
 #[cfg(all(windows, test))]
 pub use win_impl::window_for_test;
 
@@ -723,6 +746,20 @@ mod tests {
         assert_ne!(GLYPH_SIMPLIFIED, GLYPH_ENGLISH);
         assert_ne!(GLYPH_TRADITIONAL, GLYPH_CHINESE);
         assert_ne!(GLYPH_TRADITIONAL, GLYPH_ENGLISH);
+    }
+
+    #[test]
+    fn full_width_hint_glyph_returns_full_and_half_chars() {
+        assert_eq!(GLYPH_FULL_WIDTH, 0x5168);
+        assert_eq!(GLYPH_HALF_WIDTH, 0x534A);
+        assert_eq!(full_width_hint_glyph(true), GLYPH_FULL_WIDTH);
+        assert_eq!(char::from_u32(u32::from(full_width_hint_glyph(true))), Some('全'));
+        assert_eq!(full_width_hint_glyph(false), GLYPH_HALF_WIDTH);
+        assert_eq!(char::from_u32(u32::from(full_width_hint_glyph(false))), Some('半'));
+        for other in [GLYPH_CHINESE, GLYPH_ENGLISH, GLYPH_SIMPLIFIED, GLYPH_TRADITIONAL] {
+            assert_ne!(GLYPH_FULL_WIDTH, other);
+            assert_ne!(GLYPH_HALF_WIDTH, other);
+        }
     }
 
     #[test]

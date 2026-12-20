@@ -1105,7 +1105,7 @@ fn truncate_previous_ascii_word(run: &mut String) {
     run.truncate(start);
 }
 
-/// The full-width form of a printable ASCII character under the full-width state (docs/spec/keys-and-composition.md §4.1.2): U+3000 for the space; the
+/// The full-width form of a printable ASCII character under key scheme 2's full-width state (docs/spec/keys-and-composition.md §4.1.2): U+3000 for the space; the
 /// full-width letters, digits and symbols (U+FF01..U+FF5E) for the rest, except the nine marks libchewing writes as its own symbol.
 fn full_ascii(c: char) -> char {
     match c {
@@ -1122,6 +1122,48 @@ fn full_ascii(c: char) -> char {
         '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
         _ => c,
     }
+}
+
+/// Pure Unicode full-width form of a printable ASCII character for key scheme 1
+/// (`docs/spec/keys-and-composition.md` §4.1.1): U+3000 for Space and U+FF01..=U+FF5E for `'!'..='~'`.
+fn full_ascii_s1(c: char) -> char {
+    match c {
+        ' ' => '\u{3000}',
+        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Resolves a keycap + modifier in key scheme 1's idle ASCII full-width state to its pure Unicode
+/// full-width character (`full_ascii_s1`). Handles plain, `MOD_SHIFT`, `MOD_CAPSLOCK`, and
+/// `MOD_SHIFT | MOD_CAPSLOCK` only; any other modifier returns `None`.
+fn idle_ascii_fw_char(ch: char, m: u32) -> Option<char> {
+    let ascii = match m {
+        0 if ('!'..='~').contains(&ch) => ch,
+        MOD_SHIFT => {
+            if ch.is_ascii_alphabetic() {
+                ch.to_ascii_uppercase()
+            } else {
+                HALF_PUNCT_SHIFT.iter().find(|e| e.keycap == ch)?.ascii
+            }
+        }
+        MOD_CAPSLOCK if ('!'..='~').contains(&ch) => {
+            if ch.is_ascii_alphabetic() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            }
+        }
+        m if m == (MOD_SHIFT | MOD_CAPSLOCK) => {
+            if ch.is_ascii_alphabetic() {
+                ch.to_ascii_lowercase()
+            } else {
+                HALF_PUNCT_SHIFT.iter().find(|e| e.keycap == ch)?.ascii
+            }
+        }
+        _ => return None,
+    };
+    Some(full_ascii_s1(ascii))
 }
 /// Key scheme 1 rule 1m (docs/spec/keys-and-composition.md §4.1.1): the 6 empirically measured Win11 Microsoft Bopomofo
 /// `Ctrl+<symbol>` full-width punctuation keys; all other `Ctrl+<key>` (including `Ctrl+\`) pass through.
@@ -4958,8 +5000,8 @@ impl Engine {
         self.handled().map(Some)
     }
 
-    /// The full-width state (docs/spec/keys-and-composition.md §4.1.2; default off): the shell sets it before every key, and reads it back (`full_width`) after the key because
-    /// `Shift+Space` toggles it under key scheme 2. It changes keys only under key scheme 2. The next key reads it; nothing shown changes, so the snapshot equals the output before the call.
+    /// The full-width state (docs/spec/keys-and-composition.md §4.1.1, §4.1.2; default off): the shell sets it before every key, and reads it back (`full_width`) after the key because
+    /// `Shift+Space` toggles it under key schemes 1 and 2 on Zhuyin layouts (`layout <= 1`). The next key reads it; nothing shown changes, so the snapshot equals the output before the call.
     pub fn set_full_width(&mut self, on: bool) -> Result<Output, EngineError> {
         // The Linux engine calls this before every key with the state it holds, so only a change clears the short-word mark (`setting_changed`).
         if on != self.full_width {
@@ -6156,8 +6198,18 @@ impl Engine {
         if let Some((t, (u, syl))) = closing.and_then(|t| Some((t, self.mixed_split(t)?))) {
             return self.run_split(u, syl, t);
         }
-        if k.kind == KeyKind::Char && (m == 0 || m == MOD_SHIFT) && k.ch.is_ascii_alphabetic() {
+        if k.kind == KeyKind::Char
+            && (m == 0 || m == MOD_SHIFT || (self.key_scheme == 1 && m == (MOD_SHIFT | MOD_CAPSLOCK)))
+            && k.ch.is_ascii_alphabetic()
+        {
             let c = if m == MOD_SHIFT { k.ch.to_ascii_uppercase() } else { k.ch.to_ascii_lowercase() };
+            if self.fw() && self.key_scheme == 1 && self.ascii && m == MOD_SHIFT {
+                let sent = self.end_run()?;
+                let p = self.full_ascii_for_scheme(c);
+                let mut o = self.insert_punct(p)?;
+                o.commit.insert_str(0, &sent);
+                return Ok(o);
+            }
             let commit = self.run_push(c)?;
             self.pred_dirty = true; // docs/spec/prediction.md §3.5: the run's row follows its letters
             return Ok(self.view(true, commit));
@@ -10838,8 +10890,33 @@ impl Engine {
         if self.key_scheme == 0 && !ms && k.kind == KeyKind::Backspace && m == MOD_OPTION && !self.composition_empty() {
             return self.delete_previous_word();
         }
+        // Key scheme 1 (Zhuyin layouts only): while composing (or with candidates / backtick leader open) in Chinese mode,
+        // `CapsLock+Shift+letter` bypasses rule 1 so rule 2n / full-width Shift+letter emits lower-case, `run_key` pushes lower-case,
+        // `drun_boundary` settles by screen, and `candidate_key_ms` eats it.
+        let ms_caps_shift_letter = ms
+            && !self.ascii
+            && is_char
+            && m == (MOD_SHIFT | MOD_CAPSLOCK)
+            && k.ch.is_ascii_alphabetic()
+            && (!self.composition_empty() || self.cands.is_some() || self.backtick_leader);
+        // Key scheme 1 (Zhuyin layouts only): idle ASCII full-width direct commit (empty preedit, no underline, regardless of `ascii_on()`).
+        let ms_idle_ascii_fw = ms
+            && self.ascii
+            && self.fw()
+            && self.composition_empty()
+            && self.cands.is_none()
+            && self.pred_sel.is_none()
+            && self.drun.is_none();
+        let ms_idle_ascii_fw_char = if ms_idle_ascii_fw && is_char {
+            idle_ascii_fw_char(k.ch, m)
+        } else {
+            None
+        };
         // 1: pass through, no state change.
-        if m & (MOD_OPTION | MOD_COMMAND | MOD_CAPSLOCK) != 0 || (m & MOD_CONTROL != 0 && !ctrl_bs && !menu_ctrl) {
+        if m & (MOD_OPTION | MOD_COMMAND) != 0
+            || (m & MOD_CAPSLOCK != 0 && !ms_caps_shift_letter && ms_idle_ascii_fw_char.is_none())
+            || (m & MOD_CONTROL != 0 && !ctrl_bs && !menu_ctrl)
+        {
             return self.passthrough(String::new());
         }
         // Rule 16u: any other key that gets past rules 1 and 5q ends a run of Up presses (the ones above that change the composition, ⌘⌫ and rule 1m's Ctrl+<symbol> keys,
@@ -10847,11 +10924,14 @@ impl Engine {
         if k.kind != KeyKind::Up {
             self.up_run = None;
         }
-        // Key scheme 2, `Shift+Space` (docs/spec/keys-and-composition.md §4.1.2): with nothing unfinished and no run, row or digit run open it toggles the full-width state, in the ASCII state too; with
-        // a window open it is eaten (libchewing's selecting state). With an unfinished syllable it is the Space that closes it (rule 10), with a run open the run's.
-        if self.key_scheme == 2
+        // Key schemes 1 and 2 (Zhuyin layouts), `Shift+Space` (docs/spec/keys-and-composition.md §4.1.1, §4.1.2): with nothing unfinished
+        // and no backtick leader, run, row or digit run open it toggles the full-width state, in the ASCII state too; with a window open
+        // it is eaten. When a candidate window is open, scheme 1 respects the window's latched `c.ms` (docs/spec/keys-and-composition.md §4.1.1)
+        // so a scheme-0 horizontal window still pages on Space even after `set_key_scheme(1)`.
+        if (ms || self.key_scheme == 2)
             && k.kind == KeyKind::Space
             && m == MOD_SHIFT
+            && !self.backtick_leader
             && self.run.is_empty()
             && self.drun.is_none()
             && self.pred_sel.is_none()
@@ -10863,6 +10943,19 @@ impl Engine {
             }
             self.mark_noop();
             return self.handled();
+        }
+        // Key scheme 1, full-width state, idle ASCII state: commit full-width Space / printable ASCII directly (empty preedit, no underline).
+        if ms_idle_ascii_fw {
+            if k.kind == KeyKind::Space && m == 0 {
+                self.clear_pred();
+                self.clear_left();
+                return Ok(self.view(true, "\u{3000}".to_string()));
+            }
+            if let Some(out_c) = ms_idle_ascii_fw_char {
+                self.clear_pred();
+                self.clear_left();
+                return Ok(self.view(true, out_c.to_string()));
+            }
         }
         // Key scheme 2, full-width state, ASCII state: Space with no run open types a full-width space unit (a run open: Space ends it, as below).
         if self.ascii && self.fw() && k.kind == KeyKind::Space && m == 0 && self.ascii_on() && self.run.is_empty() && self.cands.is_none() && self.pred_sel.is_none() && self.drun.is_none() {
@@ -10907,11 +11000,11 @@ impl Engine {
                 self.run_ascii = !self.run.is_empty();
                 self.clear_pend();
             }
-            // Key scheme 2, full-width state: every character, a letter or digit too, settles the run and goes in as its own full-width unit.
+            // Key schemes 1 and 2, full-width state (non-empty composition, or scheme 2 idle): every character, a letter or digit too, settles the run and goes in as its own full-width unit.
             let fw = self.fw();
             if fw || !(k.ch.is_ascii_alphanumeric() || ",.;/-".contains(k.ch)) {
                 let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
-                let p = if fw { full_ascii(k.ch) } else { k.ch };
+                let p = if fw { self.full_ascii_for_scheme(k.ch) } else { k.ch };
                 let mut o = self.insert_token(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None)?;
                 o.commit.insert_str(0, &sent);
                 return Ok(o);
@@ -10938,7 +11031,7 @@ impl Engine {
                 let fw = self.fw();
                 if fw || !matches!(k.ch, '0'..='9' | '.' | '/' | '-') {
                     let sent = if self.run.is_empty() { String::new() } else { self.end_run()? };
-                    let p = if fw { full_ascii(k.ch) } else { k.ch };
+                    let p = if fw { self.full_ascii_for_scheme(k.ch) } else { k.ch };
                     let mut o = self.insert_token(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None)?;
                     o.commit.insert_str(0, &sent);
                     return Ok(o);
@@ -11016,7 +11109,7 @@ impl Engine {
         // NUMPAD-1: unmodified keypad key while a digit run or English run is open settles/extends the run cleanly.
         if is_keypad && self.drun.is_some() {
             let (sent, _) = self.digit_end(true)?;
-            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let p = if self.fw() { self.full_ascii_for_scheme(k.ch) } else { k.ch };
             if !self.syls.is_empty() || !sent.is_empty() {
                 let mut o = self.insert_punct(p)?;
                 o.commit.insert_str(0, &sent);
@@ -11037,7 +11130,7 @@ impl Engine {
                 return Ok(self.view(true, commit));
             }
             let sent = self.end_run()?;
-            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let p = if self.fw() { self.full_ascii_for_scheme(k.ch) } else { k.ch };
             let mut o = self.insert_punct(p)?;
             o.commit.insert_str(0, &sent);
             return Ok(o);
@@ -11094,24 +11187,29 @@ impl Engine {
                 return self.handled();
             }
             // Key scheme 1, rule 2m (docs/spec/keys-and-composition.md §4.1.1, step 7): all 21 Shift+<symbol> keys and
-            // 5 plain non-Zhuyin/non-tone symbol keys (`[ ] \ ' =`) produce half-width ASCII (half_punct_of and Mac rule 2 do not run).
-            // With a window open they are eaten (K24a). Nothing composed: passed on (K8). Only an unfinished syllable: it
-            // goes and the character is committed, never passed on (K9; IMM32 drops a claimed-then-passed key,
-            // docs/spec/windows-tip.md §5.4). Otherwise the character becomes a half-width unit at the cursor (K10, K9a).
+            // 5 plain non-Zhuyin/non-tone symbol keys (`[ ] \ ' =`) produce half-width ASCII (or `full_ascii_s1` in the
+            // full-width state; half_punct_of and Mac rule 2 do not run). With a window open they are eaten (K24a).
+            // Nothing composed: passed on in half-width (K8), or committed directly with empty preedit in full-width.
+            // Only an unfinished syllable: it goes and the character is committed, never passed on (K9; IMM32 drops a
+            // claimed-then-passed key, docs/spec/windows-tip.md §5.4). Otherwise the character becomes a unit at the cursor (K10, K9a).
             if let Some(c) = self.ms_punct_of(k.ch, m, is_char) {
+                let out_c = if self.fw() { self.full_ascii_for_scheme(c) } else { c };
                 if self.cands.is_some() {
                     self.mark_noop();
                     return self.handled();
                 }
                 if !self.syls.is_empty() {
-                    return self.insert_punct(c);
+                    return self.insert_punct(out_c);
                 }
                 if self.pend.iter().any(Option::is_some) {
                     self.clear_pend();
                     self.clear_left(); // the app's text changes under the cursor, as at a rule 22 pass-through
-                    return Ok(self.view(true, c.to_string()));
+                    return Ok(self.view(true, out_c.to_string()));
                 }
                 self.clear_left();
+                if self.fw() {
+                    return Ok(self.view(true, out_c.to_string()));
+                }
                 return self.passthrough(String::new());
             }
         } else {
@@ -11135,10 +11233,12 @@ impl Engine {
             }
         }
         let plain = m == 0;
-        // Key scheme 2, full-width state (docs/spec/keys-and-composition.md §4.1.2): Shift+letter is the full-width capital, before an English run could open. Nothing composed: it is
-        // sent at once; otherwise it becomes a unit at the cursor (an unfinished syllable goes).
-        if self.fw() && is_char && m == MOD_SHIFT && k.ch.is_ascii_alphabetic() && !self.ascii && self.cands.is_none() {
-            let p = full_ascii(k.ch.to_ascii_uppercase());
+        // Key schemes 1 and 2, full-width state (docs/spec/keys-and-composition.md §4.1.1, §4.1.2): Shift+letter (and under scheme 1 while composing,
+        // Caps+Shift+letter -> full-width lower-case; also non-empty ASCII composition in scheme 1) before an English run could open. Nothing composed:
+        // it is sent at once; otherwise it becomes a unit at the cursor (an unfinished syllable goes).
+        if self.fw() && is_char && (m == MOD_SHIFT || ms_caps_shift_letter) && k.ch.is_ascii_alphabetic() && (!self.ascii || ms) && self.cands.is_none() {
+            let ch = if m & MOD_CAPSLOCK != 0 { k.ch.to_ascii_lowercase() } else { k.ch.to_ascii_uppercase() };
+            let p = self.full_ascii_for_scheme(ch);
             if !self.syls.is_empty() {
                 return self.insert_punct(p);
             }
@@ -11146,18 +11246,18 @@ impl Engine {
             self.clear_left();
             return Ok(self.view(true, p.to_string()));
         }
-        // Key scheme 1, K3, K3a and K7 (before step 8, with no window open; with one, K24 eats the key in `candidate_key_ms`): Shift+letter. Only an unfinished
-        // syllable: it goes and the upper-case letter is committed (K3). Otherwise the letter becomes a half-width unit at the cursor (K3a after the unfinished
-        // syllable went, K7). Nothing composed: the rules below (rule 22, or an English run).
-        if ms && is_char && m == MOD_SHIFT && k.ch.is_ascii_alphabetic() && self.cands.is_none() {
-            let upper = k.ch.to_ascii_uppercase();
+        // Key scheme 1, K3, K3a and K7 (before step 8, with no window open; with one, K24 eats the key in `candidate_key_ms`): Shift+letter
+        // (or Caps+Shift+letter while composing, emitting lower-case). Only an unfinished syllable: it goes and the letter is committed (K3).
+        // Otherwise the letter becomes a half-width unit at the cursor (K3a after the unfinished syllable went, K7). Nothing composed: the rules below (rule 22, or an English run).
+        if ms && is_char && (m == MOD_SHIFT || ms_caps_shift_letter) && k.ch.is_ascii_alphabetic() && self.cands.is_none() {
+            let letter = if m & MOD_CAPSLOCK != 0 { k.ch.to_ascii_lowercase() } else { k.ch.to_ascii_uppercase() };
             if !self.syls.is_empty() {
-                return self.insert_punct(upper);
+                return self.insert_punct(letter);
             }
             if self.pend.iter().any(Option::is_some) {
                 self.clear_pend();
                 self.clear_left();
-                return Ok(self.view(true, upper.to_string()));
+                return Ok(self.view(true, letter.to_string()));
             }
         }
         // docs/spec/english-mixed.md §4.1: Shift+letter starts an English run (the letter in upper case, from the keycap and Shift).
@@ -11177,7 +11277,7 @@ impl Engine {
         }
         // NUMPAD-1: remaining unmodified keypad keys (no open window, or window just closed under schemes 0/2).
         if is_keypad {
-            let p = if self.fw() { full_ascii(k.ch) } else { k.ch };
+            let p = if self.fw() { self.full_ascii_for_scheme(k.ch) } else { k.ch };
             if !self.syls.is_empty() {
                 return self.insert_punct(p);
             }
@@ -11323,13 +11423,15 @@ impl Engine {
             KeyKind::Space if m == 0 && !row_space && !self.space_hold && (self.space_commits() || (self.space_behavior != 0 && !ms)) => {
                 return self.pref_space_key().unwrap_or_else(|| self.handled());
             }
-            // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space.
+            // docs/spec/english-mixed.md §5.4 (English mixing on): Space right after an English token or a space unit types a space
+            // (U+3000 in key scheme 1's full-width state).
             KeyKind::Space if self.cursor > 0 && self.breaks_with_space(self.cursor - 1) => {
                 self.pred_dirty = true; // docs/spec/english-mixed.md §8: the row behind English reaches the space unit (empty without the table, as before)
-                return self.insert_token(format!("{PUNCT_PREFIX} "), Some(" ".to_string()), None);
+                let sp = if ms && self.fw() { "\u{3000}" } else { " " };
+                return self.insert_token(format!("{PUNCT_PREFIX}{sp}"), Some(sp.to_string()), None);
             }
-            // Key scheme 1, K5: Space types a half-width space unit; only Down opens the window.
-            KeyKind::Space if ms => return self.insert_punct(' '),
+            // Key scheme 1, K5: Space types a space unit (U+3000 in full-width state, half-width otherwise); only Down opens the window.
+            KeyKind::Space if ms => return self.insert_punct(if self.fw() { '\u{3000}' } else { ' ' }),
             // In front of one (cursor 0) Space opens nothing: the writings list opens with Down only.
             KeyKind::Space if self.cursor == 0 && self.breaks_with_space(0) => self.nothing(old),
             // Key scheme 1, rule 15d: Down opens the window anchored by cursor (`ms_down_anchor`) with the item shown over its span first.
@@ -11518,7 +11620,7 @@ impl Engine {
 
     /// Key scheme 1's rules 3-8 (docs/spec/keys-and-composition.md §4.1, K12-K17 and K21-K24) for a vertical window that opened under it: the visible range is a whole
     /// page, so `first` stays a multiple of `PAGE_SIZE` and `sel` inside `first..first + PAGE_SIZE`. No key that reaches here closes the window and goes on (rule 8): each is
-    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter) change nothing. Always `Ok(true)`. Under `key_scheme == 1`,
+    /// consumed, and the ones without a row (Backspace, Tab, Right, Left, Home, Delete, a Zhuyin key, Shift+letter, Caps+Shift+letter) change nothing. Always `Ok(true)`. Under `key_scheme == 1`,
     /// symbol keys (rule 2m) and the 6 `Ctrl+<symbol>` keys (rule 1m) never get here: steps 3 and 7 handle them before `candidate_key_ms` (`Ctrl+\` passes through at rule 1).
     fn candidate_key_ms(&mut self, k: Key) -> Result<bool, EngineError> {
         let Some(c) = &mut self.cands else { return Ok(false) };
@@ -11656,9 +11758,18 @@ impl Engine {
                 || (self.punct_layout == 3 && !matches!(self.layout, Layout::Flypy | Layout::Pinyin)))
     }
 
-    /// The full-width state in force: set, and under key scheme 2.
+    /// Full-width form of a printable ASCII character for the active key scheme:
+    /// scheme 1 uses pure Unicode full-width (`full_ascii_s1`); scheme 2 keeps `full_ascii`.
+    fn full_ascii_for_scheme(&self, c: char) -> char {
+        if self.key_scheme == 1 { full_ascii_s1(c) } else { full_ascii(c) }
+    }
+
+    /// The full-width state in force: under key scheme 2 (preserved across layouts, including Flypy/Pinyin keypad),
+    /// or under key scheme 1 on Zhuyin layouts (`Standard` / `Eten`).
     fn fw(&self) -> bool {
-        self.full_width && self.key_scheme == 2
+        self.full_width
+            && (self.key_scheme == 2
+                || (self.key_scheme == 1 && matches!(self.layout, Layout::Standard | Layout::Eten)))
     }
 
     /// The keys that open the symbol menu under key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the plain backtick, `Ctrl+0` and `Ctrl+1`, outside the ASCII state.

@@ -410,6 +410,7 @@ mod tests {
             handled: false,
             pending: false,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             preedit: vec![],
             cursor_utf16: 0,

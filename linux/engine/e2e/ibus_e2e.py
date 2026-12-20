@@ -2322,13 +2322,21 @@ def main():
         return any(pred(r) for r in c.mode_registers[n_reg:])
 
     n_reg = len(c.mode_registers)
+    write_settings("KeyScheme=0\nCandidateVertical=0\n")
+    t0 = time.time()
+    while time.time() - t0 < 15 and not wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r, limit=0.6):
+        pump(0.2)
+    check("KeyScheme=0 registers InputMode without FullWidth",
+          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r, limit=1),
+          repr(c.mode_registers[n_reg:]))
+    n_reg = len(c.mode_registers)
     write_settings("KeyScheme=1\nCandidateVertical=0\n")
     t0 = time.time()
     while time.time() - t0 < 15 and shift_comma(c) != PASSED_THROUGH:
         pump(0.5)
     check("hot reload to KeyScheme=1 within 15 s: Shift+, passes through", time.time() - t0 < 15)
-    check("KeyScheme=1 registers InputMode without FullWidth",
-          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r),
+    check("KeyScheme=1 registers both InputMode and FullWidth",
+          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" in r),
           repr(c.mode_registers[n_reg:]))
     n_reg = len(c.mode_registers)
     write_settings("KeyScheme=2\n")  # back to the Linux default key scheme (LINUX-C8); an empty file would keep the current settings
@@ -2336,8 +2344,8 @@ def main():
     while time.time() - t0 < 15 and shift_comma(c) != "，":
         pump(0.5)
     check("hot reload back to the default key scheme within 15 s", time.time() - t0 < 15)
-    check("KeyScheme=2 registers both InputMode and FullWidth",
-          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" in r),
+    check("KeyScheme=2 keeps both InputMode and FullWidth",
+          all("'FullWidth'" in r for r in c.mode_registers[n_reg:]),
           repr(c.mode_registers[n_reg:]))
 
     # A rebuild keeps writing the same learning.tsv. The layout is a rebuild-only setting (a failed rebuild keeps the old layout),
