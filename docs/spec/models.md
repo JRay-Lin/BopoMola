@@ -84,7 +84,7 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
   - macOS 的安裝程式（「這台 Mac」與「只限我的帳號」）與 `scripts/install-ime.sh`：新 bundle 先複製到同一個檔案系統的暫存位置，舊的換名移開、新的換名到位，之後才結束舊程序。Sparkle 更新與 Homebrew cask 依那兩個工具的做法整包移入（換名）；cask 在新 bundle 到位後才結束舊程序。
   - Windows MSI：升級時舊版的解除安裝先嘗試結束 `shanjie-host.exe`（結束失敗就略過），再逐檔替換；正被使用的檔由 Windows Installer 換名移開、重新開機後刪除（仍載著舊 DLL 的 App 繼續讀舊檔）。解除安裝與修復同樣先嘗試結束 `shanjie-host.exe` 再刪檔。
   - Linux 套件（`.deb`、`.rpm`）：沒有維護腳本，依套件管理員的做法先寫暫存檔再換名。
-  - 載入模式（`docs/spec/c-abi.md` §5.6）：上面的 fail closed、回碼 4 是記憶體優先的姿態。速度優先時上面十個檔（`lexicon-core.sjlx`、`tinylm.sjtl`，以及經 `BlockFile` 讀的 `bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`、`predidx-core.sjpi`）在引擎存活期間常駐唯讀映射：Linux 上外部截斷之後讀到新檔尾之後的頁會 SIGBUS、程序結束；macOS 上，開發機實測（2026-12-17）截斷之後仍讀到映射時的原內容、分數不變，但這不是系統保證的行為，也可能像 Linux 一樣程序結束，`core/tests/asset_mode_maps.rs` 的 `speed_first_truncation_faults_or_reads_the_old_bytes` 兩種結果都接受；Windows 上映射存活期間檔案不能截斷，`Mapped` 保留的 `File` handle（`FILE_SHARE_READ`）也讓別的程序開不了寫入。內容被原地改寫只會得到錯的分數或回碼 4，不會越界讀（一律經有檢查的索引；`BlockFile` 的映射底層對映射長度檢查，越界和檔案底層一樣以 `IO_PANIC_MSG` 結束）。評測 CLI 用 `--asset-mode speed` 時不要原地覆蓋 `data/lm/` 與 `data/lexicon/` 的檔。
+  - 載入模式（`docs/spec/c-abi.md` §5.6）：上面的 fail closed、回碼 4 是記憶體優先的姿態。速度優先時上面十個檔加上 `english-auto.sjea`（共十一個檔：`lexicon-core.sjlx`、`english-auto.sjea`、`tinylm.sjtl`，以及經 `BlockFile` 讀的 `bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`、`predidx-core.sjpi`）在引擎存活期間常駐唯讀映射：Linux 上外部截斷之後讀到新檔尾之後的頁會 SIGBUS、程序結束；macOS 上，開發機實測（2026-12-17）截斷之後仍讀到映射時的原內容、分數不變，但這不是系統保證的行為，也可能像 Linux 一樣程序結束，`core/tests/asset_mode_maps.rs` 的 `speed_first_truncation_faults_or_reads_the_old_bytes` 兩種結果都接受；Windows 上映射存活期間檔案不能截斷，`Mapped` 保留的 `File` handle（`FILE_SHARE_READ`）也讓別的程序開不了寫入。內容被原地改寫只會得到錯的分數或回碼 4，不會越界讀（一律經有檢查的索引；`BlockFile` 的映射底層對映射長度檢查，越界和檔案底層一樣以 `IO_PANIC_MSG` 結束）。評測 CLI 用 `--asset-mode speed` 時不要原地覆蓋 `data/lm/` 與 `data/lexicon/` 的檔。
 - `shanjie_engine_load_tinylm`：要先有成功載入的通語；檔案必須是一般檔案、不超過 64 MiB、格式正確；通語雜湊與 KN 狀態要符合檔頭（§8.1）；失敗回 3，引擎保留原本的小模型（或沒有），n-gram 照常運作。
 - `shanjie_engine_load_colloquial`：把檔案當成純二元表讀（不載入旁邊的詞類表、KN、連文表）；讀不了或格式錯回 3。
 - 錯誤只帶種類，不帶任何內容。
@@ -580,7 +580,7 @@ OpenCC 的對照表（`STCharacters`、`STPhrases`、`TWVariants`、`TWPhrases`�
 
 - 全部放在同一個資料夾 `data/lm/`。前三個一起用；`classes.sjc` 不含模型本身，`sj-wc-6-512c` 也只有這一個檔。綁定與載入規則見 §2。
 - App 裡：打包時清單上的模型放進 `Resources/`（§1.2），使用者不用另外下載。
-- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並由 `scripts/check-app.sh` 核對逐位元組相同。
+- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並於就位後建出預編譯檔 `english-auto.sjea`（`SJEA0001`，見 `docs/spec/english-mixed.md` §1.2），由 `scripts/check-app.sh` 核對 `english.tsv` 與重建之 `english-auto.sjea` 逐位元組相同。
 
 ```sh
 t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"

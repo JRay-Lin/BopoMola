@@ -250,7 +250,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'LICENSE', 'data\models.tsv',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\predidx-core.sjpi', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\mixed-words.tsv',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\english-auto.sjea', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
     'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -476,6 +476,21 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuilt).Hash.ToLowerInvariant()
     Write-Host "$got  data\lexicon\lexicon-core.sjlx (rebuilt $want)"
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
+}
+
+# english-auto.sjea (docs/spec/english-mixed.md §1.2): rebuilt from data\lexicon\english.tsv by the same evaluation CLI; must match byte for byte.
+Section 'english-auto.sjea'
+if ($files.ContainsKey('data\lexicon\english-auto.sjea')) {
+    & cargo build --release --locked --manifest-path (Join-Path $Repo 'Cargo.toml') -p cli --bin shanjie-eval
+    if ($LASTEXITCODE -ne 0) { throw "cargo build of shanjie-eval exited with $LASTEXITCODE" }
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Repo 'target' }
+    $rebuiltEng = Join-Path $Work 'english-auto.sjea'
+    & (Join-Path $target 'release\shanjie-eval.exe') engauto build --lexicon (Join-Path $Repo 'data\lexicon') --out $rebuiltEng
+    if ($LASTEXITCODE -ne 0) { throw "shanjie-eval engauto build exited with $LASTEXITCODE" }
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\lexicon\english-auto.sjea']).Hash.ToLowerInvariant()
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuiltEng).Hash.ToLowerInvariant()
+    Write-Host "$got  data\lexicon\english-auto.sjea (rebuilt $want)"
+    if ($got -ne $want) { Fail 'Files' "data\lexicon\english-auto.sjea differs from the one rebuilt from data\lexicon" }
 }
 
 # predidx-core.sjpi (docs/spec/prediction-index-binary.md §5) is optional for the core the same way: rebuilt by the same evaluation CLI from the lexicon rebuilt above
