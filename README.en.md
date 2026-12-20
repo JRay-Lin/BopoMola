@@ -150,10 +150,10 @@ Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. Choose one install
 
 ```sh
 brew install --cask nanako0129/tap/bopomola
-"$HOME/Library/Input Methods/善解輸入法.app/Contents/MacOS/shanjie" install
+"$HOME/Library/Input Methods/善解輸入法.app/Contents/Helpers/善解輸入法"
 ```
 
-The second command registers and enables BopoMola if macOS has not registered it yet. If it exits with code `3`, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
+The second command registers and enables BopoMola: when macOS asks whether to allow "善解輸入法" to enable it, click **Allow**. If it exits with code `3` and BopoMola is still not in the input menu, open **System Settings → Keyboard → Input Sources**, click **+**, select **善解輸入法** under **Traditional Chinese**, and click **Add**.
 
 **Manual** (current user account only): Download `bopomola-<version>-macos.zip` (`bopomola-<version>.zip` for v1.0.0, `shanjie-<version>.zip` for v0.9.1 and earlier) from Releases, unzip it in Finder, and run `scripts/install-ime.sh <path to extracted 善解輸入法.app>` from the repository root.
 
