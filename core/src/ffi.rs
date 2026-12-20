@@ -1147,7 +1147,7 @@ pub unsafe extern "C" fn shanjie_engine_set_punct_layout(
     rc
 }
 
-/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.2. `on` 0 (default) or 1: the full-width state, which changes keys only under key scheme 2. The shell sets it before
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.1, §4.1.2. `on` 0 (default) or 1: the full-width state, which changes keys under key schemes 1 and 2 on Zhuyin layouts (`layout <= 1`). The shell sets it before
 /// every key (the same value again keeps the short-word mark). Returns the snapshot like `set_candidate_vertical` (nothing shown changes); any other value changes nothing and returns 2; 1 when `engine` or `out` is NULL.
 ///
 /// # Safety
@@ -1177,7 +1177,7 @@ pub unsafe extern "C" fn shanjie_engine_set_full_width(engine: *mut ShanjieEngin
     rc
 }
 
-/// docs/spec/keys-and-composition.md §4.1.2: `*on` is the full-width state, 0 or 1 (`Shift+Space` toggles it under key scheme 2). Reads only, so a 4 resets nothing.
+/// docs/spec/keys-and-composition.md §4.1.1, §4.1.2: `*on` is the full-width state, 0 or 1 (`Shift+Space` toggles it under key schemes 1 and 2 on Zhuyin layouts). Reads only, so a 4 resets nothing.
 ///
 /// # Safety
 /// `engine` is NULL or a live handle; `on` is NULL or writable.

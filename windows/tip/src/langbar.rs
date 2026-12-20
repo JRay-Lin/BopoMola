@@ -109,6 +109,7 @@ pub enum MenuCmd {
     LayoutFlypy = 112,
     LayoutPinyin = 113,
     ToggleSimplifiedOutput = 114,
+    ToggleFullWidth = 115,
 }
 
 impl MenuCmd {
@@ -132,26 +133,30 @@ impl MenuCmd {
             112 => Some(Self::LayoutFlypy),
             113 => Some(Self::LayoutPinyin),
             114 => Some(Self::ToggleSimplifiedOutput),
+            115 => Some(Self::ToggleFullWidth),
             _ => None,
         }
     }
 
-    pub const fn to_proto_action(self) -> MenuAction {
+    /// Maps settings/launcher commands to `T_MENU_ACTION`; returns `None` for per-context
+    /// `ToggleFullWidth` which routes through `T_SET_FULL_WIDTH` outside `may_menu_action` (`SEC-04`).
+    pub const fn to_proto_action(self) -> Option<MenuAction> {
         match self {
-            Self::LayoutStandard => MenuAction::SetLayoutStandard,
-            Self::LayoutEten => MenuAction::SetLayoutEten,
-            Self::LayoutFlypy => MenuAction::SetLayoutFlypy,
-            Self::LayoutPinyin => MenuAction::SetLayoutPinyin,
-            Self::ToggleDemoteSensitive => MenuAction::ToggleDemoteSensitive,
-            Self::TogglePrediction => MenuAction::TogglePrediction,
-            Self::ToggleAbbreviation => MenuAction::ToggleAbbreviation,
-            Self::ToggleEnglish => MenuAction::ToggleEnglish,
-            Self::ToggleRerank => MenuAction::ToggleRerank,
-            Self::ToggleThisAppChat => MenuAction::ToggleThisAppChat,
-            Self::OpenUpdatePage => MenuAction::OpenUpdatePage,
-            Self::OpenSettings => MenuAction::OpenSettings,
-            Self::OpenClearLearning => MenuAction::OpenClearLearning,
-            Self::ToggleSimplifiedOutput => MenuAction::ToggleSimplifiedOutput,
+            Self::LayoutStandard => Some(MenuAction::SetLayoutStandard),
+            Self::LayoutEten => Some(MenuAction::SetLayoutEten),
+            Self::LayoutFlypy => Some(MenuAction::SetLayoutFlypy),
+            Self::LayoutPinyin => Some(MenuAction::SetLayoutPinyin),
+            Self::ToggleDemoteSensitive => Some(MenuAction::ToggleDemoteSensitive),
+            Self::TogglePrediction => Some(MenuAction::TogglePrediction),
+            Self::ToggleAbbreviation => Some(MenuAction::ToggleAbbreviation),
+            Self::ToggleEnglish => Some(MenuAction::ToggleEnglish),
+            Self::ToggleRerank => Some(MenuAction::ToggleRerank),
+            Self::ToggleThisAppChat => Some(MenuAction::ToggleThisAppChat),
+            Self::OpenUpdatePage => Some(MenuAction::OpenUpdatePage),
+            Self::OpenSettings => Some(MenuAction::OpenSettings),
+            Self::OpenClearLearning => Some(MenuAction::OpenClearLearning),
+            Self::ToggleSimplifiedOutput => Some(MenuAction::ToggleSimplifiedOutput),
+            Self::ToggleFullWidth => None,
         }
     }
 }
@@ -165,11 +170,12 @@ pub enum LearningPause {
     ThisApp,
 }
 
-/// Inputs for building the 14-item native TSF right-click menu (WIN-W12 §1.2).
+/// Inputs for building the native TSF right-click menu (WIN-W12 §1.2, WIN-S1-FW-CAPSHIFT-1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MenuInputs {
     pub learning_pause: LearningPause,
     pub may_menu_action: bool,
+    pub full_width: bool,
     pub release_ids: bool,
     pub timing: bool,
     pub app_version: (u16, u16, u16),
@@ -264,6 +270,17 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         checked: cfg.simplified_output,
         enabled: act,
     });
+
+    // 3e. 全形（Shift+空白）: shown only under key_scheme == 1 && layout <= 1; stays enabled for
+    // AppContainer/Low-IL/restricted clients (`SEC-04`, routed via `T_SET_FULL_WIDTH`).
+    if cfg.key_scheme == 1 && cfg.layout <= 1 {
+        items.push(MenuEntry::Item {
+            id: MenuCmd::ToggleFullWidth.id(),
+            label: "全形（Shift+空白）".to_owned(),
+            checked: inp.full_width,
+            enabled: true,
+        });
+    }
 
     // 4. 避免把敏感字詞排在前面
     items.push(MenuEntry::Item {
@@ -407,22 +424,26 @@ pub const fn icon_glyph(ascii: bool, simplified: bool) -> &'static str {
     }
 }
 
-/// Static tooltip text (compile-time literals only, WIN-W12 S11).
-pub const fn tooltip_text(ascii: bool, simplified: bool) -> &'static str {
+/// Static tooltip text (compile-time literals only, WIN-W12 S11, WIN-S1-FW-CAPSHIFT-1).
+pub const fn tooltip_text(ascii: bool, simplified: bool, full_width: bool) -> &'static str {
     if cfg!(feature = "release-ids") {
-        if ascii {
-            "善解輸入法（英文）"
-        } else if simplified {
-            "善解輸入法（簡體中文）"
-        } else {
-            "善解輸入法（中文）"
+        match (ascii, simplified, full_width) {
+            (true, _, true) => "善解輸入法（英文・全形）",
+            (true, _, false) => "善解輸入法（英文）",
+            (false, true, true) => "善解輸入法（簡體中文・全形）",
+            (false, true, false) => "善解輸入法（簡體中文）",
+            (false, false, true) => "善解輸入法（中文・全形）",
+            (false, false, false) => "善解輸入法（中文）",
         }
-    } else if ascii {
-        "善解輸入法（開發版）（英文）"
-    } else if simplified {
-        "善解輸入法（開發版）（簡體中文）"
     } else {
-        "善解輸入法（開發版）（中文）"
+        match (ascii, simplified, full_width) {
+            (true, _, true) => "善解輸入法（開發版）（英文・全形）",
+            (true, _, false) => "善解輸入法（開發版）（英文）",
+            (false, true, true) => "善解輸入法（開發版）（簡體中文・全形）",
+            (false, true, false) => "善解輸入法（開發版）（簡體中文）",
+            (false, false, true) => "善解輸入法（開發版）（中文・全形）",
+            (false, false, false) => "善解輸入法（開發版）（中文）",
+        }
     }
 }
 
@@ -973,6 +994,7 @@ mod win_impl {
         detached: bool,
         ascii: bool,
         simplified: bool,
+        full_width: bool,
         light_theme: bool,
         sinks: Vec<(u32, ITfLangBarItemSink)>,
         next_cookie: u32,
@@ -1008,6 +1030,7 @@ mod win_impl {
                     detached: false,
                     ascii: initial_ascii,
                     simplified: initial_simplified,
+                    full_width: false,
                     light_theme: system_uses_light_theme(),
                     sinks: Vec::new(),
                     next_cookie: 1,
@@ -1027,6 +1050,7 @@ mod win_impl {
                     detached: false,
                     ascii: initial_ascii,
                     simplified: initial_simplified,
+                    full_width: false,
                     light_theme,
                     sinks: Vec::new(),
                     next_cookie: 1,
@@ -1123,8 +1147,14 @@ mod win_impl {
             (st.active && !st.detached).then_some(st.simplified)
         }
 
-        /// Updates mode (`ascii`, `simplified`) and re-checks `SystemUsesLightTheme`; notifies TSF iff changed (zero borrow held across `OnUpdate`).
-        pub fn sync_state(&self, ascii: bool, simplified: bool, force_notify: bool) {
+        /// Zero-syscall read of cached `full_width` state when active and not detached.
+        pub fn cached_full_width(&self) -> Option<bool> {
+            let st = self.state.try_borrow().ok()?;
+            (st.active && !st.detached).then_some(st.full_width)
+        }
+
+        /// Updates mode (`ascii`, `simplified`, `full_width`) and re-checks `SystemUsesLightTheme`; notifies TSF iff changed (zero borrow held across `OnUpdate`).
+        pub fn sync_state(&self, ascii: bool, simplified: bool, full_width: bool, force_notify: bool) {
             let light = system_uses_light_theme();
             let changed = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
@@ -1133,9 +1163,10 @@ mod win_impl {
                 if !st.active || st.detached {
                     return;
                 }
-                let diff = st.ascii != ascii || st.simplified != simplified || st.light_theme != light;
+                let diff = st.ascii != ascii || st.simplified != simplified || st.full_width != full_width || st.light_theme != light;
                 st.ascii = ascii;
                 st.simplified = simplified;
+                st.full_width = full_width;
                 st.light_theme = light;
                 diff
             };
@@ -1163,7 +1194,7 @@ mod win_impl {
             }
         }
 
-        /// Refreshes host config and builds the ordered 14-item menu spec with ZERO `RefCell` borrows held across pipe/COM calls (S8).
+        /// Refreshes host config and builds the ordered menu spec with ZERO `RefCell` borrows held across pipe/COM calls (S8).
         fn collect_menu_entries(&self) -> Vec<MenuEntry> {
             let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
             // Refresh host config (40 ms timeout, never trips key breaker; §1.2).
@@ -1172,11 +1203,13 @@ mod win_impl {
             }
             let cfg = client::config().or_else(client::last_config).unwrap_or_default();
             let learning_pause = svc.as_ref().map_or(LearningPause::None, |s| s.sample_learning_pause_for_menu());
+            let full_width = svc.as_ref().is_some_and(|s| s.current_full_width_for_menu());
             build_menu_spec(
                 &cfg,
                 MenuInputs {
                     learning_pause,
                     may_menu_action: client::may_menu_action(),
+                    full_width,
                     release_ids: cfg!(feature = "release-ids"),
                     timing: cfg!(feature = "timing"),
                     app_version: shanjie_win_proto::APP_VERSION.tuple(),
@@ -1184,7 +1217,7 @@ mod win_impl {
             )
         }
 
-        /// Shared command dispatcher for `InitMenu`/`OnMenuSelect` and `OnClick(TF_LBI_CLK_RIGHT)` (S2, S8).
+        /// Shared command dispatcher for `InitMenu`/`OnMenuSelect` and `OnClick(TF_LBI_CLK_RIGHT)` (S2, S8, SEC-04).
         fn dispatch_menu_cmd(&self, wid: u32) {
             if !self.is_live() {
                 return;
@@ -1193,13 +1226,25 @@ mod win_impl {
             let Some(cmd) = MenuCmd::from_id(wid) else {
                 return;
             };
+            // SEC-04: dispatch `ToggleFullWidth` BEFORE `may_menu_action()` so AppContainer/Low-IL/restricted
+            // clients can toggle per-context full-width while every `MenuAction` keeps WIN-W12 S2 intact.
+            if cmd == MenuCmd::ToggleFullWidth {
+                let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
+                if let Some(svc) = svc {
+                    svc.toggle_full_width_from_langbar();
+                }
+                return;
+            }
             // Client-side defense-in-depth token gate (host enforces S2 authoritatively).
             if !client::may_menu_action() {
                 return;
             }
+            let Some(action) = cmd.to_proto_action() else {
+                return;
+            };
             let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
             // Zero RefCell borrow held across 40 ms pipe round-trip (S8).
-            if client::menu_action(cmd.to_proto_action()).is_some() {
+            if client::menu_action(action).is_some() {
                 if let Some(svc) = svc {
                     svc.sync_langbar_icon(true);
                 } else {
@@ -1312,11 +1357,11 @@ mod win_impl {
                 if !self.is_live() {
                     return Err(Error::from_hresult(E_FAIL));
                 }
-                let (ascii, simplified) = {
+                let (ascii, simplified, full_width) = {
                     let st = self.state.try_borrow().map_err(|_| guard::fail())?;
-                    (st.ascii, st.simplified)
+                    (st.ascii, st.simplified, st.full_width)
                 };
-                Ok(BSTR::from(tooltip_text(ascii, simplified)))
+                Ok(BSTR::from(tooltip_text(ascii, simplified, full_width)))
             })
         }
     }
@@ -1545,7 +1590,7 @@ mod win_impl {
             // Warm up D2D/DWrite once for Traditional ('解'), Simplified ('簡'), and English ('英') so first-call
             // lazy system/font-cache allocations don't skew the process-wide GR_GDIOBJECTS delta.
             for (ascii, simplified) in [(false, false), (false, true), (true, false)] {
-                btn.sync_state(ascii, simplified, false);
+                btn.sync_state(ascii, simplified, false, false);
                 // SAFETY: live COM interface.
                 let warm = unsafe { iface.GetIcon() }.expect("warm GetIcon");
                 // SAFETY: caller-owned HICON.
@@ -1553,15 +1598,15 @@ mod win_impl {
                     assert!(DestroyIcon(warm).is_ok());
                 }
             }
-            btn.sync_state(false, false, false);
+            btn.sync_state(false, false, false, false);
 
             // SAFETY: current process pseudo-handle.
             let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
             for i in 0..1000 {
                 if i == 333 {
-                    btn.sync_state(false, true, false);
+                    btn.sync_state(false, true, false, false);
                 } else if i == 666 {
-                    btn.sync_state(true, true, false);
+                    btn.sync_state(true, true, false, false);
                 }
                 // SAFETY: live COM interface.
                 let h = unsafe { iface.GetIcon() }.expect("GetIcon");
@@ -1645,15 +1690,15 @@ mod win_impl {
             let want = TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS;
             assert_eq!(btn.cached_simplified(), Some(false));
             // Unchanged state with force_notify = false emits nothing.
-            btn.sync_state(false, false, false);
+            btn.sync_state(false, false, false, false);
             assert!(sink.flags.borrow().is_empty(), "unchanged sync without force_notify must not fire");
 
             // Unchanged state with force_notify = true must still emit ICON | TOOLTIP | STATUS.
-            btn.sync_state(false, false, true);
+            btn.sync_state(false, false, false, true);
             assert_eq!(*sink.flags.borrow(), vec![want]);
 
             // Flipping simplified false -> true emits ICON | TOOLTIP | STATUS and updates GetText/GetTooltipString.
-            btn.sync_state(false, true, false);
+            btn.sync_state(false, true, false, false);
             assert_eq!(*sink.flags.borrow(), vec![want, want]);
             assert_eq!(btn.cached_simplified(), Some(true));
             let item: ITfLangBarItem = btn.to_interface::<ITfLangBarItemButton>().into();
@@ -1661,17 +1706,26 @@ mod win_impl {
             // SAFETY: live COM interfaces.
             unsafe {
                 assert_eq!(button.GetText().unwrap().to_string(), "簡");
-                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(false, true));
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(false, true, false));
             }
 
-            // Changed ascii with force_notify = false switches icon to "英" while preserving simplified = true.
-            btn.sync_state(true, true, false);
+            // Flipping full_width false -> true updates tooltip while preserving icon glyph.
+            btn.sync_state(false, true, true, false);
             assert_eq!(*sink.flags.borrow(), vec![want, want, want]);
+            // SAFETY: live COM interfaces.
+            unsafe {
+                assert_eq!(button.GetText().unwrap().to_string(), "簡");
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(false, true, true));
+            }
+
+            // Changed ascii with force_notify = false switches icon to "英" while preserving simplified = true and full_width = true.
+            btn.sync_state(true, true, true, false);
+            assert_eq!(*sink.flags.borrow(), vec![want, want, want, want]);
             assert_eq!(btn.cached_simplified(), Some(true));
             // SAFETY: live COM interfaces.
             unsafe {
                 assert_eq!(button.GetText().unwrap().to_string(), "英");
-                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(true, true));
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(true, true, true));
             }
 
             btn.detach();
@@ -1777,6 +1831,7 @@ mod win_impl {
                 MenuInputs {
                     learning_pause: LearningPause::SecureInput,
                     may_menu_action: true,
+                    full_width: true,
                     release_ids: true,
                     timing: false,
                     app_version: (1, 0, 0),
@@ -1854,6 +1909,7 @@ mod tests {
         MenuInputs {
             learning_pause: LearningPause::None,
             may_menu_action: true,
+            full_width: false,
             release_ids: true,
             timing: false,
             app_version: (1, 0, 0),
@@ -1920,11 +1976,13 @@ mod tests {
             (112, MenuCmd::LayoutFlypy),
             (113, MenuCmd::LayoutPinyin),
             (114, MenuCmd::ToggleSimplifiedOutput),
+            (115, MenuCmd::ToggleFullWidth),
         ] {
             assert_eq!(MenuCmd::from_id(id), Some(expected));
             assert_eq!(expected.id(), id);
         }
-        for ignored in [0u32, 1, 100, 115, 201, 202, 203, 210, 214, 215, 216, 217, 218, u32::MAX] {
+        assert!(MenuCmd::ToggleFullWidth.to_proto_action().is_none(), "SEC-04: ToggleFullWidth never maps to MenuAction");
+        for ignored in [0u32, 1, 100, 116, 201, 202, 203, 210, 214, 215, 216, 217, 218, u32::MAX] {
             assert_eq!(MenuCmd::from_id(ignored), None, "id {ignored} must be ignored");
         }
     }
@@ -1958,6 +2016,7 @@ mod tests {
                 "雙拼",
                 "漢語拼音",
                 "簡體中文輸出",
+                "全形（Shift+空白）",
                 "避免把敏感字詞排在前面",
                 "即時預測",
                 "可省略韻母",
@@ -2088,15 +2147,39 @@ mod tests {
         c_forced_formal.profile_mode = 2;
         assert!(build_menu_spec(&c_forced_formal, inp).iter().any(|e| matches!(e, MenuEntry::Item { label, checked: false, enabled: false, .. } if label == "這個 App 用聊天設定")));
 
-        // S2: when may_menu_action == false (AppContainer / Low / Restricted), ALL toggle and launch items are disabled.
+        // S2 + SEC-04: when may_menu_action == false (AppContainer / Low / Restricted), EVERY settings/launch item
+        // is disabled, while ONLY `ToggleFullWidth` (limited to key_scheme == 1 && layout <= 1) stays enabled.
         let mut ac_inp = default_inputs();
         ac_inp.may_menu_action = false;
         let mut c_ac = base_cfg();
         c_ac.update_avail = (2, 0, 0);
         let ac_entries = build_menu_spec(&c_ac, ac_inp);
+        let mut saw_fw = false;
         for e in &ac_entries {
-            if let MenuEntry::Item { enabled, .. } = e {
-                assert!(!enabled, "every menu item must be disabled when !may_menu_action");
+            if let MenuEntry::Item { id, enabled, .. } = e {
+                if *id == MenuCmd::ToggleFullWidth.id() {
+                    assert!(*enabled, "SEC-04: ToggleFullWidth stays enabled when !may_menu_action on scheme 1 Zhuyin");
+                    saw_fw = true;
+                } else {
+                    assert!(!enabled, "every non-FullWidth menu item must be disabled when !may_menu_action");
+                }
+            }
+        }
+        assert!(saw_fw, "ToggleFullWidth shown on scheme 1 layout 0");
+        // Under key_scheme == 0 or layout ∈ {2, 3}, ToggleFullWidth is NOT shown and every item is disabled when !may_menu_action.
+        for (scheme, layout) in [(0u8, 0u8), (0, 1), (1, 2), (1, 3)] {
+            let mut c_no_fw = base_cfg();
+            c_no_fw.key_scheme = scheme;
+            c_no_fw.layout = layout;
+            let entries_no_fw = build_menu_spec(&c_no_fw, ac_inp);
+            assert!(
+                !entries_no_fw.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == MenuCmd::ToggleFullWidth.id())),
+                "ToggleFullWidth hidden for scheme={scheme} layout={layout}"
+            );
+            for e in &entries_no_fw {
+                if let MenuEntry::Item { enabled, .. } = e {
+                    assert!(!enabled, "all items disabled when !may_menu_action for scheme={scheme} layout={layout}");
+                }
             }
         }
 
@@ -2194,7 +2277,7 @@ mod tests {
 
     #[test]
     fn simplified_output_menu_item_tracks_state_and_is_enabled_across_all_layouts() {
-        assert_eq!(MenuCmd::ToggleSimplifiedOutput.to_proto_action() as u8, MenuAction::ToggleSimplifiedOutput as u8);
+        assert_eq!(MenuCmd::ToggleSimplifiedOutput.to_proto_action().map(|a| a as u8), Some(MenuAction::ToggleSimplifiedOutput as u8));
         for layout in 0u8..=3 {
             for simplified in [false, true] {
                 let mut cfg = base_cfg();
@@ -2214,30 +2297,39 @@ mod tests {
                     .position(|e| matches!(e, MenuEntry::Item { id: 103, .. }))
                     .expect("避免把敏感字詞排在前面 present");
                 assert_eq!(pos, pinyin_pos + 1);
-                assert_eq!(demote_pos, pos + 1);
+                let expected_gap = if layout <= 1 { 2 } else { 1 };
+                assert_eq!(demote_pos, pos + expected_gap);
             }
         }
     }
 
     #[test]
-    fn icon_glyph_tooltip_and_cache_key_separate_traditional_simplified_and_english() {
+    fn icon_glyph_tooltip_and_cache_key_separate_traditional_simplified_english_and_full_width() {
         // Glyph matrix: ascii always wins ("英"), else simplified -> "簡", traditional -> "解".
         assert_eq!(icon_glyph(false, false), "解");
         assert_eq!(icon_glyph(false, true), "簡");
         assert_eq!(icon_glyph(true, false), "英");
         assert_eq!(icon_glyph(true, true), "英");
 
-        // Tooltip matrix matches dev vs release-ids contract.
+        // Tooltip matrix matches dev vs release-ids contract (both half-width and full-width).
         if cfg!(feature = "release-ids") {
-            assert_eq!(tooltip_text(false, false), "善解輸入法（中文）");
-            assert_eq!(tooltip_text(false, true), "善解輸入法（簡體中文）");
-            assert_eq!(tooltip_text(true, false), "善解輸入法（英文）");
-            assert_eq!(tooltip_text(true, true), "善解輸入法（英文）");
+            assert_eq!(tooltip_text(false, false, false), "善解輸入法（中文）");
+            assert_eq!(tooltip_text(false, false, true), "善解輸入法（中文・全形）");
+            assert_eq!(tooltip_text(false, true, false), "善解輸入法（簡體中文）");
+            assert_eq!(tooltip_text(false, true, true), "善解輸入法（簡體中文・全形）");
+            assert_eq!(tooltip_text(true, false, false), "善解輸入法（英文）");
+            assert_eq!(tooltip_text(true, false, true), "善解輸入法（英文・全形）");
+            assert_eq!(tooltip_text(true, true, false), "善解輸入法（英文）");
+            assert_eq!(tooltip_text(true, true, true), "善解輸入法（英文・全形）");
         } else {
-            assert_eq!(tooltip_text(false, false), "善解輸入法（開發版）（中文）");
-            assert_eq!(tooltip_text(false, true), "善解輸入法（開發版）（簡體中文）");
-            assert_eq!(tooltip_text(true, false), "善解輸入法（開發版）（英文）");
-            assert_eq!(tooltip_text(true, true), "善解輸入法（開發版）（英文）");
+            assert_eq!(tooltip_text(false, false, false), "善解輸入法（開發版）（中文）");
+            assert_eq!(tooltip_text(false, false, true), "善解輸入法（開發版）（中文・全形）");
+            assert_eq!(tooltip_text(false, true, false), "善解輸入法（開發版）（簡體中文）");
+            assert_eq!(tooltip_text(false, true, true), "善解輸入法（開發版）（簡體中文・全形）");
+            assert_eq!(tooltip_text(true, false, false), "善解輸入法（開發版）（英文）");
+            assert_eq!(tooltip_text(true, false, true), "善解輸入法（開發版）（英文・全形）");
+            assert_eq!(tooltip_text(true, true, false), "善解輸入法（開發版）（英文）");
+            assert_eq!(tooltip_text(true, true, true), "善解輸入法（開發版）（英文・全形）");
         }
 
         // 4-tuple pixel cache keys keep Traditional ('解'), Simplified ('簡'), English ('英'),

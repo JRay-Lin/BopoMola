@@ -49,8 +49,8 @@ const ENGINE_NAME: &str = "bopomola";
 /// All IBus input contexts share one connection id; each engine object is one context (`Owner.ctx`).
 const CONN: u64 = 1;
 static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
-/// Key scheme 2 is in force (read from the settings file before any engine object exists): only then is the full-width property registered.
-static SCHEME2: AtomicBool = AtomicBool::new(false);
+/// Key scheme 1 or 2 is in force (read from the settings file before any engine object exists): combined with `layout() <= 1`, decides whether the full-width property is registered.
+static SCHEME_FW: AtomicBool = AtomicBool::new(false);
 /// Simplified Chinese output is in force (read from the settings file before any engine object exists; updated on hot-reload).
 static SIMPLIFIED: AtomicBool = AtomicBool::new(false);
 /// Keyboard layout (`0`..=`3`, mirrored from `config::load()` and every hot-reload for `NotReadyBuf` digit gating; `SEC-03`).
@@ -81,8 +81,8 @@ fn drain_pending_replays(pending: Vec<(ObjectServer, OwnedObjectPath)>, ready_at
     }
 }
 
-fn scheme2() -> bool {
-    SCHEME2.load(Ordering::Acquire)
+fn full_width_allowed() -> bool {
+    SCHEME_FW.load(Ordering::Acquire) && layout() <= 1
 }
 
 fn simplified() -> bool {
@@ -90,7 +90,11 @@ fn simplified() -> bool {
 }
 
 fn layout() -> u8 {
-    LAYOUT.load(Ordering::Acquire)
+    if engine::ready() {
+        engine::client_config().layout
+    } else {
+        LAYOUT.load(Ordering::Acquire)
+    }
 }
 
 fn replay_register(server: ObjectServer, path: OwnedObjectPath) -> RegisterOutcome {
@@ -350,9 +354,9 @@ pub(crate) fn load_and_install(
                     crate::guard::run((), || {
                         let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
                         let apply_snapshot = |next: ws::Settings, next_extras: config::LinuxExtras| {
-                            // LINUX-C8 / SEC-03: keep `SCHEME2`, `SIMPLIFIED`, `LAYOUT`, and `SHIFT_ENTER_COMMIT_ONLY` synced on every reload.
+                            // LINUX-C8 / WIN-S1-FW-CAPSHIFT-1 / SEC-03: keep `SCHEME_FW`, `SIMPLIFIED`, `LAYOUT`, and `SHIFT_ENTER_COMMIT_ONLY` synced on every reload.
                             r.apply(next);
-                            SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                            SCHEME_FW.store(matches!(r.key_scheme(), 1 | 2), Ordering::Release);
                             SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
                             LAYOUT.store(engine::client_config().layout, Ordering::Release);
                             SHIFT_ENTER_COMMIT_ONLY.store(next_extras.shift_enter_commit_only, Ordering::Release);
@@ -395,7 +399,7 @@ pub(crate) fn load_and_install(
                     let mut r = crate::reloader::Reloader::new(dir, shared, s, threads);
                     reload::watch(&path, stamp, |next, next_extras| {
                         r.apply(next);
-                        SCHEME2.store(r.key_scheme() == 2, Ordering::Release);
+                        SCHEME_FW.store(matches!(r.key_scheme(), 1 | 2), Ordering::Release);
                         SIMPLIFIED.store(r.simplified_output(), Ordering::Release);
                         LAYOUT.store(engine::client_config().layout, Ordering::Release);
                         SHIFT_ENTER_COMMIT_ONLY.store(next_extras.shift_enter_commit_only, Ordering::Release);
@@ -627,11 +631,11 @@ pub fn run(restarted: bool) -> i32 {
     // An old daemon's reaction to an attribute type it does not know is unmeasured (docs/spec/linux.md §2, §2.3): send it only when sure.
     let _ = TYPE_HINT.set(t::supports_type_hint(ibus_version()));
     *rl::lock(&DIAG) = Diag::new(restarted);
-    // LINUX-C8: libchewing's habits (key scheme 2, punctuation layout 2) unless the file says otherwise; `engine::load_with_settings`
-    // adds the Linux punctuation table (the Windows one) for the other habits. Read here, before the bus is joined, so `SCHEME2`
-    // is set before any engine object exists.
+    // LINUX-C8 / WIN-S1-FW-CAPSHIFT-1: libchewing's habits (key scheme 2, punctuation layout 2) unless the file says otherwise; `engine::load_with_settings`
+    // adds the Linux punctuation table (the Windows one) for the other habits. Read here, before the bus is joined, so `SCHEME_FW` and `LAYOUT`
+    // are set before any engine object exists.
     let (s, extras, stamp) = config::load();
-    SCHEME2.store(s.key_scheme == 2, Ordering::Release);
+    SCHEME_FW.store(matches!(s.key_scheme, 1 | 2), Ordering::Release);
     SIMPLIFIED.store(s.simplified_output, Ordering::Release);
     LAYOUT.store(s.layout, Ordering::Release);
     SHIFT_ENTER_COMMIT_ONLY.store(extras.shift_enter_commit_only, Ordering::Release);
@@ -729,7 +733,7 @@ impl Factory {
             english: false,
             composing: false,
             full_width: false,
-            registered_scheme2: None,
+            registered_fw: None,
             registered_simplified: None,
             simplified_hotkey_held: false,
             shift: ShiftKeys::default(),
@@ -802,10 +806,10 @@ struct Engine {
     /// A composition is open: the core's last answered preedit was not empty and it has not been dropped since (kept by `apply`, so
     /// the timer's snapshots and a switch's answer count too; cleared by `clear_view`). The privacy gate and the English path read it.
     composing: bool,
-    /// The full-width state of this input context (LINUX-C8): `engine::key_with_full_width` hands it to the core with each key and reads it back (`Shift+Space` toggles it).
+    /// The full-width state of this input context (LINUX-C8, WIN-S1-FW-CAPSHIFT-1): `engine::key_with_full_width` hands it to the core with each key and reads it back (`Shift+Space` toggles it).
     full_width: bool,
-    /// Which key-scheme property layout (`SCHEME2`) was last registered on this object; re-registered on mismatch after hot-reload.
-    registered_scheme2: Option<bool>,
+    /// Which full-width property layout (`full_width_allowed()`) was last registered on this object; re-registered on mismatch after hot-reload.
+    registered_fw: Option<bool>,
     /// Which `SimplifiedOutput` state was last announced on this object; synced via `UpdateProperty` on mismatch after external hot-reload.
     registered_simplified: Option<bool>,
     /// Suppresses key-repeat while `Ctrl+Alt+G` stays held (cleared on release, other press, `clear_view`, or `PasswordOrPin`; `SEC-05`).
@@ -1033,31 +1037,31 @@ impl Engine {
             |(a, _)| answered(a),
             record,
         )?;
-        let fw = if scheme2() { fw } else { false };
+        let fw = if full_width_allowed() { fw } else { false };
         let toggled = fw != self.full_width;
         self.full_width = fw;
         Some((a, toggled))
     }
 
-    /// Registers `[InputMode, FullWidth, SimplifiedOutput]` under key scheme 2 or `[InputMode, SimplifiedOutput]` otherwise in one `PropList`.
+    /// Registers `[InputMode, FullWidth, SimplifiedOutput]` under `key_scheme ∈ {1, 2} && layout <= 1`, or `[InputMode, SimplifiedOutput]` otherwise, in one `PropList`.
     async fn register_engine_properties(&mut self, em: &SignalEmitter<'_>) {
-        let s2 = scheme2();
+        let fw_ok = full_width_allowed();
         let simp = simplified();
-        if !s2 {
+        if !fw_ok {
             self.full_width = false;
         }
-        self.registered_scheme2 = Some(s2);
+        self.registered_fw = Some(fw_ok);
         self.registered_simplified = Some(simp);
-        let props = t::engine_properties(self.english, s2.then_some(self.full_width), simp);
+        let props = t::engine_properties(self.english, fw_ok.then_some(self.full_width), simp);
         let _ = Engine::register_properties(em, props).await;
     }
 
-    /// Re-registers properties if a hot reload moved `KeyScheme` into or out of 2, or pushes `UpdateProperty` if
+    /// Re-registers properties if a hot reload moved `(KeyScheme, Layout)` into or out of full-width support, or pushes `UpdateProperty` if
     /// `SimplifiedOutput` changed externally since this object last announced it.
     async fn sync_engine_properties(&mut self, em: &SignalEmitter<'_>) {
-        let s2 = scheme2();
+        let fw_ok = full_width_allowed();
         let simp = simplified();
-        if self.registered_scheme2 != Some(s2) {
+        if self.registered_fw != Some(fw_ok) {
             self.register_engine_properties(em).await;
         } else if self.registered_simplified != Some(simp) {
             self.registered_simplified = Some(simp);
@@ -1065,9 +1069,9 @@ impl Engine {
         }
     }
 
-    /// Sends `UpdateProperty` for `FullWidth` (key scheme 2 only).
+    /// Sends `UpdateProperty` for `FullWidth` (`key_scheme ∈ {1, 2} && layout <= 1` only).
     async fn update_full_width(&self, em: &SignalEmitter<'_>) {
-        if scheme2() {
+        if full_width_allowed() {
             let _ = Engine::update_property(em, t::full_width_property(self.full_width)).await;
         }
     }
@@ -1494,7 +1498,7 @@ impl Engine {
             return;
         }
         self.sync_engine_properties(&em).await;
-        match t::property_activate(name, state, scheme2()) {
+        match t::property_activate(name, state, full_width_allowed()) {
             Some(t::PropertyActivate::InputMode) => self.toggle(&em).await,
             Some(t::PropertyActivate::FullWidth(fw)) => {
                 self.full_width = fw;

@@ -2059,7 +2059,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
     let mut tinylm = None::<PathBuf>;
-    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin, mut engauto_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut asset_mode = AssetMode::MemoryFirst;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -2078,6 +2078,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            "--engauto-bin" => engauto_bin = Some(PathBuf::from(val()?)),
             // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App with its `predictionModel` preference on (§3.3 step 8; off by default).
             "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
             "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
@@ -2088,7 +2089,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     if predidx_bin.is_some() && lexicon_bin.is_none() {
         return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
     }
-    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin), ("--tinylm", &tinylm)] {
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin), ("--engauto-bin", &engauto_bin), ("--tinylm", &tinylm)] {
         if p.as_deref().is_some_and(|p| !p.is_file()) {
             return Err(format!("{flag}: file not found"));
         }
@@ -2106,6 +2107,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lexicon_bin(lexicon_bin.clone());
     core::engine::set_predidx_bin(predidx_bin);
     core::engine::set_lmidx_bin(lmidx_bin);
+    core::engine::set_engauto_bin(engauto_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
     eprintln!("asset_mode: {}", cli::replay::asset_mode_name(asset_mode));
@@ -2117,6 +2119,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
     eprintln!("digits: source={}", e.digits_source());
+    eprintln!("english_auto: source={}", e.english_auto_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
     let pred_tiny_async = tinylm.is_some();
@@ -2643,8 +2646,43 @@ fn run_lmidx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `shanjie-eval engauto build --out FILE [--lexicon DIR]` (`CORE-HEAP-SLIM-1` §1.1): builds the sorted binary
+/// `english-auto.sjea` from `DIR/english.tsv` (default `data/lexicon`), verifies the written temp file before atomic rename.
+fn run_engauto(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: shanjie-eval engauto build --out FILE [--lexicon DIR]";
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("build") {
+        return Err(USAGE.into());
+    }
+    let (mut out, mut dir) = (None::<PathBuf>, root().join("data/lexicon"));
+    while let Some(a) = it.next() {
+        let mut val = || it.next().map(PathBuf::from).ok_or_else(|| format!("{a}: missing value"));
+        match a.as_str() {
+            "--out" => out = Some(val()?),
+            "--lexicon" => dir = val()?,
+            _ => return Err(format!("unknown argument {a}; {USAGE}")),
+        }
+    }
+    let out = out.ok_or(USAGE)?;
+    let src = dir.join("english.tsv");
+    if std::fs::canonicalize(&out).is_ok_and(|o| std::fs::canonicalize(&src).is_ok_and(|s| s == o)) {
+        return Err("--out is english.tsv; give the binary image its own path".into());
+    }
+    let image = core::english_auto::build_image(&dir)?;
+    core::lexbin::write_atomic_checked(&out, &image, |tmp| {
+        core::english_auto::open(tmp, &dir, true, AssetMode::MemoryFirst)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })?;
+    eprintln!("engauto: wrote {} ({} bytes)", out.display(), image.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("engauto") {
+        return run_engauto(&all[1..]);
+    }
     if all.first().map(String::as_str) == Some("predidx") {
         return run_predidx(&all[1..]);
     }

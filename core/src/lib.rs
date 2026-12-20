@@ -462,6 +462,9 @@ struct Core {
     /// The digit table's `Head` computed once during `CoreView::validate` (`digits::check`), cached so `DigitTable::of_core` needs no
     /// second scan of `SEC_W`/`SEC_P_INNER` on the sealed mapping.
     digits_head: Option<digits::Head>,
+    /// Every-4-KiB-page fence indices for the digit table (`MemoryFirst` file-backed cores only), kept outside `Head`
+    /// so `Head` stays `Copy + PartialEq`.
+    digits_fences: Option<Box<digits::DigitFences>>,
     /// The image's header fields that are not tables (docs/spec/lexicon-binary.md §2).
     meta: lexbin::Meta,
     /// Content SHA-256 captured from the `lexicon-core.sjlx` header during `lexbin::open`; `None` for in-memory (`CoreBytes::Owned`) cores.

@@ -123,7 +123,7 @@ typedef struct { uint32_t kind; uint32_t ch; uint32_t modifiers; } ShanjieKey;
 //   '0'-'9', '.', '+', '-', '*', '/', '='; any other ch returns SHANJIE_ERR_INVALID = 2 and sets *out = NULL).
 //   Empty composition passes through (handled 0); open candidate window / entered prediction row / symbol menu uses
 //   unmodified '1'-'9' to pick item 1-9; composing inserts literal ASCII inside the underline (Standard/ETen, or
-//   full-width under scheme 2 full_width) or commits best Chinese + char atomically (Flypy/Pinyin).
+//   full-width under scheme 1/2 full_width on Zhuyin layouts) or commits best Chinese + char atomically (Flypy/Pinyin).
 // ch: Unicode scalar of the keycap without Shift when kind is CHAR, or one of '0'-'9' . + - * / = when kind is KEYPAD; ignored for other kinds
 // modifiers: bit0 SHIFT, bit1 CONTROL, bit2 OPTION, bit3 COMMAND, bit4 CAPSLOCK
 typedef struct {
@@ -178,14 +178,18 @@ int32_t shanjie_engine_key(ShanjieEngine *engine, ShanjieKey key, ShanjieOutput 
 //   key on (handled = 0, commit non-empty; rules 12b, 19a), so the app gets its line break. COMMAND, OPTION and
 //   CONTROL+ENTER pass through unchanged (rule 1).
 // OPTION (docs/spec/keys-and-composition.md §4.1 rules 1 and 1o, §8.1): a key with OPTION, COMMAND or CAPSLOCK, or with CONTROL other than
-//   CONTROL+\, passes through (handled = 0, commit empty) and changes no state at all (rule 1). The exception is rule 1o, outside the
+//   CONTROL+\, passes through (handled = 0, commit empty) and changes no state at all (rule 1). Exceptions: (a) rule 1o, outside the
 //   ASCII state (set_ascii 0): a CHAR key with OPTION, or OPTION+SHIFT, and none of COMMAND, CONTROL, CAPSLOCK, whose ch is one of
 //   ` 1-0 - = [ ] \ ; ' , . / or a-z (the unshifted US keycap; SHIFT is the modifier bit). With no unfinished syllable, no open
 //   candidate window, the prediction row not entered and no English run or digit run open, the key's full-width character (the table
 //   of §8.1: OPTION+; is U+FF1B, OPTION+SHIFT+; is U+FF1A, a letter is the full-width letter) goes into the composition as a
 //   punctuation unit, as rule 2 puts one in (handled = 1, commit empty). In every other state the key is eaten: handled = 1, commit
 //   empty, the other output fields are those of the output before, and no state changes (any number of such keys in a key sequence
-//   leave every later output as it would be without them).
+//   leave every later output as it would be without them). (b) Under key_scheme 1 on Zhuyin layouts (layout <= 1), while composing
+//   (or with a candidate window or backtick leader open) in Chinese mode, SHIFT+CAPSLOCK+letter bypasses rule 1 so rule 2n / full-width
+//   Shift+letter emits lower-case (`a`-`z` or `ａ`-`ｚ`), an open English run pushes lower-case, `drun` settles by screen, and an open
+//   candidate window eats it; in idle ASCII full-width mode under key_scheme 1 (layout <= 1), printable CAPSLOCK / SHIFT+CAPSLOCK
+//   keys also bypass rule 1 to commit pure Unicode full-width ASCII directly with an empty preedit.
 // s3b2 (docs/spec/macos-shell.md §8.1): mouse pick. index is a position in the last
 //   output's candidates; the core chooses candidate_first + index through the same path as ENTER, so
 //   learning behaves identically (a candidate pick also keeps the words outside its span as they were shown:
@@ -255,7 +259,7 @@ int32_t shanjie_engine_set_ctrl_punct(ShanjieEngine *engine, uint32_t enabled, S
 //   composition with no unfinished syllable, window, entered row or digit run, in every key scheme, Zhuyin layouts only: 0 the rules as they are
 //   (15, 15m, 16a); 1 with the cursor at the end, commit what is shown (as Enter: no decode again) and a space, elsewhere a space unit; 2 a space
 //   unit at the cursor (key_scheme 1's rule 15m). An open English run ends and the space follows in the same press. The space is U+3000 in
-//   key_scheme 2's full-width state, else a half-width one. Nothing shown changes. Call it after every engine creation.
+//   key_scheme 1 or 2's full-width state (Zhuyin layouts), else a half-width one. Nothing shown changes. Call it after every engine creation.
 int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavior, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // key-scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows): set_key_scheme 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. 0 is the key rules
@@ -310,9 +314,11 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   ASCII state every printable character (and Space) settles the open run and goes in as a full-width unit. (c) With `set_punct_layout(2)` the punctuation keys are libchewing's (docs/spec/keys-and-composition.md §8.1)
 //   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The Flypy and Pinyin layouts keep scheme 0's rules apart from layout 2 and 3's keys (plus `CHEWING_DOWN_ROWS` in the `PunctPopup` backtick leader under layout 2 when no custom table is installed).
 int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
-// full-width (docs/spec/keys-and-composition.md §4.1.2): set_full_width 0 or 1 (2 otherwise, state unchanged), default 0, like set_candidate_vertical in its codes and its snapshot (handled 1, commit "";
-//   nothing shown changes); 1 when engine or out is NULL. The state changes keys only under key scheme 2 (above); it survives reset and commit like set_ascii. The shell, which keeps the state per owner,
-//   sets it before every key and reads it back with full_width after the key (Shift+Space toggles it); the same value again clears nothing (the short-word mark stays). full_width writes 0 or 1 to *on, changes nothing (a 4 resets nothing); 1 when engine or on is NULL.
+// full-width (docs/spec/keys-and-composition.md §4.1.1, §4.1.2): set_full_width 0 or 1 (2 otherwise, state unchanged), default 0, like set_candidate_vertical in its codes and its snapshot (handled 1, commit "";
+//   nothing shown changes); 1 when engine or out is NULL. The state changes keys under key schemes 1 and 2 on Zhuyin layouts (layout <= 1; scheme 1 uses pure Unicode full-width U+3000 / U+FF01..U+FF5E,
+//   including idle ASCII direct-commit with empty preedit and S0/S1/S2 rule 2m + Space full-width; scheme 2 keeps libchewing's 9 overrides); it survives reset and commit like set_ascii. The shell, which keeps
+//   the state per owner, sets it before every key and reads it back with full_width after the key (Shift+Space toggles it when no unfinished syllable, backtick leader, run, row or digit run is open); the same
+//   value again clears nothing (the short-word mark stays). full_width writes 0 or 1 to *on, changes nothing (a 4 resets nothing); 1 when engine or on is NULL.
 int32_t shanjie_engine_set_full_width(ShanjieEngine *engine, uint32_t on, ShanjieOutput **out); // 0 or 1; returns a snapshot
 int32_t shanjie_engine_full_width(ShanjieEngine *engine, uint32_t *on); // reads the state
 // vertical-expand (docs/spec/keys-and-composition.md §4.1.1, §4.3): set_vertical_expand 0 (default) or 1 (2 otherwise, state

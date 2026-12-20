@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub const KIND_CHAR: u32 = 1;
+pub const KIND_SPACE: u32 = 2;
 pub const KIND_KEYPAD: u32 = 16;
 
 pub const MOD_SHIFT: u32 = 1;
@@ -161,39 +162,55 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('/', 20),
 ];
 
-/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS`, and any `KIND_KEYPAD` key with `MOD_CONTROL`, is
-/// ALWAYS refused here (even with a composition or candidate window open), because `core/src/engine.rs` Rule 1 never handles `MOD_CAPSLOCK` or Ctrl+keypad in
-/// any state and leaves the composition untouched; refusing them in `OnTestKeyDown` keeps IMM32/CUAS hosts from swallowing `CapsLock+...` or `Ctrl+Numpad...`
-/// (such as browser zoom `Ctrl+` / `Ctrl-` / `Ctrl+0`) as `VK_PROCESSKEY`. Otherwise, with a composition or a candidate window open every mapped key may be
-/// eaten, whatever the config; that covers what the core takes with a window open (rules 3v-8, and rules 3m-8m of scheme 1: the digits 1-9, Up, Down, Left,
-/// Right, Space, Enter, Esc, Backspace, Page Up, Page Down, and in scheme 1 every other key too), checked against the real core by the host crate's
-/// `window_keys_match_the_core`.
-/// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
-/// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
-/// - plain (`modifiers == 0`) character keys:
-///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'`, `, . ; /`, and `` ` `` (backtick punctuation leader in both `key_scheme == 0` and `1`),
-///     plus (`key_scheme == 0` only) `[` `]` `\` `'`, are eaten while `'0'..='9'`, `'-'`, `'='`, and (in scheme 1) `MS_PLAIN_PUNCT` pass through;
-///   - `key_scheme == 0` (Mac, Zhuyin): every mapped key on Standard (`layout == 0`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`, where
-///     `5` and `6` are neither Zhuyin, tone, nor `PLAIN_PUNCT`, so the core passes them through);
-///   - `key_scheme == 1` (MS, Zhuyin): passes through `MS_PLAIN_PUNCT` (`[ ] \ ' =`) when not Zhuyin/tone on the layout (ETen keeps `'` `=` as Zhuyin; ETen `5` `6` still pass through); plain `` ` `` enters the rule 2b backtick leader and is eaten on both Zhuyin layouts;
-/// - `MOD_SHIFT`:
-///   - `Shift+A..Z` when `shift_en_run_on` (`cfg.english && cfg.ascii_on()`) is true (both schemes);
-///   - `key_scheme == 1`: all shifted symbols pass through to the app as half-width ASCII (regardless of `half_punct_mask` / `punct_layout`);
-///   - `key_scheme == 0`: any keycap whose bit is set in `cfg.half_punct_mask`, else `SHIFT_PUNCT`, plus `'2'..='8'` when `cfg.punct_layout == 1` (McBopomofo),
-///     or all 21 `HALF_PUNCT_SHIFT` keys when `cfg.punct_layout == 3` and `cfg.layout ∈ {2, 3}` (on Zhuyin layouts `0`/`1`, `punct_layout == 3` falls back to `SHIFT_PUNCT`);
-/// - `MOD_CONTROL`: `\` in scheme 0 (plus `,` `.` `;` `'` `[` `]` when `cfg.ctrl_punct` is true); `,` `.` `;` `'` `[` `]` in scheme 1 (`Ctrl+\` passes through in scheme 1).
-/// - `MOD_CONTROL | MOD_SHIFT`: `1` `/` `;` `[` `]` in scheme 1 (and in scheme 0 when `cfg.ctrl_punct` is true; passes through otherwise).
-/// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!shift_en_run_on`, Caps Lock on, other modifiers. Those must be
-/// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
-pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
-    if k.modifiers & MOD_CAPS != 0 {
+/// Mode-aware wrapper over [`may_eat`] for `OnTestKeyDown`: in ASCII composing mode (`ascii_mode == true`),
+/// the core never enables `ms_caps_shift_letter`, so any key carrying `MOD_CAPS` passes through under Rule 1.
+pub fn may_eat_in_mode(cfg: &ClientConfig, composing: bool, window: bool, full_width: bool, ascii_mode: bool, k: Key) -> bool {
+    if ascii_mode && k.modifiers & MOD_CAPS != 0 {
         return false;
+    }
+    may_eat(cfg, composing, window, full_width, k)
+}
+
+/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat" (Chinese mode, `ascii_mode == false`;
+/// call [`may_eat_in_mode`] when `ascii_mode` may be true). Any key with `MOD_CAPS` is refused EXCEPT
+/// `key_scheme == 1 && layout <= 1 && (composing || window) && Caps+Shift+letter` (which routes to core rule 2n / full-width
+/// Shift+letter to emit lower-case); any `KIND_KEYPAD` key with `MOD_CONTROL` is ALWAYS refused. Otherwise, with a composition
+/// or a candidate window open every mapped key may be eaten, whatever the config.
+/// Without one, exactly the keys the core handles with an empty composition under `(cfg, full_width)`:
+/// - `Shift+Space`: eaten iff `cfg.key_scheme == 1 && cfg.layout <= 1` (toggles full-width);
+/// - plain `Space`: eaten iff `cfg.key_scheme == 1 && cfg.layout <= 1 && full_width` (commits U+3000);
+/// - plain (`modifiers == 0`) character keys:
+///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'`, `, . ; /`, and `` ` ``, plus (`key_scheme == 0` only) `[` `]` `\` `'`;
+///   - `key_scheme == 0` (Mac, Zhuyin): every mapped key on Standard (`layout == 0`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`);
+///   - `key_scheme == 1` (MS, Zhuyin): passes through `MS_PLAIN_PUNCT` (`[ ] \ ' =`) when not Zhuyin/tone on the layout and `!full_width`
+///     (in `full_width`, Rule 2m commits them as full-width; ETen `'5'` and `'6'` ALWAYS pass through even in `full_width`);
+/// - `MOD_SHIFT`:
+///   - `Shift+A..Z` when `shift_en_run_on` (`cfg.english && cfg.ascii_on()`) or (`cfg.key_scheme == 1 && cfg.layout <= 1 && full_width`);
+///   - `key_scheme == 1`: all 21 `HALF_PUNCT_SHIFT` keys are eaten iff `cfg.layout <= 1 && full_width` (otherwise pass through);
+///   - `key_scheme == 0`: `half_punct_mask`, `SHIFT_PUNCT`, McBopomofo `'2'..='8'`, or Flypy/Pinyin `punct_layout == 3`;
+/// - `MOD_CONTROL`: `\` in scheme 0 (plus 6 `MS_CTRL_PUNCT` when `cfg.ctrl_punct`); 6 `MS_CTRL_PUNCT` in scheme 1;
+/// - `MOD_CONTROL | MOD_SHIFT`: 5 `MS_CTRL_SHIFT_PUNCT` in scheme 1 (or scheme 0 with `cfg.ctrl_punct`).
+pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, full_width: bool, k: Key) -> bool {
+    let ms_zhuyin = cfg.key_scheme == 1 && cfg.layout <= 1;
+    if k.modifiers & MOD_CAPS != 0 {
+        return ms_zhuyin
+            && (composing || window)
+            && k.kind == KIND_CHAR
+            && k.modifiers == (MOD_SHIFT | MOD_CAPS)
+            && char::from_u32(k.ch).is_some_and(|c| c.is_ascii_alphabetic());
     }
     if k.kind == KIND_KEYPAD && k.modifiers & MOD_CONTROL != 0 {
         return false;
     }
     if composing || window {
         return true;
+    }
+    if k.kind == KIND_SPACE {
+        return match k.modifiers {
+            MOD_SHIFT => ms_zhuyin,
+            0 => ms_zhuyin && full_width,
+            _ => false,
+        };
     }
     if k.kind != KIND_CHAR {
         return false;
@@ -216,7 +233,7 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
                 return false;
             }
             if ms && MS_PLAIN_PUNCT.contains(&ch) {
-                return eten && (ch == '\'' || ch == '=');
+                return (ms_zhuyin && full_width) || (eten && (ch == '\'' || ch == '='));
             }
             true
         }
@@ -225,7 +242,9 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
                 return true;
             }
             if ms {
-                return false;
+                return ms_zhuyin
+                    && full_width
+                    && (ch.is_ascii_lowercase() || HALF_PUNCT_SHIFT.iter().any(|(c, _)| *c == ch));
             }
             if let Some(&(_, bit)) = HALF_PUNCT_SHIFT.iter().find(|(c, _)| *c == ch) {
                 if (cfg.half_punct_mask >> u32::from(bit)) & 1 == 1
@@ -279,13 +298,50 @@ const fn max_eat_cfg(key_scheme: u8) -> ClientConfig {
     }
 }
 
-/// `may_eat` with an empty composition for a thread that has no connection yet, so no `Welcome` and no config: only a key that NO valid
-/// `(key_scheme, layout, punct_layout, half_punct_mask, english, abbreviation, ctrl_punct)` eats is refused without connecting (the caller then connects
-/// for any other key, including `Shift+A..Z`, and decides again with the live `ClientConfig` it learns).
+/// `may_eat` with an empty composition and `full_width == false` for a thread that has no connection yet, so no `Welcome` and no config:
+/// only a key that NO valid half-width `(key_scheme, layout, punct_layout, half_punct_mask, english, abbreviation, ctrl_punct)` eats is
+/// refused without connecting (admits `Shift+Space` and `Shift+A..Z`, refuses plain `Space`).
 pub fn may_eat_either(k: Key) -> bool {
     const MAX_0: ClientConfig = max_eat_cfg(0);
     const MAX_1: ClientConfig = max_eat_cfg(1);
-    may_eat(&MAX_0, false, false, k) || may_eat(&MAX_1, false, false, k)
+    may_eat(&MAX_0, false, false, false, k) || may_eat(&MAX_1, false, false, false, k)
+}
+
+/// Pure Unicode full-width form of a printable ASCII character (`core::engine::full_ascii_s1`):
+/// Space -> U+3000, `'!'..='~'` -> U+FF01..=U+FF5E.
+fn full_ascii_s1(c: char) -> char {
+    match c {
+        ' ' => '\u{3000}',
+        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// Maps a US physical key + raw modifiers in idle English (`!open` or `ascii_mode && !composing`)
+/// full-width mode to `(full_width_char, half_width_char)`. Returns `None` for `Ctrl`/`Alt`/`Win`,
+/// `Shift+Space`, numeric keypad keys, navigation/function/modifier keys, and unmapped VKs.
+/// Returning both characters lets the `SYNC_WRITE` privacy gate downgrade to `half_ch` in password fields (`SEC-01`).
+pub fn idle_english_full_width_char(vk: u32, raw_mods: Mods) -> Option<(char, char)> {
+    if raw_mods.ctrl || raw_mods.alt || raw_mods.win {
+        return None;
+    }
+    let half = if vk == 0x20 {
+        if raw_mods.shift {
+            return None;
+        }
+        ' '
+    } else if (0x41..=0x5A).contains(&vk) {
+        let ch = if raw_mods.shift ^ raw_mods.caps { vk } else { vk + 0x20 };
+        char::from_u32(ch)?
+    } else if (0x30..=0x39).contains(&vk) {
+        let base = char::from_u32(vk)?;
+        if raw_mods.shift { shift_ascii_char(base)? } else { base }
+    } else if let Some(&(_, base)) = OEM.iter().find(|(v, _)| *v == vk) {
+        if raw_mods.shift { shift_ascii_char(base)? } else { base }
+    } else {
+        return None;
+    };
+    Some((full_ascii_s1(half), half))
 }
 
 /// Maps an unshifted US keycap character to its Shift character (`0x21..=0x7E`).
@@ -364,14 +420,14 @@ pub fn passthrough_ascii(vk: u32, m: Mods) -> Option<char> {
 
 /// Caps Lock on, key scheme 1 (the Windows default), Chinese mode (`!effective_ascii`), without Ctrl: clears `caps` so
 /// plain Zhuyin keys compose and un-claimed keys (such as `Shift+` symbols and `Space`) pass through to Windows as with
-/// Caps off, matching Microsoft Bopomofo's default half-width behaviour. Every other case (scheme 0/2 or `None`, English mode,
-/// or Ctrl) returns `raw` untouched so `may_eat` keeps refusing `MOD_CAPS` (rule 1).
-/// `Shift+` a letter (`vk` 0x41..=0x5A) also keeps `caps` while `idle` (empty composition, no window, no pending key), with or
-/// without mixed English: rule 1 passes it through and Windows types the lowercase letter, as Microsoft Bopomofo and v1.2.2 do
-/// with Caps on (clearing it would open an upper-case English run). While composing it is cleared like any other key, so the
-/// core's rule 2n handles it (an upper-case letter; Microsoft Bopomofo gives lower case there, which needs a core change).
-pub fn route_caps(vk: u32, raw: Mods, scheme: Option<u8>, effective_ascii: bool, idle: bool) -> Mods {
-    let shift_letter = idle && raw.shift && (0x41..=0x5A).contains(&vk);
+/// Caps off. Every other case (scheme 0/2 or `None`, English mode, or Ctrl) returns `raw` untouched so `may_eat` keeps
+/// refusing `MOD_CAPS` (rule 1).
+/// `Shift+` a letter (`vk` 0x41..=0x5A) ALWAYS keeps `caps = true` (both idle and composing, across all layouts):
+/// - idle: `may_eat` returns `false`, so rule 1 passes it through and Windows types the lowercase letter;
+/// - composing under `scheme == 1 && layout <= 1`: `may_eat` returns `true` and core rule 2n / full-width Shift+letter emits lowercase;
+/// - composing under `scheme == 1 && layout ∈ {2, 3}` (or `scheme == 0`): `may_eat` returns `false` (`PassKeepKind`).
+pub fn route_caps(vk: u32, raw: Mods, scheme: Option<u8>, effective_ascii: bool, _idle: bool) -> Mods {
+    let shift_letter = raw.shift && (0x41..=0x5A).contains(&vk);
     if raw.caps && scheme == Some(1) && !effective_ascii && !raw.ctrl && !shift_letter {
         Mods { caps: false, ..raw }
     } else {
@@ -426,20 +482,20 @@ mod tests {
         for &(vk, expected) in &KEYPAD {
             let k = map_key(vk, plain(), false).expect("keypad mapped");
             assert!(k.kind == KIND_KEYPAD && k.ch == expected as u32 && k.modifiers == 0, "vk {vk:#x}");
-            assert!(!may_eat(&cfg, false, false, k), "empty keypad passes through: vk {vk:#x}");
-            assert!(may_eat(&cfg, true, false, k), "composing keypad may be eaten: vk {vk:#x}");
-            assert!(may_eat(&cfg, false, true, k), "window keypad may be eaten: vk {vk:#x}");
+            assert!(!may_eat(&cfg, false, false, false, k), "empty keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, false, k), "composing keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, false, k), "window keypad may be eaten: vk {vk:#x}");
             let shifted = map_key(vk, Mods { shift: true, ..plain() }, false).expect("shifted keypad");
             assert!(shifted.kind == KIND_KEYPAD && shifted.modifiers == MOD_SHIFT);
-            assert!(!may_eat(&cfg, false, false, shifted), "empty shifted keypad passes through: vk {vk:#x}");
-            assert!(may_eat(&cfg, true, false, shifted), "composing shifted keypad may be eaten: vk {vk:#x}");
-            assert!(may_eat(&cfg, false, true, shifted), "window shifted keypad may be eaten: vk {vk:#x}");
+            assert!(!may_eat(&cfg, false, false, false, shifted), "empty shifted keypad passes through: vk {vk:#x}");
+            assert!(may_eat(&cfg, true, false, false, shifted), "composing shifted keypad may be eaten: vk {vk:#x}");
+            assert!(may_eat(&cfg, false, true, false, shifted), "window shifted keypad may be eaten: vk {vk:#x}");
             for m in [Mods { ctrl: true, ..plain() }, Mods { ctrl: true, shift: true, ..plain() }] {
                 let ctrl_k = map_key(vk, m, false).expect("ctrl keypad mapped");
                 assert!(ctrl_k.kind == KIND_KEYPAD && ctrl_k.modifiers & MOD_CONTROL != 0);
-                assert!(!may_eat(&cfg, false, false, ctrl_k), "empty ctrl keypad passes through: vk {vk:#x}");
-                assert!(!may_eat(&cfg, true, false, ctrl_k), "composing ctrl keypad passes through: vk {vk:#x}");
-                assert!(!may_eat(&cfg, false, true, ctrl_k), "window ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, false, false, false, ctrl_k), "empty ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, true, false, false, ctrl_k), "composing ctrl keypad passes through: vk {vk:#x}");
+                assert!(!may_eat(&cfg, false, true, false, ctrl_k), "window ctrl keypad passes through: vk {vk:#x}");
             }
             assert!(map_key(vk, Mods { alt: true, ..plain() }, false).is_none());
             assert!(map_key(vk, Mods { win: true, ..plain() }, false).is_none());
@@ -517,20 +573,20 @@ mod tests {
         let c0_en = cfg(0);
         let c1_en = cfg(1);
         // Plain character keys (Zhuyin, tone, punctuation) and the §8.1 Shift punctuation may be eaten.
-        assert!(may_eat(&c0, false, false, key(0x41, plain())));
-        assert!(may_eat(&c0, false, false, key(0x31, plain())));
-        assert!(may_eat(&c0, false, false, key(0xBC, plain())));
+        assert!(may_eat(&c0, false, false, false, key(0x41, plain())));
+        assert!(may_eat(&c0, false, false, false, key(0x31, plain())));
+        assert!(may_eat(&c0, false, false, false, key(0xBC, plain())));
         for vk in [0xBC, 0xBE, 0xBF, 0x31, 0xBA, 0xDC, 0xBB, 0xDB, 0xDD, 0x39, 0x30, 0xC0, 0xDE] {
-            assert!(may_eat(&c0, false, false, key(vk, Mods { shift: true, ..plain() })), "Shift+vk {vk:#x}");
+            assert!(may_eat(&c0, false, false, false, key(vk, Mods { shift: true, ..plain() })), "Shift+vk {vk:#x}");
         }
         // What the core passes with an empty composition when english_shadow is off goes to the app:
         // Space, Shift+letter, Shift+2..8, Shift+-, and any key with Caps Lock on.
-        assert!(!may_eat(&c0, false, false, key(0x20, plain())));
-        assert!(!may_eat(&c0, false, false, key(0x41, Mods { shift: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0x32, Mods { shift: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0xBD, Mods { shift: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0x41, Mods { caps: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0x31, Mods { caps: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x20, plain())));
+        assert!(!may_eat(&c0, false, false, false, key(0x41, Mods { shift: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x32, Mods { shift: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0xBD, Mods { shift: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x41, Mods { caps: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x31, Mods { caps: true, ..plain() })));
         // When shift_en_run_on is enabled (English=1 with (Layout=0, Abbreviation=0) or Layout=2), Shift+A..Z is eaten in S0/S1.
         let c_abbr = ClientConfig { abbreviation: true, ..c0_en };
         let c_eten = ClientConfig { layout: 1, ..c0_en };
@@ -540,35 +596,35 @@ mod tests {
         let c_pinyin = ClientConfig { layout: 3, ..c0_en };
         for vk in 0x41..=0x5A {
             let k = key(vk, Mods { shift: true, ..plain() });
-            assert!(may_eat(&c0_en, false, false, k), "S0 Shift+vk {vk:#x}");
-            assert!(may_eat(&c1_en, false, false, k), "S1 Shift+vk {vk:#x}");
-            assert!(may_eat(&c0_flypy, false, false, k), "Flypy S0 Shift+vk {vk:#x}");
-            assert!(may_eat(&c1_flypy, false, false, k), "Flypy S1 Shift+vk {vk:#x}");
-            assert!(!may_eat(&c0, false, false, k), "shadow off S0 Shift+vk {vk:#x}");
-            assert!(!may_eat(&c1, false, false, k), "shadow off S1 Shift+vk {vk:#x}");
-            assert!(!may_eat(&c_flypy_off, false, false, k), "Flypy english off Shift+vk {vk:#x}");
-            assert!(!may_eat(&c_abbr, false, false, k), "abbr on Shift+vk {vk:#x}");
-            assert!(!may_eat(&c_eten, false, false, k), "eten on Shift+vk {vk:#x}");
-            assert!(!may_eat(&c_pinyin, false, false, k), "pinyin on Shift+vk {vk:#x}");
+            assert!(may_eat(&c0_en, false, false, false, k), "S0 Shift+vk {vk:#x}");
+            assert!(may_eat(&c1_en, false, false, false, k), "S1 Shift+vk {vk:#x}");
+            assert!(may_eat(&c0_flypy, false, false, false, k), "Flypy S0 Shift+vk {vk:#x}");
+            assert!(may_eat(&c1_flypy, false, false, false, k), "Flypy S1 Shift+vk {vk:#x}");
+            assert!(!may_eat(&c0, false, false, false, k), "shadow off S0 Shift+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, false, k), "shadow off S1 Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_flypy_off, false, false, false, k), "Flypy english off Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_abbr, false, false, false, k), "abbr on Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_eten, false, false, false, k), "eten on Shift+vk {vk:#x}");
+            assert!(!may_eat(&c_pinyin, false, false, false, k), "pinyin on Shift+vk {vk:#x}");
         }
         // Everything else goes to the app.
         for vk in [0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09] {
-            assert!(!may_eat(&c0, false, false, key(vk, plain())), "vk {vk:#x}");
+            assert!(!may_eat(&c0, false, false, false, key(vk, plain())), "vk {vk:#x}");
         }
         // Ctrl+letter goes to the app; Ctrl+\ may be eaten; Ctrl+Shift+\ may not.
-        assert!(!may_eat(&c0, false, false, key(0x41, Mods { ctrl: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0x20, Mods { ctrl: true, ..plain() })));
-        assert!(may_eat(&c0, false, false, key(0xDC, Mods { ctrl: true, ..plain() })));
-        assert!(!may_eat(&c0, false, false, key(0xDC, Mods { ctrl: true, shift: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x41, Mods { ctrl: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0x20, Mods { ctrl: true, ..plain() })));
+        assert!(may_eat(&c0, false, false, false, key(0xDC, Mods { ctrl: true, ..plain() })));
+        assert!(!may_eat(&c0, false, false, false, key(0xDC, Mods { ctrl: true, shift: true, ..plain() })));
     }
 
     #[test]
     fn on_test_key_down_with_a_composition() {
         let c0 = cfg(0);
         for vk in [0x41, 0x31, 0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09, 0xBC] {
-            assert!(may_eat(&c0, true, false, key(vk, plain())), "vk {vk:#x}");
+            assert!(may_eat(&c0, true, false, false, key(vk, plain())), "vk {vk:#x}");
         }
-        assert!(may_eat(&c0, true, false, key(0x41, Mods { ctrl: true, ..plain() })));
+        assert!(may_eat(&c0, true, false, false, key(0x41, Mods { ctrl: true, ..plain() })));
     }
 
     #[test]
@@ -576,10 +632,10 @@ mod tests {
         let c0 = cfg(0);
         // The keys of rules 3v-8, with a window open.
         for vk in [0x31, 0x39, 0x28, 0x26, 0x25, 0x27, 0x20, 0x0D, 0x1B, 0x08] {
-            assert!(may_eat(&c0, false, true, map_key(vk, plain(), true).unwrap()), "vk {vk:#x}");
+            assert!(may_eat(&c0, false, true, false, map_key(vk, plain(), true).unwrap()), "vk {vk:#x}");
         }
         for vk in [0x21, 0x22] {
-            assert!(may_eat(&c0, false, true, map_key(vk, plain(), true).unwrap()), "page key {vk:#x}");
+            assert!(may_eat(&c0, false, true, false, map_key(vk, plain(), true).unwrap()), "page key {vk:#x}");
         }
     }
 
@@ -594,46 +650,46 @@ mod tests {
         // in scheme 0, the 13 SHIFT_PUNCT keys are still eaten.
         let shift_13 = [0xBC, 0xBE, 0xBF, 0x31, 0xBA, 0xDC, 0xBB, 0xDB, 0xDD, 0x39, 0x30, 0xC0, 0xDE];
         for vk in shift_13 {
-            assert!(may_eat(&c0, false, false, key(vk, shift)), "scheme 0, Shift+vk {vk:#x}");
-            assert!(!may_eat(&c1, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
+            assert!(may_eat(&c0, false, false, false, key(vk, shift)), "scheme 0, Shift+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
         }
         for vk in (0x32..=0x38).chain([0xBD]) {
-            assert!(!may_eat(&c0, false, false, key(vk, shift)), "scheme 0 baseline, Shift+vk {vk:#x}");
-            assert!(!may_eat(&c1, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
+            assert!(!may_eat(&c0, false, false, false, key(vk, shift)), "scheme 0 baseline, Shift+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, false, key(vk, shift)), "scheme 1, Shift+vk {vk:#x}");
         }
         // In scheme 1, the 5 plain non-Zhuyin/non-tone symbol keys ([ ] \ ' =) pass through in S0 on Standard;
         // plain backtick (` = 0xC0) enters the rule 2b backtick leader so it is eaten in BOTH schemes.
         // Plain Zhuyin keys (such as a, 1, ,) remain eaten in both.
         for vk in [0xDB, 0xDD, 0xDC, 0xDE, 0xBB] {
-            assert!(may_eat(&c0, false, false, key(vk, plain())), "scheme 0 plain vk {vk:#x} eaten");
-            assert!(!may_eat(&c1, false, false, key(vk, plain())), "scheme 1 plain vk {vk:#x} passed through");
+            assert!(may_eat(&c0, false, false, false, key(vk, plain())), "scheme 0 plain vk {vk:#x} eaten");
+            assert!(!may_eat(&c1, false, false, false, key(vk, plain())), "scheme 1 plain vk {vk:#x} passed through");
         }
-        assert!(may_eat(&c0, false, false, key(0xC0, plain())), "scheme 0 plain backtick eaten");
-        assert!(may_eat(&c1, false, false, key(0xC0, plain())), "scheme 1 plain backtick eaten (rule 2b leader)");
+        assert!(may_eat(&c0, false, false, false, key(0xC0, plain())), "scheme 0 plain backtick eaten");
+        assert!(may_eat(&c1, false, false, false, key(0xC0, plain())), "scheme 1 plain backtick eaten (rule 2b leader)");
         let c1_eten = ClientConfig { layout: 1, ..c1 };
-        assert!(may_eat(&c1_eten, false, false, key(0xC0, plain())), "scheme 1 ETen plain backtick eaten (rule 2b leader)");
+        assert!(may_eat(&c1_eten, false, false, false, key(0xC0, plain())), "scheme 1 ETen plain backtick eaten (rule 2b leader)");
         for vk in [0x41, 0x31, 0xBC, 0xBE, 0xBF, 0xBA, 0xBD] {
-            assert!(may_eat(&c1, false, false, key(vk, plain())), "scheme 1 Zhuyin/tone vk {vk:#x} eaten");
+            assert!(may_eat(&c1, false, false, false, key(vk, plain())), "scheme 1 Zhuyin/tone vk {vk:#x} eaten");
         }
         // Ctrl+<symbol>: 6 active MS keys (, . ; ' [ ]) eaten in scheme 1, passed in scheme 0;
         // Ctrl+\ eaten in scheme 0, passed in scheme 1; all other 14 Ctrl keys passed in both.
         for vk in [0xBC, 0xBE, 0xBA, 0xDE, 0xDB, 0xDD] {
-            assert!(!may_eat(&c0, false, false, key(vk, ctrl)), "scheme 0 Ctrl+vk {vk:#x} passed");
-            assert!(may_eat(&c1, false, false, key(vk, ctrl)), "scheme 1 Ctrl+vk {vk:#x} eaten");
+            assert!(!may_eat(&c0, false, false, false, key(vk, ctrl)), "scheme 0 Ctrl+vk {vk:#x} passed");
+            assert!(may_eat(&c1, false, false, false, key(vk, ctrl)), "scheme 1 Ctrl+vk {vk:#x} eaten");
             let want_cs = matches!(vk, 0xBA | 0xDB | 0xDD);
-            assert_eq!(may_eat(&c1, false, false, key(vk, Mods { ctrl: true, shift: true, ..plain() })), want_cs, "Ctrl+Shift+vk {vk:#x}");
-            assert!(!may_eat(&c1, false, false, key(vk, Mods { ctrl: true, caps: true, ..plain() })), "Ctrl+Caps+vk {vk:#x}");
+            assert_eq!(may_eat(&c1, false, false, false, key(vk, Mods { ctrl: true, shift: true, ..plain() })), want_cs, "Ctrl+Shift+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, false, key(vk, Mods { ctrl: true, caps: true, ..plain() })), "Ctrl+Caps+vk {vk:#x}");
         }
-        assert!(may_eat(&c0, false, false, key(0xDC, ctrl)) && !may_eat(&c1, false, false, key(0xDC, ctrl)), "Ctrl+\\ eaten only in scheme 0");
+        assert!(may_eat(&c0, false, false, false, key(0xDC, ctrl)) && !may_eat(&c1, false, false, false, key(0xDC, ctrl)), "Ctrl+\\ eaten only in scheme 0");
         for vk in (0x30..=0x39).chain([0xBF, 0xC0, 0xBD, 0xBB, 0x41, 0x20]) {
-            assert!(!may_eat(&c0, false, false, key(vk, ctrl)), "scheme 0 inactive Ctrl+vk {vk:#x}");
-            assert!(!may_eat(&c1, false, false, key(vk, ctrl)), "scheme 1 inactive Ctrl+vk {vk:#x}");
+            assert!(!may_eat(&c0, false, false, false, key(vk, ctrl)), "scheme 0 inactive Ctrl+vk {vk:#x}");
+            assert!(!may_eat(&c1, false, false, false, key(vk, ctrl)), "scheme 1 inactive Ctrl+vk {vk:#x}");
         }
         // Space, Shift+letter (without shadow), Enter and the like passed on.
-        assert!(!may_eat(&c1_no_en, false, false, key(0x20, plain())) && !may_eat(&c1_no_en, false, false, key(0x41, shift)) && !may_eat(&c1_no_en, false, false, key(0x0D, plain())));
+        assert!(!may_eat(&c1_no_en, false, false, false, key(0x20, plain())) && !may_eat(&c1_no_en, false, false, false, key(0x41, shift)) && !may_eat(&c1_no_en, false, false, false, key(0x0D, plain())));
         // A scheme the host never sends is read as 0.
         let c2 = cfg(2);
-        assert!(may_eat(&c2, false, false, key(0xBC, shift)) && !may_eat(&c2, false, false, key(0xBC, ctrl)));
+        assert!(may_eat(&c2, false, false, false, key(0xBC, shift)) && !may_eat(&c2, false, false, false, key(0xBC, ctrl)));
     }
 
     #[test]
@@ -641,10 +697,10 @@ mod tests {
         for scheme in [0u8, 1] {
             let c = cfg(scheme);
             for vk in [0x41, 0x31, 0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x27, 0x26, 0x28, 0x24, 0x23, 0x09, 0xBC] {
-                assert!(may_eat(&c, true, false, key(vk, plain())) && may_eat(&c, false, true, key(vk, plain())), "scheme {scheme} vk {vk:#x}");
+                assert!(may_eat(&c, true, false, false, key(vk, plain())) && may_eat(&c, false, true, false, key(vk, plain())), "scheme {scheme} vk {vk:#x}");
             }
-            assert!(may_eat(&c, true, false, key(0x41, Mods { shift: true, ..plain() })));
-            assert!(may_eat(&c, false, true, key(0xBC, Mods { ctrl: true, ..plain() })));
+            assert!(may_eat(&c, true, false, false, key(0x41, Mods { shift: true, ..plain() })));
+            assert!(may_eat(&c, false, true, false, key(0xBC, Mods { ctrl: true, ..plain() })));
         }
     }
 
@@ -662,6 +718,7 @@ mod tests {
         assert!(may_eat_either(key(0xDC, ctrl)), "Ctrl+\\ eaten in scheme 0");
         assert!(may_eat_either(key(0xBD, shift)), "Shift+- eaten when half_punct bit 11 set");
         assert!(may_eat_either(key(0x32, shift)), "Shift+2 eaten on McBopomofo / half_punct");
+        assert!(may_eat_either(key(0x20, shift)), "Shift+Space admitted so uncached thread connects to check scheme/layout");
         for k in [
             key(0x20, plain()),
             key(0x0D, plain()),
@@ -685,34 +742,34 @@ mod tests {
         // - scheme 1: 5, 6, and non-Zhuyin plain symbols [ ] \ return false; ' (ㄘ), = (ㄦ), and plain ` (rule 2b leader) return true.
         let eten0 = ClientConfig { layout: 1, ..cfg(0) };
         let eten1 = ClientConfig { layout: 1, ..cfg(1) };
-        assert!(!may_eat(&eten0, false, false, key(0x35, plain())) && !may_eat(&eten0, false, false, key(0x36, plain())));
-        assert!(!may_eat(&eten1, false, false, key(0x35, plain())) && !may_eat(&eten1, false, false, key(0x36, plain())));
+        assert!(!may_eat(&eten0, false, false, false, key(0x35, plain())) && !may_eat(&eten0, false, false, false, key(0x36, plain())));
+        assert!(!may_eat(&eten1, false, false, false, key(0x35, plain())) && !may_eat(&eten1, false, false, false, key(0x36, plain())));
         for vk in [0xDB, 0xDD, 0xDC] {
-            assert!(may_eat(&eten0, false, false, key(vk, plain())), "ETen scheme 0 plain vk {vk:#x} eaten");
-            assert!(!may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 plain vk {vk:#x} passed through");
+            assert!(may_eat(&eten0, false, false, false, key(vk, plain())), "ETen scheme 0 plain vk {vk:#x} eaten");
+            assert!(!may_eat(&eten1, false, false, false, key(vk, plain())), "ETen scheme 1 plain vk {vk:#x} passed through");
         }
         for vk in [0xDE, 0xBB, 0xC0] {
-            assert!(may_eat(&eten0, false, false, key(vk, plain())), "ETen scheme 0 vk {vk:#x} eaten");
-            assert!(may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 vk {vk:#x} eaten");
+            assert!(may_eat(&eten0, false, false, false, key(vk, plain())), "ETen scheme 0 vk {vk:#x} eaten");
+            assert!(may_eat(&eten1, false, false, false, key(vk, plain())), "ETen scheme 1 vk {vk:#x} eaten");
         }
         for vk in (0x30..=0x39).filter(|&v| v != 0x35 && v != 0x36).chain(0x41..=0x5A).chain([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xDE]) {
-            assert!(may_eat(&eten1, false, false, key(vk, plain())), "ETen scheme 1 S0 vk {vk:#x} eaten");
+            assert!(may_eat(&eten1, false, false, false, key(vk, plain())), "ETen scheme 1 S0 vk {vk:#x} eaten");
         }
         // Under key_scheme == 0 (Mac): McBopomofo punct_layout == 1 adds Shift+2..8; half_punct_mask eats masked keys.
         let mcb0 = ClientConfig { punct_layout: 1, ..cfg(0) };
         for vk in 0x32..=0x38 {
-            assert!(!may_eat(&cfg(0), false, false, key(vk, shift)), "Mac Apple Shift+{vk:#x} passed");
-            assert!(may_eat(&mcb0, false, false, key(vk, shift)), "Mac McBopomofo Shift+{vk:#x} eaten");
+            assert!(!may_eat(&cfg(0), false, false, false, key(vk, shift)), "Mac Apple Shift+{vk:#x} passed");
+            assert!(may_eat(&mcb0, false, false, false, key(vk, shift)), "Mac McBopomofo Shift+{vk:#x} eaten");
         }
         let hp_def0 = ClientConfig { half_punct_mask: shanjie_win_proto::settings::HALF_PUNCT_DEFAULT_MASK, ..cfg(0) };
         for vk in 0x32..=0x38 {
-            assert!(may_eat(&hp_def0, false, false, key(vk, shift)), "Mac half_punct default Shift+{vk:#x}");
+            assert!(may_eat(&hp_def0, false, false, false, key(vk, shift)), "Mac half_punct default Shift+{vk:#x}");
         }
-        assert!(may_eat(&hp_def0, false, false, key(0xBD, shift)), "Mac half_punct default Shift+-");
+        assert!(may_eat(&hp_def0, false, false, false, key(0xBD, shift)), "Mac half_punct default Shift+-");
         // Under key_scheme == 1 (MS): punct_layout and half_punct_mask do NOT apply in S0 (all Shift+<symbol> pass through).
         let ms_all = ClientConfig { punct_layout: 1, half_punct_mask: HALF_PUNCT_ALL_MASK, ..cfg(1) };
         for vk in (0x30..=0x39).chain([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]) {
-            assert!(!may_eat(&ms_all, false, false, key(vk, shift)), "scheme 1 ignores punct_layout/half_punct for Shift+{vk:#x}");
+            assert!(!may_eat(&ms_all, false, false, false, key(vk, shift)), "scheme 1 ignores punct_layout/half_punct for Shift+{vk:#x}");
         }
 
         // Under key_scheme == 0 + punct_layout == 3:
@@ -723,11 +780,11 @@ mod tests {
         for layout in [2u8, 3] {
             let p3 = ClientConfig { layout, punct_layout: 3, ..cfg(0) };
             for &vk in &sym_vks {
-                assert!(may_eat(&p3, false, false, key(vk, shift)), "layout {layout} punct_layout=3 Shift+{vk:#x} eaten");
+                assert!(may_eat(&p3, false, false, false, key(vk, shift)), "layout {layout} punct_layout=3 Shift+{vk:#x} eaten");
             }
             for vk in 0x41..=0x5A {
                 assert_eq!(
-                    may_eat(&p3, false, false, key(vk, shift)),
+                    may_eat(&p3, false, false, false, key(vk, shift)),
                     layout == 2,
                     "layout {layout} punct_layout=3 Shift+{vk:#x} follows english"
                 );
@@ -735,25 +792,25 @@ mod tests {
             let p3_no_en = ClientConfig { layout, punct_layout: 3, english: false, ..cfg(0) };
             for vk in 0x41..=0x5A {
                 assert!(
-                    !may_eat(&p3_no_en, false, false, key(vk, shift)),
+                    !may_eat(&p3_no_en, false, false, false, key(vk, shift)),
                     "layout {layout} punct_layout=3 english=false Shift+{vk:#x} passes through"
                 );
             }
             for vk in [0xBC, 0xBE, 0xBA, 0xBF, 0xC0, 0xDB, 0xDD, 0xDC, 0xDE] {
-                assert!(may_eat(&p3, false, false, key(vk, plain())), "layout {layout} punct_layout=3 plain {vk:#x} eaten");
+                assert!(may_eat(&p3, false, false, false, key(vk, plain())), "layout {layout} punct_layout=3 plain {vk:#x} eaten");
             }
             for vk in [0xBDu32, 0xBB].into_iter().chain(0x30..=0x39) {
-                assert!(!may_eat(&p3, false, false, key(vk, plain())), "layout {layout} punct_layout=3 plain {vk:#x} passes through");
+                assert!(!may_eat(&p3, false, false, false, key(vk, plain())), "layout {layout} punct_layout=3 plain {vk:#x} passes through");
             }
             let ms_p3 = ClientConfig { layout, punct_layout: 3, half_punct_mask: HALF_PUNCT_ALL_MASK, ..cfg(1) };
             for &vk in &sym_vks {
-                assert!(!may_eat(&ms_p3, false, false, key(vk, shift)), "scheme 1 ignores punct_layout=3 for Shift+{vk:#x}");
+                assert!(!may_eat(&ms_p3, false, false, false, key(vk, shift)), "scheme 1 ignores punct_layout=3 for Shift+{vk:#x}");
             }
         }
         for layout in [0u8, 1] {
             let zhuyin_p3 = ClientConfig { layout, punct_layout: 3, half_punct_mask: 0, ..cfg(0) };
             for vk in (0x32u32..=0x38).chain([0xBD]) {
-                assert!(!may_eat(&zhuyin_p3, false, false, key(vk, shift)), "Zhuyin layout {layout} punct_layout=3 falls back to layout 0 for Shift+{vk:#x}");
+                assert!(!may_eat(&zhuyin_p3, false, false, false, key(vk, shift)), "Zhuyin layout {layout} punct_layout=3 falls back to layout 0 for Shift+{vk:#x}");
             }
         }
     }
@@ -768,6 +825,7 @@ mod tests {
             handled: true,
             pending: false,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             preedit: vec![0x4F60],
             cursor_utf16: 1,
@@ -795,7 +853,7 @@ mod tests {
         assert!(map_key(0x21, plain(), page_keys_open(&entered_v)).is_none());
         assert!(map_key(0x22, plain(), page_keys_open(&entered_v)).is_none());
         // Entered prediction row still maps and eats arrow/digit/enter keys.
-        assert!(may_eat(&cfg(1), true, true, map_key(0x28, plain(), page_keys_open(&entered_v)).unwrap()));
+        assert!(may_eat(&cfg(1), true, true, false, map_key(0x28, plain(), page_keys_open(&entered_v)).unwrap()));
 
         // Normal vertical candidate window (candidate_vertical == 1, candidate_selected == 0): true!
         let win = shanjie_win_proto::Out { candidate_vertical: 1, candidate_selected: 0, ..base.clone() };
@@ -837,18 +895,22 @@ mod tests {
     }
 
     #[test]
-    fn on_test_key_down_refuses_capslock_even_while_composing_or_window_open() {
+    fn on_test_key_down_refuses_capslock_except_s1_zhuyin_composing_caps_shift_letter() {
         let caps = Mods { caps: true, ..plain() };
         let caps_shift = Mods { caps: true, shift: true, ..plain() };
         for scheme in [0u8, 1] {
-            let c = cfg(scheme);
-            for (composing, window) in [(false, false), (true, false), (true, true), (false, true)] {
-                for vk in [0x41u32, 0x5A, 0x32, 0xBD, 0xBA, 0x20, 0x0D] {
-                    assert!(!may_eat(&c, composing, window, key(vk, caps)), "scheme={scheme} comp={composing} win={window} Caps+vk {vk:#x}");
-                    assert!(
-                        !may_eat(&c, composing, window, key(vk, caps_shift)),
-                        "scheme={scheme} comp={composing} win={window} Caps+Shift+vk {vk:#x}"
-                    );
+            for layout in [0u8, 1, 2, 3] {
+                let c = ClientConfig { layout, ..cfg(scheme) };
+                for (composing, window) in [(false, false), (true, false), (true, true), (false, true)] {
+                    for vk in [0x41u32, 0x5A, 0x32, 0xBD, 0xBA, 0x20, 0x0D] {
+                        assert!(!may_eat(&c, composing, window, false, key(vk, caps)), "scheme={scheme} layout={layout} comp={composing} win={window} Caps+vk {vk:#x}");
+                        let want_caps_shift = scheme == 1 && layout <= 1 && (composing || window) && (0x41..=0x5A).contains(&vk);
+                        assert_eq!(
+                            may_eat(&c, composing, window, false, key(vk, caps_shift)),
+                            want_caps_shift,
+                            "scheme={scheme} layout={layout} comp={composing} win={window} Caps+Shift+vk {vk:#x}"
+                        );
+                    }
                 }
             }
         }
@@ -1007,16 +1069,16 @@ mod tests {
             let mac_cp_cfg = ClientConfig { key_scheme: 0, layout, ctrl_punct: true, ..ClientConfig::default() };
             for vk in active_vks {
                 let k = map_key(vk, cs, false).expect("active Ctrl+Shift key maps");
-                assert!(may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
-                assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} vk {vk:#x}");
-                assert!(may_eat(&mac_cp_cfg, false, false, k), "scheme 0 ctrl_punct=true layout {layout} vk {vk:#x}");
+                assert!(may_eat(&ms_cfg, false, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
+                assert!(!may_eat(&mac_cfg, false, false, false, k), "scheme 0 layout {layout} vk {vk:#x}");
+                assert!(may_eat(&mac_cp_cfg, false, false, false, k), "scheme 0 ctrl_punct=true layout {layout} vk {vk:#x}");
                 assert!(may_eat_either(k), "may_eat_either vk {vk:#x}");
             }
             for vk in inactive_vks {
                 let k = map_key(vk, cs, false).expect("inactive Ctrl+Shift key maps");
-                assert!(!may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} inactive vk {vk:#x}");
-                assert!(!may_eat(&mac_cfg, false, false, k), "scheme 0 layout {layout} inactive vk {vk:#x}");
-                assert!(!may_eat(&mac_cp_cfg, false, false, k), "scheme 0 ctrl_punct=true layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat(&ms_cfg, false, false, false, k), "scheme 1 layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat(&mac_cfg, false, false, false, k), "scheme 0 layout {layout} inactive vk {vk:#x}");
+                assert!(!may_eat(&mac_cp_cfg, false, false, false, k), "scheme 0 ctrl_punct=true layout {layout} inactive vk {vk:#x}");
                 assert!(!may_eat_either(k), "may_eat_either inactive vk {vk:#x}");
             }
         }
@@ -1041,21 +1103,21 @@ mod tests {
             let mac_on = ClientConfig { key_scheme: 0, layout, ctrl_punct: true, ..ClientConfig::default() };
             for vk in ctrl_punct_vks {
                 let k = map_key(vk, ctrl, false).expect("Ctrl+punct key maps");
-                assert!(may_eat(&ms_cfg, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
-                assert!(!may_eat(&mac_off, false, false, k), "scheme 0 off layout {layout} vk {vk:#x}");
-                assert!(may_eat(&mac_on, false, false, k), "scheme 0 on layout {layout} vk {vk:#x}");
+                assert!(may_eat(&ms_cfg, false, false, false, k), "scheme 1 layout {layout} vk {vk:#x}");
+                assert!(!may_eat(&mac_off, false, false, false, k), "scheme 0 off layout {layout} vk {vk:#x}");
+                assert!(may_eat(&mac_on, false, false, false, k), "scheme 0 on layout {layout} vk {vk:#x}");
                 assert!(may_eat_either(k), "may_eat_either vk {vk:#x}");
             }
             let k_bs = map_key(backslash_vk, ctrl, false).expect("Ctrl+\\ maps");
-            assert!(!may_eat(&ms_cfg, false, false, k_bs), "scheme 1 refuses Ctrl+\\");
-            assert!(may_eat(&mac_off, false, false, k_bs), "scheme 0 off keeps Ctrl+\\");
-            assert!(may_eat(&mac_on, false, false, k_bs), "scheme 0 on keeps Ctrl+\\");
+            assert!(!may_eat(&ms_cfg, false, false, false, k_bs), "scheme 1 refuses Ctrl+\\");
+            assert!(may_eat(&mac_off, false, false, false, k_bs), "scheme 0 off keeps Ctrl+\\");
+            assert!(may_eat(&mac_on, false, false, false, k_bs), "scheme 0 on keeps Ctrl+\\");
             assert!(may_eat_either(k_bs), "may_eat_either keeps Ctrl+\\");
             for vk in inactive_vks {
                 let k = map_key(vk, ctrl, false).expect("inactive Ctrl key maps");
-                assert!(!may_eat(&ms_cfg, false, false, k));
-                assert!(!may_eat(&mac_off, false, false, k));
-                assert!(!may_eat(&mac_on, false, false, k));
+                assert!(!may_eat(&ms_cfg, false, false, false, k));
+                assert!(!may_eat(&mac_off, false, false, false, k));
+                assert!(!may_eat(&mac_on, false, false, false, k));
                 assert!(!may_eat_either(k));
             }
         }
@@ -1068,14 +1130,14 @@ mod tests {
         for layout in [2u8, 3] {
             for key_scheme in [0u8, 1] {
                 let cfg = ClientConfig { key_scheme, layout, ..ClientConfig::default() };
-                assert!(may_eat(&cfg, false, false, bt), "layout {layout} scheme {key_scheme} must eat empty plain `");
+                assert!(may_eat(&cfg, false, false, false, bt), "layout {layout} scheme {key_scheme} must eat empty plain `");
             }
             let ms_cfg = ClientConfig { key_scheme: 1, layout, ..ClientConfig::default() };
             let mac_cfg = ClientConfig { key_scheme: 0, layout, ..ClientConfig::default() };
             for vk in [0xDBu32, 0xDD, 0xDC, 0xDE] {
                 let k = map_key(vk, p, false).expect("plain symbol maps");
-                assert!(!may_eat(&ms_cfg, false, false, k), "layout {layout} scheme 1 refuses empty vk {vk:#x}");
-                assert!(may_eat(&mac_cfg, false, false, k), "layout {layout} scheme 0 eats empty vk {vk:#x}");
+                assert!(!may_eat(&ms_cfg, false, false, false, k), "layout {layout} scheme 1 refuses empty vk {vk:#x}");
+                assert!(may_eat(&mac_cfg, false, false, false, k), "layout {layout} scheme 0 eats empty vk {vk:#x}");
             }
         }
     }
@@ -1159,15 +1221,67 @@ mod tests {
             for vk in [0x41u32, 0x4D, 0x5A] {
                 let routed = route_caps(vk, caps_shift, Some(1), false, true);
                 assert!(routed == caps_shift, "vk {vk:#x}");
-                assert!(!may_eat(&c1, false, false, key(vk, routed)), "vk {vk:#x} english {english}");
+                assert!(!may_eat(&c1, false, false, false, key(vk, routed)), "vk {vk:#x} english {english}");
             }
         }
-        // While composing (not idle) the letter is routed like Caps off, so the core's rule 2n keeps handling it.
-        assert!(!route_caps(0x41, caps_shift, Some(1), false, false).caps);
-        // The keys around the letter range still clear Caps when idle.
+        // While composing (not idle), Caps+Shift+letter ALSO keeps `caps = true` so `may_eat` and core
+        // route scheme 1 layout <= 1 to lowercase rule 2n while scheme 1 layout 2/3 & scheme 0 stay Rule 1 passthrough.
+        assert!(route_caps(0x41, caps_shift, Some(1), false, false).caps);
+        assert!(!route_caps(0x41, Mods { caps: true, ..plain() }, Some(1), false, false).caps);
+        // The keys around the letter range still clear Caps when idle or composing.
         for vk in [0x40u32, 0x5B] {
-            assert!(!route_caps(vk, caps_shift, Some(1), false, true).caps, "vk {vk:#x}");
+            assert!(!route_caps(vk, caps_shift, Some(1), false, true).caps, "idle vk {vk:#x}");
+            assert!(!route_caps(vk, caps_shift, Some(1), false, false).caps, "composing vk {vk:#x}");
         }
+    }
+
+    #[test]
+    fn full_width_may_eat_and_idle_english_full_width_char() {
+        let shift = Mods { shift: true, ..plain() };
+        let caps = Mods { caps: true, ..plain() };
+        let caps_shift = Mods { caps: true, shift: true, ..plain() };
+
+        // Shift+Space: eaten iff scheme == 1 && layout <= 1; plain Space in full_width: eaten iff scheme == 1 && layout <= 1 && full_width.
+        for scheme in [0u8, 1] {
+            for layout in [0u8, 1, 2, 3] {
+                let c = ClientConfig { key_scheme: scheme, layout, english: false, ..ClientConfig::default() };
+                let allowed = scheme == 1 && layout <= 1;
+                assert_eq!(may_eat(&c, false, false, false, key(0x20, shift)), allowed, "Shift+Space hw s={scheme} l={layout}");
+                assert_eq!(may_eat(&c, false, false, true, key(0x20, shift)), allowed, "Shift+Space fw s={scheme} l={layout}");
+                assert!(!may_eat(&c, false, false, false, key(0x20, plain())), "plain Space hw s={scheme} l={layout}");
+                assert_eq!(may_eat(&c, false, false, true, key(0x20, plain())), allowed, "plain Space fw s={scheme} l={layout}");
+                // Shift+A and Shift+1 in S0 full-width: eaten iff scheme == 1 && layout <= 1 (or scheme 0 Shift+1).
+                if scheme == 1 {
+                    assert_eq!(may_eat(&c, false, false, true, key(0x41, shift)), allowed, "S1 fw Shift+A l={layout}");
+                    assert_eq!(may_eat(&c, false, false, true, key(0x31, shift)), allowed, "S1 fw Shift+1 l={layout}");
+                    assert_eq!(may_eat(&c, false, false, true, key(0xDB, plain())), allowed, "S1 fw plain '[' l={layout}");
+                }
+            }
+        }
+        // ETen S0 plain '5' / '6' still pass through even when full_width == true.
+        let eten1 = ClientConfig { key_scheme: 1, layout: 1, ..ClientConfig::default() };
+        assert!(!may_eat(&eten1, false, false, true, key(0x35, plain())));
+        assert!(!may_eat(&eten1, false, false, true, key(0x36, plain())));
+
+        // idle_english_full_width_char: letters, digits, OEM, plain/Caps Space; excludes Shift+Space, keypad, Ctrl/Alt/Win, nav.
+        assert_eq!(idle_english_full_width_char(0x20, plain()), Some(('\u{3000}', ' ')));
+        assert_eq!(idle_english_full_width_char(0x20, caps), Some(('\u{3000}', ' ')));
+        assert_eq!(idle_english_full_width_char(0x20, shift), None);
+        assert_eq!(idle_english_full_width_char(0x41, plain()), Some(('ａ', 'a')));
+        assert_eq!(idle_english_full_width_char(0x41, shift), Some(('Ａ', 'A')));
+        assert_eq!(idle_english_full_width_char(0x41, caps), Some(('Ａ', 'A')));
+        assert_eq!(idle_english_full_width_char(0x41, caps_shift), Some(('ａ', 'a')));
+        assert_eq!(idle_english_full_width_char(0x31, plain()), Some(('１', '1')));
+        assert_eq!(idle_english_full_width_char(0x31, shift), Some(('！', '!')));
+        assert_eq!(idle_english_full_width_char(0x31, caps_shift), Some(('！', '!')));
+        assert_eq!(idle_english_full_width_char(0xDE, plain()), Some(('＇', '\'')));
+        assert_eq!(idle_english_full_width_char(0xDE, shift), Some(('＂', '"')));
+        assert_eq!(idle_english_full_width_char(0xDB, plain()), Some(('［', '[')));
+        assert_eq!(idle_english_full_width_char(0x60, plain()), None); // keypad excluded
+        assert_eq!(idle_english_full_width_char(0x41, Mods { ctrl: true, ..plain() }), None);
+        assert_eq!(idle_english_full_width_char(0x41, Mods { alt: true, ..plain() }), None);
+        assert_eq!(idle_english_full_width_char(0x41, Mods { win: true, ..plain() }), None);
+        assert_eq!(idle_english_full_width_char(0x0D, plain()), None);
     }
 
     #[test]
@@ -1177,7 +1291,7 @@ mod tests {
         let caps = Mods { caps: true, ..plain() };
         for (vk, m) in [(0x41, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps)] {
             let routed = route_caps(vk, m, Some(0), false, true);
-            assert!(!may_eat(&c0, false, false, key(vk, routed)), "vk {vk:#x}");
+            assert!(!may_eat(&c0, false, false, false, key(vk, routed)), "vk {vk:#x}");
         }
     }
 }

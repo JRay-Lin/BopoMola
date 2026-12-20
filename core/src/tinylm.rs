@@ -19,7 +19,6 @@ use crate::learn::{context_key, is_han, last_chars, SENTINEL};
 use crate::lm::{Lm, Profile, SinitLayer, EPS_SINIT_COARSE, EPS_SINIT_FINE, EPS_SINIT_MID};
 use crate::mmap::{MapError, TempMapped};
 use crate::ManualSet;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -2796,6 +2795,55 @@ impl Drop for WeightScratchLoan<'_> {
     }
 }
 
+const HAN_START: usize = 0x4E00;
+const HAN_END: usize = 0x9FFF;
+const HAN_LEN: usize = HAN_END - HAN_START + 1;
+
+/// Compact vocabulary lookup table (`CORE-HEAP-SLIM-1` §1.3): direct `u16` array for `U+4E00..=U+9FFF`
+/// (using `0` / `PAD` as the absent sentinel, since character ids start at `3` and `MAX_V = 65_536` fits
+/// max id `65_535 == u16::MAX`), plus sorted `(char, u16)` fallback for all other scalar values.
+struct CharIdTable {
+    han: Box<[u16; HAN_LEN]>,
+    extra: Box<[(char, u16)]>,
+}
+
+impl CharIdTable {
+    fn from_chars(chars: impl IntoIterator<Item = char>) -> Option<CharIdTable> {
+        let mut han: Box<[u16; HAN_LEN]> = vec![0u16; HAN_LEN].into_boxed_slice().try_into().ok()?;
+        let mut extra: Vec<(char, u16)> = Vec::new();
+        for (i, c) in chars.into_iter().enumerate() {
+            let id = u16::try_from(i.checked_add(3)?).ok()?;
+            let u = c as usize;
+            if (HAN_START..=HAN_END).contains(&u) {
+                let slot = &mut han[u - HAN_START];
+                if *slot != 0 {
+                    return None;
+                }
+                *slot = id;
+            } else {
+                extra.push((c, id));
+            }
+        }
+        extra.sort_unstable_by_key(|&(c, _)| c);
+        if extra.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        extra.shrink_to_fit();
+        Some(CharIdTable { han, extra: extra.into_boxed_slice() })
+    }
+
+    #[inline]
+    fn id_of(&self, c: char) -> u32 {
+        let u = c as usize;
+        if (HAN_START..=HAN_END).contains(&u) {
+            let id = self.han[u - HAN_START];
+            if id != 0 { id as u32 } else { UNK }
+        } else {
+            self.extra.binary_search_by_key(&c, |&(ch, _)| ch).map_or(UNK, |i| self.extra[i].1 as u32)
+        }
+    }
+}
+
 pub struct TinyLm {
     n_head: usize,
     pub(crate) d: usize,
@@ -2816,7 +2864,7 @@ pub struct TinyLm {
     left_len: Option<usize>,
     /// Version 6 with the boundary flag: the policy-key threshold K (Han characters); `None` otherwise. [SEP] is then id V - 1.
     boundary_k: Option<usize>,
-    ids: HashMap<char, u32>,
+    ids: CharIdTable,
     /// The vocabulary size V (rows of `emb`).
     v: usize,
     emb: Matrix,
@@ -2958,7 +3006,7 @@ struct ParsedSjtl {
     kn_sha: Option<[u8; 32]>,
     left_len: Option<usize>,
     boundary_k: Option<usize>,
-    ids: HashMap<char, u32>,
+    ids: CharIdTable,
     v: usize,
     emb: Matrix,
     pos: Vec<f32>,
@@ -3163,13 +3211,8 @@ impl TinyLm {
         if sjtl_len(header, n_chars, n_layer, d, ctx, v, int8) != Some(bytes.len() as u64) {
             return Err(bad);
         }
-        let mut ids = HashMap::new();
-        for i in 0..n_chars {
-            let c = char::from_u32(u32_at(header + 4 * i)).ok_or(bad)?;
-            if ids.insert(c, i as u32 + 3).is_some() {
-                return Err(bad);
-            }
-        }
+        let chars: Vec<char> = (0..n_chars).map(|i| char::from_u32(u32_at(header + 4 * i)).ok_or(bad)).collect::<Result<_, _>>()?;
+        let ids = CharIdTable::from_chars(chars).ok_or(bad)?;
         let mut r = Cursor { b: bytes, at: header + 4 * n_chars, int8, ok: true };
         // The tensor order of export_sjtl.py: emb, pos, lnf_w, lnf_b, then for each layer ln1_w, ln1_b, qkv_w, qkv_b, proj_w, proj_b,
         // ln2_w, ln2_b, fc1_w, fc1_b, fc2_w, fc2_b (tinylm.LAYER_KEYS). Struct fields evaluate in source order.
@@ -4249,7 +4292,7 @@ impl TinyLm {
     /// tokens of k are dropped when the whole exceeds the context; a c longer than ctx - 1 is `TooLong`.
     pub fn sequence(&self, k: &str, c: &str) -> Result<(Vec<u32>, usize), TinyLmError> {
         let sep = self.boundary_k.map(|_| (self.v - 1) as u32);
-        let id = |c: char| self.ids.get(&c).copied().unwrap_or(UNK);
+        let id = |c: char| self.ids.id_of(c);
         let c: Vec<u32> = c.chars().map(id).collect();
         if c.len() > self.ctx - 1 {
             return Err(TinyLmError::TooLong);
@@ -9746,6 +9789,68 @@ mod tests {
         streamed.rerank_ll_with(Backend::DEFAULT, &cands, key).unwrap();
         streamed.trim_memory();
         assert!(!streamed.has_weight_scratch(), "memory first's trim drops the weight scratch");
+    }
+
+    #[test]
+    fn char_id_table_boundaries_duplicates_max_v_and_shipped_vocab() {
+        // Boundary characters inside and outside U+4E00..=U+9FFF plus ASCII and Ext-B.
+        let sample = ['\u{4E00}', '\u{9FFF}', '\u{4DFF}', '\u{A000}', 'A', '\u{20000}', '\0'];
+        let tbl = CharIdTable::from_chars(sample).expect("unique sample chars");
+        for (i, &c) in sample.iter().enumerate() {
+            assert_eq!(tbl.id_of(c), i as u32 + 3, "char U+{:X}", c as u32);
+        }
+        for miss in ['\u{4E01}', '\u{9FFE}', '\u{4DFE}', '\u{A001}', 'B', '\u{20001}'] {
+            assert_eq!(tbl.id_of(miss), UNK, "missing char U+{:X}", miss as u32);
+        }
+
+        // Duplicate rejection in both Han block and extra slice.
+        assert!(CharIdTable::from_chars(['\u{4E00}', '\u{5000}', '\u{4E00}']).is_none(), "dup inside Han");
+        assert!(CharIdTable::from_chars(['A', '\u{20000}', 'A']).is_none(), "dup outside Han");
+
+        // Full MAX_V = 65_536 without [SEP]: n_chars = 65_533, last char has id = 65_535 == u16::MAX.
+        let n_chars = MAX_V - 3;
+        let char_at = |i: usize| {
+            let cp = 0x100 + i as u32;
+            char::from_u32(if cp >= 0xD800 { cp + 0x800 } else { cp }).unwrap()
+        };
+        let max_chars: Vec<char> = (0..n_chars).map(char_at).collect();
+        let max_tbl = CharIdTable::from_chars(max_chars.iter().copied()).expect("MAX_V fits u16 with 0 sentinel");
+        assert_eq!(max_tbl.id_of(max_chars[0]), 3);
+        assert_eq!(max_tbl.id_of(max_chars[n_chars - 1]), u16::MAX as u32);
+        assert_eq!(max_tbl.id_of('!'), UNK);
+
+        // One past MAX_V fails cleanly.
+        assert!(CharIdTable::from_chars((0..=n_chars).map(char_at)).is_none());
+
+        // Shipped model full vocabulary matches HashMap 100%.
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lm/tinylm.sjtl");
+        if shipped.is_file() {
+            let bytes = std::fs::read(&shipped).unwrap();
+            let model = TinyLm::parse(&bytes).unwrap();
+            let header = match <&[u8; 8]>::try_from(&bytes[..8]).unwrap() {
+                MAGIC => HEADER,
+                MAGIC_V2 => HEADER_V2,
+                MAGIC_V3 => HEADER_V3,
+                MAGIC_V4 => HEADER_V4,
+                MAGIC_V5 => HEADER_V5,
+                MAGIC_V6 => HEADER_V6,
+                _ => panic!("unexpected shipped tinylm magic"),
+            };
+            let specials = 3 + model.boundary_k.is_some() as usize;
+            let n = model.v - specials;
+            let mut oracle = std::collections::HashMap::with_capacity(n);
+            for i in 0..n {
+                let c = char::from_u32(u32::from_le_bytes(bytes[header + 4 * i..header + 4 * i + 4].try_into().unwrap())).unwrap();
+                assert!(oracle.insert(c, i as u32 + 3).is_none());
+            }
+            for (&c, &want) in &oracle {
+                assert_eq!(model.ids.id_of(c), want, "shipped vocab U+{:X}", c as u32);
+            }
+            for cp in [0x0041u32, 0x007A, 0x4DFF, 0x4E00, 0x9FFF, 0xA000, 0x20000, 0x3000] {
+                let c = char::from_u32(cp).unwrap();
+                assert_eq!(model.ids.id_of(c), oracle.get(&c).copied().unwrap_or(UNK), "probe U+{cp:X}");
+            }
+        }
     }
 }
 

@@ -243,6 +243,8 @@ done
 # just copied (docs/spec/lexicon-binary.md §7). Optional for the core (without it the engine builds the lexicon and the digit table from the texts, and
 # nothing says so), so check-app.sh requires it and rebuilds it to compare.
 target/release/shanjie-eval lexbin build --lexicon "$RES" --out "$RES/lexicon-core.sjlx"
+# english-auto.sjea: the sorted binary image of english.tsv copied in the loop above (docs/spec/english-mixed.md §1.2). Keep english.tsv in place for src_size checks.
+target/release/shanjie-eval engauto build --lexicon "$RES" --out "$RES/english-auto.sjea"
 # predidx-core.sjpi: the prediction index of that lexicon (docs/spec/prediction-index-binary.md §5), bound to the .sjlx just built and to data/lm/bigram.sjlm, the
 # file this script has just hashed against data/bigram.sjlm.sha256 and copies below. Optional for the core (without it the engine builds the index at run
 # time, and nothing says so), so check-app.sh requires it and rebuilds it to compare.

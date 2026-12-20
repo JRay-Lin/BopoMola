@@ -99,6 +99,43 @@ pub(crate) struct Head {
     sum_c: u64,
 }
 
+/// Every-4-KiB-page fence indices for a `MemoryFirst` file-backed digit table, stored separately on `crate::Core`
+/// so `Head` stays `Copy + PartialEq` and `DigitTable::same_as` semantics remain unchanged.
+/// All five UTF-8 string tables index by record-table byte offset (`secs[sec].0 + i * ELEM[sec]`), never `SEC_ARENA`.
+pub(crate) struct DigitFences {
+    d: Option<crate::block_cache::FenceBytes>,
+    w: Option<crate::block_cache::FenceBytes>,
+    q: Option<crate::block_cache::FenceBytes>,
+    p_outer: Option<crate::block_cache::FenceBytes>,
+    p_inner: Option<crate::block_cache::FenceBytes>,
+    c: Option<crate::block_cache::FenceU32>,
+}
+
+impl DigitFences {
+    #[inline]
+    fn bytes_of(&self, sec: usize) -> Option<&crate::block_cache::FenceBytes> {
+        match sec {
+            SEC_D => self.d.as_ref(),
+            SEC_W => self.w.as_ref(),
+            SEC_Q => self.q.as_ref(),
+            SEC_P_OUTER => self.p_outer.as_ref(),
+            SEC_P_INNER => self.p_inner.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let fb = |x: &Option<crate::block_cache::FenceBytes>| x.as_ref().map_or(0, crate::block_cache::FenceBytes::heap_bytes);
+        fb(&self.d)
+            + fb(&self.w)
+            + fb(&self.q)
+            + fb(&self.p_outer)
+            + fb(&self.p_inner)
+            + self.c.as_ref().map_or(0, crate::block_cache::FenceU32::heap_bytes)
+    }
+}
+
 /// A string inside the arena being built (`parse`).
 #[derive(Clone, Copy)]
 struct Span {
@@ -207,10 +244,15 @@ impl<'a> View<'a> {
 }
 
 /// Every check of a digit table (docs/spec/lexicon-binary.md §4.4) on the sections `secs` of `b`: `Ok(None)` for no table (all eight sections
-/// empty), `Ok(Some(head))` for a table every lookup is safe on, else the kind of the first check that failed. The loader runs it on a
-/// mapped file every time (`lexbin::Core::validate`), `parse` on what it built from the text, so the two routes accept the same tables.
-/// Nothing here panics or allocates on any bytes; O(the sections' length).
+/// empty), `Ok(Some(head))` for a table every lookup is safe on, else the kind of the first check that failed.
+#[cfg(test)]
 pub(crate) fn check(b: &[u8], secs: &Secs) -> Result<Option<Head>, LexbinError> {
+    check_with_fences(b, secs, false).map(|o| o.map(|(h, _)| h))
+}
+
+/// Same validation as `check`, additionally collecting 4 KiB record-table fence indices in the same linear pass
+/// when `build_fences` is true (`AssetMode::MemoryFirst` file-backed cores).
+pub(crate) fn check_with_fences(b: &[u8], secs: &Secs, build_fences: bool) -> Result<Option<(Head, Option<DigitFences>)>, LexbinError> {
     use LexbinError as E;
     if secs.iter().zip(ELEM).any(|(&(off, len), elem)| len % elem != 0 || off.checked_add(len).is_none_or(|end| end > b.len())) {
         return Err(E::Layout);
@@ -241,9 +283,28 @@ pub(crate) fn check(b: &[u8], secs: &Secs) -> Result<Option<Head>, LexbinError> 
             }
         }
     }
+    let mut f_d = build_fences.then(|| crate::block_cache::FenceBytesBuilder::new(secs[SEC_D].0, ELEM[SEC_D]));
+    let mut f_w = build_fences.then(|| crate::block_cache::FenceBytesBuilder::new(secs[SEC_W].0, ELEM[SEC_W]));
+    let mut f_q = build_fences.then(|| crate::block_cache::FenceBytesBuilder::new(secs[SEC_Q].0, ELEM[SEC_Q]));
+    let mut f_p_outer = build_fences.then(|| crate::block_cache::FenceBytesBuilder::new(secs[SEC_P_OUTER].0, ELEM[SEC_P_OUTER]));
+    let mut f_p_inner = build_fences.then(|| crate::block_cache::FenceBytesBuilder::new(secs[SEC_P_INNER].0, ELEM[SEC_P_INNER]));
     for sec in [SEC_D, SEC_W, SEC_Q, SEC_P_OUTER] {
-        if (1..v.n(sec)).any(|i| v.key(sec, i - 1) >= v.key(sec, i)) {
-            return Err(E::DigitOrder);
+        let fb = match sec {
+            SEC_D => &mut f_d,
+            SEC_W => &mut f_w,
+            SEC_Q => &mut f_q,
+            SEC_P_OUTER => &mut f_p_outer,
+            _ => unreachable!(),
+        };
+        let n = v.n(sec);
+        for i in 0..n {
+            let k = v.key(sec, i);
+            if i > 0 && v.key(sec, i - 1) >= k {
+                return Err(E::DigitOrder);
+            }
+            if let Some(b) = fb.as_mut() {
+                b.push(i, v.at(sec, i), k);
+            }
         }
     }
     // The runs tile `p_inner` in order, none empty (added in 64 bits: a lookup adds a run's start and length); inside a run the rows ascend by `w`.
@@ -257,15 +318,23 @@ pub(crate) fn check(b: &[u8], secs: &Secs) -> Result<Option<Head>, LexbinError> 
         if at > inner {
             return Err(E::DigitRuns);
         }
-        if (start as usize + 1..at as usize).any(|j| v.key(SEC_P_INNER, j - 1) >= v.key(SEC_P_INNER, j)) {
-            return Err(E::DigitRunOrder);
+        for j in start as usize..at as usize {
+            let k = v.key(SEC_P_INNER, j);
+            if j > start as usize && v.key(SEC_P_INNER, j - 1) >= k {
+                return Err(E::DigitRunOrder);
+            }
+            if let Some(b) = f_p_inner.as_mut() {
+                b.push(j, v.at(SEC_P_INNER, j), k);
+            }
         }
     }
     if at != inner {
         return Err(E::DigitRuns);
     }
+    let mut f_c = build_fences.then(|| crate::block_cache::FenceU32Builder::new(secs[SEC_C].0, ELEM[SEC_C]));
     let mut prev = None;
-    for i in 0..v.n(SEC_C) {
+    let n_c = v.n(SEC_C);
+    for i in 0..n_c {
         let (c, _) = v.c(i);
         let Some(ch) = char::from_u32(c) else { return Err(E::DigitChar) };
         if ch == '\t' || ch == '\n' {
@@ -274,9 +343,21 @@ pub(crate) fn check(b: &[u8], secs: &Secs) -> Result<Option<Head>, LexbinError> 
         if prev.is_some_and(|p| p >= c) {
             return Err(E::DigitChar);
         }
+        if let Some(b) = f_c.as_mut() {
+            b.push(i, c);
+        }
         prev = Some(c);
     }
-    v.head().map(Some)
+    let head = v.head()?;
+    let fences = build_fences.then(|| DigitFences {
+        d: f_d.and_then(crate::block_cache::FenceBytesBuilder::finish),
+        w: f_w.and_then(crate::block_cache::FenceBytesBuilder::finish),
+        q: f_q.and_then(crate::block_cache::FenceBytesBuilder::finish),
+        p_outer: f_p_outer.and_then(crate::block_cache::FenceBytesBuilder::finish),
+        p_inner: f_p_inner.and_then(crate::block_cache::FenceBytesBuilder::finish),
+        c: f_c.and_then(|b| b.finish(n_c)),
+    });
+    Ok(Some((head, fences)))
 }
 
 impl DigitTable {
@@ -377,7 +458,7 @@ impl DigitTable {
         }
         // The checks a mapped table passes (`check`): a table of the text is refused for what a file's is (a count sum past 64 bits, `t`, `nd`
         // or the `C` counts 0), so a `digits.tsv` gives a table on both routes or on neither.
-        let head = check(&img, &secs).ok()??;
+        let (head, _) = check_with_fences(&img, &secs, false).ok()??;
         Some(DigitTable { img: Img::Owned(img.into_boxed_slice()), secs, head })
     }
 
@@ -453,9 +534,21 @@ impl DigitTable {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fence_heap_bytes(&self) -> usize {
+        match &self.img {
+            Img::Core(c) => c.digits_fences.as_ref().map_or(0, |f| f.heap_bytes()),
+            Img::Owned(_) => 0,
+        }
+    }
+
     #[inline]
     fn v(&self) -> DigitView<'_> {
-        DigitView { backing: self.backing(), secs: &self.secs }
+        let fences = match &self.img {
+            Img::Core(c) => c.digits_fences.as_deref(),
+            Img::Owned(_) => None,
+        };
+        DigitView { backing: self.backing(), secs: &self.secs, fences }
     }
 
     /// Reads the UTF-8 key arena directly without touching `BlockCache` (`SEC-3A-08`).
@@ -591,6 +684,17 @@ impl DigitTable {
     pub fn p_ch(&self, ch: char) -> f64 {
         let (v, want) = (self.v(), u32::from(ch));
         let (mut lo, mut hi, mut n) = (0, v.n(SEC_C), 0);
+        if let (DigitBacking::Cached(_), Some(c_fence)) = (v.backing, v.fences.and_then(|f| f.c.as_ref())) {
+            match c_fence.narrow(want) {
+                Ok(idx) => {
+                    return v.c(idx).1 as f64 / self.head.sum_c as f64;
+                }
+                Err((l, h)) => {
+                    lo = l;
+                    hi = h;
+                }
+            }
+        }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let (c, k) = v.c(mid);
@@ -676,6 +780,7 @@ enum DigitBacking<'a> {
 struct DigitView<'a> {
     backing: DigitBacking<'a>,
     secs: &'a Secs,
+    fences: Option<&'a DigitFences>,
 }
 
 impl<'a> DigitView<'a> {
@@ -797,6 +902,21 @@ impl<'a> DigitView<'a> {
             return None;
         }
         let (mut lo, mut hi) = (rows.start, rows.end);
+        // Fence narrowing in RAM (0 locks); remaining bisection runs unlocked (SEC-BC-02: nesting <= 1).
+        if let (DigitBacking::Cached(_), Some(fence)) = (self.backing, self.fences.and_then(|f| f.bytes_of(sec))) {
+            let narrowed = if sec == SEC_P_INNER {
+                fence.narrow_subrange(lo, hi, key)
+            } else {
+                fence.narrow(lo, hi, key).map_err(|(l, h, _)| (l, h))
+            };
+            match narrowed {
+                Ok(idx) => return Some(idx),
+                Err((l, h)) => {
+                    lo = l;
+                    hi = h;
+                }
+            }
+        }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             match self.cmp_key(sec, mid, key) {
@@ -2480,5 +2600,159 @@ mod lpz_tests {
         let four: usize = core_total + layers[1..].iter().map(|x| x.1).sum::<usize>() + layers[1..].iter().map(|x| x.2).max().unwrap_or(0);
         println!("lpz memory: core {core_total} + layer(29) {l29} + digits {d29} = {shipping} bytes ({:.2} MiB); core + the four packs' layers {four} bytes ({:.2} MiB); digits without a layer {digits_core}", shipping as f64 / 1048576.0, four as f64 / 1048576.0);
         assert!(shipping <= LIMIT && four <= LIMIT, "the tables are over 8 MiB");
+    }
+
+    #[test]
+    fn digits_fences_non_monotonic_arena_and_parity() {
+        // Construct a valid digit table whose SEC_ARENA offsets are deliberately non-monotonic
+        // (interleaved/reversed order across SEC_P_OUTER / SEC_P_INNER / SEC_D / SEC_W / SEC_Q),
+        // spanning multiple 4 KiB record-table pages.
+        let n_d = 220usize; // 220 * 24 = 5280 B (> 1 page)
+        let n_w = 320usize; // 320 * 16 = 5120 B (> 1 page)
+        let n_q = 320usize;
+        let n_outer = 320usize;
+        let n_inner_per = 2usize; // 640 * 16 = 10240 B (> 2 pages)
+        let n_c = 400usize; // 400 * 12 = 4800 B (> 1 page)
+
+        let d_keys: Vec<String> = (0..n_d).map(|i| format!("d{i:04}")).collect();
+        let w_keys: Vec<String> = (0..n_w).map(|i| format!("w{i:04}")).collect();
+        let q_keys: Vec<String> = (0..n_q).map(|i| format!("q{i:04}")).collect();
+        let o_keys: Vec<String> = (0..n_outer).map(|i| format!("o{i:04}")).collect();
+        let i_keys: Vec<String> = (0..n_outer * n_inner_per).map(|j| format!("i{:02}", j % n_inner_per)).collect();
+
+        // Populate arena in REVERSE order so record i > j has arena_off(i) < arena_off(j).
+        let mut arena = String::new();
+        let mut place = |s: &str| -> (u32, u32) {
+            let off = arena.len() as u32;
+            arena.push_str(s);
+            (off, s.len() as u32)
+        };
+        let mut d_spans = vec![(0u32, 0u32); n_d];
+        for i in (0..n_d).rev() {
+            d_spans[i] = place(&d_keys[i]);
+        }
+        let mut w_spans = vec![(0u32, 0u32); n_w];
+        for i in (0..n_w).rev() {
+            w_spans[i] = place(&w_keys[i]);
+        }
+        let mut q_spans = vec![(0u32, 0u32); n_q];
+        for i in (0..n_q).rev() {
+            q_spans[i] = place(&q_keys[i]);
+        }
+        let mut o_spans = vec![(0u32, 0u32); n_outer];
+        let mut i_spans = vec![(0u32, 0u32); n_outer * n_inner_per];
+        // Interleave outer and inner in descending order.
+        for o in (0..n_outer).rev() {
+            for k in (0..n_inner_per).rev() {
+                let idx = o * n_inner_per + k;
+                i_spans[idx] = place(&i_keys[idx]);
+            }
+            o_spans[o] = place(&o_keys[o]);
+        }
+
+        // Verify arena offsets truly are non-monotonic.
+        assert!(d_spans[0].0 > d_spans[1].0);
+        assert!(i_spans[0].0 > i_spans[1].0);
+
+        let mut img = Vec::new();
+        let mut secs: Secs = [(0, 0); NSEC];
+        // SEC_META
+        secs[SEC_META] = (img.len(), META_LEN * 8);
+        let mut meta = [0u64; META_LEN];
+        meta[0] = 1_000_000;
+        meta[1] = 50_000;
+        meta[3] = 10_000; // L[1]
+        for x in meta {
+            img.extend_from_slice(&x.to_le_bytes());
+        }
+        // SEC_ARENA
+        secs[SEC_ARENA] = (img.len(), arena.len());
+        img.extend_from_slice(arena.as_bytes());
+        // SEC_D
+        secs[SEC_D] = (img.len(), n_d * ELEM[SEC_D]);
+        for (i, &(off, len)) in d_spans.iter().enumerate() {
+            img.extend_from_slice(&off.to_le_bytes());
+            img.extend_from_slice(&len.to_le_bytes());
+            img.extend_from_slice(&((i as u64) + 1).to_le_bytes());
+            img.extend_from_slice(&((i as u64) + 10).to_le_bytes());
+        }
+        // SEC_W
+        secs[SEC_W] = (img.len(), n_w * ELEM[SEC_W]);
+        for (i, &(off, len)) in w_spans.iter().enumerate() {
+            img.extend_from_slice(&off.to_le_bytes());
+            img.extend_from_slice(&len.to_le_bytes());
+            img.extend_from_slice(&((i as u64) + 2).to_le_bytes());
+        }
+        // SEC_Q
+        secs[SEC_Q] = (img.len(), n_q * ELEM[SEC_Q]);
+        for (i, &(off, len)) in q_spans.iter().enumerate() {
+            img.extend_from_slice(&off.to_le_bytes());
+            img.extend_from_slice(&len.to_le_bytes());
+            img.extend_from_slice(&((i as u64) + 5).to_le_bytes());
+        }
+        // SEC_P_OUTER
+        secs[SEC_P_OUTER] = (img.len(), n_outer * ELEM[SEC_P_OUTER]);
+        for (o, &(off, len)) in o_spans.iter().enumerate() {
+            img.extend_from_slice(&off.to_le_bytes());
+            img.extend_from_slice(&len.to_le_bytes());
+            img.extend_from_slice(&((o * n_inner_per) as u32).to_le_bytes());
+            img.extend_from_slice(&(n_inner_per as u32).to_le_bytes());
+        }
+        // SEC_P_INNER
+        secs[SEC_P_INNER] = (img.len(), n_outer * n_inner_per * ELEM[SEC_P_INNER]);
+        for (j, &(off, len)) in i_spans.iter().enumerate() {
+            img.extend_from_slice(&off.to_le_bytes());
+            img.extend_from_slice(&len.to_le_bytes());
+            img.extend_from_slice(&((j as u64) + 1).to_le_bytes());
+        }
+        // SEC_C
+        secs[SEC_C] = (img.len(), n_c * ELEM[SEC_C]);
+        for i in 0..n_c {
+            let ch = 0x4E00u32 + i as u32;
+            img.extend_from_slice(&ch.to_le_bytes());
+            img.extend_from_slice(&((i as u64) + 3).to_le_bytes());
+        }
+
+        let (head, fences) = check_with_fences(&img, &secs, true).expect("valid").expect("present");
+        let fences = fences.expect("fences built");
+        assert!(fences.heap_bytes() > 0);
+
+        let dir = std::env::temp_dir().join(format!("shanjie-digits-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("digits_nonmono.bin");
+        std::fs::write(&path, &img).unwrap();
+        let (f, len) = crate::mmap::open_regular_file(&path, None).unwrap();
+        let bf = crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(f), len);
+
+        let mem_view = DigitView { backing: DigitBacking::Slice(&img), secs: &secs, fences: None };
+        let disk_view = DigitView { backing: DigitBacking::Cached(&bf), secs: &secs, fences: Some(&fences) };
+
+        // Exact parity for every key across all 5 string tables including SEC_P_INNER runs.
+        for (sec, keys) in [(SEC_D, &d_keys), (SEC_W, &w_keys), (SEC_Q, &q_keys), (SEC_P_OUTER, &o_keys)] {
+            for k in keys {
+                assert_eq!(disk_view.find(sec, 0..keys.len(), k.as_bytes()), mem_view.find(sec, 0..keys.len(), k.as_bytes()));
+            }
+            assert_eq!(disk_view.find(sec, 0..keys.len(), b"zzz_miss"), None);
+        }
+        // SEC_P_INNER run isolation across page boundaries (including full-run range).
+        for o in 0..n_outer {
+            let run = o * n_inner_per..(o + 1) * n_inner_per;
+            for k in 0..n_inner_per {
+                let key = i_keys[o * n_inner_per + k].as_bytes();
+                assert_eq!(disk_view.find(SEC_P_INNER, run.clone(), key), mem_view.find(SEC_P_INNER, run.clone(), key));
+            }
+            assert_eq!(disk_view.find(SEC_P_INNER, run.clone(), b"i99"), None);
+        }
+        // Also verify SEC_C fence parity and Head untouched.
+        let c_fence = fences.c.as_ref().unwrap();
+        for i in 0..n_c {
+            let ch = 0x4E00u32 + i as u32;
+            match c_fence.narrow(ch) {
+                Ok(idx) => assert_eq!(idx, i),
+                Err((lo, hi)) => assert!(lo <= i && i < hi),
+            }
+        }
+        assert_eq!(head.sum_c, (0..n_c).map(|i| (i as u64) + 3).sum::<u64>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -76,7 +76,11 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// `LOADED_PACKS_MAX_MASK` to `0x1FF` (9 packs); every later field moves by 3 (`app_chat_state` 33, `update_avail` 34..40,
 /// `candidate_size` 40, `ctrl_punct` 41, `space_behavior` 42, `simplified_output` 43; 26 fields / 44 body bytes).
 /// A PROTO 16 host answers a PROTO 17 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 17;
+/// 18 (WIN-S1-FW-CAPSHIFT-1): appends `full_width: bool` (1 byte, strict `0 | 1`) immediately after `pred_pending` in `Out`
+/// (fixed header 56 -> 57 bytes) and adds `T_SET_FULL_WIDTH (0x0E / 14)` (`ClientMsg::SetFullWidth { ctx: u64, on: bool }`,
+/// exact 9-byte body, answered by `ServerMsg::Out(Out)`). A PROTO 17 host answers a PROTO 18 `Hello` with `Refuse { 1 }`,
+/// and vice versa.
+pub const PROTO: u16 = 18;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -113,6 +117,8 @@ pub const T_PAGE: u16 = 11;
 pub const T_MENU_ACTION: u16 = 12;
 /// The app of one `ctx` of this connection (`app_id` single-line, at most `APP_ID_MAX_UTF16`; empty: forget it). No answer.
 pub const T_SET_APP: u16 = 13;
+/// Switches per-context full-width state (`ctx: u64`, `on: bool`, exact 9-byte body; answered by `ServerMsg::Out`).
+pub const T_SET_FULL_WIDTH: u16 = 14;
 
 // Host to client.
 pub const T_WELCOME: u16 = 0x81;
@@ -317,9 +323,11 @@ pub enum ClientMsg {
     MenuAction { action: u8 },
     /// The app `ctx` belongs to (LINUX-C4+C5): information for choosing chat or formal, never authority. No answer.
     SetApp { ctx: u64, app_id: Vec<u16> },
+    /// Switches per-context full-width state (`WIN-S1-FW-CAPSHIFT-1`, PROTO 18). Zero learning I/O; answered by `ServerMsg::Out`.
+    SetFullWidth { ctx: u64, on: bool },
 }
 
-/// The answer to a `Key` (or `Pick` / `SetAscii` / `Page`).
+/// The answer to a `Key` (or `Pick` / `SetAscii` / `Page` / `SetFullWidth`).
 #[derive(Clone, PartialEq)]
 pub struct Out {
     pub config_gen: u64,
@@ -329,6 +337,7 @@ pub struct Out {
     pub handled: bool,
     pub pending: bool,
     pub pred_pending: bool,
+    pub full_width: bool,
     pub commit: Vec<u16>,
     pub preedit: Vec<u16>,
     pub cursor_utf16: u32,
@@ -470,6 +479,7 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
         ClientMsg::Page { .. } => T_PAGE,
         ClientMsg::MenuAction { .. } => T_MENU_ACTION,
         ClientMsg::SetApp { .. } => T_SET_APP,
+        ClientMsg::SetFullWidth { .. } => T_SET_FULL_WIDTH,
     };
     let mut e = Enc::new(PROTO, ty, seq);
     match m {
@@ -514,6 +524,10 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
             e.u64(*ctx);
             e.text(app_id);
         }
+        ClientMsg::SetFullWidth { ctx, on } => {
+            e.u64(*ctx);
+            e.flag(*on);
+        }
     }
     e.finish()
 }
@@ -526,6 +540,7 @@ fn enc_out(e: &mut Enc, o: &Out) {
     e.flag(o.handled);
     e.flag(o.pending);
     e.flag(o.pred_pending);
+    e.flag(o.full_width);
     e.u32(o.cursor_utf16);
     e.u32(o.candidate_selected as u32);
     e.u32(o.candidate_first);
@@ -712,6 +727,7 @@ impl<'a> Dec<'a> {
             handled: self.flag()?,
             pending: self.flag()?,
             pred_pending: self.flag()?,
+            full_width: self.flag()?,
             cursor_utf16: self.u32()?,
             candidate_selected: self.u32()? as i32,
             candidate_first: self.u32()?,
@@ -815,6 +831,7 @@ pub fn decode_client(frame: &[u8]) -> Option<(u64, ClientMsg)> {
             }
             ClientMsg::SetApp { ctx, app_id }
         }
+        T_SET_FULL_WIDTH => ClientMsg::SetFullWidth { ctx: d.u64()?, on: d.flag()? },
         _ => return None,
     };
     d.end((h.seq, m))
@@ -1035,6 +1052,7 @@ mod tests {
             handled: true,
             pending: true,
             pred_pending: false,
+            full_width: false,
             commit: w("你好"),
             preedit: w("ㄋㄧ"),
             cursor_utf16: 2,
@@ -1087,6 +1105,8 @@ mod tests {
             ClientMsg::MenuAction { action: MenuAction::ToggleSimplifiedOutput as u8 },
             ClientMsg::SetApp { ctx: 9, app_id: w("org.telegram.desktop") },
             ClientMsg::SetApp { ctx: u64::MAX, app_id: vec![] },
+            ClientMsg::SetFullWidth { ctx: 9, on: true },
+            ClientMsg::SetFullWidth { ctx: 9, on: false },
         ]
     }
 
@@ -1199,16 +1219,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_17_version_and_refuse_and_pushed() {
-        assert!(PROTO == 17);
+    fn proto_18_version_and_refuse_and_pushed() {
+        assert!(PROTO == 18);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 17, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 18, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier (4..=16) and later (18) PROTO Hello gets VersionMismatch (Refuse { 1 }), and a PROTO 17 client reads their Refuse { 1 }.
-        for old_proto in (4u16..=16u16).chain([18u16]) {
+        // Earlier (4..=17) and later (19) PROTO Hello gets VersionMismatch (Refuse { 1 }), and a PROTO 18 client reads their Refuse { 1 }.
+        for old_proto in (4u16..=17u16).chain([19u16]) {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1225,6 +1245,57 @@ mod tests {
             f[..4].copy_from_slice(&n.to_le_bytes());
             assert!(header(&f).is_some() && decode_server(&f).is_none());
             assert!(decode_client(&f).is_none());
+        }
+    }
+
+    /// WIN-S1-FW-CAPSHIFT-1 (SEC-06): `T_SET_FULL_WIDTH` exact 9-byte body with strict `0 | 1` flag,
+    /// and `Out.full_width` strict `0 | 1` flag immediately after `pred_pending` (body offset 14).
+    #[test]
+    fn proto_18_set_full_width_and_out_full_width_strict_validation() {
+        assert_eq!(T_SET_FULL_WIDTH, 14);
+        for on in [false, true] {
+            let m = ClientMsg::SetFullWidth { ctx: 0x0102_0304_0506_0708, on };
+            let f = encode_client(11, &m).unwrap();
+            assert_eq!(f.len(), HEADER_LEN + 9, "T_SET_FULL_WIDTH body is exactly 9 bytes");
+            assert_eq!(header(&f).unwrap().ty, T_SET_FULL_WIDTH);
+            assert_eq!(f[HEADER_LEN + 8], u8::from(on));
+            assert!(decode_client(&f) == Some((11, m)));
+
+            // Truncated (0..9 bytes) rejected.
+            for cut in HEADER_LEN..f.len() {
+                let mut g = f[..cut].to_vec();
+                let n = g.len() as u32;
+                g[..4].copy_from_slice(&n.to_le_bytes());
+                assert!(decode_client(&g).is_none(), "truncated T_SET_FULL_WIDTH ({cut}) refused");
+            }
+            // Trailing byte rejected.
+            let mut long = f.clone();
+            long.push(0);
+            let n = long.len() as u32;
+            long[..4].copy_from_slice(&n.to_le_bytes());
+            assert!(decode_client(&long).is_none(), "trailing byte on T_SET_FULL_WIDTH refused");
+            // Flag values 2..=255 rejected.
+            for bad_flag in 2u8..=255u8 {
+                let mut bad = f.clone();
+                bad[HEADER_LEN + 8] = bad_flag;
+                assert!(decode_client(&bad).is_none(), "T_SET_FULL_WIDTH flag={bad_flag} refused");
+            }
+        }
+
+        // Out.full_width round-trip for both false and true, and flag 2..=255 rejected (offset 14 after config_gen[8] + 6 flags).
+        for fw in [false, true] {
+            let mut o = out();
+            o.full_width = fw;
+            let f = encode_server(12, &ServerMsg::Out(o.clone())).unwrap();
+            assert_eq!(f[HEADER_LEN + 14], u8::from(fw), "Out.full_width sits at body offset 14");
+            assert!(decode_server(&f) == Some((12, ServerMsg::Out(o))));
+            if fw {
+                for bad_flag in 2u8..=255u8 {
+                    let mut bad = f.clone();
+                    bad[HEADER_LEN + 14] = bad_flag;
+                    assert!(decode_server(&bad).is_none(), "Out.full_width flag={bad_flag} refused");
+                }
+            }
         }
     }
 
@@ -1544,8 +1615,8 @@ mod tests {
     }
 
     #[test]
-    fn proto_17_accepts_all_9_pack_bits_and_refuses_proto_16_hello() {
-        assert_eq!(PROTO, 17);
+    fn proto_18_accepts_all_9_pack_bits_and_refuses_proto_17_hello() {
+        assert_eq!(PROTO, 18);
         assert_eq!(LOADED_PACKS_MAX_MASK, 0x1FF);
         for mask in [0x100u32, 0x1FF] {
             let mut cfg = cfg();
@@ -1553,7 +1624,7 @@ mod tests {
             let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
             assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
         }
-        for p in [16u16, 18] {
+        for p in [17u16, 19] {
             let mut hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
             hello[4..6].copy_from_slice(&p.to_le_bytes());
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(1)), "PROTO {p} Hello is refused");

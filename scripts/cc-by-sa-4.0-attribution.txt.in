@@ -1,4 +1,4 @@
-overlay-add.tsv, names-add.tsv, lexicon-core.sjlx, predidx-core.sjpi, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, bigram.sjlm, bigram.sjli,
+overlay-add.tsv, names-add.tsv, lexicon-core.sjlx, predidx-core.sjpi, packs/acg-add.tsv, packs/acg-sources.tsv, packs/acg.json, packs/it-add.tsv, packs/it-sources.tsv, packs/it.json, packs/meme-add.tsv, packs/meme-sources.tsv, packs/meme.json, demote.tsv, std-exempt.tsv, digits.tsv, english.tsv, english-auto.sjea, bigram.sjlm, bigram.sjli,
 classes.sjc, kn.sjkn, trigram.sjt3, trigram-chat.sjt3, tinylm.sjtl and colloquial.sjlm are licensed under the Creative Commons Attribution-ShareAlike 4.0 International license
 (CC BY-SA 4.0):
 https://creativecommons.org/licenses/by-sa/4.0/
@@ -160,6 +160,7 @@ names of GitHub Linguist (Linguist-MIT.txt), the formula names of Homebrew (Home
 notice below), and strings of Wikidata (CC0). The words of the ESDB list were ordered by the Google Books Ngram English 1-gram data (version 20120701,
 Copyright Google Inc., Creative Commons Attribution 3.0, https://creativecommons.org/licenses/by/3.0/ ; Michel et al., Science 331(6014), 2011); no
 count of it is in the table. Details: GoogleBooksNgram-CC-BY-3.0.txt.
+english-auto.sjea: the compiled binary image of english.tsv; same sources and attribution.
 
 The program itself is Apache-2.0 (LICENSE); mcbpmf-data.txt is MIT
 (McBopomofo-MIT.txt). Details: data.md.
