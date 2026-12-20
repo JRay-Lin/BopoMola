@@ -2574,10 +2574,10 @@ fn s1_shift_space_full_width_toggle_and_layout_gates() {
         e.set_full_width(true).unwrap();
         // Plain Space on empty composition passes through (not U+3000).
         let sp = kk(&mut e, KeyKind::Space);
-        assert!(!sp.handled && sp.commit.is_empty(), "layout {:?} must not apply full-width", layout);
+        assert!(!sp.handled && sp.commit.is_empty(), "layout {} must not apply full-width", layout as u8);
         // Shift+Space on empty composition passes through (does not toggle).
         let sh_sp = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(!sh_sp.handled && e.full_width(), "layout {:?} Shift+Space must not toggle full_width", layout);
+        assert!(!sh_sp.handled && e.full_width(), "layout {} Shift+Space must not toggle full_width", layout as u8);
     }
 }
 
@@ -2728,7 +2728,8 @@ fn s1_full_width_idle_ascii_direct_commit_empty_preedit() {
                 let o = k(&mut e, key);
                 assert!(
                     o.handled && o.commit == want && o.preedit.is_empty(),
-                    "idle ASCII fw layout={layout:?} abbr={abbr} ch={:?} mod={} -> expected {want}",
+                    "idle ASCII fw layout={} abbr={abbr} ch={:?} mod={} -> expected {want}",
+                    layout as u8,
                     key.ch,
                     key.modifiers
                 );
@@ -2856,6 +2857,6 @@ fn s1_composing_caps_shift_letter_emits_lowercase_and_respects_gates() {
         let started = k(&mut e_py, Key::ch('n', 0));
         assert!(started.handled && !started.preedit.is_empty());
         let py_out = k(&mut e_py, caps_sh('a'));
-        assert!(!py_out.handled && py_out.commit.is_empty(), "layout {:?} composing Caps+Shift+a stays Rule 1 passthrough", layout);
+        assert!(!py_out.handled && py_out.commit.is_empty(), "layout {} composing Caps+Shift+a stays Rule 1 passthrough", layout as u8);
     }
 }

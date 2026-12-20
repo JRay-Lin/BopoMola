@@ -1667,6 +1667,78 @@ impl TextService {
         self.is_ascii_dim(&dim)
     }
 
+    /// Synchronizes `full_width_ctxs` against `(client::conn_gen(), client::config())`, dropping any
+    /// cleared COM entries strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
+    fn sync_full_width_generations(&self) -> bool {
+        let conn_gen = client::conn_gen();
+        let live_cfg = client::config();
+        let removed = self.full_width_ctxs.borrow_mut().sync_generations(conn_gen, live_cfg);
+        let cleared = !removed.is_empty();
+        drop(removed);
+        cleared
+    }
+
+    /// Returns whether `ctx` (matched by COM identity) is currently full-width under a live
+    /// `key_scheme == 1 && layout <= 1` connection (`SEC-02`, `SEC-05`).
+    fn is_full_width_ctx(&self, ctx: &ITfContext) -> bool {
+        let _ = self.sync_full_width_generations();
+        self.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, ctx))
+    }
+
+    /// Records `on` for `ctx` (matched by COM identity), enforcing `key_scheme == 1 && layout <= 1`
+    /// and dropping evicted/removed COM refs strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
+    fn set_full_width_ctx(&self, ctx: &ITfContext, on: bool) -> bool {
+        let dim = if on { self.doc_mgr_for(ctx) } else { None };
+        let id = ctx_id(ctx);
+        let conn_gen = client::conn_gen();
+        let live_cfg = client::config();
+        let allowed = live_cfg.is_some_and(|c| c.key_scheme == 1 && c.layout <= 1);
+        let eff = on && allowed;
+        let (cleared_entries, changed, removed) = {
+            let mut tracker = self.full_width_ctxs.borrow_mut();
+            let cleared_entries = tracker.sync_generations(conn_gen, live_cfg);
+            let (changed, removed) = tracker.set(
+                eff,
+                |e| same_com_identity(&e.ctx, ctx),
+                || FwCtxEntry { ctx: ctx.clone(), dim, ctx_id: id },
+            );
+            (cleared_entries, changed, removed)
+        };
+        let cleared = !cleared_entries.is_empty();
+        drop(cleared_entries);
+        drop(removed);
+        cleared || changed
+    }
+
+    /// Removes tracked full-width entries belonging to `doc` on `OnUninitDocumentMgr` and clears
+    /// each removed `ctx_id` on the host if connected (zero `RefCell` borrows held across IPC or COM drop; `SEC-02`).
+    fn clear_full_width_for_doc(&self, d: &ITfDocumentMgr) -> bool {
+        let removed = self
+            .full_width_ctxs
+            .borrow_mut()
+            .drain_matching(|e| e.dim.as_ref().is_some_and(|ed| same_com_identity(ed, d)));
+        let had = !removed.is_empty();
+        for e in &removed {
+            client::set_full_width_if_connected(e.ctx_id, false);
+        }
+        drop(removed);
+        had
+    }
+
+    /// Removes tracked full-width entries matching `ctx` on `OnPopContext` and clears host state if connected (`SEC-02`).
+    fn clear_full_width_for_ctx(&self, ctx: &ITfContext) -> bool {
+        let removed = self
+            .full_width_ctxs
+            .borrow_mut()
+            .drain_matching(|e| same_com_identity(&e.ctx, ctx));
+        let had = !removed.is_empty();
+        for e in &removed {
+            client::set_full_width_if_connected(e.ctx_id, false);
+        }
+        drop(removed);
+        had
+    }
+
     /// Whether this thread's keyboard is open (default: yes when the compartment is empty).
     fn keyboard_open(&self) -> bool {
         self.thread_mgr.borrow().as_ref().and_then(|m| m.cast::<ITfCompartmentMgr>().ok()).and_then(|cm| flag(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)).unwrap_or(true)
@@ -3287,78 +3359,6 @@ impl TextService_Impl {
             .and_then(|slot| slot.as_ref().and_then(|b| b.cached_simplified()))
     }
 
-    /// Synchronizes `full_width_ctxs` against `(client::conn_gen(), client::config())`, dropping any
-    /// cleared COM entries strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
-    fn sync_full_width_generations(&self) -> bool {
-        let conn_gen = client::conn_gen();
-        let live_cfg = client::config();
-        let removed = self.full_width_ctxs.borrow_mut().sync_generations(conn_gen, live_cfg);
-        let cleared = !removed.is_empty();
-        drop(removed);
-        cleared
-    }
-
-    /// Returns whether `ctx` (matched by COM identity) is currently full-width under a live
-    /// `key_scheme == 1 && layout <= 1` connection (`SEC-02`, `SEC-05`).
-    fn is_full_width_ctx(&self, ctx: &ITfContext) -> bool {
-        let _ = self.sync_full_width_generations();
-        self.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, ctx))
-    }
-
-    /// Records `on` for `ctx` (matched by COM identity), enforcing `key_scheme == 1 && layout <= 1`
-    /// and dropping evicted/removed COM refs strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
-    fn set_full_width_ctx(&self, ctx: &ITfContext, on: bool) -> bool {
-        let dim = if on { self.doc_mgr_for(ctx) } else { None };
-        let id = ctx_id(ctx);
-        let conn_gen = client::conn_gen();
-        let live_cfg = client::config();
-        let allowed = live_cfg.is_some_and(|c| c.key_scheme == 1 && c.layout <= 1);
-        let eff = on && allowed;
-        let (cleared_entries, changed, removed) = {
-            let mut tracker = self.full_width_ctxs.borrow_mut();
-            let cleared_entries = tracker.sync_generations(conn_gen, live_cfg);
-            let (changed, removed) = tracker.set(
-                eff,
-                |e| same_com_identity(&e.ctx, ctx),
-                || FwCtxEntry { ctx: ctx.clone(), dim, ctx_id: id },
-            );
-            (cleared_entries, changed, removed)
-        };
-        let cleared = !cleared_entries.is_empty();
-        drop(cleared_entries);
-        drop(removed);
-        cleared || changed
-    }
-
-    /// Removes tracked full-width entries belonging to `doc` on `OnUninitDocumentMgr` and clears
-    /// each removed `ctx_id` on the host if connected (zero `RefCell` borrows held across IPC or COM drop; `SEC-02`).
-    fn clear_full_width_for_doc(&self, d: &ITfDocumentMgr) -> bool {
-        let removed = self
-            .full_width_ctxs
-            .borrow_mut()
-            .drain_matching(|e| e.dim.as_ref().is_some_and(|ed| same_com_identity(ed, d)));
-        let had = !removed.is_empty();
-        for e in &removed {
-            client::set_full_width_if_connected(e.ctx_id, false);
-        }
-        drop(removed);
-        had
-    }
-
-    /// Removes tracked full-width entries matching `ctx` on `OnPopContext` and clears host state if connected (`SEC-02`).
-    fn clear_full_width_for_ctx(&self, ctx: &ITfContext) -> bool {
-        let removed = self
-            .full_width_ctxs
-            .borrow_mut()
-            .drain_matching(|e| same_com_identity(&e.ctx, ctx));
-        let had = !removed.is_empty();
-        for e in &removed {
-            client::set_full_width_if_connected(e.ctx_id, false);
-        }
-        drop(removed);
-        had
-    }
-
     /// Zero-IPC pre-gate for idle English full-width (`!open` / `ascii_mode && !composing`) and taskbar
     /// `toggle_full_width_from_langbar` (`SEC-01`).
     fn idle_english_fw_pre_gate(&self, ctx: &ITfContext) -> bool {
@@ -4287,6 +4287,8 @@ impl TextService_Impl {
                     if eat {
                         // SAFETY: no preconditions.
                         timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                    } else if !preserves_last_char_kind(vk, mods) {
+                        self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                     }
                     return Ok(eat);
                 }
@@ -4322,6 +4324,8 @@ impl TextService_Impl {
                 if eat {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                } else if !preserves_last_char_kind(vk, raw_mods) {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
                 }
                 return Ok(eat);
             }
@@ -7002,11 +7006,15 @@ mod tests {
         assert_eq!(run(0x41, Mods { caps: true, ..plain }, true), off);
         assert_eq!(off.0.len(), 1);
         assert_eq!(off.0[0].2 & keys::MOD_CAPS, 0);
-        // Shift+A while composing with English off: rule 21 inserts `A` exactly as with Caps off.
+        // Shift+A while composing with English off: Caps off sends MOD_SHIFT (inserts `A`);
+        // WIN-S1-FW-CAPSHIFT-1: Caps on preserves MOD_CAPS so core emits lowercase and Rule 21 inserts `a`.
         let shift = Mods { shift: true, ..plain };
         let off = run(0x41, shift, false);
-        assert_eq!(run(0x41, Mods { caps: true, ..shift }, false), off);
+        assert_eq!(off.0, vec![(1, b'a' as u32, keys::MOD_SHIFT)]);
         assert_eq!(off.1, vec!['A']);
+        let on = run(0x41, Mods { caps: true, ..shift }, false);
+        assert_eq!(on.0, vec![(1, b'a' as u32, keys::MOD_SHIFT | keys::MOD_CAPS)]);
+        assert_eq!(on.1, vec!['a']);
 
         // If `reap_pending_key` refreshes `key_scheme` from scheme 1 to scheme 0, K+1 routes under live scheme 0 (keeps MOD_CAPS).
         let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
@@ -7590,8 +7598,8 @@ mod tests {
         assert!(idle_english_fw_pre_gate_ok(true, HwndEditKind::Other));
         assert!(!idle_english_fw_pre_gate_ok(false, HwndEditKind::Other), "privacy_blocked process denied");
         assert!(!idle_english_fw_pre_gate_ok(true, HwndEditKind::Password), "Win32 ES_PASSWORD denied");
-        assert!(idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::ALLOW)));
-        assert!(!idle_english_shift_space_privacy_ok(false, Some(ScopeVerdict::ALLOW)), "SYNC_READ refusal fail-closed");
+        assert!(idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::NORMAL)));
+        assert!(!idle_english_shift_space_privacy_ok(false, Some(ScopeVerdict::NORMAL)), "SYNC_READ refusal fail-closed");
         assert!(!idle_english_shift_space_privacy_ok(true, None), "missing verdict fail-closed");
         assert!(!idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::PASSWORD_OR_PIN)), "PASSWORD_OR_PIN denied");
         assert!(!idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::FAIL_CLOSED)), "FAIL_CLOSED denied");

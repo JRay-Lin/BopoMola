@@ -359,9 +359,6 @@ pub fn idle_english_fw_unit(full_ch: char, half_ch: char, privacy_blocked: bool)
     (if privacy_blocked { half_ch } else { full_ch }) as u16
 }
 
-/// Inserts a full-width character in idle English full-width mode, or downgrades to `half_ch`
-/// if `privacy_gate::sample_context` blocks hints (`PASSWORD_OR_PIN` / `FAIL_CLOSED`, `SEC-01`).
-/// Always sets `last_kind = LastCharKind::Other`.
 /// Inserts a single idle-English full-width character at the selection, re-sampling `privacy_gate`
 /// inside `SYNC_WRITE` and falling back to `half_ch` if the field became password/pin/fail-closed (`SEC-01`).
 /// Returns `Ok(true)` when privacy-blocked (fell back to `half_ch`), `Ok(false)` when `full_ch` was inserted.
