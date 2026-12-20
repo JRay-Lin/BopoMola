@@ -2907,6 +2907,32 @@ pub fn set_lmidx_bin(path: Option<PathBuf>) {
     *LMIDX_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
+/// Precompiled sorted binary image of `english.tsv` (`CORE-HEAP-SLIM-1` §1.1).
+pub const ENGAUTO_BIN_FILE: &str = crate::english_auto::FILE;
+
+/// Evaluation only (`shanjie-eval --engauto-bin`, `shanjie-replay --engauto-bin`, `english-sim --engauto-bin`):
+/// the `.sjea` file every engine build of this process opens instead of looking in the data directory.
+static ENGAUTO_BIN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Evaluation only: sets the file of `ENGAUTO_BIN` (call it before `Engine::new*`), like `set_lexicon_bin`.
+pub fn set_engauto_bin(path: Option<PathBuf>) {
+    *ENGAUTO_BIN.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Loads `english-auto.sjea` when present (or forced by `set_engauto_bin`), failing closed on any error;
+/// falls back to `english.tsv` only when `english-auto.sjea` does not exist at all (`ErrorKind::NotFound`).
+fn load_auto_table_mode(data_dir: &Path, mode: AssetMode) -> Result<Option<Arc<AutoTable>>, EngineError> {
+    let forced = ENGAUTO_BIN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let path = forced.clone().unwrap_or_else(|| data_dir.join(ENGAUTO_BIN_FILE));
+    // `symlink_metadata`: only no entry at all falls back to english.tsv; a dangling link fails closed.
+    if forced.is_none() && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(AutoTable::load(&data_dir.join("english.tsv")).map(Arc::new));
+    }
+    crate::english_auto::open(&path, data_dir, forced.is_some(), mode)
+        .map(|t| Some(Arc::new(t)))
+        .map_err(|_| EngineError::LoadFailed)
+}
+
 /// The capped core of the always-on lexicon `core` (a lexicon without a layer) for the model `lm`, as `load_lm` gets it, the demote table
 /// `demote` resolved against it. With a `predidx-core.sjpi` in the data directory (or the `set_predidx_bin` file) the file is mapped and
 /// checked in full (`predidx::open`) and the capped core is the file's: its capped entries read in place, its part of the prediction index
@@ -3376,10 +3402,11 @@ impl Engine {
             Some(s) => s.digit_table.clone(),
             None => load_digit_table(&e.lex, data_dir),
         };
-        // Optional (docs/spec/english-mixed.md §16.5): a missing or malformed table leaves the comparison off and says nothing.
+        // Optional (docs/spec/english-mixed.md §16.5, `CORE-HEAP-SLIM-1` §1.1): if `english-auto.sjea` exists (or is forced), it must validate
+        // and match `english.tsv` (fail-closed `LoadFailed`); only when absent (`NotFound`) fall back to `english.tsv`.
         e.auto_table = match shared {
             Some(s) => s.auto_table.clone(),
-            None => AutoTable::load(&data_dir.join("english.tsv")).map(Arc::new),
+            None => load_auto_table_mode(data_dir, mode)?,
         };
         // Optional (docs/spec/english-mixed.md §5.7): a missing table, or one with a row that breaks a rule, loads nothing and says nothing.
         if let Ok(t) = std::fs::read_to_string(data_dir.join("mixed-words.tsv")) {
@@ -3436,6 +3463,11 @@ impl Engine {
     /// CLI, the replay and `pack_switch_bench` print it as `digits: source=…`; the C ABI does not carry it.
     pub fn digits_source(&self) -> &'static str {
         self.digit_table.as_ref().map_or("none", |t| t.source())
+    }
+
+    /// Where this engine's `AutoTable` came from: `"mmap"` (`english-auto.sjea`), `"text"` (`english.tsv`), or `"none"`.
+    pub fn english_auto_source(&self) -> &'static str {
+        self.auto_table.as_ref().map_or("none", |t| t.source())
     }
 
     /// Why the last `load_lm` (or the build from shared parts) refused `predidx-core.sjpi`; `None` when it did not fail for that. `load_lm`
@@ -4099,6 +4131,11 @@ impl Engine {
         self.pinyin.trim_caches(self.layout != Layout::Pinyin);
         // Drop rebuildable lazy caches.
         self.en_index = None;
+        self.digit_cache = None;
+        self.en_words = None;
+        if let Some(st) = &self.lm {
+            st.capped.core().clear_words_cache();
+        }
         if self.drun.is_none() {
             self.d_reuse = Default::default();
         }
@@ -13181,25 +13218,59 @@ impl EnIndex {
     /// The words of the lists of official writings (no count) and the `E` rows of `table` that start with a letter (their count; a word in
     /// both takes the count), less every word the table marks `nopredict`.
     pub(crate) fn build<'a>(writings: impl Iterator<Item = &'a str>, table: Option<&'a AutoTable>) -> EnIndex {
-        let mut v: Vec<(&str, Option<u64>)> = writings.map(|w| (w, None)).collect();
-        let mut marked: Vec<&str> = Vec::new();
-        if let Some(t) = table {
-            v.extend(t.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w, Some(n))));
-            // A word marked `nopredict` is no completion, from any of the three sources (it is still typed and decided as before).
-            marked.extend(t.no_predict_words());
-        }
-        marked.sort_unstable();
-        // By the word, and within one word the count first, so that `dedup` keeps it.
-        v.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
-        v.dedup_by(|b, a| a.0 == b.0);
-        v.retain(|(w, _)| marked.binary_search(w).is_err());
-        let mut arena = String::with_capacity(v.iter().map(|(w, _)| w.len()).sum());
-        let mut items = Vec::with_capacity(v.len());
-        for (w, n) in v {
-            let off = u32::try_from(arena.len()).expect("the English completion words fit in 4 GiB");
+        let mut raw_arena = String::new();
+        let mut raw: Vec<(u32, u16, bool, u64)> = Vec::new();
+        for w in writings {
+            let off = u32::try_from(raw_arena.len()).expect("the English completion words fit in 4 GiB");
             let len = u16::try_from(w.len()).expect("an English word is shorter than 64 KiB");
-            arena.push_str(w);
-            items.push((off, len, n.is_some(), n.unwrap_or(0)));
+            raw_arena.push_str(w);
+            raw.push((off, len, false, 0));
+        }
+        let mut mark_arena = String::new();
+        let mut marked: Vec<(u32, u16)> = Vec::new();
+        if let Some(t) = table {
+            t.for_each_word(|w, n| {
+                if !w.as_bytes()[0].is_ascii_alphabetic() {
+                    return;
+                }
+                let off = u32::try_from(raw_arena.len()).expect("the English completion words fit in 4 GiB");
+                let len = u16::try_from(w.len()).expect("an English word is shorter than 64 KiB");
+                raw_arena.push_str(w);
+                raw.push((off, len, true, n));
+            });
+            // A word marked `nopredict` is no completion, from any of the three sources (it is still typed and decided as before).
+            t.for_each_no_predict(|w| {
+                let off = u32::try_from(mark_arena.len()).expect("the English nopredict words fit in 4 GiB");
+                let len = u16::try_from(w.len()).expect("an English word is shorter than 64 KiB");
+                mark_arena.push_str(w);
+                marked.push((off, len));
+            });
+        }
+        #[inline]
+        fn slice_of(a: &str, off: u32, len: u16) -> &str {
+            &a[off as usize..off as usize + len as usize]
+        }
+        marked.sort_unstable_by(|a, b| slice_of(&mark_arena, a.0, a.1).cmp(slice_of(&mark_arena, b.0, b.1)));
+        // By the word, and within one word the count first, so that `dedup` keeps it.
+        raw.sort_unstable_by(|a, b| {
+            slice_of(&raw_arena, a.0, a.1)
+                .cmp(slice_of(&raw_arena, b.0, b.1))
+                .then(b.2.cmp(&a.2))
+                .then(b.3.cmp(&a.3))
+        });
+        raw.dedup_by(|b, a| slice_of(&raw_arena, a.0, a.1) == slice_of(&raw_arena, b.0, b.1));
+        raw.retain(|&(off, len, _, _)| {
+            let w = slice_of(&raw_arena, off, len);
+            marked.binary_search_by(|m| slice_of(&mark_arena, m.0, m.1).cmp(w)).is_err()
+        });
+        drop(marked);
+        drop(mark_arena);
+        let mut arena = String::with_capacity(raw.iter().map(|&(_, len, _, _)| len as usize).sum());
+        let mut items = Vec::with_capacity(raw.len());
+        for (ro, len, has, n) in raw {
+            let off = u32::try_from(arena.len()).expect("the English completion words fit in 4 GiB");
+            arena.push_str(slice_of(&raw_arena, ro, len));
+            items.push((off, len, has, n));
         }
         EnIndex { arena, items }
     }
@@ -13223,10 +13294,14 @@ mod en_index_tests {
     /// The index as it was built before EnIndex (a map of cloned words, sorted into a Vec of Strings): the oracle.
     fn by_map(table: &AutoTable) -> Vec<(String, Option<u64>)> {
         let mut words: HashMap<String, Option<u64>> = english_table().keys().map(|w| (w.clone(), None)).collect();
-        words.extend(table.words().filter(|(w, _)| w.as_bytes()[0].is_ascii_alphabetic()).map(|(w, n)| (w.to_string(), Some(n))));
-        for w in table.no_predict_words() {
+        table.for_each_word(|w, n| {
+            if w.as_bytes()[0].is_ascii_alphabetic() {
+                words.insert(w.to_string(), Some(n));
+            }
+        });
+        table.for_each_no_predict(|w| {
             words.remove(w);
-        }
+        });
         let mut v: Vec<(String, Option<u64>)> = words.into_iter().collect();
         v.sort();
         v
@@ -13247,6 +13322,109 @@ mod en_index_tests {
             let want: Vec<(&str, Option<u64>)> = old.iter().filter(|(w, _)| w.starts_with(&p) && w.len() > p.len()).map(|(w, n)| (w.as_str(), *n)).collect();
             assert_eq!(new.completions(&p).collect::<Vec<_>>(), want, "prefix {p}");
         }
+
+        // Also compare EnIndex built from `english-auto.sjea` (both AssetModes) against Heap.
+        let lex_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lexicon");
+        let tmp = std::env::temp_dir().join(format!("shanjie-enidx-sjea-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sjea = tmp.join(crate::english_auto::FILE);
+        let img = crate::english_auto::build_image(&lex_dir).unwrap();
+        std::fs::write(&sjea, &img).unwrap();
+        for mode in [AssetMode::MemoryFirst, AssetMode::SpeedFirst] {
+            let ft = crate::english_auto::open(&sjea, &lex_dir, true, mode).unwrap();
+            let got_idx = EnIndex::build(english_table().keys().map(String::as_str), Some(&ft));
+            assert_eq!(got_idx.arena, new.arena, "{mode:?} EnIndex arena");
+            assert_eq!(got_idx.items, new.items, "{mode:?} EnIndex items");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn en_index_from_unsorted_sjea_matches_heap() {
+        let unsorted = concat!(
+            "T\t500\nN\t50\nA\t10\n",
+            "D\t用\t1\t5\nD\t中\t2\t9\n",
+            "E\tzebra\t2\tnopredict\nE\talpha\t10\nE\tmiddle\t5\nE\tapi\t3\tnopredict\n",
+            "G\t^^a\t2\nL\t5\t4\n",
+        );
+        let tmp = std::env::temp_dir().join(format!("shanjie-enidx-unsorted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("english.tsv"), unsorted).unwrap();
+        let img = crate::english_auto::build_image(&tmp).unwrap();
+        let sjea = tmp.join(crate::english_auto::FILE);
+        std::fs::write(&sjea, &img).unwrap();
+        let heap = AutoTable::parse(unsorted).unwrap();
+        let writings = ["api", "app", "apple", "middle", "zebra"];
+        let want = EnIndex::build(writings.iter().copied(), Some(&heap));
+        for mode in [AssetMode::MemoryFirst, AssetMode::SpeedFirst] {
+            let ft = crate::english_auto::open(&sjea, &tmp, true, mode).unwrap();
+            let got = EnIndex::build(writings.iter().copied(), Some(&ft));
+            assert_eq!(got.arena, want.arena, "{mode:?} arena");
+            assert_eq!(got.items, want.items, "{mode:?} items");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_table_engine_load_four_scenarios() {
+        let lex_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/lexicon");
+        let tmp = std::env::temp_dir().join(format!("shanjie-engauto-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Copy small required data files into temp dir; symlink the rest except english.tsv/english-auto.sjea.
+        for ent in std::fs::read_dir(&lex_dir).unwrap() {
+            let ent = ent.unwrap();
+            let name = ent.file_name();
+            if name == crate::english_auto::FILE || name == "english.tsv" {
+                continue;
+            }
+            let dst = tmp.join(&name);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(ent.path(), dst).unwrap();
+            #[cfg(not(unix))]
+            std::fs::copy(ent.path(), dst).unwrap();
+        }
+        let tsv_bytes = std::fs::read(lex_dir.join("english.tsv")).unwrap();
+        std::fs::write(tmp.join("english.tsv"), &tsv_bytes).unwrap();
+
+        // (a) .sjea missing -> falls back to english.tsv text load.
+        let e = Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst).unwrap();
+        assert_eq!(e.english_auto_source(), "text");
+
+        // (b) .sjea dangling symlink -> LoadFailed.
+        let sjea_path = tmp.join(crate::english_auto::FILE);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.join("does-not-exist.sjea"), &sjea_path).unwrap();
+            assert!(matches!(Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst), Err(EngineError::LoadFailed)));
+            std::fs::remove_file(&sjea_path).unwrap();
+        }
+
+        // (c) .sjea corrupt / bad hash -> LoadFailed.
+        let mut img = crate::english_auto::build_image(&tmp).unwrap();
+        let valid_img = img.clone();
+        img[crate::english_auto::HASH_AT] ^= 0xFF;
+        std::fs::write(&sjea_path, &img).unwrap();
+        assert!(matches!(Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst), Err(EngineError::LoadFailed)));
+
+        // Valid .sjea -> mmap source in both modes.
+        std::fs::write(&sjea_path, &valid_img).unwrap();
+        let e_mem = Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst).unwrap();
+        assert_eq!(e_mem.english_auto_source(), "mmap");
+        let e_spd = Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::SpeedFirst).unwrap();
+        assert_eq!(e_spd.english_auto_source(), "mmap");
+
+        // (d1) Stale: english.tsv wrong size -> LoadFailed.
+        std::fs::write(tmp.join("english.tsv"), b"T\t1\nN\t1\n").unwrap();
+        assert!(matches!(Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst), Err(EngineError::LoadFailed)));
+
+        // (d2) Stale: english.tsv missing -> LoadFailed.
+        std::fs::remove_file(tmp.join("english.tsv")).unwrap();
+        assert!(matches!(Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::MemoryFirst), Err(EngineError::LoadFailed)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
@@ -13892,7 +14070,7 @@ mod core_size {
             sum
         };
         let digits = table("digits.tsv", e.digit_table.as_ref().map(|t| (if t.source() == "mmap" { "mmap" } else { "heap" }, t.field_bytes())));
-        table("english.tsv", e.auto_table.as_ref().map(|t| ("heap", t.field_bytes())));
+        table("english.tsv", e.auto_table.as_ref().map(|t| (if t.source() == "mmap" { "mmap" } else { "heap" }, t.field_bytes())));
         match e.en_table.as_ref().map(|t| t.heap_bytes()) {
             Some((b, words, rows)) => println!("map3-size: english-next.tsv (estimate) {b} B {:.2} MiB heap ({words} English words, {rows} rows)", mib(b)),
             None => println!("map3-size: english-next.tsv not loaded (no such file in the data folder: {})", !dir.join("english-next.tsv").exists()),
@@ -13921,6 +14099,13 @@ mod core_size {
         let mapped: usize = fields.iter().filter(|f| ["ents", "rd_to_lex", "by_prefix"].contains(&f.0)).map(|f| f.1).sum();
         let (ents, rds, prefixes, bucket_len) = idx.field_counts();
         println!("index-core-size: ents+rd_to_lex+by_prefix {mapped} B {:.2} MiB; counts ents {ents} rd_to_lex {rds} prefixes {prefixes} bucket positions {bucket_len}", mib(mapped));
+        let lpz_fields = idx.lpz_core_field_bytes();
+        let mut lpz_total = 0usize;
+        for (name, b) in &lpz_fields {
+            println!("lpz-core-size: {name} {b} B {:.2} MiB", mib(*b));
+            lpz_total += b;
+        }
+        println!("lpz-core-size: total {lpz_total} B {:.2} MiB", mib(lpz_total));
         let c = &*e.lex.core;
         let mut dup = 0usize;
         for r in 0..c.n_readings() {
@@ -14576,6 +14761,73 @@ mod map_reads_tests {
         drop(e);
         assert_eq!(tl.pred_kept_len(), 0, "a dropped engine leaves nothing in a model it shared");
         assert_ne!(tl.pred_epoch(), planned, "and its row jobs still out do not score");
+    }
+
+    #[test]
+    fn words_cache_fifo_limit_and_trim_memory_releases_arc_safely() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let lex_dir = root.join("data/lexicon");
+        let lm_dir = root.join("data/lm");
+
+        // 1) Engine built with `set_lm` where `IndexCore` is not initialized yet: `trim_memory()` is a no-op
+        //    and MUST NOT trigger lazy prediction-index initialization.
+        let lex = load_lexicon(&lex_dir).unwrap();
+        let lm = Arc::new(Lm::load(&lm_dir.join("bigram.sjlm")).unwrap());
+        let overlay = std::fs::read_to_string(lex_dir.join("overlay-add.tsv")).unwrap();
+        let capped = Arc::new(CappedLexicon::new(lex.clone(), &overlay, &lm, None).unwrap());
+        let mut e_lazy = Engine::with_lexicon(lex, Layout::Standard);
+        e_lazy.set_lm(lm.clone(), capped.clone());
+        assert!(capped.core().index().is_none(), "premise: IndexCore uninitialized");
+        e_lazy.trim_memory();
+        assert!(capped.core().index().is_none(), "trim_memory must not initialize IndexCore");
+
+        // 2) FIFO eviction cap (`MAX_DIGIT_WORDS_CACHE = 4`) after inserting 6 distinct keys.
+        let mut e1 = Engine::new(&lex_dir, Layout::Standard).unwrap();
+        e1.load_lm(&lm_dir.join("bigram.sjlm")).unwrap();
+        let st1 = e1.lm.as_ref().unwrap();
+        let idx_core = st1.capped.core().index().expect("premise: IndexCore initialized").clone();
+        let base_words = e1.digit_cache.as_ref().expect("premise: digit_cache populated").words.core_arc();
+        idx_core.clear_words_cache();
+        for i in 1..=6u64 {
+            idx_core.insert_words_cache_for_test((i as usize, i, i), base_words.clone());
+        }
+        let keys = idx_core.words_cache_keys();
+        assert_eq!(keys.len(), crate::predict::MAX_DIGIT_WORDS_CACHE);
+        assert_eq!(keys, [(3, 3, 3), (4, 4, 4), (5, 5, 5), (6, 6, 6)]);
+
+        // 3) `trim_memory()` drops `digit_cache` + `en_words` + `IndexCore.words` so `Weak::strong_count() == 0`.
+        drop(base_words);
+        e1.digit_cache = None;
+        let _ = e1.digit_env();
+        let weak_words = Arc::downgrade(&e1.digit_cache.as_ref().unwrap().words.core_arc());
+        assert!(weak_words.strong_count() >= 1);
+        e1.trim_memory();
+        assert!(e1.digit_cache.is_none());
+        assert!(e1.en_words.is_none());
+        assert!(idx_core.words_cache_keys().is_empty());
+        assert_eq!(weak_words.strong_count(), 0, "CompactDigitWords must actually drop on trim_memory");
+
+        // 4) Holding a cloned Arc (as a live PredJob does) across `trim_memory()` keeps it valid without panicking.
+        let _ = e1.digit_env();
+        let held = e1.digit_cache.clone().unwrap();
+        let weak_held = Arc::downgrade(&held.words.core_arc());
+        e1.trim_memory();
+        assert_eq!(weak_held.strong_count(), 1);
+        assert!(held.words.wix("一").is_some());
+        drop(held);
+        assert_eq!(weak_held.strong_count(), 0);
+
+        // 5) Shared second engine holding its own `digit_cache` stays intact when engine 1 calls `trim_memory()`.
+        let shared = e1.share().unwrap();
+        let mut e2 = Engine::new_shared(&shared, Layout::Standard, None).unwrap();
+        let _ = e1.digit_env();
+        let _ = e2.digit_env();
+        let weak_e2 = Arc::downgrade(&e2.digit_cache.as_ref().unwrap().words.core_arc());
+        e1.trim_memory();
+        assert!(e1.digit_cache.is_none());
+        assert!(e2.digit_cache.is_some());
+        assert!(weak_e2.strong_count() >= 1);
+        assert!(e2.digit_cache.as_ref().unwrap().words.wix("一").is_some());
     }
 
     #[test]

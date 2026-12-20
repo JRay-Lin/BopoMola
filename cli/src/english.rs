@@ -466,6 +466,7 @@ impl Sim {
 /// `--digits`: the whole engine as the shell builds it (the table is read from the data directory), with the model.
 fn engine_digits(root: &Path, lm: &Path, switches: Switches, auto: &Auto) -> Result<Engine, String> {
     let mut e = Engine::new(&root.join("data/lexicon"), LAYOUT).map_err(|_| "cannot build the engine")?;
+    eprintln!("english_auto: source={}", e.english_auto_source());
     e.load_lm(lm).map_err(|_| "cannot load the model")?;
     switches.apply(&mut e)?;
     auto.apply(&mut e)?;
@@ -564,6 +565,7 @@ fn run_keys(root: &Path, keys: &Path, out: &Path, lm: &Path, profile: Profile, s
     let sha = sha256_hex(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| "keys are not UTF-8")?;
     let mut e = cli::replay::build_engine_packs(root, lm, None, None, profile, false, true, cli::replay::PACKS)?;
+    eprintln!("english_auto: source={}", e.english_auto_source());
     e.set_prediction(true).map_err(|_| "cannot set prediction")?;
     switches.apply(&mut e)?;
     auto.apply(&mut e)?;
@@ -628,6 +630,7 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
     let (mut ov, mut ko, mut rg) = (None::<bool>, None::<bool>, None::<bool>);
     let (mut swap, mut early) = (0.0f64, 0.0f64);
     let mut auto = Auto::default();
+    let mut engauto_bin = None::<PathBuf>;
     let (mut p, mut repair, mut seed, mut repeat) = (0.02f64, Repair::Overwrite, 20261014u64, 5u64);
     let mut retries = MAX_RETRIES;
     let mut it = args.iter();
@@ -667,6 +670,7 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
             "--auto-kappa" => auto.kappa = Some(finite(val()?)?),
             "--auto-kappa-dup" => auto.kappa_dup = Some(finite(val()?)?),
             "--auto-table" => auto.table = Some(val()?.into()),
+            "--engauto-bin" => engauto_bin = Some(val()?.into()),
             "--p" => p = val()?.parse().map_err(|_| "bad --p")?,
             "--swap" => swap = val()?.parse().map_err(|_| "bad --swap")?,
             "--tone-early" => early = val()?.parse().map_err(|_| "bad --tone-early")?,
@@ -683,6 +687,10 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
             _ => return Err("unknown argument".into()),
         }
     }
+    if engauto_bin.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--engauto-bin: file not found".into());
+    }
+    core::engine::set_engauto_bin(engauto_bin);
     // The probe modes (`--keys`, `--list-syllables`) take the App's defaults for the switches; the other modes keep the tool's.
     if list_syllables {
         if keys.is_some() || out.is_some() || rows.is_some() || words.is_some() || recall || zhuyin_first || rho_comp.is_some() {
