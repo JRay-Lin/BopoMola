@@ -1055,7 +1055,7 @@ def names_words(path=NAMES):
 
 def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None, fixed=frozenset()):
     """overlay-manual.tsv 的列（詞、讀音、備註；# 開頭與空行略過），照檔案順序。每列都要：三欄（網路用語可以有第四欄，見最後）；詞是純漢字、字數在 scores 裡（2 字以上）、
-    不在 taken（基底、疊加層、詞包）；讀音的音節數等於字數，每個音節都是基底有的音節。產生的列（含 overlay_rows 自動加的變調列）
+    不在 taken（基底、疊加層、詞包）；讀音的音節數等於字數，每個音節都是基底有的音節（基底已有單字補讀音另允許同韻母新音節，見 §2.15）。產生的列（含 overlay_rows 自動加的變調列）
     同一個（讀音, 詞）不能出現兩次。不符就中止並指出行號。分數＝scores[字數]＋MANUAL_BONUS＋可選的第四欄「加分」（只有網路用語，tag="slang"；
     0.5 的倍數、0 < 加分 ≤ BOOST_MAX；網路用語輸給沒人這樣講的組合時加分，見 docs/spec/lexicon-and-packs.md §2.10）。
     refill（詞 → 它在基底與 sandhi-add.tsv 的最高分）裡的詞（基底詞，不在詞包與名單層）在 taken 裡也收，但產生的每一個（讀音, 詞）都不能在

@@ -539,7 +539,7 @@ fn predict_no_kn_scores_differently_from_the_golden() {
 /// At all nine settings: 277 噢 (喔), 280 誒 (欸), 283 喂 (為), 284 唉 (愛), 285 哎 (愛), 287 呸 (配), 288 哦 (喔).
 /// Rows 289-291 (2026-12-18, LEX-ZHEN-KEYS-1) add the single-char backup reading 幀 under ㄓㄣ (base score without MANUAL_BONUS; the reading term's mass rule
 /// gives it t -2.65, so it stays in the candidate window) and the words 上鍵 and 下鍵 (length score, no bonus beyond the manual rule; model count 0). Measured
-/// with the command above on the final files; rows 1-288 are unchanged. None of the three is first, pinned as misses at all nine settings, first choice in
+/// with the command above on the final files; rows 1-288 are unchanged. None of the three is first, pinned as misses at all nine settings, first choice in brackets:
 /// At all nine settings: 289 幀 (真), 290 上鍵 (上見 in chat, 上建 in formal), 291 下鍵 (下賤).
 /// Rows 292-304 (2026-12-20, LEX-INTERJ-1 Slice A2) add 13 single-char base reading refills across 9 new same-rime syllables (`喔 ㄛˋ`, `哦 ㄛˋ`,
 /// `噢 ㄛˋ`, `欸 ㄟˊ`, `誒 ㄟˊ`, `誒 ㄝˊ`, `嘿 ㄏㄟˋ`, `喔 ㄛ˙`, `哦 ㄛ˙`, `欸 ㄟ˙`, `嗯 ㄣˊ`, `欸 ㄟˇ`, `誒 ㄝˇ`), all keeping base score without
