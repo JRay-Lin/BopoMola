@@ -687,13 +687,9 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
             _ => return Err("unknown argument".into()),
         }
     }
-    if engauto_bin.as_deref().is_some_and(|p| !p.is_file()) {
-        return Err("--engauto-bin: file not found".into());
-    }
-    core::engine::set_engauto_bin(engauto_bin);
     // The probe modes (`--keys`, `--list-syllables`) take the App's defaults for the switches; the other modes keep the tool's.
     if list_syllables {
-        if keys.is_some() || out.is_some() || rows.is_some() || words.is_some() || recall || zhuyin_first || rho_comp.is_some() {
+        if keys.is_some() || out.is_some() || rows.is_some() || words.is_some() || recall || zhuyin_first || rho_comp.is_some() || engauto_bin.is_some() {
             return Err("--list-syllables goes alone".into());
         }
         let lex = load_lexicon(&root.join("data/lexicon")).map_err(|_| "cannot load the lexicon")?;
@@ -703,6 +699,13 @@ pub fn run(args: &[String], root: &Path) -> Result<(), String> {
         }
         return Ok(());
     }
+    if engauto_bin.is_some() && keys.is_none() && !digits {
+        return Err("--engauto-bin needs the engine with a model: --digits or --keys".into());
+    }
+    if engauto_bin.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--engauto-bin: file not found".into());
+    }
+    core::engine::set_engauto_bin(engauto_bin);
     if keys.is_some() || out.is_some() {
         let (Some(keys), Some(out)) = (&keys, &out) else { return Err("--keys goes with --out".into()) };
         if rows.is_some() || words.is_some() || recall || digits {

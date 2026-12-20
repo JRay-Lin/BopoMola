@@ -648,7 +648,7 @@
 
 ### 16.5 英文表 `data/lexicon/english.tsv`
 
-- 可有可無：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處），缺檔或格式不對時不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。`share`／`new_shared` 帶著同一張表。App 內附這張表（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 要求它存在並和 `data/lexicon/english.tsv` 逐位元組相同，因為缺表時功能無聲消失）。
+- 可有可無（限文字回退時）：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處）；當 `english-auto.sjea` 不存在而走文字回退時，缺檔或格式不對不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。若資料夾內存在 `english-auto.sjea`（或由覆寫指定），則依 §1.2 規則走 fail-closed：缺少或尺寸／雜湊不符之 `english.tsv` 或損毀之 `.sjea` 一律使引擎載入失敗（`LoadFailed`）。`share`／`new_shared` 帶著同一張表。App 內附 `english.tsv` 與 `english-auto.sjea`（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 分別核對套件中的 `english.tsv` 與 `data/lexicon/english.tsv` 一致，以及套件中的 `english-auto.sjea` 與由 `data/lexicon/english.tsv` 重建的映像逐位元組相同，因為缺表時功能無聲消失）。
 - 格式：UTF-8、LF、`#` 開頭的檔頭行（工具版本、k、輸入與通語模型的雜湊）、其餘每行 tab 分欄、依位元組排序。列：`T N`（單位總數）、`N N(E)`（`E` 列的計數合計）、`A N`（被大小門檻剪掉的計數）、`D v N(v→E) N(v)`、`E e N(e)`（可有第四欄，只能是標記 `nopredict`：這個字不進英文補完（`docs/spec/prediction.md` §3.5），計數與判斷照舊）、`G xyz N`（字母三元組的詞型計數，字元是 `^`、`a–z`、`$`）、`L n N`（長度 n 的詞型數，5–32）。必須有 T、N > 0；數字只收十進位數字；`E` 的 e 要符合 §16.1 的字串規則且不重複；未知的列首字、重複的 `G` 列、範圍外的 `L` 都是格式錯誤（整張表不載入）。
 - **建置** `tools/build_english.py`（照 `tools/build_digits.py`）：讀通語的語料與權重（`docs/spec/models.md` §4.1：維基前 200,000 篇 ×1、口語池 ×5、g0v ×5、台灣公開論壇的推文 ×5 與內文 ×1），含保留集守門（有保留句的漢字段不計數、不當前文，同一句的英文也不計）。
   - **文件切分**（`tools/lib/english_tokens.py`，建表與探針共用）：每一篇文件（論壇的一篇文章含推文、維基的一個條目、g0v 的一則訊息、口語池的一句）以 `sha256(來源代號 + "\t" + 文件 id)` 的第一個位元組 mod 10 分桶；桶 0–7 建表，桶 8 是調參探針，桶 9 是確認探針。

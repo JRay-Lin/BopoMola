@@ -14071,7 +14071,10 @@ mod core_size {
             sum
         };
         let digits = table("digits.tsv", e.digit_table.as_ref().map(|t| (if t.source() == "mmap" { "mmap" } else { "heap" }, t.field_bytes())));
-        table("english.tsv", e.auto_table.as_ref().map(|t| (if t.source() == "mmap" { "mmap" } else { "heap" }, t.field_bytes())));
+        table("english.tsv", e.auto_table.as_ref().map(|t| ("heap", t.field_bytes())));
+        if let Some(t) = e.auto_table.as_ref() {
+            println!("map3-size: english.tsv source={}", t.source());
+        }
         match e.en_table.as_ref().map(|t| t.heap_bytes()) {
             Some((b, words, rows)) => println!("map3-size: english-next.tsv (estimate) {b} B {:.2} MiB heap ({words} English words, {rows} rows)", mib(b)),
             None => println!("map3-size: english-next.tsv not loaded (no such file in the data folder: {})", !dir.join("english-next.tsv").exists()),

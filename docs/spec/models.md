@@ -580,7 +580,7 @@ OpenCC 的對照表（`STCharacters`、`STPhrases`、`TWVariants`、`TWPhrases`�
 
 - 全部放在同一個資料夾 `data/lm/`。前三個一起用；`classes.sjc` 不含模型本身，`sj-wc-6-512c` 也只有這一個檔。綁定與載入規則見 §2。
 - App 裡：打包時清單上的模型放進 `Resources/`（§1.2），使用者不用另外下載。
-- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並於就位後建出預編譯檔 `english-auto.sjea`（`SJEA0001`，見 `docs/spec/english-mixed.md` §1.2），由 `scripts/check-app.sh` 核對 `english.tsv` 與重建之 `english-auto.sjea` 逐位元組相同。
+- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並於就位後建出預編譯檔 `english-auto.sjea`（`SJEA0001`，見 `docs/spec/english-mixed.md` §1.2），由 `scripts/check-app.sh` 分別核對套件中的 `english.tsv` 與儲存庫 `data/lexicon/english.tsv` 逐位元組相同，以及套件中的 `english-auto.sjea` 與重建之 `english-auto.sjea` 逐位元組相同。
 
 ```sh
 t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"

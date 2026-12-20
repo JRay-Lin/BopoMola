@@ -2664,6 +2664,10 @@ fn run_engauto(args: &[String]) -> Result<(), String> {
         }
     }
     let out = out.ok_or(USAGE)?;
+    let src = dir.join("english.tsv");
+    if std::fs::canonicalize(&out).is_ok_and(|o| std::fs::canonicalize(&src).is_ok_and(|s| s == o)) {
+        return Err("--out is english.tsv; give the binary image its own path".into());
+    }
     let image = core::english_auto::build_image(&dir)?;
     core::lexbin::write_atomic_checked(&out, &image, |tmp| {
         core::english_auto::open(tmp, &dir, true, AssetMode::MemoryFirst)
