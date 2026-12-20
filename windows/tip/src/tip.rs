@@ -745,6 +745,9 @@ pub(crate) fn decide_test_key_down(
     if has_pending_key && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
         return TestKeyDecision::Eat;
     }
+    if (has_comp || window || has_pending_key) && keys::is_ctrl_a(vk, mods) {
+        return TestKeyDecision::Eat;
+    }
     if preserves_last_char_kind(vk, mods) {
         return TestKeyDecision::PassKeepKind;
     }
@@ -997,6 +1000,79 @@ pub(crate) fn process_focus_transfer<P: FocusTransferPort>(port: &mut P, release
     if let Some(ctx) = release_ctx {
         port.release_host(ctx);
     }
+}
+
+/// Result of the synchronous `Ctrl+A` teardown inside `SYNC_WRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CtrlASessionOutcome {
+    pub released_ctx: u64,
+    pub ended_open: bool,
+    pub transferred_pending: bool,
+}
+
+pub(crate) trait CtrlASessionPort {
+    /// Atomically takes `comp` and `pending_ctx`, computes `release_ctx`, and clears TIP caches/metadata.
+    /// Returns `(has_open_comp, release_ctx)` with zero `RefCell` borrows held.
+    fn take_and_clear_state(&mut self) -> (bool, u64);
+    /// Ends the taken composition via `end_stale` (identity-checked against the session's `ITfContext`).
+    fn end_stale_open(&mut self);
+    fn transfer_pending_to_late(&mut self);
+    fn release_host(&mut self, ctx: u64);
+}
+
+pub(crate) fn process_ctrl_a_session<P: CtrlASessionPort>(port: &mut P, has_pending: bool) -> CtrlASessionOutcome {
+    let (has_open, release_ctx) = port.take_and_clear_state();
+    if has_open {
+        port.end_stale_open();
+    }
+    if has_pending {
+        port.transfer_pending_to_late();
+    }
+    port.release_host(release_ctx);
+    CtrlASessionOutcome {
+        released_ctx: release_ctx,
+        ended_open: has_open,
+        transferred_pending: has_pending,
+    }
+}
+
+pub(crate) trait CtrlAOuterPort {
+    fn escape_pending_key(&mut self);
+    fn clear_pending_key_meta(&mut self);
+    fn end_own_composition(&mut self);
+    fn reset_last_char_kind(&mut self);
+    fn sync_openclose_if_idle_ascii(&mut self);
+    fn record_session_refused(&mut self, hresult: u64);
+    fn cand_closed(&mut self);
+    fn poll_ended(&mut self);
+    fn sync_layout_sink_for_comp(&mut self);
+}
+
+/// Completes `Ctrl+A` after `SYNC_WRITE` returns (zero `RefCell` borrows held).
+/// Returns `pfEaten`: `false` when `SYNC_WRITE` was refused; otherwise `sel_open`
+/// (`true` eats `Ctrl+A` when a candidate/prediction row is open, `false` lets the host select all).
+pub(crate) fn finish_ctrl_a<P: CtrlAOuterPort>(
+    port: &mut P,
+    has_pending: bool,
+    sel_open: bool,
+    refused_hresult: Option<u64>,
+) -> bool {
+    if let Some(hr) = refused_hresult {
+        if has_pending {
+            port.escape_pending_key();
+            port.clear_pending_key_meta();
+        }
+        port.end_own_composition();
+        port.reset_last_char_kind();
+        port.sync_openclose_if_idle_ascii();
+        port.record_session_refused(hr);
+        return false;
+    }
+    port.cand_closed();
+    port.poll_ended();
+    port.sync_layout_sink_for_comp();
+    port.sync_openclose_if_idle_ascii();
+    sel_open
 }
 
 /// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
@@ -1458,6 +1534,31 @@ impl TextService {
     fn clear_pending_key_meta(&self) {
         let _old_meta = self.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take());
         let _old_ctx = self.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.take());
+    }
+
+    /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
+    fn cancel_null_focus_timer(&self) -> bool {
+        if !self.null_focus_armed.replace(false) {
+            return false;
+        }
+        mark_timer_tls_touched();
+        let _ = NULL_FOCUS_TIMER.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some((id, _)) = slot.take() {
+                    // SAFETY: a thread timer set by this thread.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// Cancels `NULL_FOCUS_TIMER` AND clears `null_focus_since_ms`.
+    fn clear_null_focus_defer(&self) {
+        let _ = self.cancel_null_focus_timer();
+        self.null_focus_since_ms.set(None);
     }
 
     fn clear_anchor_cache(&self) {
@@ -1952,6 +2053,83 @@ impl FocusTransferPort for WinFocusPort<'_> {
 }
 
 #[cfg(windows)]
+struct RealCtrlATeardownPort<'a> {
+    svc: &'a TextService,
+    ec: u32,
+    ctx: &'a ITfContext,
+    tid: u32,
+    me: u64,
+    open: Option<Comp>,
+}
+
+#[cfg(windows)]
+impl CtrlASessionPort for RealCtrlATeardownPort<'_> {
+    fn take_and_clear_state(&mut self) -> (bool, u64) {
+        let open = self.svc.comp.borrow_mut().take();
+        let pending_ctx = self.svc.pending_ctx.borrow_mut().take();
+        let release_ctx = open
+            .as_ref()
+            .map(|c| ctx_id(&c.ctx))
+            .or_else(|| pending_ctx.as_ref().map(ctx_id))
+            .unwrap_or(self.me);
+        self.svc.clear_null_focus_defer();
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        self.svc.clear_anchor_cache();
+        self.svc.clear_layout_retry();
+        self.svc.last_char_kind.set(LastCharKind::Unknown);
+        self.svc.clear_pending_key_meta();
+        let has_open = open.is_some();
+        self.open = open;
+        (has_open, release_ctx)
+    }
+    fn end_stale_open(&mut self) {
+        if let Some(c) = self.open.take() {
+            end_stale(self.ec, self.ctx, self.tid, c);
+        }
+    }
+    fn transfer_pending_to_late(&mut self) {
+        client::transfer_pending_to_late();
+    }
+    fn release_host(&mut self, ctx: u64) {
+        client::release(ctx);
+    }
+}
+
+#[cfg(windows)]
+struct RealCtrlAOuterPort<'a>(&'a TextService_Impl);
+
+#[cfg(windows)]
+impl CtrlAOuterPort for RealCtrlAOuterPort<'_> {
+    fn escape_pending_key(&mut self) {
+        client::escape_pending_key();
+    }
+    fn clear_pending_key_meta(&mut self) {
+        self.0.clear_pending_key_meta();
+    }
+    fn end_own_composition(&mut self) {
+        self.0.end_own_composition();
+    }
+    fn reset_last_char_kind(&mut self) {
+        self.0.last_char_kind.set(LastCharKind::Unknown);
+    }
+    fn sync_openclose_if_idle_ascii(&mut self) {
+        self.0.sync_openclose_if_idle_ascii();
+    }
+    fn record_session_refused(&mut self, hresult: u64) {
+        timing::diag_value(timing::EV_KEY_SESSION_REFUSED, hresult);
+    }
+    fn cand_closed(&mut self) {
+        self.0.cand_closed();
+    }
+    fn poll_ended(&mut self) {
+        self.0.poll_ended();
+    }
+    fn sync_layout_sink_for_comp(&mut self) {
+        self.0.sync_layout_sink_for_comp();
+    }
+}
+
+#[cfg(windows)]
 trait SetAsciiSessionPort {
     fn end_stale_comp(&mut self);
     fn reset_last_char_kind(&mut self);
@@ -2294,31 +2472,6 @@ impl TextService_Impl {
                 }
             })
             .unwrap_or(false)
-    }
-
-    /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
-    fn cancel_null_focus_timer(&self) -> bool {
-        if !self.null_focus_armed.replace(false) {
-            return false;
-        }
-        mark_timer_tls_touched();
-        let _ = NULL_FOCUS_TIMER.try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if let Some((id, _)) = slot.take() {
-                    // SAFETY: a thread timer set by this thread.
-                    unsafe {
-                        let _ = KillTimer(None, id);
-                    }
-                }
-            }
-        });
-        true
-    }
-
-    /// Cancels `NULL_FOCUS_TIMER` AND clears `null_focus_since_ms`.
-    fn clear_null_focus_defer(&self) {
-        let _ = self.cancel_null_focus_timer();
-        self.null_focus_since_ms.set(None);
     }
 
     /// Fired when `NULL_FOCUS_GRACE_MS` elapsed after `OnSetFocus(NULL)` without returning to the same doc+context.
@@ -4099,6 +4252,23 @@ impl TextService_Impl {
             self.sync_layout_sink_for_comp();
             self.sync_openclose_if_idle_ascii();
             return Ok(true);
+        }
+        let has_comp = self.comp.borrow().is_some();
+        let sel_open = self.sel_open.get();
+        let has_pending = client::has_pending_key();
+        if (has_comp || sel_open || has_pending) && keys::is_ctrl_a(vk, raw_mods) {
+            let me = ctx_id(&ctx);
+            let tid = self.tid.get();
+            let svc = self.to_object();
+            let ctx2 = ctx.clone();
+            let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                let svc = svc.get();
+                let mut port = RealCtrlATeardownPort { svc, ec, ctx: &ctx2, tid, me, open: None };
+                let _ = process_ctrl_a_session(&mut port, has_pending);
+                Ok(())
+            });
+            let refused_hr = granted.as_ref().err().map(|e| e.code().0 as u32 as u64);
+            return Ok(finish_ctrl_a(&mut RealCtrlAOuterPort(self), has_pending, sel_open, refused_hr));
         }
         if client::has_pending_key() {
             if keys::is_typing_key(vk, mods) {
@@ -6344,6 +6514,285 @@ mod tests {
         assert_eq!(port.transfer_late_calls, 1);
         assert_eq!(port.release_calls, 1);
         assert_eq!(port.released_ctxs, vec![7]);
+    }
+
+    struct MockCtrlASessionPort {
+        events: Vec<&'static str>,
+        has_open: bool,
+        comp_ctx: Option<u64>,
+        pending_ctx: Option<u64>,
+        me: u64,
+        last_preedit_cleared: bool,
+        anchor_cleared: bool,
+        layout_retry_cleared: bool,
+        null_focus_cleared: bool,
+        char_kind_reset: bool,
+        pending_meta_cleared: bool,
+        released_ctxs: Vec<u64>,
+    }
+
+    impl MockCtrlASessionPort {
+        fn new(comp_ctx: Option<u64>, pending_ctx: Option<u64>, me: u64) -> Self {
+            Self {
+                events: Vec::new(),
+                has_open: comp_ctx.is_some(),
+                comp_ctx,
+                pending_ctx,
+                me,
+                last_preedit_cleared: false,
+                anchor_cleared: false,
+                layout_retry_cleared: false,
+                null_focus_cleared: false,
+                char_kind_reset: false,
+                pending_meta_cleared: false,
+                released_ctxs: Vec::new(),
+            }
+        }
+    }
+
+    impl CtrlASessionPort for MockCtrlASessionPort {
+        fn take_and_clear_state(&mut self) -> (bool, u64) {
+            self.events.push("take_and_clear");
+            let open = self.comp_ctx.take();
+            let pending = self.pending_ctx.take();
+            let release_ctx = open.or(pending).unwrap_or(self.me);
+            self.null_focus_cleared = true;
+            self.last_preedit_cleared = true;
+            self.anchor_cleared = true;
+            self.layout_retry_cleared = true;
+            self.char_kind_reset = true;
+            self.pending_meta_cleared = true;
+            self.has_open = false;
+            (open.is_some(), release_ctx)
+        }
+        fn end_stale_open(&mut self) {
+            self.events.push("end_stale_open");
+        }
+        fn transfer_pending_to_late(&mut self) {
+            self.events.push("transfer_pending_to_late");
+        }
+        fn release_host(&mut self, ctx: u64) {
+            self.events.push("release_host");
+            self.released_ctxs.push(ctx);
+        }
+    }
+
+    #[derive(Default)]
+    struct MockCtrlAOuterPort {
+        events: Vec<&'static str>,
+        escaped: u32,
+        cleared_meta: u32,
+        ended_own: u32,
+        reset_kind: u32,
+        synced_openclose: u32,
+        refused_hrs: Vec<u64>,
+        cand_closed: u32,
+        poll_ended: u32,
+        synced_layout: u32,
+    }
+
+    impl CtrlAOuterPort for MockCtrlAOuterPort {
+        fn escape_pending_key(&mut self) {
+            self.events.push("escape_pending_key");
+            self.escaped += 1;
+        }
+        fn clear_pending_key_meta(&mut self) {
+            self.events.push("clear_pending_key_meta");
+            self.cleared_meta += 1;
+        }
+        fn end_own_composition(&mut self) {
+            self.events.push("end_own_composition");
+            self.ended_own += 1;
+        }
+        fn reset_last_char_kind(&mut self) {
+            self.events.push("reset_last_char_kind");
+            self.reset_kind += 1;
+        }
+        fn sync_openclose_if_idle_ascii(&mut self) {
+            self.events.push("sync_openclose_if_idle_ascii");
+            self.synced_openclose += 1;
+        }
+        fn record_session_refused(&mut self, hresult: u64) {
+            self.events.push("record_session_refused");
+            self.refused_hrs.push(hresult);
+        }
+        fn cand_closed(&mut self) {
+            self.events.push("cand_closed");
+            self.cand_closed += 1;
+        }
+        fn poll_ended(&mut self) {
+            self.events.push("poll_ended");
+            self.poll_ended += 1;
+        }
+        fn sync_layout_sink_for_comp(&mut self) {
+            self.events.push("sync_layout_sink_for_comp");
+            self.synced_layout += 1;
+        }
+    }
+
+    #[test]
+    fn decide_test_key_down_ctrl_a_eats_only_when_active_including_caps_on() {
+        let plain = Mods::default();
+        let ctrl_a = Mods { ctrl: true, ..plain };
+        let caps_ctrl_a = Mods { ctrl: true, caps: true, ..plain };
+        let ctrl_shift_a = Mods { ctrl: true, shift: true, ..plain };
+        let alt_ctrl_a = Mods { ctrl: true, alt: true, ..plain };
+        let win_ctrl_a = Mods { ctrl: true, win: true, ..plain };
+
+        for scheme in [0u8, 1] {
+            let cfg = Some(ClientConfig { key_scheme: scheme, ..ClientConfig::default() });
+            // Idle: Ctrl+A and Caps+Ctrl+A pass through immediately without connecting.
+            for m in [ctrl_a, caps_ctrl_a] {
+                assert!(
+                    decide_test_key_down(0x41, m, false, false, false, false, false, false, cfg, Some(scheme))
+                        == TestKeyDecision::PassUpdateKind,
+                    "idle scheme={scheme} caps={}",
+                    m.caps
+                );
+            }
+            // Active (has_comp / window / has_pending_key): Eat regardless of Caps Lock or ascii_mode.
+            for (has_comp, window, has_pending) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, true, false),
+                (false, true, true),
+            ] {
+                for ascii_mode in [false, true] {
+                    for m in [ctrl_a, caps_ctrl_a] {
+                        assert!(
+                            decide_test_key_down(0x41, m, has_comp, window, false, has_pending, ascii_mode, false, cfg, Some(scheme))
+                                == TestKeyDecision::Eat,
+                            "scheme={scheme} comp={has_comp} win={window} pending={has_pending} ascii={ascii_mode} caps={}",
+                            m.caps
+                        );
+                    }
+                }
+            }
+            // Non-Ctrl+A variants (Alt/Win/Shift) are unaffected by the Ctrl+A rule.
+            assert!(
+                decide_test_key_down(0x41, alt_ctrl_a, true, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::PassKeepKind
+            );
+            assert!(
+                decide_test_key_down(0x41, win_ctrl_a, true, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::PassKeepKind
+            );
+            assert!(
+                decide_test_key_down(0x41, ctrl_shift_a, true, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::Eat
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_a_s1_s2_ends_comp_clears_state_releases_and_passes_through() {
+        let mut session = MockCtrlASessionPort::new(Some(0x1111), None, 0x9999);
+        let res = process_ctrl_a_session(&mut session, false);
+        assert_eq!(
+            res,
+            CtrlASessionOutcome { released_ctx: 0x1111, ended_open: true, transferred_pending: false }
+        );
+        assert_eq!(session.events, vec!["take_and_clear", "end_stale_open", "release_host"]);
+        assert_eq!(session.released_ctxs, vec![0x1111]);
+        assert!(session.comp_ctx.is_none());
+        assert!(session.null_focus_cleared);
+        assert!(session.last_preedit_cleared);
+        assert!(session.anchor_cleared);
+        assert!(session.layout_retry_cleared);
+        assert!(session.char_kind_reset);
+        assert!(session.pending_meta_cleared);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        let eaten = finish_ctrl_a(&mut outer, false, false, None);
+        assert!(!eaten, "Primary S1/S2 must pass Ctrl+A through after ending composition");
+        assert_eq!(
+            outer.events,
+            vec!["cand_closed", "poll_ended", "sync_layout_sink_for_comp", "sync_openclose_if_idle_ascii"]
+        );
+    }
+
+    #[test]
+    fn ctrl_a_s3_sel_open_eats_without_depending_on_page_keys_open() {
+        // Horizontal candidate window or entered prediction row: `sel_open == true` while `page_keys_open == false`.
+        let page_keys_open = false;
+        let sel_open = true;
+        let cfg = Some(ClientConfig { key_scheme: 1, ..ClientConfig::default() });
+        assert!(
+            decide_test_key_down(0x41, Mods { ctrl: true, ..Mods::default() }, true, sel_open, page_keys_open, false, false, false, cfg, Some(1))
+                == TestKeyDecision::Eat
+        );
+
+        let mut session = MockCtrlASessionPort::new(Some(0x2222), None, 0x9999);
+        let res = process_ctrl_a_session(&mut session, false);
+        assert_eq!(res.released_ctx, 0x2222);
+        assert!(res.ended_open);
+        assert!(!res.transferred_pending);
+        assert_eq!(session.events, vec!["take_and_clear", "end_stale_open", "release_host"]);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        let eaten = finish_ctrl_a(&mut outer, false, sel_open, None);
+        assert!(eaten, "S3 must eat Ctrl+A whenever sel_open is true, even if page_keys_open is false");
+        assert_eq!(outer.cand_closed, 1);
+        assert_eq!(outer.poll_ended, 1);
+        assert_eq!(outer.synced_layout, 1);
+        assert_eq!(outer.synced_openclose, 1);
+    }
+
+    #[test]
+    fn ctrl_a_pending_key_idle_first_key_transfers_to_late_and_releases_pending_ctx() {
+        let mut session = MockCtrlASessionPort::new(None, Some(0x3333), 0x9999);
+        let res = process_ctrl_a_session(&mut session, true);
+        assert_eq!(
+            res,
+            CtrlASessionOutcome { released_ctx: 0x3333, ended_open: false, transferred_pending: true }
+        );
+        assert_eq!(session.events, vec!["take_and_clear", "transfer_pending_to_late", "release_host"]);
+        assert_eq!(session.released_ctxs, vec![0x3333]);
+        assert!(session.pending_ctx.is_none());
+        assert!(session.pending_meta_cleared);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer, true, false, None));
+
+        // When no open comp and no pending_ctx exist (e.g. sel_open only), release falls back to `me`.
+        let mut fallback = MockCtrlASessionPort::new(None, None, 0x4444);
+        let res_fb = process_ctrl_a_session(&mut fallback, true);
+        assert_eq!(res_fb.released_ctx, 0x4444);
+        assert!(res_fb.transferred_pending);
+
+        // Pending + sel_open stays eaten (S3).
+        let mut outer_s3 = MockCtrlAOuterPort::default();
+        assert!(finish_ctrl_a(&mut outer_s3, true, true, None));
+    }
+
+    #[test]
+    fn ctrl_a_sync_write_refused_falls_back_and_passes_through() {
+        let mut outer_no_pending = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer_no_pending, false, true, Some(0x8000_4005)));
+        assert_eq!(
+            outer_no_pending.events,
+            vec!["end_own_composition", "reset_last_char_kind", "sync_openclose_if_idle_ascii", "record_session_refused"]
+        );
+        assert_eq!(outer_no_pending.escaped, 0);
+        assert_eq!(outer_no_pending.refused_hrs, vec![0x8000_4005]);
+
+        let mut outer_pending = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer_pending, true, false, Some(0x8000_4005)));
+        assert_eq!(
+            outer_pending.events,
+            vec![
+                "escape_pending_key",
+                "clear_pending_key_meta",
+                "end_own_composition",
+                "reset_last_char_kind",
+                "sync_openclose_if_idle_ascii",
+                "record_session_refused"
+            ]
+        );
+        assert_eq!(outer_pending.escaped, 1);
+        assert_eq!(outer_pending.cleared_meta, 1);
+        assert_eq!(outer_pending.refused_hrs, vec![0x8000_4005]);
     }
 
     #[test]
