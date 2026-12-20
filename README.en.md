@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
   <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/Signed%20%26%20Notarized-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2E7D32?style=flat-square" alt="Signed and Notarized on macOS, Windows, and Linux"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/Try%20Online-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="Try Online at bopomola.dev/try"></a>
 </p>
 
@@ -40,6 +41,8 @@
 On every keystroke, BopoMola decodes the entire sentence locally using text already committed before the cursor. When you pause or commit, a compact on-device language model reranks the top candidates in the background. Other than checking for updates, BopoMola does not connect to the internet.
 
 Try it in your browser at [bopomola.dev/try](https://bopomola.dev/try), or visit [bopomola.dev](https://bopomola.dev) for guides and documentation.
+
+> **Signed & notarized on all three platforms:** The **macOS** app and installer are signed with Apple Developer ID, Apple-notarized, and stapled, with EdDSA-verified Sparkle updates; **Windows** (from v1.3.0) installers, MSI packages, and binaries carry Authenticode signatures (verified publisher `Open Source Developer Tsung-Han Tsai`) with an EdDSA-signed update manifest; **Linux** official APT/DNF repositories and release checksums are signed by a subkey certified by an offline Ed25519 GPG primary key. See [Installation](#installation) below for verification details.
 
 ---
 
@@ -132,6 +135,7 @@ v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer 
 | **Simplified Chinese Output** | Optional toggle (`簡體中文輸出`, off by default): macOS via the input menu, Settings, or `⌃⌘G`; Windows and Linux via `Ctrl+Alt+G` or Settings (the Windows taskbar icon shows `簡` while it is on). Composition and candidates remain Traditional; committed text is converted to Simplified using OpenCC `t2s` phrase and character tables |
 | **Prediction Row** | Live suggestions for what you are likely to type next; after picking a word from the row it predicts the next one, so `Tab` can keep picking (Standard and ETen layouts) |
 | **Commit & Memory Settings** | On all three platforms: "Shift + Enter only confirms composition" (off by default: commit without an extra newline) and the Space key behaviour (pick candidates / commit with a trailing space at the end of a sentence / insert a space). macOS and Windows also have "Speed first" (off by default: lexicon and model files are read only when used, so less memory stays resident; when on they stay in memory; both modes pick the same candidates) |
+| **Signing, Notarization & Privacy** | Decoding, prediction, and selection memory stay on-device (disabled in password fields); macOS app and installer are Developer ID-signed and Apple-notarized, Windows installers and binaries carry Authenticode signatures, and Linux repositories and release checksums are signed with an Ed25519 GPG signing subkey (certified by an offline primary key); all three platforms share one core engine |
 
 ---
 
@@ -140,6 +144,8 @@ v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer 
 ### macOS
 
 Requires **macOS 14 (Sonoma) or later** on **Apple Silicon**. Choose one installation method below and do not mix them. Full installation, switching, and uninstall steps are at [bopomola.dev/install](https://bopomola.dev/install).
+
+> **Signed & notarized:** Both `善解輸入法.app` and `安裝善解輸入法.app` are signed with Apple Developer ID Application (Hardened Runtime), Apple-notarized, and stapled, passing macOS Gatekeeper; built-in Sparkle updates verify the EdDSA signature before installing.
 
 **Installer (recommended)**: Download `bopomola-<version>-macos-installer.zip` (`bopomola-installer-<version>.zip` for v1.0.0, `shanjie-installer-<version>.zip` for v0.9.1 and earlier) from [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest), unzip it, and open **安裝善解輸入法** (BopoMola Installer). The welcome screen offers two installation scopes:
 
