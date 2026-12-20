@@ -734,6 +734,20 @@ pub(crate) enum TestKeyDecision {
     PassUpdateKind,
 }
 
+/// Pure guard for `!open` (`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE == 0`) in both `OnTestKeyDown` and `OnKeyDown`:
+/// when `OPENCLOSE` closed while a composition, candidate window, or `PendingKey` remained active
+/// (`OpenCloseAction::SyncIconOnly`), `Ctrl+A` MUST still reach the active `Ctrl+A` teardown path
+/// instead of exiting early with `EV_KD_CLOSED` / `EV_TEST_CLOSED`.
+pub(crate) fn closed_openclose_allows_active_ctrl_a(
+    has_comp: bool,
+    sel_open: bool,
+    has_pending_key: bool,
+    vk: u32,
+    mods: Mods,
+) -> bool {
+    (has_comp || sel_open || has_pending_key) && keys::is_ctrl_a(vk, mods)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_test_key_down(
     vk: u32,
@@ -4018,7 +4032,7 @@ impl TextService_Impl {
             return Ok(false);
         }
         if !open {
-            if (self.comp.borrow().is_some() || self.sel_open.get() || has_pending) && keys::is_ctrl_a(vk, mods) {
+            if closed_openclose_allows_active_ctrl_a(self.comp.borrow().is_some(), self.sel_open.get(), has_pending, vk, mods) {
                 if self.sel_open.get() {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
@@ -4235,14 +4249,19 @@ impl TextService_Impl {
         self.poller.borrow_mut().key();
         self.invalidate_presentation();
         if !open {
-            if !closed_openclose_allows_cjk_spacing(
-                self.comp.borrow().is_some(),
-                self.sel_open.get(),
-                client::has_pending_key(),
-                self.cjk_spacing_active(),
-                self.last_char_kind.get() == LastCharKind::Han,
-                cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
-            ) {
+            let has_comp = self.comp.borrow().is_some();
+            let sel_open = self.sel_open.get();
+            let has_pending = client::has_pending_key();
+            if !closed_openclose_allows_active_ctrl_a(has_comp, sel_open, has_pending, vk, mods)
+                && !closed_openclose_allows_cjk_spacing(
+                    has_comp,
+                    sel_open,
+                    has_pending,
+                    self.cjk_spacing_active(),
+                    self.last_char_kind.get() == LastCharKind::Han,
+                    cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+                )
+            {
                 if !preserves_last_char_kind(vk, mods) {
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 }
@@ -6726,6 +6745,15 @@ mod tests {
                     == TestKeyDecision::Eat
             );
         }
+
+        // `!open` symmetry gate: allows active composing/S3/pending Ctrl+A (including Caps+Ctrl+A) through to teardown;
+        // refuses idle Ctrl+A or non-Ctrl+A keys.
+        assert!(!closed_openclose_allows_active_ctrl_a(false, false, false, 0x41, ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(true, false, false, 0x41, ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(false, true, false, 0x41, caps_ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(false, false, true, 0x41, ctrl_a));
+        assert!(!closed_openclose_allows_active_ctrl_a(true, true, true, 0x41, ctrl_shift_a));
+        assert!(!closed_openclose_allows_active_ctrl_a(true, true, true, 0x42, ctrl_a));
     }
 
     #[test]
