@@ -2878,7 +2878,8 @@ fn s1_shift_space_respects_latched_window_scheme_and_ascii_composing_shift_lette
     assert!(w1.handled && w1.first > 0, "latched scheme-0 window must page on Shift+Space after set_key_scheme(1)");
     assert!(!e0.full_width(), "Shift+Space on latched scheme-0 window must not toggle full_width");
 
-    // 2. Non-empty ASCII composition + full_width under scheme 1: `Shift+letter` inserts full-width `Ａ` (`full_ascii_s1`).
+    // 2. Non-empty ASCII composition + full_width under scheme 1: `Shift+letter` inserts full-width `Ａ` (`full_ascii_s1`),
+    //    and with an open ASCII English run (`a` then `set_full_width(true)` then `Shift+b`), settles `a` and inserts `Ｂ`.
     let mut e1 = Engine::with_lexicon(lex(30), Layout::Standard);
     e1.set_key_scheme(1).unwrap();
     let base = typ(&mut e1, "su3").preedit;
@@ -2887,4 +2888,14 @@ fn s1_shift_space_respects_latched_window_scheme_and_ascii_composing_shift_lette
     let out = k(&mut e1, Key::ch('a', MOD_SHIFT));
     assert!(out.handled && out.commit.is_empty());
     assert_eq!(out.preedit, format!("{base}Ａ"), "non-empty ASCII composing + full_width Shift+a must insert full-width Ａ");
+
+    let mut e2 = Engine::with_lexicon(lex(30), Layout::Standard);
+    e2.set_key_scheme(1).unwrap();
+    let base2 = typ(&mut e2, "su3").preedit;
+    e2.set_ascii(true).unwrap();
+    let _ = k(&mut e2, Key::ch('a', 0));
+    e2.set_full_width(true).unwrap();
+    let out2 = k(&mut e2, Key::ch('b', MOD_SHIFT));
+    assert!(out2.handled && out2.commit.is_empty());
+    assert_eq!(out2.preedit, format!("{base2}aＢ"), "open ASCII run + full_width Shift+b must settle run and insert Ｂ");
 }

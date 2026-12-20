@@ -6166,6 +6166,13 @@ impl Engine {
             && k.ch.is_ascii_alphabetic()
         {
             let c = if m == MOD_SHIFT { k.ch.to_ascii_uppercase() } else { k.ch.to_ascii_lowercase() };
+            if self.fw() && self.key_scheme == 1 && self.ascii && m == MOD_SHIFT {
+                let sent = self.end_run()?;
+                let p = self.full_ascii_for_scheme(c);
+                let mut o = self.insert_punct(p)?;
+                o.commit.insert_str(0, &sent);
+                return Ok(o);
+            }
             let commit = self.run_push(c)?;
             self.pred_dirty = true; // docs/spec/prediction.md §3.5: the run's row follows its letters
             return Ok(self.view(true, commit));
@@ -11720,11 +11727,12 @@ impl Engine {
         if self.key_scheme == 1 { full_ascii_s1(c) } else { full_ascii(c) }
     }
 
-    /// The full-width state in force: set, under key scheme 1 or 2, on Zhuyin layouts (`Standard` / `Eten`).
+    /// The full-width state in force: under key scheme 2 (preserved across layouts, including Flypy/Pinyin keypad),
+    /// or under key scheme 1 on Zhuyin layouts (`Standard` / `Eten`).
     fn fw(&self) -> bool {
         self.full_width
-            && matches!(self.key_scheme, 1 | 2)
-            && matches!(self.layout, Layout::Standard | Layout::Eten)
+            && (self.key_scheme == 2
+                || (self.key_scheme == 1 && matches!(self.layout, Layout::Standard | Layout::Eten)))
     }
 
     /// The keys that open the symbol menu under key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the plain backtick, `Ctrl+0` and `Ctrl+1`, outside the ASCII state.

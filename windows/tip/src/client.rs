@@ -1470,6 +1470,17 @@ pub fn queue_full_width_clear(ctx: u64) {
     });
 }
 
+/// Cancels any stale queued `SetFullWidth { ctx, on: false }` clear without pipe I/O
+/// when `ctx` re-adopts `full_width = true` from a normal key reply.
+#[cfg(windows)]
+pub fn unqueue_full_width_clear(ctx: u64) {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        link.core.unqueue_fw_clear(ctx);
+    });
+}
+
 /// True iff queued host full-width clears exist and are ready to flush outside `DoEditSession`
 /// (no active `PendingKey` and no owed `Late` answers).
 #[cfg(windows)]

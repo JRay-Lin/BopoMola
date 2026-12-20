@@ -40,6 +40,7 @@ use crate::timing;
 use crate::token;
 use shanjie_win_proto::ClientConfig;
 use shanjie_win_proto::Out;
+#[cfg(any(windows, test))]
 use std::cell::Cell;
 #[cfg(windows)]
 use std::cell::RefCell;
@@ -1250,9 +1251,10 @@ pub struct TextService {
     /// when `cached_simplified()` or `cached_full_width()` mismatches live state, flushed strictly outside
     /// `DoEditSession` in `poll_tick` and `flush_presentation` (zero COM re-entrancy).
     langbar_sync_pending: Cell<bool>,
-    /// Deferred `"全"` / `"半"` mode-hint popup captured inside `RealPendingKeyPort::doc_apply`
-    /// when a pending `Shift+Space` completes, shown strictly outside `DoEditSession`.
-    pending_fw_hint: RefCell<Option<(modehint::HintTarget, bool)>>,
+    /// Deferred `"全"` / `"半"` mode-hint popup `(target, on, ctx_id, conn_gen, config_gen)` captured inside
+    /// `RealPendingKeyPort::doc_apply` when a pending `Shift+Space` completes; re-validated against
+    /// the focused context, live `conn_gen`, and `client::config()` strictly outside `DoEditSession`.
+    pending_fw_hint: RefCell<Option<(modehint::HintTarget, bool, u64, u64, u64)>>,
     /// `(vk, mods_bits)` claimed by `test_key_down_idle_english_fw` for a printable full-width char,
     /// so if a field turns into `ES_PASSWORD` before `OnKeyDown`, IMM32/CUAS still gets a safe half-width fallback.
     idle_fw_claimed: Cell<Option<(u32, u32)>>,
@@ -1756,7 +1758,8 @@ impl TextService {
             );
             (cleared_entries, changed, removed)
         };
-        if eff && !removed.is_empty() {
+        if eff {
+            client::unqueue_full_width_clear(id);
             for e in &removed {
                 client::queue_full_width_clear(e.ctx_id);
             }
@@ -2075,7 +2078,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
                     let hint_comp = self.svc.comp.borrow().clone();
                     if let Some(target) = modehint::capture_from_context(self.ec, self.ctx, hint_comp.as_ref().map(|c| &c.composition)) {
                         if let Ok(mut slot) = self.svc.pending_fw_hint.try_borrow_mut() {
-                            *slot = Some((target, fw));
+                            *slot = Some((target, fw, ctx_id(self.ctx), client::conn_gen(), out.config_gen));
                         }
                     }
                 }
@@ -3688,13 +3691,32 @@ impl TextService_Impl {
         }
     }
 
+    /// Shows any deferred full-width mode-hint popup ONLY if the focused context, connection, and
+    /// config generation that produced it are still live and valid (strictly outside `DoEditSession`).
+    fn flush_pending_fw_hint(&self) {
+        if let Some((target, on, saved_ctx_id, saved_conn_gen, saved_cfg_gen)) =
+            self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take())
+        {
+            let ctx_matches = self.focused_dim().is_some_and(|dim| {
+                // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+                unsafe { dim.GetTop() }
+                    .ok()
+                    .is_some_and(|ctx| ctx_id(&ctx) == saved_ctx_id && self.is_full_width_ctx(&ctx) == on)
+            });
+            if ctx_matches
+                && client::conn_gen() == saved_conn_gen
+                && full_width_out_adopted(client::config(), saved_cfg_gen, on) == Some(on)
+            {
+                modehint::show_full_width(target, on);
+            }
+        }
+    }
+
     /// Zero-syscall mismatch check against `client::last_config().simplified_output` AND the focused
     /// context's `full_width` state; also flushes any pending full-width mode-hint or queued host clears.
     /// MUST be called strictly outside `DoEditSession` with zero `RefCell` borrows held.
     fn sync_langbar_if_simplified_mismatched(&self) {
-        if let Some((target, on)) = self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take()) {
-            modehint::show_full_width(target, on);
-        }
+        self.flush_pending_fw_hint();
         client::flush_pending_full_width_clears();
         let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
         let latest_fw = self.current_full_width_for_menu();
@@ -3734,9 +3756,7 @@ impl TextService_Impl {
     /// Flushes `langbar_sync_pending`, `pending_fw_hint`, and queued host full-width clears strictly
     /// outside `DoEditSession` with zero `RefCell` borrows held.
     fn flush_pending_langbar_sync(&self) {
-        if let Some((target, on)) = self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take()) {
-            modehint::show_full_width(target, on);
-        }
+        self.flush_pending_fw_hint();
         client::flush_pending_full_width_clears();
         let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
         let latest_fw = self.current_full_width_for_menu();
