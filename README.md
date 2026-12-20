@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
   <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0"></a>
+  <a href="#安裝"><img src="https://img.shields.io/badge/%E5%85%AC%E8%AD%89%E8%88%87%E7%B0%BD%E7%AB%A0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2E7D32?style=flat-square" alt="公證與簽章：macOS Apple 公證 · Windows Authenticode · Linux GPG"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/線上試打-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="線上試打 bopomola.dev/try"></a>
 </p>
 
@@ -36,6 +37,8 @@
 </p>
 
 **善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）、Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式）與 Linux（Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45，x86_64 與 ARM64，支援 IBus 與 fcitx5），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。v1.3.0 在 macOS 打字中，輸入法程序的整個 RSS 尖峰約 `120 MiB`，停手 100 秒後約 `82`–`88 MiB`（預設記憶體優先，在 Apple 晶片的 macOS 虛擬機量真 App）；Windows 的背景程式打完字當下工作集約 `26 MiB`（私有提交約 `80 MiB`），停手後私有提交約 `29 MiB`，Linux 的引擎程序打字中 RSS 中位數約 `48 MiB`、停手後約 `36 MiB`（都在 x64 虛擬機量）；只算引擎、不含介面的話，在 Apple M1 實機打字後 RSS 約 `61 MiB`（v1.2.2 約 `286 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；延遲改用更貼近實際打字的量法，各版本重新量測中；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+
+> **三平台皆具官方簽章與公證**：**macOS** 應用程式與安裝程式皆經 Apple Developer ID 數位簽章、通過 Apple 公證並附帶公證票據（Notarized & stapled），內建更新驗證 EdDSA 簽章；**Windows**（v1.3.0 起）所有安裝程式、MSI 與程式檔皆具 Authenticode 數位簽章（發行者 `Open Source Developer Tsung-Han Tsai`），更新檢查清單亦附 EdDSA 簽章；**Linux** 官方 APT／DNF 套件庫與手動下載校驗檔以離線 Ed25519 GPG 主金鑰認證的簽章子金鑰簽章。詳細驗證方式見下方[安裝](#安裝)。
 
 ---
 
@@ -107,7 +110,7 @@ v1.3.0 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體�
 | 送出與記憶體設定 | 三個平台都可設「Shift + Enter 只確認組字」（預設關，只送出不多一個換行）與「空白鍵」行為（選字／句尾送出並加空格／插入空格）；macOS 與 Windows 另有「速度優先」（預設關：詞庫和模型檔用到才讀取、平常佔的記憶體較少；開啟時常駐記憶體，兩種模式選字結果相同） |
 | 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；標準與倚天排列的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
 | macOS 組字編輯 | 標準注音、倚天、雙拼與漢語拼音組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
-| 本機隱私與跨平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS、Windows 與 Linux 共用同一核心引擎 |
+| 本機隱私、簽章與跨平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 經 Apple Developer ID 簽章與公證，Windows 具 Authenticode 數位簽章，Linux 套件庫採離線 Ed25519 GPG 簽章；三平台共用同一核心引擎 |
 
 ---
 
@@ -116,6 +119,8 @@ v1.3.0 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體�
 ### macOS
 
 Mac 版需要 macOS 14（Sonoma）以上、Apple 晶片，下面三種方式擇一，不要混用；完整步驟、更新、換安裝方式與解除安裝見 https://bopomola.dev/install 。
+
+> **簽章與公證：** `善解輸入法.app` 與 `安裝善解輸入法.app` 皆經 Apple Developer ID Application 數位簽章、啟用 Hardened Runtime，並通過 Apple 公證且附帶公證票據（Notarized & stapled），通過 macOS Gatekeeper 驗證；內建 Sparkle 更新於安裝前驗證 EdDSA 簽章。
 
 **安裝程式**（推薦）：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-macos-installer.zip`（v1.0.0 為 `bopomola-installer-<版本>.zip`，v0.9.1 及以前為 `shanjie-installer-<版本>.zip`），解壓後點兩下「安裝善解輸入法」。歡迎頁可選「這台 Mac」（每個帳號都能用，有程式開著安全輸入時照常能用，安裝與更新各要一次管理員密碼）或「只有我的帳號」（不需要密碼）。
 
@@ -136,7 +141,7 @@ brew install --cask nanako0129/tap/bopomola
 
 支援 Windows 10 22H2 與 Windows 11（64 位元，x64 與 ARM64；x64 與 ARM64 安裝檔都一併支援 64 位元 Windows 上執行的 32 位元應用程式，不支援 32 位元 Windows 作業系統）。
 
-> **注意：** v1.3.0 起安裝檔、MSI 與程式檔都有 Authenticode 數位簽章，UAC 視窗顯示「已驗證的發行者: Open Source Developer Tsung-Han Tsai」；安裝要系統管理員授權，關掉 UAC 的電腦不能用。
+> **數位簽章：** v1.3.0 起安裝檔、MSI 與程式檔都有 Authenticode 數位簽章，UAC 視窗顯示「已驗證的發行者: Open Source Developer Tsung-Han Tsai」；安裝要系統管理員授權，關掉 UAC 的電腦不能用。
 
 **x64**：從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載 `bopomola-<版本>-x64-setup.exe`（單機安裝與升級建議用 `setup.exe`；大量部署用同頁的 `bopomola-<版本>-x64.msi`，以系統管理員執行 `msiexec /i … /qn`；若直接雙擊 `.msi` 覆蓋升級遇「檔案使用中」視窗，兩次都按「忽略」即可完成）。
 
