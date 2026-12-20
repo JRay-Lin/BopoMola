@@ -745,6 +745,18 @@ def rime(syl):
     return syl.rstrip(TONE_MARKS)
 
 
+def is_valid_single_refill_syllable(syl: str, base_syls: set[str], base_rimes: set[str]) -> bool:
+    """單字手動補讀音（single_refill）的音節檢查：基底已有，或尾端至多 1 個 TONE_MARKS 聲調符號且去調後的非空韻基在基底韻基集合內。"""
+    if not syl:
+        return False
+    r = rime(syl)
+    if not r:
+        return False
+    if syl in base_syls:
+        return True
+    return len(syl) - len(r) <= 1 and r in base_rimes
+
+
 def base_tones(path=BASE):
     """字 → [(讀音, 分數)]：基底裡這個字當單字詞的非輕聲讀音，照這個字自己的列在 mcbpmf-data.txt 裡的順序。輕聲換本調用（tone_row）。"""
     out = collections.defaultdict(list)
@@ -1050,6 +1062,7 @@ def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None
     fixed（基底與 sandhi-add.tsv）：這種列是補讀音（§2.9），2 字以上分數取上面的分數與那個最高分的較大者（同一個詞換一個讀音，常用的程度不變）；
     基底已有的單字（tag="manual" 且 len(w) == 1 且 w in refill）也允許補讀音，分數直接取 refill[w]（不加 MANUAL_BONUS），不收基底沒有的單字。"""
     refill = refill or {}
+    base_rimes = {r for s in syllables if (r := rime(s))}
     rows, seen = [], set()
     with open(path, encoding="utf-8-sig") as f:
         lines = f.read().splitlines()
@@ -1069,7 +1082,9 @@ def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None
             w, reading = fields[:2]
             syls = reading.split(" ")
             single_refill = len(w) == 1 and tag == "manual" and w in refill
-            ok = bool(MANUAL_WORD.match(w)) and (len(w) in scores or single_refill) and len(syls) == len(w) and all(s in syllables for s in syls) and (w not in taken or w in refill)
+            syl_ok = (all(is_valid_single_refill_syllable(s, syllables, base_rimes) for s in syls)
+                      if single_refill else all(s in syllables for s in syls))
+            ok = bool(MANUAL_WORD.match(w)) and (len(w) in scores or single_refill) and len(syls) == len(w) and syl_ok and (w not in taken or w in refill)
         if not ok:
             raise SystemExit(f"{path}:{n}: bad manual row")
         if len(w) == 1:

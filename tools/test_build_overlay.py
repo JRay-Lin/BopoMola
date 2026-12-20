@@ -79,6 +79,47 @@ class ManualRefill(unittest.TestCase):
         with self.assertRaises(SystemExit):     # slang never takes a 1-char refill
             manual("甲\tㄧˇ\tx\n", taken={"甲"}, tag="slang", refill={"甲": -7.90389321}, fixed=fixed)
 
+    def test_is_valid_single_refill_syllable_and_scope(self):
+        # Valid same-rime new syllables pass for single-char manual refills only.
+        base_syls = {"ㄛ", "ㄟ", "ㄣ", "ㄏㄟ", "ˊ", "ˋ", "ˇ", "˙"}
+        base_rimes = {r for s in base_syls if (r := B.rime(s))}
+        for ok_syl in ("ㄛ", "ㄛˋ", "ㄛ˙", "ㄣˊ", "ㄟˊ", "ㄟˇ", "ㄟ˙", "ㄏㄟˋ"):
+            self.assertTrue(B.is_valid_single_refill_syllable(ok_syl, base_syls, base_rimes), ok_syl)
+        for bad_syl in ("", "ㄛˊˋ", "ㄟˇˋ", "˙ㄛ", "ㄏˊㄟ", "ˊ", "ˋ", "ˇ", "˙", "ㄛx", "ㄝˋ", "ㄇㄚ"):
+            self.assertFalse(B.is_valid_single_refill_syllable(bad_syl, base_syls, base_rimes), bad_syl)
+
+        # Through manual_rows(): single_refill accepts valid same-rime new syllables and rejects malformed or foreign-rime ones.
+        with mock.patch.object(sys.modules[__name__], "SYLLABLES", base_syls):
+            fixed = {("ㄛ", "喔"): -4.39549818, ("ㄛ-ㄛ", "喔喔"): -7.0}
+            self.assertEqual(manual("喔\tㄛˋ\tx\n", taken={"喔"}, refill={"喔": -4.39549818}, fixed=fixed),
+                             ["ㄛˋ\t喔\t-4.39549818\tmanual\n"])
+            for bad_syl in ("ㄛˊˋ", "ㄟˇˋ", "˙ㄛ", "ㄏˊㄟ", "ˊ", "ㄛx", "ㄝˋ"):
+                with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row", msg=bad_syl):
+                    manual(f"喔\t{bad_syl}\tx\n", taken={"喔"}, refill={"喔": -4.39549818}, fixed=fixed)
+            # Multi-char base word refill (len >= 2 and in refill) stays strict: a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("喔喔\tㄛ ㄛˋ\tx\n", taken={"喔喔"}, refill={"喔喔": -7.0}, fixed=fixed)
+            # Regular multi-char manual word with a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("甲乙\tㄛ ㄛˋ\tx\n", taken=set(), refill={}, fixed=fixed)
+            # slang with a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("喔\tㄛˋ\tx\n", taken={"喔"}, tag="slang", refill={"喔": -4.39549818}, fixed=fixed)
+            # lexgap with a new same-rime syllable is refused.
+            with tempfile.TemporaryDirectory() as d:
+                lg = os.path.join(d, "lg.tsv")
+                with open(lg, "w", encoding="utf-8") as f:
+                    f.write("ㄛ-ㄛˋ\t喔喔\t-7.0\tlexgap\n")
+                with self.assertRaisesRegex(SystemExit, r"lg\.tsv:1: bad lexgap row"):
+                    B.lexgap_rows(lg, set(), SCORES, base_syls, {}, lambda x: x, [])
+            # refill_rows() with a new same-rime syllable is refused.
+            with tempfile.TemporaryDirectory() as d:
+                rf = os.path.join(d, "r.tsv")
+                with open(rf, "w", encoding="utf-8") as f:
+                    f.write("char\t喔\tㄛˋ\tprimary\tyes\tnote\t\n")
+                with self.assertRaisesRegex(SystemExit, r"new syllables are not refilled here"):
+                    B.refill_rows(rf, fixed, [], base_syls, set(), set())
+
     def test_slang_never_takes_a_base_word(self):
         with tempfile.TemporaryDirectory() as d:
             m, sl = os.path.join(d, "m.tsv"), os.path.join(d, "s.tsv")
