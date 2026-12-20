@@ -725,9 +725,11 @@ pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_ar
 pub(crate) enum TestKeyDecision {
     Eat,
     /// Active composition / pending key with no candidate window on `Ctrl+A`: settle composition
-    /// synchronously in `OnTestKeyDown` and return `pfEaten = FALSE` so both native TSF and
-    /// IMM32/CUAS hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) receive the real `Ctrl+A`
-    /// without `VK_PROCESSKEY` conversion. Falls back to `Eat` -> `OnKeyDown` if `SYNC_WRITE` is refused.
+    /// synchronously in `OnTestKeyDown` and return `pfEaten = FALSE` so native TSF hosts (Win11
+    /// Notepad, Edge, Chrome, VS Code / Electron) receive the untouched `Ctrl+A` and select all.
+    /// Falls back to `Eat` -> `OnKeyDown` if `SYNC_WRITE` is refused. Known limitation: IMM32/CUAS
+    /// hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) commit the composition cleanly but still
+    /// absorb that `Ctrl+A` via `VK_PROCESSKEY` when CUAS ends composition during key processing.
     SettleCtrlAPass,
     NeedReadyCheck,
     PassKeepKind,
@@ -4123,11 +4125,12 @@ impl TextService_Impl {
     }
 
     /// Settles an active composition (no candidate window open) on `Ctrl+A` directly inside
-    /// `OnTestKeyDown` via `SYNC_WRITE` and returns `Ok(false)` (`pfEaten = FALSE`), so both
-    /// native TSF hosts (Notepad, Edge, Chrome, VS Code) and IMM32/CUAS hosts (`Win+R` `Edit`,
-    /// `Notepad++` `Scintilla`) receive the untouched `Ctrl+A` without `VK_PROCESSKEY` conversion.
-    /// If the host refuses `SYNC_WRITE` inside `OnTestKeyDown`, leaves state untouched and returns
-    /// `Ok(true)` so `OnKeyDown` runs teardown/fallback.
+    /// `OnTestKeyDown` via `SYNC_WRITE` and returns `Ok(false)` (`pfEaten = FALSE`), so native TSF
+    /// hosts (Win11 Notepad, Edge, Chrome, VS Code / Electron) receive the untouched `Ctrl+A` and
+    /// select all. If the host refuses `SYNC_WRITE` inside `OnTestKeyDown`, leaves state untouched
+    /// and returns `Ok(true)` so `OnKeyDown` runs teardown/fallback. Known limitation (188 VM):
+    /// IMM32/CUAS hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) settle/commit the composition
+    /// cleanly but CUAS still absorbs that `Ctrl+A` via `VK_PROCESSKEY`.
     fn settle_ctrl_a_in_test_key_down(&self, ctx: &ITfContext, has_pending: bool) -> Result<bool> {
         let me = ctx_id(ctx);
         let tid = self.tid.get();
