@@ -1086,7 +1086,8 @@ fn missing_syllable_on_space_is_one_token() {
 
 #[test]
 fn missing_syllable_on_tone_opens_a_run() {
-    for (keys, word) in [("s 7", "s7"), ("a 4", "a4"), ("i 7", "i7")] {
+    // `e 7` (`ㄍ˙`) replaces `i 7` (`ㄛ˙`), which is now a shipped reading for oral interjections (`喔`/`哦`).
+    for (keys, word) in [("s 7", "s7"), ("a 4", "a4"), ("e 7", "e7")] {
         let mut e = eng();
         let o = run(&mut e, keys);
         assert!(o.preedit == word && fields(&o) == (0, 2) && e.english_reverted() == Some(Revert::Missing), "{keys}: {}", o.preedit);
