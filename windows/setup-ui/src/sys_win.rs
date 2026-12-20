@@ -45,8 +45,22 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, FindWindowW, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE,
+    SW_SHOWNORMAL,
 };
+
+/// Grants foreground activation permission to elevated child processes (such as `consent.exe`
+/// spawned by Windows Installer for UAC elevation). Uses `user32.dll` (S1 static import allowlist).
+pub fn allow_set_foreground_any() -> bool {
+    // SAFETY: standard user32.dll call with constant ASFW_ANY; returns non-zero on success.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) != 0 }
+}
+
+/// Brings a live window owned by this thread to the foreground.
+pub fn set_foreground_window(hwnd: HWND) -> bool {
+    // SAFETY: best-effort foreground request on a live window handle.
+    unsafe { SetForegroundWindow(hwnd) != 0 }
+}
 
 pub const MEDIUM_RID: u32 = 0x2000;
 const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
