@@ -394,6 +394,9 @@ if ($Stage -eq 'binaries') {
     Invoke-Checked 'cargo' @('build', '--release', '--locked', '--manifest-path', (Join-Path $Repo 'Cargo.toml'), '-p', 'cli', '--bin', 'shanjie-eval')
     Invoke-Checked (Get-EvalCli $Repo) @('lexbin', 'build', '--lexicon', (Join-Path $Repo 'data\lexicon'), '--out', (Join-Path $binDir 'lexicon-core.sjlx'))
     '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir 'lexicon-core.sjlx')), 'lexicon-core.sjlx'
+    # The sorted binary image of data\lexicon\english.tsv (docs/spec/english-mixed.md §1.2); english.tsv stays installed for src_size checks.
+    Invoke-Checked (Get-EvalCli $Repo) @('engauto', 'build', '--lexicon', (Join-Path $Repo 'data\lexicon'), '--out', (Join-Path $binDir 'english-auto.sjea'))
+    '{0}  {1}' -f (Get-Sha256 (Join-Path $binDir 'english-auto.sjea')), 'english-auto.sjea'
     # The prediction index of that lexicon (docs/spec/prediction-index-binary.md §5), bound to the .sjlx just built and to data\lm\bigram.sjlm, so the model is checked
     # against its recorded hash first (a missing or wrong one stops the build: an index bound to another model is refused at load time on the user's machine, and a
     # package without the file silently builds the index at run time). `predidx build` reads a folder holding the lexicon texts and the .sjlx: data\lexicon copied
@@ -483,7 +486,7 @@ if ($Stage -eq 'setup') {
 # ---- msi ----
 if (-not $Bin) { throw '-Bin is required for the msi stage' }
 $binDir = (Resolve-Path $Bin).Path
-$requiredBin = @('shanjie_tip.dll', 'shanjie_tip32.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi', 'bigram.sjli')
+$requiredBin = @('shanjie_tip.dll', 'shanjie_tip32.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'installer-ca.dll', 'lexicon-core.sjlx', 'english-auto.sjea', 'predidx-core.sjpi', 'bigram.sjli')
 foreach ($f in $requiredBin) {
     if (-not (Test-Path -LiteralPath (Join-Path $binDir $f) -PathType Leaf)) { throw "missing $f in $binDir" }
 }

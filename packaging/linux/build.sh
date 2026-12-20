@@ -316,6 +316,7 @@ data_tree() {
   [ "$n" -gt 0 ] || fail "scripts/bundled-data.txt lists no file"
   # As scripts/build-app.sh builds them for the app (docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5).
   target/release/shanjie-eval lexbin build --lexicon "$s/data/lexicon" --out "$s/data/lexicon/lexicon-core.sjlx"
+  target/release/shanjie-eval engauto build --lexicon "$s/data/lexicon" --out "$s/data/lexicon/english-auto.sjea"
   target/release/shanjie-eval predidx build --lexicon "$s/data/lexicon" --lm data/lm/bigram.sjlm --out "$s/data/lexicon/predidx-core.sjpi"
   # data/models.tsv is the one list of models; each is checked against its data/<name>.sha256 (the hashes recorded in git).
   local mf
@@ -417,6 +418,7 @@ expected() {
         esac
       done < "$REPO/scripts/bundled-data.txt"
       echo "$d/lexicon/lexicon-core.sjlx"
+      echo "$d/lexicon/english-auto.sjea"
       echo "$d/lexicon/predidx-core.sjpi"
       echo "$d/lm/bigram.sjli"
       echo "$d/opencc/TSCharacters.txt"

@@ -648,7 +648,8 @@ fn drop_displaced_engines(a: Option<EngineBox>, b: Option<EngineBox>) {
 ///   parked rebuild engine, or any queued/running/unapplied `RR`/`PRED` job is present. A focused
 ///   owner alone does not block it: after a commit the owner stays set until focus leaves, and
 ///   `shanjie_engine_trim_memory` leaves composition, context and ownership untouched.
-/// - `force` (OS low-memory notification): acquires `SHARED.lock()` and trims non-destructively.
+/// - `force`: acquires `SHARED.lock()` and trims non-destructively. Only tests call it now: the OS low-memory notification waits
+///   for a quiet moment and goes through `!force` (LOWMEM-DEFER-1, `server.rs::low_mem_check`).
 /// Returns `true` when trim ran, `false` when skipped (busy or not idle).
 #[cfg_attr(not(any(windows, unix, test)), allow(dead_code))]
 pub fn trim_memory(force: bool) -> bool {
@@ -1159,6 +1160,28 @@ pub(crate) fn affects_anything(a: &Settings, b: &Settings) -> bool {
 unsafe fn reset_ascii_raw(e: *mut ShanjieEngine) {
     // SAFETY: caller contract; snapshot freed at once.
     let _ = unsafe { snap(|o| core_ffi::shanjie_engine_set_ascii(e, 0, o)) };
+}
+
+/// Resets core `self.full_width` to 0 under `SHARED` so a subsequent owner or session never inherits `full_width = 1`.
+///
+/// # Safety
+/// `e` is a live engine handle under `SHARED` or exclusively owned before install.
+unsafe fn reset_full_width_raw(e: *mut ShanjieEngine) {
+    // SAFETY: caller contract; snapshot freed at once.
+    let _ = unsafe { snap(|o| core_ffi::shanjie_engine_set_full_width(e, 0, o)) };
+}
+
+/// Whether the current live `Settings` / `ClientConfig` allows full-width (`key_scheme ∈ {1, 2}` and Zhuyin `layout <= 1`).
+/// Lock-free from `SHARED` (reads `CONFIG_CACHE` only).
+pub fn full_width_allowed() -> bool {
+    let cfg = client_config();
+    matches!(cfg.key_scheme, 1 | 2) && cfg.layout <= 1
+}
+
+/// Same predicate evaluated under `SHARED` from live settings and `g.live_layout`.
+fn full_width_allowed_locked(g: &Shared) -> bool {
+    let scheme = g.settings.as_ref().map_or(g.client_config.key_scheme, |s| s.key_scheme);
+    matches!(scheme, 1 | 2) && g.live_layout <= 1
 }
 
 /// Applies all active in-place setters (`KeyScheme`, `CandidateForward`, `DemoteSensitive`, `Rerank`, `RerankLevel`,
@@ -2048,6 +2071,7 @@ pub fn empty_out(handled: bool) -> Out {
         handled,
         pending: false,
         pred_pending: false,
+        full_width: false,
         commit: Vec::new(),
         preedit: Vec::new(),
         cursor_utf16: 0,
@@ -2089,6 +2113,7 @@ fn wire_with(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bo
             handled: o.handled,
             pending,
             pred_pending,
+            full_width: false,
             commit: convert_commit_utf16(&o.commit, simplified_on, conv),
             preedit: o.preedit.encode_utf16().collect(),
             cursor_utf16: o.cursor,
@@ -2113,6 +2138,7 @@ fn wire_with(config_gen: u64, took_over: bool, out: Option<CoreOut>, pending: bo
             handled: false,
             pending,
             pred_pending,
+            full_width: false,
             commit: Vec::new(),
             preedit: Vec::new(),
             cursor_utf16: 0,
@@ -2166,6 +2192,7 @@ fn own(g: &mut Shared, owner: Option<Owner>) {
             // SAFETY: live engine under `SHARED`.
             unsafe {
                 reset_ascii_raw(eng.as_ptr());
+                reset_full_width_raw(eng.as_ptr());
                 let _ = core_ffi::shanjie_engine_set_learning(eng.as_ptr(), 0);
             }
         }
@@ -2453,11 +2480,12 @@ fn key_inner(me: Owner, k: Key, policy: ClientPolicy, left_context: &[u16], auth
     };
     let took_over = g.owner != Some(me);
     if took_over {
-        // F4: unconditional `reset(e)` and `reset_ascii_raw(e)` on owner change even if previous `g.owner` was `None`.
+        // F4: unconditional `reset(e)`, `reset_ascii_raw(e)`, and `reset_full_width_raw(e)` on owner change even if previous `g.owner` was `None`.
         // SAFETY: `e` was just read from `g.eng` under `SHARED`.
         unsafe {
             reset(e);
             reset_ascii_raw(e);
+            reset_full_width_raw(e);
         }
         own(&mut g, Some(me));
     }
@@ -2933,6 +2961,68 @@ pub fn set_ascii_with_auth(me: Owner, on: bool, auth: LearnAuth) -> Answer {
 #[cfg(test)]
 pub fn set_ascii(me: Owner, on: bool) -> Answer {
     set_ascii_with_auth(me, on, LearnAuth { write: false, read: true })
+}
+
+/// `SetFullWidth { ctx, on }` of `me` (WIN-S1-FW-CAPSHIFT-1, SEC-03, SEC-05):
+/// strictly mirrors `poll` (`SEC-3B-06`) — checks `OWNER_CONN`/`OWNER_CTX` locklessly first so a non-owner
+/// never locks `SHARED` and never calls `touch_activity()`. Only when `g.owner == Some(me)` under `try_lock()`
+/// does it touch activity and call `shanjie_engine_set_full_width`, returning the core's real snapshot
+/// (preserving active `preedit` so the client never drops `ConnState.composing`).
+pub fn set_full_width(me: Owner, on: bool) -> Answer {
+    if !ready() {
+        return Answer::NotReady;
+    }
+    if OWNER_CONN.load(Ordering::SeqCst) != me.conn || OWNER_CTX.load(Ordering::SeqCst) != me.ctx {
+        let cfg = client_config();
+        let allowed = matches!(cfg.key_scheme, 1 | 2) && cfg.layout <= 1;
+        let mut out = empty_out(true);
+        out.config_gen = cfg.config_gen;
+        out.full_width = allowed && on;
+        return Answer::Out(out);
+    }
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return Answer::Busy,
+        Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+    };
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return Answer::NotReady;
+    };
+    let cfg_gen = g.config_gen;
+    let allowed = full_width_allowed_locked(&g);
+    if g.owner != Some(me) {
+        let mut out = empty_out(true);
+        out.config_gen = cfg_gen;
+        out.full_width = allowed && on;
+        return Answer::Out(out);
+    }
+    // SEC-03 / SEC-3B-06: update idle activity strictly after verifying `g.owner == Some(me)`.
+    touch_activity();
+    let eff = allowed && on;
+    let mut o: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    let rc = unsafe { core_ffi::shanjie_engine_set_full_width(e, u32::from(eff), &mut o) };
+    // SAFETY: output of the call above.
+    let out = unsafe { copy_out(e, o) }.filter(|_| rc == 0);
+    if rc != 0 || out.is_none() {
+        // SAFETY: `e` is live under `SHARED`; fail-closed cleanup mirrors `set_ascii_with_auth`.
+        unsafe {
+            let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
+        }
+        own(&mut g, None);
+        let old_b = promote_pending(&mut g);
+        let cfg_gen = g.config_gen;
+        drop(g);
+        drop_displaced_engines(old_b, None);
+        return Answer::Out(wire(cfg_gen, false, None, false, false));
+    }
+    let pending = rr().pending(me);
+    // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+    let pred_pending = (unsafe { pred_pending_raw(e) }) || pred::pending(me);
+    drop(g);
+    let mut w = wire(cfg_gen, false, out, pending, pred_pending);
+    w.full_width = eff;
+    Answer::Out(w)
 }
 
 fn not_yours(config_gen: u64) -> Polled {
@@ -3617,7 +3707,7 @@ mod tests {
                 prep_empty(e);
                 let k = chr(c);
                 let out = send_key(e, k);
-                check(!may_eat(&cfg, false, false, k) && !out.handled && out.commit.is_empty(), "empty digit/-/= passes through without eating");
+                check(!may_eat(&cfg, false, false, false, k) && !out.handled && out.commit.is_empty(), "empty digit/-/= passes through without eating");
             }
             prep_comp(e);
             let space_commit = send_key(e, kind(SPACE));
@@ -3649,7 +3739,7 @@ mod tests {
                         prepare(e);
                         let out = send_key(e, k);
                         let core_takes = out.handled || !out.commit.is_empty();
-                        let eat = may_eat(&cfg, composing, window, k);
+                        let eat = may_eat(&cfg, composing, window, false, k);
                         let what = format!(
                             "flypy scheme {}, cp={}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
                             s.key_scheme, s.ctrl_punct, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation
@@ -3792,7 +3882,7 @@ mod tests {
                 prep_empty(e);
                 let k = chr(c);
                 let out = send_key(e, k);
-                check(!may_eat(&cfg, false, false, k) && !out.handled && out.commit.is_empty(), "empty digit/-/= passes through without eating");
+                check(!may_eat(&cfg, false, false, false, k) && !out.handled && out.commit.is_empty(), "empty digit/-/= passes through without eating");
             }
             prep_comp(e);
             let space_commit = send_key(e, kind(SPACE));
@@ -3820,7 +3910,7 @@ mod tests {
                         prepare(e);
                         let out = send_key(e, k);
                         let core_takes = out.handled || !out.commit.is_empty();
-                        let eat = may_eat(&cfg, composing, window, k);
+                        let eat = may_eat(&cfg, composing, window, false, k);
                         let what = format!(
                             "pinyin scheme {}, cp={}, punct {}, hp {:#x}, en={}, abbr={}, {name}, vk {vk:#x}, mods {bits}",
                             s.key_scheme, s.ctrl_punct, s.punct_layout, cfg.half_punct_mask, s.english, s.abbreviation

@@ -32,7 +32,7 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
     PROTO = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
-T_GET_DIAG, T_CLEAR_LEARNING, T_PAGE, T_MENU_ACTION, T_SET_APP = 9, 10, 11, 12, 13
+T_GET_DIAG, T_CLEAR_LEARNING, T_PAGE, T_MENU_ACTION, T_SET_APP, T_SET_FULL_WIDTH = 9, 10, 11, 12, 13, 14
 T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_DIAG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x89, 0x8A
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
@@ -109,8 +109,8 @@ def utext(b, i):
 def parse_out(b):
     """(handled, commit, preedit, selected, candidates) of an Out body."""
     handled = b[11]
-    (selected,) = struct.unpack_from("<i", b, 18)
-    i = 8 + 6 + 4 * 4 + 2 + 6 * 4
+    (selected,) = struct.unpack_from("<i", b, 19)
+    i = 8 + 7 + 4 * 4 + 2 + 6 * 4
     commit, i = utext(b, i)
     preedit, i = utext(b, i)
     (n,) = struct.unpack_from("<I", b, i)
@@ -233,8 +233,8 @@ class Typist:
         if ty != T_OUT:
             self.last_cursor = None
             return None
-        # `Out.cursor_utf16` is u32 at byte offset 14 (windows/proto/src/lib.rs:501).
-        (self.last_cursor,) = struct.unpack_from("<I", body, 14)
+        # `Out.cursor_utf16` is u32 at byte offset 15 (PROTO 18: after `Out.full_width` at offset 14).
+        (self.last_cursor,) = struct.unpack_from("<I", body, 15)
         return parse_out(body)
 
     def send(self, data):

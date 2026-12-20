@@ -518,23 +518,24 @@ def full_width_checks(panel, c):
     c.press("Escape")
     c.commits.clear()
 
-    # SetConfig KeyScheme=1 hides action; wait for engine hot-reload; SetConfig KeyScheme=2 restores at 半.
+    # SetConfig KeyScheme=0 (Mac) hides action; KeyScheme=1 (Microsoft) restores action at 半 with Shift+Space;
+    # KeyScheme=2 (Chewing) restores action at 半.
     uri = "fcitx://config/addon/bopomola"
-    set_fcitx_config(uri, {"KeyScheme": "Microsoft"})
-    ok_disk1, conf1 = wait_conf(lambda d: d.get("KeyScheme") == "1")
-    check("FullWidth: SetConfig KeyScheme=1 hides action",
-          ok_disk1 and panel.wait_label(None),
-          repr((ok_disk1, conf1, panel.props)))
-    # Allow engine's 2-poll x 1s watcher to apply KeyScheme=1.
+    set_fcitx_config(uri, {"KeyScheme": "Mac"})
+    ok_disk0, conf0 = wait_conf(lambda d: d.get("KeyScheme") == "0")
+    check("FullWidth: SetConfig KeyScheme=0 hides action",
+          ok_disk0 and panel.wait_label(None),
+          repr((ok_disk0, conf0, panel.props)))
+    # Allow engine's 2-poll x 1s watcher to apply KeyScheme=0.
     pump(2.5)
 
-    set_fcitx_config(uri, {"KeyScheme": "Chewing"})
-    ok_disk2, conf2 = wait_conf(lambda d: d.get("KeyScheme") == "2")
-    check("FullWidth: SetConfig KeyScheme=2 restores action at 半 (not stale 全)",
-          ok_disk2 and panel.wait_label("半"),
-          repr((ok_disk2, conf2, panel.props)))
+    set_fcitx_config(uri, {"KeyScheme": "Microsoft"})
+    ok_disk1, conf1 = wait_conf(lambda d: d.get("KeyScheme") == "1")
+    check("FullWidth: SetConfig KeyScheme=1 restores action at 半 (not stale 全)",
+          ok_disk1 and panel.wait_label("半"),
+          repr((ok_disk1, conf1, panel.props)))
 
-    # Wait for engine hot-reload back to KeyScheme=2 by polling Shift+Space only while unhandled;
+    # Wait for engine hot-reload to KeyScheme=1 by polling Shift+Space only while unhandled;
     # if handled_r is True (either toggled immediately or entered PendingKey via filterAndAccept),
     # wait up to 6 s (> 5 s PendingKey lifetime) without re-sending Shift+Space and only retry if still 半.
     reloaded = False
@@ -548,16 +549,23 @@ def full_width_checks(panel, c):
                 break
             continue
         pump(0.3)
-    check("FullWidth: KeyScheme=2 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
+    check("FullWidth: KeyScheme=1 hot-reload restores Shift+Space toggle", reloaded, repr(panel.props))
     if reloaded:
         c.commits.clear()
         handled_fw_sp, _ = c.press("Space")
-        check("FullWidth: Space commits U+3000 after KeyScheme=2 hot-reload",
+        check("FullWidth: Space commits U+3000 after KeyScheme=1 hot-reload",
               handled_fw_sp and c.commits == ["\u3000"],
               repr((handled_fw_sp, c.commits)))
         c.press("Space", shift=True)
         check("FullWidth: restored to 半 after reload check", panel.wait_label("半"), repr(panel.props))
     c.commits.clear()
+
+    set_fcitx_config(uri, {"KeyScheme": "Chewing"})
+    ok_disk2, conf2 = wait_conf(lambda d: d.get("KeyScheme") == "2")
+    check("FullWidth: SetConfig KeyScheme=2 keeps action at 半",
+          ok_disk2 and panel.wait_label("半"),
+          repr((ok_disk2, conf2, panel.props)))
+    pump(2.5)
 
 
 def write_settings_conf(text):

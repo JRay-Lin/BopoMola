@@ -15,6 +15,8 @@ pub const MSIINSTALLCONTEXT_MACHINE: u32 = 4;
 pub const MAX_RELATED_PRODUCTS: u32 = 64;
 
 #[cfg(any(windows, test))]
+const INSTALLUILEVEL_NOCHANGE: u32 = 0;
+#[cfg(any(windows, test))]
 const INSTALLUILEVEL_NONE: u32 = 2;
 #[cfg(any(windows, test))]
 const INSTALLUILEVEL_UACONLY: u32 = 0x200;
@@ -118,6 +120,20 @@ where
     Ok(None)
 }
 
+/// Restores the previous Windows Installer internal UI level and owner HWND returned by
+/// `MsiSetInternalUI`, guarded by `prev_level != INSTALLUILEVEL_NOCHANGE`.
+#[cfg(any(windows, test))]
+unsafe fn restore_internal_ui(
+    set_internal_ui: unsafe extern "system" fn(u32, *mut *mut std::ffi::c_void) -> u32,
+    prev_level: u32,
+    prev_hwnd: *mut std::ffi::c_void,
+) {
+    if prev_level != INSTALLUILEVEL_NOCHANGE {
+        let mut restore_hwnd = prev_hwnd;
+        let _ = set_internal_ui(prev_level, &mut restore_hwnd);
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -130,7 +146,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::Foundation::{HMODULE, HWND};
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
@@ -324,10 +340,11 @@ mod win_impl {
             &self,
             msi_path_wide: &[u16],
             properties_literal: &'static str,
+            owner_hwnd: Option<HWND>,
             callbacks: UiCallbacks,
         ) -> u32 {
             let props_w = wide_nul(properties_literal);
-            let _guard = match ExternalUiGuard::register(self, callbacks) {
+            let _guard = match ExternalUiGuard::register(self, owner_hwnd, callbacks) {
                 Ok(g) => g,
                 Err(rc) => return rc,
             };
@@ -345,6 +362,7 @@ mod win_impl {
             product_code: &str,
             install_state_absent: bool,
             properties_literal: &'static str,
+            owner_hwnd: Option<HWND>,
             callbacks: UiCallbacks,
         ) -> u32 {
             if !cli::is_valid_guid(product_code) {
@@ -360,7 +378,7 @@ mod win_impl {
             } else {
                 INSTALLSTATE_DEFAULT
             };
-            let _guard = match ExternalUiGuard::register(self, callbacks) {
+            let _guard = match ExternalUiGuard::register(self, owner_hwnd, callbacks) {
                 Ok(g) => g,
                 Err(rc) => return rc,
             };
@@ -383,6 +401,7 @@ mod win_impl {
                     &product_code,
                     true,
                     cli::quiet_uninstall_properties(),
+                    None,
                     UiCallbacks::headless(),
                 ),
                 Ok(None) => ERROR_UNKNOWN_PRODUCT_CODE,
@@ -422,16 +441,23 @@ mod win_impl {
         callbacks: UiCallbacks,
     }
 
-    /// RAII guard that configures `INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY`, registers
-    /// `MsiSetExternalUIRecord`, and unconditionally unregisters on drop before reclaiming
-    /// the raw `ExternalUiContext` allocation (S6; avoids `Box` `noalias` UB under Stacked Borrows).
+    /// RAII guard that configures `INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY` with an optional
+    /// owner `HWND`, registers `MsiSetExternalUIRecord`, and unconditionally unregisters and restores
+    /// `(prev_level, prev_hwnd)` on drop (or registration error) before reclaiming the raw
+    /// `ExternalUiContext` allocation (S6; avoids `Box` `noalias` UB under Stacked Borrows).
     struct ExternalUiGuard<'a> {
         api: &'a MsiApi,
         ctx: *mut ExternalUiContext,
+        prev_ui_level: u32,
+        prev_ui_hwnd: *mut c_void,
     }
 
     impl<'a> ExternalUiGuard<'a> {
-        fn register(api: &'a MsiApi, callbacks: UiCallbacks) -> Result<Self, u32> {
+        fn register(
+            api: &'a MsiApi,
+            owner_hwnd: Option<HWND>,
+            callbacks: UiCallbacks,
+        ) -> Result<Self, u32> {
             // SAFETY: queries current PID.
             let self_pid = unsafe { GetCurrentProcessId() };
             let ctx = Box::new(ExternalUiContext {
@@ -443,13 +469,16 @@ mod win_impl {
             });
             let ctx_ptr = Box::into_raw(ctx);
             // SAFETY: E1 sets internal UI to NONE|UACONLY so Windows Installer triggers UAC without internal dialogs,
-            // and registers our catch_unwind-protected record handler with a raw pointer whose provenance stays
-            // live until `Drop` unregisters and reclaims it via `Box::from_raw`.
-            let rc = unsafe {
+            // passes the owner HWND via the in/out `phWnd` parameter, and registers our catch_unwind-protected record
+            // handler with a raw pointer whose provenance stays live until `Drop` unregisters and reclaims it via `Box::from_raw`.
+            let mut prev_hwnd: *mut c_void = owner_hwnd.unwrap_or(std::ptr::null_mut());
+            let prev_level = unsafe {
                 (api.set_internal_ui)(
                     INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY,
-                    std::ptr::null_mut(),
-                );
+                    &mut prev_hwnd,
+                )
+            };
+            let rc = unsafe {
                 let mut prev: Option<InstallUiHandlerRecord> = None;
                 (api.set_external_ui_record)(
                     Some(external_ui_record_trampoline),
@@ -459,24 +488,36 @@ mod win_impl {
                 )
             };
             if rc != ERROR_SUCCESS {
-                // SAFETY: registration failed so MSI cannot invoke the callback; reclaim allocation now.
+                // SAFETY: restore previous UI level & owner HWND before returning so a destroyed
+                // window handle cannot remain in msi.dll global state; then reclaim allocation.
                 unsafe {
+                    restore_internal_ui(api.set_internal_ui, prev_level, prev_hwnd);
                     drop(Box::from_raw(ctx_ptr));
                 }
                 return Err(rc);
             }
-            Ok(Self { api, ctx: ctx_ptr })
+            Ok(Self {
+                api,
+                ctx: ctx_ptr,
+                prev_ui_level: prev_level,
+                prev_ui_hwnd: prev_hwnd,
+            })
         }
     }
 
     impl Drop for ExternalUiGuard<'_> {
         fn drop(&mut self) {
             // SAFETY: unregisters external UI handler FIRST so MSI can never invoke a dangling context,
-            // THEN reclaims the `Box::into_raw` allocation.
+            // restores previous internal UI level & owner HWND, THEN reclaims the `Box::into_raw` allocation.
             unsafe {
                 let mut prev: Option<InstallUiHandlerRecord> = None;
                 let _ =
                     (self.api.set_external_ui_record)(None, 0, std::ptr::null(), &mut prev);
+                restore_internal_ui(
+                    self.api.set_internal_ui,
+                    self.prev_ui_level,
+                    self.prev_ui_hwnd,
+                );
                 drop(Box::from_raw(self.ctx));
             }
         }
@@ -587,6 +628,253 @@ mod win_impl {
             }
         })
     }
+
+    #[cfg(test)]
+    mod win_ui_tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        static MSI_MOCK_LOCK: Mutex<()> = Mutex::new(());
+        static MOCK_STATE: Mutex<MockMsiState> = Mutex::new(MockMsiState::new());
+
+        struct MockMsiState {
+            cur_level: u32,
+            cur_hwnd: usize,
+            ext_rc: u32,
+            internal_calls: Vec<(u32, usize)>,
+            external_unregistered: bool,
+        }
+
+        impl MockMsiState {
+            const fn new() -> Self {
+                Self {
+                    cur_level: 0,
+                    cur_hwnd: 0,
+                    ext_rc: ERROR_SUCCESS,
+                    internal_calls: Vec::new(),
+                    external_unregistered: false,
+                }
+            }
+
+            fn reset(&mut self, cur_level: u32, cur_hwnd: usize, ext_rc: u32) {
+                self.cur_level = cur_level;
+                self.cur_hwnd = cur_hwnd;
+                self.ext_rc = ext_rc;
+                self.internal_calls.clear();
+                self.external_unregistered = false;
+            }
+        }
+
+        unsafe extern "system" fn mock_set_internal_ui(
+            level: u32,
+            phwnd: *mut *mut c_void,
+        ) -> u32 {
+            let mut st = MOCK_STATE.lock().unwrap();
+            let incoming = if phwnd.is_null() {
+                0
+            } else {
+                (*phwnd) as usize
+            };
+            st.internal_calls.push((level, incoming));
+            let prev_level = st.cur_level;
+            let prev_hwnd = st.cur_hwnd;
+            if !phwnd.is_null() {
+                *phwnd = prev_hwnd as *mut c_void;
+            }
+            if level != INSTALLUILEVEL_NOCHANGE {
+                st.cur_level = level;
+                st.cur_hwnd = incoming;
+            }
+            prev_level
+        }
+
+        unsafe extern "system" fn mock_set_external_ui_record(
+            handler: Option<InstallUiHandlerRecord>,
+            _filter: u32,
+            _ctx: *const c_void,
+            _prev: *mut Option<InstallUiHandlerRecord>,
+        ) -> u32 {
+            let mut st = MOCK_STATE.lock().unwrap();
+            if handler.is_none() {
+                st.external_unregistered = true;
+                return ERROR_SUCCESS;
+            }
+            st.ext_rc
+        }
+
+        unsafe extern "system" fn mock_install_product_w(
+            _path: *const u16,
+            _props: *const u16,
+        ) -> u32 {
+            ERROR_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_configure_product_ex_w(
+            _pc: *const u16,
+            _level: i32,
+            _state: i32,
+            _props: *const u16,
+        ) -> u32 {
+            ERROR_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_enum_related_products_w(
+            _upg: *const u16,
+            _reserved: u32,
+            index: u32,
+            out: *mut u16,
+        ) -> u32 {
+            if index != 0 {
+                return ERROR_NO_MORE_ITEMS;
+            }
+            let guid = wide_nul("{11111111-1111-1111-1111-111111111111}");
+            std::ptr::copy_nonoverlapping(guid.as_ptr(), out, guid.len());
+            ERROR_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_get_product_info_ex_w(
+            _pc: *const u16,
+            _sid: *const u16,
+            ctx: u32,
+            _prop: *const u16,
+            val: *mut u16,
+            len: *mut u32,
+        ) -> u32 {
+            if ctx != MSIINSTALLCONTEXT_MACHINE {
+                return ERROR_UNKNOWN_PRODUCT_CODE;
+            }
+            let ver = wide_nul("1.0.0");
+            let chars = ver.len() - 1;
+            if *len as usize >= ver.len() {
+                std::ptr::copy_nonoverlapping(ver.as_ptr(), val, ver.len());
+                *len = chars as u32;
+                ERROR_SUCCESS
+            } else {
+                ERROR_MORE_DATA
+            }
+        }
+
+        unsafe extern "system" fn mock_record_get_integer(_rec: MsiHandle, _field: u32) -> i32 {
+            0
+        }
+
+        unsafe extern "system" fn mock_record_get_string_w(
+            _rec: MsiHandle,
+            _field: u32,
+            _buf: *mut u16,
+            len: *mut u32,
+        ) -> u32 {
+            *len = 0;
+            ERROR_SUCCESS
+        }
+
+        unsafe extern "system" fn mock_record_get_field_count(_rec: MsiHandle) -> u32 {
+            0
+        }
+
+        fn mock_api() -> MsiApi {
+            MsiApi {
+                _module: std::ptr::null_mut(),
+                set_internal_ui: mock_set_internal_ui,
+                set_external_ui_record: mock_set_external_ui_record,
+                install_product_w: mock_install_product_w,
+                configure_product_ex_w: mock_configure_product_ex_w,
+                enum_related_products_w: mock_enum_related_products_w,
+                get_product_info_ex_w: mock_get_product_info_ex_w,
+                record_get_integer: mock_record_get_integer,
+                record_get_string_w: mock_record_get_string_w,
+                record_get_field_count: mock_record_get_field_count,
+            }
+        }
+
+        #[test]
+        fn external_ui_guard_passes_owner_and_restores_on_drop() {
+            let _lock = MSI_MOCK_LOCK.lock().unwrap();
+            MOCK_STATE.lock().unwrap().reset(5, 0x1111, ERROR_SUCCESS);
+            let api = mock_api();
+            let guard = ExternalUiGuard::register(
+                &api,
+                Some(0x2222 as HWND),
+                UiCallbacks::headless(),
+            )
+            .expect("register succeeds");
+            drop(guard);
+            let st = MOCK_STATE.lock().unwrap();
+            assert_eq!(
+                st.internal_calls,
+                vec![
+                    (INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY, 0x2222),
+                    (5, 0x1111),
+                ]
+            );
+            assert!(st.external_unregistered);
+            assert_eq!(st.cur_level, 5);
+            assert_eq!(st.cur_hwnd, 0x1111);
+        }
+
+        #[test]
+        fn external_ui_guard_skips_restore_when_prev_level_is_nochange() {
+            let _lock = MSI_MOCK_LOCK.lock().unwrap();
+            MOCK_STATE
+                .lock()
+                .unwrap()
+                .reset(INSTALLUILEVEL_NOCHANGE, 0x1111, ERROR_SUCCESS);
+            let api = mock_api();
+            let guard = ExternalUiGuard::register(
+                &api,
+                Some(0x2222 as HWND),
+                UiCallbacks::headless(),
+            )
+            .expect("register succeeds");
+            drop(guard);
+            let st = MOCK_STATE.lock().unwrap();
+            assert_eq!(
+                st.internal_calls,
+                vec![(INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY, 0x2222)]
+            );
+            assert!(st.external_unregistered);
+        }
+
+        #[test]
+        fn external_ui_guard_restores_on_set_external_ui_record_error() {
+            let _lock = MSI_MOCK_LOCK.lock().unwrap();
+            MOCK_STATE.lock().unwrap().reset(5, 0x3333, 1603);
+            let api = mock_api();
+            let res = ExternalUiGuard::register(
+                &api,
+                Some(0x4444 as HWND),
+                UiCallbacks::headless(),
+            );
+            assert!(matches!(res, Err(1603)));
+            let st = MOCK_STATE.lock().unwrap();
+            assert_eq!(
+                st.internal_calls,
+                vec![
+                    (INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY, 0x4444),
+                    (5, 0x3333),
+                ]
+            );
+            assert_eq!(st.cur_level, 5);
+            assert_eq!(st.cur_hwnd, 0x3333);
+        }
+
+        #[test]
+        fn quiet_uninstall_passes_null_owner_hwnd() {
+            let _lock = MSI_MOCK_LOCK.lock().unwrap();
+            MOCK_STATE.lock().unwrap().reset(5, 0x5555, ERROR_SUCCESS);
+            let api = mock_api();
+            assert_eq!(api.quiet_uninstall(), ERROR_SUCCESS);
+            let st = MOCK_STATE.lock().unwrap();
+            assert_eq!(
+                st.internal_calls,
+                vec![
+                    (INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY, 0),
+                    (5, 0x5555),
+                ]
+            );
+            assert!(st.external_unregistered);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -600,6 +888,7 @@ mod tests {
     fn msi_h_constants_match_windows_sdk() {
         assert_eq!(MSIINSTALLCONTEXT_MACHINE, 4);
         assert_eq!(MAX_RELATED_PRODUCTS, 64);
+        assert_eq!(INSTALLUILEVEL_NOCHANGE, 0);
         assert_eq!(INSTALLUILEVEL_NONE, 2);
         assert_eq!(INSTALLUILEVEL_UACONLY, 0x200);
         assert_eq!(INSTALLUILEVEL_NONE | INSTALLUILEVEL_UACONLY, 0x202);
@@ -715,5 +1004,32 @@ mod tests {
             |_| None,
         );
         assert_eq!(err, Err(1610));
+    }
+
+    #[test]
+    fn restore_internal_ui_skips_nochange_and_restores_level_and_hwnd() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        static CALLS: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+        static LOCK: Mutex<()> = Mutex::new(());
+
+        unsafe extern "system" fn mock_set_ui(level: u32, phwnd: *mut *mut c_void) -> u32 {
+            let h = if phwnd.is_null() { 0 } else { (*phwnd) as usize };
+            CALLS.lock().unwrap().push((level, h));
+            0
+        }
+
+        let _lock = LOCK.lock().unwrap();
+        CALLS.lock().unwrap().clear();
+        unsafe {
+            restore_internal_ui(mock_set_ui, INSTALLUILEVEL_NOCHANGE, 0x1234 as *mut c_void);
+        }
+        assert!(CALLS.lock().unwrap().is_empty());
+
+        unsafe {
+            restore_internal_ui(mock_set_ui, 5, 0xABCD as *mut c_void);
+        }
+        assert_eq!(*CALLS.lock().unwrap(), vec![(5, 0xABCD)]);
     }
 }

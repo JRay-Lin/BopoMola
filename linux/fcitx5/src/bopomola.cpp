@@ -608,13 +608,13 @@ private:
         syncConfigFromQuick(config_, last_sent_);
         config_.load(raw, true);
         BopomolaQuickSettings next = quickFromConfig(config_);
-        bool key_scheme_crossed_s2 = (last_sent_.key_scheme == 2) != (next.key_scheme == 2);
+        bool key_scheme_changed = last_sent_.key_scheme != next.key_scheme;
         if (bopomola_settings_apply_async(client_.get(), &last_sent_, &next)) {
             last_sent_ = next;
-            instance_->inputContextManager().foreach([this, key_scheme_crossed_s2](fcitx::InputContext *ic) {
+            instance_->inputContextManager().foreach([this, key_scheme_changed](fcitx::InputContext *ic) {
                 if (owns(ic)) {
                     uint32_t rflags = 0;
-                    if (key_scheme_crossed_s2) {
+                    if (key_scheme_changed) {
                         if (auto *st = ic->propertyFor(&factory_)) {
                             commitShownAndClear(ic);
                             rflags = bopomola_release(client_.get(), st->ctx);

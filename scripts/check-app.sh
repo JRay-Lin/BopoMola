@@ -75,7 +75,7 @@ for lp in "zh-Hant|$NAME_ZH" "en|$NAME_EN"; do
     [ "$(pb "$k" "$S")" = "$name" ] || fail "$l InfoPlist.strings: $k"
   done
 done
-for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx predidx-core.sjpi bigram.sjli demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv chewing-symbols.dat models.tsv shanjie.tiff \
+for f in mcbpmf-data.txt overlay-add.tsv sandhi-add.tsv names-add.tsv lexicon-core.sjlx predidx-core.sjpi bigram.sjli demote.tsv variant-order.tsv std-exempt.tsv rerank-protect.tsv word-boost.tsv digits.tsv mixed-words.tsv english.tsv english-auto.sjea chewing-symbols.dat models.tsv shanjie.tiff \
          packs/acg-add.tsv packs/acg-sources.tsv packs/acg.json packs/it-add.tsv packs/it-sources.tsv packs/it.json packs/beauty-add.tsv packs/beauty-sources.tsv packs/beauty.json packs/meme-add.tsv packs/meme-sources.tsv packs/meme.json packs/medical-add.tsv packs/medical-boost.tsv packs/medical-protect.tsv packs/medical-sources.tsv packs/medical.json packs/legal-add.tsv packs/legal-boost.tsv packs/legal-protect.tsv packs/legal-sources.tsv packs/legal.json packs/astro-add.tsv packs/astro-boost.tsv packs/astro-protect.tsv packs/astro-sources.tsv packs/astro.json packs/acgmeme-add.tsv packs/acgmeme.json packs/quotes-add.tsv packs/quotes.json LICENSES/LICENSE LICENSES/McBopomofo-MIT.txt LICENSES/data.md LICENSES/CC-BY-SA-4.0-attribution.txt \
          LICENSES/name-suggestion-index-BSD-3-Clause.txt LICENSES/ESDB-Copyright.txt LICENSES/Linguist-MIT.txt LICENSES/Homebrew-BSD-2-Clause.txt LICENSES/GoogleBooksNgram-CC-BY-3.0.txt LICENSES/Sparkle-MIT.txt LICENSES/colloquial-attribution.tsv LICENSES/MOE-dict-revised-terms.txt LICENSES/MOE-dict-concised-terms.txt LICENSES/libchewing-data-CC-BY-4.0.txt; do
   [ -s "$R/$f" ] || fail "Resources/$f is missing or empty"
@@ -100,7 +100,7 @@ cmp -s "$R/lexicon-core.sjlx" "$LEXBIN_TMP/lexicon-core.sjlx" || fail "Resources
 PREDIDX_SRC="$LEXBIN_TMP/lexicon"
 mkdir "$PREDIDX_SRC"
 for f in "$ROOT"/data/lexicon/*; do
-  case "$(basename "$f")" in lexicon-core.sjlx|predidx-core.sjpi) ;; *) ln -s "$f" "$PREDIDX_SRC/" ;; esac
+  case "$(basename "$f")" in lexicon-core.sjlx|predidx-core.sjpi|english-auto.sjea) ;; *) ln -s "$f" "$PREDIDX_SRC/" ;; esac
 done
 cp "$LEXBIN_TMP/lexicon-core.sjlx" "$PREDIDX_SRC/"
 "$ROOT/target/release/shanjie-eval" predidx build --lexicon "$PREDIDX_SRC" --lm "$ROOT/data/lm/bigram.sjlm" --out "$LEXBIN_TMP/predidx-core.sjpi" 2>/dev/null || fail "shanjie-eval predidx build failed on data/lexicon and data/lm/bigram.sjlm"
@@ -118,8 +118,11 @@ cmp -s "$R/word-boost.tsv" "$(dirname "$0")/../data/lexicon/word-boost.tsv" || f
 grep -q '^word-boost.tsv:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list word-boost.tsv"
 grep -q 'predidx-core.sjpi' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list predidx-core.sjpi"
 grep -q '^bigram.sjli:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list bigram.sjli"
-# So is english.tsv (without it the closing-key comparison of docs/spec/english-mixed.md §16 never happens, and nothing says so).
+# So is english.tsv (without it the closing-key comparison of docs/spec/english-mixed.md §16 never happens, and nothing says so), and its compiled binary english-auto.sjea.
 cmp -s "$R/english.tsv" "$(dirname "$0")/../data/lexicon/english.tsv" || fail "Resources/english.tsv differs from data/lexicon/english.tsv"
+"$ROOT/target/release/shanjie-eval" engauto build --lexicon "$ROOT/data/lexicon" --out "$LEXBIN_TMP/english-auto.sjea" 2>/dev/null || fail "shanjie-eval engauto build failed on data/lexicon"
+cmp -s "$R/english-auto.sjea" "$LEXBIN_TMP/english-auto.sjea" || fail "Resources/english-auto.sjea differs from the one rebuilt from data/lexicon/english.tsv"
+grep -q '^english-auto.sjea:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list english-auto.sjea"
 # So is chewing-symbols.dat (key scheme 2's symbol menu, docs/spec/keys-and-composition.md §4.1.2: without it the menu is empty and nothing says so), with its licence text and attribution.
 cmp -s "$R/chewing-symbols.dat" "$(dirname "$0")/../data/lexicon/chewing-symbols.dat" || fail "Resources/chewing-symbols.dat differs from data/lexicon/chewing-symbols.dat"
 cmp -s "$R/LICENSES/libchewing-data-CC-BY-4.0.txt" "$ROOT/LICENSES/libchewing-data-CC-BY-4.0.txt" || fail "Resources/LICENSES/libchewing-data-CC-BY-4.0.txt differs from LICENSES/libchewing-data-CC-BY-4.0.txt"

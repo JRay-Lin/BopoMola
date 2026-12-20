@@ -33,6 +33,7 @@ use crate::timing::pass;
 use crate::token::{self, Facts};
 use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Key, Out, ServerMsg};
 use shanjie_win_proto::PollResult;
+use std::cell::Cell;
 #[cfg(windows)]
 use std::cell::RefCell;
 #[cfg(windows)]
@@ -115,13 +116,36 @@ pub(crate) fn poll_snapshot_allowed(layout: u8, out: &Out) -> bool {
     proto::snapshot_ok(out) && (out.candidate_selected < 0 || matches!(layout, 2 | 3))
 }
 
+// Thread-local monotonic connection generation matching `LINK`'s thread-local scope,
+// incremented on BOTH connect (after `Hello` handshake) and `Link::drop` (disconnect / 60 s idle close;
+// `WIN-S1-FW-CAPSHIFT-1`, `SEC-05`). Thread B connecting or dropping never invalidates Thread A's
+// valid per-context `full_width` state.
+thread_local! {
+    static CONN_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn conn_gen() -> u64 {
+    CONN_GEN.with(Cell::get)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn bump_conn_gen() -> u64 {
+    CONN_GEN.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    })
+}
+
 /// Degrades an `Out` from a mismatched host build into safe single-column vertical form
 /// satisfying `proto::out_ok`: clears closed/empty/passive-prediction candidate states
 /// uniformly, caps open candidate windows at `MAX_VISIBLE_ROWS` (9) single-column
 /// vertical rows (`candidate_vertical = 1`, `candidate_columns = 0`), clamps
 /// `candidate_selected` into `0..(candidates.len() as i32)`, keeps `candidate_first` /
 /// `candidate_total` consistent with `proto::out_ok`, and clears newer UI metadata
-/// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`, `unfinished_span_utf16_*`).
+/// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`, `unfinished_span_utf16_*`),
+/// while intentionally preserving `out.full_width` (`SEC-05`).
 pub(crate) fn sanitize_mismatched_out(out: &mut Out) {
     out.pred_pending = false;
     out.english_run_utf16_start = 0;
@@ -422,6 +446,10 @@ fn refused(m: &ServerMsg) {
 
 // ---- the connection of this thread ----
 
+/// Maximum deferred host `SetFullWidth { on: false }` clears queued on one connection while a
+/// `PendingKey` is in flight or after tracker FIFO eviction (`WIN-S1-FW-CAPSHIFT-1`, `SEC-02`).
+const PENDING_FW_CLEARS_MAX: usize = 512;
+
 /// Portable per-connection protocol state shared between the Win32 `Link` and cross-platform state-machine tests.
 pub(crate) struct ConnState {
     pub(crate) seq: u64,
@@ -435,6 +463,10 @@ pub(crate) struct ConnState {
     pub(crate) version_mismatch: bool,
     /// In-flight key awaiting late `Out(seq)` after a 0-byte `ERR_TIMEOUT`.
     pub(crate) pending_key: Option<PendingKey>,
+    /// Deferred `SetFullWidth { ctx, on: false }` clears queued while `pending_key` is active or when
+    /// `FullWidthTracker` evicts an oldest context inside `DoEditSession`; flushed strictly when no
+    /// `PendingKey` is in flight so background cleanup never breaks foreground recovery.
+    pub(crate) pending_fw_clears: Vec<u64>,
 }
 
 impl ConnState {
@@ -446,7 +478,43 @@ impl ConnState {
             late: Late::default(),
             version_mismatch: false,
             pending_key: None,
+            pending_fw_clears: Vec::new(),
         }
+    }
+
+    /// Queues a host `SetFullWidth { ctx, on: false }` clear without touching the pipe.
+    /// Returns `false` if the queue overflows `PENDING_FW_CLEARS_MAX` (caller closes `LINK`, which clears all host contexts).
+    pub(crate) fn queue_fw_clear(&mut self, ctx: u64) -> bool {
+        if self.pending_fw_clears.contains(&ctx) {
+            return true;
+        }
+        if self.pending_fw_clears.len() >= PENDING_FW_CLEARS_MAX {
+            self.pending_fw_clears.clear();
+            return false;
+        }
+        self.pending_fw_clears.push(ctx);
+        true
+    }
+
+    pub(crate) fn unqueue_fw_clear(&mut self, ctx: u64) {
+        self.pending_fw_clears.retain(|&id| id != ctx);
+    }
+
+    /// Flushes deferred `SetFullWidth { ctx, on: false }` clears strictly outside `DoEditSession`,
+    /// once no `PendingKey` is in flight and no owed `Late` answers remain on the pipe.
+    /// Returns `true` if the connection stays usable, or `false` if the caller should drop `LINK`.
+    pub(crate) fn flush_fw_clears(&mut self, port: &mut impl ClientPort) -> bool {
+        if self.pending_key.is_some() || !self.late.is_empty() || self.pending_fw_clears.is_empty() {
+            return true;
+        }
+        let clears = std::mem::take(&mut self.pending_fw_clears);
+        for ctx in clears {
+            match set_full_width_conn(self, port, ctx, false) {
+                Ok((_, true)) => {}
+                Ok((_, false)) | Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// True iff no composition is open AND no `PendingKey` is in flight, so the 60 s idle timer may close the pipe.
@@ -483,6 +551,9 @@ struct Link {
 #[cfg(windows)]
 impl Drop for Link {
     fn drop(&mut self) {
+        // SEC-05: advance connection generation on every disconnect (including 60 s idle close)
+        // so `tip.rs` immediately clears per-context full-width state without waiting for reconnect.
+        bump_conn_gen();
         if self.timer != 0 {
             // SAFETY: a timer this thread set; failure is ignored.
             unsafe {
@@ -640,7 +711,11 @@ impl ConnState {
         }
     }
 
-    fn finish_out(&mut self, port: &mut impl ClientPort, mut o: Out, t0: u64, pending_ev: Option<u64>) -> (Out, bool) {
+    fn finish_out(&mut self, port: &mut impl ClientPort, o: Out, t0: u64, pending_ev: Option<u64>) -> (Out, bool) {
+        self.finish_out_with(port, o, t0, pending_ev, true)
+    }
+
+    fn finish_out_with(&mut self, port: &mut impl ClientPort, mut o: Out, t0: u64, pending_ev: Option<u64>, update_composing: bool) -> (Out, bool) {
         let now_us = port.now_us();
         port.record_timing(timing::EV_WAIT, t0, now_us);
         if let Some(ev) = pending_ev {
@@ -652,12 +727,18 @@ impl ConnState {
         if self.version_mismatch {
             sanitize_mismatched_out(&mut o);
         }
-        self.composing = !o.preedit.is_empty();
+        if update_composing {
+            self.composing = !o.preedit.is_empty();
+        }
         let keep = if o.config_gen != self.config.config_gen { self.get_config_on(port) } else { true };
         (o, keep)
     }
 
     pub(crate) fn call_msg(&mut self, port: &mut impl ClientPort, m: ClientMsg) -> Result<(Out, bool), Step> {
+        self.call_msg_with(port, m, true)
+    }
+
+    fn call_msg_with(&mut self, port: &mut impl ClientPort, m: ClientMsg, update_composing: bool) -> Result<(Out, bool), Step> {
         let m = ZeroClientMsg(m);
         let deadline_ms = port.now_ms().saturating_add(REPLY_MS);
         let t0 = port.now_us();
@@ -665,7 +746,7 @@ impl ConnState {
         loop {
             let seq = self.send(port, &m.0, deadline_ms).map_err(Step::Write)?;
             match self.answer_counted(port, seq, deadline_ms) {
-                Ok(ServerMsg::Out(o)) => return Ok(self.finish_out(port, o, t0, None)),
+                Ok(ServerMsg::Out(o)) => return Ok(self.finish_out_with(port, o, t0, None, update_composing)),
                 Ok(ServerMsg::Busy) => {
                     let remaining = Duration::from_millis(deadline_ms.saturating_sub(port.now_ms()));
                     if let Some(wait) = busy_retry_delay(attempt, remaining) {
@@ -683,6 +764,33 @@ impl ConnState {
             }
         }
     }
+}
+
+/// Sends `T_SET_FULL_WIDTH` without overwriting `core.composing` (`SEC-05`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_full_width_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> Result<(Out, bool), Step> {
+    if on {
+        core.unqueue_fw_clear(ctx);
+    }
+    core.call_msg_with(port, ClientMsg::SetFullWidth { ctx, on }, false)
+}
+
+/// Sends `T_SET_FULL_WIDTH` on an already-open connection, deferring `on == false` clears while
+/// `core.pending_key` is in flight or `core.late` has owed answers so background document teardown
+/// never disrupts foreground recovery or blocks behind a late response (`WIN-S1-FW-CAPSHIFT-1`).
+/// Returns `true` iff the connection stays alive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_full_width_if_connected_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> bool {
+    if !on && (core.pending_key.is_some() || !core.late.is_empty()) {
+        return core.queue_fw_clear(ctx);
+    }
+    if on {
+        core.unqueue_fw_clear(ctx);
+    }
+    if !core.flush_fw_clears(port) {
+        return false;
+    }
+    matches!(set_full_width_conn(core, port, ctx, on), Ok((_, true)))
 }
 
 /// How a key exchange ended without an `Out`.
@@ -1283,6 +1391,130 @@ pub fn set_ascii(ctx: u64, on: bool) -> Reply {
     .unwrap_or(Reply::Pass)
 }
 
+/// Switches per-context full-width state (`T_SET_FULL_WIDTH`, PROTO 18; `WIN-S1-FW-CAPSHIFT-1`).
+/// Connects if needed; NEVER overwrites `ConnState.composing` (`SEC-05`).
+#[cfg(windows)]
+pub fn set_full_width(ctx: u64, on: bool) -> Reply {
+    if blocked() {
+        return Reply::Pass;
+    }
+    let Some(me) = me() else { return Reply::Pass };
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
+        if slot.is_none() {
+            *slot = connect(me);
+        }
+        let Some(link) = slot.as_mut() else { return Reply::Pass };
+        let res = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            if on {
+                link.core.unqueue_fw_clear(ctx);
+            }
+            if !link.core.flush_fw_clears(&mut port) {
+                Err(Step::Write(ERR_BAD_DATA))
+            } else {
+                set_full_width_conn(&mut link.core, &mut port, ctx, on)
+            }
+        };
+        match res {
+            Ok((o, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+                Reply::Out(o)
+            }
+            Err(step) => {
+                *slot = None;
+                match step {
+                    Step::Write(e) | Step::Read { code: e, .. } => failed(e),
+                    Step::Answer(m) => refused(&m),
+                }
+                Reply::Pass
+            }
+        }
+    })
+    .unwrap_or(Reply::Pass)
+}
+
+/// Clears or updates `ctx` full-width on the host ONLY if a live pipe connection is already open
+/// (used by `OnUninitDocumentMgr` / `OnPopContext` cleanup so document teardown never spawns or connects
+/// the host; `SEC-02`). If a `PendingKey` is in flight, defers `on == false` clears until recovery completes.
+#[cfg(windows)]
+pub fn set_full_width_if_connected(ctx: u64, on: bool) {
+    if blocked() {
+        return;
+    }
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let keep = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            set_full_width_if_connected_conn(&mut link.core, &mut port, ctx, on)
+        };
+        if !keep {
+            *slot = None;
+        }
+    });
+}
+
+/// Queues a host `SetFullWidth { ctx, on: false }` clear without performing pipe I/O
+/// (safe to call inside `DoEditSession` on `FullWidthTracker` FIFO eviction).
+#[cfg(windows)]
+pub fn queue_full_width_clear(ctx: u64) {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        if !link.core.queue_fw_clear(ctx) {
+            *slot = None;
+        }
+    });
+}
+
+/// Cancels any stale queued `SetFullWidth { ctx, on: false }` clear without pipe I/O
+/// when `ctx` re-adopts `full_width = true` from a normal key reply.
+#[cfg(windows)]
+pub fn unqueue_full_width_clear(ctx: u64) {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        link.core.unqueue_fw_clear(ctx);
+    });
+}
+
+/// True iff queued host full-width clears exist and are ready to flush outside `DoEditSession`
+/// (no active `PendingKey` and no owed `Late` answers).
+#[cfg(windows)]
+pub fn has_pending_fw_clears() -> bool {
+    LINK.try_with(|cell| {
+        cell.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|l| {
+                !l.core.pending_fw_clears.is_empty() && l.core.pending_key.is_none() && l.core.late.is_empty()
+            })
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Flushes queued `SetFullWidth { ctx, on: false }` clears strictly outside `DoEditSession` when connected,
+/// no `PendingKey` is in flight, and no owed `Late` answers remain.
+#[cfg(windows)]
+pub fn flush_pending_full_width_clears() {
+    if blocked() {
+        return;
+    }
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let keep = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            link.core.flush_fw_clears(&mut port)
+        };
+        if !keep {
+            *slot = None;
+        }
+    });
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) trait ShiftTapConfigPort {
     fn blocked(&self) -> bool;
@@ -1668,6 +1900,8 @@ fn connect_inner(me: &Me, allow_launch: bool) -> Option<Link> {
     if !handshake(&mut link, pid, tid) {
         return None;
     }
+    // SEC-05: advance connection generation on connect as well as on `Link::drop`.
+    bump_conn_gen();
     ATTEMPTED.store(true, Ordering::Release);
     // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
     link.timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, Some(idle_tick)) };
@@ -1977,6 +2211,7 @@ mod tests {
             handled: true,
             pending,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
@@ -2586,6 +2821,7 @@ mod guard_tests {
             handled: true,
             pending: false,
             pred_pending: true,
+            full_width: false,
             commit: vec![],
             preedit: vec![0x4F60, 0x597D],
             cursor_utf16: 2,
@@ -2852,6 +3088,7 @@ mod pending_key_tests {
             handled: true,
             pending,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
@@ -3610,5 +3847,99 @@ mod pending_key_tests {
         let (prev3, got3) = res3.expect("rate-limited Config reply returned");
         assert_eq!(prev3, Some(true));
         assert!(got3.simplified_output);
+    }
+
+    /// WIN-S1-FW-CAPSHIFT-1 (SEC-05): `set_full_width_conn` NEVER overwrites `ConnState.composing`,
+    /// `sanitize_mismatched_out` preserves `out.full_width`, and `bump_conn_gen` advances `conn_gen()`.
+    #[test]
+    fn sec05_set_full_width_preserves_composing_and_mismatch_preserves_full_width() {
+        let mut p = MockPipe::new(3_000);
+        let mut core = ConnState::new();
+        core.composing = true;
+        core.version_mismatch = true;
+
+        // Reply with empty preedit + full_width = true (simulating non-owner or version-mismatched reply):
+        // ConnState.composing MUST remain true, and out.full_width MUST survive sanitize_mismatched_out!
+        let mut reply = out_pre("", false);
+        reply.full_width = true;
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(reply)).unwrap()));
+
+        let (o, keep) = set_full_width_conn(&mut core, &mut p, 42, true).ok().expect("set_full_width_conn succeeds");
+        assert!(keep);
+        assert!(o.full_width, "SEC-05: sanitize_mismatched_out preserves out.full_width");
+        assert!(core.composing, "SEC-05: set_full_width_conn MUST NOT clear ConnState.composing");
+        assert!(matches!(
+            proto::decode_client(&p.written[0]),
+            Some((1, ClientMsg::SetFullWidth { ctx: 42, on: true }))
+        ));
+
+        // Direct sanitize_mismatched_out check on both true and false.
+        for fw in [false, true] {
+            let mut o2 = out_pre("測試", false);
+            o2.full_width = fw;
+            sanitize_mismatched_out(&mut o2);
+            assert_eq!(o2.full_width, fw, "sanitize_mismatched_out preserves full_width={fw}");
+        }
+
+        // CONN_GEN advances monotonically on bump_conn_gen on this thread, and is isolated from other threads.
+        let g0 = conn_gen();
+        let other_g = std::thread::spawn(|| bump_conn_gen()).join().unwrap();
+        assert_ne!(other_g, 0);
+        assert_eq!(conn_gen(), g0, "thread B bumping CONN_GEN must not invalidate thread A's conn_gen");
+        let g1 = bump_conn_gen();
+        assert_ne!(g1, g0);
+        assert_eq!(conn_gen(), g1);
+    }
+
+    #[test]
+    fn set_full_width_if_connected_defers_while_pending_key_or_late_and_flushes_outside_reap() {
+        // 1. Timer reap (wait_up_to_ms == None) & next-key reap (Some(..)): zero extra pipe writes inside reap;
+        //    queued clear flushes cleanly afterward when `flush_fw_clears` runs outside `DoEditSession`.
+        for wait in [None, Some(500)] {
+            let mut p = MockPipe::new(5_000);
+            let mut core = ConnState::new();
+            core.seq = 1;
+            core.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
+
+            // Background context teardown during active PendingKey(1) must NOT write to pipe.
+            assert!(set_full_width_if_connected_conn(&mut core, &mut p, 77, false));
+            assert!(p.written.is_empty(), "deferred clear must not write while PendingKey is in flight");
+            assert_eq!(core.pending_fw_clears, vec![77]);
+
+            // Reaping Out(1) succeeds with ZERO extra SetFullWidth writes inside reap (non-blocking inside DoEditSession).
+            p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("你", false))).unwrap()));
+            let (reap, close) = reap_pending_key_conn(&mut core, &mut p, wait);
+            assert!(!close, "reap must keep connection alive");
+            assert!(matches!(reap, ReapResult::Out(o) if !o.preedit.is_empty()));
+            assert!(p.written.is_empty(), "reap must not perform blocking SetFullWidth pipe I/O");
+            assert_eq!(core.pending_fw_clears, vec![77], "clear stays queued for post-DoEditSession flush");
+
+            // Post-DoEditSession flush sends SetFullWidth { ctx: 77, on: false } as seq 2.
+            p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
+            assert!(core.flush_fw_clears(&mut p));
+            assert!(core.pending_fw_clears.is_empty());
+            assert_eq!(p.written.len(), 1);
+            assert!(matches!(
+                proto::decode_client(&p.written[0]),
+                Some((2, ClientMsg::SetFullWidth { ctx: 77, on: false }))
+            ));
+        }
+
+        // 2. Focus transfer (`transfer_pending_to_late_conn`) with 0 host frames ready: strictly 0-I/O,
+        //    keeps connection alive (`close == false`), and `flush_fw_clears` defers while `late` owes Out(1).
+        let mut p2 = MockPipe::new(5_000);
+        let mut core2 = ConnState::new();
+        core2.seq = 1;
+        core2.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
+        assert!(set_full_width_if_connected_conn(&mut core2, &mut p2, 77, false));
+        let close2 = transfer_pending_to_late_conn(&mut core2, &mut p2);
+        assert!(!close2, "transfer_pending_to_late_conn must be 0-I/O and keep connection alive");
+        assert!(p2.written.is_empty(), "transfer_pending_to_late_conn must write 0 frames");
+        assert_eq!(core2.pending_fw_clears, vec![77]);
+        assert!(!core2.late.is_empty());
+        // Calling flush_fw_clears while late owes Out(1) must also defer without blocking!
+        assert!(core2.flush_fw_clears(&mut p2));
+        assert!(p2.written.is_empty(), "flush_fw_clears must defer while core.late has owed answers");
+        assert_eq!(core2.pending_fw_clears, vec![77]);
     }
 }

@@ -57,6 +57,7 @@ fn out_with(preedit: &str) -> Out {
         handled: true,
         pending: false,
         pred_pending: false,
+        full_width: false,
         commit: vec![],
         cursor_utf16: preedit.len() as u32,
         preedit,
