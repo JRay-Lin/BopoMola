@@ -894,7 +894,7 @@ public final class JsignCLI {
                 [AllowEmptyCollection()][byte[]]$Value = @()
             )
             $len = $Value.Length
-            $hdr = if ($len -lt 128) {
+            [byte[]]$hdr = if ($len -lt 128) {
                 [byte[]]@($Tag, [byte]$len)
             } elseif ($len -lt 256) {
                 [byte[]]@($Tag, [byte]0x81, [byte]$len)
