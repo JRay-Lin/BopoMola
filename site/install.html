@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>善解注音輸入法下載｜Mac、Windows 11、Linux 安裝教學</title>
-<meta name="description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
+<meta name="description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版通過 Apple 公證並支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供具 Authenticode 數位簽章的 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
 <meta property="og:title" content="善解注音輸入法下載｜Mac、Windows 11、Linux 安裝教學">
-<meta property="og:description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
+<meta property="og:description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版通過 Apple 公證並支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供具 Authenticode 數位簽章的 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bopomola.dev/install">
 <meta property="og:site_name" content="善解輸入法">
@@ -17,7 +17,7 @@
 <meta property="og:image:alt" content="善解輸入法（BopoMola）：朱紅「解」字印章與海藍曼波魚副識別，標語「善解，所以選對。」支援 macOS 與 Windows（注音、雙拼、漢語拼音）">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="善解注音輸入法下載｜Mac、Windows 11、Linux 安裝教學">
-<meta name="twitter:description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
+<meta name="twitter:description" content="下載善解免費開源繁體輸入法（注音、雙拼、漢語拼音）。Mac 版通過 Apple 公證並支援 Apple 晶片與 macOS 14 以上；Windows 10 22H2／11 提供具 Authenticode 數位簽章的 x64 與 ARM64 安裝檔與 MSI；Linux 版提供 Ubuntu／Debian（APT）與 Fedora（DNF）官方簽章套件庫。">
 <meta name="twitter:image" content="https://bopomola.dev/og.png?v=4">
 <link rel="canonical" href="https://bopomola.dev/install">
 <meta name="theme-color" content="#F6F1E7" media="(prefers-color-scheme: light)">
@@ -46,7 +46,7 @@
 <main>
 
 <h1>安裝善解輸入法</h1>
-<p class="sub">支援 macOS 14（Sonoma）以上（Apple 晶片）、<a href="#windows">Windows 10 22H2／11（x64 與 ARM64，皆支援 32 位元程式）</a>與 <a href="#linux">Linux（Ubuntu／Debian／Fedora，x86_64 與 ARM64）</a>，內建注音、雙拼與漢語拼音。善解是開源軟體（Apache-2.0），除了檢查更新不連網。</p>
+<p class="sub">支援 macOS 14（Sonoma）以上（Apple 晶片）、<a href="#windows">Windows 10 22H2／11（x64 與 ARM64，皆支援 32 位元程式）</a>與 <a href="#linux">Linux（Ubuntu／Debian／Fedora，x86_64 與 ARM64）</a>，內建注音、雙拼與漢語拼音。善解是開源軟體（Apache-2.0），除了檢查更新不連網；三平台皆具官方簽章與驗證：macOS 經 Apple Developer ID 簽章與 Apple 公證，Windows 具 Authenticode 數位簽章，Linux 套件庫與手動下載校驗檔以離線 Ed25519 GPG 主金鑰認證的簽章子金鑰簽章。</p>
 
 <ul class="toc" aria-label="本頁目錄">
   <li><a href="#download">macOS 安裝程式</a></li><li><a href="#homebrew">Homebrew（macOS）</a></li><li><a href="#first-use">第一次使用（macOS）</a></li>
@@ -56,6 +56,7 @@
 
 <h2 id="download">Mac 注音輸入法下載：macOS 安裝程式（推薦）</h2>
 <p>到 GitHub Releases 下載 <code>bopomola-&lt;版本&gt;-macos-installer.zip</code>（v1.0.0 為 <code>bopomola-installer-&lt;版本&gt;.zip</code>，v0.9.1 及以前為 <code>shanjie-installer-&lt;版本&gt;.zip</code>），解壓縮後打開「安裝善解輸入法」，照四個步驟：歡迎、安裝、到系統設定加入、試打。</p>
+<p class="note"><strong>簽章與公證：</strong><code>善解輸入法.app</code> 與 <code>安裝善解輸入法.app</code> 皆經 Apple Developer ID Application 數位簽章、啟用 Hardened Runtime，並通過 Apple 公證且附帶公證票據（Notarized &amp; stapled），通過 macOS Gatekeeper 驗證；內建 Sparkle 更新於安裝前驗證 EdDSA 簽章。</p>
 <div class="actions"><a class="btn primary" href="https://github.com/Nanako0129/BopoMola/releases/latest">到 GitHub Releases 下載最新版</a></div>
 <p>歡迎頁有兩個並列的選項，沒有預設：</p>
 <div class="table">
@@ -143,7 +144,7 @@
 </ul>
 
 <h2 id="linux">Linux 注音輸入法下載：Linux 版（Ubuntu／Debian／Fedora）</h2>
-<p>支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45（<code>x86_64</code> 與 <code>arm64</code>／<code>aarch64</code>），支援 IBus（GNOME）與 fcitx5（KDE Plasma 等）。官方套件庫（<code>https://pkg.bopomola.dev</code>）使用離線 Ed25519 主金鑰簽章，設定前請先下載並核對公鑰指紋 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>。</p>
+<p>支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45（<code>x86_64</code> 與 <code>arm64</code>／<code>aarch64</code>），支援 IBus（GNOME）與 fcitx5（KDE Plasma 等）。官方套件庫（<code>https://pkg.bopomola.dev</code>）以離線 Ed25519 主金鑰認證的簽章子金鑰簽章，設定前請先下載並核對公鑰指紋 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>。</p>
 
 <h3>Ubuntu／Debian（官方 APT 套件庫）</h3>
 <p>1. 下載官方簽章公鑰至暫存檔，顯示並核對主指紋（須為 <code>4B8BB98026FF13EF7843713890B6CBC9051F9E24</code>）通過後再安裝至本機（下載或驗證失敗時不會覆寫既有金鑰）：</p>
