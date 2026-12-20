@@ -159,19 +159,38 @@ type R<T> = Result<T, PredidxError>;
 /// (the builder's own check, the tests).
 pub(crate) enum Image {
     Owned(Vec<u8>),
-    Cached(crate::block_cache::BlockFile),
+    Cached {
+        file: crate::block_cache::BlockFile,
+        prefix_fence: Option<Box<crate::block_cache::FenceU32Slice>>,
+    },
 }
 
 impl Image {
     #[cfg(test)]
     pub(crate) fn is_block_cached(&self) -> bool {
-        matches!(self, Image::Cached(_))
+        matches!(self, Image::Cached { .. })
     }
 
     #[cfg(test)]
     pub(crate) fn whole_mapped(&self) -> Option<bool> {
         match self {
-            Image::Cached(bf) => Some(bf.is_mapped()),
+            Image::Cached { file, .. } => Some(file.is_mapped()),
+            Image::Owned(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_fence_heap_bytes(&self) -> usize {
+        match self {
+            Image::Cached { prefix_fence: Some(f), .. } => f.heap_bytes(),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prefix_fence(&self) -> Option<&crate::block_cache::FenceU32Slice> {
+        match self {
+            Image::Cached { prefix_fence, .. } => prefix_fence.as_deref(),
             Image::Owned(_) => None,
         }
     }
@@ -180,7 +199,7 @@ impl Image {
     pub(crate) fn read_exact_at(&self, off: usize, dst: &mut [u8]) {
         match self {
             Image::Owned(b) => dst.copy_from_slice(&b[off..off + dst.len()]),
-            Image::Cached(bf) => bf.read_exact_at(off, dst),
+            Image::Cached { file, .. } => file.read_exact_at(off, dst),
         }
     }
 
@@ -188,14 +207,14 @@ impl Image {
     pub(crate) fn read_array<const N: usize>(&self, off: usize) -> [u8; N] {
         match self {
             Image::Owned(b) => b[off..off + N].try_into().unwrap(),
-            Image::Cached(bf) => bf.read_array::<N>(off),
+            Image::Cached { file, .. } => file.read_array::<N>(off),
         }
     }
 
     pub(crate) fn temp_map(&self) -> Option<crate::mmap::TempMapped> {
         match self {
             Image::Owned(_) => None,
-            Image::Cached(bf) => crate::mmap::TempMapped::from_block_file(bf),
+            Image::Cached { file, .. } => crate::mmap::TempMapped::from_block_file(file),
         }
     }
 
@@ -203,7 +222,7 @@ impl Image {
     pub(crate) fn owned_bytes(&self) -> Option<&[u8]> {
         match self {
             Image::Owned(b) => Some(b),
-            Image::Cached(_) => None,
+            Image::Cached { .. } => None,
         }
     }
 }
@@ -476,7 +495,16 @@ fn check_ents(ents: EntsView<'_>, rd: U32View<'_>, base: &crate::LexStartupView<
 /// entries of its key, each once, so the sum being that of the whole says every prefix of every entry's first syllable has its key and every
 /// bucket is complete: what loading and every key rely on (`LpzCore::build`'s `parent`, `LayerLpz::build`). O(the buckets' total length);
 /// one key's characters are the only allocation.
-fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base: &crate::LexStartupView<'_>, t: &SylTables, first_total: u64) -> R<()> {
+fn check_prefixes(
+    p: PrefixesView<'_>,
+    tab_off: usize,
+    ents: EntsView<'_>,
+    rd: U32View<'_>,
+    base: &crate::LexStartupView<'_>,
+    t: &SylTables,
+    first_total: u64,
+    build_fences: bool,
+) -> R<Option<crate::block_cache::FenceU32Slice>> {
     use PredidxError as E;
     let k = p.len();
     if k >= MAX_KEYS {
@@ -496,6 +524,7 @@ fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base
     if c_at != p.chars.len() as u64 || b_at != p.pos.len() as u64 {
         return Err(E::PrefixLayout);
     }
+    let mut fence_b = build_fences.then(|| crate::block_cache::FenceU32SliceBuilder::new(tab_off, 16));
     let mut key: Vec<char> = Vec::with_capacity(MAX_KEY_CHARS);
     for i in 0..k {
         let kv = p.key(i);
@@ -509,6 +538,9 @@ fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base
         // Numbers against numbers, as the lookup compares them.
         if i > 0 && p.key(i - 1).iter().cmp(kv.iter()) != Ordering::Less {
             return Err(E::PrefixOrder);
+        }
+        if let Some(fb) = &mut fence_b {
+            fb.push(i, kv.iter());
         }
         let bucket = p.bucket(i);
         if bucket.len() == 0 {
@@ -532,7 +564,7 @@ fn check_prefixes(p: PrefixesView<'_>, ents: EntsView<'_>, rd: U32View<'_>, base
     if b_at != first_total {
         return Err(E::BucketTotal);
     }
-    Ok(())
+    Ok(fence_b.and_then(|fb| fb.finish(k)))
 }
 
 /// The capped entries (`ents`, the section's elements) and the overlay bits (`bits`, the section's bytes) against the lexicon core `base`
@@ -592,11 +624,12 @@ struct ValidatedPredidx {
     deltas: Vec<(usize, f64)>,
     found: Vec<bool>,
     lpz: LpzCore,
+    prefix_fence: Option<Box<crate::block_cache::FenceU32Slice>>,
 }
 
 /// Runs container, content hash, binding, all structural checks, overlay-bit extraction, `demote` resolution, and `LpzCore::build_from`
 /// purely over borrowed `&[u8]`, shared by both `load` (in-memory `Image::Owned`) and `open` (`&TempMapped` before unmapping into `BlockFile`).
-fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&Demote>) -> R<ValidatedPredidx> {
+fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&Demote>, build_fences: bool) -> R<ValidatedPredidx> {
     let segs = container(b)?;
     if b[HASH_AT..HASH_AT + 32] != content_hash(b) {
         return Err(PredidxError::Hash);
@@ -615,7 +648,7 @@ fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&De
     crate::lap!("predidx_rd");
     let first_total = check_ents(ents, rd_to_lex, &lv, &sv, &t)?;
     crate::lap!("predidx_ents");
-    check_prefixes(prefixes, ents, rd_to_lex, &lv, &t, first_total)?;
+    let prefix_fence = check_prefixes(prefixes, segs[SEG_KEY_TAB].0, ents, rd_to_lex, &lv, &t, first_total, build_fences)?.map(Box::new);
     crate::lap!("predidx_validate");
     let capped_slice = section(SEG_CAPPED_ENTS).as_chunks::<CAPPED_ENT_BYTES>().0;
     let bits_slice = section(SEG_CAP_BITS);
@@ -626,7 +659,7 @@ fn validate_and_precompute(b: &[u8], base: &Lexicon, lm: &Lm, demote: Option<&De
     let lpz = LpzCore::build_from_with_view(&lv, ents, &t.syls, rd_to_lex, prefixes, lm, &sv);
     drop(sv);
     drop(lv);
-    Ok(ValidatedPredidx { segs, syls: t.syls, overlay_bits, deltas, found, lpz })
+    Ok(ValidatedPredidx { segs, syls: t.syls, overlay_bits, deltas, found, lpz, prefix_fence })
 }
 
 /// Attaches offset-only mapped table handles over `image` without touching any bytes of `image`.
@@ -653,13 +686,13 @@ pub(crate) fn load(image: Arc<Image>, base: Arc<Lexicon>, lm: &Lm, demote: Optio
     let Image::Owned(bytes) = &*image else {
         return Err(PredidxError::Io);
     };
-    let validated = validate_and_precompute(bytes, &base, lm, demote)?;
+    let validated = validate_and_precompute(bytes, &base, lm, demote, false)?;
     Ok(finish_load(validated, image, base, lm))
 }
 
 /// `load` of the file at `path`, opened once and temporarily mapped read-only (`TempMapped`): all checks, `demote` resolution,
 /// and `LpzCore::build_from` run on `&TempMapped`, then `TempMapped` drops completely and the exact same open `File` handle is
-/// wrapped in `Image::Cached(BlockFile)`.
+/// wrapped in `Image::Cached`.
 #[cfg(test)]
 pub(crate) fn open(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option<&Demote>) -> R<CappedCore> {
     open_mode(path, base, lm, demote, crate::engine::AssetMode::MemoryFirst)
@@ -672,12 +705,16 @@ pub(crate) fn open_mode(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option
         crate::mmap::MapError::Io => PredidxError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
     };
+    let build_fences = mode == crate::engine::AssetMode::MemoryFirst;
     if mode == crate::engine::AssetMode::SpeedFirst {
         // SAFETY: as below, for as long as the core lives: a page past a new end is a SIGBUS, this mode's stated posture (docs/spec/models.md §2.2).
         let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
         crate::lap!("predidx_map");
-        let validated = validate_and_precompute(&staged, &base, lm, demote)?;
-        let image = Arc::new(Image::Cached(crate::block_cache::BlockFile::from_mapped(staged.seal())));
+        let validated = validate_and_precompute(&staged, &base, lm, demote, build_fences)?;
+        let image = Arc::new(Image::Cached {
+            file: crate::block_cache::BlockFile::from_mapped(staged.seal()),
+            prefix_fence: None,
+        });
         return Ok(finish_load(validated, image, base, lm));
     }
     let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(|e| match e {
@@ -692,9 +729,13 @@ pub(crate) fn open_mode(path: &Path, base: Arc<Lexicon>, lm: &Lm, demote: Option
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => PredidxError::Size,
     })?;
     crate::lap!("predidx_map");
-    let validated = validate_and_precompute(&temp, &base, lm, demote)?;
+    let mut validated = validate_and_precompute(&temp, &base, lm, demote, build_fences)?;
     drop(temp);
-    let image = Arc::new(Image::Cached(crate::block_cache::BlockFile::from_open_file(Arc::new(file), len)));
+    let prefix_fence = validated.prefix_fence.take();
+    let image = Arc::new(Image::Cached {
+        file: crate::block_cache::BlockFile::from_open_file(Arc::new(file), len),
+        prefix_fence,
+    });
     Ok(finish_load(validated, image, base, lm))
 }
 

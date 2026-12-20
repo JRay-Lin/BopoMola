@@ -18,7 +18,9 @@
 //! (docs/spec/c-abi.md §5.6), validated on a whole-file mapping that is then kept as `BlockFile`'s mapped backing; in tests, a `Vec<u8>`. `parse_staged` checks all invariants the lookups rely on before unmapping; runtime reads fail closed if the file
 //! is externally truncated. R2: errors carry no content.
 
-use crate::block_cache::BlockFile;
+use crate::block_cache::{
+    BlockFile, FenceU24, FenceU24Builder, FenceU32, FenceU32Builder, FenceU32Low24, FenceU64, FenceU64Builder,
+};
 use crate::lm::LmError;
 pub(crate) use crate::mmap::{MapError, TempMapped};
 use std::cmp::Ordering;
@@ -314,6 +316,79 @@ impl MappedBytes {
         }
     }
 
+    #[inline]
+    pub(crate) fn binary_search_u24_subrange_fenced(
+        &self,
+        base_off: usize,
+        sub_lo: usize,
+        sub_hi: usize,
+        target: u32,
+        fence: Option<&FenceU24>,
+    ) -> Result<usize, usize> {
+        if let (MappedBytes::Cached(bf), Some(f)) = (self, fence) {
+            return f.search_subrange(bf, sub_lo, sub_hi, target);
+        }
+        self.binary_search_u24_le(base_off + 3 * sub_lo, sub_hi - sub_lo, target)
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u32_fenced(
+        &self,
+        base_off: usize,
+        n: usize,
+        target: u32,
+        fence: Option<&FenceU32>,
+    ) -> Result<usize, usize> {
+        if let (MappedBytes::Cached(bf), Some(f)) = (self, fence) {
+            return f.search(bf, target);
+        }
+        self.binary_search_u32_le(base_off, n, target)
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u32_subrange_fenced(
+        &self,
+        base_off: usize,
+        sub_lo: usize,
+        sub_hi: usize,
+        target: u32,
+        fence: Option<&FenceU32>,
+    ) -> Result<usize, usize> {
+        if let (MappedBytes::Cached(bf), Some(f)) = (self, fence) {
+            return f.search_subrange(bf, sub_lo, sub_hi, target);
+        }
+        self.binary_search_u32_le(base_off + 4 * sub_lo, sub_hi - sub_lo, target)
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u32_low24_subrange_fenced(
+        &self,
+        base_off: usize,
+        sub_lo: usize,
+        sub_hi: usize,
+        target: u32,
+        fence: Option<&FenceU32Low24>,
+    ) -> Result<(usize, u8), usize> {
+        if let (MappedBytes::Cached(bf), Some(f)) = (self, fence) {
+            return f.search_subrange(bf, sub_lo, sub_hi, target);
+        }
+        self.binary_search_u32_low24_le(base_off + 4 * sub_lo, sub_hi - sub_lo, target)
+    }
+
+    #[inline]
+    pub(crate) fn binary_search_u64_fenced(
+        &self,
+        base_off: usize,
+        n: usize,
+        target: u64,
+        fence: Option<&FenceU64>,
+    ) -> Result<usize, usize> {
+        if let (MappedBytes::Cached(bf), Some(f)) = (self, fence) {
+            return f.search(bf, target);
+        }
+        self.binary_search_u64_le(base_off, n, target)
+    }
+
     pub(crate) fn stream_sha256_hex(&self) -> String {
         match self {
             MappedBytes::Cached(bf) => bf.stream_sha256_hex().expect("read-only model file I/O failed"),
@@ -340,6 +415,8 @@ enum TriLayout {
     V1 {
         /// Section offsets into `raw`: key, total, off, next, count.
         at: [usize; 5],
+        key_fence: Option<FenceU64>,
+        nxt_fence: Option<FenceU32>,
     },
     V2 {
         dense_u: bool,
@@ -364,6 +441,13 @@ enum TriLayout {
         hi_idx: usize,
         hi_back: usize,
         n_hi_back: usize,
+        u_id_fence: Option<FenceU32>,
+        v_u24_fence: Option<FenceU24>,
+        nxt_u24_fence: Option<FenceU24>,
+        tot_ov_fence: Option<FenceU32>,
+        deg_ov_fence: Option<FenceU32>,
+        cnt_ov_fence: Option<FenceU32>,
+        hi_idx_fence: Option<FenceU32>,
     },
 }
 
@@ -414,23 +498,38 @@ impl Tri {
     /// `raw` is the whole file; `v` and `model_sha` (hex) are the bigram model it must be bound to.
     /// Validates every invariant on `&raw` before calling `raw.into_cached()` so the temporary mapping is dropped immediately.
     pub(crate) fn parse_staged(raw: StagedBytes, v: usize, model_sha: &str) -> Result<Tri, LmError> {
-        let (v_u64, d, c, layout) = Self::parse_layout(&raw, v, model_sha)?;
+        let build_fences = matches!(raw, StagedBytes::Staged { .. });
+        let (v_u64, d, c, layout) = Self::parse_layout(&raw, v, model_sha, build_fences)?;
         Ok(Tri { v: v_u64, d, c, raw: raw.into_cached(), layout, tag: OnceLock::new() })
     }
 
-    fn parse_layout(r: &[u8], v: usize, model_sha: &str) -> Result<(u64, f64, usize, TriLayout), LmError> {
+    #[cfg(test)]
+    pub(crate) fn fence_heap_bytes(&self) -> usize {
+        let f = |x: &Option<FenceU32>| x.as_ref().map_or(0, FenceU32::heap_bytes);
+        let f24 = |x: &Option<FenceU24>| x.as_ref().map_or(0, FenceU24::heap_bytes);
+        match &self.layout {
+            TriLayout::V1 { key_fence, nxt_fence, .. } => {
+                key_fence.as_ref().map_or(0, FenceU64::heap_bytes) + f(nxt_fence)
+            }
+            TriLayout::V2 { u_id_fence, v_u24_fence, nxt_u24_fence, tot_ov_fence, deg_ov_fence, cnt_ov_fence, hi_idx_fence, .. } => {
+                f(u_id_fence) + f24(v_u24_fence) + f24(nxt_u24_fence) + f(tot_ov_fence) + f(deg_ov_fence) + f(cnt_ov_fence) + f(hi_idx_fence)
+            }
+        }
+    }
+
+    fn parse_layout(r: &[u8], v: usize, model_sha: &str, build_fences: bool) -> Result<(u64, f64, usize, TriLayout), LmError> {
         let bad = LmError::TriTable;
         if r.len() < 8 {
             return Err(bad);
         }
         match &r[..8] {
-            b if b == MAGIC_V1 => Self::parse_v1_layout(r, v, model_sha),
-            b if b == MAGIC_V2 => Self::parse_v2_layout(r, v, model_sha),
+            b if b == MAGIC_V1 => Self::parse_v1_layout(r, v, model_sha, build_fences),
+            b if b == MAGIC_V2 => Self::parse_v2_layout(r, v, model_sha, build_fences),
             _ => Err(bad),
         }
     }
 
-    fn parse_v1_layout(r: &[u8], v: usize, model_sha: &str) -> Result<(u64, f64, usize, TriLayout), LmError> {
+    fn parse_v1_layout(r: &[u8], v: usize, model_sha: &str, build_fences: bool) -> Result<(u64, f64, usize, TriLayout), LmError> {
         let bad = LmError::TriTable;
         let u32_at = |p: usize| r.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         if r.len() < HEAD_V1 + 4 {
@@ -460,15 +559,25 @@ impl Tri {
         if v1_off(0) != 0 || v1_off(c) as usize != e {
             return Err(bad);
         }
+        let mut key_fb = build_fences.then(|| FenceU64Builder::new(key));
+        let mut nxt_fb = build_fences.then(|| FenceU32Builder::new(nxt, 4));
         for i in 0..c {
             let (lo, hi) = (v1_off(i) as usize, v1_off(i + 1) as usize);
-            if (i > 0 && v1_key(i - 1) >= v1_key(i)) || v1_key(i) >= vv || v1_total(i) == 0 || lo > hi || hi > e {
+            let ki = v1_key(i);
+            if (i > 0 && v1_key(i - 1) >= ki) || ki >= vv || v1_total(i) == 0 || lo > hi || hi > e {
                 return Err(bad);
+            }
+            if let Some(fb) = &mut key_fb {
+                fb.push(i, ki);
             }
             let mut sum = 0u64;
             for j in lo..hi {
-                if v1_next(j) as usize >= v || (j > lo && v1_next(j - 1) >= v1_next(j)) {
+                let w = v1_next(j);
+                if w as usize >= v || (j > lo && v1_next(j - 1) >= w) {
                     return Err(bad);
+                }
+                if let Some(fb) = &mut nxt_fb {
+                    fb.push(j, w);
                 }
                 sum = sum.checked_add(v1_count(j) as u64).ok_or(bad)?;
             }
@@ -478,10 +587,12 @@ impl Tri {
                 return Err(bad);
             }
         }
-        Ok((v as u64, d, c, TriLayout::V1 { at: [key, tot, off, nxt, cnt] }))
+        let key_fence = key_fb.and_then(|fb| fb.finish(c));
+        let nxt_fence = nxt_fb.and_then(|fb| fb.finish(e));
+        Ok((v as u64, d, c, TriLayout::V1 { at: [key, tot, off, nxt, cnt], key_fence, nxt_fence }))
     }
 
-    fn parse_v2_layout(r: &[u8], v: usize, model_sha: &str) -> Result<(u64, f64, usize, TriLayout), LmError> {
+    fn parse_v2_layout(r: &[u8], v: usize, model_sha: &str, build_fences: bool) -> Result<(u64, f64, usize, TriLayout), LmError> {
         let bad = LmError::TriTable;
         if r.len() < HEAD_V2 {
             return Err(bad);
@@ -568,12 +679,17 @@ impl Tri {
         if read_u32_at(r, u_off) != 0 || read_u32_at(r, u_off + 4 * u_len) as usize != c {
             return Err(bad);
         }
+        let mut u_id_fb = (build_fences && !dense_u).then(|| FenceU32Builder::new(u_id, 4));
+        let mut v_u24_fb = build_fences.then(|| FenceU24Builder::new(v_u24));
         let mut prev_u_id = 0u32;
         for row in 0..u_len {
             if !dense_u {
                 let uid = read_u32_at(r, u_id + 4 * row);
                 if uid as usize >= v || (row > 0 && prev_u_id >= uid) {
                     return Err(bad);
+                }
+                if let Some(fb) = &mut u_id_fb {
+                    fb.push(row, uid);
                 }
                 prev_u_id = uid;
             }
@@ -592,11 +708,19 @@ impl Tri {
                 if vi as usize >= v || (i > c_lo && prev_v >= vi) {
                     return Err(bad);
                 }
+                if let Some(fb) = &mut v_u24_fb {
+                    fb.push(i, vi);
+                }
                 prev_v = vi;
             }
         }
 
         // Single-pass O(C + E) cursor validation over contexts, entries, overflows, blk_starts, and bit-exact hi_back.
+        let mut tot_ov_fb = build_fences.then(|| FenceU32Builder::new(tot_ov_idx, 4));
+        let mut deg_ov_fb = build_fences.then(|| FenceU32Builder::new(deg_ov_idx, 4));
+        let mut nxt_u24_fb = build_fences.then(|| FenceU24Builder::new(nxt_u24));
+        let mut cnt_ov_fb = build_fences.then(|| FenceU32Builder::new(cnt_ov_idx, 4));
+        let mut hi_idx_fb = build_fences.then(|| FenceU32Builder::new(hi_idx, 4));
         let mut p_tot = 0usize;
         let mut p_deg = 0usize;
         let mut p_cnt = 0usize;
@@ -615,6 +739,9 @@ impl Tri {
                 if val < 255 {
                     return Err(bad);
                 }
+                if let Some(fb) = &mut tot_ov_fb {
+                    fb.push(p_tot, i as u32);
+                }
                 p_tot += 1;
                 val
             } else {
@@ -629,6 +756,9 @@ impl Tri {
                 let val = read_u32_at(r, deg_ov_val + 4 * p_deg);
                 if val < 255 {
                     return Err(bad);
+                }
+                if let Some(fb) = &mut deg_ov_fb {
+                    fb.push(p_deg, i as u32);
                 }
                 p_deg += 1;
                 val
@@ -652,6 +782,9 @@ impl Tri {
                 if w as usize >= v || (j > cur_e && prev_w >= w) {
                     return Err(bad);
                 }
+                if let Some(fb) = &mut nxt_u24_fb {
+                    fb.push(j, w);
+                }
                 prev_w = w;
                 let cl = r[cnt_low + j];
                 let cnt = if cl == 255 {
@@ -661,6 +794,9 @@ impl Tri {
                     let val = read_u32_at(r, cnt_ov_val + 4 * p_cnt);
                     if val < 255 {
                         return Err(bad);
+                    }
+                    if let Some(fb) = &mut cnt_ov_fb {
+                        fb.push(p_cnt, j as u32);
                     }
                     p_cnt += 1;
                     val
@@ -682,6 +818,9 @@ impl Tri {
                 if got_back.to_bits() != want_back.to_bits() {
                     return Err(bad);
                 }
+                if let Some(fb) = &mut hi_idx_fb {
+                    fb.push(p_hi, i as u32);
+                }
                 p_hi += 1;
             }
             cur_e = next_e;
@@ -692,6 +831,14 @@ impl Tri {
         if cur_e != e || p_tot != n_ov_tot || p_deg != n_ov_deg || p_cnt != n_ov_cnt || p_hi != n_hi_back {
             return Err(bad);
         }
+
+        let u_id_fence = u_id_fb.and_then(|fb| fb.finish(u_len));
+        let v_u24_fence = v_u24_fb.and_then(|fb| fb.finish(c));
+        let nxt_u24_fence = nxt_u24_fb.and_then(|fb| fb.finish(e));
+        let tot_ov_fence = tot_ov_fb.and_then(|fb| fb.finish(n_ov_tot));
+        let deg_ov_fence = deg_ov_fb.and_then(|fb| fb.finish(n_ov_deg));
+        let cnt_ov_fence = cnt_ov_fb.and_then(|fb| fb.finish(n_ov_cnt));
+        let hi_idx_fence = hi_idx_fb.and_then(|fb| fb.finish(n_hi_back));
 
         let layout = TriLayout::V2 {
             dense_u,
@@ -716,6 +863,13 @@ impl Tri {
             hi_idx,
             hi_back,
             n_hi_back,
+            u_id_fence,
+            v_u24_fence,
+            nxt_u24_fence,
+            tot_ov_fence,
+            deg_ov_fence,
+            cnt_ov_fence,
+            hi_idx_fence,
         };
         Ok((v_u64, d, c, layout))
     }
@@ -723,7 +877,7 @@ impl Tri {
     #[inline]
     fn v1_at(&self) -> &[usize; 5] {
         match &self.layout {
-            TriLayout::V1 { at } => at,
+            TriLayout::V1 { at, .. } => at,
             TriLayout::V2 { .. } => unreachable!("v1_at called on SJT30002"),
         }
     }
@@ -781,9 +935,9 @@ impl Tri {
             return None;
         }
         match &self.layout {
-            TriLayout::V1 { at } => {
+            TriLayout::V1 { at, key_fence, .. } => {
                 let k = u as u64 * self.v + v as u64;
-                let mid = self.raw.binary_search_u64_le(at[0], self.c, k).ok()?;
+                let mid = self.raw.binary_search_u64_fenced(at[0], self.c, k, key_fence.as_ref()).ok()?;
                 let e_lo = self.v1_off(mid) as usize;
                 let e_hi = self.v1_off(mid + 1) as usize;
                 let mut kept = 0.0f64;
@@ -823,16 +977,22 @@ impl Tri {
                 hi_idx,
                 hi_back,
                 n_hi_back,
+                u_id_fence,
+                v_u24_fence,
+                tot_ov_fence,
+                deg_ov_fence,
+                cnt_ov_fence,
+                hi_idx_fence,
                 ..
             } => {
                 let row = if *dense_u {
                     u as usize
                 } else {
-                    self.raw.binary_search_u32_le(*u_id, *u_len, u).ok()?
+                    self.raw.binary_search_u32_fenced(*u_id, *u_len, u, u_id_fence.as_ref()).ok()?
                 };
                 let c_lo = self.raw.read_u32_le(*u_off + 4 * row) as usize;
                 let c_hi = self.raw.read_u32_le(*u_off + 4 * (row + 1)) as usize;
-                let rel = self.raw.binary_search_u24_le(*v_u24 + 3 * c_lo, c_hi - c_lo, v).ok()?;
+                let rel = self.raw.binary_search_u24_subrange_fenced(*v_u24, c_lo, c_hi, v, v_u24_fence.as_ref()).ok()?;
                 let idx = c_lo + rel;
 
                 let blk = idx / BLOCK_SIZE;
@@ -845,7 +1005,7 @@ impl Tri {
                     if dl < 255 {
                         dl as usize
                     } else {
-                        let pos = self.raw.binary_search_u32_le(*deg_ov_idx, *n_ov_deg, ci as u32).unwrap();
+                        let pos = self.raw.binary_search_u32_fenced(*deg_ov_idx, *n_ov_deg, ci as u32, deg_ov_fence.as_ref()).unwrap();
                         self.raw.read_u32_le(*deg_ov_val + 4 * pos) as usize
                     }
                 };
@@ -859,12 +1019,12 @@ impl Tri {
                 let tot = if tl < 255 {
                     tl as f64
                 } else {
-                    let pos = self.raw.binary_search_u32_le(*tot_ov_idx, *n_ov_tot, idx as u32).unwrap();
+                    let pos = self.raw.binary_search_u32_fenced(*tot_ov_idx, *n_ov_tot, idx as u32, tot_ov_fence.as_ref()).unwrap();
                     self.raw.read_u64_le(*tot_ov_val + 8 * pos) as f64
                 };
 
                 let back = if deg >= HIGH_DEG_THR as usize {
-                    let pos = self.raw.binary_search_u32_le(*hi_idx, *n_hi_back, idx as u32).unwrap();
+                    let pos = self.raw.binary_search_u32_fenced(*hi_idx, *n_hi_back, idx as u32, hi_idx_fence.as_ref()).unwrap();
                     self.raw.read_f64_le(*hi_back + 8 * pos)
                 } else {
                     let mut cls = [0u8; HIGH_DEG_THR as usize];
@@ -875,7 +1035,7 @@ impl Tri {
                             cl as u32
                         } else {
                             let j = e_lo + offset;
-                            let pos = self.raw.binary_search_u32_le(*cnt_ov_idx, *n_ov_cnt, j as u32).unwrap();
+                            let pos = self.raw.binary_search_u32_fenced(*cnt_ov_idx, *n_ov_cnt, j as u32, cnt_ov_fence.as_ref()).unwrap();
                             self.raw.read_u32_le(*cnt_ov_val + 4 * pos)
                         };
                         kept += cnt as f64 - self.d;
@@ -891,19 +1051,19 @@ impl Tri {
     /// is never below `TRI_FLOOR * p2`.
     pub(crate) fn prob(&self, ctx: TriCtx, w: Option<u32>, p2: f64) -> f64 {
         let found = w.and_then(|w| match &self.layout {
-            TriLayout::V1 { at } => self
+            TriLayout::V1 { at, nxt_fence, .. } => self
                 .raw
-                .binary_search_u32_le(at[3] + 4 * ctx.lo, ctx.hi - ctx.lo, w)
+                .binary_search_u32_subrange_fenced(at[3], ctx.lo, ctx.hi, w, nxt_fence.as_ref())
                 .ok()
                 .map(|rel| self.v1_count(ctx.lo + rel)),
-            TriLayout::V2 { nxt_u24, cnt_low, cnt_ov_idx, cnt_ov_val, n_ov_cnt, .. } => {
-                let rel = self.raw.binary_search_u24_le(*nxt_u24 + 3 * ctx.lo, ctx.hi - ctx.lo, w).ok()?;
+            TriLayout::V2 { nxt_u24, cnt_low, cnt_ov_idx, cnt_ov_val, n_ov_cnt, nxt_u24_fence, cnt_ov_fence, .. } => {
+                let rel = self.raw.binary_search_u24_subrange_fenced(*nxt_u24, ctx.lo, ctx.hi, w, nxt_u24_fence.as_ref()).ok()?;
                 let mid = ctx.lo + rel;
                 let cl = self.raw.read_u8(*cnt_low + mid);
                 let cnt = if cl < 255 {
                     cl as u32
                 } else {
-                    let pos = self.raw.binary_search_u32_le(*cnt_ov_idx, *n_ov_cnt, mid as u32).unwrap();
+                    let pos = self.raw.binary_search_u32_fenced(*cnt_ov_idx, *n_ov_cnt, mid as u32, cnt_ov_fence.as_ref()).unwrap();
                     self.raw.read_u32_le(*cnt_ov_val + 4 * pos)
                 };
                 Some(cnt)

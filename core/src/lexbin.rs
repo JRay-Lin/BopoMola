@@ -543,7 +543,7 @@ impl<'a> CoreView<'a> {
         Ok(())
     }
 
-    fn validate(&self) -> R<Option<crate::digits::Head>> {
+    fn validate(&self, build_fences: bool) -> R<(Option<crate::digits::Head>, Option<crate::digits::DigitFences>)> {
         use LexbinError as E;
         let b = self.b;
         let core = self.core;
@@ -661,12 +661,15 @@ impl<'a> CoreView<'a> {
         if !self.all_entries(wanted) {
             return Err(E::Manual);
         }
-        // G: the digit table (invariants 29-38, `digits::check`), and no table in a file whose `digits.tsv` is marked absent.
-        let head = crate::digits::check(b, &core.digits)?;
+        // G: the digit table (invariants 29-38, `digits::check_with_fences`), and no table in a file whose `digits.tsv` is marked absent.
+        let (head, fences) = match crate::digits::check_with_fences(b, &core.digits, build_fences)? {
+            Some((h, f)) => (Some(h), f),
+            None => (None, None),
+        };
         if head.is_some() && core.meta.src_present >> (SRC_DIGITS - REQUIRED_SOURCES) & 1 == 0 {
             return Err(E::DigitPresence);
         }
-        Ok(head)
+        Ok((head, fences))
     }
 }
 
@@ -744,6 +747,7 @@ fn decode_with_bytes(b: &[u8], bytes: CoreBytes) -> R<Core> {
         base_pool,
         digits,
         digits_head: None,
+        digits_fences: None,
         meta,
         image_hash: None,
         first_syl_off: Box::new([]),
@@ -811,35 +815,38 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn validate(&self) -> R<()> {
         let img = self.image();
-        CoreView { core: self, b: &img }.validate().map(|_| ())
+        CoreView { core: self, b: &img }.validate(false).map(|_| ())
     }
 
     /// Runs `validate` against `self`'s bytes and caches the validated `digits::Head` on `self`.
     fn validate_mut(&mut self) -> R<()> {
-        let (head, dirs) = match &self.bytes {
+        let ((head, fences), dirs) = match &self.bytes {
             CoreBytes::Owned(b) => {
-                let h = CoreView { core: self, b }.validate()?;
+                let hf = CoreView { core: self, b }.validate(false)?;
                 let d = self.compute_lookup_dirs(b);
-                (h, d)
+                (hf, d)
             }
             CoreBytes::Cached(bf) => {
                 let mut v = vec![0u8; bf.len()];
                 bf.read_direct_exact_at(0, &mut v);
-                let h = CoreView { core: self, b: &v }.validate()?;
+                let hf = CoreView { core: self, b: &v }.validate(false)?;
                 let d = self.compute_lookup_dirs(&v);
-                (h, d)
+                (hf, d)
             }
         };
         self.digits_head = head;
+        self.digits_fences = fences.map(Box::new);
         self.first_syl_off = dirs.0;
         self.by_word_fence = dirs.1;
         Ok(())
     }
 
     /// Runs `validate` against an external slice `b` (used by `lexbin::open` to validate `&TempMapped` before dropping it),
-    /// caching the validated `digits::Head` and L1 lookup directories on `self`.
-    fn validate_on(&mut self, b: &[u8]) -> R<()> {
-        self.digits_head = CoreView { core: self, b }.validate()?;
+    /// caching the validated `digits::Head`, optional `DigitFences`, and L1 lookup directories on `self`.
+    fn validate_on(&mut self, b: &[u8], build_fences: bool) -> R<()> {
+        let (head, fences) = CoreView { core: self, b }.validate(build_fences)?;
+        self.digits_head = head;
+        self.digits_fences = fences.map(Box::new);
         self.build_lookup_dirs(b);
         Ok(())
     }
@@ -1004,7 +1011,7 @@ pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64
         // mapped bytes goes through checked indexing (`get`, `le32`/`le64`), so changed contents give wrong scores, never an out-of-bounds read.
         let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
         crate::lap!("lexbin_map");
-        let mut core = check_mapped(&staged, data_dir, names, neutral_delta, verify_hashes)?;
+        let mut core = check_mapped(&staged, data_dir, names, neutral_delta, verify_hashes, false)?;
         core.bytes = CoreBytes::Owned(crate::OwnedBytes::Map(staged.seal()));
         return Ok(core);
     }
@@ -1015,7 +1022,7 @@ pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64
     // unmaps before closing `file` (`SEC-3A-02`).
     let temp = unsafe { crate::mmap::TempMapped::from_open_file(&file, len) }.map_err(map_err)?;
     crate::lap!("lexbin_map");
-    let mut core = check_mapped(&temp, data_dir, names, neutral_delta, verify_hashes)?;
+    let mut core = check_mapped(&temp, data_dir, names, neutral_delta, verify_hashes, true)?;
     drop(temp);
     core.bytes = CoreBytes::Cached(crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(file), len));
     Ok(core)
@@ -1024,7 +1031,7 @@ pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64
 /// The checks of `open` on the mapped image `b`: container, hash, decode, `validate_on`, build settings `names`/`neutral_delta`, source sizes
 /// in `data_dir`, and with `verify_hashes` their SHA-256; an optional source `digits.tsv` the header marks absent must not be there
 /// (`NotFound`; anything else is `Stale`), one it marks present must be. The core returned has empty placeholder bytes and its image hash set.
-fn check_mapped(b: &[u8], data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
+fn check_mapped(b: &[u8], data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool, build_fences: bool) -> R<Core> {
     container(b)?;
     let image_hash: [u8; 32] = b.get(HASH_AT..HASH_AT + 32).and_then(|h| h.try_into().ok()).ok_or(LexbinError::Size)?;
     if image_hash != content_hash(b) {
@@ -1033,7 +1040,7 @@ fn check_mapped(b: &[u8], data_dir: &Path, names: bool, neutral_delta: f64, veri
     crate::lap!("lexbin_hash");
     let mut core = decode_with_bytes(b, CoreBytes::Owned(crate::OwnedBytes::Heap(Box::new([]))))?;
     crate::lap!("lexbin_decode");
-    core.validate_on(b)?;
+    core.validate_on(b, build_fences)?;
     crate::lap!("lexbin_validate");
     if core.meta.names != names || core.meta.neutral_delta_bits != neutral_delta.to_bits() {
         return Err(LexbinError::Settings);
