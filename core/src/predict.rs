@@ -836,6 +836,36 @@ impl IndexCore {
         if matches!(self.ents, Ents::Mapped { .. }) { "mmap" } else { "text" }
     }
 
+    /// Clears cached `CompactDigitWords` entries and frees the backing `Vec` allocation (`CORE-HEAP-SLIM-1` §1.2).
+    pub(crate) fn clear_words_cache(&self) {
+        let mut g = match self.words.lock() {
+            Ok(g) => g,
+            Err(p) => {
+                let g = p.into_inner();
+                self.words.clear_poison();
+                g
+            }
+        };
+        let _ = std::mem::take(&mut *g);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn words_cache_keys(&self) -> Vec<(usize, u64, u64)> {
+        self.words.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, _)| *k).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_words_cache_for_test(&self, key: (usize, u64, u64), val: Arc<CompactDigitWords>) {
+        let mut cache = self.words.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if cache.len() >= MAX_DIGIT_WORDS_CACHE {
+            cache.remove(0);
+        }
+        cache.push((key, val));
+    }
+
     /// The three large tables, for `predidx::encode`.
     pub(crate) fn tables(&self) -> (&Ents, &U32s, &Prefixes) {
         (&self.ents, &self.rd_to_lex, &self.by_prefix)
@@ -1669,6 +1699,9 @@ impl PrefixTabHead {
     }
 }
 
+/// Upper bound on cached `CompactDigitWords` entries per `IndexCore` (`CORE-HEAP-SLIM-1` §1.2).
+pub(crate) const MAX_DIGIT_WORDS_CACHE: usize = 4;
+
 /// What the core part of the index keeps for `lp_z`: the prefix tables and the lookups of a word's entries by model id and by `wix`.
 #[derive(Default)]
 pub(crate) struct LpzCore {
@@ -2285,6 +2318,31 @@ impl Index {
         }
     }
 
+    /// The resident bytes of each of the 12 `LpzCore` fields on the heap (`CORE-HEAP-SLIM-1` §1.4).
+    #[doc(hidden)]
+    pub fn lpz_core_field_bytes(&self) -> Vec<(&'static str, usize)> {
+        let c = &self.core.lpz;
+        // HashMap bucket overhead approximation (hashbrown: next power of two of cap*8/7, min 4).
+        let ids_buckets = if c.ids.is_empty() { 0 } else { (c.ids.capacity() * 8 / 7).next_power_of_two().max(4) };
+        let ids_bytes = ids_buckets * (std::mem::size_of::<(Vec<char>, u32)>() + 1)
+            + if ids_buckets > 0 { 16 } else { 0 }
+            + c.ids.keys().map(|k| k.capacity() * std::mem::size_of::<char>()).sum::<usize>();
+        vec![
+            ("ids", ids_bytes),
+            ("parent", c.parent.len() * std::mem::size_of::<u32>()),
+            ("depth", c.depth.len() * std::mem::size_of::<u16>()),
+            ("tabs", c.tabs.len() * std::mem::size_of::<PrefixTabHead>()),
+            ("tab_off", c.tab_off.len() * std::mem::size_of::<u32>()),
+            ("ecw", c.ecw.len() * std::mem::size_of::<u16>()),
+            ("ev", c.ev.len() * std::mem::size_of::<f64>()),
+            ("leaf_by_wid", c.leaf_by_wid.len() * std::mem::size_of::<u16>()),
+            ("pos_by_wid", c.pos_by_wid.len() * std::mem::size_of::<u32>()),
+            ("first_by_wix", c.first_by_wix.len() * std::mem::size_of::<u32>()),
+            ("chain", c.chain.len() * std::mem::size_of::<(u32, u32)>()),
+            ("chain_leaf", c.chain_leaf.len() * std::mem::size_of::<u16>()),
+        ]
+    }
+
     /// The resident bytes of what this slice adds, item by item (the memory test of contract slowkey-1 §3.5): the core's part and the layer's.
     #[doc(hidden)]
     pub fn lpz_bytes(&self) -> (Vec<(&'static str, usize)>, Vec<(&'static str, usize)>) {
@@ -2774,7 +2832,7 @@ struct CompactDigitRow {
 /// Keeps its owning `Arc<Lexicon>` so syllable names resolve safely for both core-only and pack-layered builds.
 /// Text-lexicon words exceeding the compact `u16` length/syllable bounds (or `u32` pool offsets) spill into
 /// `overflow` (sorted by word bytes; empty / 0 heap bytes on all shipped data).
-struct CompactDigitWords {
+pub(crate) struct CompactDigitWords {
     lex: Arc<Lexicon>,
     word_arena: Box<str>,
     syl_pool: Box<[u32]>,
@@ -2904,6 +2962,11 @@ impl DigitWords {
     /// The dense id (`Ent::wix`) of a word of the set that the lexicon has.
     pub(crate) fn wix(&self, w: &str) -> Option<u32> {
         self.get(w).map(|d| d.wix())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_arc(&self) -> Arc<CompactDigitWords> {
+        self.core.clone()
     }
 
     /// Every word with its best entry (score bits, word length, model id, reading), sorted by word: what a check compares two builds by.
@@ -3124,6 +3187,9 @@ impl Index {
                     match cache.iter().find(|(k, _)| *k == key) {
                         Some((_, existing)) => existing.clone(),
                         None => {
+                            if cache.len() >= MAX_DIGIT_WORDS_CACHE {
+                                cache.remove(0);
+                            }
                             cache.push((key, m.clone()));
                             m
                         }

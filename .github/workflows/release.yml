@@ -1732,7 +1732,7 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $expectedBin = @(
-            'bigram.sjli', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
+            'bigram.sjli', 'english-auto.sjea', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
             'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll'
           ) | Sort-Object
           $expectedPes = @('installer-ca.dll', 'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll') | Sort-Object
@@ -2186,13 +2186,13 @@ jobs:
             throw "error: staging file count mismatch (actual=$($actualSet.Count) expected=$($expectedMap.Count))"
           }
           $wantBinNames = @(
-            'bigram.sjli', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
+            'bigram.sjli', 'english-auto.sjea', 'installer-ca.dll', 'lexicon-core.sjlx', 'predidx-core.sjpi',
             'shanjie-host.exe', 'shanjie-maintain.exe', 'shanjie-settings.exe', 'shanjie_tip.dll', 'shanjie_tip32.dll'
           ) | Sort-Object
           foreach ($arch in @('x64', 'arm64')) {
             $binDir = Join-Path $stagingRoot "$arch\bin"
             $gotBinNames = @(Get-ChildItem -LiteralPath $binDir -Recurse -Force | ForEach-Object { $_.Name } | Sort-Object)
-            if ($gotBinNames.Count -ne 9 -or ($gotBinNames -join ',') -cne ($wantBinNames -join ',')) {
+            if ($gotBinNames.Count -ne 10 -or ($gotBinNames -join ',') -cne ($wantBinNames -join ',')) {
               throw "error: unexpected $arch/bin contents in staging: $($gotBinNames -join ', ')"
             }
           }
@@ -2452,6 +2452,7 @@ jobs:
             # Verify extracted data binaries and Microsoft-signed WinUI 3 payload still match staging-sums.sha256 byte-for-byte.
             foreach ($dataPair in @(
               @{ MsiRel = 'data\lexicon\lexicon-core.sjlx'; StgKey = "$arch/bin/lexicon-core.sjlx" },
+              @{ MsiRel = 'data\lexicon\english-auto.sjea'; StgKey = "$arch/bin/english-auto.sjea" },
               @{ MsiRel = 'data\lexicon\predidx-core.sjpi'; StgKey = "$arch/bin/predidx-core.sjpi" },
               @{ MsiRel = 'data\lm\bigram.sjli';            StgKey = "$arch/bin/bigram.sjli" }
             )) {
@@ -2480,7 +2481,7 @@ jobs:
             if ($winuiChecked -lt 1) {
               throw "error: verified 0 WinUI files for $arch"
             }
-            Write-Host "Verified $arch extracted MSI: 6 signed PEs, 3 untouched data binaries, and $winuiChecked untouched WinUI files"
+            Write-Host "Verified $arch extracted MSI: 6 signed PEs, 4 untouched data binaries, and $winuiChecked untouched WinUI files"
           }
 
           $global:LASTEXITCODE = 0

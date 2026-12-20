@@ -83,6 +83,8 @@
       <Component Id="CLexWordBoost" Directory="LexiconDir" Guid="*"><File Id="FLexWordBoost" Source="$(var.Repo)\data\lexicon\word-boost.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexDigits" Directory="LexiconDir" Guid="*"><File Id="FLexDigits" Source="$(var.Repo)\data\lexicon\digits.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexEnglish" Directory="LexiconDir" Guid="*"><File Id="FLexEnglish" Source="$(var.Repo)\data\lexicon\english.tsv" KeyPath="yes" /></Component>
+      <!-- docs/spec/english-mixed.md §1.2: sorted binary image of english.tsv (build-msi.ps1 builds it into the binaries folder; english.tsv stays installed). -->
+      <Component Id="CLexEngAuto" Directory="LexiconDir" Guid="*"><File Id="FLexEngAuto" Source="$(var.Bin)\english-auto.sjea" KeyPath="yes" /></Component>
       <Component Id="CLexMixed" Directory="LexiconDir" Guid="*"><File Id="FLexMixed" Source="$(var.Repo)\data\lexicon\mixed-words.tsv" KeyPath="yes" /></Component>
 
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>

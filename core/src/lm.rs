@@ -3435,6 +3435,13 @@ impl CappedCore {
         self.index.get()
     }
 
+    /// Clears `IndexCore`'s cached `CompactDigitWords` without initializing the prediction index (`CORE-HEAP-SLIM-1` §1.2).
+    pub(crate) fn clear_words_cache(&self) {
+        if let Some(idx) = self.index.get() {
+            idx.clear_words_cache();
+        }
+    }
+
     /// The two tables `predidx-core.sjpi` holds of a capped core, for `predidx::encode`: the capped entries and the overlay bits. Only the
     /// engine's capped core is written (`with_word_masks`): no pack row and no unseen ceiling, so the other fields are empty.
     pub(crate) fn tables(&self) -> (&CappedEnts, &[u64]) {
