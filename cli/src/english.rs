@@ -466,10 +466,10 @@ impl Sim {
 /// `--digits`: the whole engine as the shell builds it (the table is read from the data directory), with the model.
 fn engine_digits(root: &Path, lm: &Path, switches: Switches, auto: &Auto) -> Result<Engine, String> {
     let mut e = Engine::new(&root.join("data/lexicon"), LAYOUT).map_err(|_| "cannot build the engine")?;
-    eprintln!("english_auto: source={}", e.english_auto_source());
     e.load_lm(lm).map_err(|_| "cannot load the model")?;
     switches.apply(&mut e)?;
     auto.apply(&mut e)?;
+    eprintln!("english_auto: source={}", e.english_auto_source());
     Ok(e)
 }
 
@@ -565,10 +565,10 @@ fn run_keys(root: &Path, keys: &Path, out: &Path, lm: &Path, profile: Profile, s
     let sha = sha256_hex(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| "keys are not UTF-8")?;
     let mut e = cli::replay::build_engine_packs(root, lm, None, None, profile, false, true, cli::replay::PACKS)?;
-    eprintln!("english_auto: source={}", e.english_auto_source());
     e.set_prediction(true).map_err(|_| "cannot set prediction")?;
     switches.apply(&mut e)?;
     auto.apply(&mut e)?;
+    eprintln!("english_auto: source={}", e.english_auto_source());
     if let Some((rho, rho_sym)) = rho {
         e.set_reorder_penalty(rho, rho_sym);
     }

@@ -13415,6 +13415,7 @@ mod en_index_tests {
         assert_eq!(e_mem.english_auto_source(), "mmap");
         let e_spd = Engine::new_with_mode(&tmp, Layout::Standard, None, AssetMode::SpeedFirst).unwrap();
         assert_eq!(e_spd.english_auto_source(), "mmap");
+        drop((e_mem, e_spd));
 
         // (d1) Stale: english.tsv wrong size -> LoadFailed.
         std::fs::write(tmp.join("english.tsv"), b"T\t1\nN\t1\n").unwrap();

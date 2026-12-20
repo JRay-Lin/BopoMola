@@ -122,6 +122,7 @@ grep -q '^bigram.sjli:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the 
 cmp -s "$R/english.tsv" "$(dirname "$0")/../data/lexicon/english.tsv" || fail "Resources/english.tsv differs from data/lexicon/english.tsv"
 "$ROOT/target/release/shanjie-eval" engauto build --lexicon "$ROOT/data/lexicon" --out "$LEXBIN_TMP/english-auto.sjea" 2>/dev/null || fail "shanjie-eval engauto build failed on data/lexicon"
 cmp -s "$R/english-auto.sjea" "$LEXBIN_TMP/english-auto.sjea" || fail "Resources/english-auto.sjea differs from the one rebuilt from data/lexicon/english.tsv"
+grep -q '^english-auto.sjea:' "$R/LICENSES/CC-BY-SA-4.0-attribution.txt" || fail "the attribution file does not list english-auto.sjea"
 # So is chewing-symbols.dat (key scheme 2's symbol menu, docs/spec/keys-and-composition.md §4.1.2: without it the menu is empty and nothing says so), with its licence text and attribution.
 cmp -s "$R/chewing-symbols.dat" "$(dirname "$0")/../data/lexicon/chewing-symbols.dat" || fail "Resources/chewing-symbols.dat differs from data/lexicon/chewing-symbols.dat"
 cmp -s "$R/LICENSES/libchewing-data-CC-BY-4.0.txt" "$ROOT/LICENSES/libchewing-data-CC-BY-4.0.txt" || fail "Resources/LICENSES/libchewing-data-CC-BY-4.0.txt differs from LICENSES/libchewing-data-CC-BY-4.0.txt"

@@ -2032,14 +2032,23 @@ mod tests {
         std::fs::write(&sjea_path, &img).unwrap();
 
         let t = open(&sjea_path, &dir, true, AssetMode::MemoryFirst).unwrap();
-        // Truncate the backing file after opening.
-        std::fs::OpenOptions::new().write(true).open(&sjea_path).unwrap().set_len(16).unwrap();
-        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            t.for_each_word(|_, _| {});
-        }));
-        let err = panic_res.expect_err("truncated .sjea must panic fail-closed");
-        let msg = err.downcast_ref::<&str>().copied().or_else(|| err.downcast_ref::<String>().map(String::as_str)).unwrap_or("");
-        assert_eq!(msg, IO_PANIC_MSG);
+        #[cfg(unix)]
+        {
+            // Truncate the backing file after opening.
+            std::fs::OpenOptions::new().write(true).open(&sjea_path).unwrap().set_len(16).unwrap();
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.for_each_word(|_, _| {});
+            }));
+            let err = panic_res.expect_err("truncated .sjea must panic fail-closed");
+            let msg = err.downcast_ref::<&str>().copied().or_else(|| err.downcast_ref::<String>().map(String::as_str)).unwrap_or("");
+            assert_eq!(msg, IO_PANIC_MSG);
+        }
+        #[cfg(windows)]
+        {
+            // open_regular_file shares read-only, so external write/truncation is blocked by the OS.
+            assert!(std::fs::OpenOptions::new().write(true).open(&sjea_path).is_err());
+        }
+        drop(t);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2109,12 +2118,24 @@ mod tests {
         std::fs::remove_file(wrong_dir.join("english.tsv")).unwrap();
         assert_eq!(open(&sjea_path, &wrong_dir, false, AssetMode::MemoryFirst).err(), Some(SjeaError::Stale));
 
+        drop((mem, spd));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&wrong_dir);
     }
 
     #[test]
     fn sjea_mode_isolation_speed_first_zero_block_cache() {
+        // Purge global cache in a dedicated child process when not already isolated.
+        if std::env::var_os("SHANJIE_SJEA_ISO_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args(["--exact", "english_auto::tests::sjea_mode_isolation_speed_first_zero_block_cache", "--nocapture"])
+                .env("SHANJIE_SJEA_ISO_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated mode test child failed");
+            return;
+        }
         let dir = temp_dir("sjea-iso");
         let text = concat!(
             "T\t1000\nN\t40\nA\t10\n",
@@ -2128,18 +2149,6 @@ mod tests {
         let sjea_path = dir.join(FILE);
         std::fs::write(&sjea_path, &img).unwrap();
 
-        // Purge global cache in a dedicated child process when not already isolated.
-        if std::env::var_os("SHANJIE_SJEA_ISO_CHILD").is_none() {
-            let exe = std::env::current_exe().unwrap();
-            let status = std::process::Command::new(exe)
-                .args(["--exact", "english_auto::tests::sjea_mode_isolation_speed_first_zero_block_cache", "--nocapture"])
-                .env("SHANJIE_SJEA_ISO_CHILD", "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "isolated mode test child failed");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
         crate::block_cache::purge_all();
         let (h0, m0) = crate::block_cache::stats();
         let r0 = crate::block_cache::resident_bytes();
@@ -2155,6 +2164,7 @@ mod tests {
         let mem = open(&sjea_path, &dir, true, AssetMode::MemoryFirst).unwrap();
         assert_eq!(mem.is_whole_mapped(), Some(false));
         assert!(mem.resident_heap_bytes() <= 50 * 1024);
+        drop((mem, spd));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
