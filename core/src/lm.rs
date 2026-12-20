@@ -2,6 +2,9 @@
 //! The Python code is ground truth; float operation order is kept on purpose (no fusing or reordering).
 //! R2: errors carry no content; nothing here formats input text.
 
+use crate::block_cache::{
+    FenceBytes, FenceBytesBuilder, FenceU32, FenceU32Builder, FenceU32Low24, FenceU32Low24Builder, VocabSearchStep,
+};
 use crate::learn::{context_key, fine_key, mid_key, is_single, newword_score, record_key, Learner, Level, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX};
 use crate::lmidx::{self, LmIdxError};
 use crate::engine::AssetMode;
@@ -324,6 +327,13 @@ impl Iterator for U32ChunkIter<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SuccFence<'a> {
+    None,
+    U32 { fence: &'a FenceU32, base_off: usize, sub_lo: usize },
+    Low24 { fence: &'a FenceU32Low24, base_off: usize, sub_lo: usize },
+}
+
 /// Read-only view over a context's sorted little-endian `u32` successor word ids (`Lm::successor_ids`).
 #[derive(Clone, Copy)]
 pub struct Successors<'a> {
@@ -331,6 +341,7 @@ pub struct Successors<'a> {
     off: usize,
     len: usize,
     low24: bool,
+    fence: SuccFence<'a>,
 }
 
 impl<'a> Successors<'a> {
@@ -354,10 +365,22 @@ impl<'a> Successors<'a> {
 
     #[inline]
     pub fn binary_search(&self, key: &u32) -> Result<usize, usize> {
-        if self.low24 {
-            self.raw.binary_search_u32_low24_le(self.off, self.len, *key).map(|(i, _)| i)
-        } else {
-            self.raw.binary_search_u32_le(self.off, self.len, *key)
+        match self.fence {
+            SuccFence::U32 { fence, base_off, sub_lo } => {
+                self.raw.binary_search_u32_subrange_fenced(base_off, sub_lo, sub_lo + self.len, *key, Some(fence))
+            }
+            SuccFence::Low24 { fence, base_off, sub_lo } => {
+                self.raw
+                    .binary_search_u32_low24_subrange_fenced(base_off, sub_lo, sub_lo + self.len, *key, Some(fence))
+                    .map(|(i, _)| i)
+            }
+            SuccFence::None => {
+                if self.low24 {
+                    self.raw.binary_search_u32_low24_le(self.off, self.len, *key).map(|(i, _)| i)
+                } else {
+                    self.raw.binary_search_u32_le(self.off, self.len, *key)
+                }
+            }
         }
     }
 
@@ -380,6 +403,9 @@ enum LmLayout {
         cnt_off: usize,
         /// The back-off weight of each context row.
         ctx_back: IdxTab<f64>,
+        vocab_fence: Option<FenceBytes>,
+        ctx_id_fence: Option<FenceU32>,
+        nxt_fence: Option<FenceU32>,
     },
     V2 {
         voff_off: usize,
@@ -401,6 +427,12 @@ enum LmLayout {
         hi_idx_off: usize,
         hi_back_off: usize,
         n_hi_back: usize,
+        vocab_fence: Option<FenceBytes>,
+        edges_fence: Option<FenceU32Low24>,
+        uni_ov_fence: Option<FenceU32>,
+        tot_ov_fence: Option<FenceU32>,
+        cnt_ov_fence: Option<FenceU32>,
+        hi_idx_fence: Option<FenceU32>,
     },
 }
 
@@ -879,9 +911,9 @@ impl PlainCtx<'_> {
                     SeenIter::V1Chunk { raw: &lm.raw, nxt_off, cnt_off, rem, bufs: None, pos: 0, len: 0 }
                 }
             }
-            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                 let ov_pos = if rem > 0 && *n_ov_cnt > 0 {
-                    match lm.raw.binary_search_u32_le(*cnt_ov_idx_off, *n_ov_cnt, self.lo as u32) {
+                    match lm.raw.binary_search_u32_fenced(*cnt_ov_idx_off, *n_ov_cnt, self.lo as u32, cnt_ov_fence.as_ref()) {
                         Ok(p) | Err(p) => p,
                     }
                 } else {
@@ -1057,6 +1089,52 @@ impl Lm {
         match &self.layout {
             LmLayout::V1 { voff, .. } => matches!(voff, IdxTab::Mapped { img, .. } if img.is_block_cached()),
             LmLayout::V2 { .. } => self.raw.is_block_cached(),
+        }
+    }
+
+    /// Total heap bytes held by this model's 4 KiB fence tables (including any loaded trigram tables).
+    #[cfg(test)]
+    pub(crate) fn fence_heap_bytes(&self) -> usize {
+        let f32 = |x: &Option<FenceU32>| x.as_ref().map_or(0, FenceU32::heap_bytes);
+        let fb = |x: &Option<FenceBytes>| x.as_ref().map_or(0, FenceBytes::heap_bytes);
+        let own = match &self.layout {
+            LmLayout::V1 { vocab_fence, ctx_id_fence, nxt_fence, .. } => {
+                fb(vocab_fence) + f32(ctx_id_fence) + f32(nxt_fence)
+            }
+            LmLayout::V2 { vocab_fence, edges_fence, uni_ov_fence, tot_ov_fence, cnt_ov_fence, hi_idx_fence, .. } => {
+                fb(vocab_fence)
+                    + edges_fence.as_ref().map_or(0, FenceU32Low24::heap_bytes)
+                    + f32(uni_ov_fence)
+                    + f32(tot_ov_fence)
+                    + f32(cnt_ov_fence)
+                    + f32(hi_idx_fence)
+            }
+        };
+        let slot_bytes = |s: &TriSlot| match s {
+            TriSlot::Loaded(Some(t)) => t.fence_heap_bytes(),
+            TriSlot::Deferred { cell, .. } => cell.get().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref()).map_or(0, Tri::fence_heap_bytes),
+            TriSlot::Loaded(None) => 0,
+        };
+        own + slot_bytes(&self.tri_formal) + slot_bytes(&self.tri_chat)
+    }
+
+    /// Own fence bytes only (excluding trigram tables), useful for per-model assertions.
+    #[cfg(test)]
+    pub(crate) fn own_fence_heap_bytes(&self) -> usize {
+        let f32 = |x: &Option<FenceU32>| x.as_ref().map_or(0, FenceU32::heap_bytes);
+        let fb = |x: &Option<FenceBytes>| x.as_ref().map_or(0, FenceBytes::heap_bytes);
+        match &self.layout {
+            LmLayout::V1 { vocab_fence, ctx_id_fence, nxt_fence, .. } => {
+                fb(vocab_fence) + f32(ctx_id_fence) + f32(nxt_fence)
+            }
+            LmLayout::V2 { vocab_fence, edges_fence, uni_ov_fence, tot_ov_fence, cnt_ov_fence, hi_idx_fence, .. } => {
+                fb(vocab_fence)
+                    + edges_fence.as_ref().map_or(0, FenceU32Low24::heap_bytes)
+                    + f32(uni_ov_fence)
+                    + f32(tot_ov_fence)
+                    + f32(cnt_ov_fence)
+                    + f32(hi_idx_fence)
+            }
         }
     }
 
@@ -1536,8 +1614,9 @@ impl Lm {
             }
             return Lm::parse_staged_v2(raw);
         }
+        let build_fences = matches!(raw, StagedBytes::Staged { .. });
         let total_len = raw.len();
-        let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha) = {
+        let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, vocab_fence, ctx_id_fence, nxt_fence, sha) = {
             let b: &[u8] = &raw;
             let idx_b: Option<&[u8]> = idx.as_deref();
             let mut r = Rd(b);
@@ -1589,8 +1668,23 @@ impl Lm {
                 _ => built_voff[i],
             };
             let word = |i: usize| &b[voff_at_i(i) as usize + 2..voff_at_i(i + 1) as usize];
-            if word(0) != b"<s>" || word(1) != b"</s>" || (3..v).any(|i| word(i - 1) >= word(i)) {
+            if word(0) != b"<s>" || word(1) != b"</s>" {
                 return Err(LmError::Format);
+            }
+            let mut vocab_fb = build_fences.then(|| FenceBytesBuilder::new(0, 0));
+            if let Some(fb) = &mut vocab_fb {
+                if v > 2 {
+                    fb.push(2, voff_at_i(2) as usize + 2, word(2));
+                }
+            }
+            for i in 3..v {
+                let wi = word(i);
+                if word(i - 1) >= wi {
+                    return Err(LmError::Format);
+                }
+                if let Some(fb) = &mut vocab_fb {
+                    fb.push(i, voff_at_i(i) as usize + 2, wi);
+                }
             }
             r.take(v.checked_mul(8).ok_or(LmError::Format)?)?;
             let c = r.u32()? as usize;
@@ -1622,6 +1716,8 @@ impl Lm {
             if off_at(0) != 0 || off_at(c) as usize != e {
                 return Err(LmError::Format);
             }
+            let mut ctx_id_fb = build_fences.then(|| FenceU32Builder::new(ctx_id_off, 4));
+            let mut nxt_fb = build_fences.then(|| FenceU32Builder::new(nxt_off, 4));
             let mut built_back = Vec::with_capacity(if back_at.is_some() { 0 } else { c });
             for i in 0..c {
                 let cid = ctx_id_at(i);
@@ -1631,12 +1727,18 @@ impl Lm {
                 if cid >= vmax || (i > 0 && ctx_id_at(i - 1) >= cid) || tot == 0 || lo > hi || hi > e {
                     return Err(LmError::Format);
                 }
+                if let Some(fb) = &mut ctx_id_fb {
+                    fb.push(i, cid);
+                }
                 // back(v): sum (count - D) in file order, then divide once.
                 let mut kept_sum = 0.0f64;
                 for j in lo..hi {
                     let w = nxt_at(j);
                     if w >= vmax || (j > lo && nxt_at(j - 1) >= w) {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut nxt_fb {
+                        fb.push(j, w);
                     }
                     kept_sum += cnt_at(j) as f64 - d;
                 }
@@ -1652,7 +1754,10 @@ impl Lm {
                 Some(h) => h.iter().map(|byte| format!("{byte:02x}")).collect(),
                 None => crate::eval::sha256_hex(b),
             };
-            (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha)
+            let vocab_fence = vocab_fb.and_then(FenceBytesBuilder::finish);
+            let ctx_id_fence = ctx_id_fb.and_then(|fb| fb.finish(c));
+            let nxt_fence = nxt_fb.and_then(|fb| fb.finish(e));
+            (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, vocab_fence, ctx_id_fence, nxt_fence, sha)
         };
         let cached_idx = idx.map(|x| Arc::new(x.into_cached()));
         let voff = match (&cached_idx, voff_at) {
@@ -1680,6 +1785,9 @@ impl Lm {
                 nxt_off,
                 cnt_off,
                 ctx_back,
+                vocab_fence,
+                ctx_id_fence,
+                nxt_fence,
             },
             classes: None,
             sha,
@@ -1694,6 +1802,7 @@ impl Lm {
     /// packed 4-byte edges, overflow tables, and bit-exact `hi_back` (`deg >= 16`) on `&TempMapped` before hashing
     /// and switching to `BlockFile` + 4 KiB `BlockCache`.
     fn parse_staged_v2(raw: StagedBytes) -> Result<Lm, LmError> {
+        let build_fences = matches!(raw, StagedBytes::Staged { .. });
         let (v, c, e_total, n, eos_total, d, layout, sha) = {
             let b: &[u8] = &raw;
             if b.len() < HEADER_V2_LEN || &b[..8] != MAGIC_V2 {
@@ -1797,6 +1906,7 @@ impl Lm {
             if le_u32(b, voff_off) != 0 || le_u32(b, voff_off + 4 * v) as usize != vocab_bytes {
                 return Err(LmError::Format);
             }
+            let mut vocab_fb = build_fences.then(|| FenceBytesBuilder::new(0, 0));
             let mut prev_word: Option<&[u8]> = None;
             for i in 0..v {
                 let s = le_u32(b, voff_off + 4 * i) as usize;
@@ -1828,6 +1938,9 @@ impl Lm {
                                 return Err(LmError::Format);
                             }
                         }
+                        if let Some(fb) = &mut vocab_fb {
+                            fb.push(i, vocab_off + s, wb);
+                        }
                         prev_word = Some(wb);
                     }
                 }
@@ -1837,6 +1950,7 @@ impl Lm {
             if b[uni_low_off] != 0 || b[uni_low_off + 1] != 0 {
                 return Err(LmError::Format);
             }
+            let mut uni_ov_fb = build_fences.then(|| FenceU32Builder::new(uni_ov_idx_off, 4));
             let mut p_uni = 0usize;
             for v_id in 0..v {
                 if b[uni_low_off + v_id] == 255 {
@@ -1845,6 +1959,9 @@ impl Lm {
                     }
                     if le_u64(b, uni_ov_val_off + 8 * p_uni) < 255 {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut uni_ov_fb {
+                        fb.push(p_uni, v_id as u32);
                     }
                     p_uni += 1;
                 }
@@ -1860,6 +1977,10 @@ impl Lm {
             if le_u32(b, ctx_off_off + 4) != le_u32(b, ctx_off_off + 8) {
                 return Err(LmError::Format);
             }
+            let mut tot_ov_fb = build_fences.then(|| FenceU32Builder::new(tot_ov_idx_off, 4));
+            let mut edges_fb = build_fences.then(|| FenceU32Low24Builder::new(edges_off));
+            let mut cnt_ov_fb = build_fences.then(|| FenceU32Builder::new(cnt_ov_idx_off, 4));
+            let mut hi_idx_fb = build_fences.then(|| FenceU32Builder::new(hi_idx_off, 4));
             let mut seen_c = 0usize;
             let mut p_tot = 0usize;
             let mut p_cnt = 0usize;
@@ -1891,6 +2012,9 @@ impl Lm {
                     if val < 255 {
                         return Err(LmError::Format);
                     }
+                    if let Some(fb) = &mut tot_ov_fb {
+                        fb.push(p_tot, v_id as u32);
+                    }
                     p_tot += 1;
                     val
                 } else {
@@ -1907,6 +2031,9 @@ impl Lm {
                     if w_id as usize >= v || (e_idx > lo && w_id <= prev_w) || c_low == 0 {
                         return Err(LmError::Format);
                     }
+                    if let Some(fb) = &mut edges_fb {
+                        fb.push(e_idx, packed);
+                    }
                     prev_w = w_id;
                     let cnt = if c_low == 255 {
                         if p_cnt >= n_ov_cnt || le_u32(b, cnt_ov_idx_off + 4 * p_cnt) as usize != e_idx {
@@ -1915,6 +2042,9 @@ impl Lm {
                         let val = le_u32(b, cnt_ov_val_off + 4 * p_cnt);
                         if val < 255 {
                             return Err(LmError::Format);
+                        }
+                        if let Some(fb) = &mut cnt_ov_fb {
+                            fb.push(p_cnt, e_idx as u32);
                         }
                         p_cnt += 1;
                         val
@@ -1940,6 +2070,9 @@ impl Lm {
                     let got_back = le_f64(b, hi_back_off + 8 * p_hi);
                     if got_back.to_bits() != back.to_bits() {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut hi_idx_fb {
+                        fb.push(p_hi, v_id as u32);
                     }
                     p_hi += 1;
                 }
@@ -1970,6 +2103,12 @@ impl Lm {
                 hi_idx_off,
                 hi_back_off,
                 n_hi_back,
+                vocab_fence: vocab_fb.and_then(FenceBytesBuilder::finish),
+                edges_fence: edges_fb.and_then(|fb| fb.finish(e_total)),
+                uni_ov_fence: uni_ov_fb.and_then(|fb| fb.finish(n_ov_uni)),
+                tot_ov_fence: tot_ov_fb.and_then(|fb| fb.finish(n_ov_tot)),
+                cnt_ov_fence: cnt_ov_fb.and_then(|fb| fb.finish(n_ov_cnt)),
+                hi_idx_fence: hi_idx_fb.and_then(|fb| fb.finish(n_hi_back)),
             };
             (v, c, e_total, n, eos_total, d, layout, sha)
         };
@@ -2003,7 +2142,15 @@ impl Lm {
     }
 
     #[inline]
-    fn v2_resolve_cnt(&self, cnt_ov_idx_off: usize, cnt_ov_val_off: usize, n_ov_cnt: usize, edge_idx: usize, c_low: u8) -> u32 {
+    fn v2_resolve_cnt(
+        &self,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        cnt_ov_fence: Option<&FenceU32>,
+        edge_idx: usize,
+        c_low: u8,
+    ) -> u32 {
         if c_low == 0 {
             io_panic();
         }
@@ -2012,7 +2159,7 @@ impl Lm {
         } else {
             let pos = self
                 .raw
-                .binary_search_u32_le(cnt_ov_idx_off, n_ov_cnt, edge_idx as u32)
+                .binary_search_u32_fenced(cnt_ov_idx_off, n_ov_cnt, edge_idx as u32, cnt_ov_fence)
                 .unwrap_or_else(|_| io_panic());
             let val = self.raw.read_u32_le(cnt_ov_val_off + 4 * pos);
             if val < 255 {
@@ -2026,7 +2173,7 @@ impl Lm {
     fn uni(&self, i: usize) -> u64 {
         match &self.layout {
             LmLayout::V1 { uni_off, .. } => self.raw.read_u64_le(*uni_off + 8 * i),
-            LmLayout::V2 { uni_low_off, uni_ov_idx_off, uni_ov_val_off, n_ov_uni, .. } => {
+            LmLayout::V2 { uni_low_off, uni_ov_idx_off, uni_ov_val_off, n_ov_uni, uni_ov_fence, .. } => {
                 if i >= self.v {
                     io_panic();
                 }
@@ -2036,7 +2183,7 @@ impl Lm {
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*uni_ov_idx_off, *n_ov_uni, i as u32)
+                        .binary_search_u32_fenced(*uni_ov_idx_off, *n_ov_uni, i as u32, uni_ov_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     let val = self.raw.read_u64_le(*uni_ov_val_off + 8 * pos);
                     if val < 255 {
@@ -2062,6 +2209,27 @@ impl Lm {
         }
     }
 
+    #[inline]
+    fn cmp_vocab_with_page_buf(&self, vbuf: &[u8], page_start: usize, s: usize, e: usize, wb: &[u8]) -> std::cmp::Ordering {
+        let page_end = page_start + vbuf.len();
+        if s >= page_start && e <= page_end {
+            return vbuf[s - page_start..e - page_start].cmp(wb);
+        }
+        if s >= page_start && s < page_end && e > page_end {
+            let head = &vbuf[s - page_start..];
+            let cmp_head = head.len().min(wb.len());
+            let ord = head[..cmp_head].cmp(&wb[..cmp_head]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            if wb.len() <= head.len() {
+                return std::cmp::Ordering::Greater;
+            }
+            return self.raw.cmp_bytes_at(page_end, e - page_end, &wb[head.len()..]);
+        }
+        self.raw.cmp_bytes_at(s, e - s, wb)
+    }
+
     /// Vocabulary id; ids 0 and 1 are the sentence markers, the rest are sorted by UTF-8 bytes.
     pub fn word_id(&self, w: &str) -> Option<u32> {
         match w {
@@ -2072,7 +2240,71 @@ impl Lm {
         let wb = w.as_bytes();
         let (mut lo, mut hi) = (2usize, self.v);
         match &self.layout {
-            LmLayout::V1 { voff, .. } => {
+            LmLayout::V1 { voff, uni_off, vocab_fence, .. } => {
+                if let (Some(fence), Some(raw_bf)) = (vocab_fence.as_ref(), self.raw.block_file()) {
+                    let page = match fence.narrow(lo, hi, wb) {
+                        Ok(idx) => return Some(idx as u32),
+                        Err((l, h, p)) => {
+                            lo = l;
+                            hi = h;
+                            p
+                        }
+                    };
+                    if lo >= hi {
+                        return None;
+                    }
+                    if let Some(page) = page {
+                        let page_start = (page as usize) << 12;
+                        let page_end = (page_start + 4096).min(*uni_off);
+                        let mut vbuf = [0u8; 4096];
+                        let nbytes = page_end.saturating_sub(page_start);
+                        raw_bf.read_exact_at(page_start, &mut vbuf[..nbytes]);
+                        let vslice = &vbuf[..nbytes];
+                        if let IdxTab::Mapped { img, off } = voff {
+                            if let Some(voff_bf) = img.block_file() {
+                                let mut used_two = false;
+                                while lo < hi {
+                                    let res = voff_bf
+                                        .search_vocab_with_voff_block(*off, raw_bf.len(), lo, hi, vslice, page_start, 0, 2, wb)
+                                        .or_else(|| {
+                                            if !used_two {
+                                                used_two = true;
+                                                voff_bf.search_vocab_with_voff_two_blocks(*off, raw_bf.len(), lo, hi, vslice, page_start, 0, 2, wb)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    match res {
+                                        Some((VocabSearchStep::Found(mid), _, _)) => return Some(mid as u32),
+                                        Some((VocabSearchStep::NotFound, _, _)) => return None,
+                                        Some((VocabSearchStep::Straddle { mid, start, end }, l, h)) => {
+                                            lo = l;
+                                            hi = h;
+                                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                                std::cmp::Ordering::Less => lo = mid + 1,
+                                                std::cmp::Ordering::Greater => hi = mid,
+                                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let (v0, v1) = voff.get_pair(mid);
+                            let start = v0 as usize + 2;
+                            let end = v1 as usize;
+                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                            }
+                        }
+                        return None;
+                    }
+                }
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let (v0, v1) = voff.get_pair(mid);
@@ -2085,7 +2317,66 @@ impl Lm {
                     }
                 }
             }
-            LmLayout::V2 { voff_off, vocab_off, vocab_bytes, .. } => {
+            LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } => {
+                if let (Some(fence), Some(raw_bf)) = (vocab_fence.as_ref(), self.raw.block_file()) {
+                    let page = match fence.narrow(lo, hi, wb) {
+                        Ok(idx) => return Some(idx as u32),
+                        Err((l, h, p)) => {
+                            lo = l;
+                            hi = h;
+                            p
+                        }
+                    };
+                    if lo >= hi {
+                        return None;
+                    }
+                    if let Some(page) = page {
+                        let page_start = (page as usize) << 12;
+                        let vocab_end = vocab_off.saturating_add(*vocab_bytes);
+                        let page_end = (page_start + 4096).min(vocab_end);
+                        let mut vbuf = [0u8; 4096];
+                        let nbytes = page_end.saturating_sub(page_start);
+                        raw_bf.read_exact_at(page_start, &mut vbuf[..nbytes]);
+                        let vslice = &vbuf[..nbytes];
+                        let mut used_two = false;
+                        while lo < hi {
+                            let res = raw_bf
+                                .search_vocab_with_voff_block(*voff_off, raw_bf.len(), lo, hi, vslice, page_start, *vocab_off, 0, wb)
+                                .or_else(|| {
+                                    if !used_two {
+                                        used_two = true;
+                                        raw_bf.search_vocab_with_voff_two_blocks(*voff_off, raw_bf.len(), lo, hi, vslice, page_start, *vocab_off, 0, wb)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            match res {
+                                Some((VocabSearchStep::Found(mid), _, _)) => return Some(mid as u32),
+                                Some((VocabSearchStep::NotFound, _, _)) => return None,
+                                Some((VocabSearchStep::Straddle { mid, start, end }, l, h)) => {
+                                    lo = l;
+                                    hi = h;
+                                    match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                        std::cmp::Ordering::Less => lo = mid + 1,
+                                        std::cmp::Ordering::Greater => hi = mid,
+                                        std::cmp::Ordering::Equal => return Some(mid as u32),
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let (start, len) = self.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
+                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, start + len, wb) {
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                            }
+                        }
+                        return None;
+                    }
+                }
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let (start, len) = self.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
@@ -2122,8 +2413,8 @@ impl Lm {
             _ => NO_CLASS,
         };
         match &self.layout {
-            LmLayout::V1 { ctx_id_off, ctx_tot_off, off_off, ctx_back, .. } => {
-                let idx = id.and_then(|id| self.raw.binary_search_u32_le(*ctx_id_off, self.c, id).ok());
+            LmLayout::V1 { ctx_id_off, ctx_tot_off, off_off, ctx_back, ctx_id_fence, .. } => {
+                let idx = id.and_then(|id| self.raw.binary_search_u32_fenced(*ctx_id_off, self.c, id, ctx_id_fence.as_ref()).ok());
                 let (lo, hi, tot, back_bits) = match idx {
                     Some(i) => {
                         let pair = self.raw.read_u64_le(*off_off + 4 * i);
@@ -2149,6 +2440,9 @@ impl Lm {
                 hi_idx_off,
                 hi_back_off,
                 n_hi_back,
+                tot_ov_fence,
+                cnt_ov_fence,
+                hi_idx_fence,
                 ..
             } => {
                 let Some(v) = id else {
@@ -2174,7 +2468,7 @@ impl Lm {
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*tot_ov_idx_off, *n_ov_tot, v)
+                        .binary_search_u32_fenced(*tot_ov_idx_off, *n_ov_tot, v, tot_ov_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     let val = self.raw.read_u64_le(*tot_ov_val_off + 8 * pos);
                     if val < 255 {
@@ -2190,14 +2484,14 @@ impl Lm {
                     let mut kept_sum = 0.0f64;
                     for (rel, chunk) in buf[..bytes].chunks_exact(4).enumerate() {
                         let c_low = chunk[3];
-                        let cnt = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, lo + rel, c_low);
+                        let cnt = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), lo + rel, c_low);
                         kept_sum += (cnt as f64) - self.d;
                     }
                     1.0 - kept_sum / (tot as f64)
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*hi_idx_off, *n_hi_back, v)
+                        .binary_search_u32_fenced(*hi_idx_off, *n_hi_back, v, hi_idx_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     self.raw.read_f64_le(*hi_back_off + 8 * pos)
                 };
@@ -2217,14 +2511,14 @@ impl Lm {
             return false;
         }
         match &self.layout {
-            LmLayout::V1 { nxt_off, cnt_off, .. } => {
+            LmLayout::V1 { nxt_off, cnt_off, nxt_fence, .. } => {
                 self.raw
-                    .binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w)
+                    .binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, w, nxt_fence.as_ref())
                     .is_ok_and(|j| self.raw.read_u32_le(*cnt_off + 4 * (ctx.lo + j)) != 0)
             }
-            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
-                match self.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
-                    Ok((j, c_low)) => self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ctx.lo + j, c_low) != 0,
+            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, edges_fence, cnt_ov_fence, .. } => {
+                match self.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, w, edges_fence.as_ref()) {
+                    Ok((j, c_low)) => self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), ctx.lo + j, c_low) != 0,
                     Err(_) => false,
                 }
             }
@@ -2266,8 +2560,8 @@ impl Lm {
         if ctx.lo < ctx.hi {
             if let Some(w) = w {
                 match &self.layout {
-                    LmLayout::V1 { nxt_off, cnt_off, .. } => {
-                        if let Ok(j) = self.raw.binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
+                    LmLayout::V1 { nxt_off, cnt_off, nxt_fence, .. } => {
+                        if let Ok(j) = self.raw.binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, w, nxt_fence.as_ref()) {
                             seen = true;
                             let k = self.raw.read_u32_le(*cnt_off + 4 * (ctx.lo + j));
                             if k != 0 {
@@ -2275,9 +2569,9 @@ impl Lm {
                             }
                         }
                     }
-                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
-                        if let Ok((j, c_low)) = self.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
-                            let k = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ctx.lo + j, c_low);
+                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, edges_fence, cnt_ov_fence, .. } => {
+                        if let Ok((j, c_low)) = self.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, w, edges_fence.as_ref()) {
+                            let k = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), ctx.lo + j, c_low);
                             return (true, (k as f64 - self.d) / (ctx.tot as f64) + back * pb);
                         }
                     }
@@ -2451,8 +2745,26 @@ impl Lm {
     pub fn successor_ids(&self, v: &str) -> Successors<'_> {
         let ctx = self.ctx_of(self.word_id(v));
         match &self.layout {
-            LmLayout::V1 { nxt_off, .. } => Successors { raw: &self.raw, off: *nxt_off + 4 * ctx.lo, len: ctx.hi - ctx.lo, low24: false },
-            LmLayout::V2 { edges_off, .. } => Successors { raw: &self.raw, off: *edges_off + 4 * ctx.lo, len: ctx.hi - ctx.lo, low24: true },
+            LmLayout::V1 { nxt_off, nxt_fence, .. } => Successors {
+                raw: &self.raw,
+                off: *nxt_off + 4 * ctx.lo,
+                len: ctx.hi - ctx.lo,
+                low24: false,
+                fence: match nxt_fence.as_ref() {
+                    Some(f) => SuccFence::U32 { fence: f, base_off: *nxt_off, sub_lo: ctx.lo },
+                    None => SuccFence::None,
+                },
+            },
+            LmLayout::V2 { edges_off, edges_fence, .. } => Successors {
+                raw: &self.raw,
+                off: *edges_off + 4 * ctx.lo,
+                len: ctx.hi - ctx.lo,
+                low24: true,
+                fence: match edges_fence.as_ref() {
+                    Some(f) => SuccFence::Low24 { fence: f, base_off: *edges_off, sub_lo: ctx.lo },
+                    None => SuccFence::None,
+                },
+            },
         }
     }
 
@@ -2515,7 +2827,7 @@ impl Lm {
         let (succ, succ_cnt) = if deg > 0 && deg <= MAX_SUCC_MAT {
             match &self.layout {
                 LmLayout::V1 { nxt_off, cnt_off, .. } => (Some(read_u32_vec(*nxt_off)), Some(read_u32_vec(*cnt_off))),
-                LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+                LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                     let mut succ = Vec::with_capacity(deg);
                     let mut succ_cnt = Vec::with_capacity(deg);
                     let use_direct = deg > 256 && self.raw.block_file().is_some();
@@ -2544,7 +2856,7 @@ impl Lm {
                                         if *n_ov_cnt == 0 {
                                             io_panic();
                                         }
-                                        match self.raw.binary_search_u32_le(*cnt_ov_idx_off, *n_ov_cnt, (start_edge + rel) as u32) {
+                                        match self.raw.binary_search_u32_fenced(*cnt_ov_idx_off, *n_ov_cnt, (start_edge + rel) as u32, cnt_ov_fence.as_ref()) {
                                             Ok(p) => p,
                                             Err(_) => io_panic(),
                                         }
@@ -2926,8 +3238,8 @@ impl PredCtx {
         match &self.succ {
             Some(s) => s.binary_search(&w).ok(),
             None => match &lm.layout {
-                LmLayout::V1 { nxt_off, .. } => lm.raw.binary_search_u32_le(*nxt_off + 4 * self.ctx.lo, self.ctx.hi - self.ctx.lo, w).ok(),
-                LmLayout::V2 { edges_off, .. } => lm.raw.binary_search_u32_low24_le(*edges_off + 4 * self.ctx.lo, self.ctx.hi - self.ctx.lo, w).ok().map(|(j, _)| j),
+                LmLayout::V1 { nxt_off, nxt_fence, .. } => lm.raw.binary_search_u32_subrange_fenced(*nxt_off, self.ctx.lo, self.ctx.hi, w, nxt_fence.as_ref()).ok(),
+                LmLayout::V2 { edges_off, edges_fence, .. } => lm.raw.binary_search_u32_low24_subrange_fenced(*edges_off, self.ctx.lo, self.ctx.hi, w, edges_fence.as_ref()).ok().map(|(j, _)| j),
             },
         }
     }
@@ -2941,10 +3253,10 @@ impl PredCtx {
                 Some(sc) => sc[j],
                 None => match &lm.layout {
                     LmLayout::V1 { cnt_off, .. } => lm.raw.read_u32_le(*cnt_off + 4 * (self.ctx.lo + j)),
-                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                         let edge_idx = self.ctx.lo + j;
                         let c_low = lm.raw.read_u8(*edges_off + 4 * edge_idx + 3);
-                        lm.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, edge_idx, c_low)
+                        lm.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), edge_idx, c_low)
                     }
                 },
             };
@@ -3653,6 +3965,11 @@ fn sort_packs(base: &crate::LexStartupView<'_>, packs: &mut Vec<(u32, u32)>) {
 
 impl CappedCore {
     /// The core's part of the prediction index built from this capped core; `base` is the core view it was capped on.
+    #[cfg(test)]
+    pub(crate) fn prefix_fence_heap_bytes(&self) -> usize {
+        self.index.get().map_or(0, |ic| ic.tables().2.fence_heap_bytes())
+    }
+
     pub(crate) fn index_core(&self, base: Arc<Lexicon>, lm: &Lm) -> crate::predict::IndexCore {
         let ce_tmp = self.ents.temp_map();
         crate::predict::IndexCore::new(base, |lv, r| main_list_with_view(lv, self, ce_tmp.as_ref(), None, r, lm), lm)
@@ -9216,7 +9533,7 @@ pub(crate) mod tests {
     #[test]
     fn successors_bounds_and_search() {
         let empty_raw = MappedBytes::Mem(Vec::new());
-        let empty = Successors { raw: &empty_raw, off: 0, len: 0, low24: false };
+        let empty = Successors { raw: &empty_raw, off: 0, len: 0, low24: false, fence: SuccFence::None };
         assert_eq!(empty.len(), 0);
         assert!(empty.is_empty());
         assert_eq!(empty.get(0), None);
@@ -9230,7 +9547,7 @@ pub(crate) mod tests {
             bytes.extend(x.to_le_bytes());
         }
         let raw = MappedBytes::Mem(bytes);
-        let s = Successors { raw: &raw, off: 0, len: 4, low24: false };
+        let s = Successors { raw: &raw, off: 0, len: 4, low24: false, fence: SuccFence::None };
         assert_eq!(s.len(), 4);
         assert!(!s.is_empty());
         assert_eq!(s.get(0), Some(2));
@@ -11338,5 +11655,377 @@ pub(crate) mod tests {
         assert_eq!((hs1 - hs0) + (ms1 - ms0), 0, "SpeedFirst seen() must do 0 BlockCache locks");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vocab_fence_v1_v2_superlong_and_lock_budget() {
+        if std::env::var_os("SHANJIE_VOCAB_FENCE_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::vocab_fence_v1_v2_superlong_and_lock_budget",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_VOCAB_FENCE_CHILD", "1")
+                .output()
+                .expect("spawn isolated vocab fence child");
+            assert!(
+                out.status.success(),
+                "isolated vocab fence child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // Build vocab containing sentinels, >1500 short words (so voff spans >= 2 4 KiB pages),
+        // a page-tail straddling word, and a >4 KiB super-long word spanning empty pages.
+        let mut word_strs = Vec::new();
+        word_strs.push("<s>".to_string());
+        word_strs.push("</s>".to_string());
+        for i in 0..1200 {
+            word_strs.push(format!("a{i:04}_pad"));
+        }
+        // Super-long word (> 9 KiB) between 'a...' and 'z...' so it spans > 2 empty 4 KiB pages.
+        let super_long = "m".repeat(9500);
+        word_strs.push(super_long.clone());
+        for i in 0..400 {
+            word_strs.push(format!("z{i:04}_pad"));
+        }
+        let words: Vec<&str> = word_strs.iter().map(String::as_str).collect();
+        let uni: Vec<u64> = (0..words.len()).map(|i| if i < 2 { 0 } else { 1 }).collect();
+        let v1_bytes = build_v1_bytes_for_seen(&words, &uni, &[(0, 1, &[(2, 1)])]);
+        let v2_bytes = lm_v2_bytes(&words, &uni, &[(0, 1, &[(2, 1)])]);
+
+        let dir = std::env::temp_dir().join(format!("shanjie-vocab-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("v1.sjlm");
+        let p2 = dir.join("v2.sjlm");
+        std::fs::write(&p1, &v1_bytes).unwrap();
+        std::fs::write(&p2, &v2_bytes).unwrap();
+
+        let lm1 = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm1_spd = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm1_mem = Lm::parse(&v1_bytes).unwrap();
+        let lm2 = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm2_spd = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm2_mem = Lm::parse(&v2_bytes).unwrap();
+
+        assert!(lm1.own_fence_heap_bytes() > 0);
+        assert!(lm2.own_fence_heap_bytes() > 0);
+        assert_eq!(lm1_spd.own_fence_heap_bytes(), 0);
+        assert_eq!(lm1_mem.own_fence_heap_bytes(), 0);
+        assert_eq!(lm2_spd.own_fence_heap_bytes(), 0);
+        assert_eq!(lm2_mem.own_fence_heap_bytes(), 0);
+
+        // Full parity across all words + sentinels + misses.
+        for (i, w) in words.iter().enumerate() {
+            assert_eq!(lm1.word_id(w), Some(i as u32), "V1 word_id({i})");
+            assert_eq!(lm2.word_id(w), Some(i as u32), "V2 word_id({i})");
+        }
+        for miss in ["", "0000", "a0500_pae", "mmmm", &"m".repeat(9501), "zzzz"] {
+            assert_eq!(lm1.word_id(miss), None, "V1 miss {miss:?}");
+            assert_eq!(lm2.word_id(miss), None, "V2 miss {miss:?}");
+        }
+
+        // Lock-budget assertions on V2 (voff in BlockFile!).
+        let LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } = &lm2.layout else {
+            panic!("expected V2");
+        };
+        let vf = vocab_fence.as_ref().unwrap();
+        let v_end = vocab_off + vocab_bytes;
+
+        let mut checked_1p = 0usize;
+        let mut checked_2p = 0usize;
+        let mut checked_straddle = 0usize;
+        for (i, w) in words.iter().enumerate().skip(2) {
+            let (s, len) = lm2.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, i);
+            let e = s + len;
+            let p_s = s >> 12;
+            let p_e = (e.saturating_sub(1)) >> 12;
+            let is_straddle = p_s != p_e && e <= v_end;
+            let narrowed = vf.narrow(2, lm2.v, w.as_bytes());
+            if narrowed.is_ok() {
+                // Fence hit -> 0 locks!
+                let (h0, m0) = crate::block_cache::stats();
+                assert_eq!(lm2.word_id(w), Some(i as u32));
+                let (h1, m1) = crate::block_cache::stats();
+                assert_eq!((h1 - h0) + (m1 - m0), 0);
+                continue;
+            }
+            let Err((lo, hi, _)) = narrowed else { unreachable!() };
+            let vp0 = (voff_off + 4 * lo) >> 12;
+            let vp1 = (voff_off + 4 * (hi + 1) - 1) >> 12;
+
+            let (h0, m0) = crate::block_cache::stats();
+            assert_eq!(lm2.word_id(w), Some(i as u32));
+            let (h1, m1) = crate::block_cache::stats();
+            let locks = (h1 - h0) + (m1 - m0);
+
+            if is_straddle {
+                assert!(locks <= 4, "straddle word {i} locks={locks} > 4");
+                checked_straddle += 1;
+            } else if vp0 == vp1 {
+                assert!(locks <= 2, "single-page voff word {i} ({w:?}) s={s} e={e} p_s={p_s} lo={lo} hi={hi} locks={locks} > 2");
+                checked_1p += 1;
+            } else if vp1 == vp0 + 1 {
+                assert!(locks <= 3, "two-page voff word {i} ({w:?}) s={s} e={e} p_s={p_s} voff_off={voff_off} lo={lo} hi={hi} vp0={vp0} vp1={vp1} locks={locks} > 3");
+                checked_2p += 1;
+            }
+        }
+        // Also check super-long word lookup directly: <= 4 locks (actually 0 or 3-4).
+        let (h0, m0) = crate::block_cache::stats();
+        assert_eq!(lm2.word_id(&super_long), Some(1202));
+        let (h1, m1) = crate::block_cache::stats();
+        assert!((h1 - h0) + (m1 - m0) <= 4);
+
+        println!("vocab_fence V2 lock checks: 1p={checked_1p}, 2p={checked_2p}, straddle={checked_straddle}");
+        assert!(checked_1p > 0, "expected >= 1 single-page voff word tested");
+        assert!(checked_straddle > 0, "expected >= 1 straddling word tested");
+
+        // Also test a word cluster whose voff explicitly straddles a 4 KiB page boundary (1024-entry mark).
+        let mut big_words = vec!["<s>".to_string(), "</s>".to_string()];
+        // Put 2500 tiny 2-byte words ("a000".."a2499" -> 4 bytes each => 1024 words = 4096 B, spanning voff page boundary!).
+        for i in 0..1050 {
+            big_words.push(format!("{i:04}"));
+        }
+        let bw: Vec<&str> = big_words.iter().map(String::as_str).collect();
+        let bu: Vec<u64> = (0..bw.len()).map(|i| if i < 2 { 0 } else { 1 }).collect();
+        let b2 = lm_v2_bytes(&bw, &bu, &[(0, 1, &[(2, 1)])]);
+        let pb2 = dir.join("v2_2pvoff.sjlm");
+        std::fs::write(&pb2, &b2).unwrap();
+        let lmb2 = Lm::load_opts_mode(&pb2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        if let LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } = &lmb2.layout {
+            let vf = vocab_fence.as_ref().unwrap();
+            let mut seen_2p = 0usize;
+            for (i, w) in bw.iter().enumerate().skip(2) {
+                if let Err((lo, hi, _)) = vf.narrow(2, lmb2.v, w.as_bytes()) {
+                    let vp0 = (voff_off + 4 * lo) >> 12;
+                    let vp1 = (voff_off + 4 * (hi + 1) - 1) >> 12;
+                    let (s, len) = lmb2.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, i);
+                    let is_straddle = (s >> 12) != ((s + len - 1) >> 12);
+                    if vp1 == vp0 + 1 && !is_straddle {
+                        let (h0, m0) = crate::block_cache::stats();
+                        assert_eq!(lmb2.word_id(w), Some(i as u32));
+                        let (h1, m1) = crate::block_cache::stats();
+                        assert!((h1 - h0) + (m1 - m0) <= 3, "2p voff word {i} locks={}", (h1 - h0) + (m1 - m0));
+                        seen_2p += 1;
+                    }
+                }
+            }
+            println!("vocab_fence V2 explicit 2p voff words checked: {seen_2p}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_assets_fence_heap_budget_and_lookup_drop() {
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        let lm_path = data_dir.join("lm/bigram.sjlm");
+        if !lm_path.exists() {
+            println!("skipping shipped_assets_fence_heap_budget_and_lookup_drop: no data/lm/bigram.sjlm");
+            return;
+        }
+        if std::env::var_os("SHANJIE_FENCE_BUDGET_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::shipped_assets_fence_heap_budget_and_lookup_drop",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_FENCE_BUDGET_CHILD", "1")
+                .output()
+                .expect("spawn isolated fence budget child");
+            assert!(
+                out.status.success(),
+                "isolated fence budget child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // Load bigram + both trigram tables + colloquial LM in MemoryFirst and SpeedFirst.
+        let lm_mem = Lm::load_opts_mode(&lm_path, true, true, &[Profile::Chat, Profile::Formal], AssetMode::MemoryFirst).unwrap();
+        let lm_spd = Lm::load_opts_mode(&lm_path, true, true, &[Profile::Chat, Profile::Formal], AssetMode::SpeedFirst).unwrap();
+        let colloq_path = data_dir.join("lm/colloquial.sjlm");
+        let colloq_mem = Lm::load_opts_mode(&colloq_path, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let colloq_spd = Lm::load_opts_mode(&colloq_path, false, false, &[], AssetMode::SpeedFirst).unwrap();
+
+        // Build lexicon-core.sjlx & predidx-core.sjpi in temp dir to measure ALL shipped assets.
+        let tmp = std::env::temp_dir().join(format!("shanjie-fence-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let lex_dir = data_dir.join("lexicon");
+        let sjlx_bytes = crate::lexbin::build_image(&lex_dir).expect("lexbin build_image");
+        let sjlx_path = tmp.join(crate::engine::LEXICON_BIN_FILE);
+        std::fs::write(&sjlx_path, &sjlx_bytes).unwrap();
+        let core_mem = std::sync::Arc::new(
+            crate::lexbin::open(&sjlx_path, &lex_dir, true, crate::tone3::neutral_delta(), false, AssetMode::MemoryFirst).unwrap(),
+        );
+        let core_spd = std::sync::Arc::new(
+            crate::lexbin::open(&sjlx_path, &lex_dir, true, crate::tone3::neutral_delta(), false, AssetMode::SpeedFirst).unwrap(),
+        );
+        let digits_mem = crate::digits::DigitTable::of_core(core_mem.clone()).expect("digits mem");
+        let digits_spd = crate::digits::DigitTable::of_core(core_spd.clone()).expect("digits spd");
+        let digits_txt = crate::digits::DigitTable::parse(&std::fs::read_to_string(lex_dir.join("digits.tsv")).unwrap()).expect("digits txt");
+        assert!(digits_mem.same_as(&digits_txt).is_ok());
+
+        let base_mem = std::sync::Arc::new(Lexicon::over(core_mem.clone()));
+        let demote_text = std::fs::read_to_string(lex_dir.join("demote.tsv")).unwrap();
+        let demote = Demote::parse(&demote_text);
+        let capped_built = crate::engine::capped_core_streamed(&base_mem, &lex_dir, &lm_mem, demote.as_ref()).expect("capped_core_streamed");
+        let sjpi_bytes = crate::predidx::encode(
+            &capped_built,
+            &capped_built.index_core(base_mem.clone(), &lm_mem),
+            &crate::predidx::Bind::of(&base_mem, &lm_mem),
+            "test-fence",
+        );
+        let sjpi_path = tmp.join("predidx-core.sjpi");
+        std::fs::write(&sjpi_path, &sjpi_bytes).unwrap();
+        let capped_mem = crate::predidx::open_mode(&sjpi_path, base_mem.clone(), &lm_mem, demote.as_ref(), AssetMode::MemoryFirst).unwrap();
+        let capped_spd = crate::predidx::open_mode(&sjpi_path, std::sync::Arc::new(Lexicon::over(core_spd.clone())), &lm_spd, demote.as_ref(), AssetMode::SpeedFirst).unwrap();
+
+        let b_lm = lm_mem.own_fence_heap_bytes();
+        let b_tri = lm_mem.fence_heap_bytes() - b_lm;
+        let b_colloq = colloq_mem.fence_heap_bytes();
+        let b_digits = digits_mem.fence_heap_bytes();
+        let b_predidx = capped_mem.prefix_fence_heap_bytes();
+        let total = b_lm + b_tri + b_colloq + b_digits + b_predidx;
+        println!(
+            "shipped fence heap bytes: bigram={b_lm} tri={b_tri} colloq={b_colloq} digits={b_digits} predidx={b_predidx} TOTAL={total} ({:.3} MiB)",
+            total as f64 / 1_048_576.0
+        );
+        assert!(b_predidx > 0, "expected non-zero predidx prefix fence bytes in MemoryFirst");
+        assert!(total > 0 && total <= 681_574, "total fence heap {total} exceeds 0.65 MiB (681574 B) budget");
+
+        // SpeedFirst and memory-built tables MUST allocate 0 fence bytes.
+        let spd_total = lm_spd.fence_heap_bytes()
+            + colloq_spd.fence_heap_bytes()
+            + digits_spd.fence_heap_bytes()
+            + capped_spd.prefix_fence_heap_bytes();
+        assert_eq!(spd_total, 0, "SpeedFirst must allocate 0 fence bytes, got {spd_total}");
+        assert_eq!(digits_txt.fence_heap_bytes(), 0, "DigitTable::parse must allocate 0 fence bytes");
+
+        // Verify significant BlockCache lock reduction (>= 30%) comparing fenced vs unfenced lookups
+        // in this isolated single-threaded child after purge_all().
+        let probes = [
+            "今天", "天氣", "真的", "很好", "我們", "一起", "去", "台大", "附近", "吃飯",
+            "程式", "設計", "電腦", "系統", "時間", "問題", "因為", "所以", "可以", "沒有",
+            "台灣", "台北", "新聞", "工作", "生活", "學習", "朋友", "喜歡", "希望", "知道",
+        ];
+        // Collect word ids for valid bigram/trigram probes.
+        let wids: Vec<u32> = probes.iter().filter_map(|w| lm_mem.word_id(w)).collect();
+        assert!(wids.len() >= 20);
+
+        // Unfenced baseline vs Fenced: hoist ctx_of out so we measure word_id + overflow + ctx_id + edge lookups cleanly
+        // across both V1 (`SJLM0001`) and V2 (`SJLM0002`) shipped models!
+        let ctxs: Vec<Ctx> = wids.iter().map(|&id| lm_mem.ctx_of(Some(id))).collect();
+        let measure_arm = |fenced: bool| -> (u64, u64, u64, u64) {
+            crate::block_cache::purge_all();
+            let (h0, m0) = crate::block_cache::stats();
+            for w in &probes {
+                if fenced {
+                    let _ = lm_mem.word_id(w);
+                } else {
+                    let wb = w.as_bytes();
+                    let (mut lo, mut hi) = (2usize, lm_mem.v);
+                    match &lm_mem.layout {
+                        LmLayout::V1 { voff, .. } => {
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let (v0, v1) = voff.get_pair(mid);
+                                let s = v0 as usize + 2;
+                                let l = v1 as usize - s;
+                                match lm_mem.raw.cmp_bytes_at(s, l, wb) {
+                                    std::cmp::Ordering::Less => lo = mid + 1,
+                                    std::cmp::Ordering::Greater => hi = mid,
+                                    std::cmp::Ordering::Equal => break,
+                                }
+                            }
+                        }
+                        LmLayout::V2 { voff_off, vocab_off, vocab_bytes, .. } => {
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let (s, l) = lm_mem.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
+                                match lm_mem.raw.cmp_bytes_at(s, l, wb) {
+                                    std::cmp::Ordering::Less => lo = mid + 1,
+                                    std::cmp::Ordering::Greater => hi = mid,
+                                    std::cmp::Ordering::Equal => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (h1, m1) = crate::block_cache::stats();
+            let l_word = (h1 - h0) + (m1 - m0);
+            for &id in &wids {
+                match &lm_mem.layout {
+                    LmLayout::V1 { ctx_id_off, ctx_id_fence, .. } => {
+                        if fenced {
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*ctx_id_off, lm_mem.c, id, ctx_id_fence.as_ref());
+                        } else {
+                            let _ = lm_mem.raw.binary_search_u32_le(*ctx_id_off, lm_mem.c, id);
+                        }
+                    }
+                    LmLayout::V2 { tot_ov_idx_off, n_ov_tot, tot_ov_fence, hi_idx_off, n_hi_back, hi_idx_fence, .. } => {
+                        if fenced {
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*tot_ov_idx_off, *n_ov_tot, id, tot_ov_fence.as_ref());
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*hi_idx_off, *n_hi_back, id, hi_idx_fence.as_ref());
+                        } else {
+                            let _ = lm_mem.raw.binary_search_u32_le(*tot_ov_idx_off, *n_ov_tot, id);
+                            let _ = lm_mem.raw.binary_search_u32_le(*hi_idx_off, *n_hi_back, id);
+                        }
+                    }
+                }
+            }
+            let (h2, m2) = crate::block_cache::stats();
+            let l_ov = (h2 - h1) + (m2 - m1);
+            for ctx in &ctxs {
+                if ctx.lo < ctx.hi {
+                    match &lm_mem.layout {
+                        LmLayout::V1 { nxt_off, nxt_fence, .. } => {
+                            for &id2 in &wids {
+                                if fenced {
+                                    let _ = lm_mem.raw.binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, id2, nxt_fence.as_ref());
+                                } else {
+                                    let _ = lm_mem.raw.binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, id2);
+                                }
+                            }
+                        }
+                        LmLayout::V2 { edges_off, edges_fence, .. } => {
+                            for &id2 in &wids {
+                                if fenced {
+                                    let _ = lm_mem.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, id2, edges_fence.as_ref());
+                                } else {
+                                    let _ = lm_mem.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, id2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (h3, m3) = crate::block_cache::stats();
+            let l_edge = (h3 - h2) + (m3 - m2);
+            (l_word, l_ov, l_edge, l_word + l_ov + l_edge)
+        };
+        let (uw, uo, ue, unfenced_locks) = measure_arm(false);
+        let (fw, fo, fe, fenced_locks) = measure_arm(true);
+        println!("shipped lookup locks breakdown:");
+        println!("  unfenced: word={uw} ov={uo} edge={ue} total={unfenced_locks}");
+        println!("  fenced:   word={fw} ov={fo} edge={fe} total={fenced_locks}");
+        let drop_pct = (1.0 - fenced_locks as f64 / unfenced_locks as f64) * 100.0;
+        println!("shipped lookup locks: fenced={fenced_locks} vs unfenced={unfenced_locks} ({drop_pct:.1}% drop)");
+        assert!(
+            fenced_locks * 10 <= unfenced_locks * 7,
+            "fenced locks ({fenced_locks}) must drop >= 30% vs unfenced ({unfenced_locks})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

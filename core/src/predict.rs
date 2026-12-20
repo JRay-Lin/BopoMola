@@ -446,7 +446,7 @@ impl Ents {
             Ents::Built(v) => EntsView::Native(v),
             Ents::Mapped { image, off, n } => match &**image {
                 Image::Owned(b) => EntsView::Le(b[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0),
-                Image::Cached(file) => EntsView::Cached { file, off: *off, n: *n },
+                Image::Cached { file, .. } => EntsView::Cached { file, off: *off, n: *n },
             },
         }
     }
@@ -529,7 +529,7 @@ impl U32s {
                         let byte_end = len.checked_mul(4).and_then(|d| byte_off.checked_add(d)).expect("u32 end overflow");
                         U32View::Le(b[byte_off..byte_end].as_chunks::<4>().0)
                     }
-                    Image::Cached(file) => U32View::Cached { file, off: byte_off, n: len },
+                    Image::Cached { file, .. } => U32View::Cached { file, off: byte_off, n: len },
                 }
             }
         }
@@ -677,19 +677,70 @@ impl Prefixes {
     pub(crate) fn len(&self) -> usize {
         self.tab.len() / 4
     }
+    #[inline]
+    fn tab_span(&self, i: usize, word_offset: usize) -> (u32, u32) {
+        match &self.tab {
+            U32s::Built(v) => {
+                let p = i * 4 + word_offset;
+                (v[p], v[p + 1])
+            }
+            U32s::Mapped { image, off, n } => {
+                let p = i * 4 + word_offset;
+                assert!(p + 2 <= *n, "prefix tab index out of bounds");
+                let b = image.read_array::<8>(off + p * 4);
+                (
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                )
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fence_heap_bytes(&self) -> usize {
+        match &self.tab {
+            U32s::Mapped { image, .. } => image.prefix_fence_heap_bytes(),
+            U32s::Built(_) => 0,
+        }
+    }
     /// The characters of key `i` (code points).
     pub(crate) fn key(&self, i: usize) -> U32View<'_> {
-        let t = self.tab.view(i * 4, 4);
-        self.chars.view(t.at(0) as usize, t.at(1) as usize)
+        let (start, len) = self.tab_span(i, 0);
+        self.chars.view(start as usize, len as usize)
     }
     /// The bucket of key `i`.
     pub(crate) fn bucket(&self, i: usize) -> U32View<'_> {
-        let t = self.tab.view(i * 4, 4);
-        self.pos.view(t.at(2) as usize, t.at(3) as usize)
+        let (start, len) = self.tab_span(i, 2);
+        self.pos.view(start as usize, len as usize)
     }
     /// The number of the key `p`: a bisection over the sorted keys, comparing code points (the order `Vec<char>` sorts in).
+    /// When a 4 KiB fence index is attached (`MemoryFirst`), narrows in RAM first with 0 `BlockCache` locks.
     fn find(&self, p: &[char]) -> Option<usize> {
-        crate::search(self.len(), |i| self.key(i).iter().cmp(p.iter().map(|&c| c as u32))).ok()
+        let n = self.len();
+        if let U32s::Mapped { image, .. } = &self.tab {
+            if let Some(fence) = image.prefix_fence() {
+                if p.len() <= crate::predidx::MAX_KEY_CHARS {
+                    let mut buf = [0u32; crate::predidx::MAX_KEY_CHARS];
+                    for (dst, &c) in buf.iter_mut().zip(p.iter()) {
+                        *dst = c as u32;
+                    }
+                    let target = &buf[..p.len()];
+                    let (mut lo, mut hi) = match fence.narrow(target) {
+                        Ok(idx) => return Some(idx),
+                        Err(range) => range,
+                    };
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        match self.key(mid).iter().cmp(target.iter().copied()) {
+                            Ordering::Less => lo = mid + 1,
+                            Ordering::Greater => hi = mid,
+                            Ordering::Equal => return Some(mid),
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        crate::search(n, |i| self.key(i).iter().cmp(p.iter().map(|&c| c as u32))).ok()
     }
     /// The bucket of the prefix `p`, `None` when no entry has it.
     pub(crate) fn get(&self, p: &[char]) -> Option<U32View<'_>> {
