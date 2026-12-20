@@ -34,15 +34,17 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetStockObject, InvalidateRect, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint,
+    FillRect, GetStockObject, InvalidateRect, RedrawWindow, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-    OUT_OUTLINE_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    OUT_OUTLINE_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -57,20 +59,19 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyIcon,
+    DestroyWindow, DispatchMessageW, DrawIconEx, EndDeferWindowPos, EnumChildWindows,
     GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect, IsWindow, LoadCursorW,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, ES_MULTILINE,
-    ES_READONLY, HICON, HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN, IDYES, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, MB_CANCELTRYCONTINUE, MB_DEFBUTTON3, MB_ICONWARNING, MB_YESNO,
-    MSG, SM_CXICON,
-    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY,
-    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, DI_NORMAL, ES_MULTILINE, ES_READONLY, HICON,
+    HMENU, IDC_ARROW, IDCONTINUE, IDTRYAGAIN, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    MB_CANCELTRYCONTINUE, MB_DEFBUTTON3, MB_ICONWARNING, MB_YESNO, MSG, SM_CXICON, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
 };
 
 const APP_ICON_RES_ID: usize = 1;
@@ -330,6 +331,21 @@ struct UiState {
     /// Control id that had keyboard focus when the window was last deactivated (restored on reactivation).
     /// Cleared whenever the controls are rebuilt (page change), since the controls it names are gone.
     saved_focus: Option<usize>,
+    /// Unified reentrancy guard covering `handle_dpi_changed`, `relayout_page_controls`, and
+    /// `rebuild_page_controls`. While true, reentrant calls only record pending state.
+    layout_busy: bool,
+    /// Latest-wins pending DPI change queued while `layout_busy` is true.
+    pending_dpi: Option<(u32, Option<RECT>)>,
+    /// Pending full page control rebuild queued while `layout_busy` is true.
+    pending_rebuild: bool,
+    /// Pending in-place control relayout queued while `layout_busy` is true.
+    pending_relayout: bool,
+    /// Deferred GDI font handles destroyed only after the convergence loop finishes.
+    retired_fonts: Vec<HFONT>,
+    /// Deferred header icon handles destroyed only after the convergence loop finishes.
+    retired_icons: Vec<HICON>,
+    /// Last status line rendered on `Page::Progress` so unchanged progress ticks skip repainting text.
+    last_progress_status: Option<String>,
 }
 
 impl UiState {
@@ -338,6 +354,114 @@ impl UiState {
             // SAFETY: `header_icon` was loaded without `LR_SHARED` via `LoadImageW`.
             unsafe { DestroyIcon(self.header_icon) };
             self.header_icon = std::ptr::null_mut();
+        }
+    }
+
+    fn retire_fonts(&mut self, fonts: Fonts) {
+        for f in [
+            fonts.title,
+            fonts.body,
+            fonts.small,
+            fonts.small_bold,
+            fonts.detail,
+        ] {
+            if !f.is_null() {
+                self.retired_fonts.push(f);
+            }
+        }
+    }
+
+    fn retire_header_icon(&mut self, icon: HICON) {
+        if !icon.is_null() {
+            self.retired_icons.push(icon);
+        }
+    }
+}
+
+/// RAII guard for the unified `UiState::layout_busy` reentrancy lock.
+struct LayoutBusyGuard;
+
+impl LayoutBusyGuard {
+    fn try_acquire() -> Option<Self> {
+        UI.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let st = g.as_mut()?;
+            if st.layout_busy {
+                return None;
+            }
+            st.layout_busy = true;
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for LayoutBusyGuard {
+    fn drop(&mut self) {
+        UI.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.layout_busy = false;
+            }
+        });
+    }
+}
+
+/// RAII guard pairing `WM_SETREDRAW(0)` with `WM_SETREDRAW(1)` during page control rebuild.
+/// Only suspends already-visible windows: Win32 `DefWindowProcW` handles `WM_SETREDRAW(1)` by
+/// unconditionally setting `WS_VISIBLE` without activation, which would break `ShowWindow(SW_SHOW)`
+/// initial focus on startup and expose hidden test windows.
+struct RedrawGuard(HWND);
+
+impl RedrawGuard {
+    fn suspend(hwnd: HWND) -> Self {
+        if !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 } {
+            // SAFETY: suspends redraw on our live visible window until drop restores it.
+            unsafe { SendMessageW(hwnd, WM_SETREDRAW, 0, 0) };
+            Self(hwnd)
+        } else {
+            Self(std::ptr::null_mut())
+        }
+    }
+}
+
+impl Drop for RedrawGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: matches suspend call above and refreshes client + non-client frame on visible window.
+            unsafe {
+                SendMessageW(self.0, WM_SETREDRAW, 1, 0);
+                RedrawWindow(
+                    self.0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+    }
+}
+
+fn drain_retired_gdi_outside_borrow() {
+    let (fonts, icons) = UI.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|st| {
+                (
+                    std::mem::take(&mut st.retired_fonts),
+                    std::mem::take(&mut st.retired_icons),
+                )
+            })
+            .unwrap_or_default()
+    });
+    for f in fonts {
+        if !f.is_null() {
+            // SAFETY: no live child control references retired fonts once layout convergence finishes.
+            unsafe { DeleteObject(f as HGDIOBJ) };
+        }
+    }
+    for icon in icons {
+        if !icon.is_null() {
+            // SAFETY: retired unshared icon handle loaded via LoadImageW.
+            unsafe { DestroyIcon(icon) };
         }
     }
 }
@@ -407,7 +531,7 @@ fn register_class(hinst: HINSTANCE, class_name: &str) {
             );
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: 0,
                 lpfnWndProc: Some(wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
@@ -621,7 +745,7 @@ fn resize_window_keep_top(hwnd: HWND, dpi: u32, client_w_dip: i32, client_h_dip:
     }
 }
 
-fn destroy_children_outside_borrow() {
+fn destroy_children_outside_borrow(parent: HWND) {
     let handles: Vec<HWND> = UI.with(|cell| {
         cell.borrow_mut()
             .as_mut()
@@ -634,6 +758,33 @@ fn destroy_children_outside_borrow() {
     for h in handles {
         if !h.is_null() {
             // SAFETY: child control owned by our main window; no UI RefCell borrow is held.
+            unsafe {
+                if IsWindow(h) != 0 {
+                    DestroyWindow(h);
+                }
+            }
+        }
+    }
+    // Defensive sweep: ensure no untracked child HWND survives a page change.
+    if !parent.is_null() {
+        unsafe extern "system" fn collect_child(child: HWND, lparam: LPARAM) -> BOOL {
+            let out = &mut *(lparam as *mut Vec<HWND>);
+            out.push(child);
+            1
+        }
+        let mut leftovers: Vec<HWND> = Vec::new();
+        // SAFETY: `leftovers` outlives the synchronous `EnumChildWindows` call.
+        unsafe {
+            if IsWindow(parent) != 0 {
+                EnumChildWindows(
+                    parent,
+                    Some(collect_child),
+                    (&mut leftovers as *mut Vec<HWND>) as LPARAM,
+                );
+            }
+        }
+        for h in leftovers {
+            // SAFETY: guard with IsWindow because destroying a child destroys any descendants.
             unsafe {
                 if IsWindow(h) != 0 {
                     DestroyWindow(h);
@@ -862,11 +1013,392 @@ fn handle_page_key(vk: u16, hwnd: HWND) -> bool {
     }
 }
 
+fn is_valid_dpi(dpi: u32) -> bool {
+    (48..=960).contains(&dpi)
+}
+
+fn rects_equal(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+fn progress_status_text_rect(client: &RECT, dpi: u32) -> RECT {
+    let sc = |d: i32| theme::scale_dip(d, dpi);
+    let margin = sc(MARGIN_DIP);
+    let content_w = (client.right - client.left - 2 * margin).max(sc(200));
+    let body_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP);
+    let bar_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 32);
+    RECT {
+        left: margin,
+        top: body_y,
+        right: margin + content_w,
+        bottom: bar_y,
+    }
+}
+
+fn compute_control_rects(
+    page: &Page,
+    cw: i32,
+    ch: i32,
+    dpi: u32,
+    is_medium: bool,
+) -> Vec<(usize, i32, i32, i32, i32)> {
+    let sc = |d: i32| theme::scale_dip(d, dpi);
+    let margin = sc(MARGIN_DIP);
+    let btn_h = sc(BUTTON_HEIGHT_DIP);
+    let btn_gap = sc(BUTTON_GAP_DIP);
+    let bottom_y = ch - sc(VERTICAL_INSET_DIP) - btn_h;
+    let content_w = (cw - 2 * margin).max(sc(200));
+    let body_end_y_dip =
+        VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + SEAL_SIZE_DIP + ROW_GAP_DIP + 54;
+
+    let mut out = Vec::new();
+    let push_btn_row = |out: &mut Vec<(usize, i32, i32, i32, i32)>, items: &[(usize, i32)]| {
+        let total: i32 =
+            items.iter().map(|&(_, w)| sc(w)).sum::<i32>() + btn_gap * (items.len() as i32 - 1);
+        let mut x = cw - margin - total;
+        for &(id, w_dip) in items {
+            let bw = sc(w_dip);
+            out.push((id, x, bottom_y, bw, btn_h));
+            x += bw + btn_gap;
+        }
+    };
+
+    match page {
+        Page::WelcomeInstall { .. } => {
+            out.push((ID_BTN_DISCLOSURE, margin, sc(body_end_y_dip), sc(104), sc(24)));
+            push_btn_row(&mut out, &[(ID_BTN_SECONDARY, 84), (ID_BTN_PRIMARY, 92)]);
+        }
+        Page::WelcomeUpgrade { .. } => {
+            out.push((
+                ID_BTN_DISCLOSURE,
+                margin,
+                sc(body_end_y_dip + 12),
+                sc(104),
+                sc(24),
+            ));
+            push_btn_row(&mut out, &[(ID_BTN_SECONDARY, 84), (ID_BTN_PRIMARY, 92)]);
+        }
+        Page::WelcomeMaintain { .. } => {
+            push_btn_row(
+                &mut out,
+                &[
+                    (ID_BTN_TERTIARY, 84),
+                    (ID_BTN_SECONDARY, 96),
+                    (ID_BTN_PRIMARY, 92),
+                ],
+            );
+        }
+        Page::NewerInstalled { .. } | Page::NotInstalledNotice => {
+            push_btn_row(&mut out, &[(ID_BTN_PRIMARY, 92)]);
+        }
+        Page::UninstallConfirm { .. } => {
+            let chk_y = sc(body_end_y_dip + 6);
+            out.push((ID_CHK_KEEP_SETTINGS, margin, chk_y, content_w, sc(24)));
+            out.push((ID_CHK_KEEP_MEMORY, margin, chk_y + sc(30), content_w, sc(24)));
+            push_btn_row(&mut out, &[(ID_BTN_SECONDARY, 84), (ID_BTN_PRIMARY, 96)]);
+        }
+        Page::Progress { .. } => {
+            let bar_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 32);
+            out.push((ID_PROGRESS_BAR, margin, bar_y, content_w, sc(PROGRESS_HEIGHT_DIP)));
+        }
+        Page::Finish { op, .. } => {
+            let show_lang_btn =
+                matches!(op, OperationKind::Install | OperationKind::Upgrade) && is_medium;
+            if show_lang_btn {
+                push_btn_row(&mut out, &[(ID_BTN_SECONDARY, 124), (ID_BTN_PRIMARY, 92)]);
+            } else {
+                push_btn_row(&mut out, &[(ID_BTN_PRIMARY, 92)]);
+            }
+        }
+        Page::Error { .. } => {
+            let box_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 56);
+            let box_h = sc(DETAIL_HEIGHT_DIP);
+            out.push((ID_DETAIL_EDIT, margin, box_y, content_w, box_h));
+            out.push((
+                ID_BTN_COPY_ERR,
+                margin,
+                box_y + box_h + sc(ROW_GAP_DIP),
+                sc(118),
+                btn_h,
+            ));
+            push_btn_row(&mut out, &[(ID_BTN_PRIMARY, 92)]);
+        }
+    }
+    out
+}
+
+enum LayoutStep {
+    Dpi(u32, Option<RECT>, HWND, u32),
+    Rebuild,
+    Relayout,
+}
+
 fn rebuild_page_controls() {
+    UI.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.pending_rebuild = true;
+        }
+    });
+    run_layout_convergence();
+}
+
+#[allow(dead_code)]
+fn relayout_page_controls() {
+    UI.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.pending_relayout = true;
+        }
+    });
+    run_layout_convergence();
+}
+
+fn run_layout_convergence() {
+    let Some(_busy) = LayoutBusyGuard::try_acquire() else {
+        return;
+    };
+
+    let mut did_work = false;
+    loop {
+        let step = UI.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let st = g.as_mut()?;
+            if let Some((new_dpi, suggested)) = st.pending_dpi.take() {
+                return Some(LayoutStep::Dpi(new_dpi, suggested, st.hwnd, st.dpi));
+            }
+            if st.pending_rebuild {
+                st.pending_rebuild = false;
+                st.pending_relayout = false;
+                return Some(LayoutStep::Rebuild);
+            }
+            if st.pending_relayout {
+                st.pending_relayout = false;
+                return Some(LayoutStep::Relayout);
+            }
+            None
+        });
+
+        let Some(step) = step else {
+            break;
+        };
+
+        match step {
+            LayoutStep::Dpi(new_dpi, suggested, hwnd, cur_dpi) => {
+                if !is_valid_dpi(new_dpi) {
+                    continue;
+                }
+                let mut cur_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                // SAFETY: queries current window rectangle of live window.
+                let has_rect =
+                    !hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut cur_rect) != 0 };
+                if new_dpi == cur_dpi {
+                    match suggested {
+                        None => continue,
+                        Some(r) if has_rect && rects_equal(cur_rect, r) => continue,
+                        Some(_) => {}
+                    }
+                }
+
+                let page_for_resize = if new_dpi != cur_dpi {
+                    let meta = UI.with(|cell| {
+                        cell.borrow().as_ref().map(|st| {
+                            (
+                                st.hinst,
+                                st.title_face,
+                                st.title_outline_only,
+                                st.page.clone(),
+                            )
+                        })
+                    });
+                    let Some((hinst, title_face, title_outline_only, page)) = meta else {
+                        continue;
+                    };
+                    let new_fonts = Fonts::create(new_dpi, title_face, title_outline_only);
+                    // SAFETY: loads an unshared DPI-sized icon handle owned by `UiState`.
+                    let new_icon = unsafe { load_header_icon(hinst, new_dpi) };
+                    UI.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.dpi = new_dpi;
+                            let old_fonts = std::mem::replace(&mut st.fonts, new_fonts);
+                            st.retire_fonts(old_fonts);
+                            let old_icon = std::mem::replace(&mut st.header_icon, new_icon);
+                            st.retire_header_icon(old_icon);
+                            st.pending_relayout = true;
+                        }
+                    });
+                    Some(page)
+                } else {
+                    UI.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.pending_relayout = true;
+                        }
+                    });
+                    None
+                };
+
+                if !hwnd.is_null() {
+                    if let Some(r) = suggested.filter(|r| r.right > r.left && r.bottom > r.top) {
+                        // SAFETY: apply OS-suggested window rect directly (NO SWP_NOMOVE).
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                r.left,
+                                r.top,
+                                r.right - r.left,
+                                r.bottom - r.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    } else if let Some(page) = page_for_resize {
+                        resize_window_keep_top(
+                            hwnd,
+                            new_dpi,
+                            WINDOW_WIDTH_DIP,
+                            target_window_height_dip(&page),
+                        );
+                    }
+                }
+                did_work = true;
+            }
+            LayoutStep::Rebuild => {
+                rebuild_page_controls_inner();
+                did_work = true;
+            }
+            LayoutStep::Relayout => {
+                relayout_page_controls_inner();
+                did_work = true;
+            }
+        }
+    }
+
+    if did_work {
+        let hwnd = UI.with(|cell| cell.borrow().as_ref().map(|st| st.hwnd));
+        if let Some(h) = hwnd.filter(|h| !h.is_null()) {
+            // SAFETY: single non-erasing repaint once convergence finishes.
+            unsafe { InvalidateRect(h, std::ptr::null(), 0) };
+        }
+    }
+
+    // Drain retired GDI objects only after every live control holds the final fonts/icons.
+    drain_retired_gdi_outside_borrow();
+}
+
+fn relayout_page_controls_inner() {
+    let snapshot = UI.with(|cell| {
+        cell.borrow().as_ref().map(|s| {
+            (
+                s.hwnd,
+                s.dpi,
+                s.page.clone(),
+                s.fonts.small,
+                s.fonts.detail,
+                s.cfg.facts.is_plain_medium_user(),
+                s.children.clone(),
+            )
+        })
+    });
+    let Some((hwnd, dpi, page, small_font, detail_font, is_medium, children)) = snapshot else {
+        return;
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: queries client rectangle of live window.
+    unsafe { GetClientRect(hwnd, &mut client) };
+    let cw = client.right - client.left;
+    let ch = client.bottom - client.top;
+    let rects = compute_control_rects(&page, cw, ch, dpi, is_medium);
+
+    let mut updates: Vec<(usize, HWND, i32, i32, i32, i32)> = Vec::new();
+    for (id, h) in children {
+        if h.is_null() || unsafe { IsWindow(h) == 0 } {
+            continue;
+        }
+        if let Some(&(_, x, y, w, bh)) = rects.iter().find(|&&(rid, _, _, _, _)| rid == id) {
+            updates.push((id, h, x, y, w, bh));
+        }
+    }
+
+    if !updates.is_empty() {
+        // SAFETY: batch-repositions existing child controls without destroying or recreating them.
+        let mut hdwp = unsafe { BeginDeferWindowPos(updates.len() as i32) };
+        if !hdwp.is_null() {
+            for &(_, h, x, y, w, bh) in &updates {
+                hdwp = unsafe {
+                    DeferWindowPos(
+                        hdwp,
+                        h,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        w,
+                        bh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                if hdwp.is_null() {
+                    break;
+                }
+            }
+        }
+        if !hdwp.is_null() {
+            // SAFETY: valid HDWP containing all deferred child updates.
+            unsafe { EndDeferWindowPos(hdwp) };
+        } else {
+            for &(_, h, x, y, w, bh) in &updates {
+                // SAFETY: fallback per-control resize/move when DeferWindowPos is unavailable.
+                unsafe {
+                    SetWindowPos(
+                        h,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        w,
+                        bh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    for (id, h, _, _, _, _) in updates {
+        if id == ID_PROGRESS_BAR {
+            continue;
+        }
+        let font = if id == ID_DETAIL_EDIT {
+            detail_font
+        } else {
+            small_font
+        };
+        if !font.is_null() {
+            // SAFETY: updates font on live BUTTON/EDIT control; repaint queued without erasing bg.
+            unsafe {
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 0);
+                InvalidateRect(h, std::ptr::null(), 0);
+            }
+        }
+    }
+}
+
+fn rebuild_page_controls_inner() {
     // Keep focus on the same control when only the page's contents change (e.g. the details disclosure).
-    let prev = UI.with(|cell| cell.borrow().as_ref().map(|st| st.focus_kind)).flatten();
+    let prev = UI
+        .with(|cell| cell.borrow().as_ref().map(|st| st.focus_kind))
+        .flatten();
     let prev_role = focused_role();
-    destroy_children_outside_borrow();
 
     let snapshot = UI.with(|cell| {
         cell.borrow().as_ref().map(|s| {
@@ -885,105 +1417,110 @@ fn rebuild_page_controls() {
         return;
     };
 
+    let redraw_guard = RedrawGuard::suspend(hwnd);
+    destroy_children_outside_borrow(hwnd);
+
     let want_h_dip = target_window_height_dip(&page);
     resize_window_keep_top(hwnd, dpi, WINDOW_WIDTH_DIP, want_h_dip);
 
-    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     // SAFETY: queries client rectangle of live window.
     unsafe { GetClientRect(hwnd, &mut client) };
     let cw = client.right - client.left;
     let ch = client.bottom - client.top;
-
-    let sc = |d: i32| theme::scale_dip(d, dpi);
-    let margin = sc(MARGIN_DIP);
-    let btn_h = sc(BUTTON_HEIGHT_DIP);
-    let btn_gap = sc(BUTTON_GAP_DIP);
-    let bottom_y = ch - sc(VERTICAL_INSET_DIP) - btn_h;
-    let content_w = (cw - 2 * margin).max(sc(200));
+    let rects = compute_control_rects(&page, cw, ch, dpi, is_medium);
+    let rect_of = |target_id: usize| -> (i32, i32, i32, i32) {
+        rects
+            .iter()
+            .find(|&&(id, _, _, _, _)| id == target_id)
+            .map(|&(_, x, y, w, h)| (x, y, w, h))
+            .unwrap_or((0, 0, 0, 0))
+    };
 
     let btn_cls = wide_nul("BUTTON");
     let edit_cls = wide_nul("EDIT");
 
     let mut created: Vec<(usize, HWND)> = Vec::new();
-    let add_btn_row = |out: &mut Vec<(usize, HWND)>, items: &[(usize, &str, i32)]| {
-        // Right-aligned button row: items ordered left-to-right; rightmost is primary.
-        // Created left-to-right so the Tab (z-)order follows the visual order.
-        let total: i32 = items.iter().map(|&(_, _, w)| sc(w)).sum::<i32>() + btn_gap * (items.len() as i32 - 1);
-        let mut x = cw - margin - total;
-        for &(id, label, w_dip) in items {
-            let bw = sc(w_dip);
+    let add_btn_row = |out: &mut Vec<(usize, HWND)>, items: &[(usize, &str)]| {
+        // Created left-to-right (hidden) so Tab (z-)order matches visual order before showing.
+        for &(id, label) in items {
+            let (x, y, bw, bh) = rect_of(id);
             let h = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
                 x,
-                bottom_y,
+                y,
                 bw,
-                btn_h,
+                bh,
                 id,
                 small_font,
             );
             out.push((id, h));
-            x += bw + btn_gap;
         }
     };
-
-    let body_end_y_dip = VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + SEAL_SIZE_DIP + ROW_GAP_DIP + 54;
 
     match &page {
         Page::WelcomeInstall { expanded } => {
             let disc_label = if *expanded { "v 詳細資訊" } else { "> 詳細資訊" };
+            let (x, y, w, h) = rect_of(ID_BTN_DISCLOSURE);
             let dh = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 disc_label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
-                margin,
-                sc(body_end_y_dip),
-                sc(104),
-                sc(24),
+                x,
+                y,
+                w,
+                h,
                 ID_BTN_DISCLOSURE,
                 small_font,
             );
             created.push((ID_BTN_DISCLOSURE, dh));
-            add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "取消", 84), (ID_BTN_PRIMARY, "安裝", 92)]);
+            add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "取消"), (ID_BTN_PRIMARY, "安裝")]);
         }
         Page::WelcomeUpgrade { expanded, .. } => {
             let disc_label = if *expanded { "v 詳細資訊" } else { "> 詳細資訊" };
+            let (x, y, w, h) = rect_of(ID_BTN_DISCLOSURE);
             let dh = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 disc_label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
-                margin,
-                sc(body_end_y_dip + 12),
-                sc(104),
-                sc(24),
+                x,
+                y,
+                w,
+                h,
                 ID_BTN_DISCLOSURE,
                 small_font,
             );
             created.push((ID_BTN_DISCLOSURE, dh));
-            add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "取消", 84), (ID_BTN_PRIMARY, "更新", 92)]);
+            add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "取消"), (ID_BTN_PRIMARY, "更新")]);
         }
         Page::WelcomeMaintain { .. } => {
             add_btn_row(
                 &mut created,
                 &[
-                    (ID_BTN_TERTIARY, "取消", 84),
-                    (ID_BTN_SECONDARY, "解除安裝", 96),
-                    (ID_BTN_PRIMARY, "修復", 92),
+                    (ID_BTN_TERTIARY, "取消"),
+                    (ID_BTN_SECONDARY, "解除安裝"),
+                    (ID_BTN_PRIMARY, "修復"),
                 ],
             );
         }
         Page::NewerInstalled { .. } | Page::NotInstalledNotice => {
-            add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "關閉", 92)]);
+            add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "關閉")]);
         }
         Page::UninstallConfirm {
             can_back,
@@ -991,48 +1528,66 @@ fn rebuild_page_controls() {
             keep_memory,
             ..
         } => {
-            let chk_y = sc(body_end_y_dip + 6);
+            let (x1, y1, w1, h1) = rect_of(ID_CHK_KEEP_SETTINGS);
             let chk1 = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 "保留設定",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 0,
-                margin,
-                chk_y,
-                content_w,
-                sc(24),
+                x1,
+                y1,
+                w1,
+                h1,
                 ID_CHK_KEEP_SETTINGS,
                 small_font,
             );
+            let (x2, y2, w2, h2) = rect_of(ID_CHK_KEEP_MEMORY);
             let chk2 = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 "保留選字記憶",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 0,
-                margin,
-                chk_y + sc(30),
-                content_w,
-                sc(24),
+                x2,
+                y2,
+                w2,
+                h2,
                 ID_CHK_KEEP_MEMORY,
                 small_font,
             );
             // SAFETY: sets checkbox initial checked states (both default true = fail-closed).
             unsafe {
-                SendMessageW(chk1, BM_SETCHECK, if *keep_settings { BST_CHECKED as usize } else { 0 }, 0);
-                SendMessageW(chk2, BM_SETCHECK, if *keep_memory { BST_CHECKED as usize } else { 0 }, 0);
+                if !chk1.is_null() {
+                    SendMessageW(
+                        chk1,
+                        BM_SETCHECK,
+                        if *keep_settings { BST_CHECKED as usize } else { 0 },
+                        0,
+                    );
+                }
+                if !chk2.is_null() {
+                    SendMessageW(
+                        chk2,
+                        BM_SETCHECK,
+                        if *keep_memory { BST_CHECKED as usize } else { 0 },
+                        0,
+                    );
+                }
             }
             created.push((ID_CHK_KEEP_SETTINGS, chk1));
             created.push((ID_CHK_KEEP_MEMORY, chk2));
             let back_label = if *can_back { "返回" } else { "取消" };
-            add_btn_row(&mut created, &[(ID_BTN_SECONDARY, back_label, 84), (ID_BTN_PRIMARY, "解除安裝", 96)]);
+            add_btn_row(
+                &mut created,
+                &[(ID_BTN_SECONDARY, back_label), (ID_BTN_PRIMARY, "解除安裝")],
+            );
         }
         Page::Progress { percent, .. } => {
-            let bar_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 32);
-            let style = WS_CHILD | WS_VISIBLE | PBS_SMOOTH | if percent.is_none() { PBS_MARQUEE } else { 0 };
+            let (x, y, w, h) = rect_of(ID_PROGRESS_BAR);
+            let style = WS_CHILD | PBS_SMOOTH | if percent.is_none() { PBS_MARQUEE } else { 0 };
             let pb = create_child(
                 hinst,
                 hwnd,
@@ -1040,47 +1595,59 @@ fn rebuild_page_controls() {
                 "",
                 style,
                 0,
-                margin,
-                bar_y,
-                content_w,
-                sc(PROGRESS_HEIGHT_DIP),
+                x,
+                y,
+                w,
+                h,
                 ID_PROGRESS_BAR,
                 std::ptr::null_mut(),
             );
-            sys_win::apply_window_theme(pb, "Explorer");
-            // SAFETY: initializes progress bar range/marquee.
-            unsafe {
-                if let Some(p) = percent {
-                    SendMessageW(pb, PBM_SETRANGE32, 0, 100);
-                    SendMessageW(pb, PBM_SETPOS, *p as usize, 0);
-                } else {
-                    SendMessageW(pb, PBM_SETMARQUEE, 1, 30);
+            if !pb.is_null() {
+                sys_win::apply_window_theme(pb, "Explorer");
+                // SAFETY: initializes progress bar range/marquee.
+                unsafe {
+                    if let Some(p) = percent {
+                        SendMessageW(pb, PBM_SETRANGE32, 0, 100);
+                        SendMessageW(pb, PBM_SETPOS, *p as usize, 0);
+                    } else {
+                        SendMessageW(pb, PBM_SETMARQUEE, 1, 30);
+                    }
                 }
             }
             created.push((ID_PROGRESS_BAR, pb));
         }
         Page::Finish { op, .. } => {
-            let show_lang_btn = matches!(op, OperationKind::Install | OperationKind::Upgrade) && is_medium;
+            let show_lang_btn =
+                matches!(op, OperationKind::Install | OperationKind::Upgrade) && is_medium;
             if show_lang_btn {
-                add_btn_row(&mut created, &[(ID_BTN_SECONDARY, "打開語言設定", 124), (ID_BTN_PRIMARY, "完成", 92)]);
+                add_btn_row(
+                    &mut created,
+                    &[(ID_BTN_SECONDARY, "打開語言設定"), (ID_BTN_PRIMARY, "完成")],
+                );
             } else {
-                add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成", 92)]);
+                add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成")]);
             }
         }
-        Page::Error { display, copied, .. } => {
-            let box_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + 42 + ROW_GAP_DIP + 56);
-            let box_h = sc(DETAIL_HEIGHT_DIP);
+        Page::Error {
+            display, copied, ..
+        } => {
+            let (ex, ey, ew, eh) = rect_of(ID_DETAIL_EDIT);
             let ed = create_child(
                 hinst,
                 hwnd,
                 edit_cls.as_ptr(),
                 &display.detail_code_only,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32,
+                WS_CHILD
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32,
                 0,
-                margin,
-                box_y,
-                content_w,
-                box_h,
+                ex,
+                ey,
+                ew,
+                eh,
                 ID_DETAIL_EDIT,
                 detail_font,
             );
@@ -1088,22 +1655,23 @@ fn rebuild_page_controls() {
             created.push((ID_DETAIL_EDIT, ed));
 
             let copy_label = if *copied { "已拷貝" } else { "拷貝錯誤代碼" };
+            let (cx, cy, cw_btn, ch_btn) = rect_of(ID_BTN_COPY_ERR);
             let copy_btn = create_child(
                 hinst,
                 hwnd,
                 btn_cls.as_ptr(),
                 copy_label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
                 0,
-                margin,
-                box_y + box_h + sc(ROW_GAP_DIP),
-                sc(118),
-                btn_h,
+                cx,
+                cy,
+                cw_btn,
+                ch_btn,
                 ID_BTN_COPY_ERR,
                 small_font,
             );
             created.push((ID_BTN_COPY_ERR, copy_btn));
-            add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成", 92)]);
+            add_btn_row(&mut created, &[(ID_BTN_PRIMARY, "完成")]);
         }
     }
 
@@ -1113,26 +1681,48 @@ fn rebuild_page_controls() {
         Some(r) if prev == Some(kind) && created.iter().any(|&(id, _)| id == role_id(r)) => Some(r),
         _ => kind.initial_focus(),
     };
-    let focus_h = focus_role.and_then(|r| created.iter().find(|&&(id, _)| id == role_id(r)).map(|&(_, h)| h));
-    for &(_, h) in &created {
-        sync_ui_state(hwnd, h);
-    }
+    let focus_h = focus_role
+        .and_then(|r| created.iter().find(|&&(id, _)| id == role_id(r)).map(|&(_, h)| h));
+    let to_show: Vec<HWND> = created.iter().map(|&(_, h)| h).collect();
+    let initial_progress_status = match &page {
+        Page::Progress {
+            op,
+            is_rollback,
+            cancel_pending,
+            ..
+        } => Some(if *cancel_pending {
+            "正在取消並還原先前的狀態…".to_owned()
+        } else {
+            op.progress_status(*is_rollback).to_owned()
+        }),
+        _ => None,
+    };
+
+    // Track ALL created child handles in `st.children` before syncing state or revealing them.
     UI.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.saved_focus = None;
             st.children = created;
             st.progress_marquee = is_marquee;
             st.focus_kind = Some(kind);
+            st.last_progress_status = initial_progress_status;
         }
     });
-    if let Some(h) = focus_h {
-        // SAFETY: focuses a live child of the main window; no UI RefCell borrow is held.
-        unsafe { SetFocus(h) };
+    for &h in &to_show {
+        if !h.is_null() {
+            sync_ui_state(hwnd, h);
+        }
     }
-
-    // SAFETY: triggers repaint of main window.
-    unsafe {
-        InvalidateRect(hwnd, std::ptr::null(), 1);
+    drop(redraw_guard);
+    for h in to_show {
+        if !h.is_null() {
+            // SAFETY: reveal tracked child after batch creation completes.
+            unsafe { ShowWindow(h, SW_SHOW) };
+        }
+    }
+    if let Some(h) = focus_h.filter(|h| !h.is_null()) {
+        // SAFETY: focuses a live visible child of the main window; no UI RefCell borrow is held.
+        unsafe { SetFocus(h) };
     }
 }
 
@@ -1174,7 +1764,16 @@ fn start_operation(start_op: StartOp) {
         AppMode::Maintain => "shanjie-maintain.exe",
     };
 
+    // Allow the upcoming elevated consent prompt to take foreground (UI thread user action).
+    // Do NOT call EnableWindow(hwnd, 0) so S10 WM_CLOSE cancel and window dragging keep working.
+    let _ = sys_win::allow_set_foreground_any();
+
     let worker = std::thread::spawn(move || {
+        let owner_hwnd = if hwnd_raw != 0 {
+            Some(hwnd_raw as HWND)
+        } else {
+            None
+        };
         let rc = guard::run(progress::ERROR_INSTALL_FAILURE_CODE, || {
             let api = match MsiApi::load() {
                 Ok(a) => a,
@@ -1224,7 +1823,14 @@ fn start_operation(start_op: StartOp) {
                         Err(code) => return code,
                     };
                     let props = cli::install_properties(test_fail);
-                    let code = api.install_msi(extracted.msi_path_wide(), props, make_callbacks());
+                    // Re-grant foreground permission right before MSI spawns the UAC prompt.
+                    let _ = sys_win::allow_set_foreground_any();
+                    let code = api.install_msi(
+                        extracted.msi_path_wide(),
+                        props,
+                        owner_hwnd,
+                        make_callbacks(),
+                    );
                     drop(extracted); // Explicitly ensure cleanup before signalling completion.
                     code
                 }
@@ -1243,26 +1849,40 @@ fn start_operation(start_op: StartOp) {
                         Err(code) => return code,
                     };
                     let props = cli::setup_repair_properties(test_fail);
-                    let code = api.install_msi(extracted.msi_path_wide(), props, make_callbacks());
+                    let _ = sys_win::allow_set_foreground_any();
+                    let code = api.install_msi(
+                        extracted.msi_path_wide(),
+                        props,
+                        owner_hwnd,
+                        make_callbacks(),
+                    );
                     drop(extracted);
                     code
                 }
-                StartOp::MaintainRepair { product_code } => api.configure_product(
-                    &product_code,
-                    false,
-                    cli::maintain_repair_properties(),
-                    make_callbacks(),
-                ),
+                StartOp::MaintainRepair { product_code } => {
+                    let _ = sys_win::allow_set_foreground_any();
+                    api.configure_product(
+                        &product_code,
+                        false,
+                        cli::maintain_repair_properties(),
+                        owner_hwnd,
+                        make_callbacks(),
+                    )
+                }
                 StartOp::Uninstall {
                     product_code,
                     keep_settings,
                     keep_memory,
-                } => api.configure_product(
-                    &product_code,
-                    true,
-                    cli::uninstall_properties(keep_settings, keep_memory, test_fail),
-                    make_callbacks(),
-                ),
+                } => {
+                    let _ = sys_win::allow_set_foreground_any();
+                    api.configure_product(
+                        &product_code,
+                        true,
+                        cli::uninstall_properties(keep_settings, keep_memory, test_fail),
+                        owner_hwnd,
+                        make_callbacks(),
+                    )
+                }
             }
         });
 
@@ -1490,25 +2110,42 @@ fn handle_progress_update() {
     let info = UI.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut()?;
-        if let Page::Progress {
-            percent,
-            is_rollback,
-            ..
-        } = &mut st.page
-        {
-            *percent = pct;
-            *is_rollback = rollback;
-        } else {
-            return None;
-        }
-        let pb = st.children.iter().find(|(id, _)| *id == ID_PROGRESS_BAR).map(|(_, h)| *h)?;
+        let (op, cancel_pending) = match &mut st.page {
+            Page::Progress {
+                op,
+                percent,
+                is_rollback,
+                cancel_pending,
+            } => {
+                *percent = pct;
+                *is_rollback = rollback;
+                (*op, *cancel_pending)
+            }
+            _ => return None,
+        };
+        let pb = st
+            .children
+            .iter()
+            .find(|(id, _)| *id == ID_PROGRESS_BAR)
+            .map(|(_, h)| *h)?;
         let was_marquee = st.progress_marquee;
         if pct.is_some() {
             st.progress_marquee = false;
         }
-        Some((st.hwnd, pb, was_marquee))
+        let status_text = if cancel_pending {
+            "正在取消並還原先前的狀態…"
+        } else {
+            op.progress_status(rollback)
+        };
+        let status_changed = st.last_progress_status.as_deref() != Some(status_text);
+        if status_changed {
+            st.last_progress_status = Some(status_text.to_owned());
+        }
+        Some((st.hwnd, pb, was_marquee, st.dpi, status_changed))
     });
-    let Some((hwnd, pb, was_marquee)) = info else { return };
+    let Some((hwnd, pb, was_marquee, dpi, status_changed)) = info else {
+        return;
+    };
     // SAFETY: updates Win32 progress bar outside RefCell borrow.
     unsafe {
         if let Some(p) = pct {
@@ -1528,7 +2165,17 @@ fn handle_progress_update() {
             }
             SendMessageW(pb, PBM_SETPOS, p as usize, 0);
         }
-        InvalidateRect(hwnd, std::ptr::null(), 1);
+        if status_changed {
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut client);
+            let status_rc = progress_status_text_rect(&client, dpi);
+            InvalidateRect(hwnd, &status_rc, 0);
+        }
     }
 }
 
@@ -1687,6 +2334,98 @@ fn paint_step_indicator(hdc: HDC, x0: i32, y0: i32, dpi: u32, pal: &Palette, fon
     }
 }
 
+fn paint_contents(hdc: HDC, client: &RECT, st: &UiState) {
+    // SAFETY: caller provides a valid HDC and matching client rect.
+    unsafe {
+        FillRect(hdc, client, st.brushes.bg);
+    }
+    let dpi = st.dpi;
+    let sc = |d: i32| theme::scale_dip(d, dpi);
+    let margin = sc(MARGIN_DIP);
+    let top_y = sc(VERTICAL_INSET_DIP);
+    let content_w = (client.right - client.left - 2 * margin).max(sc(200));
+
+    paint_step_indicator(
+        hdc,
+        margin,
+        top_y,
+        dpi,
+        &st.palette,
+        &st.fonts,
+        st.page.step_index(),
+        st.page.kind().step_label(),
+    );
+
+    let header_y = top_y + sc(18 + AFTER_INDICATOR_DIP);
+    let (heading, body) = page_texts(&st.page, &st.cfg.bundled_version.display());
+    let heading_w = wide_nul(&heading);
+    let body_w = wide_nul(&body);
+
+    let show_icon = st.page.shows_header_icon();
+    let title_x = if show_icon {
+        paint_header_icon(hdc, margin, header_y, dpi, st.header_icon);
+        margin + sc(SEAL_SIZE_DIP + HEADER_GAP_DIP)
+    } else {
+        margin
+    };
+    let header_h = if show_icon {
+        sc(SEAL_SIZE_DIP)
+    } else {
+        sc(42)
+    };
+
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, st.palette.fg);
+        let old_f = SelectObject(hdc, st.fonts.title as HGDIOBJ);
+        let mut hrc = RECT {
+            left: title_x,
+            top: header_y,
+            right: margin + content_w,
+            bottom: header_y + header_h,
+        };
+        DrawTextW(
+            hdc,
+            heading_w.as_ptr(),
+            -1,
+            &mut hrc,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let body_y = header_y + header_h + sc(ROW_GAP_DIP);
+        SelectObject(hdc, st.fonts.body as HGDIOBJ);
+        SetTextColor(hdc, st.palette.fg);
+        let mut brc = RECT {
+            left: margin,
+            top: body_y,
+            right: margin + content_w,
+            bottom: client.bottom - sc(VERTICAL_INSET_DIP + BUTTON_HEIGHT_DIP + ROW_GAP_DIP),
+        };
+        DrawTextW(hdc, body_w.as_ptr(), -1, &mut brc, DT_WORDBREAK | DT_NOPREFIX);
+
+        if st.page.is_expanded() {
+            let det_y = sc(VERTICAL_INSET_DIP
+                + 18
+                + AFTER_INDICATOR_DIP
+                + SEAL_SIZE_DIP
+                + ROW_GAP_DIP
+                + 94);
+            let det_w = wide_nul(WELCOME_DETAILS_TEXT);
+            SelectObject(hdc, st.fonts.small as HGDIOBJ);
+            SetTextColor(hdc, st.palette.secondary);
+            let mut drc = RECT {
+                left: margin,
+                top: det_y,
+                right: margin + content_w,
+                bottom: client.bottom - sc(VERTICAL_INSET_DIP + BUTTON_HEIGHT_DIP + ROW_GAP_DIP),
+            };
+            DrawTextW(hdc, det_w.as_ptr(), -1, &mut drc, DT_WORDBREAK | DT_NOPREFIX);
+        }
+
+        SelectObject(hdc, old_f);
+    }
+}
+
 fn handle_paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     // SAFETY: BeginPaint/EndPaint pair on WM_PAINT.
@@ -1697,82 +2436,36 @@ fn handle_paint(hwnd: HWND) {
     UI.with(|cell| {
         let g = cell.borrow();
         let Some(st) = g.as_ref() else { return };
-        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe {
-            GetClientRect(hwnd, &mut client);
-            FillRect(hdc, &client, st.brushes.bg);
-        }
-        let dpi = st.dpi;
-        let sc = |d: i32| theme::scale_dip(d, dpi);
-        let margin = sc(MARGIN_DIP);
-        let top_y = sc(VERTICAL_INSET_DIP);
-        let content_w = (client.right - client.left - 2 * margin).max(sc(200));
-
-        paint_step_indicator(hdc, margin, top_y, dpi, &st.palette, &st.fonts, st.page.step_index(), st.page.kind().step_label());
-
-        let header_y = top_y + sc(18 + AFTER_INDICATOR_DIP);
-        let (heading, body) = page_texts(&st.page, &st.cfg.bundled_version.display());
-        let heading_w = wide_nul(&heading);
-        let body_w = wide_nul(&body);
-
-        let show_icon = st.page.shows_header_icon();
-        let title_x = if show_icon {
-            paint_header_icon(hdc, margin, header_y, dpi, st.header_icon);
-            margin + sc(SEAL_SIZE_DIP + HEADER_GAP_DIP)
-        } else {
-            margin
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
         };
-        let header_h = if show_icon {
-            sc(SEAL_SIZE_DIP)
-        } else {
-            sc(42)
-        };
-
-        unsafe {
-            SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, st.palette.fg);
-            let old_f = SelectObject(hdc, st.fonts.title as HGDIOBJ);
-            let mut hrc = RECT {
-                left: title_x,
-                top: header_y,
-                right: margin + content_w,
-                bottom: header_y + header_h,
-            };
-            DrawTextW(
-                hdc,
-                heading_w.as_ptr(),
-                -1,
-                &mut hrc,
-                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            let body_y = header_y + header_h + sc(ROW_GAP_DIP);
-            SelectObject(hdc, st.fonts.body as HGDIOBJ);
-            SetTextColor(hdc, st.palette.fg);
-            let mut brc = RECT {
-                left: margin,
-                top: body_y,
-                right: margin + content_w,
-                bottom: client.bottom - sc(VERTICAL_INSET_DIP + BUTTON_HEIGHT_DIP + ROW_GAP_DIP),
-            };
-            DrawTextW(hdc, body_w.as_ptr(), -1, &mut brc, DT_WORDBREAK | DT_NOPREFIX);
-
-            if st.page.is_expanded() {
-                let det_y = sc(VERTICAL_INSET_DIP + 18 + AFTER_INDICATOR_DIP + SEAL_SIZE_DIP + ROW_GAP_DIP + 94);
-                let det_w = wide_nul(WELCOME_DETAILS_TEXT);
-                SelectObject(hdc, st.fonts.small as HGDIOBJ);
-                SetTextColor(hdc, st.palette.secondary);
-                let mut drc = RECT {
-                    left: margin,
-                    top: det_y,
-                    right: margin + content_w,
-                    bottom: client.bottom - sc(VERTICAL_INSET_DIP + BUTTON_HEIGHT_DIP + ROW_GAP_DIP),
-                };
-                DrawTextW(hdc, det_w.as_ptr(), -1, &mut drc, DT_WORDBREAK | DT_NOPREFIX);
+        // SAFETY: queries client rectangle of live window.
+        unsafe { GetClientRect(hwnd, &mut client) };
+        let w = client.right - client.left;
+        let h = client.bottom - client.top;
+        if w > 0 && h > 0 {
+            // SAFETY: off-screen GDI double buffer; falls back to direct `hdc` on allocation failure.
+            unsafe {
+                let mem_dc = CreateCompatibleDC(hdc);
+                if !mem_dc.is_null() {
+                    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !mem_bmp.is_null() {
+                        let old_bmp = SelectObject(mem_dc, mem_bmp as HGDIOBJ);
+                        paint_contents(mem_dc, &client, st);
+                        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(mem_bmp as HGDIOBJ);
+                        DeleteDC(mem_dc);
+                        return;
+                    }
+                    DeleteDC(mem_dc);
+                }
             }
-
-            SelectObject(hdc, old_f);
         }
+        paint_contents(hdc, &client, st);
     });
     // SAFETY: matches BeginPaint above.
     unsafe { EndPaint(hwnd, &ps) };
@@ -1958,15 +2651,29 @@ fn handle_close(hwnd: HWND) {
             if let Some(f) = flag {
                 f.store(true, Ordering::Release);
             }
-            UI.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if let Page::Progress { cancel_pending, .. } = &mut st.page {
-                        *cancel_pending = true;
-                    }
+            let dpi = UI.with(|cell| {
+                let mut g = cell.borrow_mut();
+                let st = g.as_mut()?;
+                if let Page::Progress { cancel_pending, .. } = &mut st.page {
+                    *cancel_pending = true;
+                    st.last_progress_status = Some("正在取消並還原先前的狀態…".to_owned());
                 }
+                Some(st.dpi)
             });
-            // SAFETY: repaint status text to "正在取消並還原…".
-            unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+            if let Some(dpi) = dpi {
+                let mut client = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                // SAFETY: invalidate only the status text region to show "正在取消並還原…".
+                unsafe {
+                    GetClientRect(hwnd, &mut client);
+                    let status_rc = progress_status_text_rect(&client, dpi);
+                    InvalidateRect(hwnd, &status_rc, 0);
+                }
+            }
         }
         return;
     }
@@ -2000,21 +2707,14 @@ fn handle_theme_refresh(hwnd: HWND) {
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
 }
 
-fn handle_dpi_changed(hwnd: HWND, new_dpi: u32) {
-    let dpi = new_dpi.max(96);
+fn handle_dpi_changed(_hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
     UI.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.dpi = dpi;
-            st.fonts.destroy();
-            st.fonts = Fonts::create(dpi, st.title_face, st.title_outline_only);
-            st.destroy_header_icon();
-            // SAFETY: reloads DPI-scaled app icon owned by `UiState`.
-            st.header_icon = unsafe { load_header_icon(st.hinst, dpi) };
+            // Latest-wins: if `layout_busy` is held, `run_layout_convergence` returns immediately.
+            st.pending_dpi = Some((new_dpi, suggested));
         }
     });
-    rebuild_page_controls();
-    // SAFETY: ensures complete repaint after DPI change.
-    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+    run_layout_convergence();
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2091,9 +2791,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             handle_theme_refresh(hwnd);
             0
         }
+        WM_SIZE => {
+            // With CS_HREDRAW | CS_VREDRAW removed, queue a non-erasing repaint on resize.
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam & 0xFFFF) as u32;
-            handle_dpi_changed(hwnd, new_dpi);
+            let suggested = if lparam != 0 {
+                // SAFETY: `lparam` points to a valid OS-suggested `RECT` during WM_DPICHANGED.
+                Some(unsafe { *(lparam as *const RECT) })
+            } else {
+                None
+            };
+            handle_dpi_changed(hwnd, new_dpi, suggested);
             0
         }
         WM_ACTIVATE => {
@@ -2114,6 +2825,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_NCDESTROY => {
+            drain_retired_gdi_outside_borrow();
             UI.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.hwnd = std::ptr::null_mut();
@@ -2223,6 +2935,13 @@ pub fn run(cfg: UiConfig) -> i32 {
                 window_title: title_str,
                 focus_kind: None,
                 saved_focus: None,
+                layout_busy: false,
+                pending_dpi: None,
+                pending_rebuild: false,
+                pending_relayout: false,
+                retired_fonts: Vec::new(),
+                retired_icons: Vec::new(),
+                last_progress_status: None,
             });
         });
 
@@ -2234,6 +2953,8 @@ pub fn run(cfg: UiConfig) -> i32 {
         let _ = EnableWindow(hwnd, 1);
 
         if let Some(op) = auto_start {
+            let _ = sys_win::set_foreground_window(hwnd);
+            let _ = sys_win::allow_set_foreground_any();
             start_operation(op);
         }
 
@@ -2258,6 +2979,7 @@ pub fn run(cfg: UiConfig) -> i32 {
 
         // Wait for any worker thread (if still finishing) and release GDI/icon objects cleanly
         // before removing the process-private embedded font resource.
+        drain_retired_gdi_outside_borrow();
         let leftover = UI.with(|cell| {
             cell.borrow_mut().take().map(|mut st| {
                 st.fonts.destroy();
@@ -2276,5 +2998,512 @@ pub fn run(cfg: UiConfig) -> i32 {
             drop(embedded_title_font);
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod win_dpi_tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetParent, GetWindowLongPtrW, SetWindowLongPtrW, WM_GETFONT,
+        WM_WINDOWPOSCHANGING,
+    };
+
+    static WIN_UI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static TEST_PREV_PROC: Cell<isize> = const { Cell::new(0) };
+        static INJECT_ON_SWP: Cell<Option<(u32, RECT)>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "system" fn inject_dpi_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGING {
+            if let Some((dpi, rect)) = INJECT_ON_SWP.with(|c| c.take()) {
+                let wp = ((dpi as usize) << 16) | (dpi as usize);
+                SendMessageW(hwnd, WM_DPICHANGED, wp, (&rect as *const RECT) as LPARAM);
+            }
+        }
+        let prev = TEST_PREV_PROC.with(|c| c.get());
+        CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wparam, lparam)
+    }
+
+    struct TestWindowGuard {
+        hwnd: HWND,
+        subclassed: bool,
+    }
+
+    impl TestWindowGuard {
+        fn new(page: Page, dpi: u32) -> Self {
+            // SAFETY: creates a hidden real main installer window using the production class & wnd_proc.
+            let hwnd = unsafe {
+                let icc = INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,
+                };
+                InitCommonControlsEx(&icc);
+                let hinst = GetModuleHandleW(std::ptr::null());
+                assert!(!hinst.is_null(), "hinst");
+                let class_name = window_class_name(AppMode::Setup);
+                register_class(hinst, class_name);
+                let cls_w = wide_nul(class_name);
+                let title_w = wide_nul("test");
+                let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+                let hwnd = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    cls_w.as_ptr(),
+                    title_w.as_ptr(),
+                    style,
+                    100,
+                    100,
+                    WINDOW_WIDTH_DIP,
+                    WINDOW_HEIGHT_DIP,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null(),
+                );
+                assert!(!hwnd.is_null(), "CreateWindowExW");
+
+                let pal = Palette::for_theme(false, theme::ACCENT_FALLBACK);
+                let fonts = Fonts::create(dpi, TITLE_FONT_FALLBACK_FACE, false);
+                let brushes = Brushes::create(&pal);
+                let header_icon = load_header_icon(hinst, dpi);
+                let facts = TokenFacts {
+                    user_sid: vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
+                    user_sid_str: "S-1-5-18".to_owned(),
+                    session: 1,
+                    integrity: sys_win::MEDIUM_RID,
+                    elevated: false,
+                    restricted: false,
+                    is_app_container: false,
+                    is_service: false,
+                    has_package: false,
+                };
+                let cfg = UiConfig {
+                    mode: AppMode::Setup,
+                    action: CliAction::Default,
+                    bundled_version: Version {
+                        major: 1,
+                        minor: 0,
+                        patch: 0,
+                    },
+                    embedded_msi_sha256: None,
+                    test_fail: false,
+                    facts,
+                };
+
+                UI.with(|cell| {
+                    *cell.borrow_mut() = Some(UiState {
+                        cfg,
+                        hinst,
+                        hwnd,
+                        dpi,
+                        palette: pal,
+                        fonts,
+                        embedded_title_font: None,
+                        title_face: TITLE_FONT_FALLBACK_FACE,
+                        title_outline_only: false,
+                        brushes,
+                        header_icon,
+                        page,
+                        installed_info: None,
+                        children: Vec::new(),
+                        worker: None,
+                        cancel_flag: None,
+                        progress_marquee: false,
+                        window_title: "test",
+                        focus_kind: None,
+                        saved_focus: None,
+                        layout_busy: false,
+                        pending_dpi: None,
+                        pending_rebuild: false,
+                        pending_relayout: false,
+                        retired_fonts: Vec::new(),
+                        retired_icons: Vec::new(),
+                        last_progress_status: None,
+                    });
+                });
+                hwnd
+            };
+            Self {
+                hwnd,
+                subclassed: false,
+            }
+        }
+
+        fn install_subclass(&mut self) {
+            // SAFETY: subclasses our own test window on the UI thread.
+            unsafe {
+                let prev = GetWindowLongPtrW(self.hwnd, GWLP_WNDPROC);
+                TEST_PREV_PROC.with(|c| c.set(prev));
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWLP_WNDPROC,
+                    inject_dpi_subclass as *const () as isize,
+                );
+            }
+            self.subclassed = true;
+        }
+    }
+
+    impl Drop for TestWindowGuard {
+        fn drop(&mut self) {
+            INJECT_ON_SWP.with(|c| c.set(None));
+            if self.subclassed && !self.hwnd.is_null() {
+                let prev = TEST_PREV_PROC.with(|c| c.get());
+                if prev != 0 {
+                    // SAFETY: restores original wnd_proc before destruction.
+                    unsafe {
+                        SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, prev);
+                    }
+                }
+            }
+            destroy_children_outside_borrow(self.hwnd);
+            drain_retired_gdi_outside_borrow();
+            let leftover = UI.with(|cell| {
+                cell.borrow_mut().take().map(|mut st| {
+                    st.fonts.destroy();
+                    st.brushes.destroy();
+                    st.destroy_header_icon();
+                    st.hwnd
+                })
+            });
+            if let Some(h) = leftover.filter(|h| !h.is_null()) {
+                // SAFETY: destroys test window cleanly.
+                unsafe {
+                    if IsWindow(h) != 0 {
+                        DestroyWindow(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn direct_children(parent: HWND) -> Vec<HWND> {
+        struct Ctx {
+            parent: HWND,
+            out: Vec<HWND>,
+        }
+        unsafe extern "system" fn cb(child: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut Ctx);
+            if GetParent(child) == ctx.parent {
+                ctx.out.push(child);
+            }
+            1
+        }
+        let mut ctx = Ctx {
+            parent,
+            out: Vec::new(),
+        };
+        // SAFETY: `ctx` outlives the synchronous `EnumChildWindows` call.
+        unsafe {
+            EnumChildWindows(parent, Some(cb), (&mut ctx as *mut Ctx) as LPARAM);
+        }
+        ctx.out
+    }
+
+    fn class_name_upper(hwnd: HWND) -> String {
+        let mut buf = [0u16; 64];
+        // SAFETY: writes into bounded buffer.
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize]).to_ascii_uppercase()
+    }
+
+    fn assert_text_controls_match_current_fonts(hwnd: HWND) {
+        let (small_font, detail_font) = UI.with(|cell| {
+            let g = cell.borrow();
+            let st = g.as_ref().expect("UI state");
+            (st.fonts.small, st.fonts.detail)
+        });
+        for child in direct_children(hwnd) {
+            let cls = class_name_upper(child);
+            if cls == "BUTTON" || cls == "EDIT" {
+                // SAFETY: queries assigned HFONT of live child control.
+                let got = unsafe { SendMessageW(child, WM_GETFONT, 0, 0) } as HFONT;
+                assert!(!got.is_null(), "control class {cls} had null WM_GETFONT");
+                if cls == "EDIT" {
+                    assert_eq!(got, detail_font, "EDIT font mismatch");
+                } else {
+                    assert_eq!(got, small_font, "BUTTON font mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_reentrant_nested_dpichanged_keeps_progress_hwnd_and_converges_fifo() {
+        let _lock = WIN_UI_TEST_LOCK.lock().unwrap();
+        let mut tw = TestWindowGuard::new(
+            Page::Progress {
+                op: OperationKind::Upgrade,
+                percent: None,
+                is_rollback: false,
+                cancel_pending: false,
+            },
+            96,
+        );
+        rebuild_page_controls();
+        assert_eq!(
+            unsafe { IsWindowVisible(tw.hwnd) },
+            0,
+            "rebuild_page_controls must keep hidden window hidden (no WM_SETREDRAW(1) leak)"
+        );
+        let pbs_before: Vec<HWND> = direct_children(tw.hwnd)
+            .into_iter()
+            .filter(|&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
+            .collect();
+        assert_eq!(pbs_before.len(), 1);
+        let pb_orig = pbs_before[0];
+
+        tw.install_subclass();
+        let rect_144 = RECT {
+            left: 300,
+            top: 200,
+            right: 300 + 860,
+            bottom: 200 + 680,
+        };
+        let rect_96 = RECT {
+            left: 120,
+            top: 100,
+            right: 120 + 576,
+            bottom: 100 + 469,
+        };
+        INJECT_ON_SWP.with(|c| c.set(Some((96, rect_96))));
+
+        // SAFETY: sends real WM_DPICHANGED with OS-style RECT pointer.
+        unsafe {
+            SendMessageW(
+                tw.hwnd,
+                WM_DPICHANGED,
+                (144usize << 16) | 144usize,
+                (&rect_144 as *const RECT) as LPARAM,
+            );
+        }
+        assert!(
+            INJECT_ON_SWP.with(|c| c.get()).is_none(),
+            "reentrant WM_DPICHANGED injection did not fire"
+        );
+
+        let pbs_after: Vec<HWND> = direct_children(tw.hwnd)
+            .into_iter()
+            .filter(|&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
+            .collect();
+        assert_eq!(pbs_after.len(), 1);
+        assert_eq!(pbs_after[0], pb_orig, "progress bar must be relaid out in-place");
+
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: reads final window rect.
+        unsafe { assert_ne!(GetWindowRect(tw.hwnd, &mut wr), 0) };
+        assert_eq!(
+            (wr.left, wr.top, wr.right, wr.bottom),
+            (rect_96.left, rect_96.top, rect_96.right, rect_96.bottom)
+        );
+        UI.with(|cell| {
+            let g = cell.borrow();
+            let st = g.as_ref().unwrap();
+            assert_eq!(st.dpi, 96);
+            assert!(st.retired_fonts.is_empty());
+            assert!(st.retired_icons.is_empty());
+        });
+
+        let expected_btns = UI.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let st = g.as_mut().unwrap();
+            st.page = Page::Finish {
+                op: OperationKind::Upgrade,
+                reboot_required: false,
+            };
+            if st.cfg.facts.is_plain_medium_user() {
+                2
+            } else {
+                1
+            }
+        });
+        rebuild_page_controls();
+
+        let children = direct_children(tw.hwnd);
+        assert_eq!(
+            children
+                .iter()
+                .filter(|&&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
+                .count(),
+            0
+        );
+        assert_eq!(
+            children
+                .iter()
+                .filter(|&&h| class_name_upper(h) == "BUTTON")
+                .count(),
+            expected_btns
+        );
+        assert_text_controls_match_current_fonts(tw.hwnd);
+    }
+
+    #[test]
+    fn dpi_reentrant_during_rebuild_leaves_zero_orphans_and_fresh_fonts() {
+        let _lock = WIN_UI_TEST_LOCK.lock().unwrap();
+        let mut tw = TestWindowGuard::new(
+            Page::Progress {
+                op: OperationKind::Upgrade,
+                percent: None,
+                is_rollback: false,
+                cancel_pending: false,
+            },
+            96,
+        );
+        rebuild_page_controls();
+        assert_eq!(unsafe { IsWindowVisible(tw.hwnd) }, 0);
+        assert_eq!(
+            direct_children(tw.hwnd)
+                .iter()
+                .filter(|&&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
+                .count(),
+            1
+        );
+
+        let expected_btns = UI.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let st = g.as_mut().unwrap();
+            st.page = Page::Finish {
+                op: OperationKind::Upgrade,
+                reboot_required: false,
+            };
+            if st.cfg.facts.is_plain_medium_user() {
+                2
+            } else {
+                1
+            }
+        });
+        tw.install_subclass();
+        let rect_144 = RECT {
+            left: 240,
+            top: 160,
+            right: 240 + 860,
+            bottom: 160 + 680,
+        };
+        INJECT_ON_SWP.with(|c| c.set(Some((144, rect_144))));
+
+        rebuild_page_controls();
+        assert!(
+            INJECT_ON_SWP.with(|c| c.get()).is_none(),
+            "reentrant WM_DPICHANGED injection did not fire during rebuild"
+        );
+
+        let children = direct_children(tw.hwnd);
+        assert_eq!(
+            children
+                .iter()
+                .filter(|&&h| class_name_upper(h) == "MSCTLS_PROGRESS32")
+                .count(),
+            0
+        );
+        assert_eq!(
+            children
+                .iter()
+                .filter(|&&h| class_name_upper(h) == "BUTTON")
+                .count(),
+            expected_btns
+        );
+        UI.with(|cell| {
+            let g = cell.borrow();
+            let st = g.as_ref().unwrap();
+            assert_eq!(st.dpi, 144);
+            assert!(st.retired_fonts.is_empty());
+            assert!(st.retired_icons.is_empty());
+        });
+        assert_text_controls_match_current_fonts(tw.hwnd);
+    }
+
+    #[test]
+    fn dpi_changed_applies_suggested_rect_and_skips_noop() {
+        let _lock = WIN_UI_TEST_LOCK.lock().unwrap();
+        let tw = TestWindowGuard::new(Page::WelcomeInstall { expanded: false }, 96);
+        rebuild_page_controls();
+        assert_eq!(unsafe { IsWindowVisible(tw.hwnd) }, 0);
+
+        let suggested = RECT {
+            left: 260,
+            top: 180,
+            right: 260 + 860,
+            bottom: 180 + 680,
+        };
+        // SAFETY: sends real WM_DPICHANGED with explicit suggested rect.
+        unsafe {
+            SendMessageW(
+                tw.hwnd,
+                WM_DPICHANGED,
+                (144usize << 16) | 144usize,
+                (&suggested as *const RECT) as LPARAM,
+            );
+        }
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: verifies window moved and resized to suggested rect (no SWP_NOMOVE).
+        unsafe { assert_ne!(GetWindowRect(tw.hwnd, &mut wr), 0) };
+        assert_eq!(
+            (wr.left, wr.top, wr.right, wr.bottom),
+            (suggested.left, suggested.top, suggested.right, suggested.bottom)
+        );
+        let (fonts_before, icon_before) = UI.with(|cell| {
+            let g = cell.borrow();
+            let st = g.as_ref().unwrap();
+            assert_eq!(st.dpi, 144);
+            (
+                (
+                    st.fonts.title,
+                    st.fonts.body,
+                    st.fonts.small,
+                    st.fonts.small_bold,
+                    st.fonts.detail,
+                ),
+                st.header_icon,
+            )
+        });
+
+        // Re-send identical DPI & rect: must be a true no-op (no font/icon churn).
+        unsafe {
+            SendMessageW(
+                tw.hwnd,
+                WM_DPICHANGED,
+                (144usize << 16) | 144usize,
+                (&suggested as *const RECT) as LPARAM,
+            );
+        }
+        UI.with(|cell| {
+            let g = cell.borrow();
+            let st = g.as_ref().unwrap();
+            assert_eq!(st.dpi, 144);
+            assert_eq!(
+                (
+                    st.fonts.title,
+                    st.fonts.body,
+                    st.fonts.small,
+                    st.fonts.small_bold,
+                    st.fonts.detail,
+                ),
+                fonts_before
+            );
+            assert_eq!(st.header_icon, icon_before);
+            assert!(st.retired_fonts.is_empty());
+            assert!(st.retired_icons.is_empty());
+        });
     }
 }

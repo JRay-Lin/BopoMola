@@ -36,7 +36,7 @@
 - **英文後預測**（§8）：模型已載入、預測列開，並且載入了英文前文表；沒有表時預測列與沒有這個功能的引擎逐項相同。
 - 游標不在組字區尾端時，回退與英文段照樣生效：英文段開在游標處，兩邊的字分開解碼（§4.7）。
 - 數字列的串開著時，鍵先進數字層（§7.4），不經過回退規則；英文段開著時，數字層不介入，數字鍵接在英文段後面。
-- **各平台帶哪些表**：Mac 與 Windows 的套件兩張表都帶（`digits.tsv` 與 §16.5 的 `english.tsv`）。iOS 不做中英混打：iOS 的注音鍵本身就是注音符號，沒有「這串鍵其實是英文」要判斷，要打英文就切英文鍵盤，和 iOS 內建注音相同。所以 iOS 的 bundle 不放 `english.tsv`（缺檔就是 §16 的比較不生效、什麼都不說），英文表在 iOS 上不建；iOS 照樣放 `digits.tsv`。這是 iOS App 的打包規則，由建 iOS App 專案的那一片照做。英文表也因此不放進映射檔：Mac、Windows 上它留在 heap（7.81 MiB，`docs/spec/lexicon-binary.md` §5）。
+- **各平台帶哪些表**：Mac、Windows 與 Linux 的套件帶 `digits.tsv`、`english.tsv` 與其預編譯排序二進位檔 `english-auto.sjea`（魔術字 `SJEA0001`，格式第 1 版，小端序，`MAX_FILE = 64 MiB`，標頭 464 B 含 `src_size`、`src_sha256`、`file_sha256`（`sha256_zeroed`）、`t`/`n`/`a`/`sum_l`/`l[0..=32]` 與 5 個 8 B 對齊無空隙段：`SEG_ARENA` 依排序後 `SEG_E` 再接排序後 `SEG_D` 寫入，`SEG_D` 24 B／筆、`SEG_E` 16 B／筆、`SEG_G3` 16 B／筆、`SEG_G2` 16 B／筆）。`english.tsv` 保留在套件中供載入時核對來源大小（`--engauto-bin` 與打包驗證腳本另核對 `src_sha256`）。只有資料目錄內 `english-auto.sjea` 完全不存在（`NotFound`）時才退回 `english.tsv` 文字載入（常駐 heap 6.28 MiB / 6,584,742 B：`arena` 1,944,166 B、`d` 1,219,344 B、`e` 3,200,000 B、`g3` 209,984 B、`g2` 11,248 B）；只要 `english-auto.sjea` 存在（含斷裂符號連結），損毀、雜湊或任一結構不變量失敗（含總 span 防護、`valid(w)`、`SEG_E` 單調不減與 `G2`/`G3` 前綴和），或 `english.tsv` 缺失／大小不符，一律回 `LoadFailed`（C ABI 碼 3），不退回文字載入。記憶體優先走 `TempMapped` 單開驗證並收集每 4 KiB 群首表後解除暫時映射、改由 `BlockFile` 隨需讀取（不留持久 mmap VMA，執行期截斷或 I/O 錯以 `block_cache::IO_PANIC_MSG` fail-closed）；速度優先走 `StagedMapped` 封存常駐映射（不經 `BlockCache`；載入後截斷可能 SIGBUS，比照 `docs/spec/lexicon-binary.md` §6）。`shanjie-eval engauto build --out <檔> [--lexicon <資料夾>]` 原子寫檔，三工具（`shanjie-eval --pred-row-dump`、`shanjie-replay`、`english-sim`）支援 `--engauto-bin` 並於 stderr 印 `english_auto: source=mmap|text|none`。iOS 不做中英混打：iOS 的 bundle 不放 `english.tsv` 亦不放 `english-auto.sjea`（缺檔就是 §16 的比較不生效、什麼都不說）；iOS 照樣放 `digits.tsv`。
 
 ## 2. 名詞
 
@@ -648,7 +648,7 @@
 
 ### 16.5 英文表 `data/lexicon/english.tsv`
 
-- 可有可無：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處），缺檔或格式不對時不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。`share`／`new_shared` 帶著同一張表。App 內附這張表（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 要求它存在並和 `data/lexicon/english.tsv` 逐位元組相同，因為缺表時功能無聲消失）。
+- 可有可無（限文字回退時）：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處）；當 `english-auto.sjea` 不存在而走文字回退時，缺檔或格式不對不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。若資料夾內存在 `english-auto.sjea`（或由覆寫指定），則依 §1.2 規則走 fail-closed：缺少或尺寸／雜湊不符之 `english.tsv` 或損毀之 `.sjea` 一律使引擎載入失敗（`LoadFailed`）。`share`／`new_shared` 帶著同一張表。App 內附 `english.tsv` 與 `english-auto.sjea`（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 分別核對套件中的 `english.tsv` 與 `data/lexicon/english.tsv` 一致，以及套件中的 `english-auto.sjea` 與由 `data/lexicon/english.tsv` 重建的映像逐位元組相同，因為缺表時功能無聲消失）。
 - 格式：UTF-8、LF、`#` 開頭的檔頭行（工具版本、k、輸入與通語模型的雜湊）、其餘每行 tab 分欄、依位元組排序。列：`T N`（單位總數）、`N N(E)`（`E` 列的計數合計）、`A N`（被大小門檻剪掉的計數）、`D v N(v→E) N(v)`、`E e N(e)`（可有第四欄，只能是標記 `nopredict`：這個字不進英文補完（`docs/spec/prediction.md` §3.5），計數與判斷照舊）、`G xyz N`（字母三元組的詞型計數，字元是 `^`、`a–z`、`$`）、`L n N`（長度 n 的詞型數，5–32）。必須有 T、N > 0；數字只收十進位數字；`E` 的 e 要符合 §16.1 的字串規則且不重複；未知的列首字、重複的 `G` 列、範圍外的 `L` 都是格式錯誤（整張表不載入）。
 - **建置** `tools/build_english.py`（照 `tools/build_digits.py`）：讀通語的語料與權重（`docs/spec/models.md` §4.1：維基前 200,000 篇 ×1、口語池 ×5、g0v ×5、台灣公開論壇的推文 ×5 與內文 ×1），含保留集守門（有保留句的漢字段不計數、不當前文，同一句的英文也不計）。
   - **文件切分**（`tools/lib/english_tokens.py`，建表與探針共用）：每一篇文件（論壇的一篇文章含推文、維基的一個條目、g0v 的一則訊息、口語池的一句）以 `sha256(來源代號 + "\t" + 文件 id)` 的第一個位元組 mod 10 分桶；桶 0–7 建表，桶 8 是調參探針，桶 9 是確認探針。

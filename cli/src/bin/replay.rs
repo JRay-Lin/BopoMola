@@ -116,7 +116,7 @@ fn run() -> Result<(), String> {
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
     let mut level = None::<RerankLevel>;
-    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin, mut engauto_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut asset_mode = core::engine::AssetMode::MemoryFirst;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -170,6 +170,7 @@ fn run() -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            "--engauto-bin" => engauto_bin = Some(PathBuf::from(val()?)),
             "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
@@ -299,9 +300,13 @@ fn run() -> Result<(), String> {
     if lmidx_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lmidx-bin: file not found".into());
     }
+    if engauto_bin.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--engauto-bin: file not found".into());
+    }
     core::engine::set_lexicon_bin(lexicon_bin.clone());
     core::engine::set_predidx_bin(predidx_bin);
     core::engine::set_lmidx_bin(lmidx_bin);
+    core::engine::set_engauto_bin(engauto_bin);
     // The engine's error carries no reason; on a failure the lexicon is loaded once more on its own to name it (`bad lexicon-core.sjlx (Hash)`,
     // a stale or other source file), as shanjie-eval does.
     let lex_dir = root.join("data/lexicon");
@@ -316,6 +321,7 @@ fn run() -> Result<(), String> {
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
     eprintln!("digits: source={}", e.digits_source());
+    eprintln!("english_auto: source={}", e.english_auto_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);
