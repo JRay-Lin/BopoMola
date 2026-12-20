@@ -561,19 +561,98 @@ pub(crate) struct PlainCtx<'a> {
     pub cv: Option<usize>,
 }
 
+const SEEN_SMALL_CHUNK: usize = 64;
+const SEEN_CHUNK: usize = 1024;
+const SEEN_OV_CHUNK: usize = 256;
+
+struct SeenV1Buf {
+    nxt: [u8; SEEN_CHUNK * 4],
+    cnt: [u8; SEEN_CHUNK * 4],
+}
+
+struct SeenV2OvBuf {
+    idx: [u8; SEEN_OV_CHUNK * 4],
+    val: [u8; SEEN_OV_CHUNK * 4],
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn next_v2_ov(
+    raw: &MappedBytes,
+    cnt_ov_idx_off: usize,
+    cnt_ov_val_off: usize,
+    n_ov_cnt: usize,
+    ov_pos: &mut usize,
+    cur_edge: usize,
+    ov: &mut Option<Box<SeenV2OvBuf>>,
+    ov_buf_pos: &mut usize,
+    ov_buf_len: &mut usize,
+) -> u32 {
+    if *ov_pos >= n_ov_cnt {
+        io_panic();
+    }
+    let buf = ov.get_or_insert_with(|| Box::new(SeenV2OvBuf { idx: [0u8; SEEN_OV_CHUNK * 4], val: [0u8; SEEN_OV_CHUNK * 4] }));
+    if *ov_buf_pos == *ov_buf_len {
+        let take = (n_ov_cnt - *ov_pos).min(SEEN_OV_CHUNK);
+        let bytes = take * 4;
+        raw.read_exact_at(cnt_ov_idx_off + 4 * *ov_pos, &mut buf.idx[..bytes]);
+        raw.read_exact_at(cnt_ov_val_off + 4 * *ov_pos, &mut buf.val[..bytes]);
+        *ov_buf_pos = 0;
+        *ov_buf_len = take;
+    }
+    let p = *ov_buf_pos * 4;
+    let idx = u32::from_le_bytes([buf.idx[p], buf.idx[p + 1], buf.idx[p + 2], buf.idx[p + 3]]);
+    if idx as usize != cur_edge {
+        io_panic();
+    }
+    let val = u32::from_le_bytes([buf.val[p], buf.val[p + 1], buf.val[p + 2], buf.val[p + 3]]);
+    if val < 255 {
+        io_panic();
+    }
+    *ov_buf_pos += 1;
+    *ov_pos += 1;
+    val
+}
+
 /// Lock-releasing copy-out chunked iterator over `(nxt, cnt)` pairs of a context row (`PlainCtx::seen`).
 enum SeenIter<'a> {
-    V1 {
+    V1Mapped {
+        bytes: &'a [u8],
+        nxt_off: usize,
+        cnt_off: usize,
+        rem: usize,
+    },
+    V1Small {
         raw: &'a MappedBytes,
         nxt_off: usize,
         cnt_off: usize,
         rem: usize,
-        nxt_buf: [u8; 256],
-        cnt_buf: [u8; 256],
+        nxt_buf: [u8; SEEN_SMALL_CHUNK * 4],
+        cnt_buf: [u8; SEEN_SMALL_CHUNK * 4],
         pos: usize,
         len: usize,
     },
-    V2 {
+    V1Chunk {
+        raw: &'a MappedBytes,
+        nxt_off: usize,
+        cnt_off: usize,
+        rem: usize,
+        bufs: Option<Box<SeenV1Buf>>,
+        pos: usize,
+        len: usize,
+    },
+    V2Mapped {
+        bytes: &'a [u8],
+        v: usize,
+        edges_off: usize,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        ov_pos: usize,
+        edge_idx: usize,
+        rem: usize,
+    },
+    V2Small {
         raw: &'a MappedBytes,
         v: usize,
         edges_off: usize,
@@ -583,9 +662,29 @@ enum SeenIter<'a> {
         ov_pos: usize,
         edge_idx: usize,
         rem: usize,
-        buf: [u8; 256],
+        buf: [u8; SEEN_SMALL_CHUNK * 4],
         pos: usize,
         len: usize,
+        ov: Option<Box<SeenV2OvBuf>>,
+        ov_buf_pos: usize,
+        ov_buf_len: usize,
+    },
+    V2Chunk {
+        raw: &'a MappedBytes,
+        v: usize,
+        edges_off: usize,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        ov_pos: usize,
+        edge_idx: usize,
+        rem: usize,
+        buf: Option<Box<[u8; SEEN_CHUNK * 4]>>,
+        pos: usize,
+        len: usize,
+        ov: Option<Box<SeenV2OvBuf>>,
+        ov_buf_pos: usize,
+        ov_buf_len: usize,
     },
 }
 
@@ -593,12 +692,25 @@ impl Iterator for SeenIter<'_> {
     type Item = (u32, u32);
     fn next(&mut self) -> Option<(u32, u32)> {
         match self {
-            SeenIter::V1 { raw, nxt_off, cnt_off, rem, nxt_buf, cnt_buf, pos, len } => loop {
+            SeenIter::V1Mapped { bytes, nxt_off, cnt_off, rem } => loop {
+                if *rem == 0 {
+                    return None;
+                }
+                let k = le_u32(bytes, *cnt_off);
+                let w = le_u32(bytes, *nxt_off);
+                *nxt_off += 4;
+                *cnt_off += 4;
+                *rem -= 1;
+                if k != 0 {
+                    return Some((w, k));
+                }
+            },
+            SeenIter::V1Small { raw, nxt_off, cnt_off, rem, nxt_buf, cnt_buf, pos, len } => loop {
                 if *pos == *len {
                     if *rem == 0 {
                         return None;
                     }
-                    let take = (*rem).min(64);
+                    let take = (*rem).min(SEEN_SMALL_CHUNK);
                     let bytes = take * 4;
                     raw.read_exact_at(*nxt_off, &mut nxt_buf[..bytes]);
                     raw.read_exact_at(*cnt_off, &mut cnt_buf[..bytes]);
@@ -616,12 +728,68 @@ impl Iterator for SeenIter<'_> {
                     return Some((w, k));
                 }
             },
-            SeenIter::V2 { raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len } => {
+            SeenIter::V1Chunk { raw, nxt_off, cnt_off, rem, bufs, pos, len } => loop {
                 if *pos == *len {
                     if *rem == 0 {
                         return None;
                     }
-                    let take = (*rem).min(64);
+                    let b = bufs.get_or_insert_with(|| Box::new(SeenV1Buf { nxt: [0u8; SEEN_CHUNK * 4], cnt: [0u8; SEEN_CHUNK * 4] }));
+                    let take = (*rem).min(SEEN_CHUNK);
+                    let bytes = take * 4;
+                    raw.read_exact_at(*nxt_off, &mut b.nxt[..bytes]);
+                    raw.read_exact_at(*cnt_off, &mut b.cnt[..bytes]);
+                    *nxt_off += bytes;
+                    *cnt_off += bytes;
+                    *rem -= take;
+                    *pos = 0;
+                    *len = take;
+                }
+                let b = bufs.as_deref().unwrap();
+                let p = *pos * 4;
+                *pos += 1;
+                let k = u32::from_le_bytes([b.cnt[p], b.cnt[p + 1], b.cnt[p + 2], b.cnt[p + 3]]);
+                if k != 0 {
+                    let w = u32::from_le_bytes([b.nxt[p], b.nxt[p + 1], b.nxt[p + 2], b.nxt[p + 3]]);
+                    return Some((w, k));
+                }
+            },
+            SeenIter::V2Mapped { bytes, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem } => {
+                if *rem == 0 {
+                    return None;
+                }
+                let packed = le_u32(bytes, *edges_off);
+                *edges_off += 4;
+                *rem -= 1;
+                let w = packed & 0x00FF_FFFF;
+                let c_low = (packed >> 24) as u8;
+                if (w as usize) >= *v || c_low == 0 {
+                    io_panic();
+                }
+                let cur_edge = *edge_idx;
+                *edge_idx += 1;
+                let k = if c_low < 255 {
+                    c_low as u32
+                } else {
+                    if *ov_pos >= *n_ov_cnt || le_u32(bytes, *cnt_ov_idx_off + 4 * *ov_pos) as usize != cur_edge {
+                        io_panic();
+                    }
+                    let val = le_u32(bytes, *cnt_ov_val_off + 4 * *ov_pos);
+                    if val < 255 {
+                        io_panic();
+                    }
+                    *ov_pos += 1;
+                    val
+                };
+                Some((w, k))
+            }
+            SeenIter::V2Small {
+                raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len, ov, ov_buf_pos, ov_buf_len,
+            } => {
+                if *pos == *len {
+                    if *rem == 0 {
+                        return None;
+                    }
+                    let take = (*rem).min(SEEN_SMALL_CHUNK);
                     let bytes = take * 4;
                     raw.read_exact_at(*edges_off, &mut buf[..bytes]);
                     *edges_off += bytes;
@@ -642,15 +810,41 @@ impl Iterator for SeenIter<'_> {
                 let k = if c_low < 255 {
                     c_low as u32
                 } else {
-                    if *ov_pos >= *n_ov_cnt || raw.read_u32_le(*cnt_ov_idx_off + 4 * *ov_pos) as usize != cur_edge {
-                        io_panic();
+                    next_v2_ov(raw, *cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ov_pos, cur_edge, ov, ov_buf_pos, ov_buf_len)
+                };
+                Some((w, k))
+            }
+            SeenIter::V2Chunk {
+                raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len, ov, ov_buf_pos, ov_buf_len,
+            } => {
+                if *pos == *len {
+                    if *rem == 0 {
+                        return None;
                     }
-                    let val = raw.read_u32_le(*cnt_ov_val_off + 4 * *ov_pos);
-                    if val < 255 {
-                        io_panic();
-                    }
-                    *ov_pos += 1;
-                    val
+                    let b = buf.get_or_insert_with(|| Box::new([0u8; SEEN_CHUNK * 4]));
+                    let take = (*rem).min(SEEN_CHUNK);
+                    let bytes = take * 4;
+                    raw.read_exact_at(*edges_off, &mut b[..bytes]);
+                    *edges_off += bytes;
+                    *rem -= take;
+                    *pos = 0;
+                    *len = take;
+                }
+                let b = buf.as_deref().unwrap();
+                let p = *pos * 4;
+                *pos += 1;
+                let packed = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+                let w = packed & 0x00FF_FFFF;
+                let c_low = (packed >> 24) as u8;
+                if (w as usize) >= *v || c_low == 0 {
+                    io_panic();
+                }
+                let cur_edge = *edge_idx;
+                *edge_idx += 1;
+                let k = if c_low < 255 {
+                    c_low as u32
+                } else {
+                    next_v2_ov(raw, *cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ov_pos, cur_edge, ov, ov_buf_pos, ov_buf_len)
                 };
                 Some((w, k))
             }
@@ -663,17 +857,28 @@ impl PlainCtx<'_> {
     pub fn seen(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let lm = self.lm;
         let rem = self.hi - self.lo;
+        let mapped = lm.raw.block_file().and_then(|bf| bf.mapped_slice()).or_else(|| lm.raw.mem_slice());
         match &lm.layout {
-            LmLayout::V1 { nxt_off, cnt_off, .. } => SeenIter::V1 {
-                raw: &lm.raw,
-                nxt_off: *nxt_off + 4 * self.lo,
-                cnt_off: *cnt_off + 4 * self.lo,
-                rem,
-                nxt_buf: [0u8; 256],
-                cnt_buf: [0u8; 256],
-                pos: 0,
-                len: 0,
-            },
+            LmLayout::V1 { nxt_off, cnt_off, .. } => {
+                let nxt_off = *nxt_off + 4 * self.lo;
+                let cnt_off = *cnt_off + 4 * self.lo;
+                if let Some(bytes) = mapped {
+                    SeenIter::V1Mapped { bytes, nxt_off, cnt_off, rem }
+                } else if rem <= SEEN_SMALL_CHUNK {
+                    SeenIter::V1Small {
+                        raw: &lm.raw,
+                        nxt_off,
+                        cnt_off,
+                        rem,
+                        nxt_buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        cnt_buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        pos: 0,
+                        len: 0,
+                    }
+                } else {
+                    SeenIter::V1Chunk { raw: &lm.raw, nxt_off, cnt_off, rem, bufs: None, pos: 0, len: 0 }
+                }
+            }
             LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
                 let ov_pos = if rem > 0 && *n_ov_cnt > 0 {
                     match lm.raw.binary_search_u32_le(*cnt_ov_idx_off, *n_ov_cnt, self.lo as u32) {
@@ -682,19 +887,55 @@ impl PlainCtx<'_> {
                 } else {
                     0
                 };
-                SeenIter::V2 {
-                    raw: &lm.raw,
-                    v: lm.v,
-                    edges_off: *edges_off + 4 * self.lo,
-                    cnt_ov_idx_off: *cnt_ov_idx_off,
-                    cnt_ov_val_off: *cnt_ov_val_off,
-                    n_ov_cnt: *n_ov_cnt,
-                    ov_pos,
-                    edge_idx: self.lo,
-                    rem,
-                    buf: [0u8; 256],
-                    pos: 0,
-                    len: 0,
+                let edges_off = *edges_off + 4 * self.lo;
+                if let Some(bytes) = mapped {
+                    SeenIter::V2Mapped {
+                        bytes,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                    }
+                } else if rem <= SEEN_SMALL_CHUNK {
+                    SeenIter::V2Small {
+                        raw: &lm.raw,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                        buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        pos: 0,
+                        len: 0,
+                        ov: None,
+                        ov_buf_pos: 0,
+                        ov_buf_len: 0,
+                    }
+                } else {
+                    SeenIter::V2Chunk {
+                        raw: &lm.raw,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                        buf: None,
+                        pos: 0,
+                        len: 0,
+                        ov: None,
+                        ov_buf_pos: 0,
+                        ov_buf_len: 0,
+                    }
                 }
             }
         }
@@ -10884,5 +11125,218 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    fn build_v1_bytes_for_seen(words: &[&str], uni: &[u64], ctxs: &[(u32, u64, &[(u32, u32)])]) -> Vec<u8> {
+        let mut b = b"SJLM0001".to_vec();
+        b.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        b.extend_from_slice(&100u64.to_le_bytes());
+        b.extend_from_slice(&10u64.to_le_bytes());
+        b.extend_from_slice(&0.75f64.to_le_bytes());
+        for w in words {
+            b.extend_from_slice(&(w.len() as u16).to_le_bytes());
+            b.extend_from_slice(w.as_bytes());
+        }
+        for &u in uni {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.extend_from_slice(&(ctxs.len() as u32).to_le_bytes());
+        for &(cid, _, _) in ctxs {
+            b.extend_from_slice(&cid.to_le_bytes());
+        }
+        for &(_, tot, _) in ctxs {
+            b.extend_from_slice(&tot.to_le_bytes());
+        }
+        let mut off = 0u32;
+        for &(_, _, es) in ctxs {
+            b.extend_from_slice(&off.to_le_bytes());
+            off += es.len() as u32;
+        }
+        b.extend_from_slice(&off.to_le_bytes());
+        b.extend_from_slice(&off.to_le_bytes()); // e
+        for &(_, _, es) in ctxs {
+            for &(w, _) in es {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for &(_, _, es) in ctxs {
+            for &(_, k) in es {
+                b.extend_from_slice(&k.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn plain_ctx_seen_chunk_parity_and_lock_reduction() {
+        if std::env::var_os("SHANJIE_SEEN_CHUNK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::plain_ctx_seen_chunk_parity_and_lock_reduction",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_SEEN_CHUNK_CHILD", "1")
+                .output()
+                .expect("spawn isolated seen chunk child");
+            assert!(
+                out.status.success(),
+                "isolated seen chunk child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        assert!(std::mem::size_of::<SeenIter<'_>>() <= 4096, "SeenIter exceeds 4 KiB stack budget");
+
+        let lens = [0usize, 1, 63, 64, 65, 1023, 1024, 1025, 10_500];
+        let max_len = *lens.iter().max().unwrap();
+        let mut word_strs = Vec::with_capacity(max_len + 2);
+        word_strs.push("<s>".to_string());
+        word_strs.push("</s>".to_string());
+        for i in 0..max_len {
+            // Fixed-width ASCII sorted strictly ascending.
+            word_strs.push(format!("w{i:05}"));
+        }
+        let words: Vec<&str> = word_strs.iter().map(String::as_str).collect();
+        let uni: Vec<u64> = (0..words.len()).map(|i| if i < 2 { 0 } else { (i as u64 % 300) + 1 }).collect();
+
+        // Build rows covering empty, boundary lengths, sparse/continuous >=255 overflows (>256 total),
+        // and a 10,500-entry long row. Include zero counts for V1 (valid in V1) and only >=1 for V2.
+        let mut v1_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut v2_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut v1_ctxs: Vec<(u32, u64, &[ (u32, u32) ])> = Vec::new();
+        let mut v2_ctxs: Vec<(u32, u64, &[ (u32, u32) ])> = Vec::new();
+        for (ri, &len) in lens.iter().enumerate() {
+            let mut r1 = Vec::with_capacity(len);
+            let mut r2 = Vec::with_capacity(len);
+            for j in 0..len {
+                let w = (j + 2) as u32;
+                let k2 = if len == 10_500 {
+                    // Dense overflow: every 10th edge >= 255 => 1050 overflow edges (> 4 * SEEN_OV_CHUNK).
+                    if j % 10 == 0 { 255 + (j as u32) } else { (j % 254 + 1) as u32 }
+                } else if len >= 1023 && j % 3 == 0 {
+                    // Continuous/frequent overflow (> 256 overflows on 1023/1024/1025 rows).
+                    255 + (j as u32)
+                } else if j % 5 == 0 {
+                    // Sparse overflow
+                    300 + (ri as u32)
+                } else {
+                    (j % 254 + 1) as u32
+                };
+                // Inject k == 0 in V1 every 17th entry (except when len == 1) to verify skipping.
+                let k1 = if len > 1 && j % 17 == 5 { 0 } else { k2 };
+                r1.push((w, k1));
+                r2.push((w, k2));
+            }
+            v1_rows.push(r1);
+            v2_rows.push(r2);
+        }
+        // Assign distinct context ids: 0, 2, 3, ..., lens.len() + 1 (ensure len=0 is included).
+        for (ri, r) in v1_rows.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let tot: u64 = r.iter().map(|&(_, k)| k as u64).sum::<u64>().max(1);
+            v1_ctxs.push((cid, tot, r.as_slice()));
+        }
+        for (ri, r) in v2_rows.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let tot: u64 = r.iter().map(|&(_, k)| k as u64).sum::<u64>().max(1);
+            v2_ctxs.push((cid, tot, r.as_slice()));
+        }
+
+        let v1_bytes = build_v1_bytes_for_seen(&words, &uni, &v1_ctxs);
+        let v2_bytes = lm_v2_bytes(&words, &uni, &v2_ctxs);
+
+        let dir = std::env::temp_dir().join(format!("shanjie-seen-chunk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("v1.sjlm");
+        let p2 = dir.join("v2.sjlm");
+        std::fs::write(&p1, &v1_bytes).unwrap();
+        std::fs::write(&p2, &v2_bytes).unwrap();
+
+        let lm1_mem = Lm::parse(&v1_bytes).unwrap();
+        let lm1_disk = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm1_spd = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm2_mem = Lm::parse(&v2_bytes).unwrap();
+        let lm2_disk = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm2_spd = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::SpeedFirst).unwrap();
+
+        // Confirm unaligned start offsets & cross-4 KiB page straddle on the 10,500-entry row.
+        if let LmLayout::V1 { nxt_off, cnt_off, .. } = lm1_disk.layout {
+            assert_ne!(nxt_off >> 12, (nxt_off + 10_500 * 4) >> 12);
+            assert_ne!(cnt_off >> 12, (cnt_off + 10_500 * 4) >> 12);
+        }
+        if let LmLayout::V2 { edges_off, cnt_ov_idx_off, .. } = lm2_disk.layout {
+            assert_ne!(edges_off % 4, 0, "expected unaligned edges_off={edges_off}");
+            assert_ne!(edges_off >> 12, (edges_off + 10_500 * 4) >> 12);
+            assert_ne!(cnt_ov_idx_off >> 12, (cnt_ov_idx_off + 1000 * 4) >> 12);
+        }
+
+        // Exact parity for every row length across Mem, MemoryFirst, SpeedFirst.
+        for (ri, &len) in lens.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let want1: Vec<(u32, u32)> = v1_rows[ri].iter().copied().filter(|&(_, k)| k != 0).collect();
+            let got1_mem: Vec<(u32, u32)> = lm1_mem.plain_ctx(lm1_mem.ctx_of(Some(cid))).seen().collect();
+            let got1_disk: Vec<(u32, u32)> = lm1_disk.plain_ctx(lm1_disk.ctx_of(Some(cid))).seen().collect();
+            let got1_spd: Vec<(u32, u32)> = lm1_spd.plain_ctx(lm1_spd.ctx_of(Some(cid))).seen().collect();
+            assert_eq!(got1_mem, want1, "V1 mem mismatch len={len}");
+            assert_eq!(got1_disk, want1, "V1 disk mismatch len={len}");
+            assert_eq!(got1_spd, want1, "V1 speed mismatch len={len}");
+
+            let want2 = v2_rows[ri].clone();
+            let got2_mem: Vec<(u32, u32)> = lm2_mem.plain_ctx(lm2_mem.ctx_of(Some(cid))).seen().collect();
+            let got2_disk: Vec<(u32, u32)> = lm2_disk.plain_ctx(lm2_disk.ctx_of(Some(cid))).seen().collect();
+            let got2_spd: Vec<(u32, u32)> = lm2_spd.plain_ctx(lm2_spd.ctx_of(Some(cid))).seen().collect();
+            assert_eq!(got2_mem, want2, "V2 mem mismatch len={len}");
+            assert_eq!(got2_disk, want2, "V2 disk mismatch len={len}");
+            assert_eq!(got2_spd, want2, "V2 speed mismatch len={len}");
+        }
+
+        // Measure BlockCache lock calls on the 10,500-entry row (last context).
+        let long_cid = (lens.len()) as u32;
+        let long_c1 = lm1_disk.ctx_of(Some(long_cid));
+        let long_c2 = lm2_disk.ctx_of(Some(long_cid));
+        assert_eq!(long_c1.hi - long_c1.lo, 10_500);
+        assert_eq!(long_c2.hi - long_c2.lo, 10_500);
+
+        let (h0, m0) = crate::block_cache::stats();
+        let cnt1 = lm1_disk.plain_ctx(long_c1).seen().count();
+        let (h1, m1) = crate::block_cache::stats();
+        let v1_locks = (h1 - h0) + (m1 - m0);
+        assert_eq!(cnt1, v1_rows.last().unwrap().iter().filter(|&&(_, k)| k != 0).count());
+        // Old 64-entry V1 baseline: ceil(10500/64) * 2 = 330 read_exact_at calls (>= 330 locks).
+        let v1_old_baseline = (((10_500usize + 63) / 64) * 2) as u64;
+        println!("seen_chunk V1 10500: locks={v1_locks} vs old_baseline={v1_old_baseline} ({:.1}% drop)",
+            (1.0 - v1_locks as f64 / v1_old_baseline as f64) * 100.0);
+        assert!(
+            v1_locks * 5 <= v1_old_baseline,
+            "V1 seen() lock calls must drop >= 80%: got {v1_locks} vs old baseline {v1_old_baseline}"
+        );
+
+        let (h2, m2) = crate::block_cache::stats();
+        let cnt2 = lm2_disk.plain_ctx(long_c2).seen().count();
+        let (h3, m3) = crate::block_cache::stats();
+        let v2_locks = (h3 - h2) + (m3 - m2);
+        assert_eq!(cnt2, 10_500);
+        // Old 64-entry V2 baseline: ceil(10500/64) = 165 edge reads + 2 * 1050 ov reads = 2,265 locks.
+        let v2_old_baseline = (((10_500usize + 63) / 64) + 2 * 1050) as u64;
+        println!("seen_chunk V2 10500: locks={v2_locks} vs old_baseline={v2_old_baseline} ({:.1}% drop)",
+            (1.0 - v2_locks as f64 / v2_old_baseline as f64) * 100.0);
+        assert!(
+            v2_locks * 5 <= v2_old_baseline,
+            "V2 seen() lock calls must drop >= 80%: got {v2_locks} vs old baseline {v2_old_baseline}"
+        );
+
+        // SpeedFirst mapped path performs 0 BlockCache locks.
+        let (hs0, ms0) = crate::block_cache::stats();
+        let _ = lm1_spd.plain_ctx(lm1_spd.ctx_of(Some(long_cid))).seen().count();
+        let _ = lm2_spd.plain_ctx(lm2_spd.ctx_of(Some(long_cid))).seen().count();
+        let (hs1, ms1) = crate::block_cache::stats();
+        assert_eq!((hs1 - hs0) + (ms1 - ms0), 0, "SpeedFirst seen() must do 0 BlockCache locks");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
