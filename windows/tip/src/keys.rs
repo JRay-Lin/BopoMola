@@ -162,7 +162,17 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
     ('/', 20),
 ];
 
-/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat". Any key with `MOD_CAPS` is refused EXCEPT
+/// Mode-aware wrapper over [`may_eat`] for `OnTestKeyDown`: in ASCII composing mode (`ascii_mode == true`),
+/// the core never enables `ms_caps_shift_letter`, so any key carrying `MOD_CAPS` passes through under Rule 1.
+pub fn may_eat_in_mode(cfg: &ClientConfig, composing: bool, window: bool, full_width: bool, ascii_mode: bool, k: Key) -> bool {
+    if ascii_mode && k.modifiers & MOD_CAPS != 0 {
+        return false;
+    }
+    may_eat(cfg, composing, window, full_width, k)
+}
+
+/// `OnTestKeyDown` does not advance the engine, so it can only say "may eat" (Chinese mode, `ascii_mode == false`;
+/// call [`may_eat_in_mode`] when `ascii_mode` may be true). Any key with `MOD_CAPS` is refused EXCEPT
 /// `key_scheme == 1 && layout <= 1 && (composing || window) && Caps+Shift+letter` (which routes to core rule 2n / full-width
 /// Shift+letter to emit lower-case); any `KIND_KEYPAD` key with `MOD_CONTROL` is ALWAYS refused. Otherwise, with a composition
 /// or a candidate window open every mapped key may be eaten, whatever the config.

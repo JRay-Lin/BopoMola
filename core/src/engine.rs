@@ -10882,8 +10882,9 @@ impl Engine {
         }
         // Key schemes 1 and 2 (Zhuyin layouts), `Shift+Space` (docs/spec/keys-and-composition.md §4.1.1, §4.1.2): with nothing unfinished
         // and no backtick leader, run, row or digit run open it toggles the full-width state, in the ASCII state too; with a window open
-        // it is eaten. With an unfinished syllable it is the Space that closes it (rule 10), with a run open the run's.
-        if matches!(self.key_scheme, 1 | 2)
+        // it is eaten. When a candidate window is open, scheme 1 respects the window's latched `c.ms` (docs/spec/keys-and-composition.md §4.1.1)
+        // so a scheme-0 horizontal window still pages on Space even after `set_key_scheme(1)`.
+        if (ms || self.key_scheme == 2)
             && k.kind == KeyKind::Space
             && m == MOD_SHIFT
             && !self.backtick_leader
@@ -11189,9 +11190,9 @@ impl Engine {
         }
         let plain = m == 0;
         // Key schemes 1 and 2, full-width state (docs/spec/keys-and-composition.md §4.1.1, §4.1.2): Shift+letter (and under scheme 1 while composing,
-        // Caps+Shift+letter -> full-width lower-case) before an English run could open. Nothing composed: it is sent at once; otherwise it becomes a
-        // unit at the cursor (an unfinished syllable goes).
-        if self.fw() && is_char && (m == MOD_SHIFT || ms_caps_shift_letter) && k.ch.is_ascii_alphabetic() && !self.ascii && self.cands.is_none() {
+        // Caps+Shift+letter -> full-width lower-case; also non-empty ASCII composition in scheme 1) before an English run could open. Nothing composed:
+        // it is sent at once; otherwise it becomes a unit at the cursor (an unfinished syllable goes).
+        if self.fw() && is_char && (m == MOD_SHIFT || ms_caps_shift_letter) && k.ch.is_ascii_alphabetic() && (!self.ascii || ms) && self.cands.is_none() {
             let ch = if m & MOD_CAPSLOCK != 0 { k.ch.to_ascii_lowercase() } else { k.ch.to_ascii_uppercase() };
             let p = self.full_ascii_for_scheme(ch);
             if !self.syls.is_empty() {

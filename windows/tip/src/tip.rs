@@ -21,7 +21,7 @@ use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
 #[cfg(windows)]
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
-use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
+use crate::keys::{self, map_key, may_eat, may_eat_either, may_eat_in_mode, Key, Mods};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
 #[cfg(windows)]
@@ -758,7 +758,8 @@ impl<T> FullWidthTracker<T> {
         self.entries.iter().any(same)
     }
 
-    /// Sets `on` for the context matching `same`, enforcing `FULL_WIDTH_CTXS_MAX`.
+    /// Sets `on` for the context matching `same`, enforcing `FULL_WIDTH_CTXS_MAX` via FIFO-1 eviction
+    /// so at most one oldest entry is evicted at a time and can be cleared on the host in lockstep.
     /// Returns `(membership_changed, removed_entries_to_drop_outside_borrow)`.
     pub(crate) fn set(&mut self, on: bool, same: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> (bool, Vec<T>) {
         if on {
@@ -766,7 +767,7 @@ impl<T> FullWidthTracker<T> {
                 return (false, Vec::new());
             }
             let evicted = if self.entries.len() >= FULL_WIDTH_CTXS_MAX {
-                std::mem::take(&mut self.entries)
+                vec![self.entries.remove(0)]
             } else {
                 Vec::new()
             };
@@ -875,7 +876,7 @@ pub(crate) fn decide_test_key_down(
             key_scheme: scheme.unwrap_or(1),
             ..ClientConfig::default()
         });
-        may_eat(&comp_cfg, true, window, full_width, k)
+        may_eat_in_mode(&comp_cfg, true, window, full_width, ascii_mode, k)
     } else {
         match live_cfg {
             Some(cfg) if route_as_s1 => may_eat(&ClientConfig { key_scheme: 1, ..cfg }, false, false, full_width, k),
@@ -1078,6 +1079,28 @@ pub(crate) const fn simplified_state_mismatched(cached: Option<bool>, latest_sim
     }
 }
 
+/// Zero-syscall check: true iff a live taskbar button's cached `simplified` or `full_width` state
+/// mismatches the latest observed state.
+pub(crate) const fn langbar_state_mismatched(
+    cached_simplified: Option<bool>,
+    latest_simplified: bool,
+    cached_full_width: Option<bool>,
+    latest_full_width: bool,
+) -> bool {
+    simplified_state_mismatched(cached_simplified, latest_simplified)
+        || simplified_state_mismatched(cached_full_width, latest_full_width)
+}
+
+/// Returns `Some(out_full_width)` iff the live connection is still alive under scheme 1 Zhuyin
+/// AND its `config_gen` matches `out_config_gen`, meaning the `Out`'s full-width state was actually
+/// adopted (and not invalidated by a failed `GetConfig` disconnect or config-generation bump).
+pub(crate) const fn full_width_out_adopted(live_cfg: Option<ClientConfig>, out_config_gen: u64, out_full_width: bool) -> Option<bool> {
+    match live_cfg {
+        Some(cfg) if cfg.key_scheme == 1 && cfg.layout <= 1 && cfg.config_gen == out_config_gen => Some(out_full_width),
+        _ => None,
+    }
+}
+
 /// Records deferred taskbar sync inside `DoEditSession` (zero COM / zero registry calls).
 pub(crate) fn note_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
     if simplified_state_mismatched(cached, latest_simplified) {
@@ -1091,6 +1114,20 @@ pub(crate) fn note_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bo
 /// Consumes `pending` outside `DoEditSession` and returns `true` iff taskbar sync is still needed.
 pub(crate) fn take_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
     pending.replace(false) && simplified_state_mismatched(cached, latest_simplified)
+}
+
+/// Pure decision for `OnKeyDown` when `idle_english_fw_pre_gate` fails on a printable full-width char:
+/// if `OnTestKeyDown` previously claimed `(vk, mods_bits)` (`IMM32`/`CUAS` would drop the key on `Ok(false)`),
+/// route to safe half-width fallback; otherwise (direct `OnKeyDown` without prior claim) return `false`.
+pub(crate) const fn idle_fw_pre_gate_fail_needs_half_fallback(
+    claimed: Option<(u32, u32)>,
+    vk: u32,
+    mods_bits: u32,
+) -> bool {
+    match claimed {
+        Some((cvk, cmods)) => cvk == vk && cmods == mods_bits,
+        None => false,
+    }
 }
 
 pub(crate) trait FocusTransferPort {
@@ -1208,9 +1245,15 @@ pub struct TextService {
     /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
     langbar: RefCell<Option<ComObject<LangBarButton>>>,
     /// Deferred taskbar sync flag set inside `DoEditSession` (`poll_session`/`pending_key_session`)
-    /// when `cached_simplified()` mismatches `client::last_config()`, flushed strictly outside
+    /// when `cached_simplified()` or `cached_full_width()` mismatches live state, flushed strictly outside
     /// `DoEditSession` in `poll_tick` and `flush_presentation` (zero COM re-entrancy).
     langbar_sync_pending: Cell<bool>,
+    /// Deferred `"全"` / `"半"` mode-hint popup captured inside `RealPendingKeyPort::doc_apply`
+    /// when a pending `Shift+Space` completes, shown strictly outside `DoEditSession`.
+    pending_fw_hint: RefCell<Option<(modehint::HintTarget, bool)>>,
+    /// `(vk, mods_bits)` claimed by `test_key_down_idle_english_fw` for a printable full-width char,
+    /// so if a field turns into `ES_PASSWORD` before `OnKeyDown`, IMM32/CUAS still gets a safe half-width fallback.
+    idle_fw_claimed: Cell<Option<(u32, u32)>>,
     /// Lone Shift tap state machine (`shift_tap.rs`).
     shift_tap: RefCell<ShiftTap>,
     /// Focus-switch and >= 30 s idle reminder tracker (`shift_tap.rs`, docs/spec/keys-and-composition.md §9.4).
@@ -1453,8 +1496,8 @@ impl poll::Port for PollSession<'_> {
         let Some(c) = self.svc.comp.borrow().clone() else {
             return WriteOutcome::Failed;
         };
-        if !out.core_error {
-            let _ = self.svc.set_full_width_ctx(&c.ctx, out.full_width);
+        if !out.core_error && self.svc.set_full_width_ctx(&c.ctx, out.full_width, Some(out.config_gen)) {
+            self.svc.langbar_sync_pending.set(true);
         }
         let hl = doc::highlight_span(out);
         let changed = {
@@ -1550,6 +1593,8 @@ impl TextService {
             last_field_sensitive: Cell::new(false),
             langbar: RefCell::new(None),
             langbar_sync_pending: Cell::new(false),
+            pending_fw_hint: RefCell::new(None),
+            idle_fw_claimed: Cell::new(None),
             shift_tap: RefCell::new(ShiftTap::default()),
             idle_hint: RefCell::new(IdleModeHintTracker::default()),
             last_char_kind: Cell::new(LastCharKind::Unknown),
@@ -1686,13 +1731,18 @@ impl TextService {
     }
 
     /// Records `on` for `ctx` (matched by COM identity), enforcing `key_scheme == 1 && layout <= 1`
-    /// and dropping evicted/removed COM refs strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
-    fn set_full_width_ctx(&self, ctx: &ITfContext, on: bool) -> bool {
+    /// and matching `out_config_gen` against `live_cfg.config_gen` so an `Out` computed under a superseded
+    /// generation is never stored as active under the new generation. Queues any FIFO-evicted oldest context
+    /// for host cleanup without performing pipe I/O inside `DoEditSession`, and drops evicted/removed COM refs
+    /// strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
+    fn set_full_width_ctx(&self, ctx: &ITfContext, on: bool, out_config_gen: Option<u64>) -> bool {
         let dim = if on { self.doc_mgr_for(ctx) } else { None };
         let id = ctx_id(ctx);
         let conn_gen = client::conn_gen();
         let live_cfg = client::config();
-        let allowed = live_cfg.is_some_and(|c| c.key_scheme == 1 && c.layout <= 1);
+        let allowed = live_cfg.is_some_and(|c| {
+            c.key_scheme == 1 && c.layout <= 1 && out_config_gen.is_none_or(|g| g == c.config_gen)
+        });
         let eff = on && allowed;
         let (cleared_entries, changed, removed) = {
             let mut tracker = self.full_width_ctxs.borrow_mut();
@@ -1704,6 +1754,11 @@ impl TextService {
             );
             (cleared_entries, changed, removed)
         };
+        if eff && !removed.is_empty() {
+            for e in &removed {
+                client::queue_full_width_clear(e.ctx_id);
+            }
+        }
         let cleared = !cleared_entries.is_empty();
         drop(cleared_entries);
         drop(removed);
@@ -2006,7 +2061,23 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     }
     fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32> {
         if !out.core_error {
-            let _ = self.svc.set_full_width_ctx(self.ctx, out.full_width);
+            let fw_before = self.svc.is_full_width_ctx(self.ctx);
+            let fw_changed = self.svc.set_full_width_ctx(self.ctx, out.full_width, Some(out.config_gen));
+            let adopted_fw = full_width_out_adopted(client::config(), out.config_gen, out.full_width);
+            if fw_changed || adopted_fw.is_some_and(|fw| fw != fw_before) {
+                self.svc.langbar_sync_pending.set(true);
+            }
+            if let Some(fw) = adopted_fw.filter(|&fw| fw != fw_before) {
+                let privacy = self.sample_privacy_once();
+                if !privacy.blocks_hint() {
+                    let hint_comp = self.svc.comp.borrow().clone();
+                    if let Some(target) = modehint::capture_from_context(self.ec, self.ctx, hint_comp.as_ref().map(|c| &c.composition)) {
+                        if let Ok(mut slot) = self.svc.pending_fw_hint.try_borrow_mut() {
+                            *slot = Some((target, fw));
+                        }
+                    }
+                }
+            }
         }
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
@@ -2241,8 +2312,8 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
         self.svc.last_char_kind.set(LastCharKind::Unknown);
     }
     fn apply_out(&mut self, out: &Out) -> bool {
-        if !out.core_error {
-            let _ = self.svc.set_full_width_ctx(self.ctx, out.full_width);
+        if !out.core_error && self.svc.set_full_width_ctx(self.ctx, out.full_width, Some(out.config_gen)) {
+            self.svc.langbar_sync_pending.set(true);
         }
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
@@ -2368,6 +2439,8 @@ impl TextService_Impl {
             modehint::hide();
             self.poll_ended();
             self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
             if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                 self.schedule_layout_unadvise();
             }
@@ -2392,6 +2465,8 @@ impl TextService_Impl {
             modehint::hide();
             self.poll_ended();
             self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
             if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                 self.schedule_layout_unadvise();
             }
@@ -2875,14 +2950,7 @@ impl TextService_Impl {
         }
     }
 
-    fn schedule_poll_action(&self, expected_gen: u64, action: RowAction<PopupShow>) -> bool {
-        let scheduled = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.schedule(expected_gen, action));
-        if !scheduled {
-            return false;
-        }
-        // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
-        // cannot overwrite the newer `pending` action in `Presentation`.
-        self.clear_layout_retry();
+    fn arm_present_timer(&self) -> bool {
         mark_timer_tls_touched();
         PRESENT_TIMER
             .try_with(|cell| {
@@ -2901,13 +2969,24 @@ impl TextService_Impl {
             .unwrap_or(false)
     }
 
+    fn schedule_poll_action(&self, expected_gen: u64, action: RowAction<PopupShow>) -> bool {
+        let scheduled = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.schedule(expected_gen, action));
+        if !scheduled {
+            return false;
+        }
+        // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
+        // cannot overwrite the newer `pending` action in `Presentation`.
+        self.clear_layout_retry();
+        self.arm_present_timer()
+    }
+
     fn flush_presentation(&self) {
         let due = self.presentation.try_borrow_mut().ok().and_then(|mut pr| pr.take_due());
         if let Some(action) = due {
             self.apply_row_action(action);
             self.sync_layout_sink_for_comp();
         }
-        // Flush deferred taskbar sync unconditionally even when `due` is `None` (zero borrows held).
+        // Flush deferred taskbar sync, pending full-width hint, and queued host clears strictly outside `DoEditSession`.
         self.flush_pending_langbar_sync();
     }
 
@@ -3359,6 +3438,14 @@ impl TextService_Impl {
             .and_then(|slot| slot.as_ref().and_then(|b| b.cached_simplified()))
     }
 
+    /// Zero-syscall read of the live taskbar button's cached `full_width` state.
+    fn cached_langbar_full_width(&self) -> Option<bool> {
+        self.langbar
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|b| b.cached_full_width()))
+    }
+
     /// Zero-IPC pre-gate for idle English full-width (`!open` / `ascii_mode && !composing`) and taskbar
     /// `toggle_full_width_from_langbar` (`SEC-01`).
     fn idle_english_fw_pre_gate(&self, ctx: &ITfContext) -> bool {
@@ -3402,6 +3489,7 @@ impl TextService_Impl {
             if !self.idle_english_fw_pre_gate(ctx) {
                 return Some(false);
             }
+            self.idle_fw_claimed.set(Some((vk, mods_to_bits(raw_mods))));
             return Some(true);
         }
         None
@@ -3411,6 +3499,7 @@ impl TextService_Impl {
     /// and printable full-width output (`SEC-01`, `SEC-05`).
     /// Returns `Some(true/false)` if handled here, or `None` to fall through to existing logic.
     fn key_down_idle_english_fw(&self, ctx: &ITfContext, vk: u32, raw_mods: Mods) -> Option<bool> {
+        let claimed = self.idle_fw_claimed.take();
         if is_shift_space(vk, raw_mods) {
             if !self.idle_english_fw_pre_gate(ctx) {
                 return Some(false);
@@ -3442,10 +3531,13 @@ impl TextService_Impl {
             let me = ctx_id(ctx);
             if let Reply::Out(o) = client::set_full_width(me, !cur_fw) {
                 if !o.core_error && self.active.get() {
-                    let _ = self.set_full_width_ctx(ctx, o.full_width);
+                    let _ = self.set_full_width_ctx(ctx, o.full_width, Some(o.config_gen));
+                    client::flush_pending_full_width_clears();
                     self.sync_langbar_icon(false);
-                    if let Some(hint_target) = target.take() {
-                        modehint::show_full_width(hint_target, o.full_width);
+                    if let Some(adopted_fw) = full_width_out_adopted(client::config(), o.config_gen, o.full_width) {
+                        if let Some(hint_target) = target.take() {
+                            modehint::show_full_width(hint_target, adopted_fw);
+                        }
                     }
                 }
             }
@@ -3453,23 +3545,32 @@ impl TextService_Impl {
         }
         if self.is_full_width_ctx(ctx) {
             if let Some((full_ch, half_ch)) = keys::idle_english_full_width_char(vk, raw_mods) {
-                if !self.idle_english_fw_pre_gate(ctx) {
-                    return Some(false);
+                let pre_gate_ok = self.idle_english_fw_pre_gate(ctx);
+                if !pre_gate_ok {
+                    if !idle_fw_pre_gate_fail_needs_half_fallback(claimed, vk, mods_to_bits(raw_mods)) {
+                        return Some(false);
+                    }
                 }
+                // If `OnTestKeyDown` claimed this char and the field flipped to `ES_PASSWORD` before `OnKeyDown`,
+                // route through `insert_idle_english_fw_char` with `(half_ch, half_ch)` so IMM32/CUAS never
+                // loses the key while guaranteeing zero full-width characters enter a password field.
+                let emit_full = if pre_gate_ok { full_ch } else { half_ch };
                 let tid = self.tid.get();
                 let svc = self.to_object();
                 let ctx2 = ctx.clone();
                 let ok = Rc::new(Cell::new(false));
-                let blocked = Rc::new(Cell::new(false));
+                let blocked = Rc::new(Cell::new(!pre_gate_ok));
                 let (ok2, b2) = (ok.clone(), blocked.clone());
                 let granted = doc::request(ctx, tid, doc::SYNC_WRITE, move |ec| {
                     let svc = svc.get();
                     let mut kind = svc.last_char_kind.get();
-                    match doc::insert_idle_english_fw_char(ec, &ctx2, full_ch, half_ch, &mut kind) {
+                    match doc::insert_idle_english_fw_char(ec, &ctx2, emit_full, half_ch, &mut kind) {
                         Ok(was_blocked) => {
                             svc.last_char_kind.set(kind);
                             ok2.set(true);
-                            b2.set(was_blocked);
+                            if was_blocked {
+                                b2.set(true);
+                            }
                             Ok(())
                         }
                         Err(e) => {
@@ -3483,7 +3584,7 @@ impl TextService_Impl {
                     timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
                 } else if blocked.get() {
                     // Field transitioned to Password/PIN/FailClosed: downgrade this context to half-width immediately.
-                    let _ = self.set_full_width_ctx(ctx, false);
+                    let _ = self.set_full_width_ctx(ctx, false, None);
                     client::set_full_width_if_connected(ctx_id(ctx), false);
                     self.sync_langbar_icon(false);
                 }
@@ -3562,10 +3663,13 @@ impl TextService_Impl {
         let me = ctx_id(&ctx);
         if let Reply::Out(o) = client::set_full_width(me, !cur_fw) {
             if !o.core_error && self.active.get() {
-                let _ = self.set_full_width_ctx(&ctx, o.full_width);
+                let _ = self.set_full_width_ctx(&ctx, o.full_width, Some(o.config_gen));
+                client::flush_pending_full_width_clears();
                 self.sync_langbar_icon(true);
-                if let Some(hint_target) = target.take() {
-                    modehint::show_full_width(hint_target, o.full_width);
+                if let Some(adopted_fw) = full_width_out_adopted(client::config(), o.config_gen, o.full_width) {
+                    if let Some(hint_target) = target.take() {
+                        modehint::show_full_width(hint_target, adopted_fw);
+                    }
                 }
             }
         }
@@ -3582,26 +3686,66 @@ impl TextService_Impl {
         }
     }
 
-    /// Zero-syscall mismatch check against `client::last_config().simplified_output`;
-    /// invokes `sync_langbar_icon(false)` ONLY when mismatched.
+    /// Zero-syscall mismatch check against `client::last_config().simplified_output` AND the focused
+    /// context's `full_width` state; also flushes any pending full-width mode-hint or queued host clears.
     /// MUST be called strictly outside `DoEditSession` with zero `RefCell` borrows held.
     fn sync_langbar_if_simplified_mismatched(&self) {
-        let latest = client::last_config().is_some_and(|c| c.simplified_output);
-        if simplified_state_mismatched(self.cached_langbar_simplified(), latest) {
+        if let Some((target, on)) = self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take()) {
+            modehint::show_full_width(target, on);
+        }
+        client::flush_pending_full_width_clears();
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        let was_pending = self.langbar_sync_pending.replace(false);
+        if was_pending
+            || langbar_state_mismatched(
+                self.cached_langbar_simplified(),
+                latest_simp,
+                self.cached_langbar_full_width(),
+                latest_fw,
+            )
+        {
             self.sync_langbar_icon(false);
         }
     }
 
-    /// Records a deferred taskbar sync inside `DoEditSession` (zero COM / zero registry / zero `RefCell` borrows held across calls).
+    /// Records a deferred taskbar sync inside `DoEditSession` (zero COM `OnUpdate` / zero registry / zero `RefCell` borrows held across calls).
+    /// Arms `PRESENT_TIMER` if a deferred UI sync or pending full-width hint is waiting so async sessions
+    /// always flush outside `DoEditSession` even when `RowAction` is `Keep`.
     fn note_langbar_sync_if_mismatched(&self) {
-        let latest = client::last_config().is_some_and(|c| c.simplified_output);
-        let _ = note_deferred_langbar_sync(&self.langbar_sync_pending, self.cached_langbar_simplified(), latest);
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        if langbar_state_mismatched(
+            self.cached_langbar_simplified(),
+            latest_simp,
+            self.cached_langbar_full_width(),
+            latest_fw,
+        ) {
+            self.langbar_sync_pending.set(true);
+        }
+        let has_fw_hint = self.pending_fw_hint.try_borrow().ok().is_some_and(|s| s.is_some());
+        if (self.langbar_sync_pending.get() || has_fw_hint) && !self.present_timer_armed.get() {
+            let _ = self.arm_present_timer();
+        }
     }
 
-    /// Flushes `langbar_sync_pending` outside `DoEditSession` with zero `RefCell` borrows held.
+    /// Flushes `langbar_sync_pending`, `pending_fw_hint`, and queued host full-width clears strictly
+    /// outside `DoEditSession` with zero `RefCell` borrows held.
     fn flush_pending_langbar_sync(&self) {
-        let latest = client::last_config().is_some_and(|c| c.simplified_output);
-        if take_deferred_langbar_sync(&self.langbar_sync_pending, self.cached_langbar_simplified(), latest) {
+        if let Some((target, on)) = self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take()) {
+            modehint::show_full_width(target, on);
+        }
+        client::flush_pending_full_width_clears();
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        if self.langbar_sync_pending.replace(false)
+            && langbar_state_mismatched(
+                self.cached_langbar_simplified(),
+                latest_simp,
+                self.cached_langbar_full_width(),
+                latest_fw,
+            )
+        {
             self.sync_langbar_icon(false);
         }
     }
@@ -4190,6 +4334,8 @@ impl TextService_Impl {
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
             self.simplified_hotkey_held.set(None);
             cand::destroy();
             self.kill_present_timer();
@@ -4262,6 +4408,7 @@ impl TextService_Impl {
         let ctx = pic.ok()?;
         self.on_key_focus_reconcile(ctx);
         let open = self.sync_observed_openclose();
+        self.idle_fw_claimed.set(None);
         if !Self::context_usable(ctx) {
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(if open { timing::EV_TEST_CONTEXT } else { timing::EV_TEST_CLOSED });
@@ -4490,6 +4637,9 @@ impl TextService_Impl {
         if !open {
             if self.comp.borrow().is_none() && !self.sel_open.get() && !client::has_pending_key() {
                 if let Some(eat) = self.key_down_idle_english_fw(&ctx, vk, mods) {
+                    if !eat && !preserves_last_char_kind(vk, mods) {
+                        self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    }
                     return Ok(eat);
                 }
             }
@@ -4682,6 +4832,9 @@ impl TextService_Impl {
             && self.idle_hint.borrow_mut().on_typing_key(true, composing_now, client::now_ms());
         if ascii_mode && !composing_now {
             if let Some(eat) = self.key_down_idle_english_fw(&ctx, vk, raw_mods) {
+                if !eat && !preserves_last_char_kind(vk, raw_mods) {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
+                }
                 return Ok(eat);
             }
             if self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han {
@@ -4841,8 +4994,9 @@ impl TextService_Impl {
             if out.core_error {
                 return Ok(());
             }
-            let fw_synced = svc.set_full_width_ctx(&ctx2, out.full_width);
-            let fw_toggled = out.full_width != fw_before;
+            let fw_synced = svc.set_full_width_ctx(&ctx2, out.full_width, Some(out.config_gen));
+            let adopted_fw = full_width_out_adopted(client::config(), out.config_gen, out.full_width);
+            let fw_toggled = adopted_fw.is_some_and(|fw| fw != fw_before);
             let mut kind = svc.last_char_kind.get();
             match svc.apply_doc(ec, &ctx2, &sink, atoms, &out, spacing_on, &mut kind) {
                 Ok(hl_applied) => {
@@ -5205,7 +5359,9 @@ impl TextService_Impl {
                         });
                         return Ok(());
                     }
-                    let _ = svc.set_full_width_ctx(&ctx2, out.full_width);
+                    if svc.set_full_width_ctx(&ctx2, out.full_width, Some(out.config_gen)) {
+                        svc.langbar_sync_pending.set(true);
+                    }
                     if matches!(action, cand::CandAction::Page(_)) && !out.handled {
                         o2.set(Outcome {
                             ran: true,
@@ -5322,6 +5478,8 @@ impl TextService_Impl {
                 modehint::hide();
                 self.poll_ended();
                 self.langbar_sync_pending.set(false);
+                let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+                self.idle_fw_claimed.set(None);
                 if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                     self.schedule_layout_unadvise();
                 }
@@ -7573,6 +7731,9 @@ mod tests {
         assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l1, Some(1)) == TestKeyDecision::Eat);
         assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l2, Some(1)) == TestKeyDecision::PassKeepKind);
         assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l3, Some(1)) == TestKeyDecision::PassKeepKind);
+        // ASCII composing mode under scheme 1 Zhuyin must still pass Caps+Shift+letter through (Rule 1).
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, true, false, false, s1_l0, Some(1)) == TestKeyDecision::PassKeepKind);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, true, false, false, s1_l1, Some(1)) == TestKeyDecision::PassKeepKind);
 
         // 2. P1-4: process_next_key_during_pending & passthrough_commit_char emit lowercase 'a' for Caps+Shift+a.
         let mut p_k1 = MockTipPort::new(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 100 });
@@ -7631,7 +7792,7 @@ mod tests {
         let cfg_l2 = ClientConfig { config_gen: 11, key_scheme: 1, layout: 2, ..ClientConfig::default() };
         assert_eq!(tracker.sync_generations(3, Some(cfg_l2)), vec![202]);
 
-        // Cap enforcement at FULL_WIDTH_CTXS_MAX = 256.
+        // FIFO-1 cap enforcement at FULL_WIDTH_CTXS_MAX = 256 (evicts only oldest entry for host cleanup).
         let _ = tracker.sync_generations(3, Some(cfg_v2));
         for i in 1u64..=(FULL_WIDTH_CTXS_MAX as u64) {
             let (ch, ev) = tracker.set(true, |&id| id == i, || i);
@@ -7639,7 +7800,24 @@ mod tests {
         }
         assert_eq!(tracker.len(), FULL_WIDTH_CTXS_MAX);
         let (ch, ev) = tracker.set(true, |&id| id == 999, || 999);
-        assert!(ch && ev.len() == FULL_WIDTH_CTXS_MAX && tracker.len() == 1 && tracker.contains(|&id| id == 999));
+        assert!(ch && ev == vec![1] && tracker.len() == FULL_WIDTH_CTXS_MAX && !tracker.contains(|&id| id == 1) && tracker.contains(|&id| id == 999));
+
+        // 5. full_width_out_adopted rejects disconnected (None), mismatched config_gen, scheme 0, and layout >= 2.
+        assert_eq!(full_width_out_adopted(Some(cfg_v2), 11, true), Some(true));
+        assert_eq!(full_width_out_adopted(Some(cfg_v2), 10, true), None, "stale Out config_gen must not be adopted");
+        assert_eq!(full_width_out_adopted(None, 11, true), None, "disconnected connection must not be adopted");
+        assert_eq!(full_width_out_adopted(Some(cfg_s0), 11, true), None);
+        assert_eq!(full_width_out_adopted(Some(cfg_l2), 11, true), None);
+
+        // 6. langbar_state_mismatched detects full_width mismatch as well as simplified mismatch.
+        assert!(langbar_state_mismatched(Some(false), false, Some(false), true));
+        assert!(langbar_state_mismatched(Some(false), true, Some(false), false));
+        assert!(!langbar_state_mismatched(Some(false), false, Some(true), true));
+
+        // 7. idle_fw_pre_gate_fail_needs_half_fallback distinguishes claimed vs direct OnKeyDown.
+        assert!(idle_fw_pre_gate_fail_needs_half_fallback(Some((0x41, 0)), 0x41, 0));
+        assert!(!idle_fw_pre_gate_fail_needs_half_fallback(None, 0x41, 0));
+        assert!(!idle_fw_pre_gate_fail_needs_half_fallback(Some((0x42, 0)), 0x41, 0));
 
         // drain_matching removes only matching entries.
         let _ = tracker.set(true, |&id| id == 1000, || 1000);

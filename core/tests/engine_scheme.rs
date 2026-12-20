@@ -2860,3 +2860,31 @@ fn s1_composing_caps_shift_letter_emits_lowercase_and_respects_gates() {
         assert!(!py_out.handled && py_out.commit.is_empty(), "layout {} composing Caps+Shift+a stays Rule 1 passthrough", layout as u8);
     }
 }
+
+#[test]
+fn s1_shift_space_respects_latched_window_scheme_and_ascii_composing_shift_letter_full_width() {
+    // 1. Scheme-0 horizontal candidate window (>= 2 pages) stays scheme-0 after `set_key_scheme(1)`:
+    //    `Shift+Space` must turn page (rule 5) instead of being swallowed by scheme-1 `Shift+Space`.
+    let mut e0 = Engine::with_lexicon(lex(30), Layout::Standard);
+    e0.set_key_scheme(0).unwrap();
+    e0.set_candidate_vertical(false).unwrap();
+    typ(&mut e0, "su3");
+    let w0 = kk(&mut e0, KeyKind::Down);
+    assert_eq!(w0.selected, Some(0));
+    assert_eq!(w0.first, 0);
+    assert!(w0.total > 9, "need >= 2 pages for page-turn check");
+    e0.set_key_scheme(1).unwrap();
+    let w1 = k(&mut e0, Key { kind: KeyKind::Space, ch: '\0', modifiers: MOD_SHIFT });
+    assert!(w1.handled && w1.first > 0, "latched scheme-0 window must page on Shift+Space after set_key_scheme(1)");
+    assert!(!e0.full_width(), "Shift+Space on latched scheme-0 window must not toggle full_width");
+
+    // 2. Non-empty ASCII composition + full_width under scheme 1: `Shift+letter` inserts full-width `Ａ` (`full_ascii_s1`).
+    let mut e1 = Engine::with_lexicon(lex(30), Layout::Standard);
+    e1.set_key_scheme(1).unwrap();
+    let base = typ(&mut e1, "su3").preedit;
+    e1.set_ascii(true).unwrap();
+    e1.set_full_width(true).unwrap();
+    let out = k(&mut e1, Key::ch('a', MOD_SHIFT));
+    assert!(out.handled && out.commit.is_empty());
+    assert_eq!(out.preedit, format!("{base}Ａ"), "non-empty ASCII composing + full_width Shift+a must insert full-width Ａ");
+}

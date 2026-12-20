@@ -2829,6 +2829,7 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
             let mut key_n = 0u32;
+            let mut srv_gen = 3u64;
             while let Some(f) = read_sock_frame(&mut s) {
                 let (seq, m) = proto::decode_client(&f).unwrap();
                 match m {
@@ -2844,11 +2845,11 @@ mod tests {
                     }
                     ClientMsg::SetFullWidth { on, .. } => {
                         // Server received explicit SetFullWidth { on } at gen 5 and echoes authoritative `on`.
+                        srv_gen = 5;
                         send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(5, "", on)));
                     }
                     ClientMsg::GetConfig => {
-                        let gen = if key_n <= 3 { 3 } else { 5 };
-                        send_sock_msg(&mut s, seq, &ServerMsg::Config(cfg_for(gen, 1, 0)));
+                        send_sock_msg(&mut s, seq, &ServerMsg::Config(cfg_for(srv_gen, 1, 0)));
                     }
                     _ => {}
                 }
@@ -2871,9 +2872,11 @@ mod tests {
         let (f3, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
         assert!(f3 & FULL_WIDTH != 0 && c.full_width(&ctx));
 
-        // Toggle via SetFullWidth { on: false } at gen 5 -> authoritative false!
+        // Toggle via SetFullWidth { on: false } at gen 5 -> authoritative false AND stays connected at gen 5!
         let f4 = c.toggle_full_width(&mut ctx, 0, b"kate");
         assert!(f4 & FULL_WIDTH != 0 && !c.full_width(&ctx));
+        assert!(c.connected(), "SetFullWidth gen 5 must sync cleanly without disconnecting");
+        assert_eq!(c.conn.as_ref().unwrap().core.config.config_gen, 5);
 
         drop(c);
         server.join().unwrap();

@@ -33,6 +33,7 @@ use crate::timing::pass;
 use crate::token::{self, Facts};
 use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Key, Out, ServerMsg};
 use shanjie_win_proto::PollResult;
+use std::cell::Cell;
 #[cfg(windows)]
 use std::cell::RefCell;
 #[cfg(windows)]
@@ -40,8 +41,7 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -116,20 +116,26 @@ pub(crate) fn poll_snapshot_allowed(layout: u8, out: &Out) -> bool {
     proto::snapshot_ok(out) && (out.candidate_selected < 0 || matches!(layout, 2 | 3))
 }
 
-/// Monotonic connection generation incremented on BOTH connect (after `Hello` handshake)
-/// and `Link::drop` (disconnect / 60 s idle close; `WIN-S1-FW-CAPSHIFT-1`, `SEC-05`).
-/// `tip.rs` watches this generation so any disconnect immediately invalidates cached per-context
-/// `full_width` state even before the next reconnect.
-static CONN_GEN: AtomicU64 = AtomicU64::new(0);
+// Thread-local monotonic connection generation matching `LINK`'s thread-local scope,
+// incremented on BOTH connect (after `Hello` handshake) and `Link::drop` (disconnect / 60 s idle close;
+// `WIN-S1-FW-CAPSHIFT-1`, `SEC-05`). Thread B connecting or dropping never invalidates Thread A's
+// valid per-context `full_width` state.
+thread_local! {
+    static CONN_GEN: Cell<u64> = const { Cell::new(0) };
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn conn_gen() -> u64 {
-    CONN_GEN.load(Ordering::Acquire)
+    CONN_GEN.with(Cell::get)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn bump_conn_gen() -> u64 {
-    CONN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    CONN_GEN.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    })
 }
 
 /// Degrades an `Out` from a mismatched host build into safe single-column vertical form
@@ -440,6 +446,10 @@ fn refused(m: &ServerMsg) {
 
 // ---- the connection of this thread ----
 
+/// Maximum deferred host `SetFullWidth { on: false }` clears queued on one connection while a
+/// `PendingKey` is in flight or after tracker FIFO eviction (`WIN-S1-FW-CAPSHIFT-1`, `SEC-02`).
+const PENDING_FW_CLEARS_MAX: usize = 512;
+
 /// Portable per-connection protocol state shared between the Win32 `Link` and cross-platform state-machine tests.
 pub(crate) struct ConnState {
     pub(crate) seq: u64,
@@ -453,6 +463,10 @@ pub(crate) struct ConnState {
     pub(crate) version_mismatch: bool,
     /// In-flight key awaiting late `Out(seq)` after a 0-byte `ERR_TIMEOUT`.
     pub(crate) pending_key: Option<PendingKey>,
+    /// Deferred `SetFullWidth { ctx, on: false }` clears queued while `pending_key` is active or when
+    /// `FullWidthTracker` evicts an oldest context inside `DoEditSession`; flushed strictly when no
+    /// `PendingKey` is in flight so background cleanup never breaks foreground recovery.
+    pub(crate) pending_fw_clears: Vec<u64>,
 }
 
 impl ConnState {
@@ -464,7 +478,42 @@ impl ConnState {
             late: Late::default(),
             version_mismatch: false,
             pending_key: None,
+            pending_fw_clears: Vec::new(),
         }
+    }
+
+    /// Queues a host `SetFullWidth { ctx, on: false }` clear without touching the pipe.
+    /// Returns `false` if the queue overflows `PENDING_FW_CLEARS_MAX` (caller closes `LINK`, which clears all host contexts).
+    pub(crate) fn queue_fw_clear(&mut self, ctx: u64) -> bool {
+        if self.pending_fw_clears.contains(&ctx) {
+            return true;
+        }
+        if self.pending_fw_clears.len() >= PENDING_FW_CLEARS_MAX {
+            self.pending_fw_clears.clear();
+            return false;
+        }
+        self.pending_fw_clears.push(ctx);
+        true
+    }
+
+    pub(crate) fn unqueue_fw_clear(&mut self, ctx: u64) {
+        self.pending_fw_clears.retain(|&id| id != ctx);
+    }
+
+    /// Flushes deferred `SetFullWidth { ctx, on: false }` clears once no `PendingKey` is in flight.
+    /// Returns `true` if the connection stays usable, or `false` if the caller should drop `LINK`.
+    pub(crate) fn flush_fw_clears(&mut self, port: &mut impl ClientPort) -> bool {
+        if self.pending_key.is_some() || self.pending_fw_clears.is_empty() {
+            return true;
+        }
+        let clears = std::mem::take(&mut self.pending_fw_clears);
+        for ctx in clears {
+            match set_full_width_conn(self, port, ctx, false) {
+                Ok((_, true)) => {}
+                Ok((_, false)) | Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// True iff no composition is open AND no `PendingKey` is in flight, so the 60 s idle timer may close the pipe.
@@ -719,7 +768,27 @@ impl ConnState {
 /// Sends `T_SET_FULL_WIDTH` without overwriting `core.composing` (`SEC-05`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn set_full_width_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> Result<(Out, bool), Step> {
+    if on {
+        core.unqueue_fw_clear(ctx);
+    }
     core.call_msg_with(port, ClientMsg::SetFullWidth { ctx, on }, false)
+}
+
+/// Sends `T_SET_FULL_WIDTH` on an already-open connection, deferring `on == false` clears while
+/// `core.pending_key` is in flight so background document teardown never disrupts foreground
+/// `PendingKey` recovery (`WIN-S1-FW-CAPSHIFT-1`). Returns `true` iff the connection stays alive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_full_width_if_connected_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> bool {
+    if !on && core.pending_key.is_some() {
+        return core.queue_fw_clear(ctx);
+    }
+    if on {
+        core.unqueue_fw_clear(ctx);
+    }
+    if !core.flush_fw_clears(port) {
+        return false;
+    }
+    matches!(set_full_width_conn(core, port, ctx, on), Ok((_, true)))
 }
 
 /// How a key exchange ended without an `Out`.
@@ -960,6 +1029,7 @@ pub(crate) fn reap_pending_key_conn(core: &mut ConnState, port: &mut impl Client
                     Ok(ServerMsg::Out(o)) => {
                         core.pending_key = None;
                         let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_TIMER));
+                        let keep = keep && core.flush_fw_clears(port);
                         (ReapResult::Out(out), !keep)
                     }
                     Err((ERR_TIMEOUT_CODE, 0)) => {
@@ -1004,6 +1074,7 @@ pub(crate) fn reap_pending_key_conn(core: &mut ConnState, port: &mut impl Client
         Ok(ServerMsg::Out(o)) => {
             core.pending_key = None;
             let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_NEXT_KEY));
+            let keep = keep && core.flush_fw_clears(port);
             (ReapResult::Out(out), !keep)
         }
         Err((ERR_TIMEOUT_CODE, 0)) => {
@@ -1049,7 +1120,8 @@ pub(crate) fn transfer_pending_to_late_conn(core: &mut ConnState, port: &mut imp
         let ok = core.late.timed_out(pk.seq, 0);
         let elapsed_ms = port.now_us().saturating_sub(pk.started_us) / 1000;
         port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::FOCUS_LATE, elapsed_ms);
-        !ok
+        let keep = ok && core.flush_fw_clears(port);
+        !keep
     } else {
         false
     }
@@ -1336,7 +1408,14 @@ pub fn set_full_width(ctx: u64, on: bool) -> Reply {
         let Some(link) = slot.as_mut() else { return Reply::Pass };
         let res = {
             let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
-            set_full_width_conn(&mut link.core, &mut port, ctx, on)
+            if on {
+                link.core.unqueue_fw_clear(ctx);
+            }
+            if !link.core.flush_fw_clears(&mut port) {
+                Err(Step::Write(ERR_BAD_DATA))
+            } else {
+                set_full_width_conn(&mut link.core, &mut port, ctx, on)
+            }
         };
         match res {
             Ok((o, keep)) => {
@@ -1359,7 +1438,8 @@ pub fn set_full_width(ctx: u64, on: bool) -> Reply {
 }
 
 /// Clears or updates `ctx` full-width on the host ONLY if a live pipe connection is already open
-/// (used by `OnUninitDocumentMgr` cleanup so document teardown never spawns or connects the host; `SEC-02`).
+/// (used by `OnUninitDocumentMgr` / `OnPopContext` cleanup so document teardown never spawns or connects
+/// the host; `SEC-02`). If a `PendingKey` is in flight, defers `on == false` clears until recovery completes.
 #[cfg(windows)]
 pub fn set_full_width_if_connected(ctx: u64, on: bool) {
     if blocked() {
@@ -1368,19 +1448,45 @@ pub fn set_full_width_if_connected(ctx: u64, on: bool) {
     let _ = LINK.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return };
         let Some(link) = slot.as_mut() else { return };
-        let res = {
+        let keep = {
             let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
-            set_full_width_conn(&mut link.core, &mut port, ctx, on)
+            set_full_width_if_connected_conn(&mut link.core, &mut port, ctx, on)
         };
-        match res {
-            Ok((_, keep)) => {
-                if !keep {
-                    *slot = None;
-                }
-            }
-            Err(_) => {
-                *slot = None;
-            }
+        if !keep {
+            *slot = None;
+        }
+    });
+}
+
+/// Queues a host `SetFullWidth { ctx, on: false }` clear without performing pipe I/O
+/// (safe to call inside `DoEditSession` on `FullWidthTracker` FIFO eviction).
+#[cfg(windows)]
+pub fn queue_full_width_clear(ctx: u64) {
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        if !link.core.queue_fw_clear(ctx) {
+            *slot = None;
+        }
+    });
+}
+
+/// Flushes queued `SetFullWidth { ctx, on: false }` clears outside `DoEditSession` when connected
+/// and no `PendingKey` is in flight.
+#[cfg(windows)]
+pub fn flush_pending_full_width_clears() {
+    if blocked() {
+        return;
+    }
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let keep = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            link.core.flush_fw_clears(&mut port)
+        };
+        if !keep {
+            *slot = None;
         }
     });
 }
@@ -3751,10 +3857,39 @@ mod pending_key_tests {
             assert_eq!(o2.full_width, fw, "sanitize_mismatched_out preserves full_width={fw}");
         }
 
-        // CONN_GEN advances monotonically on bump_conn_gen (used by connect and Link::drop).
+        // CONN_GEN advances monotonically on bump_conn_gen on this thread, and is isolated from other threads.
         let g0 = conn_gen();
+        let other_g = std::thread::spawn(|| bump_conn_gen()).join().unwrap();
+        assert_ne!(other_g, 0);
+        assert_eq!(conn_gen(), g0, "thread B bumping CONN_GEN must not invalidate thread A's conn_gen");
         let g1 = bump_conn_gen();
         assert_ne!(g1, g0);
         assert_eq!(conn_gen(), g1);
+    }
+
+    #[test]
+    fn set_full_width_if_connected_defers_while_pending_key_active_and_flushes_on_reap() {
+        let mut p = MockPipe::new(5_000);
+        let mut core = ConnState::new();
+        core.seq = 1;
+        core.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
+
+        // Background context teardown during active PendingKey(1) must NOT write to pipe.
+        assert!(set_full_width_if_connected_conn(&mut core, &mut p, 77, false));
+        assert!(p.written.is_empty(), "deferred clear must not write while PendingKey is in flight");
+        assert_eq!(core.pending_fw_clears, vec![77]);
+
+        // Reaping Out(1) succeeds AND immediately flushes deferred SetFullWidth { ctx: 77, on: false } as seq 2.
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("你", false))).unwrap()));
+        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
+        let (reap, close) = reap_pending_key_conn(&mut core, &mut p, None);
+        assert!(!close, "reap + deferred flush must keep connection alive");
+        assert!(matches!(reap, ReapResult::Out(o) if !o.preedit.is_empty()));
+        assert!(core.pending_fw_clears.is_empty());
+        assert_eq!(p.written.len(), 1);
+        assert!(matches!(
+            proto::decode_client(&p.written[0]),
+            Some((2, ClientMsg::SetFullWidth { ctx: 77, on: false }))
+        ));
     }
 }

@@ -90,7 +90,11 @@ fn simplified() -> bool {
 }
 
 fn layout() -> u8 {
-    LAYOUT.load(Ordering::Acquire)
+    if engine::ready() {
+        engine::client_config().layout
+    } else {
+        LAYOUT.load(Ordering::Acquire)
+    }
 }
 
 fn replay_register(server: ObjectServer, path: OwnedObjectPath) -> RegisterOutcome {

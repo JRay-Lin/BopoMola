@@ -1147,6 +1147,12 @@ mod win_impl {
             (st.active && !st.detached).then_some(st.simplified)
         }
 
+        /// Zero-syscall read of cached `full_width` state when active and not detached.
+        pub fn cached_full_width(&self) -> Option<bool> {
+            let st = self.state.try_borrow().ok()?;
+            (st.active && !st.detached).then_some(st.full_width)
+        }
+
         /// Updates mode (`ascii`, `simplified`, `full_width`) and re-checks `SystemUsesLightTheme`; notifies TSF iff changed (zero borrow held across `OnUpdate`).
         pub fn sync_state(&self, ascii: bool, simplified: bool, full_width: bool, force_notify: bool) {
             let light = system_uses_light_theme();
