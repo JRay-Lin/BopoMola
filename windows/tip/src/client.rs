@@ -500,10 +500,11 @@ impl ConnState {
         self.pending_fw_clears.retain(|&id| id != ctx);
     }
 
-    /// Flushes deferred `SetFullWidth { ctx, on: false }` clears once no `PendingKey` is in flight.
+    /// Flushes deferred `SetFullWidth { ctx, on: false }` clears strictly outside `DoEditSession`,
+    /// once no `PendingKey` is in flight and no owed `Late` answers remain on the pipe.
     /// Returns `true` if the connection stays usable, or `false` if the caller should drop `LINK`.
     pub(crate) fn flush_fw_clears(&mut self, port: &mut impl ClientPort) -> bool {
-        if self.pending_key.is_some() || self.pending_fw_clears.is_empty() {
+        if self.pending_key.is_some() || !self.late.is_empty() || self.pending_fw_clears.is_empty() {
             return true;
         }
         let clears = std::mem::take(&mut self.pending_fw_clears);
@@ -775,11 +776,12 @@ pub(crate) fn set_full_width_conn(core: &mut ConnState, port: &mut impl ClientPo
 }
 
 /// Sends `T_SET_FULL_WIDTH` on an already-open connection, deferring `on == false` clears while
-/// `core.pending_key` is in flight so background document teardown never disrupts foreground
-/// `PendingKey` recovery (`WIN-S1-FW-CAPSHIFT-1`). Returns `true` iff the connection stays alive.
+/// `core.pending_key` is in flight or `core.late` has owed answers so background document teardown
+/// never disrupts foreground recovery or blocks behind a late response (`WIN-S1-FW-CAPSHIFT-1`).
+/// Returns `true` iff the connection stays alive.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn set_full_width_if_connected_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> bool {
-    if !on && core.pending_key.is_some() {
+    if !on && (core.pending_key.is_some() || !core.late.is_empty()) {
         return core.queue_fw_clear(ctx);
     }
     if on {
@@ -1029,7 +1031,6 @@ pub(crate) fn reap_pending_key_conn(core: &mut ConnState, port: &mut impl Client
                     Ok(ServerMsg::Out(o)) => {
                         core.pending_key = None;
                         let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_TIMER));
-                        let keep = keep && core.flush_fw_clears(port);
                         (ReapResult::Out(out), !keep)
                     }
                     Err((ERR_TIMEOUT_CODE, 0)) => {
@@ -1074,7 +1075,6 @@ pub(crate) fn reap_pending_key_conn(core: &mut ConnState, port: &mut impl Client
         Ok(ServerMsg::Out(o)) => {
             core.pending_key = None;
             let (out, keep) = core.finish_out(port, o, pk.started_us, Some(pending_key_ev::REAP_NEXT_KEY));
-            let keep = keep && core.flush_fw_clears(port);
             (ReapResult::Out(out), !keep)
         }
         Err((ERR_TIMEOUT_CODE, 0)) => {
@@ -1120,8 +1120,7 @@ pub(crate) fn transfer_pending_to_late_conn(core: &mut ConnState, port: &mut imp
         let ok = core.late.timed_out(pk.seq, 0);
         let elapsed_ms = port.now_us().saturating_sub(pk.started_us) / 1000;
         port.record_timing(timing::EV_PENDING_KEY, pending_key_ev::FOCUS_LATE, elapsed_ms);
-        let keep = ok && core.flush_fw_clears(port);
-        !keep
+        !ok
     } else {
         false
     }
@@ -1471,8 +1470,22 @@ pub fn queue_full_width_clear(ctx: u64) {
     });
 }
 
-/// Flushes queued `SetFullWidth { ctx, on: false }` clears outside `DoEditSession` when connected
-/// and no `PendingKey` is in flight.
+/// True iff queued host full-width clears exist and are ready to flush outside `DoEditSession`
+/// (no active `PendingKey` and no owed `Late` answers).
+#[cfg(windows)]
+pub fn has_pending_fw_clears() -> bool {
+    LINK.try_with(|cell| {
+        cell.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|l| {
+                !l.core.pending_fw_clears.is_empty() && l.core.pending_key.is_none() && l.core.late.is_empty()
+            })
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Flushes queued `SetFullWidth { ctx, on: false }` clears strictly outside `DoEditSession` when connected,
+/// no `PendingKey` is in flight, and no owed `Late` answers remain.
 #[cfg(windows)]
 pub fn flush_pending_full_width_clears() {
     if blocked() {
@@ -3868,28 +3881,54 @@ mod pending_key_tests {
     }
 
     #[test]
-    fn set_full_width_if_connected_defers_while_pending_key_active_and_flushes_on_reap() {
-        let mut p = MockPipe::new(5_000);
-        let mut core = ConnState::new();
-        core.seq = 1;
-        core.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
+    fn set_full_width_if_connected_defers_while_pending_key_or_late_and_flushes_outside_reap() {
+        // 1. Timer reap (wait_up_to_ms == None) & next-key reap (Some(..)): zero extra pipe writes inside reap;
+        //    queued clear flushes cleanly afterward when `flush_fw_clears` runs outside `DoEditSession`.
+        for wait in [None, Some(500)] {
+            let mut p = MockPipe::new(5_000);
+            let mut core = ConnState::new();
+            core.seq = 1;
+            core.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
 
-        // Background context teardown during active PendingKey(1) must NOT write to pipe.
-        assert!(set_full_width_if_connected_conn(&mut core, &mut p, 77, false));
-        assert!(p.written.is_empty(), "deferred clear must not write while PendingKey is in flight");
-        assert_eq!(core.pending_fw_clears, vec![77]);
+            // Background context teardown during active PendingKey(1) must NOT write to pipe.
+            assert!(set_full_width_if_connected_conn(&mut core, &mut p, 77, false));
+            assert!(p.written.is_empty(), "deferred clear must not write while PendingKey is in flight");
+            assert_eq!(core.pending_fw_clears, vec![77]);
 
-        // Reaping Out(1) succeeds AND immediately flushes deferred SetFullWidth { ctx: 77, on: false } as seq 2.
-        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("你", false))).unwrap()));
-        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
-        let (reap, close) = reap_pending_key_conn(&mut core, &mut p, None);
-        assert!(!close, "reap + deferred flush must keep connection alive");
-        assert!(matches!(reap, ReapResult::Out(o) if !o.preedit.is_empty()));
-        assert!(core.pending_fw_clears.is_empty());
-        assert_eq!(p.written.len(), 1);
-        assert!(matches!(
-            proto::decode_client(&p.written[0]),
-            Some((2, ClientMsg::SetFullWidth { ctx: 77, on: false }))
-        ));
+            // Reaping Out(1) succeeds with ZERO extra SetFullWidth writes inside reap (non-blocking inside DoEditSession).
+            p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(out_pre("你", false))).unwrap()));
+            let (reap, close) = reap_pending_key_conn(&mut core, &mut p, wait);
+            assert!(!close, "reap must keep connection alive");
+            assert!(matches!(reap, ReapResult::Out(o) if !o.preedit.is_empty()));
+            assert!(p.written.is_empty(), "reap must not perform blocking SetFullWidth pipe I/O");
+            assert_eq!(core.pending_fw_clears, vec![77], "clear stays queued for post-DoEditSession flush");
+
+            // Post-DoEditSession flush sends SetFullWidth { ctx: 77, on: false } as seq 2.
+            p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
+            assert!(core.flush_fw_clears(&mut p));
+            assert!(core.pending_fw_clears.is_empty());
+            assert_eq!(p.written.len(), 1);
+            assert!(matches!(
+                proto::decode_client(&p.written[0]),
+                Some((2, ClientMsg::SetFullWidth { ctx: 77, on: false }))
+            ));
+        }
+
+        // 2. Focus transfer (`transfer_pending_to_late_conn`) with 0 host frames ready: strictly 0-I/O,
+        //    keeps connection alive (`close == false`), and `flush_fw_clears` defers while `late` owes Out(1).
+        let mut p2 = MockPipe::new(5_000);
+        let mut core2 = ConnState::new();
+        core2.seq = 1;
+        core2.pending_key = Some(PendingKey { seq: 1, deadline_ms: 10_000, started_us: 5_000_000 });
+        assert!(set_full_width_if_connected_conn(&mut core2, &mut p2, 77, false));
+        let close2 = transfer_pending_to_late_conn(&mut core2, &mut p2);
+        assert!(!close2, "transfer_pending_to_late_conn must be 0-I/O and keep connection alive");
+        assert!(p2.written.is_empty(), "transfer_pending_to_late_conn must write 0 frames");
+        assert_eq!(core2.pending_fw_clears, vec![77]);
+        assert!(!core2.late.is_empty());
+        // Calling flush_fw_clears while late owes Out(1) must also defer without blocking!
+        assert!(core2.flush_fw_clears(&mut p2));
+        assert!(p2.written.is_empty(), "flush_fw_clears must defer while core.late has owed answers");
+        assert_eq!(core2.pending_fw_clears, vec![77]);
     }
 }

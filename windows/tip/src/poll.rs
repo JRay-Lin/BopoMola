@@ -514,6 +514,11 @@ pub enum Seq {
 }
 
 impl Late {
+    /// True iff no timed-out poll / transferred `PendingKey` answers are still owed on the pipe.
+    pub fn is_empty(&self) -> bool {
+        self.owed == 0
+    }
+
     /// The poll `seq` timed out with `read` bytes of its answer taken off the pipe. True: none, the connection stays and the answer is owed. False: the
     /// stream is cut inside a message, the connection must close.
     pub fn timed_out(&mut self, seq: u64, read: usize) -> bool {

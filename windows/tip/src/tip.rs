@@ -1102,6 +1102,7 @@ pub(crate) const fn full_width_out_adopted(live_cfg: Option<ClientConfig>, out_c
 }
 
 /// Records deferred taskbar sync inside `DoEditSession` (zero COM / zero registry calls).
+#[cfg(test)]
 pub(crate) fn note_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
     if simplified_state_mismatched(cached, latest_simplified) {
         pending.set(true);
@@ -1112,6 +1113,7 @@ pub(crate) fn note_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bo
 }
 
 /// Consumes `pending` outside `DoEditSession` and returns `true` iff taskbar sync is still needed.
+#[cfg(test)]
 pub(crate) fn take_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
     pending.replace(false) && simplified_state_mismatched(cached, latest_simplified)
 }
@@ -3724,7 +3726,7 @@ impl TextService_Impl {
             self.langbar_sync_pending.set(true);
         }
         let has_fw_hint = self.pending_fw_hint.try_borrow().ok().is_some_and(|s| s.is_some());
-        if (self.langbar_sync_pending.get() || has_fw_hint) && !self.present_timer_armed.get() {
+        if (self.langbar_sync_pending.get() || has_fw_hint || client::has_pending_fw_clears()) && !self.present_timer_armed.get() {
             let _ = self.arm_present_timer();
         }
     }
