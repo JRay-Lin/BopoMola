@@ -351,6 +351,30 @@ pub fn insert_plain_ascii(ec: u32, ctx: &ITfContext, ch: char) -> Result<()> {
     unsafe { insert_units_at_selection(ec, ctx, &units) }
 }
 
+/// Selects the single UTF-16 unit to insert for idle English full-width output (`SEC-01`):
+/// when `privacy_blocked` (e.g. `ScopeVerdict::blocks_hint()` / password field / fail-closed),
+/// downgrades to the original half-width ASCII character `half_ch` so passwords are never altered
+/// and IMM32 never drops a claimed key; otherwise inserts `full_ch`.
+pub fn idle_english_fw_unit(full_ch: char, half_ch: char, privacy_blocked: bool) -> u16 {
+    (if privacy_blocked { half_ch } else { full_ch }) as u16
+}
+
+/// Inserts a full-width character in idle English full-width mode, or downgrades to `half_ch`
+/// if `privacy_gate::sample_context` blocks hints (`PASSWORD_OR_PIN` / `FAIL_CLOSED`, `SEC-01`).
+/// Always sets `last_kind = LastCharKind::Other`.
+/// Inserts a single idle-English full-width character at the selection, re-sampling `privacy_gate`
+/// inside `SYNC_WRITE` and falling back to `half_ch` if the field became password/pin/fail-closed (`SEC-01`).
+/// Returns `Ok(true)` when privacy-blocked (fell back to `half_ch`), `Ok(false)` when `full_ch` was inserted.
+pub fn insert_idle_english_fw_char(ec: u32, ctx: &ITfContext, full_ch: char, half_ch: char, last_kind: &mut LastCharKind) -> Result<bool> {
+    // SAFETY: live interfaces inside synchronous write edit session `ec`.
+    let blocked = unsafe { crate::privacy_gate::sample_context(ec, ctx, None).blocks_hint() };
+    let units = [idle_english_fw_unit(full_ch, half_ch, blocked)];
+    *last_kind = if blocked { LastCharKind::Unknown } else { LastCharKind::Other };
+    // SAFETY: live `ctx` inside synchronous write edit session `ec`.
+    unsafe { insert_units_at_selection(ec, ctx, &units)? };
+    Ok(blocked)
+}
+
 /// Inserts `" " + ch` (or `ch` alone when privacy-blocked) at the selection for `CjkSpacing`
 /// after `LastCharKind::Han` on a strict `A-Za-z0-9` key (both in `ascii_mode && !composing`
 /// and when `key_down` inserts a Rule 21 composing passthrough character).
@@ -496,6 +520,7 @@ mod tests {
             handled: true,
             pending: false,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             preedit: preedit.to_vec(),
             cursor_utf16: preedit.len() as u32,

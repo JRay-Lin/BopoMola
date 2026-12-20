@@ -562,6 +562,7 @@ mod tests {
             handled: true,
             pending,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,

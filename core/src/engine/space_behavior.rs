@@ -8,7 +8,7 @@ pub(super) const SPACE_ORIGINAL: u8 = 0;
 pub(super) const SPACE_COMMIT: u8 = 1;
 pub(super) const SPACE_COMPOSE: u8 = 2;
 
-/// A space unit this preference types: half-width, or U+3000 in key scheme 2's full-width state.
+/// A space unit this preference types: half-width, or U+3000 in key scheme 1 or 2's full-width state.
 pub(super) fn is_pref_space_unit(reading: &str) -> bool {
     matches!(reading.strip_prefix(PUNCT_PREFIX), Some(" " | "\u{3000}"))
 }
@@ -31,7 +31,7 @@ impl Engine {
         self.space_behavior
     }
 
-    /// The space this preference types: a full-width one in key scheme 2's full-width state (§4.1.2), else a half-width one.
+    /// The space this preference types: a full-width one in key scheme 1 or 2's full-width state (§4.1.1, §4.1.2), else a half-width one.
     fn pref_space(&self) -> char {
         if self.fw() { '\u{3000}' } else { ' ' }
     }

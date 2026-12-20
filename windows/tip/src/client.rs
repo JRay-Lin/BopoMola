@@ -40,7 +40,8 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -115,13 +116,30 @@ pub(crate) fn poll_snapshot_allowed(layout: u8, out: &Out) -> bool {
     proto::snapshot_ok(out) && (out.candidate_selected < 0 || matches!(layout, 2 | 3))
 }
 
+/// Monotonic connection generation incremented on BOTH connect (after `Hello` handshake)
+/// and `Link::drop` (disconnect / 60 s idle close; `WIN-S1-FW-CAPSHIFT-1`, `SEC-05`).
+/// `tip.rs` watches this generation so any disconnect immediately invalidates cached per-context
+/// `full_width` state even before the next reconnect.
+static CONN_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn conn_gen() -> u64 {
+    CONN_GEN.load(Ordering::Acquire)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn bump_conn_gen() -> u64 {
+    CONN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
 /// Degrades an `Out` from a mismatched host build into safe single-column vertical form
 /// satisfying `proto::out_ok`: clears closed/empty/passive-prediction candidate states
 /// uniformly, caps open candidate windows at `MAX_VISIBLE_ROWS` (9) single-column
 /// vertical rows (`candidate_vertical = 1`, `candidate_columns = 0`), clamps
 /// `candidate_selected` into `0..(candidates.len() as i32)`, keeps `candidate_first` /
 /// `candidate_total` consistent with `proto::out_ok`, and clears newer UI metadata
-/// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`, `unfinished_span_utf16_*`).
+/// (`pred_pending`, `english_run_utf16_*`, `active_span_utf16_*`, `unfinished_span_utf16_*`),
+/// while intentionally preserving `out.full_width` (`SEC-05`).
 pub(crate) fn sanitize_mismatched_out(out: &mut Out) {
     out.pred_pending = false;
     out.english_run_utf16_start = 0;
@@ -483,6 +501,9 @@ struct Link {
 #[cfg(windows)]
 impl Drop for Link {
     fn drop(&mut self) {
+        // SEC-05: advance connection generation on every disconnect (including 60 s idle close)
+        // so `tip.rs` immediately clears per-context full-width state without waiting for reconnect.
+        bump_conn_gen();
         if self.timer != 0 {
             // SAFETY: a timer this thread set; failure is ignored.
             unsafe {
@@ -640,7 +661,11 @@ impl ConnState {
         }
     }
 
-    fn finish_out(&mut self, port: &mut impl ClientPort, mut o: Out, t0: u64, pending_ev: Option<u64>) -> (Out, bool) {
+    fn finish_out(&mut self, port: &mut impl ClientPort, o: Out, t0: u64, pending_ev: Option<u64>) -> (Out, bool) {
+        self.finish_out_with(port, o, t0, pending_ev, true)
+    }
+
+    fn finish_out_with(&mut self, port: &mut impl ClientPort, mut o: Out, t0: u64, pending_ev: Option<u64>, update_composing: bool) -> (Out, bool) {
         let now_us = port.now_us();
         port.record_timing(timing::EV_WAIT, t0, now_us);
         if let Some(ev) = pending_ev {
@@ -652,12 +677,18 @@ impl ConnState {
         if self.version_mismatch {
             sanitize_mismatched_out(&mut o);
         }
-        self.composing = !o.preedit.is_empty();
+        if update_composing {
+            self.composing = !o.preedit.is_empty();
+        }
         let keep = if o.config_gen != self.config.config_gen { self.get_config_on(port) } else { true };
         (o, keep)
     }
 
     pub(crate) fn call_msg(&mut self, port: &mut impl ClientPort, m: ClientMsg) -> Result<(Out, bool), Step> {
+        self.call_msg_with(port, m, true)
+    }
+
+    fn call_msg_with(&mut self, port: &mut impl ClientPort, m: ClientMsg, update_composing: bool) -> Result<(Out, bool), Step> {
         let m = ZeroClientMsg(m);
         let deadline_ms = port.now_ms().saturating_add(REPLY_MS);
         let t0 = port.now_us();
@@ -665,7 +696,7 @@ impl ConnState {
         loop {
             let seq = self.send(port, &m.0, deadline_ms).map_err(Step::Write)?;
             match self.answer_counted(port, seq, deadline_ms) {
-                Ok(ServerMsg::Out(o)) => return Ok(self.finish_out(port, o, t0, None)),
+                Ok(ServerMsg::Out(o)) => return Ok(self.finish_out_with(port, o, t0, None, update_composing)),
                 Ok(ServerMsg::Busy) => {
                     let remaining = Duration::from_millis(deadline_ms.saturating_sub(port.now_ms()));
                     if let Some(wait) = busy_retry_delay(attempt, remaining) {
@@ -683,6 +714,12 @@ impl ConnState {
             }
         }
     }
+}
+
+/// Sends `T_SET_FULL_WIDTH` without overwriting `core.composing` (`SEC-05`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_full_width_conn(core: &mut ConnState, port: &mut impl ClientPort, ctx: u64, on: bool) -> Result<(Out, bool), Step> {
+    core.call_msg_with(port, ClientMsg::SetFullWidth { ctx, on }, false)
 }
 
 /// How a key exchange ended without an `Out`.
@@ -1283,6 +1320,71 @@ pub fn set_ascii(ctx: u64, on: bool) -> Reply {
     .unwrap_or(Reply::Pass)
 }
 
+/// Switches per-context full-width state (`T_SET_FULL_WIDTH`, PROTO 18; `WIN-S1-FW-CAPSHIFT-1`).
+/// Connects if needed; NEVER overwrites `ConnState.composing` (`SEC-05`).
+#[cfg(windows)]
+pub fn set_full_width(ctx: u64, on: bool) -> Reply {
+    if blocked() {
+        return Reply::Pass;
+    }
+    let Some(me) = me() else { return Reply::Pass };
+    LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Reply::Pass };
+        if slot.is_none() {
+            *slot = connect(me);
+        }
+        let Some(link) = slot.as_mut() else { return Reply::Pass };
+        let res = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            set_full_width_conn(&mut link.core, &mut port, ctx, on)
+        };
+        match res {
+            Ok((o, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+                Reply::Out(o)
+            }
+            Err(step) => {
+                *slot = None;
+                match step {
+                    Step::Write(e) | Step::Read { code: e, .. } => failed(e),
+                    Step::Answer(m) => refused(&m),
+                }
+                Reply::Pass
+            }
+        }
+    })
+    .unwrap_or(Reply::Pass)
+}
+
+/// Clears or updates `ctx` full-width on the host ONLY if a live pipe connection is already open
+/// (used by `OnUninitDocumentMgr` cleanup so document teardown never spawns or connects the host; `SEC-02`).
+#[cfg(windows)]
+pub fn set_full_width_if_connected(ctx: u64, on: bool) {
+    if blocked() {
+        return;
+    }
+    let _ = LINK.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(link) = slot.as_mut() else { return };
+        let res = {
+            let mut port = WinPort { pipe: &link.pipe, last: &mut link.last };
+            set_full_width_conn(&mut link.core, &mut port, ctx, on)
+        };
+        match res {
+            Ok((_, keep)) => {
+                if !keep {
+                    *slot = None;
+                }
+            }
+            Err(_) => {
+                *slot = None;
+            }
+        }
+    });
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) trait ShiftTapConfigPort {
     fn blocked(&self) -> bool;
@@ -1668,6 +1770,8 @@ fn connect_inner(me: &Me, allow_launch: bool) -> Option<Link> {
     if !handshake(&mut link, pid, tid) {
         return None;
     }
+    // SEC-05: advance connection generation on connect as well as on `Link::drop`.
+    bump_conn_gen();
     ATTEMPTED.store(true, Ordering::Release);
     // SAFETY: a thread timer; its procedure is guarded and this DLL never unloads once `attempted`.
     link.timer = unsafe { SetTimer(None, 0, IDLE_TICK_MS, Some(idle_tick)) };
@@ -1977,6 +2081,7 @@ mod tests {
             handled: true,
             pending,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
@@ -2586,6 +2691,7 @@ mod guard_tests {
             handled: true,
             pending: false,
             pred_pending: true,
+            full_width: false,
             commit: vec![],
             preedit: vec![0x4F60, 0x597D],
             cursor_utf16: 2,
@@ -2852,6 +2958,7 @@ mod pending_key_tests {
             handled: true,
             pending,
             pred_pending: false,
+            full_width: false,
             commit: vec![],
             cursor_utf16: preedit.len() as u32,
             preedit,
@@ -3610,5 +3717,44 @@ mod pending_key_tests {
         let (prev3, got3) = res3.expect("rate-limited Config reply returned");
         assert_eq!(prev3, Some(true));
         assert!(got3.simplified_output);
+    }
+
+    /// WIN-S1-FW-CAPSHIFT-1 (SEC-05): `set_full_width_conn` NEVER overwrites `ConnState.composing`,
+    /// `sanitize_mismatched_out` preserves `out.full_width`, and `bump_conn_gen` advances `conn_gen()`.
+    #[test]
+    fn sec05_set_full_width_preserves_composing_and_mismatch_preserves_full_width() {
+        let mut p = MockPipe::new(3_000);
+        let mut core = ConnState::new();
+        core.composing = true;
+        core.version_mismatch = true;
+
+        // Reply with empty preedit + full_width = true (simulating non-owner or version-mismatched reply):
+        // ConnState.composing MUST remain true, and out.full_width MUST survive sanitize_mismatched_out!
+        let mut reply = out_pre("", false);
+        reply.full_width = true;
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(reply)).unwrap()));
+
+        let (o, keep) = set_full_width_conn(&mut core, &mut p, 42, true).ok().expect("set_full_width_conn succeeds");
+        assert!(keep);
+        assert!(o.full_width, "SEC-05: sanitize_mismatched_out preserves out.full_width");
+        assert!(core.composing, "SEC-05: set_full_width_conn MUST NOT clear ConnState.composing");
+        assert!(matches!(
+            proto::decode_client(&p.written[0]),
+            Some((1, ClientMsg::SetFullWidth { ctx: 42, on: true }))
+        ));
+
+        // Direct sanitize_mismatched_out check on both true and false.
+        for fw in [false, true] {
+            let mut o2 = out_pre("測試", false);
+            o2.full_width = fw;
+            sanitize_mismatched_out(&mut o2);
+            assert_eq!(o2.full_width, fw, "sanitize_mismatched_out preserves full_width={fw}");
+        }
+
+        // CONN_GEN advances monotonically on bump_conn_gen (used by connect and Link::drop).
+        let g0 = conn_gen();
+        let g1 = bump_conn_gen();
+        assert_ne!(g1, g0);
+        assert_eq!(conn_gen(), g1);
     }
 }
