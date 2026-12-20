@@ -1340,3 +1340,160 @@ fn slice_a1_interjection_single_char_refills_and_wo_ba_regression() {
         }
     }
 }
+
+/// LEX-INTERJ-1 Slice A2 (2026-12-20): 13 single-char base reading refills across 9 new same-rime syllables.
+/// Verifies every row is reachable in `Chat` and `Formal` (9 win top-1, 4 sit in the candidate window behind the top choice),
+/// checks `tone3.rs` boundaries (`喔喔`, `金欸`, `ㄣˊ` not forced to `䅰`, `<二聲> ㄟ˙`, `ㄝ˙`, `<二聲> ㄝ˙`),
+/// multi-char neutral words regression, and Digit Layer preservation.
+#[test]
+fn slice_a2_interjection_new_syllable_refills_and_tone3_boundaries() {
+    use core::lm::Profile;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let lex_dir = root.join("data/lexicon");
+    let lex_loaded = load_lexicon(&lex_dir).unwrap();
+
+    // tone3.rs boundary state transitions.
+    assert!(!core::tone3::unaccepted(&lex_loaded, "ㄣˊ"), "ㄣˊ is now accepted directly");
+    assert!(core::tone3::neutral_single(&lex_loaded, "ㄝ˙"), "ㄝ˙ stays neutral_single");
+    assert!(core::tone3::unaccepted_tail(&lex_loaded, "ㄝ˙"), "ㄝ˙ becomes unaccepted_tail after ㄝˇ");
+    assert!(!core::tone3::unaccepted_tail(&lex_loaded, "ㄟ˙"), "ㄟ˙ is now a real single-char entry");
+    assert!(!core::tone3::neutral_single(&lex_loaded, "ㄟ˙"), "ㄟ˙ is now a real single-char entry");
+    for (prev, neutral) in [("ㄌㄞˊ", "ㄟ˙"), ("ㄌㄞˊ", "ㄝ˙")] {
+        let syls = vec![prev.to_string(), neutral.to_string()];
+        let pos = core::tone3::positions(&syls, &lex_loaded, true);
+        assert!(pos[0].sandhi, "{prev} {neutral}: preceding second tone should have sandhi=true");
+        assert!(pos[1].tail, "{prev} {neutral}: neutral syllable should have tail=true");
+        assert!(pos[1].alt.is_some(), "{prev} {neutral}: neutral syllable should have alt=Some(Xˇ)");
+    }
+
+    let top1_cases: &[(&str, &str)] = &[
+        ("ㄛˋ", "喔"),
+        ("ㄟˊ", "欸"),
+        ("ㄝˊ", "誒"),
+        ("ㄏㄟˋ", "嘿"),
+        ("ㄛ˙", "喔"),
+        ("ㄟ˙", "欸"),
+        ("ㄣˊ", "嗯"),
+        ("ㄟˇ", "欸"),
+        ("ㄝˇ", "誒"),
+    ];
+    let secondary_cases: &[(&str, &str, &str)] = &[
+        ("ㄛˋ", "喔", "哦"),
+        ("ㄛˋ", "喔", "噢"),
+        ("ㄟˊ", "欸", "誒"),
+        ("ㄛ˙", "喔", "哦"),
+    ];
+    let neutral_words: &[(&str, &str)] = &[
+        ("ㄕㄨˇ ㄌㄨㄛ˙", "數落"),
+        ("ㄉㄚˋ ㄧㄝˊ", "大爺"),
+        ("ㄌㄠˇ ㄧㄝ˙", "老爺"),
+        ("ㄕㄠˋ ㄧㄝ˙", "少爺"),
+        ("ㄧㄝˊ ㄧㄝ˙", "爺爺"),
+        ("ㄧˇ ㄏㄡˋ", "以後"),
+        ("ㄕˊ ㄏㄡˋ", "時候"),
+        ("ㄆㄥˊ ㄧㄡˇ", "朋友"),
+        ("ㄇㄟˊ ㄧㄡˇ", "沒有"),
+        ("ㄊㄧㄢ ㄜˊ", "天鵝"),
+        ("ㄐㄧㄣ ㄜˊ", "金額"),
+        ("ㄇㄧㄥˊ ㄜˊ", "名額"),
+        ("ㄒㄧㄝˊ ㄜˋ", "邪惡"),
+        ("ㄆㄧㄥˊ ㄏㄥˊ", "平衡"),
+        ("ㄒㄧˋ ㄌㄧㄝˋ", "系列"),
+        ("ㄨㄚˊ ㄨㄚ˙", "娃娃"),
+        ("ㄛ ㄛ", "喔喔"),
+    ];
+
+    for profile in [Profile::Chat, Profile::Formal] {
+        let mut e = Engine::new_with_packs(&lex_dir, Layout::Standard, None).unwrap();
+        e.load_lm(&root.join("data/lm/bigram.sjlm")).unwrap();
+        e.set_profile(profile).unwrap();
+        e.set_prediction(false).unwrap();
+        e.set_tone3(true).unwrap();
+        e.set_english(true).unwrap();
+        e.set_english_overwrite(false).unwrap();
+
+        for &(syl, want) in top1_cases {
+            let out = typ(&mut e, &keys_for_reading(syl));
+            assert_eq!(out.preedit, want, "{profile:?}: {syl} should rank {want} first");
+            if syl == "ㄣˊ" {
+                assert!(!out.preedit.contains('䅰'), "{profile:?}: ㄣˊ must not turn into 䅰");
+            }
+            e.reset(ResetMode::Discard);
+        }
+
+        for &(syl, want_top, want_cand) in secondary_cases {
+            let out = typ(&mut e, &keys_for_reading(syl));
+            assert_eq!(out.preedit, want_top, "{profile:?}: {syl} must keep {want_top} first");
+            let all = collect_all_candidates(&mut e);
+            assert!(all.iter().any(|c| c == want_cand), "{profile:?}: {syl} candidate window must include {want_cand}");
+            e.reset(ResetMode::Discard);
+        }
+
+        // `喔喔`, `金欸` (canonical ㄐㄧㄣ ㄟˋ stays 金欸; oral ㄐㄧㄣ ㄟ˙ shifts to 今欸 with 金欸 in window because the slang word ㄐㄧㄣ-ㄟˋ still pays DELTA_NEUTRAL=4.0),
+        // `<二聲> ㄟ˙`, `ㄝ˙` (standalone reverts to English `,7`; after a syllable it decodes via K), and `<二聲> ㄝ˙` (sandhi tail).
+        for (reading, want_eng_len) in [
+            ("ㄛˋ ㄛ˙", 0),
+            ("ㄛ ㄛ˙", 0),
+            ("ㄐㄧㄣ ㄟˋ", 0),
+            ("ㄐㄧㄣ ㄟ˙", 0),
+            ("ㄌㄞˊ ㄟ˙", 0),
+            ("ㄝ˙", 2),
+            ("ㄋㄧˇ ㄝ˙", 0),
+            ("ㄌㄞˊ ㄝ˙", 0),
+        ] {
+            let out = typ(&mut e, &keys_for_reading(reading));
+            assert!(!out.preedit.is_empty(), "{profile:?}: {reading} must produce output");
+            assert_eq!(out.english_run_utf16_len, want_eng_len, "{profile:?}: {reading} preedit={:?}", out.preedit);
+            if reading == "ㄝ˙" {
+                assert_eq!(out.preedit, ",7", "{profile:?}: standalone ㄝ˙ reverts to English run ,7 (unaccepted_tail/neutral_single require a preceding syllable)");
+            } else {
+                assert!(!out.preedit.contains('ㄝ') && !out.preedit.contains('ㄟ') && !out.preedit.contains('ㄛ'), "{profile:?}: {reading} should decode: {:?}", out.preedit);
+            }
+            if reading == "ㄐㄧㄣ ㄟˋ" {
+                assert_eq!(out.preedit, "金欸", "{profile:?}: canonical ㄐㄧㄣ ㄟˋ must stay 金欸");
+            }
+            if reading == "ㄛ ㄛ˙" {
+                assert_eq!(out.preedit, "喔喔", "{profile:?}: ㄛ ㄛ˙ should decode to 喔喔");
+            }
+            if reading == "ㄌㄞˊ ㄝ˙" {
+                assert_eq!(e.syllables(), ["ㄌㄞˊ", "ㄝ˙"], "{profile:?}: ㄌㄞˊ ㄝ˙ must keep both syllables");
+            }
+            e.reset(ResetMode::Discard);
+        }
+
+        // `ㄈㄚ ㄌㄨㄛ˙` and `ㄉㄚˋ ㄧㄝ˙` match baseline ac2dbebb (發落/大也 in chat; 發羅/大葉 in formal).
+        let (want_faluo, want_daye) = if profile == Profile::Chat { ("發落", "大也") } else { ("發羅", "大葉") };
+        assert_eq!(typ(&mut e, &keys_for_reading("ㄈㄚ ㄌㄨㄛ˙")).preedit, want_faluo, "{profile:?}: ㄈㄚ ㄌㄨㄛ˙ unchanged from baseline");
+        e.reset(ResetMode::Discard);
+        assert_eq!(typ(&mut e, &keys_for_reading("ㄉㄚˋ ㄧㄝ˙")).preedit, want_daye, "{profile:?}: ㄉㄚˋ ㄧㄝ˙ unchanged from baseline");
+        e.reset(ResetMode::Discard);
+
+        // Multi-char neutral words regression.
+        for &(reading, want) in neutral_words {
+            let out = typ(&mut e, &keys_for_reading(reading));
+            assert_eq!(out.preedit, want, "{profile:?}: {reading} must stay {want}");
+            e.reset(ResetMode::Discard);
+        }
+
+        // Digit Layer preservation (identical to baseline `ac2dbebb`: `84` -> `啊` from A1, `94` -> `愛`, the rest stay digits).
+        for (digits, want) in [
+            ("83", "83"),
+            ("84", "啊"),
+            ("86", "86"),
+            ("94", "愛"),
+            ("1983", "1983"),
+            ("1984", "1984"),
+            ("1986", "1986"),
+            ("2084", "2084"),
+        ] {
+            let mut sent = String::new();
+            for ch in digits.chars() {
+                let o = k(&mut e, plain(ch));
+                sent.push_str(&o.commit);
+            }
+            let o = kk(&mut e, KeyKind::Enter);
+            sent.push_str(&o.commit);
+            assert_eq!(sent, want, "{profile:?}: digit input {digits} changed");
+        }
+    }
+}
