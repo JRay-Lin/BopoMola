@@ -724,6 +724,11 @@ pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_ar
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestKeyDecision {
     Eat,
+    /// Active composition / pending key with no candidate window on `Ctrl+A`: settle composition
+    /// synchronously in `OnTestKeyDown` and return `pfEaten = FALSE` so both native TSF and
+    /// IMM32/CUAS hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) receive the real `Ctrl+A`
+    /// without `VK_PROCESSKEY` conversion. Falls back to `Eat` -> `OnKeyDown` if `SYNC_WRITE` is refused.
+    SettleCtrlAPass,
     NeedReadyCheck,
     PassKeepKind,
     PassUpdateKind,
@@ -746,7 +751,7 @@ pub(crate) fn decide_test_key_down(
         return TestKeyDecision::Eat;
     }
     if (has_comp || window || has_pending_key) && keys::is_ctrl_a(vk, mods) {
-        return TestKeyDecision::Eat;
+        return if window { TestKeyDecision::Eat } else { TestKeyDecision::SettleCtrlAPass };
     }
     if preserves_last_char_kind(vk, mods) {
         return TestKeyDecision::PassKeepKind;
@@ -4013,6 +4018,14 @@ impl TextService_Impl {
             return Ok(false);
         }
         if !open {
+            if (self.comp.borrow().is_some() || self.sel_open.get() || has_pending) && keys::is_ctrl_a(vk, mods) {
+                if self.sel_open.get() {
+                    // SAFETY: no preconditions.
+                    timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                    return Ok(true);
+                }
+                return self.settle_ctrl_a_in_test_key_down(ctx, has_pending);
+            }
             if closed_openclose_allows_cjk_spacing(
                 self.comp.borrow().is_some(),
                 self.sel_open.get(),
@@ -4058,6 +4071,7 @@ impl TextService_Impl {
                 timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 Ok(true)
             }
+            TestKeyDecision::SettleCtrlAPass => self.settle_ctrl_a_in_test_key_down(ctx, has_pending),
             TestKeyDecision::NeedReadyCheck => {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
@@ -4092,6 +4106,33 @@ impl TextService_Impl {
                 Ok(false)
             }
         }
+    }
+
+    /// Settles an active composition (no candidate window open) on `Ctrl+A` directly inside
+    /// `OnTestKeyDown` via `SYNC_WRITE` and returns `Ok(false)` (`pfEaten = FALSE`), so both
+    /// native TSF hosts (Notepad, Edge, Chrome, VS Code) and IMM32/CUAS hosts (`Win+R` `Edit`,
+    /// `Notepad++` `Scintilla`) receive the untouched `Ctrl+A` without `VK_PROCESSKEY` conversion.
+    /// If the host refuses `SYNC_WRITE` inside `OnTestKeyDown`, leaves state untouched and returns
+    /// `Ok(true)` so `OnKeyDown` runs teardown/fallback.
+    fn settle_ctrl_a_in_test_key_down(&self, ctx: &ITfContext, has_pending: bool) -> Result<bool> {
+        let me = ctx_id(ctx);
+        let tid = self.tid.get();
+        let svc = self.to_object();
+        let ctx2 = ctx.clone();
+        let granted = doc::request(ctx, tid, doc::SYNC_WRITE, move |ec| {
+            let svc = svc.get();
+            let mut port = RealCtrlATeardownPort { svc, ec, ctx: &ctx2, tid, me, open: None };
+            let _ = process_ctrl_a_session(&mut port, has_pending);
+            Ok(())
+        });
+        if granted.is_err() {
+            // SAFETY: no preconditions.
+            timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+            return Ok(true);
+        }
+        self.poller.borrow_mut().key();
+        self.invalidate_presentation();
+        Ok(finish_ctrl_a(&mut RealCtrlAOuterPort(self), has_pending, false, None))
     }
 
     /// Handles a Shift key-up (from either `OnTestKeyUp` or `OnKeyUp`).
@@ -6650,7 +6691,8 @@ mod tests {
                     m.caps
                 );
             }
-            // Active (has_comp / window / has_pending_key): Eat regardless of Caps Lock or ascii_mode.
+            // Active (has_comp / window / has_pending_key): S3 (`window == true`) -> Eat;
+            // S1/S2/pending (`window == false`) -> SettleCtrlAPass (regardless of Caps Lock or ascii_mode).
             for (has_comp, window, has_pending) in [
                 (true, false, false),
                 (false, true, false),
@@ -6658,11 +6700,12 @@ mod tests {
                 (true, true, false),
                 (false, true, true),
             ] {
+                let expected = if window { TestKeyDecision::Eat } else { TestKeyDecision::SettleCtrlAPass };
                 for ascii_mode in [false, true] {
                     for m in [ctrl_a, caps_ctrl_a] {
                         assert!(
                             decide_test_key_down(0x41, m, has_comp, window, false, has_pending, ascii_mode, false, cfg, Some(scheme))
-                                == TestKeyDecision::Eat,
+                                == expected,
                             "scheme={scheme} comp={has_comp} win={window} pending={has_pending} ascii={ascii_mode} caps={}",
                             m.caps
                         );
