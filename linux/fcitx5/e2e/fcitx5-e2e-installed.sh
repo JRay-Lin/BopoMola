@@ -12,6 +12,7 @@ set -euo pipefail
 [ "$(id -u)" != 0 ] || { echo "FAIL run as an ordinary user, not root"; exit 2; }
 
 WANT_VERSION="${1:-}"
+LIBEXEC_DIR="${BOPOMOLA_LIBEXEC_DIR:-/usr/libexec/bopomola}"
 ADDON_CONF=/usr/share/fcitx5/addon/bopomola.conf
 IM_CONF=/usr/share/fcitx5/inputmethod/bopomola.conf
 [ -f "$ADDON_CONF" ] || { echo "FAIL missing $ADDON_CONF"; exit 1; }
@@ -30,13 +31,14 @@ mkdir -p "$T/config/fcitx5" "$T/run"
 chmod 700 "$T/run"
 
 kill_socket_engines() {
-  python3 - "$T" <<'PY' || true
+  python3 - "$T" "$LIBEXEC_DIR" <<'PY' || true
 import os, signal, socket, struct, sys, time
 
 t_dir = sys.argv[1]
+libexec_dir = sys.argv[2]
 pid_file = os.path.join(t_dir, "engine.pid")
 sock_path = os.path.join(t_dir, "run", "bopomola", "engine.sock")
-want = b"/usr/libexec/bopomola/bopomola-engine\0--socket\0"
+want = f"{libexec_dir}/bopomola-engine\0--socket\0".encode()
 me = os.getuid()
 
 def is_target_engine(pid):
@@ -134,7 +136,9 @@ import sys
 import time
 from gi.repository import Gio, GLib
 
-ENGINE = "/usr/libexec/bopomola/bopomola-engine"
+LIBEXEC_DIR = os.environ.get("BOPOMOLA_LIBEXEC_DIR", "/usr/libexec/bopomola")
+ENGINE = f"{LIBEXEC_DIR}/bopomola-engine"
+SETTINGS = f"{LIBEXEC_DIR}/bopomola-settings"
 FCITX_PID = int(os.environ["FCITX_PID"])
 RUN_DIR = os.path.join(os.environ["XDG_RUNTIME_DIR"], "bopomola")
 SOCK_PATH = os.path.join(RUN_DIR, "engine.sock")
@@ -146,6 +150,8 @@ NAME = "org.fcitx.Fcitx5"
 IM_PATH = "/org/freedesktop/portal/inputmethod"
 IM_IFACE = "org.fcitx.Fcitx.InputMethod1"
 IC_IFACE = "org.fcitx.Fcitx.InputContext1"
+CTRL_PATH = "/controller"
+CTRL_IFACE = "org.fcitx.Fcitx.Controller1"
 
 CAP_PREEDIT = 1 << 1
 CAP_FORMATTED_PREEDIT = 1 << 4
@@ -296,10 +302,19 @@ def main():
 
     ep = probe_socket_engine()
     check(
-        "fcitx5 installed: engine.sock peer is /usr/libexec/bopomola/bopomola-engine --socket owned by tester",
+        f"fcitx5 installed: engine.sock peer is {ENGINE} --socket owned by tester",
         ep is not None,
         repr(ep),
     )
+    for uri in ("fcitx://config/addon/bopomola", "fcitx://config/inputmethod/bopomola"):
+        cfg_res = call(CTRL_PATH, CTRL_IFACE, "GetConfig", GLib.Variant("(s)", (uri,)))
+        _val, desc = cfg_res.unpack()
+        desc_repr = repr(desc)
+        check(
+            f"fcitx5 installed: GetConfig ({uri}) OpenSettings points to {SETTINGS}",
+            SETTINGS in desc_repr and (LIBEXEC_DIR == "/usr/libexec/bopomola" or "/usr/libexec/bopomola/bopomola-settings" not in desc_repr),
+            desc_repr,
+        )
     if ep is not None:
         with open(ENGINE_PID_FILE, "w", encoding="utf-8") as f:
             f.write(f"{ep}\n")
@@ -348,7 +363,7 @@ INNER
 unset FCITX_ADDON_DIRS XDG_DATA_DIRS
 case "${XDG_DATA_HOME:-}" in /*) ;; *) XDG_DATA_HOME="$HOME/.local/share" ;; esac
 mkdir -p "$XDG_DATA_HOME"
-export XDG_DATA_HOME XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run" BOPOMOLA_DATA=/nonexistent T
+export XDG_DATA_HOME XDG_CONFIG_HOME="$T/config" XDG_RUNTIME_DIR="$T/run" BOPOMOLA_DATA=/nonexistent BOPOMOLA_LIBEXEC_DIR="$LIBEXEC_DIR" T
 
 rc=0
 dbus-run-session -- bash "$T/inner.sh" || rc=$?

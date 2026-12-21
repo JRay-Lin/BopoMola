@@ -1,0 +1,15 @@
+# Every path of bopomola-fcitx5-*.pkg.tar.zst as `pacman -Ql` lists it (ARCH-PKG-BUILD-1); " elf-so" marks ELF shared modules.
+/usr/
+/usr/lib/
+/usr/lib/fcitx5/
+/usr/lib/fcitx5/libbopomola.so elf-so
+/usr/share/
+/usr/share/fcitx5/
+/usr/share/fcitx5/addon/
+/usr/share/fcitx5/addon/bopomola.conf
+/usr/share/fcitx5/inputmethod/
+/usr/share/fcitx5/inputmethod/bopomola.conf
+/usr/share/licenses/
+/usr/share/licenses/bopomola-fcitx5/
+/usr/share/licenses/bopomola-fcitx5/LICENSE
+/usr/share/licenses/bopomola-fcitx5/vendored-crates.txt

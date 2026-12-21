@@ -3,7 +3,7 @@
 # of the same distribution with no repository checkout (so no data/ folder): /t holds only the four packages, this script, the
 # E2E scripts and the expected lists written by `build.sh expected` on the runner.
 #
-#   install-test.sh deb|rpm <version>
+#   install-test.sh deb|rpm|pkg <version>
 #
 # Order: the packages' dependencies and test tools, user `tester`, trigger reports, snapshot self-test & snap-before;
 # dependency refusals (engine alone, fcitx5 alone, settings alone); all four packages installed; file lists/owners/modes;
@@ -14,80 +14,161 @@ fmt="$1" want_version="$2"
 T=/t
 fail() { echo "FAIL $*" >&2; exit 1; }
 pass() { echo "PASS $*"; }
-ENGINE_PKG="$(ls "$T"/bopomola-engine[_-]*."$fmt")"
-SETTINGS_PKG="$(ls "$T"/bopomola-settings[_-]*."$fmt")"
-FCITX5_PKG="$(ls "$T"/bopomola-fcitx5[_-]*."$fmt")"
-DATA_PKG="$(ls "$T"/bopomola-data[_-]*."$fmt")"
+ext_of() {
+  case "$1" in
+    deb) echo deb ;;
+    rpm) echo rpm ;;
+    pkg) echo pkg.tar.zst ;;
+    *) fail "unsupported fmt '$1'" ;;
+  esac
+}
+ext="$(ext_of "$fmt")"
+if [ "$fmt" = pkg ]; then
+  LIBEXEC_DIR="${BOPOMOLA_LIBEXEC_DIR:-/usr/lib/bopomola}"
+else
+  LIBEXEC_DIR="${BOPOMOLA_LIBEXEC_DIR:-/usr/libexec/bopomola}"
+fi
+export BOPOMOLA_LIBEXEC_DIR="$LIBEXEC_DIR"
+ENGINE_PKG="$(ls "$T"/bopomola-engine[_-]*."$ext")"
+SETTINGS_PKG="$(ls "$T"/bopomola-settings[_-]*."$ext")"
+FCITX5_PKG="$(ls "$T"/bopomola-fcitx5[_-]*."$ext")"
+DATA_PKG="$(ls "$T"/bopomola-data[_-]*."$ext")"
 
 # ---- dependencies and tools ----
-if [ "$fmt" = deb ]; then
-  export DEBIAN_FRONTEND=noninteractive
-  # Minimized Ubuntu container images exclude /usr/share/doc/* via dpkg path-exclude, skipping packaged doc/license files while
-  # dpkg -L still lists them; remove it before apt-get install and before snap-before so unpacked files match the package manifest.
-  rm -f /etc/dpkg/dpkg.cfg.d/excludes
-  apt-get update -q
-  # Aggregate runtime dependencies of all three binary packages (stripping versions, taking first alternative of `|`, dropping bopomola-*).
-  mapfile -t deps < <(
-    for p in "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"; do
-      dpkg-deb -f "$p" Depends Recommends
-    done \
-      | sed -E 's/^[A-Za-z-]+: //; s/\([^)]*\)//g' \
-      | tr ',' '\n' \
-      | sed -E 's/\|.*$//; s/[[:space:]]//g' \
-      | grep -v '^bopomola-' \
-      | grep . \
-      | LC_ALL=C sort -u || true
-  )
-  apt-get install -yq --no-install-recommends "${deps[@]}" \
-    ibus gir1.2-ibus-1.0 fcitx5 fcitx5-modules python3 python3-gi dbus util-linux passwd findutils diffutils
-else
-  mapfile -t deps < <(
-    for p in "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"; do
-      rpm -qp --requires --recommends "$p"
-    done \
-      | grep -Ev '^(rpmlib\(|rtld\(|bopomola-)' \
-      | awk '{print $1}' \
-      | LC_ALL=C sort -u || true
-  )
-  . "$T/fedora-mirrors.sh"
-  fedora_mirrors
-  dnf install -y "${deps[@]}" \
-    ibus ibus-libs fcitx5 python3 python3-gobject /usr/bin/dbus-run-session /usr/sbin/useradd /usr/sbin/runuser findutils diffutils
-fi
+case "$fmt" in
+  deb)
+    export DEBIAN_FRONTEND=noninteractive
+    # Minimized Ubuntu container images exclude /usr/share/doc/* via dpkg path-exclude, skipping packaged doc/license files while
+    # dpkg -L still lists them; remove it before apt-get install and before snap-before so unpacked files match the package manifest.
+    rm -f /etc/dpkg/dpkg.cfg.d/excludes
+    apt-get update -q
+    # Aggregate runtime dependencies of all three binary packages (stripping versions, taking first alternative of `|`, dropping bopomola-*).
+    mapfile -t deps < <(
+      for p in "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"; do
+        dpkg-deb -f "$p" Depends Recommends
+      done \
+        | sed -E 's/^[A-Za-z-]+: //; s/\([^)]*\)//g' \
+        | tr ',' '\n' \
+        | sed -E 's/\|.*$//; s/[[:space:]]//g' \
+        | grep -v '^bopomola-' \
+        | grep . \
+        | LC_ALL=C sort -u || true
+    )
+    apt-get install -yq --no-install-recommends "${deps[@]}" \
+      ibus gir1.2-ibus-1.0 fcitx5 fcitx5-modules python3 python3-gi dbus util-linux passwd findutils diffutils ;;
+  rpm)
+    mapfile -t deps < <(
+      for p in "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"; do
+        rpm -qp --requires --recommends "$p"
+      done \
+        | grep -Ev '^(rpmlib\(|rtld\(|bopomola-)' \
+        | awk '{print $1}' \
+        | LC_ALL=C sort -u || true
+    )
+    . "$T/fedora-mirrors.sh"
+    fedora_mirrors
+    dnf install -y "${deps[@]}" \
+      ibus ibus-libs fcitx5 python3 python3-gobject /usr/bin/dbus-run-session /usr/sbin/useradd /usr/sbin/runuser findutils diffutils ;;
+  pkg)
+    arch="$(uname -m)"
+    case "$arch" in
+      x86_64)
+        keyring=archlinux
+        cat > /etc/pacman.d/mirrorlist <<'EOF'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+EOF
+        ;;
+      aarch64)
+        keyring=archlinuxarm
+        cat > /etc/pacman.d/mirrorlist <<'EOF'
+Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://nj.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://eu.mirror.archlinuxarm.org/$arch/$repo
+EOF
+        ;;
+      *) fail "unsupported Arch architecture '$arch'" ;;
+    esac
+    pacman-key --init
+    pacman-key --populate "$keyring"
+    if awk '!/^[[:space:]]*#/ && /(^|[^A-Za-z0-9_])(Never|TrustAll)([^A-Za-z0-9_]|$)/' /etc/pacman.conf | grep -q .; then
+      fail "/etc/pacman.conf contains forbidden Never or TrustAll"
+    fi
+    sig_out="$(pacman-conf SigLevel)"
+    if grep -Eq 'Never|TrustAll' <<< "$sig_out" || ! grep -qxF 'PackageRequired' <<< "$sig_out" || ! grep -qxF 'PackageTrustedOnly' <<< "$sig_out"; then
+      fail "global pacman-conf SigLevel failed policy check: $sig_out"
+    fi
+    while IFS= read -r repo; do
+      [ -n "$repo" ] || continue
+      sig_out="$(pacman-conf --repo="$repo" SigLevel)"
+      if grep -Eq 'Never|TrustAll' <<< "$sig_out" || ! grep -qxF 'PackageRequired' <<< "$sig_out" || ! grep -qxF 'PackageTrustedOnly' <<< "$sig_out"; then
+        fail "repo '$repo' SigLevel failed policy check: $sig_out"
+      fi
+    done < <(pacman-conf --repo-list)
+    mapfile -t deps < <(
+      for p in "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"; do
+        bsdtar -xOf "$p" .PKGINFO | awk -F' = ' '$1 == "depend" {print $2}'
+      done \
+        | sed -E 's/[<>=].*$//' \
+        | grep -v '^bopomola-' \
+        | grep . \
+        | LC_ALL=C sort -u || true
+    )
+    pacman -Syu --noconfirm --needed "${deps[@]}" \
+      ibus fcitx5 python python-gobject dbus util-linux shadow findutils diffutils ;;
+  *) fail "unsupported fmt '$fmt'" ;;
+esac
 id tester >/dev/null 2>&1 || useradd -m tester
 
 # Report only (§2.3 item 3, docs/spec/linux.md §9): whether the distribution's ibus/fcitx5 packages have triggers.
 # Our packages ship no maintainer scripts or triggers either way; the installed E2Es below are what must pass.
-if [ "$fmt" = deb ]; then
-  if grep -Eq '^interest(-noawait)?[[:space:]]+/usr/share/ibus/component' /var/lib/dpkg/info/ibus.triggers 2>/dev/null; then
-    echo "TRIGGER ibus: dpkg trigger on /usr/share/ibus/component present"
-  else
-    echo "TRIGGER ibus: no dpkg trigger on /usr/share/ibus/component"
-  fi
-  if grep -Eq '^interest(-noawait)?[[:space:]]+/usr/(share|lib).*fcitx5' /var/lib/dpkg/info/fcitx5*.triggers 2>/dev/null; then
-    echo "TRIGGER fcitx5: dpkg trigger on fcitx5 path present"
-  else
-    echo "TRIGGER fcitx5: no dpkg trigger on fcitx5 path"
-  fi
-else
-  if rpm -q --filetriggers ibus 2>/dev/null | grep -q /usr/share/ibus/component; then
-    echo "TRIGGER ibus: rpm file trigger on /usr/share/ibus/component present"
-  else
-    echo "TRIGGER ibus: no rpm file trigger on /usr/share/ibus/component"
-  fi
-  if rpm -q --filetriggers fcitx5 fcitx5-data 2>/dev/null | grep -q fcitx5; then
-    echo "TRIGGER fcitx5: rpm file trigger on fcitx5 path present"
-  else
-    echo "TRIGGER fcitx5: no rpm file trigger on fcitx5 path"
-  fi
-fi
+case "$fmt" in
+  deb)
+    if grep -Eq '^interest(-noawait)?[[:space:]]+/usr/share/ibus/component' /var/lib/dpkg/info/ibus.triggers 2>/dev/null; then
+      echo "TRIGGER ibus: dpkg trigger on /usr/share/ibus/component present"
+    else
+      echo "TRIGGER ibus: no dpkg trigger on /usr/share/ibus/component"
+    fi
+    if grep -Eq '^interest(-noawait)?[[:space:]]+/usr/(share|lib).*fcitx5' /var/lib/dpkg/info/fcitx5*.triggers 2>/dev/null; then
+      echo "TRIGGER fcitx5: dpkg trigger on fcitx5 path present"
+    else
+      echo "TRIGGER fcitx5: no dpkg trigger on fcitx5 path"
+    fi ;;
+  rpm)
+    if rpm -q --filetriggers ibus 2>/dev/null | grep -q /usr/share/ibus/component; then
+      echo "TRIGGER ibus: rpm file trigger on /usr/share/ibus/component present"
+    else
+      echo "TRIGGER ibus: no rpm file trigger on /usr/share/ibus/component"
+    fi
+    if rpm -q --filetriggers fcitx5 fcitx5-data 2>/dev/null | grep -q fcitx5; then
+      echo "TRIGGER fcitx5: rpm file trigger on fcitx5 path present"
+    else
+      echo "TRIGGER fcitx5: no rpm file trigger on fcitx5 path"
+    fi ;;
+  pkg)
+    if grep -rq '/usr/share/ibus/component' /usr/share/libalpm/hooks 2>/dev/null; then
+      echo "TRIGGER ibus: libalpm hook on /usr/share/ibus/component present"
+    else
+      echo "TRIGGER ibus: no libalpm hook on /usr/share/ibus/component"
+    fi
+    if grep -rq 'fcitx5' /usr/share/libalpm/hooks 2>/dev/null; then
+      echo "TRIGGER fcitx5: libalpm hook on fcitx5 path present"
+    else
+      echo "TRIGGER fcitx5: no libalpm hook on fcitx5 path"
+    fi ;;
+esac
 
 # ---- removal snapshot (§2.4 item 6) ----
-# Excluded: only the package databases, /var/lib/{dpkg,apt,rpm,dnf}, and where those are links, their targets (Fedora keeps the rpm database
-# in /usr/lib/sysimage/rpm behind the /var/lib/rpm link, and dnf5 its state in /usr/lib/sysimage/libdnf5, the place of dnf4's /var/lib/dnf).
-EXCLUDE=(/var/lib/dpkg /var/lib/apt /var/lib/rpm /var/lib/dnf)
-if [ -L /var/lib/rpm ]; then EXCLUDE+=("$(readlink -f /var/lib/rpm)"); fi
-if [ -d /usr/lib/sysimage/libdnf5 ]; then EXCLUDE+=(/usr/lib/sysimage/libdnf5); fi
+# Excluded: only the package databases (/var/lib/pacman on Arch; /var/lib/{dpkg,apt,rpm,dnf} and their targets on deb/rpm).
+if [ "$fmt" = pkg ]; then
+  EXCLUDE=(/var/lib/pacman)
+else
+  EXCLUDE=(/var/lib/dpkg /var/lib/apt /var/lib/rpm /var/lib/dnf)
+  if [ -L /var/lib/rpm ]; then EXCLUDE+=("$(readlink -f /var/lib/rpm)"); fi
+  if [ -d /usr/lib/sysimage/libdnf5 ]; then EXCLUDE+=(/usr/lib/sysimage/libdnf5); fi
+fi
 snapshot() {
   local args=() p
   for p in "${EXCLUDE[@]}"; do args+=(-path "$p" -prune -o); done
@@ -104,15 +185,19 @@ snapshot > /tmp/snap-before
 # ---- dependency refusals (§2.4 item 5, LINUX-C9a2 §3.4 item 3) ----
 refuse_alone() {
   local name="$1" pkg="$2" why="$3"
-  if [ "$fmt" = deb ]; then
-    if apt-get install -yq "$pkg"; then fail "apt installed $name $why"; fi
-    if dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -Eq 'installed|unpacked|half-'; then
-      fail "$name left in dpkg state after refusal"
-    fi
-  else
-    if dnf install -y "$pkg"; then fail "dnf installed $name $why"; fi
-    if rpm -q "$name" >/dev/null 2>&1; then fail "$name is installed after refusal"; fi
-  fi
+  case "$fmt" in
+    deb)
+      if apt-get install -yq "$pkg"; then fail "apt installed $name $why"; fi
+      if dpkg-query -W -f='${Status}' "$name" 2>/dev/null | grep -Eq 'installed|unpacked|half-'; then
+        fail "$name left in dpkg state after refusal"
+      fi ;;
+    rpm)
+      if dnf install -y "$pkg"; then fail "dnf installed $name $why"; fi
+      if rpm -q "$name" >/dev/null 2>&1; then fail "$name is installed after refusal"; fi ;;
+    pkg)
+      if pacman -U --noconfirm "$pkg"; then fail "pacman installed $name $why"; fi
+      if pacman -Q "$name" >/dev/null 2>&1; then fail "$name is installed after refusal"; fi ;;
+  esac
   pass "$name alone ($why) is refused with no residue"
 }
 refuse_alone bopomola-engine "$ENGINE_PKG" "without bopomola-data"
@@ -120,22 +205,23 @@ refuse_alone bopomola-fcitx5 "$FCITX5_PKG" "without bopomola-engine"
 refuse_alone bopomola-settings "$SETTINGS_PKG" "without bopomola-engine"
 
 # ---- install all four packages (§2.4 item 1) ----
-if [ "$fmt" = deb ]; then
-  apt-get install -yq "$DATA_PKG" "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"
-else
-  dnf install -y "$DATA_PKG" "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG"
-fi
+case "$fmt" in
+  deb) apt-get install -yq "$DATA_PKG" "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG" ;;
+  rpm) dnf install -y "$DATA_PKG" "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG" ;;
+  pkg) pacman -U --noconfirm "$DATA_PKG" "$ENGINE_PKG" "$SETTINGS_PKG" "$FCITX5_PKG" ;;
+esac
 
 # File list, owners and modes of all four installed packages, in the form of the expected lists.
 installed_list() {
   local p
-  if [ "$fmt" = deb ]; then
-    dpkg -L "$1" | while IFS= read -r p; do
-      if [ "$p" = /. ]; then echo ./; elif [ -d "$p" ] && [ ! -L "$p" ]; then echo ".$p/"; else echo ".$p"; fi
-    done
-  else
-    rpm -ql "$1"
-  fi
+  case "$fmt" in
+    deb)
+      dpkg -L "$1" | while IFS= read -r p; do
+        if [ "$p" = /. ]; then echo ./; elif [ -d "$p" ] && [ ! -L "$p" ]; then echo ".$p/"; else echo ".$p"; fi
+      done ;;
+    rpm) rpm -ql "$1" ;;
+    pkg) pacman -Ql "$1" | awk '{print $2}' ;;
+  esac
 }
 for name in bopomola-engine bopomola-settings bopomola-fcitx5 bopomola-data; do
   installed_list "$name" | LC_ALL=C sort > "/tmp/inst-$name"
@@ -159,7 +245,7 @@ done
 # ---- dynamic library resolution & entry-point paths (LINUX-C9a2 §3.4 item 3) ----
 FCITX5_SO="$(find /usr/lib /usr/lib64 -path '*/fcitx5/libbopomola.so' -print -quit 2>/dev/null || true)"
 [ -n "$FCITX5_SO" ] || fail "installed libbopomola.so not found"
-for bin in /usr/libexec/bopomola/bopomola-settings "$FCITX5_SO"; do
+for bin in "$LIBEXEC_DIR/bopomola-settings" "$FCITX5_SO"; do
   ldd_out="$(ldd "$bin" 2>&1)"
   if grep -q 'not found' <<< "$ldd_out"; then
     printf '%s\n' "$ldd_out" >&2
@@ -168,7 +254,7 @@ for bin in /usr/libexec/bopomola/bopomola-settings "$FCITX5_SO"; do
 done
 pass "ldd resolves all shared libraries for bopomola-settings and libbopomola.so"
 
-SETUP_TARGET=/usr/libexec/bopomola/bopomola-settings
+SETUP_TARGET="$LIBEXEC_DIR/bopomola-settings"
 xml_setup="$(sed -n 's|.*<setup>\(.*\)</setup>.*|\1|p' /usr/share/ibus/component/bopomola.xml)"
 [ "$xml_setup" = "$SETUP_TARGET" ] || fail "bopomola.xml <setup> is '$xml_setup', expected '$SETUP_TARGET'"
 for df in /usr/share/applications/dev.bopomola.Settings.desktop /usr/share/applications/ibus-setup-bopomola.desktop; do
@@ -179,22 +265,28 @@ pass "bopomola.xml <setup> and both .desktop Exec= point to $SETUP_TARGET"
 
 # ---- everything else runs as tester (§2.4 item 2) ----
 as_tester() { runuser -u tester -- env -i HOME=/home/tester USER=tester PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+  BOPOMOLA_LIBEXEC_DIR="$LIBEXEC_DIR" \
   XDG_DATA_HOME=/home/tester/.local/share XDG_CONFIG_HOME=/home/tester/.config XDG_CACHE_HOME=/home/tester/.cache "$@"; }
 as_tester find /usr/share/bopomola -type f -exec cat {} + > /dev/null || fail "tester cannot read every file under /usr/share/bopomola"
 pass "tester reads every file under /usr/share/bopomola"
 
 # ---- 6-way version agreement (LINUX-C9a2 §3.4 item 3) ----
-v_engine="$(as_tester /usr/libexec/bopomola/bopomola-engine --version)"
-v_settings="$(as_tester /usr/libexec/bopomola/bopomola-settings --version)"
-if [ "$fmt" = deb ]; then
-  v_pkg_engine="$(dpkg-query -W -f='${Version}' bopomola-engine)"
-  v_pkg_settings="$(dpkg-query -W -f='${Version}' bopomola-settings)"
-  v_pkg_fcitx5="$(dpkg-query -W -f='${Version}' bopomola-fcitx5)"
-else
-  v_pkg_engine="$(rpm -q --qf '%{VERSION}' bopomola-engine)"
-  v_pkg_settings="$(rpm -q --qf '%{VERSION}' bopomola-settings)"
-  v_pkg_fcitx5="$(rpm -q --qf '%{VERSION}' bopomola-fcitx5)"
-fi
+v_engine="$(as_tester "$LIBEXEC_DIR/bopomola-engine" --version)"
+v_settings="$(as_tester "$LIBEXEC_DIR/bopomola-settings" --version)"
+case "$fmt" in
+  deb)
+    v_pkg_engine="$(dpkg-query -W -f='${Version}' bopomola-engine)"
+    v_pkg_settings="$(dpkg-query -W -f='${Version}' bopomola-settings)"
+    v_pkg_fcitx5="$(dpkg-query -W -f='${Version}' bopomola-fcitx5)" ;;
+  rpm)
+    v_pkg_engine="$(rpm -q --qf '%{VERSION}' bopomola-engine)"
+    v_pkg_settings="$(rpm -q --qf '%{VERSION}' bopomola-settings)"
+    v_pkg_fcitx5="$(rpm -q --qf '%{VERSION}' bopomola-fcitx5)" ;;
+  pkg)
+    v_pkg_engine="$(pacman -Q bopomola-engine | awk '{sub(/-[^-]*$/, "", $2); print $2}')"
+    v_pkg_settings="$(pacman -Q bopomola-settings | awk '{sub(/-[^-]*$/, "", $2); print $2}')"
+    v_pkg_fcitx5="$(pacman -Q bopomola-fcitx5 | awk '{sub(/-[^-]*$/, "", $2); print $2}')" ;;
+esac
 v_xml="$(sed -n 's|.*<version>\(.*\)</version>.*|\1|p' /usr/share/ibus/component/bopomola.xml)"
 v_fcitx_conf="$(sed -n 's|^Version=||p' /usr/share/fcitx5/addon/bopomola.conf)"
 echo "versions: engine='$v_engine' settings='$v_settings' pkgs=('$v_pkg_engine','$v_pkg_settings','$v_pkg_fcitx5') xml='$v_xml' fcitx='$v_fcitx_conf' want='$want_version'"
@@ -241,11 +333,11 @@ grep -qF 'engine never handled a key' <<< "$neg_out" || fail "negative E2E faile
 pass "installed E2E fails without bigram.sjlm"
 
 # ---- purge all four packages and compare (§2.4 item 6) ----
-if [ "$fmt" = deb ]; then
-  apt-get purge -yq bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data
-else
-  dnf remove -y bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data
-fi
+case "$fmt" in
+  deb) apt-get purge -yq bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data ;;
+  rpm) dnf remove -y bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data ;;
+  pkg) pacman -Rns --noconfirm bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data ;;
+esac
 snapshot > /tmp/snap-after
 diff -u /tmp/snap-before /tmp/snap-after || fail "files under /usr /etc /var/lib differ after purge"
 pass "purge leaves /usr /etc /var/lib as before the install"
