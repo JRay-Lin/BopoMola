@@ -1805,7 +1805,7 @@ def verify_negative_tamper_tests(
                 "-e", "HOME=/tmp", "-e", "LC_ALL=C.UTF-8", "-e", "TZ=UTC",
                 "-v", f"{arch_dir.resolve()}:/repo",
                 arch_img,
-                "bash", "-c", "set -euo pipefail; cd /repo; repo-add bopomola.db.tar.zst *.pkg.tar.zst",
+                "bash", "-c", "set -euo pipefail; cd /repo; repo-add --include-sigs bopomola.db.tar.zst *.pkg.tar.zst",
             ],
             capture_output=True,
             text=True,

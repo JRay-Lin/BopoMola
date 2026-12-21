@@ -1097,7 +1097,7 @@ def cmd_b1(here: pathlib.Path, args: argparse.Namespace) -> None:
                 arch_image,
                 "bash",
                 "-c",
-                "set -euo pipefail; cd /repo; repo-add bopomola.db.tar.zst *.pkg.tar.zst",
+                "set -euo pipefail; cd /repo; repo-add --include-sigs bopomola.db.tar.zst *.pkg.tar.zst",
             ],
             env=clean_docker_env,
             capture_output=True,

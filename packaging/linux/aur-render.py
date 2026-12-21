@@ -576,10 +576,13 @@ pacman-key --add /work/expected-keyring.asc
 pacman-key --lsign-key "{validpgpkeys}"
 
 # Import expected public keyring for builder's makepkg validpgpkeys check.
-mkdir -p /home/builder/.gnupg /home/builder/aur-build /home/builder/aur-pkgdest
+# Copy release inputs out of the read-only /release bind mount into a builder-writable SRCDEST
+# because makepkg checks SRCDEST writability before reusing pre-staged files.
+mkdir -p /home/builder/.gnupg /home/builder/aur-src /home/builder/aur-build /home/builder/aur-pkgdest
 chmod 0700 /home/builder/.gnupg
+cp /release/* /home/builder/aur-src/
 cp /work/PKGBUILD /home/builder/aur-build/PKGBUILD
-chown -R builder:builder /home/builder/.gnupg /home/builder/aur-build /home/builder/aur-pkgdest
+chown -R builder:builder /home/builder/.gnupg /home/builder/aur-src /home/builder/aur-build /home/builder/aur-pkgdest
 
 runuser -u builder -- env -i HOME=/home/builder USER=builder LOGNAME=builder \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 TZ=UTC \
@@ -588,7 +591,7 @@ runuser -u builder -- env -i HOME=/home/builder USER=builder LOGNAME=builder \
 # Generate real .SRCINFO via makepkg --printsrcinfo and build all 4 split packages offline.
 runuser -u builder -- env -i HOME=/home/builder USER=builder LOGNAME=builder \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 TZ=UTC \
-  SRCDEST=/release PKGDEST=/home/builder/aur-pkgdest \
+  SRCDEST=/home/builder/aur-src PKGDEST=/home/builder/aur-pkgdest \
   bash -c 'set -euo pipefail; cd /home/builder/aur-build; makepkg --config /tmp/makepkg.conf --printsrcinfo > /work/out/.SRCINFO; makepkg --config /tmp/makepkg.conf --nodeps'
 chmod 0644 /work/out/.SRCINFO
 

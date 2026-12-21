@@ -3081,15 +3081,19 @@ jobs:
         with:
           name: aur-bopomola-bin
           path: ${{ runner.temp }}/aur-bopomola-bin
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ---- Independent zero-secret post-publish live verification (F-APP-03, F-PAC-03; NO environment, ZERO secrets) ----
   verify-live-publish:
     needs: [build, publish]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.outputs.r2-published == '1') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     permissions:
       contents: read
     env:

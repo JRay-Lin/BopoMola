@@ -546,10 +546,25 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertNotIn("source ./PKGBUILD", aur_run)
 
         # 5. Independent zero-secret verify-live-publish job (F-APP-03, F-PAC-03)
+        aur_upload = [
+            s for s in jobs["verify-linux-repo"]["steps"]
+            if (s.get("with") or {}).get("name") == "aur-bopomola-bin"
+        ]
+        self.assertEqual(len(aur_upload), 1)
+        self.assertIs((aur_upload[0].get("with") or {}).get("include-hidden-files"), True)
+
         vlp = jobs["verify-live-publish"]
         self.assertEqual(set(normalize_needs(vlp)), {"build", "publish"})
-        self.assertEqual(vlp.get("if"), "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+        self.assertEqual(
+            vlp.get("if"),
+            "${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') "
+            "&& needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.outputs.r2-published == '1') }}",
+        )
         self.assertEqual(vlp.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(
+            vlp.get("concurrency"),
+            {"group": "publish-release", "cancel-in-progress": False},
+        )
         self.assertNotIn("environment", vlp)
         self.assertNotIn("secrets.", json.dumps(vlp))
         self.assertEqual(vlp.get("permissions"), {"contents": "read"})
@@ -1172,7 +1187,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "--unique-md-filenames",
             "--no-armor",
             "--network=none",
-            "repo-add bopomola.db.tar.zst *.pkg.tar.zst",
+            "repo-add --include-sigs bopomola.db.tar.zst *.pkg.tar.zst",
             "bopomola.db.tar.zst.sig",
             "bopomola.files.tar.zst.sig",
             "Acquire-By-Hash: yes",
