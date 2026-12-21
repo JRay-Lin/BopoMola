@@ -19,13 +19,15 @@ final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate
         return w
     }()
     private var done: (@MainActor (Bool) -> Void)?
+    private var trimState = TitledNoticeTrimState()
 
-    var isShown: Bool { window.isVisible }
+    var isShown: Bool { trimState.isShown { window.isVisible } }
 
     func show(caret: NSRect?, done: @escaping @MainActor (Bool) -> Void) {
         self.done = done
         let content = noticeView()
         window.contentView = content
+        trimState.markShown()
         window.setContentSize(content.fittingSize)
         let screens = NSScreen.screens.map { PanelPlacement.Screen(frame: $0.frame, visibleFrame: $0.visibleFrame) }
         guard !screens.isEmpty else { return }
@@ -34,10 +36,37 @@ final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate
         window.orderFrontRegardless()
     }
 
-    func hide() { window.orderOut(nil) }
+    func hide() {
+        let act = trimState.beginHide(windowVisible: { window.isVisible })
+        if act.shouldOrderOut { window.orderOut(nil) }
+        if act.shouldCollapse { performCollapse() }
+    }
+
+    func trimIfHidden() {
+        if trimState.takeDeferredCollapse(windowVisible: { window.isVisible }) {
+            performCollapse()
+        }
+    }
+
+    private func performCollapse() {
+        window.contentView = NSView(frame: .zero)
+        window.setContentSize(NSSize(width: 1, height: 1))
+    }
 
     /// The close button: the same as 知道了. `hide()` uses `orderOut`, which does not come through here.
-    func windowWillClose(_ notification: Notification) { finish(openSettings: false) }
+    func windowWillClose(_ notification: Notification) {
+        trimState.beginWillClose()
+        finish(openSettings: false)
+        trimState.endWillClose()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.trimState.takeDeferredCollapse(windowVisible: { self.window.isVisible }) {
+                    self.performCollapse()
+                }
+            }
+        }
+    }
 
     private func finish(openSettings: Bool) {
         guard let done else { return }

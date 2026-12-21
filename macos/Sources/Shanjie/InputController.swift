@@ -203,6 +203,9 @@ final class PanelWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Collapsed frame for hidden borderless panels so backing buffers shrink without inflating never-shown `0×0` windows.
+private let collapsedPanelFrame = NSRect(origin: .zero, size: NSSize(width: 1, height: 1))
+
 /// The 英/中 hint of the Shift toggle (docs/spec/keys-and-composition.md §9.4): a small glass capsule of its own, above the cursor
 /// line, one character, shown `SHIFT_HINT_SECONDS` and then faded with the system's default animation. Display only; it logs nothing.
 @MainActor
@@ -264,12 +267,28 @@ final class ShiftHintAdapter: ShiftHintPanel {
                 guard let self else { return }
                 guard self.shows == mine else { return }
                 NSAnimationContext.runAnimationGroup({ _ in self.window.animator().alphaValue = 0 }, completionHandler: {
-                    MainActor.assumeIsolated { if self.shows == mine { self.window.orderOut(nil) } }
+                    MainActor.assumeIsolated {
+                        guard self.shows == mine else { return }
+                        self.window.orderOut(nil)
+                        self.collapseIfHidden()
+                    }
                 })
             }
         }
         fade = work
         DispatchQueue.main.asyncAfter(deadline: .now() + SHIFT_HINT_SECONDS, execute: work)
+    }
+
+    func trimIfHidden() {
+        collapseIfHidden()
+    }
+
+    private func collapseIfHidden() {
+        if BorderlessPanelTrimGuard.shouldCollapse(width: Double(window.frame.size.width),
+                                                   height: Double(window.frame.size.height),
+                                                   isVisible: window.isVisible, animating: false) {
+            window.setFrame(collapsedPanelFrame, display: false)
+        }
     }
 }
 
@@ -723,6 +742,23 @@ final class CandidatePanelAdapter: CandidatePanel {
         resetContent()
         shownPlan = nil
         hintShown = false
+        collapseIfHidden()
+    }
+
+    func trimIfHidden() {
+        guard !window.isVisible && !animating else { return }
+        resetContent()
+        shownPlan = nil
+        hintShown = false
+        collapseIfHidden()
+    }
+
+    private func collapseIfHidden() {
+        if BorderlessPanelTrimGuard.shouldCollapse(width: Double(window.frame.size.width),
+                                                   height: Double(window.frame.size.height),
+                                                   isVisible: window.isVisible, animating: animating) {
+            window.setFrame(collapsedPanelFrame, display: false)
+        }
     }
 }
 

@@ -48,6 +48,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 | `CFBundleIconFile`、`CFBundleIconName` | 都是 `AppIcon` |
 | `LSMinimumSystemVersion` | 14.0 |
 | `LSUIElement`、`LSHasLocalizedDisplayName` | true |
+| `LSEnvironment` | 僅主輸入法 bundle 設定 `MallocSpaceEfficient` = `"1"`（設定程式與更新程式不設） |
 | `InputMethodConnectionName` | `${BUNDLE_ID}_Connection`（等於 mach-register 例外） |
 | `InputMethodServerControllerClass`、`InputMethodServerDelegateClass` | `ShanjieInputController` |
 | `TICapsLockLanguageSwitchCapable` | true |
@@ -110,7 +111,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
   - `main.swift` 的 `DispatchSource.makeMemoryPressureSource([.warning, .critical], queue: .main)` 與 `Shell` 的 60 秒閒置計時器（`idleTrimMS = 60_000`，以可注入的 `idleTrimSchedule` 與環繞世代號 `idleTrimGen &+= 1` 排程）皆觸發 `Shell.trimMemory()`。
   - 記憶體壓力不在打字中修剪（LOWMEM-DEFER-1）：壓力事件走 `Shell.memoryPressureTrim()`。組字中，或最後一個打字鍵（`lastTypingAt`，`idleClock`）在 5 秒內（`pressureTrimQuietSeconds`，和 Windows 常駐程序的 `LOW_MEM_QUIET_SECS` 同一個值），就記成欠一次（`pressureTrimOwed`），之後每 1 秒（`pressureTrimPollMS`，可注入的 `pressureTrimSchedule`）看一次，沒在組字而且安靜滿 5 秒才呼叫 `trimMemory()`；否則當場修剪。欠著期間再來的壓力事件不另外排；任何一次修剪（含閒置計時器的）都會清掉欠著的那一次，之後到期的檢查什麼都不做。計時組建在延後的那次修剪開始前記一筆 kind 10（時間是壓力事件來的時刻，欄位是到修剪開始隔了幾微秒），修剪本身照常記 kind 9、b＝1（`docs/spec/semantic-rerank.md` §8.6）。驗證：`TrimMemoryTests` 的 `testPressureTrimWaitsForTypingToStop`、`testPressureTrimRunsAtOnceWhenQuiet`、`testAnyTrimPaysAnOwedPressureTrim`，`TimingTests` 的 `testDeferredPressureTrimWritesKind10ThenKind9`。
   - 組字結束（`composing` 由 `true` 轉 `false`）或 `Session.deactivate()` 結束時 `!shell.composing` 皆掛上閒置計時器；簡體輸出由開轉關（`setSimplifiedOutput(false)`，設定視窗或快捷鍵）且沒有組字時也掛上（`ensureIdleTrimArmed()`），讓簡體開著時被保留的 OpenCC 轉換器不必等下次打字就卸掉；開始打字（`composing = true`）立即遞增 `idleTrimGen` 取消舊計時器。計時器到期時僅在 `idleTrimGen == gen && !composing && !hasActiveBackgroundWork`（無 `rerankRunning`、`rerankPending`、`predJobComing`、`predWaiting`、`buildInFlight` 或未安裝 `ready`）才呼叫 `trimMemory()`；組字中就不排（組字結束會再掛上），背景工作擋住時再掛一次 60 秒計時器（詞包建置安裝、重排或預測套用完成後都不會自己掛上，不再掛就會一直不回收）。
-  - `Shell.trimMemory()` 呼叫 `engine.trimMemory()`、在 `!composing` 時清空 `lineCache`／`levelCache`／`hintAnchor`、在 `!simplifiedOutputOn` 時將三態 OpenCC 轉換器 `SimplifiedConverterState` 由 `.loaded` 釋放回 `.unloaded`（缺檔或損毀的 `.failed` 維持單次失敗，不重試讀檔也不洗 log），最後呼叫 `onTrimMemory?()`（出貨的輸入法不接任何東西：設定視窗在獨立的設定程式裡，關窗時那個程式結束，記憶體隨它釋放，見 §9）。驗證：`TrimMemoryTests`（含 `HeldTimers` 60 秒觸發、重打取消、背景工作中略過、OpenCC 釋放／重載／單次失敗）。
+  - `Shell.trimMemory()` 呼叫 `engine.trimMemory()`、在 `!composing` 時清空 `lineCache`／`levelCache`／`hintAnchor`、在 `!simplifiedOutputOn` 時將三態 OpenCC 轉換器 `SimplifiedConverterState` 由 `.loaded` 釋放回 `.unloaded`（缺檔或損毀的 `.failed` 維持單次失敗，不重試讀檔也不洗 log），最後呼叫 `onTrimMemory?()`（`main.swift` 的 `runServer()` 接線至 `CandidatePanelAdapter`、`ShiftHintAdapter`、`EnglishNoticeAdapter` 的 `trimIfHidden()`，由 `ShanjieKit/PanelTrimState.swift` 的 `BorderlessPanelTrimGuard` 與 `TitledNoticeTrimState` 把關：未顯示的 `0×0` 與已縮成 `1×1` 的視窗不動、顯示或動畫中的視窗不動、惰性建立的 `.titled` 說明窗在首次 `show()` 前不實體化、`hide()`／`trimIfHidden()` 具冪等性且 `windowWillClose` 期間不重入；設定視窗仍在獨立的設定程式裡，關窗時那個程式結束，記憶體隨它釋放，見 §9）。驗證：`TrimMemoryTests`（含 `HeldTimers` 60 秒觸發、重打取消、背景工作中略過、OpenCC 釋放／重載／單次失敗、`BorderlessPanelTrimGuard`、`TitledNoticeTrimState`）。
 
 ### 2.2 組字擁有者
 
