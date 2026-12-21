@@ -21,10 +21,16 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(BOPOMOLA_CLIENT_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/libbopomola_fcitx5_client.a"
     CACHE FILEPATH "The Rust static library bopomola-fcitx5-client")
+set(BOPOMOLA_SETTINGS_PATH "/usr/libexec/bopomola/bopomola-settings"
+    CACHE STRING "Installed absolute path of bopomola-settings for ExternalOption")
+if(NOT BOPOMOLA_SETTINGS_PATH MATCHES "^/[A-Za-z0-9._/-]+$")
+  message(FATAL_ERROR "BOPOMOLA_SETTINGS_PATH must be a clean absolute path: '${BOPOMOLA_SETTINGS_PATH}'")
+endif()
 
 add_library(bopomola_obj OBJECT src/bopomola.cpp)
 target_include_directories(bopomola_obj PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../fcitx5-client/include")
 target_link_libraries(bopomola_obj PRIVATE Fcitx5::Core)
+target_compile_definitions(bopomola_obj PRIVATE "BOPOMOLA_SETTINGS_PATH=\"${BOPOMOLA_SETTINGS_PATH}\"")
 target_compile_options(bopomola_obj PRIVATE -Wall -Wextra)
 
 add_library(bopomola MODULE $<TARGET_OBJECTS:bopomola_obj>)

@@ -24,8 +24,14 @@ LINUX_PKGS_YML_PATH = REPO_ROOT / ".github" / "workflows" / "linux-packages.yml"
 CI_YML_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 DISTROS_JSON_PATH = REPO_ROOT / "packaging" / "linux" / "distros.json"
+ARCH_DISTRO_JSON_PATH = REPO_ROOT / "packaging" / "linux" / "arch-distro.json"
 KEYRING_ASC_PATH = REPO_ROOT / "packaging" / "linux" / "bopomola-archive-keyring.asc"
+ALARM_KEYRING_ASC_PATH = REPO_ROOT / "packaging" / "linux" / "archlinuxarm-builder.asc"
+ARCHARM_IMPORT_SH_PATH = REPO_ROOT / "packaging" / "linux" / "archarm-import.sh"
 BUILD_SH_PATH = REPO_ROOT / "packaging" / "linux" / "build.sh"
+INSTALL_TEST_SH_PATH = REPO_ROOT / "packaging" / "linux" / "install-test.sh"
+E2E_INSTALLED_SH_PATH = REPO_ROOT / "linux" / "engine" / "e2e" / "e2e-installed.sh"
+FCITX5_E2E_INSTALLED_SH_PATH = REPO_ROOT / "linux" / "fcitx5" / "e2e" / "fcitx5-e2e-installed.sh"
 REPO_BUILD_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-build.sh"
 REPO_VERIFY_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-verify.sh"
 REPO_PUBLISH_R2_SH_PATH = REPO_ROOT / "packaging" / "linux" / "repo-publish-r2.sh"
@@ -36,6 +42,8 @@ LINUX_SPEC_MD_PATH = REPO_ROOT / "docs" / "spec" / "linux.md"
 
 EXPECTED_PRODUCTION_PRIMARY_FPR = "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
 EXPECTED_PRODUCTION_UID = "BopoMola Package Signing <noreply@bopomola.dev>"
+EXPECTED_ALARM_PRIMARY_FPR = "68B3537F39A313B3E574D06777193F152BDBE6A6"
+EXPECTED_ALARM_UID = "Arch Linux ARM Build System <builder@archlinuxarm.org>"
 FULL_SHA_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 FPR_40_HEX_RE = re.compile(r"^[0-9A-F]{40}$")
 REMOTE_GPGKEY_RE = re.compile(r"gpgkey\s*=\s*https?://", re.IGNORECASE)
@@ -239,7 +247,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertNotIn("rust-cache", lp_jobs_dump)
 
         # Every job calling build.sh host-env (except PR-only repo-smoke) must propagate BOPOMOLA_RELEASE_DRY_RUN
-        for jname in ("data", "data-rpm", "engine", "install", "unsigned-manifest"):
+        for jname in ("data", "data-rpm", "data-pkg", "engine", "install", "unsigned-manifest"):
             job = self.linux_pkgs["jobs"][jname]
             host_env_steps = [s for s in job["steps"] if "build.sh host-env" in str(s.get("run", ""))]
             self.assertEqual(len(host_env_steps), 1, f"{jname} must have 1 host-env step")
@@ -1160,9 +1168,200 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertNotIn("gpgkey=http://", spec_text, "SEC-02 violation in docs/spec/linux.md")
         self.assertIsNone(REMOTE_GPGKEY_RE.search(spec_text), "SEC-02 violation (remote gpgkey) in docs/spec/linux.md")
 
+    # ---- Slice A1 (ARCH-PKG-BUILD-1): arch-distro.json, ALARM keyring, artifact isolation, stripped-PATH check-os-release ----
+    def test_arch_slice_a1_isolation_and_alarm_keyring(self) -> None:
+        # 1. distros.json remains untouched with exact 7 deb/rpm entries
+        self.assertEqual(len(self.distros), 7)
+        self.assertTrue(all(c["fmt"] in ("deb", "rpm") for c in self.distros))
+
+        # 2. arch-distro.json defines single pinned archlinux cell
+        arch_distros = json.loads(ARCH_DISTRO_JSON_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(len(arch_distros), 1)
+        ac = arch_distros[0]
+        self.assertEqual(ac["distro"], "archlinux")
+        self.assertEqual(ac["fmt"], "pkg")
+        self.assertRegex(ac["image_x86_64"], r"^archlinux:base@sha256:[0-9a-f]{64}$")
+        self.assertNotIn("image", ac)
+        self.assertIs(ac["archarm_bootstrap"], True)
+        self.assertIs(ac["repro"], True)
+
+        # 3. Committed ALARM builder public key has exact primary fingerprint 68B3537F39A313B3E574D06777193F152BDBE6A6
+        self.assertIsNotNone(shutil.which("gpg"), "gpg must be installed on PATH")
+        self.assertTrue(ALARM_KEYRING_ASC_PATH.is_file())
+        self.assertFalse(ALARM_KEYRING_ASC_PATH.is_symlink())
+        raw_alarm = ALARM_KEYRING_ASC_PATH.read_bytes()
+        self.assertNotIn(b"PRIVATE KEY", raw_alarm)
+        self.assertIn(b"-----BEGIN PGP PUBLIC KEY BLOCK-----", raw_alarm)
+        info = parse_public_keyring_colons(ALARM_KEYRING_ASC_PATH)
+        self.assertEqual(info["secret_records"], [])
+        self.assertEqual(len(info["pubs"]), 1)
+        pub = info["pubs"][0]
+        self.assertEqual(pub["fpr"], EXPECTED_ALARM_PRIMARY_FPR)
+        self.assertNotIn(pub["validity"], {"e", "r", "d", "i"})
+        valid_uids = [u["uid"] for u in info["uids"] if u["validity"] not in {"e", "r", "d", "i"}]
+        self.assertTrue(any(EXPECTED_ALARM_UID in u for u in valid_uids), f"unexpected ALARM UIDs: {valid_uids!r}")
+
+        # 4. archarm-import.sh security primitives (gpgv --status-fd 1, pinned FPR, strong digest, docker import, no host extract)
+        import_src = ARCHARM_IMPORT_SH_PATH.read_text(encoding="utf-8")
+        for tok in (EXPECTED_ALARM_PRIMARY_FPR, "gpgv --status-fd 1", "VALIDSIG", "docker import"):
+            self.assertIn(tok, import_src)
+        self.assertNotIn("tar -x", import_src)
+
+        # 5. linux-packages.yml Slice A1 wiring & pkg-engine-* artifact isolation
+        jobs = self.linux_pkgs["jobs"]
+        self.assertIn("data-pkg", jobs)
+        self.assertEqual(normalize_needs(jobs["data-pkg"]), ["data"])
+        dp_uploads = [s for s in jobs["data-pkg"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+        self.assertEqual(len(dp_uploads), 1)
+        self.assertEqual(dp_uploads[0]["with"]["name"], "data-pkg")
+
+        # Both engine and install run archarm-import.sh for (archlinux, aarch64)
+        for jname in ("engine", "install"):
+            j = jobs[jname]
+            import_steps = [s for s in j["steps"] if "archarm-import.sh" in str(s.get("run", ""))]
+            self.assertEqual(len(import_steps), 1, f"linux-packages.{jname} must run archarm-import.sh")
+            self.assertEqual(import_steps[0].get("if"), "env.ARCHARM_BOOTSTRAP == 'true'")
+
+        # Arch binary packages upload under pkg-engine-* (never matching pattern: engine-*)
+        eng_uploads = [s for s in jobs["engine"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+        self.assertEqual(len(eng_uploads), 1)
+        eng_art_name = eng_uploads[0]["with"]["name"]
+        self.assertIn("pkg-engine-", eng_art_name)
+        self.assertIn("matrix.cell.fmt == 'pkg'", eng_art_name)
+
+        # unsigned-manifest stays at 44 packages and pattern: engine-*
+        um_dump = json.dumps(jobs["unsigned-manifest"])
+        self.assertIn("assert len(want) == 44", um_dump)
+        self.assertNotIn("data-pkg", um_dump)
+
+        # 6. build.sh ext-of & expected pkg lists
+        for fmt, want_ext in (("deb", "deb"), ("rpm", "rpm"), ("pkg", "pkg.tar.zst")):
+            r = subprocess.run(["bash", str(BUILD_SH_PATH), "ext-of", fmt], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), want_ext)
+        self.assertNotEqual(
+            subprocess.run(["bash", str(BUILD_SH_PATH), "ext-of", "unknown"], capture_output=True).returncode,
+            0,
+        )
+        for pkg_name, must_contain in (
+            ("bopomola-engine", "/usr/lib/bopomola/bopomola-engine elf"),
+            ("bopomola-settings", "/usr/lib/bopomola/bopomola-settings elf"),
+            ("bopomola-fcitx5", "/usr/lib/fcitx5/libbopomola.so elf-so"),
+            ("bopomola-data", "/usr/share/licenses/bopomola-data/OpenCC-Apache-2.0.txt"),
+        ):
+            r = subprocess.run(["bash", str(BUILD_SH_PATH), "expected", "pkg", pkg_name], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"expected pkg {pkg_name} failed: {r.stderr}")
+            self.assertIn(must_contain, r.stdout.splitlines())
+
+    def test_check_os_release_stripped_path_no_python3(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="osr-stripped-") as tmp:
+            tp = pathlib.Path(tmp)
+            bin_dir = tp / "bin"
+            bin_dir.mkdir()
+            # Minimal POSIX PATH containing ONLY bash, awk, uname, dirname, pwd (strictly NO python3, NO jq).
+            for tool in ("bash", "awk", "uname", "dirname", "pwd"):
+                found = shutil.which(tool)
+                self.assertIsNotNone(found, f"missing host tool {tool}")
+                (bin_dir / tool).symlink_to(found)
+            stripped_path = str(bin_dir)
+            self.assertIsNone(shutil.which("python3", path=stripped_path))
+            self.assertIsNone(shutil.which("python", path=stripped_path))
+            self.assertIsNone(shutil.which("jq", path=stripped_path))
+
+            base_env = {"PATH": stripped_path, "HOME": tmp}
+
+            def run_osr(distro: str, osr_file: pathlib.Path, arch: str | None = None, extra_env: dict | None = None):
+                cmd = ["bash", str(BUILD_SH_PATH), "check-os-release", distro, str(osr_file)]
+                if arch is not None:
+                    cmd.append(arch)
+                env = dict(base_env)
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+            os_ub_ok = tp / "os-ub-ok"
+            os_ub_ok.write_text('ID=ubuntu\nVERSION_CODENAME=noble\n', encoding="utf-8")
+            os_ub_bad = tp / "os-ub-bad"
+            os_ub_bad.write_text('ID=ubuntu\nVERSION_CODENAME=jammy\n', encoding="utf-8")
+            os_fed_ok = tp / "os-fed-ok"
+            os_fed_ok.write_text('ID=fedora\nVERSION_ID=45\n', encoding="utf-8")
+            os_fed_bad = tp / "os-fed-bad"
+            os_fed_bad.write_text('ID=fedora\nVERSION_ID=44\n', encoding="utf-8")
+            os_arch = tp / "os-arch"
+            os_arch.write_text('NAME="Arch Linux"\nID=arch\n', encoding="utf-8")
+            os_arch_quoted = tp / "os-arch-quoted"
+            os_arch_quoted.write_text('ID="arch"\n', encoding="utf-8")
+            os_archarm = tp / "os-archarm"
+            os_archarm.write_text('NAME="Arch Linux ARM"\nID=archarm\n', encoding="utf-8")
+
+            # Live repo distros.json + arch-distro.json
+            self.assertEqual(run_osr("ubuntu-24.04", os_ub_ok).returncode, 0)
+            self.assertNotEqual(run_osr("ubuntu-24.04", os_ub_bad).returncode, 0)
+            self.assertEqual(run_osr("fedora-45", os_fed_ok).returncode, 0)
+            self.assertNotEqual(run_osr("fedora-45", os_fed_bad).returncode, 0)
+
+            # Arch x86_64 -> ID=arch; aarch64 -> ID=archarm (both positional arg and TARGET_ARCH env)
+            self.assertEqual(run_osr("archlinux", os_arch, "x86_64").returncode, 0)
+            self.assertEqual(run_osr("archlinux", os_arch_quoted, extra_env={"TARGET_ARCH": "x86_64"}).returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_archarm, "x86_64").returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_ub_ok, "x86_64").returncode, 0)
+
+            self.assertEqual(run_osr("archlinux", os_archarm, "aarch64").returncode, 0)
+            self.assertEqual(run_osr("archlinux", os_archarm, extra_env={"TARGET_ARCH": "aarch64"}).returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_arch, "aarch64").returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_ub_ok, "aarch64").returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_arch, "mips64").returncode, 0)
+
+            # Multi-line formatted JSON fixture (pretty-printed, arbitrary key order, braces/colons in values)
+            multiline_json = tp / "distros-multiline.json"
+            multiline_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "note": "contains {braces} and : colons",
+                            "suite": "noble",
+                            "fmt": "deb",
+                            "distro": "ubuntu-24.04",
+                        },
+                        {
+                            "releasever": "45",
+                            "distro": "fedora-45",
+                            "fmt": "rpm",
+                        },
+                        {
+                            "repro": True,
+                            "archarm_bootstrap": True,
+                            "fmt": "pkg",
+                            "distro": "archlinux",
+                        },
+                    ],
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ml_env = {"DISTROS_JSON": str(multiline_json)}
+            self.assertEqual(run_osr("ubuntu-24.04", os_ub_ok, extra_env=ml_env).returncode, 0)
+            self.assertNotEqual(run_osr("ubuntu-24.04", os_ub_bad, extra_env=ml_env).returncode, 0)
+            self.assertEqual(run_osr("fedora-45", os_fed_ok, extra_env=ml_env).returncode, 0)
+            self.assertNotEqual(run_osr("fedora-45", os_fed_bad, extra_env=ml_env).returncode, 0)
+            self.assertEqual(run_osr("archlinux", os_arch, "x86_64", extra_env=ml_env).returncode, 0)
+            self.assertEqual(run_osr("archlinux", os_archarm, "aarch64", extra_env=ml_env).returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_archarm, "x86_64", extra_env=ml_env).returncode, 0)
+            self.assertNotEqual(run_osr("archlinux", os_arch, "aarch64", extra_env=ml_env).returncode, 0)
+
     # ---- Bash syntax, executable bits, LF-only, no UTF-8 BOM ----
     def test_shell_syntax_and_file_hygiene(self) -> None:
-        scripts = (BUILD_SH_PATH, REPO_BUILD_SH_PATH, REPO_VERIFY_SH_PATH, REPO_PUBLISH_R2_SH_PATH)
+        scripts = (
+            BUILD_SH_PATH,
+            INSTALL_TEST_SH_PATH,
+            ARCHARM_IMPORT_SH_PATH,
+            E2E_INSTALLED_SH_PATH,
+            FCITX5_E2E_INSTALLED_SH_PATH,
+            REPO_BUILD_SH_PATH,
+            REPO_VERIFY_SH_PATH,
+            REPO_PUBLISH_R2_SH_PATH,
+        )
         for sp in scripts:
             st = sp.stat()
             self.assertTrue(bool(st.st_mode & stat.S_IXUSR), f"{sp.name} must be executable")
@@ -1176,7 +1375,9 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             CI_YML_PATH,
             MAKEFILE_PATH,
             DISTROS_JSON_PATH,
+            ARCH_DISTRO_JSON_PATH,
             KEYRING_ASC_PATH,
+            ALARM_KEYRING_ASC_PATH,
             pathlib.Path(__file__).resolve(),
         ):
             raw = path.read_bytes()

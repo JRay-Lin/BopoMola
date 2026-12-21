@@ -115,7 +115,7 @@ bash packaging/linux/vendored-licenses.sh --package bopomola-fcitx5-client licen
 test -s licenses/fcitx5/vendored-crates.txt && grep -q '^libc ' licenses/fcitx5/vendored-crates.txt
 ! grep -q '^libadwaita ' licenses/fcitx5/vendored-crates.txt
 
-sed -e 's|@ENGINE@|%{engine}|' -e 's|<version>0.0.0</version>|<version>%{version}</version>|' \
+sed -e 's|@ENGINE@|%{engine}|' -e 's|@SETTINGS@|%{settings}|' -e 's|<version>0.0.0</version>|<version>%{version}</version>|' \
   linux/engine/data/bopomola.xml.in > bopomola.xml
 grep -qF '<version>%{version}</version>' bopomola.xml
 ! grep -q '@[A-Za-z_]*@' bopomola.xml

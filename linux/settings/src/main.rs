@@ -1544,7 +1544,7 @@ mod tests {
         }
         assert!(include_str!("../data/ibus-setup-bopomola.desktop").contains("\nNoDisplay=true\n"));
         let component = include_str!("../../engine/data/bopomola.xml.in");
-        assert!(component.contains(&format!("<setup>{SETUP_PATH}</setup>")));
+        assert!(component.contains("<setup>@SETTINGS@</setup>"));
         assert!(!SETUP_PATH.contains(' ') && SETUP_PATH.starts_with('/'));
     }
 }

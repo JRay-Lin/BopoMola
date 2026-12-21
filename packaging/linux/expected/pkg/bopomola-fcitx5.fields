@@ -1,0 +1,4 @@
+depend: bopomola-engine=@VER@
+depend: fcitx5
+depend: gcc-libs
+depend: glibc

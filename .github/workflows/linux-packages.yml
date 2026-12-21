@@ -72,7 +72,7 @@ jobs:
         with:
           persist-credentials: false
       - id: read
-        run: echo "cells=$(jq -c . packaging/linux/distros.json)" >> "$GITHUB_OUTPUT"
+        run: echo "cells=$(jq -c -s 'add' packaging/linux/distros.json packaging/linux/arch-distro.json)" >> "$GITHUB_OUTPUT"
 
   # The data tree is built once (x86_64, Debian 12): different images could build different .sjlx/.sjpi bytes. The same job builds the data
   # .deb; the data .rpm is built from the same tree below.
@@ -210,6 +210,60 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # The arch=('any') data .pkg.tar.zst from the same tree (x86_64, Arch Linux), reused by both Arch x86_64 and aarch64 install cells.
+  data-pkg:
+    needs: data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build environment
+        env:
+          BOPOMOLA_RELEASE_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          {
+            bash packaging/linux/build.sh host-env
+            echo "W=$RUNNER_TEMP/w"
+            echo "IMAGE=$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/arch-distro.json)"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: data-stage
+          path: ${{ runner.temp }}/stage-artifact
+
+      - name: Source tarball and the data stage
+        run: |
+          bash packaging/linux/build.sh host-source "$W"
+          tar -C "$W" -xf "$RUNNER_TEMP/stage-artifact/data-stage.tar"
+          bash packaging/linux/data-tree.sh check "$W/stage/data" .
+
+      - name: Phase 1 (network)
+        run: |
+          docker run --name phase1 -v "$W:/w" -e DISTRO=archlinux "$IMAGE" bash /w/src/packaging/linux/build.sh phase1 data-pkg
+          docker commit phase1 bopomola-build
+          docker rm phase1
+
+      - name: Phase 2 (no network) - data .pkg.tar.zst, check, white-list self-test and lint
+        run: |
+          mkdir -p "$W/out"
+          bash packaging/linux/build.sh expected pkg bopomola-data > "$W/expected-bopomola-data.txt"
+          docker run --rm --network=none -v "$W:/w" -e DISTRO=archlinux -e VERSION -e SOURCE_DATE_EPOCH bopomola-build bash -c \
+            'B=/w/src/packaging/linux/build.sh; bash $B data-pkg /w/out && P=$(ls /w/out/bopomola-data-*.pkg.tar.zst) && bash $B check pkg $P /w/expected-bopomola-data.txt && bash $B self-test pkg $P /w/expected-bopomola-data.txt && bash $B lint pkg $P'
+
+      - name: SHA256SUMS
+        run: cd "$W/out" && sha256sum -- *.pkg.tar.zst > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: data-pkg
+          path: ${{ env.W }}/out/
+          retention-days: 14
+          if-no-files-found: error
+
   engine:
     needs: matrix
     strategy:
@@ -222,9 +276,10 @@ jobs:
     timeout-minutes: 75
     env:
       DISTRO: ${{ matrix.cell.distro }}
-      IMAGE: ${{ matrix.cell.image }}
+      IMAGE: ${{ matrix.cell.image || (matrix.arch == 'x86_64' && matrix.cell.image_x86_64 || 'bopomola-archarm:local') }}
+      ARCHARM_BOOTSTRAP: ${{ matrix.cell.archarm_bootstrap && matrix.arch == 'aarch64' }}
       FMT: ${{ matrix.cell.fmt }}
-      # One .deb cell and one .rpm cell build twice, from another path and with umask 077, and compare all three packages byte-for-byte.
+      # One .deb cell, one .rpm cell, and Arch x86_64 build twice from another path and with umask 077 to prove reproducibility.
       REPRO: ${{ matrix.cell.repro && matrix.arch == 'x86_64' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -237,6 +292,11 @@ jobs:
         run: |
           bash packaging/linux/build.sh host-env >> "$GITHUB_ENV"
           echo "W=$RUNNER_TEMP/w" >> "$GITHUB_ENV"
+          echo "EXT=$(bash packaging/linux/build.sh ext-of "$FMT")" >> "$GITHUB_ENV"
+
+      - name: Import verified Arch Linux ARM rootfs (aarch64)
+        if: env.ARCHARM_BOOTSTRAP == 'true'
+        run: bash packaging/linux/archarm-import.sh "$IMAGE"
 
       - name: Source tarball
         run: bash packaging/linux/build.sh host-source "$W"
@@ -256,37 +316,51 @@ jobs:
           for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
             bash packaging/linux/build.sh expected "$FMT" "$name" > "$W/expected-$name.txt"
           done
-          docker run --rm --network=none -v "$W:/w" -e DISTRO -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c '
+          docker run --rm --network=none -v "$W:/w" -e DISTRO -e VERSION -e SOURCE_DATE_EPOCH -e FMT -e EXT bopomola-build bash -c '
             set -euo pipefail
             B=/w/src/packaging/linux/build.sh
             bash "$B" engine "$FMT" /build /w/out
             for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
-              P="$(ls /w/out/"$name"[_-]*."$FMT")"
+              P="$(ls /w/out/"$name"[_-]*."$EXT")"
               bash "$B" check "$FMT" "$P" "/w/expected-$name.txt"
               bash "$B" self-test "$FMT" "$P" "/w/expected-$name.txt"
               bash "$B" lint "$FMT" "$P"
             done
           '
 
-      - name: Second build from another path and umask; byte comparison (all three packages)
+      - name: Second build from another path and umask; reproducibility verification (all three packages)
         if: env.REPRO == 'true'
         run: |
           mkdir -p "$W/out-second"
-          docker run --rm --network=none -v "$W:/w" -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c \
-            'umask 077 && bash /w/src/packaging/linux/build.sh engine $FMT /var/tmp/second-build-root /w/out-second'
-          for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
-            a="$(ls "$W"/out/"$name"[_-]*."$FMT")"
-            b="$(ls "$W"/out-second/"$name"[_-]*."$FMT")"
-            sha256sum "$a" "$b"
-            cmp "$a" "$b"
-          done
+          docker run --rm --network=none -v "$W:/w" -e DISTRO -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c \
+            'umask 077 && bash /w/src/packaging/linux/build.sh engine "$FMT" /var/tmp/second-build-root /w/out-second'
+          if [ "$FMT" = pkg ]; then
+            docker run --rm --network=none -v "$W:/w" bopomola-build \
+              bash /w/src/packaging/linux/build.sh repro-check-pkg /w/out /w/out-second
+            mkdir -p "$W/out-same"
+            docker run --rm --network=none -v "$W:/w" -e DISTRO -e VERSION -e SOURCE_DATE_EPOCH -e FMT bopomola-build bash -c \
+              'umask 077 && bash /w/src/packaging/linux/build.sh engine "$FMT" /build /w/out-same'
+            for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+              a="$(ls "$W"/out/"$name"[_-]*."$EXT")"
+              c="$(ls "$W"/out-same/"$name"[_-]*."$EXT")"
+              sha256sum "$a" "$c"
+              cmp "$a" "$c"
+            done
+          else
+            for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+              a="$(ls "$W"/out/"$name"[_-]*."$EXT")"
+              b="$(ls "$W"/out-second/"$name"[_-]*."$EXT")"
+              sha256sum "$a" "$b"
+              cmp "$a" "$b"
+            done
+          fi
 
       - name: SHA256SUMS
-        run: cd "$W/out" && sha256sum -- *."$FMT" > SHA256SUMS && cat SHA256SUMS
+        run: cd "$W/out" && sha256sum -- *."$EXT" > SHA256SUMS && cat SHA256SUMS
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: engine-${{ matrix.cell.distro }}-${{ matrix.arch }}
+          name: ${{ matrix.cell.fmt == 'pkg' && format('pkg-engine-{0}-{1}', matrix.cell.distro, matrix.arch) || format('engine-{0}-{1}', matrix.cell.distro, matrix.arch) }}
           path: ${{ env.W }}/out/
           retention-days: 14
           if-no-files-found: error
@@ -294,7 +368,7 @@ jobs:
   # §2.4 / LINUX-C9a2 §3.4: a clean container of the same distribution, no checkout inside (no data/): /t holds the four packages,
   # the test scripts and the expected lists only.
   install:
-    needs: [matrix, data, data-rpm, engine]
+    needs: [matrix, data, data-rpm, data-pkg, engine]
     strategy:
       fail-fast: false
       matrix:
@@ -308,7 +382,8 @@ jobs:
     # packaging/linux/fedora-mirrors.sh now pins the mirrors and makes dnf drop a stalled one; 45 minutes leaves room for retries.
     timeout-minutes: 45
     env:
-      IMAGE: ${{ matrix.cell.image }}
+      IMAGE: ${{ matrix.cell.image || (matrix.arch == 'x86_64' && matrix.cell.image_x86_64 || 'bopomola-archarm:local') }}
+      ARCHARM_BOOTSTRAP: ${{ matrix.cell.archarm_bootstrap && matrix.arch == 'aarch64' }}
       FMT: ${{ matrix.cell.fmt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -321,10 +396,15 @@ jobs:
         run: |
           bash packaging/linux/build.sh host-env >> "$GITHUB_ENV"
           echo "T=$RUNNER_TEMP/t" >> "$GITHUB_ENV"
+          echo "EXT=$(bash packaging/linux/build.sh ext-of "$FMT")" >> "$GITHUB_ENV"
+
+      - name: Import verified Arch Linux ARM rootfs (aarch64)
+        if: env.ARCHARM_BOOTSTRAP == 'true'
+        run: bash packaging/linux/archarm-import.sh "$IMAGE"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: engine-${{ matrix.cell.distro }}-${{ matrix.arch }}
+          name: ${{ matrix.cell.fmt == 'pkg' && format('pkg-engine-{0}-{1}', matrix.cell.distro, matrix.arch) || format('engine-{0}-{1}', matrix.cell.distro, matrix.arch) }}
           path: ${{ runner.temp }}/engine
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -334,7 +414,7 @@ jobs:
       - name: Test folder
         run: |
           mkdir -p "$T"
-          cp "$RUNNER_TEMP"/engine/*."$FMT" "$RUNNER_TEMP"/data/*."$FMT" "$T/"
+          cp "$RUNNER_TEMP"/engine/*."$EXT" "$RUNNER_TEMP"/data/*."$EXT" "$T/"
           cp packaging/linux/install-test.sh packaging/linux/fedora-mirrors.sh linux/engine/e2e/e2e-installed.sh linux/engine/e2e/ibus_e2e.py linux/fcitx5/e2e/fcitx5-e2e-installed.sh "$T/"
           for name in bopomola-engine bopomola-settings bopomola-fcitx5 bopomola-data; do
             bash packaging/linux/build.sh expected "$FMT" "$name" > "$T/expected-$name.txt"
