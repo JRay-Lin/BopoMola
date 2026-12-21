@@ -50,13 +50,16 @@ GNUPGHOME="$gnupg_home" gpg --batch --no-tty --dearmor --output "$keyring_gpg" "
 tarball="$tmp/ArchLinuxARM-aarch64-latest.tar.gz"
 sig="$tmp/ArchLinuxARM-aarch64-latest.tar.gz.sig"
 
-# Prefer official HTTPS Arch Linux ARM mirrors; fall back to os.archlinuxarm.org (which may redirect to a mirror).
-# Both tarball and .sig are always fetched from the same mirror; cryptographic verification below is fail-closed.
+# Official HTTPS-only Arch Linux ARM mirrors (no plaintext HTTP fallback/downgrade).
+# Both tarball and .sig are always fetched as a pair from the same mirror over TLS 1.2+,
+# and cryptographic verification below is fail-closed.
 HTTPS_MIRRORS=(
   "https://fl.us.mirror.archlinuxarm.org/os"
   "https://nj.us.mirror.archlinuxarm.org/os"
   "https://ca.us.mirror.archlinuxarm.org/os"
   "https://eu.mirror.archlinuxarm.org/os"
+  "https://de3.mirror.archlinuxarm.org/os"
+  "https://sg.mirror.archlinuxarm.org/os"
 )
 
 fetched=0
@@ -74,20 +77,7 @@ for base in "${HTTPS_MIRRORS[@]}"; do
   fi
   echo "warning: mirror $base failed, trying next..." >&2
 done
-
-if [ "$fetched" -eq 0 ]; then
-  rm -f "$tarball" "$sig"
-  echo "Fetching ArchLinuxARM-aarch64-latest from fallback https://os.archlinuxarm.org/os ..."
-  if curl --proto '=https,http' --proto-redir '=https,http' -fsSL \
-       --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 5 \
-       -o "$sig" "https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz.sig" \
-     && curl --proto '=https,http' --proto-redir '=https,http' -fsSL \
-       --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 5 \
-       -o "$tarball" "https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"; then
-    fetched=1
-  fi
-fi
-[ "$fetched" -eq 1 ] || fail "failed to download ArchLinuxARM-aarch64-latest.tar.gz and .sig from all mirrors"
+[ "$fetched" -eq 1 ] || fail "failed to download ArchLinuxARM-aarch64-latest.tar.gz and .sig from all HTTPS mirrors"
 [ -s "$tarball" ] && [ -s "$sig" ] || fail "downloaded ArchLinuxARM tarball or signature is empty"
 
 # Fail-closed OpenPGP verification via gpgv --status-fd 1.

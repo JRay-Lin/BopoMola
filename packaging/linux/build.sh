@@ -311,6 +311,11 @@ EOF
       ;;
     aarch64)
       keyring=archlinuxarm
+      # Official Arch Docker images set DisableSandbox because Docker's default seccomp profile blocks
+      # pacman 7's Landlock ruleset; ALARM's rootfs tarball omits it. SigLevel stays strictly enforced below.
+      if ! grep -Eq '^[[:space:]]*DisableSandbox([[:space:]]|$)' /etc/pacman.conf; then
+        sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+      fi
       cat > /etc/pacman.d/mirrorlist <<'EOF'
 Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo
 Server = https://nj.us.mirror.archlinuxarm.org/$arch/$repo
@@ -563,7 +568,7 @@ build() {
 package_bopomola-engine() {
   umask 022
   pkgdesc='BopoMola Zhuyin input method engine for IBus'
-  license=('Apache-2.0 AND MIT AND Unicode-3.0 AND (MIT OR Apache-2.0) AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)')
+  license=('Apache-2.0 AND MIT AND Unicode-3.0')
   depends=("bopomola-data-abi-${_data_abi}" 'glibc' 'gcc-libs')
   optdepends=(
     'ibus: IBus input method integration'
@@ -580,7 +585,7 @@ package_bopomola-engine() {
 package_bopomola-settings() {
   umask 022
   pkgdesc='Settings application for the BopoMola Zhuyin input method'
-  license=('Apache-2.0 AND MIT AND Unicode-3.0 AND (MIT OR Apache-2.0) AND (Unlicense OR MIT) AND Apache-2.0 WITH LLVM-exception')
+  license=('Apache-2.0 AND MIT AND Unicode-3.0')
   depends=("bopomola-engine=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'glib2' 'gtk4' 'libadwaita')
   cd "$srcdir/bopomola"
   install -Dm0755 settings-ws/target/release/bopomola-settings "$pkgdir/usr/lib/bopomola/bopomola-settings"

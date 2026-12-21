@@ -82,6 +82,9 @@ EOF
         ;;
       aarch64)
         keyring=archlinuxarm
+        if ! grep -Eq '^[[:space:]]*DisableSandbox([[:space:]]|$)' /etc/pacman.conf; then
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+        fi
         cat > /etc/pacman.d/mirrorlist <<'EOF'
 Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo
 Server = https://nj.us.mirror.archlinuxarm.org/$arch/$repo
