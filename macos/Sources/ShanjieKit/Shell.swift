@@ -3480,9 +3480,9 @@ public final class Session {
             && key.kind == KeyMap.char
             && key.modifiers == 0
             && key.ch == 0x60
-        if !shell.composing && shell.candidateSelected < 0 && !opensSymbolMenu {
+        if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
-            if key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
+            if !opensSymbolMenu && key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)

@@ -25,6 +25,7 @@ final class SymbolMenuShellTests: XCTestCase {
         secure: @escaping @MainActor () -> Bool = { false },
         layout: LayoutStore = MemoryLayoutStore(),
         abbreviation: AbbreviationStore = MemoryAbbreviationStore(),
+        spacing: SpacingStore = MemorySpacingStore(),
         shift: ShiftToggleStore = MemoryShiftToggleStore(true),
         hint: FakeShiftHint = FakeShiftHint(),
         idleClock: @escaping @MainActor () -> TimeInterval = { 0 }
@@ -38,7 +39,7 @@ final class SymbolMenuShellTests: XCTestCase {
             candidateOrientationStore: MemoryCandidateOrientationStore(),
             rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
             profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(),
-            spacingStore: MemorySpacingStore(), shiftToggleStore: shift, shiftHint: hint,
+            spacingStore: spacing, shiftToggleStore: shift, shiftHint: hint,
             halfPunctStore: store
         )
         shell.mouseAgo = { 1000 }
@@ -316,5 +317,40 @@ final class SymbolMenuShellTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(shell.candidateSelected, 0, "Flypy 'n' shows candidate row with selected >= 0")
         XCTAssertEqual(hint.shown.count, hintsBefore + 1, "Normal composing key with candidates must still show 「中」 mode hint")
         XCTAssertEqual(hint.shown.last?.text, "中")
+    }
+
+    func testOpeningS0ClearsStaleSpacingPrevWithoutReadingLeftContext() {
+        let store = MemoryHalfPunctStore(symbolMenu: true)
+        let panel = FakePanel()
+        let shell = makeShell(
+            store, panel: panel,
+            spacing: MemorySpacingStore(true)
+        )
+        let c = Controller(shell)
+        c.session.activate()
+
+        // Type 'a' in English mode -> caches spacingPrev = "a".
+        tapShift(c)
+        XCTAssertTrue(shell.engineAscii)
+        c.client.before = ""
+        _ = c.session.handle(Keys.event(Keys.code(for: "a"), characters: "a"))
+
+        // Switch back to Chinese, move caret behind a Han character, then open S0 symbol menu.
+        tapShift(c)
+        XCTAssertFalse(shell.engineAscii)
+        c.client.before = "測試"
+        let readsBeforeS0 = c.client.requested.count
+        XCTAssertTrue(c.session.handle(Keys.event(Keys.code(for: "`"), characters: "`")))
+        XCTAssertTrue(panel.visible)
+        XCTAssertEqual(c.client.requested.count, readsBeforeS0, "opening S0 must still perform zero attributedSubstring reads")
+
+        // Switch back to English and type 'b': stale spacingPrev="a" was cleared on S0 open,
+        // so English spacing re-reads the Han left context and inserts " b".
+        tapShift(c)
+        XCTAssertTrue(shell.engineAscii)
+        XCTAssertFalse(panel.visible)
+        let textBeforeB = c.client.text
+        XCTAssertTrue(c.session.handle(Keys.event(Keys.code(for: "b"), characters: "b")))
+        XCTAssertEqual(c.client.text, textBeforeB + " b")
     }
 }
