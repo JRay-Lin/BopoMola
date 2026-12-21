@@ -17,6 +17,9 @@ pub mod block_cache_probe {
     pub fn stats() -> (u64, u64) {
         crate::block_cache::stats()
     }
+    pub fn direct_reads() -> u64 {
+        crate::block_cache::direct_reads()
+    }
 }
 pub mod colloquial;
 pub mod digits;

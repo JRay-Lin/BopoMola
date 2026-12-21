@@ -5,7 +5,7 @@ use crate::colloquial::{self, Colloquial, ColloquialTable};
 use crate::learn::{context_key, is_single, digit_of, last_chars, english_of, english_or_space, is_han, is_space_unit, fine_key, mid_key, local_day, newword_score, next_key, record_key, Learner, Level, Record, EN_PREFIX, NEXT_PREFIX, SENTINEL, NEWWORD, NEWWORD_BREAK, NEWWORD_DIGITS, NEWWORD_MAX, NEWWORD_MIN, NEWWORD_SHADOW, PUNCT_PREFIX};
 use crate::learn_store::{LearnStore, Opened, StoreError, JOURNAL_MAX};
 use crate::predict::{
-    abbr_cuts, predict_capped, predict_digits_capped, predict_english_capped, predict_next_word, reading_matches_in,
+    abbr_cuts, predict_capped_with_scratch, predict_digits_capped_with_scratch, predict_english_capped_with_scratch, predict_next_word, reading_matches_in, ScanScratch,
     unit_of_syllable, DigitWords, Mode, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM, FUZZY_SOUND};
@@ -800,6 +800,7 @@ impl PredJob {
         let lm = &self.st.lm;
         let hit3 = |(word, _, reading): (String, f64, Vec<String>)| PHit { word, score: 0.0, is_succ: false, reading };
         let mut hits = Vec::with_capacity(self.plan.qs.len());
+        let mut scratch = ScanScratch::default();
         #[cfg(feature = "pred-probe")]
         let mut nanos = Vec::with_capacity(self.plan.qs.len());
         for q in &self.plan.qs {
@@ -807,14 +808,14 @@ impl PredJob {
             let started = std::time::Instant::now();
             let h: Vec<PHit> = match &q.call {
                 PCall::Digits(dv) => match (self.dtable.as_deref(), self.dcache.as_deref()) {
-                    (Some(t), Some(c)) => predict_digits_capped(idx, lm, t, &c.words, self.cfg, dv, &q.units, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    (Some(t), Some(c)) => predict_digits_capped_with_scratch(idx, lm, t, &c.words, self.cfg, dv, &q.units, q.limit, q.max_chars, &mut scratch).into_iter().map(hit3).collect(),
                     _ => Vec::new(),
                 },
                 PCall::English(word, v) => match (self.etable.as_deref().and_then(|t| t.get(word)), self.ecache.as_deref()) {
-                    (Some(f), Some(c)) => predict_english_capped(idx, lm, f, &c.words, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    (Some(f), Some(c)) => predict_english_capped_with_scratch(idx, lm, f, &c.words, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars, &mut scratch).into_iter().map(hit3).collect(),
                     _ => Vec::new(),
                 },
-                PCall::General(v) => predict_capped(idx, lm, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars)
+                PCall::General(v) => predict_capped_with_scratch(idx, lm, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars, &mut scratch)
                     .into_iter()
                     .map(|(word, score, is_succ, reading)| PHit { word, score, is_succ, reading })
                     .collect(),

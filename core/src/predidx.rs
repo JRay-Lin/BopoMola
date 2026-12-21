@@ -225,6 +225,16 @@ impl Image {
             Image::Cached { .. } => None,
         }
     }
+
+    /// Direct byte slice when the image lives in memory (`Owned`) or is whole-file mapped (`SpeedFirst`).
+    /// Returns `None` in `MemoryFirst`, where reads go through `BlockCache`.
+    #[inline]
+    pub(crate) fn mapped_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Image::Owned(b) => Some(b),
+            Image::Cached { file, .. } => file.mapped_slice(),
+        }
+    }
 }
 
 /// What a file is bound to (docs/spec/prediction-index-binary.md §2), taken from what this run loaded. The capped core is not among it: it

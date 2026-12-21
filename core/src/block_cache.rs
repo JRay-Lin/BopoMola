@@ -327,6 +327,14 @@ pub(crate) fn stats() -> (u64, u64) {
     )
 }
 
+#[cfg(any(test, feature = "block-cache-probe"))]
+static DIRECT_READS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "block-cache-probe"))]
+pub(crate) fn direct_reads() -> u64 {
+    DIRECT_READS.load(AtomicOrdering::Relaxed)
+}
+
 /// Positioned read loop handling `EINTR` and short reads; fails closed on unexpected EOF (`n == 0`),
 /// out-of-bounds kernel return (`n > remaining`), or any non-`Interrupted` error.
 fn read_exact_loop<F>(offset: u64, dst: &mut [u8], mut read_fn: F) -> Result<(), BlockError>
@@ -457,7 +465,11 @@ impl BlockFile {
             return Ok(());
         }
         match &self.src {
-            Src::File(f) => read_exact_pos(f, off as u64, dst),
+            Src::File(f) => {
+                #[cfg(any(test, feature = "block-cache-probe"))]
+                DIRECT_READS.fetch_add(1, AtomicOrdering::Relaxed);
+                read_exact_pos(f, off as u64, dst)
+            }
             Src::Map(m) => {
                 dst.copy_from_slice(&m[off..end]);
                 Ok(())
