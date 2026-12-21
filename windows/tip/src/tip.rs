@@ -3478,7 +3478,22 @@ impl TextService_Impl {
                     && self.sel_open.get()
                     && (!self.keyboard_open() || ctx.is_some_and(|c| self.is_ascii_mode(c)))
                 {
-                    self.release_s0_sel_if_open(ctx);
+                    // Runs inside the ASYNC_WRITE pending-reap edit session: release host & clear local state now,
+                    // and defer UI teardown via `cand::hide_later()` so `EndUIElement` stays strictly outside edit sessions.
+                    let sel_ctx = self.take_sel_ctx();
+                    let release_id = sel_ctx.as_ref().map(ctx_id).or_else(|| ctx.map(ctx_id));
+                    drop(sel_ctx);
+                    if let Some(id) = release_id {
+                        client::release(id);
+                    }
+                    self.page_keys_open.set(false);
+                    self.set_sel_state(false, None);
+                    self.invalidate_presentation();
+                    self.kill_inertia_timer();
+                    if let Ok(mut pr) = self.presentation.try_borrow_mut() {
+                        pr.clear_inertia();
+                    }
+                    cand::hide_later();
                 } else {
                     self.schedule_poll_action(expected_ui_gen, applied.action);
                 }
@@ -5292,6 +5307,21 @@ impl TextService_Impl {
             // SAFETY: `ec` is the active edit session cookie for `ctx2`.
             let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
             svc.last_field_sensitive.set(!privacy.allow_learning);
+            // Parity with `handle_cand_action`: if an S0 symbol menu is open and the context now reports
+            // PASSWORD_OR_PIN / ES_PASSWORD (`suppress_cand`), release host and close the menu before sending any key.
+            if !composing && svc.sel_open.get() && privacy.suppress_cand {
+                svc.last_char_kind.set(LastCharKind::Unknown);
+                client::release(me);
+                o2.set(Outcome {
+                    ran: true,
+                    eaten: false,
+                    page_keys_open: false,
+                    sel_open: false,
+                    action: RowAction::Hide,
+                    ..Default::default()
+                });
+                return Ok(());
+            }
             let allow_learning = svc.active.get() && privacy.allow_learning;
             // WIN-W5 §1.1, §1.2: read left context ONLY at composition start on a character key (no mod or Shift),
             // when active (not TF_TMAE_SECUREMODE), token-allowed, and not a privacy-blocked / unknown app.
@@ -5609,8 +5639,15 @@ impl TextService_Impl {
                                 } else if o.ran {
                                     self.page_keys_open.set(o.page_keys_open);
                                     self.set_sel_state(o.sel_open, Some(&ctx));
-                                    self.apply_row_action(o.action);
                                     let comp_open = self.comp.borrow().is_some();
+                                    if !comp_open
+                                        && self.sel_open.get()
+                                        && (!self.keyboard_open() || self.is_ascii_mode(&ctx))
+                                    {
+                                        self.release_s0_sel_if_open(Some(&ctx));
+                                    } else {
+                                        self.apply_row_action(o.action);
+                                    }
                                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
                                     self.poll_sync();
                                     self.sync_layout_sink_for_comp();

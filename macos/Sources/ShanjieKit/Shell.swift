@@ -2912,7 +2912,7 @@ public final class Session {
             shell.lastTypingAt = now
             showModeHint = due && !shell.composing && shell.candidateSelected < 0 && shell.shiftToggleOn
         }
-        defer { if showModeHint && shell.candidateSelected < 0 { showCaretHint(shell.engineAscii ? "英" : "中") } }
+        defer { if showModeHint && (shell.composing || shell.candidateSelected < 0) { showCaretHint(shell.engineAscii ? "英" : "中") } }
         // docs/spec/keys-and-composition.md §9.2: English state with nothing composed: keys go to the app, not through the core, except the first letter
         // or digit after a Han character when cjk-spacing is on (`asciiSpacing`, docs/spec/english-mixed.md §9).
         // Rule 1o there (docs/spec/keys-and-composition.md §9.2): Option with a key of the main block types the character the key gives without Option, as Apple
