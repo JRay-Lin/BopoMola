@@ -125,6 +125,9 @@ EOF
   *) fail "unsupported fmt '$fmt'" ;;
 esac
 id tester >/dev/null 2>&1 || useradd -m tester
+# Prime PAM session state (e.g. pam_lastlog2 creating /var/lib/lastlog/lastlog2.db on Arch) before snap-before
+# so the post-purge snapshot keeps EXCLUDE strictly limited to package databases.
+runuser -u tester -- true
 
 # Report only (§2.3 item 3, docs/spec/linux.md §9): whether the distribution's ibus/fcitx5 packages have triggers.
 # Our packages ship no maintainer scripts or triggers either way; the installed E2Es below are what must pass.
