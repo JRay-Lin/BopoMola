@@ -42,6 +42,15 @@
   }
 }
 
+/* 自託管子集化繁體中文標題襯線字型（Noto Serif CJK TC Bold v2.003 子集，OFL 1.1） */
+@font-face {
+  font-family: "Shanjie Site Serif";
+  src: url("/assets/fonts/shanjie-site-serif-bold.woff?v=1") format("woff");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 @layer tokens {
   :root {
     color-scheme: light dark;
@@ -78,9 +87,9 @@
 
     --shadow-popover: 0 10px 28px -8px rgba(28, 35, 38, 0.16), 0 1px 4px rgba(28, 35, 38, 0.08);
 
-    /* 零外連三平台繁體中文與數字字型堆疊（Windows 避免回退至新細明體 PMingLiU） */
+    /* 零外連三平台繁體中文與數字字型堆疊（標題優先使用自託管子集 Noto Serif CJK TC Bold） */
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", "Microsoft JhengHei UI", "Noto Sans CJK TC", "Noto Sans TC", sans-serif;
-    --font-serif: "Songti TC", "Source Han Serif TC", "Noto Serif CJK TC", "Noto Serif TC", "Segoe UI", "Microsoft JhengHei", "Microsoft JhengHei UI", sans-serif;
+    --font-serif: "Shanjie Site Serif", "Songti TC", "Source Han Serif TC", "Noto Serif CJK TC", "Noto Serif TC", "Segoe UI", "Microsoft JhengHei", "Microsoft JhengHei UI", sans-serif;
     --font-mono: ui-monospace, "SFMono-Regular", Menlo, "Cascadia Mono", Consolas, "Liberation Mono", "Noto Sans Mono CJK TC", "Microsoft JhengHei", monospace;
     --font-number: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", "Microsoft JhengHei UI", sans-serif;
 
