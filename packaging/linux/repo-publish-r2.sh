@@ -3,16 +3,21 @@
 # Never enables `set -x`, never passes secrets in argv, and never logs R2 credentials.
 #
 # Upload ordering & interrupted paired-PUT recovery contract:
-# - Phase 1 (immutable packages) and Phase 2 (immutable by-hash/{SHA256,SHA512} & repodata/<sha256>-* blobs)
-#   use `If-None-Match: *` and `x-amz-checksum-sha256`; HTTP 412 is verified via `HEAD` (`x-amz-checksum-mode: ENABLED`)
-#   and skips identical objects while aborting on any digest mismatch.
+# - Phase 1 (immutable packages: APT .deb, DNF .rpm, Arch .pkg.tar.zst{,.sig}) and Phase 2 (immutable
+#   by-hash/{SHA256,SHA512} & repodata/<sha256>-* blobs) use `If-None-Match: *` and `x-amz-checksum-sha256`;
+#   HTTP 412 is verified via `HEAD` (`x-amz-checksum-mode: ENABLED`) and skips identical objects while aborting
+#   on any digest mismatch.
 # - Phase 3 updates mutable `Packages{,.gz,.xz}`; Phase 4 updates mutable root pointers (`gpg.asc`,
-#   `Release` / `Release.gpg` / `InRelease`, `repomd.xml.asc` / `repomd.xml`), and writes `release-version.txt` LAST.
+#   `Release` / `Release.gpg` / `InRelease`, `repomd.xml.asc` / `repomd.xml`, and Arch
+#   `bopomola.files.tar.zst.sig` -> `bopomola.files.tar.zst` -> `bopomola.files.sig` -> `bopomola.files` ->
+#   `bopomola.db.tar.zst.sig` -> `bopomola.db.tar.zst` -> `bopomola.db.sig` -> `bopomola.db`), and writes
+#   `release-version.txt` LAST.
 # - APT clients use single-object clearsigned `InRelease` + `Acquire-By-Hash: yes` as their atomic swap point.
-# - DNF (`repomd.xml.asc` + `repomd.xml`) and legacy APT (`Release` + `Release.gpg`) are two-object pairs on
-#   plain S3/R2 object storage (no multi-key transaction). If a network/5xx failure interrupts between the two
-#   paired PUTs, this script exits non-zero BEFORE Phase 4 updates `release-version.txt`.
-# - Recovery is an idempotent re-run of `publish-linux-repo` with the exact same `linux-repo-signed` artifact:
+# - DNF (`repomd.xml.asc` + `repomd.xml`), Arch pacman (`bopomola.{files,db}{,.tar.zst}.sig` + data), and
+#   legacy APT (`Release` + `Release.gpg`) are two-object pairs on plain S3/R2 object storage (no multi-key
+#   transaction). If a network/5xx failure interrupts between the two paired PUTs, this script exits non-zero
+#   BEFORE Phase 4 updates `release-version.txt`.
+# - Recovery is an idempotent re-run of `publish` with the exact same `linux-repo-signed` artifact:
 #   Phase 1/2 skip identical immutable objects via `If-None-Match: *` + `412` SHA-256 verification, Phase 3/4
 #   finish both objects of every mutable pair, and `release-version.txt` advances only after every pair succeeds.
 set -euo pipefail
@@ -47,7 +52,9 @@ IMMUTABLE_CC = "public, max-age=31536000, immutable"
 MUTABLE_CC = "no-cache, no-store, must-revalidate"
 
 PHASE1_RE = re.compile(
-    r"^(?:apt/pool/[A-Za-z0-9._/-]+|rpm/fedora/[0-9]+/(?:x86_64|aarch64)/packages/[A-Za-z0-9._/-]+)$"
+    r"^(?:apt/pool/[A-Za-z0-9._/-]+"
+    r"|rpm/fedora/[0-9]+/(?:x86_64|aarch64)/packages/[A-Za-z0-9._/-]+"
+    r"|arch/(?:x86_64|aarch64)/[A-Za-z0-9._-]+\.pkg\.tar\.zst(?:\.sig)?)$"
 )
 PHASE2_RE = re.compile(
     r"^(?:apt/dists/[a-z0-9-]+/main/binary-(?:amd64|arm64)/by-hash/(?:SHA256/[0-9a-f]{64}|SHA512/[0-9a-f]{128})"
@@ -58,6 +65,17 @@ PHASE3_RE = re.compile(
 )
 APT_ROOT_RE = re.compile(r"^apt/dists/([a-z0-9-]+)/(Release|Release\.gpg|InRelease)$")
 RPM_ROOT_RE = re.compile(r"^rpm/fedora/([0-9]+)/(x86_64|aarch64)/repodata/(repomd\.xml(?:\.asc)?)$")
+ARCH_ROOT_RE = re.compile(r"^arch/(x86_64|aarch64)/(bopomola\.(?:db|files)(?:\.tar\.zst)?(?:\.sig)?)$")
+ARCH_ROOT_ORDER = (
+    "bopomola.files.tar.zst.sig",
+    "bopomola.files.tar.zst",
+    "bopomola.files.sig",
+    "bopomola.files",
+    "bopomola.db.tar.zst.sig",
+    "bopomola.db.tar.zst",
+    "bopomola.db.sig",
+    "bopomola.db",
+)
 
 
 class PublishError(RuntimeError):
@@ -97,6 +115,10 @@ def sha256_file_hex_and_b64(path: pathlib.Path) -> tuple[str, str, int]:
 def content_type_for(key: str) -> str:
     if key.endswith(".asc") or key.endswith(".gpg") or key.endswith(".txt") or key.endswith("/Release") or key.endswith("/InRelease") or key.endswith("/Packages"):
         return "text/plain; charset=utf-8"
+    if key.endswith(".sig"):
+        return "application/pgp-signature"
+    if key.endswith(".zst"):
+        return "application/zstd"
     if key.endswith(".xml"):
         return "application/xml"
     if key.endswith(".gz"):
@@ -144,6 +166,7 @@ def classify_phases(files: list[str]) -> tuple[list[str], list[str], list[str], 
     p3: list[str] = []
     apt_roots: dict[str, dict[str, str]] = {}
     rpm_roots: dict[tuple[str, str], dict[str, str]] = {}
+    arch_roots: dict[str, dict[str, str]] = {}
     has_gpg = False
     has_ver = False
 
@@ -167,10 +190,16 @@ def classify_phases(files: list[str]) -> tuple[list[str], list[str], list[str], 
             if rm:
                 rpm_roots.setdefault((rm.group(1), rm.group(2)), {})[rm.group(3)] = k
                 continue
+            pm = ARCH_ROOT_RE.fullmatch(k)
+            if pm:
+                arch_roots.setdefault(pm.group(1), {})[pm.group(2)] = k
+                continue
             raise PublishError(f"unclassified file in repo staging directory (refusing to publish): {k!r}")
 
     if not has_gpg or not has_ver:
         raise PublishError("repo staging directory missing gpg.asc or release-version.txt")
+    if set(arch_roots.keys()) != {"x86_64", "aarch64"}:
+        raise PublishError(f"repo staging directory must contain Arch roots for both x86_64 and aarch64 (got {sorted(arch_roots.keys())})")
 
     p4: list[str] = ["gpg.asc"]
     for suite in sorted(apt_roots.keys()):
@@ -184,6 +213,12 @@ def classify_phases(files: list[str]) -> tuple[list[str], list[str], list[str], 
         for fname in ("repomd.xml.asc", "repomd.xml"):
             if fname not in d:
                 raise PublishError(f"Fedora repo {key_pair} missing required root file {fname}")
+            p4.append(d[fname])
+    for arch in sorted(arch_roots.keys()):
+        d = arch_roots[arch]
+        for fname in ARCH_ROOT_ORDER:
+            if fname not in d:
+                raise PublishError(f"Arch repo {arch} missing required root file {fname}")
             p4.append(d[fname])
     p4.append("release-version.txt")
 
@@ -537,6 +572,27 @@ def make_synthetic_repo(root: pathlib.Path, version: str, data_ver: str, data_pa
     w("rpm/fedora/45/x86_64/repodata/repomd.xml", f"<repomd>{version}</repomd>".encode())
     w("rpm/fedora/45/x86_64/repodata/repomd.xml.asc", f"sig-repomd-{version}".encode())
 
+    data_pkg_bytes = b"pkg-" + data_payload
+    data_pkg_sig = b"\x89\x01sig-pkg-" + data_payload
+    data_pkg_hash16 = hashlib.sha256(data_pkg_bytes + data_pkg_sig).hexdigest()[:16]
+    for arch in ("x86_64", "aarch64"):
+        w(f"arch/{arch}/bopomola-data-{data_ver}-1-{data_pkg_hash16}-any.pkg.tar.zst", data_pkg_bytes)
+        w(f"arch/{arch}/bopomola-data-{data_ver}-1-{data_pkg_hash16}-any.pkg.tar.zst.sig", data_pkg_sig)
+        w(f"arch/{arch}/bopomola-engine-{version}-1-{arch}.pkg.tar.zst", f"pkg-eng-{arch}-{version}".encode())
+        w(f"arch/{arch}/bopomola-engine-{version}-1-{arch}.pkg.tar.zst.sig", b"\x89\x01" + f"sig-eng-{arch}-{version}".encode())
+        files_db = f"files-db-{arch}-{version}".encode()
+        files_sig = b"\x89\x01" + f"sig-files-{arch}-{version}".encode()
+        main_db = f"main-db-{arch}-{version}".encode()
+        main_sig = b"\x89\x01" + f"sig-db-{arch}-{version}".encode()
+        w(f"arch/{arch}/bopomola.files.tar.zst", files_db)
+        w(f"arch/{arch}/bopomola.files.tar.zst.sig", files_sig)
+        w(f"arch/{arch}/bopomola.files", files_db)
+        w(f"arch/{arch}/bopomola.files.sig", files_sig)
+        w(f"arch/{arch}/bopomola.db.tar.zst", main_db)
+        w(f"arch/{arch}/bopomola.db.tar.zst.sig", main_sig)
+        w(f"arch/{arch}/bopomola.db", main_db)
+        w(f"arch/{arch}/bopomola.db.sig", main_sig)
+
     w("gpg.asc", gpg_bytes)
     w("release-version.txt", f"{version}\n".encode())
     w("repo-sums.sha256", b"ignored-ci-manifest\n")
@@ -618,12 +674,13 @@ def run_self_test() -> None:
                 return
             inm = self.headers.get("If-None-Match", "")
             cc = self.headers.get("Cache-Control", "")
+            ct = self.headers.get("Content-Type", "")
             if key in fault_500_keys:
                 self.send_response(500)
                 self.end_headers()
                 self.wfile.write(b"injected transient 500")
                 return
-            put_log.append({"key": key, "inm": inm, "cc": cc, "sha256_b64": b64_sha})
+            put_log.append({"key": key, "inm": inm, "cc": cc, "ct": ct, "sha256_b64": b64_sha})
             if inm == "*" and key in store:
                 self.send_response(412)
                 self.end_headers()
@@ -660,7 +717,10 @@ def run_self_test() -> None:
             assert pub == 1, "initial publish must emit 1"
             assert "repo-sums.sha256" not in store, "CI manifest must not upload to R2"
             keys_order = [e["key"] for e in put_log]
-            idx_pool = max(i for i, k in enumerate(keys_order) if k.startswith("apt/pool/") or "/packages/" in k)
+            idx_pool = max(
+                i for i, k in enumerate(keys_order)
+                if k.startswith("apt/pool/") or "/packages/" in k or PHASE1_RE.fullmatch(k)
+            )
             idx_byhash = max(i for i, k in enumerate(keys_order) if "/by-hash/" in k or ("/repodata/" in k and not k.endswith(("repomd.xml", "repomd.xml.asc"))))
             idx_pkgs = max(i for i, k in enumerate(keys_order) if "/Packages" in k)
             idx_gpg = keys_order.index("gpg.asc")
@@ -671,8 +731,16 @@ def run_self_test() -> None:
             idx_rmd = keys_order.index("rpm/fedora/45/x86_64/repodata/repomd.xml")
             idx_ver = keys_order.index("release-version.txt")
             assert idx_pool < idx_byhash < idx_pkgs < idx_gpg < idx_rel < idx_relgpg < idx_inrel < idx_rmd_asc < idx_rmd < idx_ver, f"bad upload order: {keys_order}"
+            for arch in ("aarch64", "x86_64"):
+                arch_indices = [keys_order.index(f"arch/{arch}/{fn}") for fn in ARCH_ROOT_ORDER]
+                assert arch_indices == sorted(arch_indices), f"bad Arch Phase 4 order for {arch}: {arch_indices}"
+                assert idx_rmd < arch_indices[0] and arch_indices[-1] < idx_ver, f"Arch Phase 4 out of bounds for {arch}"
             assert idx_ver == len(keys_order) - 1, "release-version.txt must be last"
             for e in put_log:
+                if e["key"].endswith(".zst"):
+                    assert e["ct"] == "application/zstd", f"expected application/zstd for {e['key']}, got {e['ct']}"
+                elif e["key"].endswith(".sig"):
+                    assert e["ct"] == "application/pgp-signature", f"expected application/pgp-signature for {e['key']}, got {e['ct']}"
                 if PHASE1_RE.fullmatch(e["key"]) or PHASE2_RE.fullmatch(e["key"]):
                     assert e["cc"] == IMMUTABLE_CC and e["inm"] == "*", f"immutable header mismatch: {e}"
                 else:
@@ -680,14 +748,18 @@ def run_self_test() -> None:
                     if e["key"] == "gpg.asc":
                         assert e["inm"] == "*", "gpg.asc must use If-None-Match: *"
 
-            # 2. Point release 1.3.1 with UNCHANGED data-version 2026.12.17 but new bytes (SEC-01)
+            # 2. Point release 1.3.1 with UNCHANGED data-version 2026.12.17 but new bytes/sig (SEC-01, F-PAC-01)
             r131 = tp / "repo-1.3.1"
             make_synthetic_repo(r131, "1.3.1", "2026.12.17", b"data-build-131-new-sde", gpg1)
             old_pool_keys = {k for k in store if "bopomola-data" in k}
             put_log.clear()
             assert publish_repo(client, r131, "1.3.1", kr1) == 1
             new_pool_keys = {k for k in store if "bopomola-data" in k}
-            assert old_pool_keys.issubset(new_pool_keys) and len(new_pool_keys) == len(old_pool_keys) + 2, "old data blobs must be retained and new ones landed at distinct <sha256-16>/"
+            # +1 APT deb, +1 Fedora rpm, +4 Arch (.pkg.tar.zst and .sig on x86_64 + aarch64) = +6 distinct immutable keys
+            assert old_pool_keys.issubset(new_pool_keys) and len(new_pool_keys) == len(old_pool_keys) + 6, (
+                f"old data blobs must be retained and new ones landed at distinct content-addressed names "
+                f"(old={len(old_pool_keys)}, new={len(new_pool_keys)})"
+            )
 
             # 3. Idempotent rerun 1.3.1 -> 412 HEAD checksum match skips cleanly
             put_log.clear()
@@ -790,11 +862,35 @@ def run_self_test() -> None:
             assert store[rmd_asc_key]["body"] == b"sig-repomd-1.4.2", "repomd.xml.asc must be updated to 1.4.2 after recovery"
             assert store[rmd_key]["body"] == b"<repomd>1.4.2</repomd>", "repomd.xml must be updated to 1.4.2 after recovery"
             assert store["release-version.txt"]["body"] == b"1.4.2\n", "release-version.txt must advance to 1.4.2 after recovery"
+
+            # 11. Interrupted paired PUT between arch/x86_64/bopomola.db.sig and arch/x86_64/bopomola.db -> fail before release-version.txt + idempotent rerun recovery (F-PAC-03)
+            r143 = tp / "repo-1.4.3"
+            make_synthetic_repo(r143, "1.4.3", "2026.12.17", b"data-build-143", gpg2)
+            arch_db_sig = "arch/x86_64/bopomola.db.sig"
+            arch_db = "arch/x86_64/bopomola.db"
+            fault_500_keys.add(arch_db)
+            put_log.clear()
+            try:
+                publish_repo(client, r143, "1.4.3", kr2)
+                raise AssertionError("expected injected 500 on arch/x86_64/bopomola.db to fail publish")
+            except PublishError as exc:
+                assert "HTTP 500" in str(exc), f"unexpected error: {exc}"
+            finally:
+                fault_500_keys.discard(arch_db)
+            assert store[arch_db_sig]["body"] == b"\x89\x01sig-db-x86_64-1.4.3", "bopomola.db.sig must upload before bopomola.db fault"
+            assert store[arch_db]["body"] == b"main-db-x86_64-1.4.2", "bopomola.db must remain at 1.4.2 after injected 500"
+            assert store["release-version.txt"]["body"] == b"1.4.2\n", "release-version.txt must not advance on interrupted Arch paired PUT"
+
+            put_log.clear()
+            assert publish_repo(client, r143, "1.4.3", kr2) == 1, "idempotent rerun after Arch fault clears must emit PUBLISHED=1"
+            assert store[arch_db_sig]["body"] == b"\x89\x01sig-db-x86_64-1.4.3"
+            assert store[arch_db]["body"] == b"main-db-x86_64-1.4.3"
+            assert store["release-version.txt"]["body"] == b"1.4.3\n"
     finally:
         srv.shutdown()
         srv.server_close()
         th.join(timeout=5)
-    print("SELF-TEST PASSED: all 10 R2 publish scenarios verified cleanly")
+    print("SELF-TEST PASSED: all 11 R2 publish scenarios verified cleanly")
 
 
 def main() -> None:

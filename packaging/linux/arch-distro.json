@@ -1,3 +1,0 @@
-[
-  {"distro": "archlinux", "fmt": "pkg", "image_x86_64": "archlinux:base@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c", "archarm_bootstrap": true, "repro": true}
-]

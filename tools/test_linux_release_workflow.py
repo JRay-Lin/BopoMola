@@ -25,6 +25,7 @@ CI_YML_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 DISTROS_JSON_PATH = REPO_ROOT / "packaging" / "linux" / "distros.json"
 ARCH_DISTRO_JSON_PATH = REPO_ROOT / "packaging" / "linux" / "arch-distro.json"
+AUR_RENDER_PY_PATH = REPO_ROOT / "packaging" / "linux" / "aur-render.py"
 KEYRING_ASC_PATH = REPO_ROOT / "packaging" / "linux" / "bopomola-archive-keyring.asc"
 ALARM_KEYRING_ASC_PATH = REPO_ROOT / "packaging" / "linux" / "archlinuxarm-builder.asc"
 ARCHARM_IMPORT_SH_PATH = REPO_ROOT / "packaging" / "linux" / "archarm-import.sh"
@@ -184,9 +185,10 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         cls.repo_verify_src = REPO_VERIFY_SH_PATH.read_text(encoding="utf-8")
         cls.repo_publish_src = REPO_PUBLISH_R2_SH_PATH.read_text(encoding="utf-8")
 
-    # ---- distros.json suite / releasever metadata ----
+    # ---- distros.json suite / releasever / Arch pkg metadata ----
     def test_distros_json_suite_and_releasever(self) -> None:
-        self.assertEqual(len(self.distros), 7)
+        self.assertFalse(ARCH_DISTRO_JSON_PATH.exists(), "arch-distro.json must be removed after Slice A2 atomic merge")
+        self.assertEqual(len(self.distros), 8)
         expected_suites = {
             "ubuntu-22.04": "jammy",
             "ubuntu-24.04": "noble",
@@ -199,13 +201,20 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "fedora-45": "45",
         }
         for cell in self.distros:
-            self.assertRegex(cell["image"], r"@sha256:[0-9a-f]{64}$")
             if cell["fmt"] == "deb":
+                self.assertRegex(cell["image"], r"@sha256:[0-9a-f]{64}$")
                 self.assertEqual(cell.get("suite"), expected_suites[cell["distro"]])
                 self.assertNotIn("releasever", cell)
             elif cell["fmt"] == "rpm":
+                self.assertRegex(cell["image"], r"@sha256:[0-9a-f]{64}$")
                 self.assertEqual(cell.get("releasever"), expected_relvers[cell["distro"]])
                 self.assertNotIn("suite", cell)
+            elif cell["fmt"] == "pkg":
+                self.assertEqual(cell["distro"], "archlinux")
+                self.assertRegex(cell["image_x86_64"], r"^archlinux:base@sha256:[0-9a-f]{64}$")
+                self.assertNotIn("image", cell)
+                self.assertIs(cell.get("archarm_bootstrap"), True)
+                self.assertIs(cell.get("repro"), True)
             else:
                 self.fail(f"unexpected fmt: {cell['fmt']!r}")
 
@@ -258,9 +267,9 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                 f"{jname} must propagate inputs.dry_run to BOPOMOLA_RELEASE_DRY_RUN",
             )
 
-        # unsigned-manifest depends on all build + install jobs and uploads linux-unsigned-sums (7-day retention)
+        # unsigned-manifest depends on all build + install jobs (incl. data-pkg) and uploads linux-unsigned-sums (7-day retention)
         um = self.linux_pkgs["jobs"]["unsigned-manifest"]
-        self.assertEqual(set(normalize_needs(um)), {"matrix", "data", "data-rpm", "engine", "install"})
+        self.assertEqual(set(normalize_needs(um)), {"matrix", "data", "data-rpm", "data-pkg", "engine", "install"})
         self.assertEqual(um.get("permissions"), {"contents": "read"})
         self.assertNotIn("environment", um)
         self.assertNotIn("secrets.", json.dumps(um))
@@ -280,6 +289,9 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         smoke_text = json.dumps(smoke)
         self.assertIn("repo-build.sh --test-keyring", smoke_text)
         self.assertIn("repo-verify.sh --test-keyring", smoke_text)
+        self.assertIn("aur-render.py --test-keyring verify", smoke_text)
+        self.assertIn("data-pkg", smoke_text)
+        self.assertIn("docker pull", smoke_text)
 
         # All third-party actions pinned to 40-char SHAs + persist-credentials: false on every checkout
         for jname, job in self.linux_pkgs["jobs"].items():
@@ -290,9 +302,43 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                     if uses.startswith("actions/checkout@"):
                         self.assertIs((s.get("with") or {}).get("persist-credentials"), False)
 
-    # ---- release.yml topology, step-level secret isolation, fail-closed checks, publish ordering ----
+    # ---- release.yml 5-approval topology, step-level secret isolation, fail-closed checks, publish ordering ----
     def test_release_yml_linux_topology_and_secret_isolation(self) -> None:
         jobs = self.release["jobs"]
+        tag_7_or_1 = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}"
+
+        # Exact 5 environment: release jobs (F-APP-01); publish-linux-repo consolidated into publish
+        env_release_jobs = {jname for jname, job in jobs.items() if job.get("environment") == "release"}
+        self.assertEqual(
+            env_release_jobs,
+            {"sign", "sign-windows", "sign-windows-feed", "sign-linux", "publish"},
+            f"release.yml must have exactly 5 environment: release jobs, got {sorted(env_release_jobs)}",
+        )
+        self.assertNotIn("publish-linux-repo", jobs)
+
+        # F-APP-04 retention alignment: signed, windows-release, windows-feed, linux-repo-signed,
+        # linux-release-assets, and aur-bopomola-bin all retain 7 days on v* tag / 1 day on dry-run.
+        expected_aligned = {
+            "sign": {"signed"},
+            "sign-windows": {"windows-release"},
+            "sign-windows-feed": {"windows-feed"},
+            "sign-linux": {"linux-repo-signed", "linux-release-assets"},
+            "verify-linux-repo": {"aur-bopomola-bin"},
+        }
+        for jname, want_arts in expected_aligned.items():
+            seen = set()
+            for s in jobs[jname]["steps"]:
+                if str(s.get("uses", "")).startswith("actions/upload-artifact@"):
+                    w = s.get("with") or {}
+                    aname = w.get("name")
+                    if aname in want_arts:
+                        seen.add(aname)
+                        self.assertEqual(
+                            w.get("retention-days"),
+                            tag_7_or_1,
+                            f"release.{jname} artifact {aname} must use tag 7 / dry-run 1 retention",
+                        )
+            self.assertEqual(seen, want_arts, f"release.{jname} missing expected upload-artifact {want_arts}")
 
         # 1. build-linux: reusable workflow call, NO environment, ZERO secrets
         bl = jobs["build-linux"]
@@ -318,6 +364,8 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         sl_dump = json.dumps(sl)
         self.assertNotIn("--test-keyring", sl_dump, "release.yml sign-linux must NEVER use --test-keyring")
         self.assertNotIn("actions/cache", sl_dump)
+        self.assertIn("data-pkg", sl_dump)
+        self.assertIn("docker pull", sl_dump)
 
         secret_steps = [(i, s) for i, s in enumerate(sl_steps) if step_uses_secret(s)]
         self.assertEqual(len(secret_steps), 2, "sign-linux must have exactly 2 secret-bearing steps (S1 and S2)")
@@ -333,7 +381,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             )
             run_body = str(s_step.get("run", ""))
             self.assertIn(subcmd, run_body)
-            for forbidden in ("createrepo_c", "tar ", "apt-get", "download-artifact", "upload-artifact"):
+            for forbidden in ("docker ", "createrepo_c", "tar ", "apt-get", "download-artifact", "upload-artifact"):
                 self.assertNotIn(forbidden, run_body)
 
         s0_idx = next(i for i, s in enumerate(sl_steps) if "repo-build.sh s0" in str(s.get("run", "")))
@@ -354,26 +402,23 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         ]
         sl_uploads = [(s.get("with") or {}).get("name") for s in sl_upload_steps]
         self.assertEqual(sl_uploads, ["linux-repo-signed", "linux-release-assets"])
-        # Production-signed artifacts: 7 days only for a tag release (re-running publish-linux-repo without re-signing),
-        # 1 day for everything else, i.e. the dry run (LINUX-DRYRUN-RETENTION). Compared verbatim: rewording it means updating this.
-        for ustep in sl_upload_steps:
-            self.assertEqual(
-                (ustep.get("with") or {}).get("retention-days"),
-                "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}",
-            )
 
-        # 3. verify-linux-repo: NO environment, ZERO secrets, identical pinned EXPECTED_LINUX_GPG_PRIMARY_FPR
+        # 3. verify-linux-repo: NO environment, ZERO secrets, outputs aur-sums-sha256, verifies Arch + AUR
         vl = jobs["verify-linux-repo"]
         self.assertEqual(normalize_needs(vl), ["sign-linux"])
         self.assertNotIn("environment", vl)
         self.assertNotIn("secrets.", json.dumps(vl))
         self.assertEqual(vl.get("permissions"), {"contents": "read"})
+        self.assertEqual(
+            (vl.get("outputs") or {}).get("aur-sums-sha256"),
+            "${{ steps.aur.outputs.aur-sums-sha256 }}",
+        )
         keyring_info = parse_public_keyring_colons(KEYRING_ASC_PATH)
         self.assertEqual(len(keyring_info["pubs"]), 1)
         committed_primary_fpr = keyring_info["pubs"][0]["fpr"]
         self.assertEqual(committed_primary_fpr, EXPECTED_PRODUCTION_PRIMARY_FPR)
         self.assertRegex(committed_primary_fpr, FPR_40_HEX_RE)
-        for jname in ("sign-linux", "verify-linux-repo", "publish-linux-repo"):
+        for jname in ("sign-linux", "verify-linux-repo", "publish", "verify-live-publish"):
             pinned_fpr = (jobs[jname].get("env") or {}).get("EXPECTED_LINUX_GPG_PRIMARY_FPR")
             self.assertEqual(
                 pinned_fpr,
@@ -383,48 +428,92 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             self.assertRegex(str(pinned_fpr), FPR_40_HEX_RE)
         release_yml_raw = RELEASE_YML_PATH.read_text(encoding="utf-8")
         self.assertNotIn("REPLACE_WITH_", release_yml_raw, "release.yml must not contain REPLACE_WITH_ placeholders")
+        self.assertNotIn("StrictHostKeyChecking=accept-new", release_yml_raw, "release.yml must never use accept-new")
         vl_dump = json.dumps(vl)
         self.assertIn("repo-verify.sh", vl_dump)
+        self.assertIn("aur-render.py verify", vl_dump)
+        self.assertIn("docker pull", vl_dump)
         self.assertNotIn("--test-keyring", vl_dump)
         self.assertNotIn("--skip-containers", vl_dump)
 
-        # 4. publish: depends on Linux jobs + runs BEFORE publish-linux-repo, tags ONLY, verifies 18 Linux assets + rerun
+        # 4. Consolidated publish: ubuntu-24.04, concurrency, zero job-level secrets, zero sudo apt-get,
+        # strictly step-level disjoint secret domains, 21 Linux assets, pinned SSH host keys (GitHub + AUR).
         pub = jobs["publish"]
         pub_needs = set(normalize_needs(pub))
-        self.assertTrue({"build-linux", "sign-linux", "verify-linux-repo"}.issubset(pub_needs))
-        self.assertNotIn("publish-linux-repo", pub_needs)
+        self.assertTrue({"build", "sign", "sign-windows", "sign-windows-feed", "verify-windows-feed", "build-linux", "sign-linux", "verify-linux-repo"}.issubset(pub_needs))
+        self.assertEqual(pub.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(pub.get("environment"), "release")
+        self.assertEqual(
+            pub.get("concurrency"),
+            {"group": "publish-release", "cancel-in-progress": False},
+        )
         self.assertEqual(pub.get("if"), "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+        self.assertEqual(
+            (pub.get("outputs") or {}).get("r2-published"),
+            "${{ steps.r2-upload.outputs.published }}",
+        )
+        self.assertNotIn("secrets.", json.dumps(pub.get("env") or {}))
         pub_env = pub.get("env") or {}
         self.assertEqual(pub_env.get("LINUX_VERSION"), "${{ needs.sign-linux.outputs.version }}")
         self.assertEqual(pub_env.get("LINUX_DATA_VERSION"), "${{ needs.sign-linux.outputs.data-version }}")
+        self.assertEqual(pub_env.get("LINUX_REPO_SUMS_SHA256"), "${{ needs.sign-linux.outputs.repo-sums-sha256 }}")
         self.assertEqual(
             pub_env.get("LINUX_RELEASE_ASSETS_SUMS_SHA256"),
             "${{ needs.sign-linux.outputs.release-assets-sums-sha256 }}",
         )
+        self.assertEqual(pub_env.get("AUR_SUMS_SHA256"), "${{ needs.verify-linux-repo.outputs.aur-sums-sha256 }}")
+
         pub_text = "\n".join(str(s.get("run", "")) for s in pub["steps"])
+        self.assertNotIn("sudo apt-get", pub_text, "publish must never run sudo apt-get (F-APP-03)")
         self.assertIn("release-assets-sums.sha256", pub_text)
+        self.assertIn("repo-sums.sha256", pub_text)
+        self.assertIn("aur-sums.sha256", pub_text)
         self.assertIn("bopomola-linux-$VERSION-SHA256SUMS", pub_text)
-        self.assertIn("expected 18 Linux assets", pub_text)
+        self.assertIn("expected 21 Linux assets", pub_text)
+        self.assertIn('"$LINUX_VERIFIED" -eq 21', pub_text)
         self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}"', pub_text)
         self.assertIn("^sha256:[0-9a-f]{64}$", pub_text)
         self.assertIn('gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$name" -D "$TMP_VERIFY"', pub_text)
-        self.assertIn('"$LINUX_VERIFIED" -eq 18', pub_text)
+        self.assertIn('find . -type f ! -path \'./repo-sums.sha256\'', pub_text)
 
-        # 5. publish-linux-repo: AFTER publish, serialized concurrency, tags ONLY, step-scoped R2_* ONLY
-        plr = jobs["publish-linux-repo"]
-        self.assertEqual(set(normalize_needs(plr)), {"build", "sign-linux", "verify-linux-repo", "publish"})
-        self.assertEqual(plr.get("if"), "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
-        self.assertEqual(plr.get("environment"), "release")
-        self.assertEqual(plr.get("permissions"), {"contents": "read"})
+        # Verify strictly disjoint step-level secrets in publish (F-APP-03)
+        def secret_domains(step: dict) -> set[str]:
+            env = step.get("env") or {}
+            blob = json.dumps(step)
+            domains: set[str] = set()
+            if "HOMEBREW_TAP_DEPLOY_KEY" in blob:
+                domains.add("homebrew")
+            if any(f"secrets.R2_{k}" in blob for k in ("ACCOUNT_ID", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY")):
+                domains.add("r2")
+            if "AUR_SSH_KEY" in blob:
+                domains.add("aur")
+            if "GH_TOKEN" in env:
+                domains.add("gh_token")
+            return domains
+
+        seen_domains: set[str] = set()
+        for step in pub["steps"]:
+            doms = secret_domains(step)
+            self.assertLessEqual(
+                len(doms),
+                1,
+                f"publish step {step.get('name')!r} mixes multiple credential domains: {sorted(doms)}",
+            )
+            seen_domains |= doms
+        self.assertEqual(seen_domains, {"gh_token", "homebrew", "r2", "aur"})
+
+        # Verify Homebrew step hard-pins GitHub Ed25519 host key + StrictHostKeyChecking=yes
+        hb_step = next(s for s in pub["steps"] if s.get("name") == "Bump the Homebrew cask")
+        hb_run = str(hb_step.get("run", ""))
+        self.assertIn("StrictHostKeyChecking=yes", hb_run)
+        self.assertIn("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU", hb_run)
+        self.assertIn("ssh-keygen -lf", hb_run)
+        self.assertNotIn("--force", hb_run)
+
+        # Verify R2 upload step
+        r2_step = next(s for s in pub["steps"] if s.get("id") == "r2-upload")
         self.assertEqual(
-            plr.get("concurrency"),
-            {"group": "publish-linux-repo-release", "cancel-in-progress": False},
-        )
-        self.assertNotIn("secrets.", json.dumps(plr.get("env") or {}))
-        plr_secret_steps = [s for s in plr["steps"] if step_uses_secret(s)]
-        self.assertEqual(len(plr_secret_steps), 1, "publish-linux-repo must isolate R2_* to exactly 1 upload step")
-        self.assertEqual(
-            plr_secret_steps[0].get("env") or {},
+            r2_step.get("env") or {},
             {
                 "R2_ACCOUNT_ID": "${{ secrets.R2_ACCOUNT_ID }}",
                 "R2_BUCKET": "${{ secrets.R2_BUCKET }}",
@@ -432,25 +521,58 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
                 "R2_SECRET_ACCESS_KEY": "${{ secrets.R2_SECRET_ACCESS_KEY }}",
             },
         )
-        self.assertIn("repo-publish-r2.sh", str(plr_secret_steps[0].get("run", "")))
-        post_step = plr["steps"][-1]
-        self.assertFalse(step_uses_secret(post_step))
-        post_run = str(post_step.get("run", ""))
-        self.assertNotIn("--cleartext", post_run, "release.yml must remain compatible with Ubuntu 24.04 sqv 1.1.0")
-        self.assertIn('"$D/Release.gpg" "$D/Release"', post_run)
-        self.assertIn('gpgv --keyring "$D/keyring.gpg" "$D/InRelease"', post_run)
-        self.assertIn('--decrypt --output "$D/InRelease.body" "$D/InRelease"', post_run)
-        self.assertIn('cmp -s "$D/InRelease.body" "$D/Release"', post_run)
-        self.assertIn('"$D/gpg.hdr"', post_run)
-        self.assertIn("cf-cache-status", post_run)
-        self.assertIn("DYNAMIC|BYPASS", post_run)
-        self.assertIn('"$PUBLISHED" = "1"', post_run)
-        self.assertIn('"$PUBLISHED" = "0"', post_run)
-        reverify_step = next(s for s in plr["steps"] if "sha256sum -c --strict repo-sums.sha256" in str(s.get("run", "")))
-        self.assertIn("find . -type f ! -path './repo-sums.sha256'", str(reverify_step.get("run", "")))
+        self.assertIn("repo-publish-r2.sh", str(r2_step.get("run", "")))
 
-        # All third-party actions in new Linux release jobs pinned to 40-char SHAs + persist-credentials: false
-        for jname in ("sign-linux", "verify-linux-repo", "publish-linux-repo"):
+        # Verify AUR push step hardening (F-AUR-03)
+        aur_step = next(s for s in pub["steps"] if s.get("name") == "Push AUR bopomola-bin")
+        self.assertEqual(aur_step.get("env") or {}, {"AUR_SSH_KEY": "${{ secrets.AUR_SSH_KEY }}"})
+        aur_run = str(aur_step.get("run", ""))
+        for req in (
+            "umask 077",
+            "unset AUR_SSH_KEY",
+            "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4",
+            "StrictHostKeyChecking=yes",
+            "ssh-keygen -lf",
+            "git checkout -q -B master",
+            "git push -q origin HEAD:refs/heads/master",
+            "ssh://aur@aur.archlinux.org/bopomola-bin.git",
+            '"$VERSION" != "0.0.0"',
+            '"${AUR_SSH_KEY:-}"',
+        ):
+            self.assertIn(req, aur_run, f"Push AUR step missing {req!r}")
+        self.assertNotIn("--force", aur_run)
+        self.assertNotIn("source PKGBUILD", aur_run)
+        self.assertNotIn(". PKGBUILD", aur_run)
+        self.assertNotIn("source ./PKGBUILD", aur_run)
+
+        # 5. Independent zero-secret verify-live-publish job (F-APP-03, F-PAC-03)
+        vlp = jobs["verify-live-publish"]
+        self.assertEqual(set(normalize_needs(vlp)), {"build", "publish"})
+        self.assertEqual(vlp.get("if"), "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+        self.assertEqual(vlp.get("runs-on"), "ubuntu-24.04")
+        self.assertNotIn("environment", vlp)
+        self.assertNotIn("secrets.", json.dumps(vlp))
+        self.assertEqual(vlp.get("permissions"), {"contents": "read"})
+        self.assertEqual((vlp.get("env") or {}).get("PUBLISHED"), "${{ needs.publish.outputs.r2-published }}")
+        vlp_run = "\n".join(str(s.get("run", "")) for s in vlp["steps"])
+        self.assertNotIn("--cleartext", vlp_run, "release.yml must remain compatible with Ubuntu 24.04 sqv 1.1.0")
+        for req in (
+            'sqv --keyring packaging/linux/bopomola-archive-keyring.asc "$D/Release.gpg" "$D/Release"',
+            'sqv --keyring packaging/linux/bopomola-archive-keyring.asc "$D/repomd.xml.asc" "$D/repomd.xml"',
+            "bopomola.db.sig",
+            "bopomola.files.sig",
+            "gpgv --status-fd 1",
+            '--decrypt --output "$D/InRelease.body" "$D/InRelease"',
+            'cmp -s "$D/InRelease.body" "$D/Release"',
+            "cf-cache-status",
+            "DYNAMIC|BYPASS",
+            '"$PUBLISHED" = "1"',
+            '"$PUBLISHED" = "0"',
+        ):
+            self.assertIn(req, vlp_run, f"verify-live-publish missing {req!r}")
+
+        # All third-party actions in Linux & publish jobs pinned to 40-char SHAs + persist-credentials/submodules: false
+        for jname in ("sign-linux", "verify-linux-repo", "publish", "verify-live-publish"):
             for s in jobs[jname]["steps"]:
                 uses = s.get("uses")
                 if uses:
@@ -599,7 +721,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"repo-publish-r2.sh --self-test failed:\n{proc.stdout}\n{proc.stderr}")
-        self.assertIn("SELF-TEST PASSED: all 10 R2 publish scenarios", proc.stdout)
+        self.assertIn("SELF-TEST PASSED: all 11 R2 publish scenarios", proc.stdout)
 
     # ---- repo-build.sh version/tilde mode boundaries & real GPG sec#/Ed25519/FPR key policy ----
     def test_repo_build_mode_boundaries_and_gpg_key_policy(self) -> None:
@@ -1048,6 +1170,11 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "_gpg_digest_algo sha256",
             "--no-database",
             "--unique-md-filenames",
+            "--no-armor",
+            "--network=none",
+            "repo-add bopomola.db.tar.zst *.pkg.tar.zst",
+            "bopomola.db.tar.zst.sig",
+            "bopomola.files.tar.zst.sig",
             "Acquire-By-Hash: yes",
             "Valid-Until:",
             "SHA512",
@@ -1066,12 +1193,18 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "repo_gpgcheck=1",
             "skip_if_unavailable=0",
             "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola",
+            "SigLevel = Required DatabaseRequired",
+            "BOPOMOLA_LIBEXEC_DIR=/usr/lib/bopomola",
+            "verify_arch_metadata",
+            "%PGPSIG%",
             "digests signatures OK",
             "Header V4 EdDSA/SHA256 Signature",
             "rpmsign",
             "--delsign",
             "PASS negative #1",
             "PASS negative #7",
+            "PASS negative #8 (Arch #1)",
+            "PASS negative #12 (Arch #5)",
         ):
             self.assertIn(tok, self.repo_verify_src, f"repo-verify.sh missing {tok!r}")
 
@@ -1083,6 +1216,9 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "no-cache, no-store, must-revalidate",
             "allow-gpg-rotation",
             "TLSv1_2",
+            "application/zstd",
+            "application/pgp-signature",
+            "ARCH_ROOT_ORDER",
         ):
             self.assertIn(tok, self.repo_publish_src, f"repo-publish-r2.sh missing {tok!r}")
 
@@ -1144,6 +1280,10 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-bopomola",
             "repo_gpgcheck=1",
             "gpgcheck=1",
+            "https://pkg.bopomola.dev/arch/$arch",
+            "SigLevel = Required DatabaseRequired",
+            f"pacman-key --lsign-key {EXPECTED_PRODUCTION_PRIMARY_FPR}",
+            "bopomola-bin",
         )
         for doc_path in user_docs:
             text = doc_path.read_text(encoding="utf-8")
@@ -1168,24 +1308,21 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertNotIn("gpgkey=http://", spec_text, "SEC-02 violation in docs/spec/linux.md")
         self.assertIsNone(REMOTE_GPGKEY_RE.search(spec_text), "SEC-02 violation (remote gpgkey) in docs/spec/linux.md")
 
-    # ---- Slice A1 (ARCH-PKG-BUILD-1): arch-distro.json, ALARM keyring, artifact isolation, stripped-PATH check-os-release ----
-    def test_arch_slice_a1_isolation_and_alarm_keyring(self) -> None:
-        # 1. distros.json remains untouched with exact 7 deb/rpm entries
-        self.assertEqual(len(self.distros), 7)
-        self.assertTrue(all(c["fmt"] in ("deb", "rpm") for c in self.distros))
-
-        # 2. arch-distro.json defines single pinned archlinux cell
-        arch_distros = json.loads(ARCH_DISTRO_JSON_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(arch_distros), 1)
-        ac = arch_distros[0]
+    # ---- Slice A2 (ARCH-PKG-REPO-AUR-1): unified distros.json, ALARM keyring & mirror-loop gpgv, 51 pkgs ----
+    def test_arch_slice_a2_unified_pipeline_and_alarm_keyring(self) -> None:
+        # 1. distros.json has exact 8 entries (5 deb + 2 rpm + 1 pkg archlinux) and arch-distro.json is deleted
+        self.assertEqual(len(self.distros), 8)
+        self.assertFalse(ARCH_DISTRO_JSON_PATH.exists())
+        arch_cells = [c for c in self.distros if c["fmt"] == "pkg"]
+        self.assertEqual(len(arch_cells), 1)
+        ac = arch_cells[0]
         self.assertEqual(ac["distro"], "archlinux")
-        self.assertEqual(ac["fmt"], "pkg")
         self.assertRegex(ac["image_x86_64"], r"^archlinux:base@sha256:[0-9a-f]{64}$")
         self.assertNotIn("image", ac)
         self.assertIs(ac["archarm_bootstrap"], True)
         self.assertIs(ac["repro"], True)
 
-        # 3. Committed ALARM builder public key has exact primary fingerprint 68B3537F39A313B3E574D06777193F152BDBE6A6
+        # 2. Committed ALARM builder public key has exact primary fingerprint 68B3537F39A313B3E574D06777193F152BDBE6A6
         self.assertIsNotNone(shutil.which("gpg"), "gpg must be installed on PATH")
         self.assertTrue(ALARM_KEYRING_ASC_PATH.is_file())
         self.assertFalse(ALARM_KEYRING_ASC_PATH.is_symlink())
@@ -1201,13 +1338,22 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         valid_uids = [u["uid"] for u in info["uids"] if u["validity"] not in {"e", "r", "d", "i"}]
         self.assertTrue(any(EXPECTED_ALARM_UID in u for u in valid_uids), f"unexpected ALARM UIDs: {valid_uids!r}")
 
-        # 4. archarm-import.sh security primitives (gpgv --status-fd 1, pinned FPR, strong digest, docker import, no host extract)
+        # 3. archarm-import.sh security primitives: gpgv --status-fd 1 INSIDE the HTTPS mirror retry loop
+        # with per-attempt cleanup and fail-closed verified check (CodeRabbit R2 deferred fix).
         import_src = ARCHARM_IMPORT_SH_PATH.read_text(encoding="utf-8")
         for tok in (EXPECTED_ALARM_PRIMARY_FPR, "gpgv --status-fd 1", "VALIDSIG", "docker import"):
             self.assertIn(tok, import_src)
         self.assertNotIn("tar -x", import_src)
+        loop_start = import_src.index('for base in "${HTTPS_MIRRORS[@]}"; do')
+        loop_end = import_src.index("\ndone\n", loop_start)
+        loop_body = import_src[loop_start:loop_end]
+        self.assertIn("gpgv --status-fd 1", loop_body, "gpgv must execute inside the HTTPS mirror retry loop")
+        self.assertIn("VALIDSIG", loop_body)
+        self.assertIn('rm -f "$tarball" "$sig"', loop_body)
+        self.assertIn("verified=1", loop_body)
+        self.assertIn('[ "$verified" -eq 1 ] || fail', import_src[loop_end:])
 
-        # 5. linux-packages.yml Slice A1 wiring & pkg-engine-* artifact isolation
+        # 4. linux-packages.yml Slice A2 unified wiring: engine-archlinux-*, data-pkg, 51 packages
         jobs = self.linux_pkgs["jobs"]
         self.assertIn("data-pkg", jobs)
         self.assertEqual(normalize_needs(jobs["data-pkg"]), ["data"])
@@ -1215,26 +1361,22 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertEqual(len(dp_uploads), 1)
         self.assertEqual(dp_uploads[0]["with"]["name"], "data-pkg")
 
-        # Both engine and install run archarm-import.sh for (archlinux, aarch64)
         for jname in ("engine", "install"):
             j = jobs[jname]
             import_steps = [s for s in j["steps"] if "archarm-import.sh" in str(s.get("run", ""))]
             self.assertEqual(len(import_steps), 1, f"linux-packages.{jname} must run archarm-import.sh")
             self.assertEqual(import_steps[0].get("if"), "env.ARCHARM_BOOTSTRAP == 'true'")
 
-        # Arch binary packages upload under pkg-engine-* (never matching pattern: engine-*)
         eng_uploads = [s for s in jobs["engine"]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
         self.assertEqual(len(eng_uploads), 1)
-        eng_art_name = eng_uploads[0]["with"]["name"]
-        self.assertIn("pkg-engine-", eng_art_name)
-        self.assertIn("matrix.cell.fmt == 'pkg'", eng_art_name)
+        self.assertEqual(eng_uploads[0]["with"]["name"], "engine-${{ matrix.cell.distro }}-${{ matrix.arch }}")
+        self.assertNotIn("pkg-engine-", json.dumps(jobs))
 
-        # unsigned-manifest stays at 44 packages and pattern: engine-*
         um_dump = json.dumps(jobs["unsigned-manifest"])
-        self.assertIn("assert len(want) == 44", um_dump)
-        self.assertNotIn("data-pkg", um_dump)
+        self.assertIn("assert len(want) == 51", um_dump)
+        self.assertIn("data-pkg", um_dump)
 
-        # 6. build.sh ext-of & expected pkg lists
+        # 5. build.sh ext-of & expected pkg lists
         for fmt, want_ext in (("deb", "deb"), ("rpm", "rpm"), ("pkg", "pkg.tar.zst")):
             r = subprocess.run(["bash", str(BUILD_SH_PATH), "ext-of", fmt], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -1252,6 +1394,229 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             r = subprocess.run(["bash", str(BUILD_SH_PATH), "expected", "pkg", pkg_name], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"expected pkg {pkg_name} failed: {r.stderr}")
             self.assertIn(must_contain, r.stdout.splitlines())
+
+    # ---- aur-render.py strict validation & malicious input negatives (F-AUR-01, F-AUR-02, F-AUR-04) ----
+    def test_aur_render_py_positive_and_malicious_negatives(self) -> None:
+        dv = (REPO_ROOT / "packaging" / "linux" / "data-version").read_text(encoding="utf-8").strip()
+        h1, h2, h3, h4, h5 = ("a" * 64, "b" * 64, "c" * 64, "d" * 64, "e" * 64)
+
+        def run_render(extra_args: list[str], test_keyring: bool = False) -> subprocess.CompletedProcess:
+            cmd = ["python3", "-I", str(AUR_RENDER_PY_PATH)]
+            if test_keyring:
+                cmd.append("--test-keyring")
+            cmd.extend(["render", *extra_args])
+            return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+        base_args = [
+            "--version", "1.3.2",
+            "--data-version", dv,
+            "--sums-sha256", h1,
+            "--sums-asc-sha256", h2,
+            "--data-pkg-sha256", h3,
+            "--x86-64-tar-sha256", h4,
+            "--aarch64-tar-sha256", h5,
+        ]
+        ok = run_render(base_args)
+        self.assertEqual(ok.returncode, 0, f"aur-render.py valid render failed: {ok.stderr}")
+        pb = ok.stdout
+        for req in (
+            "pkgbase=bopomola-bin",
+            "pkgname=('bopomola-engine-bin' 'bopomola-settings-bin' 'bopomola-fcitx5-bin' 'bopomola-data-bin')",
+            "pkgver=1.3.2",
+            f"_dataver={dv}",
+            "_data_abi=2",
+            "_data_floor=1.2.3",
+            f"validpgpkeys=('{EXPECTED_PRODUCTION_PRIMARY_FPR}')",
+            "noextract=(",
+            "sha256sum -c --strict",
+            "--exclude='.PKGINFO'",
+            "--exclude='.MTREE'",
+            "--exclude='.BUILDINFO'",
+            "unexpected .INSTALL scriptlet",
+            "arch=('any')",
+            'provides=("bopomola-engine=${pkgver}-${pkgrel}")',
+            "conflicts=('bopomola-engine')",
+            'provides=("bopomola-settings=${pkgver}-${pkgrel}")',
+            "conflicts=('bopomola-settings')",
+            'provides=("bopomola-fcitx5=${pkgver}-${pkgrel}")',
+            "conflicts=('bopomola-fcitx5')",
+            'provides=("bopomola-data=${_dataver}-${pkgrel}" "bopomola-data-abi-${_data_abi}")',
+            "conflicts=('bopomola-data' \"bopomola-engine<${_data_floor}\")",
+        ):
+            self.assertIn(req, pb, f"rendered PKGBUILD missing {req!r}")
+        self.assertNotIn("SKIP", pb)
+
+        # Dry-run 0.0.0 offline render adjusts _data_floor to 0.0.0
+        dry = run_render([*base_args[:1], "0.0.0", *base_args[2:]])
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("_data_floor=0.0.0", dry.stdout)
+
+        # --test-keyring accepts PR snapshot version and throwaway FPR
+        alt_fpr = "F" * 40
+        tk = run_render(
+            [
+                "--version", "1.2.3~git20261221.abcdef0",
+                "--data-version", dv,
+                "--validpgpkeys", alt_fpr,
+                "--sums-sha256", h1,
+                "--sums-asc-sha256", h2,
+                "--data-pkg-sha256", h3,
+                "--x86-64-tar-sha256", h4,
+                "--aarch64-tar-sha256", h5,
+            ],
+            test_keyring=True,
+        )
+        self.assertEqual(tk.returncode, 0, tk.stderr)
+        self.assertIn(f"validpgpkeys=('{alt_fpr}')", tk.stdout)
+
+        # Malicious input negatives MUST all fail closed
+        malicious_cases = [
+            ("ver-semicolon", ["--version", "1.3.2;id", *base_args[2:]]),
+            ("ver-cmdsubst", ["--version", "1.3.2$(id)", *base_args[2:]]),
+            ("ver-backtick", ["--version", "1.3.2`id`", *base_args[2:]]),
+            ("ver-newline", ["--version", "1.3.2\nevil=1", *base_args[2:]]),
+            ("ver-leading-zero", ["--version", "01.3.2", *base_args[2:]]),
+            ("ver-tilde-in-prod", ["--version", "1.2.3~git20261221.abcdef0", *base_args[2:]]),
+            ("skip-sum", [*base_args[:-2], "--aarch64-tar-sha256", "SKIP"]),
+            ("uppercase-sum", [*base_args[:-2], "--aarch64-tar-sha256", "A" * 64]),
+            ("short-sum", [*base_args[:-2], "--aarch64-tar-sha256", "a" * 63]),
+            ("inject-sum", [*base_args[:-2], "--aarch64-tar-sha256", "a" * 64 + "';id;'"]),
+            ("wrong-prod-fpr", [*base_args, "--validpgpkeys", "0" * 40]),
+            ("inject-fpr", [*base_args, "--validpgpkeys", f"{EXPECTED_PRODUCTION_PRIMARY_FPR}'$(id)"]),
+            ("tilde-floor", [*base_args, "--data-floor", "1.2.3~"]),
+            ("inject-floor", [*base_args, "--data-floor", "1.2.3;id"]),
+            ("wrong-data-ver", ["--version", "1.3.2", "--data-version", "2020.01.01", *base_args[4:]]),
+        ]
+        for label, argv in malicious_cases:
+            r = run_render(argv)
+            self.assertNotEqual(r.returncode, 0, f"malicious case {label!r} unexpectedly succeeded")
+            self.assertEqual(r.stdout, "", f"malicious case {label!r} emitted unexpected stdout")
+
+    # ---- Simulated bare AUR repo tests (init.defaultBranch=main -> refs/heads/master, <, == identical, == drift, >, 0.0.0, injection) ----
+    def test_aur_push_bare_repo_simulation(self) -> None:
+        aur_step = next(s for s in self.release["jobs"]["publish"]["steps"] if s.get("name") == "Push AUR bopomola-bin")
+        run_src = str(aur_step["run"])
+        begin_mark = "# aur_push:begin\n"
+        end_mark = "# aur_push:end"
+        self.assertIn(begin_mark, run_src)
+        self.assertIn(end_mark, run_src)
+        snippet = run_src[run_src.index(begin_mark) + len(begin_mark) : run_src.index(end_mark)]
+
+        with tempfile.TemporaryDirectory(prefix="aur-push-sim-") as tmp:
+            tp = pathlib.Path(tmp)
+            bare = tp / "bopomola-bin.git"
+            # Initialize empty bare repo with init.defaultBranch=main to prove first push STILL creates refs/heads/master!
+            subprocess.run(
+                ["git", "-c", "init.defaultBranch=main", "init", "--bare", "-q", str(bare)],
+                check=True,
+                capture_output=True,
+            )
+
+            def make_stage(name: str, ver: str, extra_comment: str = "") -> pathlib.Path:
+                d = tp / f"stage-{name}"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "PKGBUILD").write_text(
+                    f"# test {extra_comment}\npkgbase=bopomola-bin\npkgver={ver}\npkgrel=1\n",
+                    encoding="utf-8",
+                )
+                (d / ".SRCINFO").write_text(
+                    f"pkgbase = bopomola-bin\n\tpkgver = {ver}\n\tpkgrel = 1\n",
+                    encoding="utf-8",
+                )
+                return d
+
+            def run_sync(stage_dir: pathlib.Path, ver: str, work_name: str) -> subprocess.CompletedProcess:
+                work_dir = tp / f"work-{work_name}"
+                script = (
+                    "set -euo pipefail\n"
+                    + snippet
+                    + '\naur_sync_repo "$1" "$2" "$3" "$4"\n'
+                )
+                return subprocess.run(
+                    ["bash", "-c", script, "_", str(bare), str(stage_dir), ver, str(work_dir)],
+                    env={"PATH": os.environ["PATH"], "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            def bare_master_rev() -> str:
+                return subprocess.check_output(
+                    ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/master"],
+                    text=True,
+                ).strip()
+
+            # 1. Empty bare repo (init.defaultBranch=main) first push of 1.3.2 -> creates refs/heads/master
+            st_132 = make_stage("132", "1.3.2")
+            r1 = run_sync(st_132, "1.3.2", "1")
+            self.assertEqual(r1.returncode, 0, f"initial empty-repo push failed:\n{r1.stdout}\n{r1.stderr}")
+            refs = subprocess.check_output(["git", "--git-dir", str(bare), "show-ref"], text=True)
+            self.assertIn("refs/heads/master", refs)
+            self.assertNotIn("refs/heads/main", refs)
+            rev_132 = bare_master_rev()
+
+            # 2. Older version (<): 1.3.1 < 1.3.2 -> warning + skip (exit 0), master unchanged
+            st_131 = make_stage("131", "1.3.1")
+            r2 = run_sync(st_131, "1.3.1", "2")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("skipping AUR push", r2.stdout)
+            self.assertEqual(bare_master_rev(), rev_132)
+
+            # 3. Same version (==) identical bytes -> idempotent exit 0, no new commit
+            r3 = run_sync(st_132, "1.3.2", "3")
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("identical PKGBUILD and .SRCINFO", r3.stdout)
+            self.assertEqual(bare_master_rev(), rev_132)
+
+            # 4. Same version (==) drifted PKGBUILD -> fail closed (non-zero), master unchanged
+            st_132_drift = make_stage("132-drift", "1.3.2", extra_comment="drifted")
+            r4 = run_sync(st_132_drift, "1.3.2", "4")
+            self.assertNotEqual(r4.returncode, 0, "same-version drift must fail closed")
+            self.assertIn("drifted", r4.stderr)
+            self.assertEqual(bare_master_rev(), rev_132)
+
+            # 5. Newer version (>): 1.10.0 > 1.3.2 (numeric SemVer: 10 > 3, even though "10" < "3" lexically!)
+            st_1100 = make_stage("1100", "1.10.0")
+            r5 = run_sync(st_1100, "1.10.0", "5")
+            self.assertEqual(r5.returncode, 0, f"1.10.0 push failed:\n{r5.stdout}\n{r5.stderr}")
+            rev_1100 = bare_master_rev()
+            self.assertNotEqual(rev_1100, rev_132)
+
+            # 6. Older 1.9.9 < 1.10.0 (numeric SemVer guard!) -> skip, master unchanged
+            st_199 = make_stage("199", "1.9.9")
+            r6 = run_sync(st_199, "1.9.9", "6")
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            self.assertIn("skipping AUR push", r6.stdout)
+            self.assertEqual(bare_master_rev(), rev_1100)
+
+            # 7. Dry-run 0.0.0 refused fail-closed
+            st_000 = make_stage("000", "0.0.0")
+            r7 = run_sync(st_000, "0.0.0", "7")
+            self.assertNotEqual(r7.returncode, 0)
+            self.assertEqual(bare_master_rev(), rev_1100)
+
+            # 8. Malicious remote PKGBUILD with shell command substitution MUST NOT be sourced or executed
+            pwn_marker = tp / "pwned"
+            evil_clone = tp / "evil-clone"
+            subprocess.run(["git", "clone", "-q", "-b", "master", str(bare), str(evil_clone)], check=True)
+            (evil_clone / "PKGBUILD").write_text(
+                f"pkgver=$(touch {pwn_marker}; echo 1.0.0)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(evil_clone), "add", "PKGBUILD"], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(evil_clone),
+                    "-c", "user.name=evil", "-c", "user.email=evil@invalid",
+                    "commit", "-q", "-m", "inject",
+                ],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(evil_clone), "push", "-q", "origin", "HEAD:refs/heads/master"], check=True)
+            st_200 = make_stage("200", "2.0.0")
+            r8 = run_sync(st_200, "2.0.0", "8")
+            self.assertNotEqual(r8.returncode, 0, "malformed remote PKGBUILD pkgver must fail closed")
+            self.assertFalse(pwn_marker.exists(), "remote PKGBUILD was sourced/executed!")
 
     def test_check_os_release_stripped_path_no_python3(self) -> None:
         with tempfile.TemporaryDirectory(prefix="osr-stripped-") as tmp:
@@ -1368,14 +1733,18 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
             chk = subprocess.run(["bash", "-n", str(sp)], capture_output=True, text=True)
             self.assertEqual(chk.returncode, 0, f"bash -n failed for {sp.name}: {chk.stderr}")
 
+        self.assertTrue(bool(AUR_RENDER_PY_PATH.stat().st_mode & stat.S_IXUSR), "aur-render.py must be executable")
+        py_chk = subprocess.run(["python3", "-I", "-W", "error", "-m", "py_compile", str(AUR_RENDER_PY_PATH)], capture_output=True, text=True)
+        self.assertEqual(py_chk.returncode, 0, f"py_compile failed for aur-render.py: {py_chk.stderr}")
+
         for path in (
             *scripts,
+            AUR_RENDER_PY_PATH,
             RELEASE_YML_PATH,
             LINUX_PKGS_YML_PATH,
             CI_YML_PATH,
             MAKEFILE_PATH,
             DISTROS_JSON_PATH,
-            ARCH_DISTRO_JSON_PATH,
             KEYRING_ASC_PATH,
             ALARM_KEYRING_ASC_PATH,
             pathlib.Path(__file__).resolve(),

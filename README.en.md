@@ -18,7 +18,7 @@
   <a href="https://github.com/Nanako0129/BopoMola/releases/latest"><img src="https://img.shields.io/github/v/release/Nanako0129/BopoMola?style=flat-square&color=B83B28&label=Release" alt="GitHub Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
-  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
+  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora%20%2F%20Arch-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora / Arch">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
   <a href="#installation"><img src="https://img.shields.io/badge/Signed%20%26%20Notarized-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2E7D32?style=flat-square" alt="Signed and Notarized on macOS, Windows, and Linux"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/Try%20Online-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="Try Online at bopomola.dev/try"></a>
@@ -42,7 +42,7 @@ On every keystroke, BopoMola decodes the entire sentence locally using text alre
 
 Try it in your browser at [bopomola.dev/try](https://bopomola.dev/try), or visit [bopomola.dev](https://bopomola.dev) for guides and documentation.
 
-> **Signed & notarized on all three platforms:** The **macOS** app and installer are signed with Apple Developer ID, Apple-notarized, and stapled, with EdDSA-verified Sparkle updates; **Windows** (from v1.3.0) installers, MSI packages, and binaries carry Authenticode signatures (verified publisher `Open Source Developer Tsung-Han Tsai`) with an EdDSA-signed update manifest; **Linux** official APT/DNF repositories and release checksums are signed by a subkey certified by an offline Ed25519 GPG primary key. See [Installation](#installation) below for verification details.
+> **Signed & notarized on all three platforms:** The **macOS** app and installer are signed with Apple Developer ID, Apple-notarized, and stapled, with EdDSA-verified Sparkle updates; **Windows** (from v1.3.0) installers, MSI packages, and binaries carry Authenticode signatures (verified publisher `Open Source Developer Tsung-Han Tsai`) with an EdDSA-signed update manifest; **Linux** official APT/DNF/pacman repositories, AUR `bopomola-bin`, and release checksums are signed by a subkey certified by an offline Ed25519 GPG primary key. See [Installation](#installation) below for verification details.
 
 ---
 
@@ -177,7 +177,7 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**; 
 
 ### Linux
 
-Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, and **Fedora 44 / 45** (`x86_64` and `arm64`/`aarch64`), with both **IBus** (GNOME) and **fcitx5** (KDE Plasma, etc.) frontends. Official APT and DNF repositories are hosted at [pkg.bopomola.dev](https://pkg.bopomola.dev) and signed with an offline Ed25519 primary key whose fingerprint is `4B8BB98026FF13EF7843713890B6CBC9051F9E24`. Full Linux guide: [bopomola.dev/install#linux](https://bopomola.dev/install#linux).
+Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, **Fedora 44 / 45**, and **Arch Linux** (`x86_64` and `arm64`/`aarch64`), with both **IBus** (GNOME) and **fcitx5** (KDE Plasma, etc.) frontends. Official APT, DNF, and pacman repositories are hosted at [pkg.bopomola.dev](https://pkg.bopomola.dev) and signed with an offline Ed25519 primary key whose fingerprint is `4B8BB98026FF13EF7843713890B6CBC9051F9E24`. Full Linux guide: [bopomola.dev/install#linux](https://bopomola.dev/install#linux).
 
 **Ubuntu / Debian (official APT repository)**:
 
@@ -256,7 +256,35 @@ case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; 
 for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 ```
 
-**Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages, and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings`.
+**Arch Linux (official pacman repository & AUR `bopomola-bin`)**:
+
+```sh
+# 1. Download the signing key to a temp file, verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24, then locally sign it in pacman's keyring
+tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
+  gpg --show-keys --with-fingerprint "$tmp" &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
+  sudo pacman-key --add "$tmp" &&
+  sudo pacman-key --lsign-key 4B8BB98026FF13EF7843713890B6CBC9051F9E24
+rm -f "$tmp"
+
+# 2. Add the official repository with required package and database signature verification
+sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+
+[bopomola]
+SigLevel = Required DatabaseRequired
+Server = https://pkg.bopomola.dev/arch/$arch
+EOF
+
+# 3. Install (also install bopomola-fcitx5 for fcitx5)
+sudo pacman -Syu bopomola-engine bopomola-settings
+# sudo pacman -S bopomola-fcitx5
+```
+
+Official AUR split packages are also published under `bopomola-bin` (`bopomola-engine-bin`, `bopomola-settings-bin`, `bopomola-fcitx5-bin`, `bopomola-data-bin`), verifying GitHub Release assets against `validpgpkeys=('4B8BB98026FF13EF7843713890B6CBC9051F9E24')`. Choose either the `[bopomola]` repository or AUR `bopomola-bin`.
+
+**Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages (`.deb`, `.noarch.rpm`, or `-any.pkg.tar.zst`), and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings` (`/usr/lib/bopomola/bopomola-settings` on Arch Linux).
 
 ---
 
@@ -265,7 +293,8 @@ for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 Official builds are distributed only through:
 
 - This GitHub repository's [Releases](https://github.com/Nanako0129/BopoMola/releases/latest)
-- Official Linux APT/DNF repository at [pkg.bopomola.dev](https://pkg.bopomola.dev)
+- Official Linux APT/DNF/pacman repository at [pkg.bopomola.dev](https://pkg.bopomola.dev)
+- Official AUR package base `bopomola-bin` on `aur.archlinux.org`
 - Homebrew cask `nanako0129/tap/bopomola`
 - [bopomola.dev](https://bopomola.dev)
 

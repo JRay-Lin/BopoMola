@@ -18,7 +18,7 @@ on:
         default: false
     outputs:
       unsigned-sums-sha256:
-        description: "SHA-256 of canonical unsigned-sums.sha256 across all 44 Linux packages"
+        description: "SHA-256 of canonical unsigned-sums.sha256 across all 51 Linux packages"
         value: ${{ jobs.unsigned-manifest.outputs.unsigned-sums-sha256 }}
       version:
         description: "Resolved Linux package version"
@@ -72,7 +72,7 @@ jobs:
         with:
           persist-credentials: false
       - id: read
-        run: echo "cells=$(jq -c -s 'add' packaging/linux/distros.json packaging/linux/arch-distro.json)" >> "$GITHUB_OUTPUT"
+        run: echo "cells=$(jq -c '.' packaging/linux/distros.json)" >> "$GITHUB_OUTPUT"
 
   # The data tree is built once (x86_64, Debian 12): different images could build different .sjlx/.sjpi bytes. The same job builds the data
   # .deb; the data .rpm is built from the same tree below.
@@ -227,7 +227,7 @@ jobs:
           {
             bash packaging/linux/build.sh host-env
             echo "W=$RUNNER_TEMP/w"
-            echo "IMAGE=$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/arch-distro.json)"
+            echo "IMAGE=$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/distros.json)"
           } >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -360,7 +360,7 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.cell.fmt == 'pkg' && format('pkg-engine-{0}-{1}', matrix.cell.distro, matrix.arch) || format('engine-{0}-{1}', matrix.cell.distro, matrix.arch) }}
+          name: engine-${{ matrix.cell.distro }}-${{ matrix.arch }}
           path: ${{ env.W }}/out/
           retention-days: 14
           if-no-files-found: error
@@ -404,7 +404,7 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.cell.fmt == 'pkg' && format('pkg-engine-{0}-{1}', matrix.cell.distro, matrix.arch) || format('engine-{0}-{1}', matrix.cell.distro, matrix.arch) }}
+          name: engine-${{ matrix.cell.distro }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/engine
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -424,10 +424,10 @@ jobs:
       - name: Install test
         run: docker run --rm -v "$T:/t:ro" "$IMAGE" bash /t/install-test.sh "$FMT" "$VERSION"
 
-  # Post-install canonical manifest over all 44 unsigned packages (SEC-07): hands a single
+  # Post-install canonical manifest over all 51 unsigned packages (SEC-07 / ARCH-PKG-1): hands a single
   # SHA-256 commitment + version + data-version to release.yml's sign-linux before environment: release approval.
   unsigned-manifest:
-    needs: [matrix, data, data-rpm, engine, install]
+    needs: [matrix, data, data-rpm, data-pkg, engine, install]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -458,10 +458,15 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          name: data-pkg
+          path: ${{ runner.temp }}/in/data-pkg
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
           pattern: engine-*
           path: ${{ runner.temp }}/in
 
-      - name: Compute canonical unsigned-sums.sha256 (44 packages)
+      - name: Compute canonical unsigned-sums.sha256 (51 packages)
         id: manifest
         run: |
           set -euo pipefail
@@ -481,6 +486,7 @@ jobs:
           want = [
               f"data-deb/bopomola-data_{data_ver}_all.deb",
               f"data-rpm/bopomola-data-{data_ver}-1.noarch.rpm",
+              f"data-pkg/bopomola-data-{data_ver}-1-any.pkg.tar.zst",
           ]
           for c in distros:
               for arch in ("x86_64", "aarch64"):
@@ -489,11 +495,16 @@ jobs:
                       da = deb_arch[arch]
                       for p in bins:
                           want.append(f"{pref}/{p}_{version}_{da}.deb")
-                  else:
+                  elif c["fmt"] == "rpm":
                       for p in bins:
                           want.append(f"{pref}/{p}-{version}-1.{arch}.rpm")
+                  elif c["fmt"] == "pkg":
+                      for p in bins:
+                          want.append(f"{pref}/{p}-{version}-1-{arch}.pkg.tar.zst")
+                  else:
+                      sys.exit(f"error: unsupported fmt {c['fmt']!r}")
           want.sort()
-          assert len(want) == 44, f"expected 44 packages, got {len(want)}"
+          assert len(want) == 51, f"expected 51 packages, got {len(want)}"
 
           found_pkgs = []
           for cur, dirs, files in os.walk(in_dir, followlinks=False):
@@ -538,14 +549,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # PR-only throwaway Ed25519 [C]+[S] (sec#) repo build & 7-distro + 7-tamper verification smoke job (LINUX-C9b).
+  # PR-only throwaway Ed25519 [C]+[S] (sec#) repo build, 8-distro + 12-tamper + AUR 4-split verification smoke job (LINUX-C9b / ARCH-PKG-1).
   # Strictly locked to github.event_name == 'pull_request' so release.yml's push/workflow_dispatch workflow_call
   # can NEVER trigger it; uploads zero artifacts.
   repo-smoke:
     needs: [unsigned-manifest]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -556,10 +567,14 @@ jobs:
       - name: Build environment
         run: bash packaging/linux/build.sh host-env >> "$GITHUB_ENV"
 
-      - name: Install repo build & verify tools
+      - name: Install repo build & verify tools and pre-pull pinned Arch container
         run: |
+          set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends rpm createrepo-c apt-utils sqv gnupg
+          sudo apt-get install -yq --no-install-recommends rpm createrepo-c apt-utils sqv gnupg zstd
+          ARCH_IMAGE="$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/distros.json)"
+          [[ "$ARCH_IMAGE" =~ ^archlinux:base@sha256:[0-9a-f]{64}$ ]] || { echo "error: invalid Arch image pin '$ARCH_IMAGE'" >&2; exit 1; }
+          docker pull "$ARCH_IMAGE"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -573,6 +588,11 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          name: data-pkg
+          path: ${{ runner.temp }}/in/data-pkg
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
           pattern: engine-*
           path: ${{ runner.temp }}/in
 
@@ -581,7 +601,7 @@ jobs:
           name: linux-unsigned-sums
           path: ${{ runner.temp }}/sums
 
-      - name: Build & verify APT/DNF repo with throwaway Ed25519 sec# subkey (7 distros + 7 tamper tests)
+      - name: Build & verify APT/DNF/Arch repo + AUR 4-split with throwaway Ed25519 sec# subkey (8 distros + 12 tamper tests)
         env:
           UNSIGNED_SUMS_SHA256: ${{ needs.unsigned-manifest.outputs.unsigned-sums-sha256 }}
         run: |
@@ -640,6 +660,7 @@ jobs:
             bash packaging/linux/repo-build.sh --test-keyring s1 \
               --in "$RUNNER_TEMP/in" \
               --signed-rpms-out "$T/signed-rpms" \
+              --signed-pkgs-out "$T/signed-pkgs" \
               --version "$VERSION" \
               --data-version "$DATA_VERSION" \
               --expected-primary-fpr "$PRIMARY_FPR" \
@@ -648,6 +669,7 @@ jobs:
           bash packaging/linux/repo-build.sh --test-keyring b1 \
             --in "$RUNNER_TEMP/in" \
             --signed-rpms "$T/signed-rpms" \
+            --signed-pkgs "$T/signed-pkgs" \
             --repo-out "$T/repo-out" \
             --release-out "$T/release-out" \
             --version "$VERSION" \
@@ -682,3 +704,12 @@ jobs:
             --data-version "$DATA_VERSION" \
             --expected-keyring "$T/test-keyring.asc" \
             --expected-primary-fpr "$PRIMARY_FPR"
+
+          python3 -I packaging/linux/aur-render.py --test-keyring verify \
+            --version "$VERSION" \
+            --data-version "$DATA_VERSION" \
+            --release-dir "$T/release-out" \
+            --repo-dir "$T/repo-out" \
+            --expected-keyring "$T/test-keyring.asc" \
+            --validpgpkeys "$PRIMARY_FPR" \
+            --out-dir "$T/aur-out"
