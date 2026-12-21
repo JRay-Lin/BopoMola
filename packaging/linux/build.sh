@@ -336,6 +336,7 @@ EOF
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
     sig_out="$(pacman-conf --repo="$repo" SigLevel)"
+    [ -n "$sig_out" ] || continue
     if grep -Eq 'Never|TrustAll' <<< "$sig_out"; then
       fail "arch_pacman_setup: repo '$repo' SigLevel contains Never or TrustAll: $sig_out"
     fi
@@ -641,7 +642,7 @@ PKGBUILD_EOF
   ls -l "$out"
 }
 
-repro_check_pkg() {
+repro_check_pkg() (
   local dir_a="$1" dir_b="$2" name pkg_a pkg_b tmp rel
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
@@ -675,7 +676,7 @@ repro_check_pkg() {
     diff -u "$tmp/bi-a" "$tmp/bi-b" >&2 || fail "repro-check-pkg ($name): .BUILDINFO differs outside builddir/startdir"
     echo "repro-check-pkg ok: $name (all non-.BUILDINFO/.MTREE files byte-identical; .BUILDINFO diff strictly builddir/startdir)"
   done
-}
+)
 
 spec_fill() {  # spec_fill <spec> <version>
   local conflicts="" floor

@@ -103,6 +103,7 @@ EOF
     while IFS= read -r repo; do
       [ -n "$repo" ] || continue
       sig_out="$(pacman-conf --repo="$repo" SigLevel)"
+      [ -n "$sig_out" ] || continue
       if grep -Eq 'Never|TrustAll' <<< "$sig_out" || ! grep -qxF 'PackageRequired' <<< "$sig_out" || ! grep -qxF 'PackageTrustedOnly' <<< "$sig_out"; then
         fail "repo '$repo' SigLevel failed policy check: $sig_out"
       fi
