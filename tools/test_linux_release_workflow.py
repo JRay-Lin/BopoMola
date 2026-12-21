@@ -445,7 +445,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertEqual(pub.get("environment"), "release")
         self.assertEqual(
             pub.get("concurrency"),
-            {"group": "publish-release", "cancel-in-progress": False},
+            {"group": "publish-release", "cancel-in-progress": False, "queue": "max"},
         )
         self.assertEqual(pub.get("if"), "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
         self.assertEqual(
@@ -563,7 +563,7 @@ class TestLinuxReleaseWorkflowSecurity(unittest.TestCase):
         self.assertEqual(vlp.get("runs-on"), "ubuntu-24.04")
         self.assertEqual(
             vlp.get("concurrency"),
-            {"group": "publish-release", "cancel-in-progress": False},
+            {"group": "publish-release", "cancel-in-progress": False, "queue": "max"},
         )
         self.assertNotIn("environment", vlp)
         self.assertNotIn("secrets.", json.dumps(vlp))

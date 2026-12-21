@@ -325,7 +325,7 @@ EOF</code></pre>
 # 若使用 fcitx5：
 # sudo pacman -S bopomola-fcitx5</code></pre>
       <p>更新：<code>sudo pacman -Syu</code>。解除安裝並移除套件庫、金鑰與本機使用者資料：</p>
-      <pre><code>{ pacman -Qq bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data 2&gt;/dev/null || true; } | xargs -r sudo pacman -Rns &amp;&amp;
+      <pre><code>{ pacman -Qq bopomola-fcitx5 bopomola-settings bopomola-engine bopomola-data 2&gt;/dev/null || true; } | xargs -r -o sudo pacman -Rns &amp;&amp;
   sudo pacman-key --delete 4B8BB98026FF13EF7843713890B6CBC9051F9E24
 # 並從 /etc/pacman.conf 移除 [bopomola] 區段，再視需要清除本機設定與學習資料：
 case "${XDG_CONFIG_HOME:-}" in /*) c="$XDG_CONFIG_HOME" ;; *) c="$HOME/.config" ;; esac

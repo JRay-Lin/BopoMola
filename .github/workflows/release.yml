@@ -1117,6 +1117,7 @@ jobs:
     concurrency:
       group: publish-release
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
     outputs:
@@ -3094,6 +3095,7 @@ jobs:
     concurrency:
       group: publish-release
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     env:
