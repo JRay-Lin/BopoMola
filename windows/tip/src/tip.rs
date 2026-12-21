@@ -10143,7 +10143,7 @@ mod tests {
                 // (c) pending_key_session failure (TimerReapOutcome::Failed after end_stale_comp)
                 arm_retry(&svc, &ctx, &comp);
                 drop(svc.comp.borrow_mut().take());
-                svc.finish_pending_key_reap(svc.presentation.borrow().generation(), TimerReapOutcome::Failed);
+                svc.finish_pending_key_reap(svc.presentation.borrow().generation(), TimerReapOutcome::Failed, None);
                 assert!(svc.layout_retry.borrow().is_none());
                 pump_thread_timers_until(|| ctx_obj.unadvise_count.get() == 3, 1000);
                 assert_eq!(ctx_obj.unadvise_count.get(), 3, "pending_key_session failure must unadvise via timer");
