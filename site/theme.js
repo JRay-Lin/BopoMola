@@ -180,7 +180,10 @@
 
       slot.addEventListener("focusout", function (e) {
         if (!popover || popover.hidden) return;
-        if (!e.relatedTarget || !slot.contains(e.relatedTarget)) {
+        // WebKit (iOS / macOS Safari) does not focus tapped buttons and fires focusout with
+        // relatedTarget === null before click; only close here on keyboard focus leaving slot.
+        // Outside taps/clicks are handled by the document click listener below.
+        if (e.relatedTarget && !slot.contains(e.relatedTarget)) {
           closeThemePopover(false);
         }
       });
@@ -202,7 +205,7 @@
       if (restoreFocus) navToggle.focus();
     }
 
-    function toggleMobileNav() {
+    function toggleMobileNav(focusFirst) {
       if (!navToggle || !navLinks) return;
       var willOpen = navToggle.getAttribute("aria-expanded") !== "true";
       if (willOpen) {
@@ -211,8 +214,10 @@
         navToggle.setAttribute("aria-label", "關閉導覽選單");
         navLinks.classList.add("is-open");
         if (headerEl) headerEl.classList.add("nav-open");
-        var firstLink = navLinks.querySelector("a");
-        if (firstLink) firstLink.focus();
+        if (focusFirst) {
+          var firstLink = navLinks.querySelector("a");
+          if (firstLink) firstLink.focus();
+        }
       } else {
         closeMobileNav(false);
       }
@@ -221,20 +226,26 @@
     if (navToggle && navLinks) {
       navToggle.addEventListener("click", function (e) {
         e.stopPropagation();
-        toggleMobileNav();
+        toggleMobileNav(e.detail === 0);
       });
 
       var links = navLinks.querySelectorAll("a");
       for (var j = 0; j < links.length; j++) {
         links[j].addEventListener("click", function () {
-          closeMobileNav(false);
+          // Defer hiding until after the browser initiates link navigation.
+          window.setTimeout(function () {
+            closeMobileNav(false);
+          }, 0);
         });
       }
 
       if (headerEl) {
         headerEl.addEventListener("focusout", function (e) {
           if (!navLinks.classList.contains("is-open")) return;
-          if (!e.relatedTarget || !headerEl.contains(e.relatedTarget)) {
+          // On iOS WebKit / macOS Safari, tapping a drawer link fires focusout with
+          // relatedTarget === null before click; closing synchronously hides the link and
+          // cancels navigation. Outside taps are handled by the document click listener.
+          if (e.relatedTarget && !headerEl.contains(e.relatedTarget)) {
             closeMobileNav(false);
           }
         });
@@ -270,6 +281,11 @@
       } else if (navLinks && navLinks.classList.contains("is-open")) {
         closeMobileNav(true);
       }
+    });
+
+    window.addEventListener("pageshow", function () {
+      closeMobileNav(false);
+      closeThemePopover(false);
     });
 
     // Progressive enhancement: keyboard-focusable wide tables (including dynamically injected tables)
