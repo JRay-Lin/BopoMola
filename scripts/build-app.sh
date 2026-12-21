@@ -366,6 +366,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>LSHasLocalizedDisplayName</key><true/>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocSpaceEfficient</key><string>1</string>
+  </dict>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>InputMethodConnectionName</key><string>${BUNDLE_ID}_Connection</string>
   <key>InputMethodServerControllerClass</key><string>ShanjieInputController</string>
