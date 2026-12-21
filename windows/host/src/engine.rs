@@ -4378,11 +4378,19 @@ mod tests {
             Answer::Out(o) => o,
             _ => panic!("S0 ` must return Answer::Out"),
         };
+        check(shanjie_win_proto::out_ok(&open_out), "S0 ` symbol menu Out must pass wire proto::out_ok");
         check(open_out.handled && open_out.preedit.is_empty() && open_out.candidate_selected == 0, "S0 ` opens symbol menu");
         {
             let g = lock_wait();
             check(g.composing && g.window && g.preedit_len == 0, "host tracks S0 symbol menu as composing=true, window=true, preedit_len=0");
         }
+        // Descend into category 3 (`常用符號`) -> Level 2 Out must also pass proto::out_ok.
+        let lvl2_out = match key(Owner { conn: 1, ctx: 1 }, chr('3')) {
+            Answer::Out(o) => o,
+            _ => panic!("S0 category 3 must return Answer::Out"),
+        };
+        check(shanjie_win_proto::out_ok(&lvl2_out), "S0 level-2 symbol menu Out must pass wire proto::out_ok");
+        check(lvl2_out.handled && lvl2_out.preedit.is_empty() && lvl2_out.candidate_selected == 0, "S0 category 3 opens level 2");
         // Turn symbol_menu off in place while S0 symbol menu is open -> eng_gen unchanged AND g.composing/g.window cleared (SEC-SM-04)!
         s.symbol_menu = false;
         let _ = apply_settings_in_place(&s);

@@ -964,8 +964,9 @@ pub fn out_ok(o: &Out) -> bool {
             && o.candidates.iter().all(|c| cand_ok(c));
     }
     // Any negative number other than -1 fails conversion.
+    // Active candidate windows may have an empty preedit (S0 two-level symbol menu, SYMBOL-MENU-1).
     let Ok(sel) = usize::try_from(o.candidate_selected) else { return false };
-    sel < n && !o.preedit.is_empty() && u64::from(o.candidate_first) + n as u64 <= u64::from(o.candidate_total) && o.candidates.iter().all(|c| cand_ok(c))
+    sel < n && u64::from(o.candidate_first) + n as u64 <= u64::from(o.candidate_total) && o.candidates.iter().all(|c| cand_ok(c))
 }
 
 /// The client's checks of the `Out` inside a `Polled` snapshot, beyond `out_ok` (WIN-W1 §1.2):
@@ -1566,6 +1567,22 @@ mod tests {
         pred_col.candidate_vertical = 0;
         pred_col.candidate_columns = 3;
         assert!(!out_ok(&pred_col), "passive pred row columns != 0");
+        let mut pred_empty_preedit = pred.clone();
+        pred_empty_preedit.preedit.clear();
+        pred_empty_preedit.cursor_utf16 = 0;
+        pred_empty_preedit.candidate_vertical = 2;
+        assert!(!out_ok(&pred_empty_preedit), "passive pred row still rejects empty preedit");
+
+        // S0 symbol menu (empty preedit with active candidate window, candidate_selected >= 0):
+        // accepted by out_ok and wire round-trip, still rejected by snapshot_ok (which is async rerank/pred only).
+        let mut s0_sym = open_out(9, 0, 18);
+        s0_sym.preedit.clear();
+        s0_sym.cursor_utf16 = 0;
+        s0_sym.candidate_selected = 0;
+        assert!(out_ok(&s0_sym), "S0 symbol menu Out passes out_ok");
+        assert!(!snapshot_ok(&s0_sym), "Polled snapshot_ok still requires non-empty preedit");
+        let f_s0 = encode_server(1, &ServerMsg::Out(s0_sym.clone())).unwrap();
+        assert!(decode_server(&f_s0) == Some((1, ServerMsg::Out(s0_sym))));
         // snapshot_ok allows passive prediction row.
         let mut snap_pred = snapshot();
         snap_pred.candidates = vec![w("明天")];

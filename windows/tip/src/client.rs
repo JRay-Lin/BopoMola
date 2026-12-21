@@ -728,7 +728,7 @@ impl ConnState {
             sanitize_mismatched_out(&mut o);
         }
         if update_composing {
-            self.composing = !o.preedit.is_empty();
+            self.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
         }
         let keep = if o.config_gen != self.config.config_gen { self.get_config_on(port) } else { true };
         (o, keep)
@@ -3459,6 +3459,32 @@ mod pending_key_tests {
         p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(out_pre("", false))).unwrap()));
         assert!(matches!(p.send_key(&mut slot, 7, Key { kind: 1, ch: ' ' as u32, modifiers: 0 }, true), Reply::Out(_)));
         assert!(!slot.as_ref().unwrap().composing);
+        assert!(slot.as_ref().unwrap().may_idle_close());
+    }
+
+    #[test]
+    fn s0_symbol_menu_out_passes_wire_validation_and_keeps_conn_composing() {
+        let mut p = MockPipe::new(1_000);
+        let mut slot = Some(ConnState::new());
+        let mut s0_open = out_pre("", false);
+        s0_open.candidate_selected = 0;
+        s0_open.candidate_first = 0;
+        s0_open.candidate_total = 9;
+        s0_open.candidate_vertical = 1;
+        s0_open.candidates = vec![vec![0x5E38, 0x7528, 0x7B26, 0x865F]];
+        let s0_close = out_pre("", false);
+
+        p.reads.push_back(MockRead::Frame(proto::encode_server(1, &ServerMsg::Out(s0_open)).unwrap()));
+        p.reads.push_back(MockRead::Frame(proto::encode_server(2, &ServerMsg::Out(s0_close)).unwrap()));
+
+        let r1 = p.send_key(&mut slot, 7, Key { kind: 1, ch: '`' as u32, modifiers: 0 }, false);
+        assert!(matches!(r1, Reply::Out(ref o) if o.preedit.is_empty() && o.candidate_selected == 0), "S0 open passes wire out_ok");
+        assert!(slot.as_ref().unwrap().composing, "S0 symbol menu keeps ConnState.composing = true");
+        assert!(!slot.as_ref().unwrap().may_idle_close());
+
+        let r2 = p.send_key(&mut slot, 7, Key { kind: 6, ch: 0, modifiers: 0 }, true);
+        assert!(matches!(r2, Reply::Out(ref o) if o.preedit.is_empty() && o.candidate_selected == -1), "S0 close passes wire out_ok");
+        assert!(!slot.as_ref().unwrap().composing, "closing S0 symbol menu clears ConnState.composing");
         assert!(slot.as_ref().unwrap().may_idle_close());
     }
 
