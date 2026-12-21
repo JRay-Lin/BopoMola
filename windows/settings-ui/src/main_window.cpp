@@ -1114,8 +1114,17 @@ mux::UIElement MainWindow::BuildPage0General() {
                 if (m_syncing || m_state.settings.layout == 2 || m_state.settings.layout == 3) {
                     return;
                 }
+                if (!sj_settings_write_dword("SymbolMenu", on ? 1u : 0u)) {
+                    const bool keep = m_state.settings.symbol_menu;
+                    {
+                        SyncGuard guard(m_syncing);
+                        m_ctrls.symbolMenuToggle.toggle.IsOn(keep);
+                        m_ctrls.symbolMenuToggle.stateLabel.Text(keep ? L"開啟" : L"關閉");
+                    }
+                    ShowShuangpinError(L"無法變更設定", L"無法寫入設定。");
+                    return;
+                }
                 m_state.settings.symbol_menu = on;
-                sj_settings_write_dword("SymbolMenu", on ? 1u : 0u);
             });
         m_ctrls.symbolMenuToggle = symbolMenuBinding;
 

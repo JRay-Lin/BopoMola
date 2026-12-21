@@ -1466,10 +1466,11 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
                     apply_shuangpin_locked(&mut g, payload, true);
                 }
                 // SEC-SM-04: turning off `symbol_menu` closes an S0 symbol menu (`c.sym != 0`) inside the core,
-                // so clear host composition/window bookkeeping when preedit is empty.
+                // so clear host composition/window/snapshot bookkeeping when preedit is empty.
                 if !new.symbol_menu && g.preedit_len == 0 && g.window {
                     g.composing = false;
                     g.window = false;
+                    g.snap = None;
                 }
                 // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
                 next_cfg.learning_status_flags = compute_learning_status_flags(&g);
@@ -4332,6 +4333,7 @@ mod tests {
         s.key_scheme = 1;
         s.layout = 0;
         s.symbol_menu = false;
+        let _serial = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut raw_e: *mut ShanjieEngine = ptr::null_mut();
         let c_dir = CString::new(dir.to_str().need("utf8")).need("cstr");
         // SAFETY: `c_dir` points to `data/lexicon`; `raw_e` is wrapped in `EngineBox` and installed under `SHARED`.

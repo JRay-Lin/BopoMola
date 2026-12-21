@@ -1331,7 +1331,15 @@ public final class Shell {
     private(set) var shownVertical = 0
     /// The `selected` of what the panel shows now (-1: no candidate window and no entered prediction row, also after it hid).
     /// Enter does not wait for a rerank while it is >= 0: the core applies none then (docs/spec/keys-and-composition.md §7.3).
-    private(set) var candidateSelected = -1
+    /// The index of the selected candidate (`-1` when no candidate window or entered prediction row is open).
+    /// Closing an S0 menu while `!composing` also lets a finished background engine build install (`scheduleInstall`).
+    private(set) var candidateSelected = -1 {
+        didSet {
+            if candidateSelected < 0 && oldValue >= 0 && !composing {
+                scheduleInstall()
+            }
+        }
+    }
     private(set) var candidateFirst = 0
     private(set) var candidateColumns = 0
     var verticalOpen: Bool { shownVertical == VerticalLayout.candidates }
@@ -2904,7 +2912,7 @@ public final class Session {
             shell.lastTypingAt = now
             showModeHint = due && !shell.composing && shell.candidateSelected < 0 && shell.shiftToggleOn
         }
-        defer { if showModeHint { showCaretHint(shell.engineAscii ? "英" : "中") } }
+        defer { if showModeHint && shell.candidateSelected < 0 { showCaretHint(shell.engineAscii ? "英" : "中") } }
         // docs/spec/keys-and-composition.md §9.2: English state with nothing composed: keys go to the app, not through the core, except the first letter
         // or digit after a Han character when cjk-spacing is on (`asciiSpacing`, docs/spec/english-mixed.md §9).
         // Rule 1o there (docs/spec/keys-and-composition.md §9.2): Option with a key of the main block types the character the key gives without Option, as Apple
@@ -3466,7 +3474,13 @@ public final class Session {
         // 1o's Option keys and, with set_ctrl_punct, rule 1m's Control keys) start it without a left context.
         // docs/spec/english-mixed.md §9: p starts as unknown for every key that may start a composition, modifiers or not, and is
         // taken from the same read.
-        if !shell.composing && shell.candidateSelected < 0 {
+        let opensSymbolMenu = shell.symbolMenuOn
+            && !shell.engineAscii
+            && shell.mode.layout <= 1
+            && key.kind == KeyMap.char
+            && key.modifiers == 0
+            && key.ch == 0x60
+        if !shell.composing && shell.candidateSelected < 0 && !opensSymbolMenu {
             spacingPrev = nil
             if key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)

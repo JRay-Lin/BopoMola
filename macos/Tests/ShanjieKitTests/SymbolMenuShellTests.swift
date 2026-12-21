@@ -269,19 +269,24 @@ final class SymbolMenuShellTests: XCTestCase {
         c.client.before = "前文內容"
         c.session.activate()
 
-        // Open S0 symbol menu (initial typing key may show one mode hint on opening).
+        // Record privacy & mode-hint baselines BEFORE pressing backtick (SEC-SM-05):
+        // opening the S0 symbol menu itself must neither read attributedSubstring nor pop 「中」.
+        let requestedBeforeOpen = c.client.requested.count
+        let hintsBeforeOpen = hint.shown.count
+
+        // Open S0 symbol menu.
         XCTAssertTrue(c.press(Keys.code(for: "`")))
         XCTAssertTrue(panel.visible)
-        let requestedAfterOpen = c.client.requested.count
-        let hintsAfterOpen = hint.shown.count
+        XCTAssertEqual(c.client.requested.count, requestedBeforeOpen, "SEC-SM-05: opening S0 symbol menu must not read attributedSubstring")
+        XCTAssertEqual(hint.shown.count, hintsBeforeOpen, "SEC-SM-05: opening S0 symbol menu must not pop 「中」 mode hint")
 
         // Advance clock past 30s idle threshold while S0 menu is open:
         // navigating/typing inside S0 menu must NOT read attributedSubstring or pop 「中」 mode hint (SEC-SM-05).
         now.value += 60
         XCTAssertTrue(c.press(Keys.code(for: "3"))) // descend to category 常用符號
         XCTAssertTrue(panel.visible)
-        XCTAssertEqual(c.client.requested.count, requestedAfterOpen, "SEC-SM-05: zero attributedSubstring reads while S0 menu is open")
-        XCTAssertEqual(hint.shown.count, hintsAfterOpen, "SEC-SM-05: no 「中」 mode hint while S0 menu is open")
+        XCTAssertEqual(c.client.requested.count, requestedBeforeOpen, "SEC-SM-05: zero attributedSubstring reads while S0 menu is open")
+        XCTAssertEqual(hint.shown.count, hintsBeforeOpen, "SEC-SM-05: no 「中」 mode hint while S0 menu is open")
 
         // Field turns secure while S0 menu is open -> mouse click is blocked, closes menu, inserts nothing (SEC-SM-05).
         secure.value = true

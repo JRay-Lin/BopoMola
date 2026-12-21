@@ -3290,13 +3290,16 @@ impl TextService_Impl {
                     }
                 }
                 // SEC-SM-01: if presenting an S0 symbol menu failed (non-UILess host with rect == None or D2D draw error),
-                // release the host immediately so no invisible modal key-eater can remain.
+                // close local modal state immediately so no invisible key-eater can remain; only call `client::release`
+                // when no newer K+1 PendingKey is in flight (avoiding demoting K+1's reply to Late).
                 if !visible && self.comp.borrow().is_none() && self.sel_open.get() {
                     let sel_ctx = self.take_sel_ctx();
                     let release_id = sel_ctx.as_ref().map(ctx_id);
                     drop(sel_ctx);
-                    if let Some(id) = release_id {
-                        client::release(id);
+                    if !client::has_pending_key() {
+                        if let Some(id) = release_id {
+                            client::release(id);
+                        }
                     }
                     self.set_sel_state(false, None);
                     self.page_keys_open.set(false);
@@ -3470,8 +3473,15 @@ impl TextService_Impl {
             TimerReapOutcome::Applied(applied) => {
                 self.page_keys_open.set(applied.page_keys_open);
                 self.set_sel_state(applied.sel_open, ctx);
-                self.schedule_poll_action(expected_ui_gen, applied.action);
                 let comp_open = self.comp.borrow().is_some();
+                if !comp_open
+                    && self.sel_open.get()
+                    && (!self.keyboard_open() || ctx.is_some_and(|c| self.is_ascii_mode(c)))
+                {
+                    self.release_s0_sel_if_open(ctx);
+                } else {
+                    self.schedule_poll_action(expected_ui_gen, applied.action);
+                }
                 if let Ok(mut p) = self.poller.try_borrow_mut() {
                     p.key_answered(applied.pending && comp_open, applied.pred_pending && comp_open, client::now_ms(), applied.t_out, timing::record);
                 }
