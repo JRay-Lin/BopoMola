@@ -4280,13 +4280,9 @@ mod tests {
         // Build total_ents > 64 * 60 so `ㄆ` (60 entries) is strictly sparse (`len > 32` && `len * 64 < total_ents`)
         // while `ㄅ` (3,900 entries) is dense (`len * 64 >= total_ents`) and `ㄇ` (12 entries) is short (`2..=32`).
         let mut text = String::new();
-        let mut dense_words = Vec::new();
         for i in 0..3900usize {
             let syl = if i % 2 == 0 { "ㄅㄚ" } else { "ㄅㄛ" };
             let w = cjk_word(i);
-            if i < 20 {
-                dense_words.push(w.clone());
-            }
             text.push_str(&format!("{syl} {w} -{:.4}\n", 1.0 + i as f64 * 0.001));
         }
         let mut sparse_words = Vec::new();
@@ -4377,6 +4373,8 @@ mod tests {
         let r_eng = predict_english_capped_with_scratch(idx, &lm, fol, &dw_e, 0.5, "<s>", &u_sparse, Mode::P, 20, None, &mut scratch);
         assert_eq!(key_de(&r_eng), key_de(&fresh_eng));
 
+        drop(dw_d);
+        drop(dw_e);
         drop(mem);
         std::fs::remove_dir_all(dir).unwrap();
     }
