@@ -351,6 +351,16 @@ pub fn insert_plain_ascii(ec: u32, ctx: &ITfContext, ch: char) -> Result<()> {
     unsafe { insert_units_at_selection(ec, ctx, &units) }
 }
 
+/// Inserts an arbitrary committed UTF-16 slice (including surrogate-pair Emoji such as `[0xD83D, 0xDE00]`)
+/// at the current selection and moves the caret after it (`WIN-PUNCT-KEYPAD-1` §2.3, `[F8]`).
+pub fn insert_committed_text(ec: u32, ctx: &ITfContext, units: &[u16]) -> Result<()> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: live `ctx` inside synchronous write edit session `ec`.
+    unsafe { insert_units_at_selection(ec, ctx, units) }
+}
+
 /// Selects the single UTF-16 unit to insert for idle English full-width output (`SEC-01`):
 /// when `privacy_blocked` (e.g. `ScopeVerdict::blocks_hint()` / password field / fail-closed),
 /// downgrades to the original half-width ASCII character `half_ch` so passwords are never altered
