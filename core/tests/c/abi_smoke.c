@@ -298,6 +298,17 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   o = 0;
   CHECK(884, shanjie_engine_set_ctrl_punct(e, 0, &o) == 0 && o != 0 && o->handled == 1);
   shanjie_output_free(o);
+  /* set_symbol_menu (docs/spec/keys-and-composition.md §4.1.2): 0 or 1; returns snapshot. */
+  o = 0;
+  CHECK(890, shanjie_engine_set_symbol_menu(0, 1, &o) == 1 && o == 0);
+  CHECK(891, shanjie_engine_set_symbol_menu(e, 1, 0) == 1);
+  o = &dummy;
+  CHECK(892, shanjie_engine_set_symbol_menu(e, 2, &o) == 2 && o == 0);
+  CHECK(893, shanjie_engine_set_symbol_menu(e, 1, &o) == 0 && o != 0 && o->handled == 1 && o->commit[0] == 0);
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(894, shanjie_engine_set_symbol_menu(e, 0, &o) == 0 && o != 0 && o->handled == 1);
+  shanjie_output_free(o);
   /* set_space_behavior (docs/spec/keys-and-composition.md §4.1.4): 0, 1 or 2; what Space does is core/tests/engine_space_behavior.rs's. */
   o = 0;
   CHECK(885, shanjie_engine_set_space_behavior(0, 1, &o) == 1 && o == 0);

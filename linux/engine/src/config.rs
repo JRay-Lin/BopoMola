@@ -48,8 +48,8 @@ mod tests {
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
         assert_eq!(
-            (s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior, s.simplified_output),
-            (2, 2, true, false, false, false, 0, false)
+            (s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.symbol_menu, s.space_behavior, s.simplified_output),
+            (2, 2, true, false, false, false, true, 0, false)
         );
         assert!(s.rerank && s.candidate_vertical);
     }
@@ -81,6 +81,12 @@ mod tests {
         assert!(parse("CtrlPunct=1\n").ctrl_punct);
         assert!(!parse("CtrlPunct=2\n").ctrl_punct);
         assert!(!parse("CtrlPunct=7\n").ctrl_punct);
+        // SymbolMenu defaults to KeyScheme == 2; explicit 0/1 override; out-of-range falls back to KeyScheme == 2.
+        assert!(parse("").symbol_menu);
+        assert!(!parse("SymbolMenu=0\n").symbol_menu);
+        assert!(parse("KeyScheme=0\nSymbolMenu=1\n").symbol_menu);
+        assert!(!parse("KeyScheme=0\nSymbolMenu=2\n").symbol_menu);
+        assert!(parse("KeyScheme=2\nSymbolMenu=2\n").symbol_menu);
         // SpaceBehavior defaults to 0; 0..=2 taken as written, out-of-range (3, 9) clamp to 0.
         assert_eq!(parse("").space_behavior, 0);
         assert_eq!(parse("SpaceBehavior=0\n").space_behavior, 0);

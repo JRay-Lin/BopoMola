@@ -2156,9 +2156,11 @@ pub struct Engine {
     /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's, 2 libchewing's (used only under key scheme 2),
     /// 3 Pinyin/Shuangpin's (used only under `Layout::Flypy` / `Layout::Pinyin` with `key_scheme != 1`; falls back on Zhuyin layouts to 0 under scheme 0 and 2 under scheme 2).
     punct_layout: u8,
-    /// Key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the menu `` ` `` / `Ctrl+0` / `Ctrl+1` open, read from `chewing-symbols.dat` in the data folder; `None` when the file is
-    /// missing or unusable (the three keys are then eaten).
+    /// Two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2): opened by `` ` `` (plus `Ctrl+0` / `Ctrl+1` under key scheme 2) when enabled,
+    /// read from `chewing-symbols.dat` in the data folder; `None` when the file is missing or unusable (the trigger key is then eaten).
     sym_menu: Option<Arc<SymbolMenu>>,
+    /// Explicit override for whether the two-level symbol menu is enabled (`set_symbol_menu_enabled`); `None` defaults to `self.key_scheme == 2`.
+    symbol_menu_override: Option<bool>,
     /// The full-width state (`set_full_width`, toggled by `Shift+Space` under key scheme 2; default false). It survives reset and commit like `ascii`, and changes
     /// keys only under key scheme 2 (`fw`).
     full_width: bool,
@@ -3621,6 +3623,7 @@ impl Engine {
             vertical_expand: false,
             punct_layout: 0,
             sym_menu: None,
+            symbol_menu_override: None,
             full_width: false,
             half_punct_mask: 0,
             up_run: None,
@@ -4877,6 +4880,22 @@ impl Engine {
         self.handled()
     }
 
+    /// Whether the two-level symbol menu is enabled (`set_symbol_menu_enabled`), defaulting to `self.key_scheme == 2` when unset.
+    pub fn symbol_menu_enabled(&self) -> bool {
+        self.symbol_menu_override.unwrap_or(self.key_scheme == 2)
+    }
+
+    /// Enables or disables the two-level symbol menu across key schemes (docs/spec/keys-and-composition.md §4.1.2).
+    /// Turning it off while a symbol menu window (`c.sym != 0`) is open closes that window immediately.
+    pub fn set_symbol_menu_enabled(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.setting_changed();
+        self.symbol_menu_override = Some(on);
+        if !on && self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+            self.cands = None;
+        }
+        self.handled()
+    }
+
     /// The key scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows; default 0): 0 the rules as they are, 1 the Microsoft Zhuyin habits of the Windows text service, 2 the rules of
     /// scheme 0 with libchewing's symbol menu, `Shift+Space` full-width state and (with `set_punct_layout(2)`) punctuation keys (§4.1.2). Any other value changes nothing
     /// and gives `Ok(None)` (the C ABI's 2). Changing `key_scheme` clears an active `PunctPopup::Leader` (and scheme-1 `backtick_leader` / `pend_tone` when switching away from 1),
@@ -4895,6 +4914,9 @@ impl Engine {
             self.punct_popup = None;
         }
         self.key_scheme = scheme as u8;
+        if !self.symbol_menu_enabled() && self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+            self.cands = None;
+        }
         self.handled().map(Some)
     }
 
@@ -5336,6 +5358,9 @@ impl Engine {
         }
         if on {
             self.backtick_leader = false;
+            if self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+                self.cands = None;
+            }
         }
         if !on {
             return self.settle_run();
@@ -10814,8 +10839,9 @@ impl Engine {
         if matches!(k.kind, KeyKind::PageUp | KeyKind::PageDown) && !(m == 0 && self.cands.as_ref().is_some_and(|c| c.vertical)) {
             return self.passthrough(String::new());
         }
-        // Key scheme 2 symbol menu (docs/spec/keys-and-composition.md §4.1.2): an open menu takes the keys of a window (the digits 1-9, Space, Enter, Esc, Backspace,
-        // the arrows, Page Up / Down) and eats every other key, with any modifier, as libchewing's does (no key closes it and goes on).
+        // Two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2): an open menu takes the keys of a window (the digits 1-9, Space, Enter, Esc, Backspace,
+        // the arrows, Page Up / Down). Rule 1 modifiers (`Option`, `Command`, `CapsLock` except scheme-1 Zhuyin `CapsLock+Shift+letter`, and `Ctrl+Keypad`) pass
+        // through without closing the menu or triggering `⌘⌫`/`Option`/rule 1m; every other key is eaten with no state change.
         if self.cands.as_ref().is_some_and(|c| c.sym != 0)
             && !(m == 0
                 && (matches!(
@@ -10823,6 +10849,18 @@ impl Engine {
                     KeyKind::Space | KeyKind::Enter | KeyKind::Esc | KeyKind::Backspace | KeyKind::Up | KeyKind::Down | KeyKind::Left | KeyKind::Right | KeyKind::PageUp | KeyKind::PageDown
                 ) || ((is_char || is_keypad) && ('1'..='9').contains(&k.ch))))
         {
+            let scheme1_caps_shift_letter = self.key_scheme == 1
+                && matches!(self.layout, Layout::Standard | Layout::Eten)
+                && !self.ascii
+                && is_char
+                && m == (MOD_SHIFT | MOD_CAPSLOCK)
+                && k.ch.is_ascii_alphabetic();
+            if m & (MOD_OPTION | MOD_COMMAND) != 0
+                || (m & MOD_CAPSLOCK != 0 && !scheme1_caps_shift_letter)
+                || (is_keypad && (m & MOD_CONTROL != 0))
+            {
+                return self.passthrough(String::new());
+            }
             self.mark_noop();
             return self.handled();
         }
@@ -11772,12 +11810,21 @@ impl Engine {
                 || (self.key_scheme == 1 && matches!(self.layout, Layout::Standard | Layout::Eten)))
     }
 
-    /// The keys that open the symbol menu under key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the plain backtick, `Ctrl+0` and `Ctrl+1`, outside the ASCII state.
+    /// The keys that open the two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2):
+    /// plain backtick (`` ` ``) on Zhuyin layouts outside the ASCII state when enabled, plus `Ctrl+0` and `Ctrl+1` under key scheme 2.
     fn symbol_menu_key(&self, k: &Key) -> bool {
-        self.key_scheme == 2
-            && !self.ascii
-            && k.kind == KeyKind::Char
-            && ((k.modifiers == 0 && k.ch == '`') || (k.modifiers == MOD_CONTROL && matches!(k.ch, '0' | '1')))
+        if !self.symbol_menu_enabled()
+            || self.ascii
+            || !matches!(self.layout, Layout::Standard | Layout::Eten)
+            || k.kind != KeyKind::Char
+        {
+            return false;
+        }
+        if self.key_scheme == 2 {
+            (k.modifiers == 0 && k.ch == '`') || (k.modifiers == MOD_CONTROL && matches!(k.ch, '0' | '1'))
+        } else {
+            k.modifiers == 0 && k.ch == '`'
+        }
     }
 
     /// Opens the first level of the symbol menu when nothing is unfinished and no window is open; otherwise (an unfinished syllable, a window open, no menu file) the key is

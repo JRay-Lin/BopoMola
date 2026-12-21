@@ -184,6 +184,11 @@ final class DefaultsHalfPunctStore: HalfPunctStore {
         get { UserDefaults.standard.object(forKey: "ctrlPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "ctrlPunct") }
     }
+    /// 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2), key `symbolMenu` (Bool); absent means off.
+    var symbolMenu: Bool? {
+        get { UserDefaults.standard.object(forKey: "symbolMenu") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "symbolMenu") }
+    }
     /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
     var spaceBehavior: String? {
         get { UserDefaults.standard.string(forKey: "spaceBehavior") }

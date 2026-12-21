@@ -28,7 +28,7 @@ public enum BoolSetting: String, CaseIterable, Sendable {
     case speedFirst
     case englishOverwrite, englishKeyOrder, englishReversalGuard, demote, rerank
     case acgPack, quotePack, itPack, beautyPack, memePack, medicalPack, legalPack, astroPack, acgmemePack
-    case shiftEnterCommitOnly, shiftToggle, halfPunct, ctrlPunct, spacing, candidateVertical, candidateForward
+    case shiftEnterCommitOnly, shiftToggle, halfPunct, ctrlPunct, symbolMenu, spacing, candidateVertical, candidateForward
 }
 
 /// One setting change, already in range.

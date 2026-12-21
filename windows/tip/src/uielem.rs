@@ -913,7 +913,7 @@ mod tests {
         let m_d2d_fail = MockMgr::new(MockBehavior::LeaveBShowUnchanged);
         let iface_fail: ITfUIElementMgr = m_d2d_fail.to_interface();
         let marker: Vec<u16> = "機密候選字".encode_utf16().collect();
-        let retry_ret = crate::cand::present_ui(
+        let (retry_ret, visible) = crate::cand::present_ui(
             Some(&iface_fail),
             crate::cand::Show {
                 rect: None,
@@ -935,6 +935,7 @@ mod tests {
             None,
         );
         assert!(retry_ret.is_none());
+        assert!(!visible, "failed show_inner under DrawD2D must report visible == false (SEC-SM-01)");
         assert_eq!(*m_d2d_fail.end_calls.borrow(), vec![100], "failed show_inner under DrawD2D must call EndUIElement once");
         assert!(!has_active(), "failed show_inner must leave no active UIElement");
         {

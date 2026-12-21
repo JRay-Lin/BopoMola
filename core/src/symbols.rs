@@ -1,8 +1,8 @@
-//! The symbol menu of key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the two-level menu `` ` `` / `Ctrl+0` / `Ctrl+1` opens,
+//! The two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2): opened by `` ` `` (plus `Ctrl+0` / `Ctrl+1` under key scheme 2) when enabled,
 //! read from `chewing-symbols.dat` in the data folder (libchewing-data `misc/symbols.dat`, CC BY 4.0, LICENSES/data.md).
 //! A line without `=` is a leaf (one symbol); a line `name=symbols` is a category whose symbols are the second level, one candidate each.
 //! Loading is bounded and quiet: a file over `FILE_MAX` bytes or not UTF-8 gives an empty menu, a line that breaks a rule is skipped, and an
-//! empty menu means `` ` `` is eaten and nothing opens (as when the file is absent). R2: nothing here logs.
+//! empty menu means the trigger key is eaten and nothing opens (as when the file is absent). R2: nothing here logs.
 
 /// Bytes read at most; a larger file is not read at all.
 pub const FILE_MAX: usize = 64 * 1024;
@@ -24,9 +24,14 @@ pub struct SymbolMenu {
     pub entries: Vec<Entry>,
 }
 
-/// A symbol cell: one printable character that is not white space or a control (a variation selector or joiner is not one cell).
+/// A printable cell: not control, whitespace, zero-width, BiDi control, variation selector or BOM.
 fn symbol(c: char) -> bool {
-    !c.is_control() && !c.is_whitespace() && !matches!(c as u32, 0x200B..=0x200F | 0x2060 | 0xFE00..=0xFE0F | 0xFEFF)
+    !c.is_control()
+        && !c.is_whitespace()
+        && !matches!(
+            c as u32,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2060 | 0x2066..=0x2069 | 0xFE00..=0xFE0F | 0xFEFF
+        )
 }
 
 impl SymbolMenu {
@@ -53,7 +58,7 @@ impl SymbolMenu {
                 }
                 Some((name, rest)) => {
                     let n = name.chars().count();
-                    if n == 0 || n > MAX_NAME_CHARS || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    if n == 0 || n > MAX_NAME_CHARS || name.chars().any(|c| !symbol(c)) {
                         continue;
                     }
                     let items: Vec<String> = rest.chars().filter(|&c| symbol(c)).take(MAX_ITEMS).map(String::from).collect();
@@ -104,6 +109,13 @@ mod tests {
         let long = format!("長={}", "★".repeat(MAX_ITEMS + 50));
         assert_eq!(SymbolMenu::parse(long.as_bytes()).unwrap().entries[0].items.len(), MAX_ITEMS);
         assert!(SymbolMenu::parse("x=\u{200D}\n".as_bytes()).unwrap().entries.is_empty());
+        // SEC-SM-07: category names and items reject zero-width and BiDi control characters.
+        for bad in ['\u{200B}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2069}', '\u{FE00}', '\u{FEFF}'] {
+            let line = format!("類{bad}別=★\n");
+            assert!(SymbolMenu::parse(line.as_bytes()).unwrap().entries.is_empty(), "category name with U+{:04X} must be rejected", bad as u32);
+            let item_line = format!("類={bad}\n");
+            assert!(SymbolMenu::parse(item_line.as_bytes()).unwrap().entries.is_empty(), "symbol item U+{:04X} must be rejected", bad as u32);
+        }
     }
 
     #[test]

@@ -250,7 +250,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'LICENSE', 'data\models.tsv',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\predidx-core.sjpi', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\english-auto.sjea', 'data\lexicon\mixed-words.tsv',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\english-auto.sjea', 'data\lexicon\mixed-words.tsv', 'data\lexicon\chewing-symbols.dat',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
     'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -265,7 +265,7 @@ $expectedFiles = @(
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\ESDB-Copyright.txt', 'LICENSES\Linguist-MIT.txt', 'LICENSES\Homebrew-BSD-2-Clause.txt', 'LICENSES\GoogleBooksNgram-CC-BY-3.0.txt',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
-    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt', 'LICENSES\NotoSerifTC-OFL-1.1.txt'
+    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt', 'LICENSES\libchewing-data-CC-BY-4.0.txt', 'LICENSES\NotoSerifTC-OFL-1.1.txt'
 )
 $expectedFiles = @('shanjie_tip32.dll') + $expectedFiles
 $files = @{}
@@ -341,6 +341,21 @@ foreach ($n in 'ESDB-Copyright.txt', 'Linguist-MIT.txt', 'Homebrew-BSD-2-Clause.
 # The acgmeme pack files (MEME9-S3) are the committed files: same SHA-256 and the same byte count.
 Section 'acgmeme pack files'
 foreach ($rel in 'data\packs\acgmeme-add.tsv', 'data\packs\acgmeme.json') {
+    if (-not $files.ContainsKey($rel)) { continue }
+    $repoFile = Join-Path $Repo $rel
+    if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) { Fail 'Files' "missing repository $rel"; continue }
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoFile).Hash.ToLowerInvariant()
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
+    $wantLen = (Get-Item -LiteralPath $repoFile).Length
+    $gotLen = (Get-Item -LiteralPath $files[$rel]).Length
+    Write-Host "$got  $rel ($gotLen bytes; repo $want, $wantLen bytes)"
+    if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, the repository file has $want" }
+    if ($gotLen -ne $wantLen) { Fail 'Files' "$rel has $gotLen bytes, the repository file has $wantLen" }
+}
+
+# The symbol menu data and its CC BY 4.0 license text (SYMBOL-MENU-1, SEC-SM-06) match the committed files byte for byte.
+Section 'Symbol menu data and license'
+foreach ($rel in 'data\lexicon\chewing-symbols.dat', 'LICENSES\libchewing-data-CC-BY-4.0.txt') {
     if (-not $files.ContainsKey($rel)) { continue }
     $repoFile = Join-Path $Repo $rel
     if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) { Fail 'Files' "missing repository $rel"; continue }
@@ -614,7 +629,17 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
             }
         }
     }
-    if ($text -match 'chewing-symbols\.dat') { Fail 'Attribution' 'attribution text must not name chewing-symbols.dat (not shipped on Windows)' }
+    $chewingParas = [regex]::Matches($text, '(?m)^chewing-symbols\.dat:.*\n(?:  .*\n?)*')
+    if ($chewingParas.Count -ne 1) {
+        Fail 'Attribution' "expected exactly one chewing-symbols.dat attribution paragraph, found $($chewingParas.Count)"
+    } else {
+        $para = $chewingParas[0].Value
+        foreach ($req in 'chewing-symbols.dat', 'libchewing-data', 'CC BY 4.0', 'libchewing-data-CC-BY-4.0.txt') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "chewing-symbols.dat paragraph missing '$req'"
+            }
+        }
+    }
     if ($text -match 'Sparkle') { Fail 'Attribution' 'attribution text must not name Sparkle (not shipped on Windows)' }
 }
 

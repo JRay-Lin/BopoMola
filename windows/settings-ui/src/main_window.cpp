@@ -521,6 +521,20 @@ void MainWindow::UpdateDynamicControls() {
                 L"微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點（切回 Mac 習慣時套用此設定）。");
         }
     }
+    const bool symbolMenuEnabled = (s.layout == 0 || s.layout == 1);
+    setToggleEnabled(m_ctrls.symbolMenuToggle, symbolMenuEnabled);
+    if (m_ctrls.symbolMenuSubtitle) {
+        if (!symbolMenuEnabled) {
+            m_ctrls.symbolMenuSubtitle.Text(
+                L"僅適用於注音鍵盤排列（雙拼與漢語拼音維持原有 ` 標點前導鍵；已保留設定值）。");
+        } else if (s.key_scheme == 1) {
+            m_ctrls.symbolMenuSubtitle.Text(
+                L"中文狀態下按 ` 開啟兩層分類特殊符號選單（方向鍵、數字鍵或滑鼠選取，Esc／Backspace 關閉）；開啟後取代原本的 ` 全形符號前導鍵。");
+        } else {
+            m_ctrls.symbolMenuSubtitle.Text(
+                L"中文狀態下按 ` 開啟兩層分類特殊符號選單（方向鍵、數字鍵或滑鼠選取，Esc／Backspace 關閉）；關閉時維持按 ` 輸入間隔號「·」。");
+        }
+    }
     const bool spaceBehEnabled = (s.layout == 0 || s.layout == 1);
     if (m_ctrls.spaceBehaviorCombo) {
         m_ctrls.spaceBehaviorCombo.IsEnabled(spaceBehEnabled);
@@ -1090,6 +1104,32 @@ mux::UIElement MainWindow::BuildPage0General() {
             L"",
             rightPanel,
             &m_ctrls.ctrlPunctSubtitle));
+    }
+    {
+        auto symbolMenuBinding = MakeToggle(
+            251,
+            L"按 ` 開啟特殊符號表",
+            s.symbol_menu,
+            [this](bool on) {
+                if (m_syncing || m_state.settings.layout == 2 || m_state.settings.layout == 3) {
+                    return;
+                }
+                m_state.settings.symbol_menu = on;
+                sj_settings_write_dword("SymbolMenu", on ? 1u : 0u);
+            });
+        m_ctrls.symbolMenuToggle = symbolMenuBinding;
+
+        muxc::StackPanel rightPanel;
+        rightPanel.Orientation(muxc::Orientation::Horizontal);
+        rightPanel.Spacing(12.0);
+        rightPanel.Children().Append(symbolMenuBinding.stateLabel);
+        rightPanel.Children().Append(symbolMenuBinding.toggle);
+
+        root.Children().Append(MakeSettingCard(
+            L"按 ` 開啟特殊符號表",
+            L"",
+            rightPanel,
+            &m_ctrls.symbolMenuSubtitle));
     }
     {
         auto spaceBehCombo = MakeCombo(

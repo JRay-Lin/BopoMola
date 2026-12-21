@@ -1137,6 +1137,7 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.abbreviation != b.abbreviation
         || a.punct_layout.min(3) != b.punct_layout.min(3)
         || a.ctrl_punct != b.ctrl_punct
+        || a.symbol_menu != b.symbol_menu
         || a.space_behavior.min(2) != b.space_behavior.min(2)
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
         || affects_w3_english_setter(a, b)
@@ -1204,6 +1205,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
     let abbr = u32::from(s.abbreviation);
     let punct_layout = u32::from(s.punct_layout.min(3));
     let ctrl_punct = u32::from(s.ctrl_punct);
+    let symbol_menu = u32::from(s.symbol_menu);
     let space_behavior = u32::from(s.space_behavior.min(2));
     let half_punct = s.effective_half_punct_mask();
     let english = u32::from(s.english);
@@ -1225,6 +1227,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
             && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, punct_layout, o))
             && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, ctrl_punct, o))
+            && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, symbol_menu, o))
             && snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, space_behavior, o))
             && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, half_punct, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, english, o))
@@ -1382,6 +1385,9 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
         if old.ctrl_punct != new.ctrl_punct {
             let _ = snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(new.ctrl_punct), o));
         }
+        if old.symbol_menu != new.symbol_menu {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(new.symbol_menu), o));
+        }
         if old.space_behavior.min(2) != new.space_behavior.min(2) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, u32::from(new.space_behavior.min(2)), o));
         }
@@ -1458,6 +1464,12 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
                 }
                 if old.affects_shuangpin(new) {
                     apply_shuangpin_locked(&mut g, payload, true);
+                }
+                // SEC-SM-04: turning off `symbol_menu` closes an S0 symbol menu (`c.sym != 0`) inside the core,
+                // so clear host composition/window bookkeeping when preedit is empty.
+                if !new.symbol_menu && g.preedit_len == 0 && g.window {
+                    g.composing = false;
+                    g.window = false;
                 }
                 // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
                 next_cfg.learning_status_flags = compute_learning_status_flags(&g);
@@ -3693,6 +3705,7 @@ mod tests {
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
                     && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(s.symbol_menu), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -3868,6 +3881,7 @@ mod tests {
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
                     && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(s.symbol_menu), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -4297,5 +4311,169 @@ mod tests {
             after_commit.handled && after_commit.commit == "nihao" && after_commit.preedit.is_empty(),
             "normal Pinyin Shift+Enter still commits raw letters under ShiftEnterCommitOnly",
         );
+    }
+
+    #[test]
+    fn symbol_menu_in_place_hot_reload_and_s0_may_eat() {
+        use crate::keys::{map_key, may_eat, may_eat_either, passthrough_ascii, Mods};
+
+        // 1. Settings classification: `symbol_menu` is in-place only (not rebuild, not ClientConfig).
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.symbol_menu = true;
+        check(affects_in_place_setter(&a, &b), "symbol_menu affects in-place setter");
+        check(!affects_rebuild(&a, &b), "symbol_menu does not trigger engine rebuild");
+        check(!a.affects_client_config(&b), "symbol_menu does not alter ClientConfig (PROTO stays 18)");
+
+        // 2. Live host in-place hot-reload: does not bump eng_gen, and turning off while S0 symbol menu
+        //    is open clears g.composing and g.window (SEC-SM-04).
+        let dir = repo_root().join("data").join("lexicon");
+        let mut s = Settings::default();
+        s.key_scheme = 1;
+        s.layout = 0;
+        s.symbol_menu = false;
+        let mut raw_e: *mut ShanjieEngine = ptr::null_mut();
+        let c_dir = CString::new(dir.to_str().need("utf8")).need("cstr");
+        // SAFETY: `c_dir` points to `data/lexicon`; `raw_e` is wrapped in `EngineBox` and installed under `SHARED`.
+        let rc = unsafe { core_ffi::shanjie_engine_new(c_dir.as_ptr(), 0, &mut raw_e) };
+        check(rc == 0 && !raw_e.is_null(), "engine_new succeeds");
+        // SAFETY: live engine handle exclusively owned here before installing into `SHARED`.
+        check(unsafe { apply_active_setters_raw(raw_e, &s) }, "initial setters succeed");
+        let eng_box = EngineBox { ptr: raw_e, layout: 0, loaded_packs_mask: 0 };
+        let prev_state = {
+            let mut g = lock_wait();
+            let prev = (
+                g.eng.take(),
+                g.settings.take(),
+                g.owner.take(),
+                g.composing,
+                g.window,
+                g.preedit_len,
+                g.live_layout,
+            );
+            g.eng = Some(eng_box);
+            g.settings = Some(s.clone());
+            g.owner = None;
+            g.composing = false;
+            g.window = false;
+            g.preedit_len = 0;
+            g.live_layout = 0;
+            g.client_config = s.to_client_config(g.config_gen, g.rerank_levels_mask, 0);
+            prev
+        };
+        let eng_gen_before = {
+            let g = lock_wait();
+            g.eng_gen
+        };
+        // Turn symbol_menu on in place -> eng_gen unchanged; pressing ` opens S0 symbol menu (preedit empty, window true).
+        s.symbol_menu = true;
+        let _ = apply_settings_in_place(&s);
+        {
+            let g = lock_wait();
+            check(g.eng_gen == eng_gen_before, "enabling symbol_menu does not increment eng_gen");
+        }
+        let open_out = match key(Owner { conn: 1, ctx: 1 }, chr('`')) {
+            Answer::Out(o) => o,
+            _ => panic!("S0 ` must return Answer::Out"),
+        };
+        check(open_out.handled && open_out.preedit.is_empty() && open_out.candidate_selected == 0, "S0 ` opens symbol menu");
+        {
+            let g = lock_wait();
+            check(g.composing && g.window && g.preedit_len == 0, "host tracks S0 symbol menu as composing=true, window=true, preedit_len=0");
+        }
+        // Turn symbol_menu off in place while S0 symbol menu is open -> eng_gen unchanged AND g.composing/g.window cleared (SEC-SM-04)!
+        s.symbol_menu = false;
+        let _ = apply_settings_in_place(&s);
+        {
+            let mut g = lock_wait();
+            check(g.eng_gen == eng_gen_before, "disabling symbol_menu does not increment eng_gen");
+            check(!g.composing && !g.window && g.preedit_len == 0, "SEC-SM-04: disabling symbol_menu clears S0 g.composing and g.window");
+            // Restore prior SHARED state for sibling tests.
+            g.eng = prev_state.0;
+            g.settings = prev_state.1;
+            g.owner = prev_state.2;
+            g.composing = prev_state.3;
+            g.window = prev_state.4;
+            g.preedit_len = prev_state.5;
+            g.live_layout = prev_state.6;
+        }
+
+        // 3. Full `may_eat` vs core parity matrix for `symbol_menu = true` in both empty (S0) and open S0 symbol menu
+        //    (`composing = false, window = true`) across scheme 0/1, Standard/ETen, and half/full width (SEC-SM-02).
+        struct RawEngine(*mut ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: owned by this test.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+        let mut vks: Vec<u32> = vec![0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x09, 0x21, 0x22, 0x70, 0xA0, 0x10];
+        vks.extend(0x30..=0x39);
+        vks.extend(0x41..=0x5A);
+        vks.extend(0x60..=0x6F);
+        vks.extend(0xBA..=0xC0);
+        vks.extend(0xDB..=0xDE);
+
+        for layout in [0u8, 1] {
+            let mut raw: *mut ShanjieEngine = ptr::null_mut();
+            // SAFETY: `c_dir` points to `data/lexicon`.
+            let rc = unsafe { core_ffi::shanjie_engine_new(c_dir.as_ptr(), u32::from(layout), &mut raw) };
+            check(rc == 0 && !raw.is_null(), "Zhuyin engine initializes");
+            let eng = RawEngine(raw);
+            let e = eng.0;
+            for scheme in [0u8, 1] {
+                let mut cfg_s = Settings::default();
+                cfg_s.layout = layout;
+                cfg_s.key_scheme = scheme;
+                cfg_s.symbol_menu = true;
+                cfg_s.candidate_vertical = true;
+                // SAFETY: exclusive ownership of `e`.
+                check(unsafe { apply_active_setters_raw(e, &cfg_s) }, "apply_active_setters_raw succeeds");
+                let cfg = cfg_s.to_client_config(1, 0, LEARNING_STATUS_UNAVAILABLE);
+                for full_width in [false, true] {
+                    for (state_name, open_menu, window) in [("empty", false, false), ("s0_symbol_menu", true, true)] {
+                        for &vk in &vks {
+                            for bits in 0..8u32 {
+                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                                let Some(k) = map_key(vk, mods, window) else { continue };
+                                // SAFETY: exclusive ownership of `e`.
+                                check(unsafe { reset(e) }, "reset succeeds");
+                                check(unsafe { snap(|o| core_ffi::shanjie_engine_set_full_width(e, u32::from(full_width), o)) }, "set_full_width succeeds");
+                                if open_menu {
+                                    let opened = send_key(e, chr('`'));
+                                    check(opened.handled && opened.preedit.is_empty() && opened.candidate_selected == 0, "S0 symbol menu opens");
+                                }
+                                let out = send_key(e, k);
+                                let core_takes = out.handled || !out.commit.is_empty();
+                                let eat = may_eat(&cfg, false, window, full_width, k);
+                                let what = format!("symbol_menu=true scheme={scheme} layout={layout} fw={full_width} {state_name} vk={vk:#x} mods={bits}");
+                                check(!core_takes || eat, &format!("{what}: core takes key, may_eat must say true"));
+                                let allow_caps_shift_letter = scheme == 1 && window && mods.shift && !mods.ctrl && (0x41..=0x5A).contains(&vk);
+                                if mods.caps {
+                                    if allow_caps_shift_letter {
+                                        check(eat && core_takes, &format!("{what}: SEC-SM-02 scheme 1 S0 symbol menu Caps+Shift+letter must be eaten"));
+                                    } else {
+                                        check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must pass through"));
+                                    }
+                                }
+                                if !window {
+                                    check(!eat || core_takes, &format!("{what}: empty may_eat must not eat key core passes through"));
+                                    if !full_width {
+                                        check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either must match"));
+                                    }
+                                } else if eat && !out.handled && out.preedit.is_empty() && out.candidate_selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                                    let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                                        || (0x30..=0x39).contains(&vk)
+                                        || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                                    if is_printable_vk {
+                                        check(passthrough_ascii(vk, mods).is_some(), &format!("{what}: Rule 21 passthrough mapped"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

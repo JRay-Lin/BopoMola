@@ -98,6 +98,7 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_u8("layout", s.layout);
     o.kv_u8("punct_layout", s.punct_layout);
     o.kv_bool("ctrl_punct", s.ctrl_punct);
+    o.kv_bool("symbol_menu", s.symbol_menu);
     o.kv_u8("space_behavior", s.space_behavior);
     o.kv_bool("shift_enter_commit_only", s.shift_enter_commit_only);
     o.kv_bool("half_punct", s.half_punct);
@@ -856,7 +857,7 @@ mod tests {
         VAL_ENGLISH, VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME,
         VAL_LAYOUT, VAL_PACK_ACG, VAL_PACK_ACGMEME, VAL_PACK_ASTRO, VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_LEGAL, VAL_PACK_MEDICAL, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PREDICTION, VAL_PROFILE_MODE,
         VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_ENTER_COMMIT_ONLY, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_SHUANGPIN_CUSTOM_GEN, VAL_SHUANGPIN_CUSTOM_NAME, VAL_SHUANGPIN_SCHEME, VAL_SIMPLIFIED_OUTPUT,
-        VAL_SPACE_BEHAVIOR, VAL_TONE3_SANDHI, VAL_ASSET_MODE,
+        VAL_SPACE_BEHAVIOR, VAL_SYMBOL_MENU, VAL_TONE3_SANDHI, VAL_ASSET_MODE,
     };
 
     #[test]
@@ -890,7 +891,7 @@ mod tests {
         let running = vec!["notepad.exe".to_owned(), "wt.exe".to_owned()];
 
         let json = build_state_json(&s, None, &upd, host_cfg, false, Some("2026-10-22"), &models, &running, "alt_shift");
-        assert!(json.contains(r#""key_scheme":1,"layout":0,"punct_layout":0,"ctrl_punct":false,"space_behavior":0,"shift_enter_commit_only":false"#));
+        assert!(json.contains(r#""key_scheme":1,"layout":0,"punct_layout":0,"ctrl_punct":false,"symbol_menu":false,"space_behavior":0,"shift_enter_commit_only":false"#));
         assert!(json.contains(r#""half_punct_default_mask":6330879"#));
         assert!(json.contains(r#""app_profiles":[{"name":"code.exe","mode":1},{"name":"notepad.exe","mode":0}]"#));
         assert!(json.contains(r#""candidate_forward":false,"prediction":true"#));
@@ -931,12 +932,13 @@ mod tests {
         let mut s_fwd = Settings::default();
         assert!(s_fwd.shift_toggle);
         s_fwd.ctrl_punct = true;
+        s_fwd.symbol_menu = true;
         s_fwd.space_behavior = 1;
         s_fwd.shift_enter_commit_only = true;
         s_fwd.candidate_forward = true;
         s_fwd.candidate_size = 2;
         let json_fwd = build_state_json(&s_fwd, None, &upd, host_cfg, false, None, &models, &running, "none");
-        assert!(json_fwd.contains(r#""ctrl_punct":true,"space_behavior":1,"shift_enter_commit_only":true"#));
+        assert!(json_fwd.contains(r#""ctrl_punct":true,"symbol_menu":true,"space_behavior":1,"shift_enter_commit_only":true"#));
         assert!(json_fwd.contains(r#""candidate_forward":true,"prediction":true"#));
         assert!(json_fwd.contains(r#""candidate_vertical":true,"candidate_size":2,"diag_log":true"#));
         assert!(json_fwd.contains(r#""shift_toggle":true,"shift_side":0"#));
@@ -959,12 +961,13 @@ mod tests {
     }
 
     #[test]
-    fn dword_allowlist_accepts_all_41_settings_keys_and_rejects_unknown_or_update_keys() {
-        let all_41 = [
+    fn dword_allowlist_accepts_all_42_settings_keys_and_rejects_unknown_or_update_keys() {
+        let all_42 = [
             VAL_KEY_SCHEME,
             VAL_LAYOUT,
             VAL_PUNCT_LAYOUT,
             VAL_CTRL_PUNCT,
+            VAL_SYMBOL_MENU,
             VAL_SPACE_BEHAVIOR,
             VAL_SHIFT_ENTER_COMMIT_ONLY,
             VAL_HALF_PUNCT,
@@ -1003,10 +1006,13 @@ mod tests {
             VAL_SHUANGPIN_SCHEME,
             VAL_ASSET_MODE,
         ];
-        assert_eq!(all_41.len(), 41);
-        for key in all_41 {
+        assert_eq!(all_42.len(), 42);
+        for key in all_42 {
             assert!(helpers::validate_settings_dword(key, 1).is_some(), "{key} must be allowlisted");
         }
+        assert_eq!(helpers::validate_settings_dword(VAL_SYMBOL_MENU, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SYMBOL_MENU, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SYMBOL_MENU, 42), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 0), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 1), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 42), Some(1));

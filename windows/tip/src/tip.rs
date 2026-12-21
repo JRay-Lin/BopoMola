@@ -236,6 +236,9 @@ pub(crate) trait PendingKeySessionPort<S> {
     fn note_unhandled_passthrough(&mut self, vk: u32, mods: Mods);
     fn update_last_preedit(&mut self, out: &Out);
     fn capture_ui_action(&mut self, out: &Out, t_out: u64) -> RowAction<S>;
+    fn action_has_cand(&self, action: &RowAction<S>) -> bool {
+        matches!(action, RowAction::Replace(Some(_)))
+    }
     fn now_us(&self) -> u64;
     fn record_timing(&mut self, event: u32, a: u64, b: u64);
     fn reap_pending_key(&mut self, wait_ms: Option<u64>) -> ReapResult;
@@ -289,9 +292,16 @@ pub(crate) fn apply_key_out_port<S, P: PendingKeySessionPort<S>>(
         out.handled
     };
     port.update_last_preedit(out);
-    let page_keys_open = keys::page_keys_open(out);
-    let sel_open = out.candidate_selected >= 0;
-    let action = port.capture_ui_action(out, t_out);
+    let mut page_keys_open = keys::page_keys_open(out);
+    let mut sel_open = out.candidate_selected >= 0;
+    let mut action = port.capture_ui_action(out, t_out);
+    // SEC-SM-01 / §2.3: never leave an invisible S0 symbol menu modal open when candidate capture was suppressed or failed.
+    if !port.has_comp() && sel_open && !port.action_has_cand(&action) {
+        port.release_host();
+        sel_open = false;
+        page_keys_open = false;
+        action = RowAction::Hide;
+    }
     Ok(KeyApplied {
         ran: true,
         eaten,
@@ -409,7 +419,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     };
     let composing_or_sel_after = composing_after || sel_after;
 
-    if ascii_mode && !composing_after {
+    if ascii_mode && !composing_or_sel_after {
         let eaten = if let Some(ch) = keys::passthrough_ascii(vk, mods) {
             port.insert_passthrough_ascii(ch, vk, mods)
         } else {
@@ -452,7 +462,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     // instead of letting IMM32/CUAS swallow VK_PROCESSKEY.
     let k1_claimed_composing = composing_or_sel_after || outcome_n.is_some();
 
-    match port.send_key(k2, composing_after, allow_learning, left_context) {
+    match port.send_key(k2, composing_or_sel_after, allow_learning, left_context) {
         Reply::Out(out_k1) => {
             let t_out_k1 = port.now_us();
             let meta_k1 = PendingKeyMeta {
@@ -632,6 +642,8 @@ pub(crate) trait ToggleDocModePort {
     fn add_ascii_dim(&mut self);
     fn toggle_ascii_dim(&mut self) -> bool;
     fn has_comp(&self) -> bool;
+    /// Zero-`SYNC_WRITE` teardown of an S0 symbol menu (`comp.is_none()`) before updating `OPENCLOSE` / showing mode hint (SEC-SM-03).
+    fn release_s0_sel_if_open(&mut self) {}
     fn sync_read_show_hint(&mut self, ascii: bool);
     fn sync_write_set_ascii(&mut self, new_on: bool) -> std::result::Result<(), ()>;
     fn on_toggle_shown(&mut self);
@@ -651,6 +663,7 @@ pub(crate) fn run_toggle_doc_english_mode<P: ToggleDocModePort>(port: &mut P) {
                 return;
             }
         } else {
+            port.release_s0_sel_if_open();
             port.sync_read_show_hint(false);
         }
         port.on_toggle_shown();
@@ -669,9 +682,8 @@ pub(crate) fn run_toggle_doc_english_mode<P: ToggleDocModePort>(port: &mut P) {
             port.set_keyboard_open(false);
         }
     } else {
-        // S0 idle: keep GUID_COMPARTMENT_KEYBOARD_OPENCLOSE in lockstep with ascii_dims (OC=0 for
-        // English, OC=1 for Chinese) so Ctrl+Space flips 0 -> 1 natively with zero re-entrant
-        // SetValue inside ITfCompartmentEventSink::OnChange.
+        // S0 idle: release any open S0 symbol menu with zero SYNC_WRITE, then keep OPENCLOSE in lockstep with ascii_dims.
+        port.release_s0_sel_if_open();
         if new_on {
             port.set_keyboard_open(false);
         }
@@ -1327,6 +1339,9 @@ pub struct TextService {
     page_keys_open: Cell<bool>,
     /// `candidate_selected >= 0`: passed to `poller.tick` and `may_eat` (covers candidate window and entered prediction row).
     sel_open: Cell<bool>,
+    /// Context owning an S0 candidate window (`sel_open && comp.is_none()`, e.g. two-level symbol menu);
+    /// mutated only through `set_sel_state` / `take_sel_ctx` so COM `Release` never runs inside a `RefCell` borrow (SEC-SM-03).
+    sel_ctx: RefCell<Option<ITfContext>>,
     /// Document managers this thread has already focused: the keyboard is opened only the first time each one gets focus, so a state
     /// the user changed later (for example Ctrl+Space in that window) is kept. Holding the references keeps their addresses unique;
     /// a manager is removed when TSF uninitialises it (`OnUninitDocumentMgr`), and the list is cleared on Deactivate.
@@ -1622,8 +1637,9 @@ impl poll::Port for PollSession<'_> {
     }
     fn on_snapshot(&mut self, out: &Out) {
         self.svc.page_keys_open.set(keys::page_keys_open(out));
-        self.svc.sel_open.set(out.candidate_selected >= 0);
-        let action = match self.svc.comp.borrow().as_ref().map(|c| c.ctx.clone()) {
+        let comp_ctx = self.svc.comp.borrow().as_ref().map(|c| c.ctx.clone());
+        self.svc.set_sel_state(out.candidate_selected >= 0, comp_ctx.as_ref());
+        let action = match comp_ctx {
             Some(ctx) => {
                 let ascii_mode = !self.svc.keyboard_open() || self.svc.is_ascii_mode(&ctx);
                 capture_action(self.ec, &ctx, &self.svc.comp, &self.svc.last_anchor, out, self.t_out.get(), false, ascii_mode)
@@ -1648,7 +1664,7 @@ impl poll::Port for PollSession<'_> {
         }
         client::close();
         self.svc.page_keys_open.set(false);
-        self.svc.sel_open.set(false);
+        self.svc.set_sel_state(false, None);
         self.svc.last_char_kind.set(LastCharKind::Unknown);
         self.svc.invalidate_presentation();
         self.svc.kill_inertia_timer();
@@ -1687,6 +1703,7 @@ impl TextService {
             last_preedit: RefCell::new((Vec::new(), 0, None)),
             page_keys_open: Cell::new(false),
             sel_open: Cell::new(false),
+            sel_ctx: RefCell::new(None),
             seen_dims: RefCell::new(Vec::new()),
             ascii_dims: RefCell::new(Vec::new()),
             full_width_ctxs: RefCell::new(FullWidthTracker::new()),
@@ -1727,6 +1744,29 @@ impl TextService {
     fn clear_pending_key_meta(&self) {
         let _old_meta = self.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take());
         let _old_ctx = self.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.take());
+    }
+
+    /// Atomically updates `sel_open` and `sel_ctx`: tracks `ctx` iff `sel_open && comp.is_none()`.
+    /// Uses `try_borrow_mut()` and drops any replaced `ITfContext` strictly outside the `RefCell` borrow
+    /// so panic unwind or COM `Release` re-entrancy cannot double-borrow `sel_ctx` (SEC-SM-03).
+    fn set_sel_state(&self, sel_open: bool, ctx: Option<&ITfContext>) {
+        self.sel_open.set(sel_open);
+        let next = if sel_open && self.comp.try_borrow().ok().is_some_and(|c| c.is_none()) {
+            ctx.cloned()
+        } else {
+            None
+        };
+        let prev = self
+            .sel_ctx
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+        drop(prev);
+    }
+
+    /// Takes `sel_ctx` out of its `RefCell` without holding the borrow when the caller drops the COM pointer.
+    fn take_sel_ctx(&self) -> Option<ITfContext> {
+        self.sel_ctx.try_borrow_mut().ok().and_then(|mut slot| slot.take())
     }
 
     /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
@@ -2257,6 +2297,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         let ascii_mode = !self.svc.keyboard_open() || self.svc.is_ascii_mode(self.ctx);
         capture_action(self.ec, self.ctx, &self.svc.comp, &self.svc.last_anchor, out, t_out, self.suppress_cand.get(), ascii_mode)
     }
+    fn action_has_cand(&self, action: &RowAction<PopupShow>) -> bool {
+        matches!(action, RowAction::Replace(Some(PopupShow::Cand(_))))
+    }
     fn now_us(&self) -> u64 {
         timing::now_us()
     }
@@ -2312,17 +2355,20 @@ fn capture_action(
     let cfg = client::config().unwrap_or_default();
     if !out.candidates.is_empty() {
         let comp = comp_slot.borrow().clone();
-        let show = comp
-            .as_ref()
-            .and_then(|c| {
-                let mut cache = *last_anchor.borrow();
-                let res = cand::capture(ec, ctx, &c.composition, out, &cfg, t_out, false, &mut cache);
-                if comp_slot.borrow().as_ref().is_some_and(|cur| same_com_identity(&cur.composition, &c.composition)) {
-                    *last_anchor.borrow_mut() = cache;
-                }
-                res
-            })
-            .map(PopupShow::Cand);
+        let show = if let Some(c) = comp.as_ref() {
+            let mut cache = *last_anchor.borrow();
+            let res = cand::capture(ec, ctx, Some(&c.composition), out, &cfg, t_out, false, &mut cache);
+            if comp_slot.borrow().as_ref().is_some_and(|cur| same_com_identity(&cur.composition, &c.composition)) {
+                *last_anchor.borrow_mut() = cache;
+            }
+            res
+        } else if out.candidate_selected >= 0 {
+            let mut cache = CompAnchorCache::default();
+            cand::capture(ec, ctx, None, out, &cfg, t_out, false, &mut cache)
+        } else {
+            None
+        }
+        .map(PopupShow::Cand);
         return poll::row_action_for(out, show);
     }
     if should_show_break_hint(out, ascii_mode) {
@@ -2368,11 +2414,16 @@ impl CtrlASessionPort for RealCtrlATeardownPort<'_> {
     fn take_and_clear_state(&mut self) -> (bool, u64) {
         let open = self.svc.comp.borrow_mut().take();
         let pending_ctx = self.svc.pending_ctx.borrow_mut().take();
+        let sel_ctx = self.svc.take_sel_ctx();
         let release_ctx = open
             .as_ref()
             .map(|c| ctx_id(&c.ctx))
             .or_else(|| pending_ctx.as_ref().map(ctx_id))
+            .or_else(|| sel_ctx.as_ref().map(ctx_id))
             .unwrap_or(self.me);
+        drop(pending_ctx);
+        drop(sel_ctx);
+        self.svc.set_sel_state(false, None);
         self.svc.clear_null_focus_defer();
         *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
         self.svc.clear_anchor_cache();
@@ -2534,14 +2585,21 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
         }
     }
     fn capture_cand(&mut self, out: &Out, t_out: u64) -> Option<cand::Show> {
-        let comp = self.svc.comp.borrow().clone()?;
+        let comp = self.svc.comp.borrow().clone();
         let cfg = client::config().unwrap_or_default();
-        let mut cache = *self.svc.last_anchor.borrow();
-        let res = cand::capture(self.ec, self.ctx, &comp.composition, out, &cfg, t_out, false, &mut cache);
-        if self.svc.comp.borrow().as_ref().is_some_and(|cur| same_com_identity(&cur.composition, &comp.composition)) {
-            *self.svc.last_anchor.borrow_mut() = cache;
+        if let Some(comp) = comp {
+            let mut cache = *self.svc.last_anchor.borrow();
+            let res = cand::capture(self.ec, self.ctx, Some(&comp.composition), out, &cfg, t_out, false, &mut cache);
+            if self.svc.comp.borrow().as_ref().is_some_and(|cur| same_com_identity(&cur.composition, &comp.composition)) {
+                *self.svc.last_anchor.borrow_mut() = cache;
+            }
+            res
+        } else if out.candidate_selected >= 0 {
+            let mut cache = CompAnchorCache::default();
+            cand::capture(self.ec, self.ctx, None, out, &cfg, t_out, false, &mut cache)
+        } else {
+            None
         }
-        res
     }
     fn capture_hint(&mut self, _out: &Out, t_out: u64) -> Option<cand::HintShow> {
         let comp = self.svc.comp.borrow().clone()?;
@@ -2609,7 +2667,7 @@ impl SetAsciiOuterPort for TextService_Impl {
     }
     fn apply_ui(&self, page_keys_open: bool, sel_open: bool, action: RowAction<PopupShow>) {
         self.page_keys_open.set(page_keys_open);
-        self.sel_open.set(sel_open);
+        self.set_sel_state(sel_open, None);
         self.apply_row_action(action);
     }
     fn key_answered(&self, pending: bool, pred_pending: bool, t_out: u64) {
@@ -3215,7 +3273,8 @@ impl TextService_Impl {
                     svc.handle_cand_action(act);
                 });
                 let mgr = self.ui_elem_mgr();
-                if let Some(retry_show) = cand::present_ui(mgr.as_ref(), show, Some(cb)) {
+                let (retry_show, visible) = cand::present_ui(mgr.as_ref(), show, Some(cb));
+                if let Some(retry_show) = retry_show {
                     if let Some((comp_key, ctx_key)) = comp_keys {
                         let still_valid = self.active.get()
                             && self.presentation.borrow().generation() == ui_gen
@@ -3229,6 +3288,19 @@ impl TextService_Impl {
                             });
                         }
                     }
+                }
+                // SEC-SM-01: if presenting an S0 symbol menu failed (non-UILess host with rect == None or D2D draw error),
+                // release the host immediately so no invisible modal key-eater can remain.
+                if !visible && self.comp.borrow().is_none() && self.sel_open.get() {
+                    let sel_ctx = self.take_sel_ctx();
+                    let release_id = sel_ctx.as_ref().map(ctx_id);
+                    drop(sel_ctx);
+                    if let Some(id) = release_id {
+                        client::release(id);
+                    }
+                    self.set_sel_state(false, None);
+                    self.page_keys_open.set(false);
+                    self.cand_closed();
                 }
             }
             ApplyEffect::Show(PopupShow::Hint(hint)) => {
@@ -3389,15 +3461,15 @@ impl TextService_Impl {
             self.cjk_spacing_active(),
         );
         let outcome = process_pending_timer_reap(&mut port);
-        self.finish_pending_key_reap(expected_ui_gen, outcome);
+        self.finish_pending_key_reap(expected_ui_gen, outcome, Some(&ctx));
         self.note_langbar_sync_if_mismatched();
     }
 
-    fn finish_pending_key_reap(&self, expected_ui_gen: u64, outcome: TimerReapOutcome<PopupShow>) {
+    fn finish_pending_key_reap(&self, expected_ui_gen: u64, outcome: TimerReapOutcome<PopupShow>, ctx: Option<&ITfContext>) {
         match outcome {
             TimerReapOutcome::Applied(applied) => {
                 self.page_keys_open.set(applied.page_keys_open);
-                self.sel_open.set(applied.sel_open);
+                self.set_sel_state(applied.sel_open, ctx);
                 self.schedule_poll_action(expected_ui_gen, applied.action);
                 let comp_open = self.comp.borrow().is_some();
                 if let Ok(mut p) = self.poller.try_borrow_mut() {
@@ -3416,7 +3488,7 @@ impl TextService_Impl {
             }
             TimerReapOutcome::Failed | TimerReapOutcome::ApplyFailed => {
                 self.page_keys_open.set(false);
-                self.sel_open.set(false);
+                self.set_sel_state(false, None);
                 self.invalidate_presentation();
                 self.kill_inertia_timer();
                 if let Ok(mut pr) = self.presentation.try_borrow_mut() {
@@ -3451,7 +3523,7 @@ impl TextService_Impl {
     /// The core's candidate window / prediction row is gone, or the composition it belonged to ended.
     fn cand_closed(&self) {
         self.page_keys_open.set(false);
-        self.sel_open.set(false);
+        self.set_sel_state(false, None);
         self.invalidate_presentation();
         self.clear_layout_retry();
         self.kill_inertia_timer();
@@ -3459,6 +3531,23 @@ impl TextService_Impl {
             pr.clear_inertia();
         }
         cand::hide();
+    }
+
+    /// Zero-`SYNC_WRITE` teardown of an open S0 symbol menu (`comp.is_none()`): releases the host context
+    /// owning `sel_ctx` (or `fallback_ctx`), clears `sel_open`/`sel_ctx`, and hides candidate UI (SEC-SM-03).
+    fn release_s0_sel_if_open(&self, fallback_ctx: Option<&ITfContext>) {
+        let sel_ctx = self.take_sel_ctx();
+        let was_open = self.sel_open.get();
+        if !was_open && sel_ctx.is_none() {
+            return;
+        }
+        let release_id = sel_ctx.as_ref().map(ctx_id).or_else(|| fallback_ctx.map(ctx_id));
+        drop(sel_ctx);
+        if let Some(id) = release_id {
+            client::release(id);
+        }
+        self.set_sel_state(false, None);
+        self.cand_closed();
     }
 
     fn cjk_spacing_active(&self) -> bool {
@@ -4129,6 +4218,9 @@ impl TextService_Impl {
             fn has_comp(&self) -> bool {
                 self.svc.comp.borrow().is_some()
             }
+            fn release_s0_sel_if_open(&mut self) {
+                self.svc.release_s0_sel_if_open(self.ctx_opt);
+            }
             fn sync_read_show_hint(&mut self, ascii: bool) {
                 if let Some(ctx) = self.ctx_opt {
                     self.svc.show_idle_mode_hint(ctx, ascii);
@@ -4193,6 +4285,7 @@ impl TextService_Impl {
             let hint_ctx = top_ctx.as_ref().filter(|ctx| Self::context_usable(ctx));
             self.toggle_doc_english_mode(&dim, hint_ctx);
         } else if self.comp.borrow().is_none() {
+            self.release_s0_sel_if_open(None);
             if let Some(mgr) = self.thread_mgr.borrow().clone() {
                 let want_open = !self.keyboard_open();
                 let _ = self.set_open_val(&mgr, self.tid.get(), want_open);
@@ -4381,6 +4474,9 @@ impl TextService_Impl {
     fn sync_observed_openclose(&self) -> bool {
         let open = self.keyboard_open();
         let prev = self.last_openclose.replace(open);
+        if !open && self.comp.borrow().is_none() && !client::has_pending_key() {
+            self.release_s0_sel_if_open(None);
+        }
         if open != prev && self.comp.borrow().is_none() && !client::has_pending_key() {
             if open {
                 self.unattributed_close.set(false);
@@ -4504,10 +4600,17 @@ impl TextService_Impl {
         self.clear_null_focus_defer();
         let open = self.comp.borrow_mut().take();
         let pending_ctx = self.pending_ctx.borrow_mut().take();
+        let sel_ctx = self.take_sel_ctx();
         *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
         self.clear_anchor_cache();
         self.clear_layout_retry();
-        let release_ctx = open.as_ref().map(|c| ctx_id(&c.ctx)).or_else(|| pending_ctx.as_ref().map(ctx_id));
+        let release_ctx = open
+            .as_ref()
+            .map(|c| ctx_id(&c.ctx))
+            .or_else(|| pending_ctx.as_ref().map(ctx_id))
+            .or_else(|| sel_ctx.as_ref().map(ctx_id));
+        drop(pending_ctx);
+        drop(sel_ctx);
         process_focus_transfer(&mut WinFocusPort(self), release_ctx);
         if let Some(c) = open {
             doc::end_composition_later(self.tid.get(), c);
@@ -5038,7 +5141,7 @@ impl TextService_Impl {
                 cand::prewarm();
                 if !o.keep_ui {
                     self.page_keys_open.set(o.page_keys_open);
-                    self.sel_open.set(o.sel_open);
+                    self.set_sel_state(o.sel_open, Some(&ctx));
                     self.apply_row_action(o.action);
                 }
                 self.poller.borrow_mut().enter_pending_key(client::now_ms());
@@ -5060,7 +5163,7 @@ impl TextService_Impl {
                     cand::prewarm();
                 }
                 self.page_keys_open.set(o.page_keys_open);
-                self.sel_open.set(o.sel_open);
+                self.set_sel_state(o.sel_open, Some(&ctx));
                 self.apply_row_action(o.action);
             }
             if o.ran {
@@ -5197,7 +5300,7 @@ impl TextService_Impl {
                 Vec::new()
             };
             let fw_before = svc.is_full_width_ctx(&ctx2);
-            let reply = client::key(me, k, composing, allow_learning, left_context);
+            let reply = client::key(me, k, composing_before, allow_learning, left_context);
             // Event 66 starts when the answer is in hand.
             let t_out = timing::now_us();
             let out = match reply {
@@ -5221,15 +5324,19 @@ impl TextService_Impl {
                     return Ok(());
                 }
                 Reply::Pass => {
-                    // docs/spec/windows-tip.md §5.6, first row: with a composition open, the host's state for it is gone or out of reach.
-                    // The composition ends here (underline off, the text stays) and the key is eaten. Without one the key goes to the app.
+                    // docs/spec/windows-tip.md §5.6, first row: with a composition or S0 symbol menu open, the host's state
+                    // is gone or out of reach. End composition/menu and eat the key; without either, pass the key on.
                     svc.last_char_kind.set(LastCharKind::Unknown);
                     svc.clear_anchor_cache();
                     svc.clear_layout_retry();
                     let open = svc.comp.borrow_mut().take();
+                    let was_sel_open = svc.sel_open.get();
+                    svc.set_sel_state(false, None);
                     *svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                     if let Some(c) = open {
                         end_stale(ec, &ctx2, tid, c);
+                        o2.set(Outcome { eaten: true, ..Default::default() });
+                    } else if was_sel_open {
                         o2.set(Outcome { eaten: true, ..Default::default() });
                     }
                     return Ok(());
@@ -5282,9 +5389,16 @@ impl TextService_Impl {
                     svc.last_char_kind.set(kind);
                     svc.record_last_preedit(&out, hl_applied);
                     // The text rectangle can only be read inside this session; the window itself is touched after it (docs/spec/windows-tip.md §3.15).
-                    let page_keys_open = keys::page_keys_open(&out);
-                    let sel_open = out.candidate_selected >= 0;
-                    let action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand, ascii_mode);
+                    let mut page_keys_open = keys::page_keys_open(&out);
+                    let mut sel_open = out.candidate_selected >= 0;
+                    let mut action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand, ascii_mode);
+                    // SEC-SM-01 / §2.3: if S0 symbol menu capture was suppressed or returned None, release host immediately.
+                    if svc.comp.borrow().is_none() && sel_open && !matches!(action, RowAction::Replace(Some(PopupShow::Cand(_)))) {
+                        client::release(me);
+                        sel_open = false;
+                        page_keys_open = false;
+                        action = RowAction::Hide;
+                    }
                     let fw_hint = if fw_toggled && !privacy.blocks_hint() {
                         let hint_comp = svc.comp.borrow().clone();
                         modehint::capture_from_context(ec, &ctx2, hint_comp.as_ref().map(|c| &c.composition))
@@ -5359,7 +5473,7 @@ impl TextService_Impl {
             }
             if granted.is_ok() {
                 self.page_keys_open.set(o.page_keys_open);
-                self.sel_open.set(o.sel_open);
+                self.set_sel_state(o.sel_open, Some(&ctx));
                 self.apply_row_action(o.action);
             } else {
                 self.cand_closed();
@@ -5484,7 +5598,7 @@ impl TextService_Impl {
                                     self.poll_sync();
                                 } else if o.ran {
                                     self.page_keys_open.set(o.page_keys_open);
-                                    self.sel_open.set(o.sel_open);
+                                    self.set_sel_state(o.sel_open, Some(&ctx));
                                     self.apply_row_action(o.action);
                                     let comp_open = self.comp.borrow().is_some();
                                     self.poller.borrow_mut().key_answered(o.pending && comp_open, o.pred_pending && comp_open, client::now_ms(), o.t_out, timing::record);
@@ -5520,7 +5634,13 @@ impl TextService_Impl {
                 }
                 self.poller.borrow_mut().key();
                 self.invalidate_presentation();
-                let Some(ctx) = self.comp.borrow().as_ref().map(|c| c.ctx.clone()) else {
+                let ctx = self
+                    .comp
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.ctx.clone())
+                    .or_else(|| if self.sel_open.get() { self.sel_ctx.borrow().clone() } else { None });
+                let Some(ctx) = ctx else {
                     self.cand_closed();
                     self.poll_ended();
                     self.sync_layout_sink_for_comp();
@@ -5536,17 +5656,39 @@ impl TextService_Impl {
                 let (o2, ctx2) = (outcome.clone(), ctx.clone());
                 let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
                     let svc = svc.get();
-                    if !svc.comp.borrow().as_ref().is_some_and(|c| c.ctx.as_raw() == ctx2.as_raw()) {
+                    let has_comp = svc.comp.borrow().as_ref().is_some_and(|c| same_com_identity(&c.ctx, &ctx2));
+                    let has_s0_sel = !has_comp
+                        && svc.comp.borrow().is_none()
+                        && svc.sel_open.get()
+                        && svc.sel_ctx.borrow().as_ref().is_some_and(|c| same_com_identity(c, &ctx2));
+                    if !has_comp && !has_s0_sel {
                         return Ok(());
                     }
-                    let comp_range = svc.comp.borrow().as_ref().and_then(|c| {
-                        // SAFETY: live composition verified above to belong to `ctx2` in `ec`.
-                        unsafe { c.composition.GetRange().ok() }
-                    });
+                    let comp_range = if has_comp {
+                        svc.comp.borrow().as_ref().and_then(|c| {
+                            // SAFETY: live composition verified above to belong to `ctx2` in `ec`.
+                            unsafe { c.composition.GetRange().ok() }
+                        })
+                    } else {
+                        None
+                    };
                     // WIN-W4 §1.3 (F8): sample `GUID_PROP_INPUTSCOPE` & Win32 Edit/RichEdit `ES_PASSWORD` inside the sync edit session.
                     // SAFETY: `ec` is the active edit session cookie for `ctx2`.
                     let privacy = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
                     svc.last_field_sensitive.set(!privacy.allow_learning);
+                    // SEC-SM-03(3): in S0 symbol menu, if the field turned into a password/PIN field, abort immediately without sending pick/page/Expand.
+                    if !has_comp && privacy.suppress_cand {
+                        client::release(me);
+                        o2.set(Outcome {
+                            ran: true,
+                            eaten: false,
+                            page_keys_open: false,
+                            sel_open: false,
+                            action: RowAction::Hide,
+                            ..Default::default()
+                        });
+                        return Ok(());
+                    }
                     let reply = match action {
                         cand::CandAction::Pick(index) => client::pick(me, index),
                         cand::CandAction::Page(delta) => client::page(me, delta),
@@ -5635,9 +5777,16 @@ impl TextService_Impl {
                         Ok(hl_applied) => {
                             svc.last_char_kind.set(kind);
                             svc.record_last_preedit(&out, hl_applied);
-                            let page_keys_open = keys::page_keys_open(&out);
-                            let sel_open = out.candidate_selected >= 0;
-                            let action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand, !svc.keyboard_open() || svc.is_ascii_mode(&ctx2));
+                            let mut page_keys_open = keys::page_keys_open(&out);
+                            let mut sel_open = out.candidate_selected >= 0;
+                            let mut action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand, !svc.keyboard_open() || svc.is_ascii_mode(&ctx2));
+                            // SEC-SM-01 / §2.3: if S0 symbol menu capture was suppressed or returned None, release host immediately.
+                            if svc.comp.borrow().is_none() && sel_open && !matches!(action, RowAction::Replace(Some(PopupShow::Cand(_)))) {
+                                client::release(me);
+                                sel_open = false;
+                                page_keys_open = false;
+                                action = RowAction::Hide;
+                            }
                             o2.set(Outcome {
                                 ran: true,
                                 eaten: out.handled,
@@ -5688,7 +5837,7 @@ impl TextService_Impl {
                     if granted.is_ok() {
                         if !o.keep_ui {
                             self.page_keys_open.set(o.page_keys_open);
-                            self.sel_open.set(o.sel_open);
+                            self.set_sel_state(o.sel_open, Some(&ctx));
                             self.apply_row_action(o.action);
                         }
                     } else {
@@ -5766,7 +5915,7 @@ impl TextService_Impl {
                 self.clear_layout_retry();
                 // The window goes with the composition; this runs inside an edit session, so the window hides a moment later from its own timer (cand.rs).
                 self.page_keys_open.set(false);
-                self.sel_open.set(false);
+                self.set_sel_state(false, None);
                 self.invalidate_presentation();
                 self.kill_inertia_timer();
                 if let Ok(mut pr) = self.presentation.try_borrow_mut() {
@@ -5873,7 +6022,10 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             }
             if matches_last_focus {
                 self.clear_null_focus_defer();
-                if self.comp.borrow().is_some() || self.pending_ctx.borrow().is_some() {
+                if self.comp.borrow().is_some()
+                    || self.pending_ctx.borrow().is_some()
+                    || self.sel_ctx.borrow().is_some()
+                {
                     self.end_own_composition();
                 }
             }
@@ -5983,10 +6135,15 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .borrow()
                 .as_ref()
                 .is_some_and(|c| com_identity_key(c) == popped_key);
-            if matches_layout || matches_comp || matches_pending {
+            let matches_sel = self
+                .sel_ctx
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| com_identity_key(c) == popped_key);
+            if matches_layout || matches_comp || matches_pending || matches_sel {
                 self.clear_anchor_cache();
                 self.clear_layout_retry();
-                if matches_comp || matches_pending {
+                if matches_comp || matches_pending || matches_sel {
                     self.clear_null_focus_defer();
                     self.end_own_composition();
                 } else {
@@ -6075,6 +6232,11 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
             }
             let composing = self.comp.borrow().is_some();
             let has_pending_key = client::has_pending_key();
+            // SEC-SM-03(1): close any open S0 symbol menu with zero SYNC_WRITE whenever OPENCLOSE flips to 0
+            // without an active composition or pending key (covers both SyncEnglishIdle and SyncIconOnly).
+            if !open && !composing && !has_pending_key {
+                self.release_s0_sel_if_open(None);
+            }
             // `OnKillThreadFocus` is about 100 ms late: the foreground queue says where the keyboard is right now.
             let thread_unfocused = self.thread_unfocused.get() || keyboard_elsewhere_now();
             match decide_openclose_change(open, composing, has_pending_key, thread_unfocused) {
@@ -6546,6 +6708,7 @@ mod tests {
         kind_reset_calls: u32,
         unhandled_passthroughs: Vec<u32>,
         empty_escape_applied: bool,
+        suppress_capture: bool,
     }
 
     impl MockTipPort {
@@ -6577,6 +6740,7 @@ mod tests {
                 kind_reset_calls: 0,
                 unhandled_passthroughs: Vec::new(),
                 empty_escape_applied: false,
+                suppress_capture: false,
             }
         }
 
@@ -6644,6 +6808,9 @@ mod tests {
         }
         fn update_last_preedit(&mut self, _out: &Out) {}
         fn capture_ui_action(&mut self, out: &Out, _t_out: u64) -> RowAction<TestShow> {
+            if self.suppress_capture {
+                return RowAction::Hide;
+            }
             let show = (!out.candidates.is_empty()).then(|| TestShow { candidates: out.candidates.clone() });
             crate::poll::row_action_for(out, show)
         }
@@ -7041,6 +7208,7 @@ mod tests {
         set_ascii_calls: Vec<bool>,
         toggle_shown_calls: u32,
         sync_icon_calls: u32,
+        s0_release_calls: u32,
     }
 
     impl ToggleDocModePort for MockToggleDocPort {
@@ -7064,6 +7232,9 @@ mod tests {
         }
         fn has_comp(&self) -> bool {
             self.has_comp
+        }
+        fn release_s0_sel_if_open(&mut self) {
+            self.s0_release_calls += 1;
         }
         fn sync_read_show_hint(&mut self, ascii: bool) {
             self.hints_shown.push(ascii);
@@ -7096,10 +7267,12 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_idle);
         assert!(p_idle.keyboard_open && !p_idle.in_ascii_dim);
         assert!(p_idle.set_ascii_calls.is_empty());
+        assert_eq!(p_idle.s0_release_calls, 1, "REOPEN without comp releases any open S0 symbol menu with zero SYNC_WRITE");
         assert_eq!(p_idle.hints_shown, vec![false]);
         assert_eq!(p_idle.toggle_shown_calls, 1);
         assert_eq!(p_idle.sync_icon_calls, 1);
@@ -7114,10 +7287,12 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_comp_ok);
         assert!(p_comp_ok.keyboard_open && !p_comp_ok.in_ascii_dim);
         assert_eq!(p_comp_ok.set_ascii_calls, vec![false]);
+        assert_eq!(p_comp_ok.s0_release_calls, 0);
         assert_eq!(p_comp_ok.toggle_shown_calls, 1);
         assert_eq!(p_comp_ok.sync_icon_calls, 1);
 
@@ -7131,6 +7306,7 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_comp_refused);
         assert!(!p_comp_refused.keyboard_open, "SYNC_WRITE refusal must roll back OPENCLOSE=0");
@@ -7149,6 +7325,7 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_open_refused);
         assert!(p_open_refused.keyboard_open);
@@ -7157,8 +7334,8 @@ mod tests {
         assert_eq!(p_open_refused.toggle_shown_calls, 0);
         assert_eq!(p_open_refused.sync_icon_calls, 0);
 
-        // 5. S0 idle Chinese -> English via Shift / taskbar: sets BOTH in_ascii_dim=true AND keyboard_open=false
-        // so a single subsequent Ctrl+Space flips 0 -> 1 back to Chinese natively (zero re-entrant SetValue).
+        // 5. S0 idle Chinese -> English via Shift / taskbar: releases any open S0 symbol menu with zero SYNC_WRITE,
+        // then sets BOTH in_ascii_dim=true AND keyboard_open=false so a single Ctrl+Space flips 0 -> 1 natively.
         let mut p_idle_to_en = MockToggleDocPort {
             keyboard_open: true,
             in_ascii_dim: false,
@@ -7168,11 +7345,13 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_idle_to_en);
         assert!(!p_idle_to_en.keyboard_open, "S0 idle EN must close OPENCLOSE=0 for native Ctrl+Space parity");
         assert!(p_idle_to_en.in_ascii_dim);
-        assert!(p_idle_to_en.set_ascii_calls.is_empty());
+        assert!(p_idle_to_en.set_ascii_calls.is_empty(), "S0 symbol menu teardown must use zero SYNC_WRITE");
+        assert_eq!(p_idle_to_en.s0_release_calls, 1);
         assert_eq!(p_idle_to_en.hints_shown, vec![true]);
         assert_eq!(p_idle_to_en.toggle_shown_calls, 1);
         assert_eq!(p_idle_to_en.sync_icon_calls, 1);
@@ -7188,13 +7367,51 @@ mod tests {
             set_ascii_calls: Vec::new(),
             toggle_shown_calls: 0,
             sync_icon_calls: 0,
+            s0_release_calls: 0,
         };
         run_toggle_doc_english_mode(&mut p_comp_to_en);
         assert!(p_comp_to_en.keyboard_open, "mid-comp EN must keep OPENCLOSE=1 while composing");
         assert!(p_comp_to_en.in_ascii_dim);
         assert_eq!(p_comp_to_en.set_ascii_calls, vec![true]);
+        assert_eq!(p_comp_to_en.s0_release_calls, 0);
         assert_eq!(p_comp_to_en.toggle_shown_calls, 1);
         assert_eq!(p_comp_to_en.sync_icon_calls, 1);
+    }
+
+    #[test]
+    fn symbol_menu_s0_invisible_modal_and_pending_key_s0_guards() {
+        // 1. SEC-SM-01 layer (a): apply_key_out_port releases host and clears sel_open/page_keys_open
+        //    when !has_comp && candidate_selected >= 0 && capture returned RowAction::Hide (suppressed or failed).
+        let make_meta = || PendingKeyMeta { vk: 0xC0, mods: 0, composing_before: false, t_start_us: 100 };
+        let mut port = MockTipPort::new(make_meta());
+        port.has_comp = false;
+        port.preedit.clear();
+        port.suppress_capture = true;
+        let mut sym_out = empty_out();
+        sym_out.handled = true;
+        sym_out.candidate_selected = 0;
+        sym_out.candidate_vertical = 1;
+        sym_out.candidate_total = 22;
+        sym_out.candidates = vec!["⋯".encode_utf16().collect(), "※".encode_utf16().collect()];
+        let applied = apply_key_out_port(&mut port, make_meta(), &sym_out, 200, timing::doc_apply_site::KEY_DOWN).unwrap();
+        assert_eq!(port.release_calls, 1, "suppressed S0 symbol menu must call release_host immediately");
+        assert!(!applied.sel_open && !applied.page_keys_open, "suppressed S0 symbol menu must clear sel_open and page_keys_open");
+        assert!(matches!(applied.action, RowAction::Hide));
+
+        // 2. SEC-SM-03(5): process_next_key_during_pending keeps S0 sel_after out of idle ASCII passthrough
+        //    and forwards composing_or_sel_after == true to port.send_key.
+        for ascii_mode in [false, true] {
+            let mut p = MockTipPort::new(make_meta());
+            p.has_comp = false;
+            p.preedit.clear();
+            p.reap_result = ReapResult::Out(sym_out.clone());
+            p.send_reply = Reply::Out(sym_out.clone());
+            let outcome = process_next_key_during_pending(&mut p, 0x31 /* '1' */, Mods::default(), ascii_mode, 300);
+            assert!(matches!(outcome, NextKeyOutcome::Applied { .. }), "ascii_mode={ascii_mode}: S0 sel_after must send K+1 to host");
+            assert_eq!(p.sent_keys.len(), 1);
+            assert!(p.sent_keys[0].1, "ascii_mode={ascii_mode}: port.send_key must receive composing_or_sel_after == true");
+            assert!(p.inserted_ascii.is_empty(), "ascii_mode={ascii_mode}: must not take idle ASCII passthrough while S0 symbol menu is open");
+        }
     }
 
     #[test]
@@ -8636,6 +8853,9 @@ mod tests {
             async_read_mode: Cell<AsyncReadMode>,
             async_read_requests: Cell<u32>,
             queued_reads: RefCell<Vec<ITfEditSession>>,
+            selection_range: RefCell<Option<ITfRange>>,
+            sync_write_requests: Cell<u32>,
+            sync_write_invoke: Cell<Option<u32>>,
         }
 
         impl MockContext {
@@ -8652,6 +8872,9 @@ mod tests {
                     async_read_mode: Cell::new(AsyncReadMode::DefaultErr),
                     async_read_requests: Cell::new(0),
                     queued_reads: RefCell::new(Vec::new()),
+                    selection_range: RefCell::new(None),
+                    sync_write_requests: Cell::new(0),
+                    sync_write_invoke: Cell::new(None),
                 }
             }
 
@@ -8716,6 +8939,15 @@ mod tests {
 
         impl ITfContext_Impl for MockContext_Impl {
             fn RequestEditSession(&self, _tid: u32, pes: Ref<'_, ITfEditSession>, dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS) -> Result<HRESULT> {
+                if dwflags == doc::SYNC_WRITE {
+                    self.sync_write_requests.set(self.sync_write_requests.get() + 1);
+                    if let Some(ec) = self.sync_write_invoke.get() {
+                        let es = pes.ok()?;
+                        // SAFETY: live edit session invoked synchronously in test.
+                        unsafe { es.DoEditSession(ec)? };
+                        return Ok(windows::Win32::Foundation::S_OK);
+                    }
+                }
                 if dwflags == doc::SYNC_READ {
                     self.sync_read_requests.set(self.sync_read_requests.get() + 1);
                 }
@@ -8742,8 +8974,22 @@ mod tests {
             fn InWriteSession(&self, _tid: u32) -> Result<BOOL> {
                 Err(Error::from(E_NOTIMPL))
             }
-            fn GetSelection(&self, _ec: u32, _ulindex: u32, _ulcount: u32, _pselection: *mut TF_SELECTION, _pcfetched: *mut u32) -> Result<()> {
-                Err(Error::from(E_NOTIMPL))
+            fn GetSelection(&self, _ec: u32, _ulindex: u32, ulcount: u32, pselection: *mut TF_SELECTION, pcfetched: *mut u32) -> Result<()> {
+                let Some(range) = self.selection_range.borrow().clone() else {
+                    return Err(Error::from(E_NOTIMPL));
+                };
+                if ulcount == 0 || pselection.is_null() || pcfetched.is_null() {
+                    return Err(Error::from(E_INVALIDARG));
+                }
+                // SAFETY: caller provides writable `pselection` and `pcfetched` for at least 1 entry.
+                unsafe {
+                    *pselection = TF_SELECTION {
+                        range: std::mem::ManuallyDrop::new(Some(range)),
+                        ..Default::default()
+                    };
+                    *pcfetched = 1;
+                }
+                Ok(())
             }
             fn SetSelection(&self, _ec: u32, _ulcount: u32, _pselection: *const TF_SELECTION) -> Result<()> {
                 Err(Error::from(E_NOTIMPL))
@@ -9741,7 +9987,7 @@ mod tests {
 
             let mut cache = CompAnchorCache::default();
             cache.record(comp_key, ctx_key, cached_rect, 0);
-            assert!(cand::capture(1, &ctx, &comp, &out, &cfg, 0, false, &mut cache).is_none());
+            assert!(cand::capture(1, &ctx, Some(&comp), &out, &cfg, 0, false, &mut cache).is_none());
             assert_eq!(view_obj.get_text_ext_calls.get(), 0, "password InputScope must block before GetTextExt / cache / GetGUIThreadInfo");
 
             // 2. Pre-filled CompAnchorCache + Win32 Edit ES_PASSWORD HWND -> cand::capture returns None, no cache/GetGUIThreadInfo.
@@ -9749,7 +9995,7 @@ mod tests {
             let pw_edit = create_test_edit_hwnd(true);
             let normal_edit = create_test_edit_hwnd(false);
             view_obj.wnd.set(pw_edit.0);
-            assert!(cand::capture(1, &ctx, &comp, &out, &cfg, 0, false, &mut cache).is_none());
+            assert!(cand::capture(1, &ctx, Some(&comp), &out, &cfg, 0, false, &mut cache).is_none());
             assert_eq!(view_obj.get_text_ext_calls.get(), 0, "ES_PASSWORD HWND must block before GetTextExt / cache / GetGUIThreadInfo");
 
             // 3. Direct GetGUIThreadInfo caret guard: hwnd_is_edit_password(hwndCaret) rejects ES_PASSWORD, allows normal Edit.
@@ -9772,7 +10018,7 @@ mod tests {
             svc.active.set(true);
             *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
             svc.last_anchor.borrow_mut().record(comp_key, ctx_key, cached_rect, normal_edit.0 .0 as usize);
-            let show = cand::capture(1, &ctx, &comp, &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut())
+            let show = cand::capture(1, &ctx, Some(&comp), &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut())
                 .expect("fallback from CompAnchorCache succeeds on non-password context");
             assert!(show.needs_layout_retry);
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show))));
@@ -9825,7 +10071,7 @@ mod tests {
 
             let arm_retry = |svc: &ComObject<TextService>, ctx: &ITfContext, comp: &ITfComposition| {
                 *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
-                let show = cand::capture(1, ctx, comp, &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("Fallback C");
+                let show = cand::capture(1, ctx, Some(comp), &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("Fallback C");
                 assert!(show.needs_layout_retry && show.rect.is_none());
                 svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show))));
                 svc.sync_layout_sink_for_comp();
@@ -10018,7 +10264,7 @@ mod tests {
             out_b.candidates = vec!["新".encode_utf16().collect()];
 
             // 1. Same-gen schedule_poll_action invalidates armed LayoutRetry A so queued read A cannot overwrite B.
-            let show_a = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A");
+            let show_a = cand::capture(1, &ctx, Some(&comp), &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A");
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_a))));
             svc.sync_layout_sink_for_comp();
             ctx_obj.async_read_mode.set(AsyncReadMode::Queue);
@@ -10026,7 +10272,7 @@ mod tests {
             assert_eq!(ctx_obj.queued_reads.borrow().len(), 1);
 
             let ui_gen = svc.presentation.borrow().generation();
-            let show_b = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B");
+            let show_b = cand::capture(1, &ctx, Some(&comp), &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B");
             assert!(svc.schedule_poll_action(ui_gen, RowAction::Replace(Some(PopupShow::Cand(show_b)))));
             assert!(svc.layout_retry.borrow().is_none(), "scheduling newer same-gen snapshot must clear old LayoutRetry");
 
@@ -10044,11 +10290,11 @@ mod tests {
             //    #1 must NOT clear #2's active_req_id; #2 still queries and succeeds.
             svc.clear_anchor_cache();
             view_obj.rect.set(None);
-            let show_a2 = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A2");
+            let show_a2 = cand::capture(1, &ctx, Some(&comp), &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("A2");
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_a2))));
             ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues read #1
 
-            let show_b2 = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B2");
+            let show_b2 = cand::capture(1, &ctx, Some(&comp), &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("B2");
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_b2)))); // same ui_gen!
             ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues read #2
             assert_eq!(ctx_obj.queued_reads.borrow().len(), 2);
@@ -10074,11 +10320,11 @@ mod tests {
             // 3. Stale ui_gen read must NOT clear a newer generation's LayoutRetry.
             svc.clear_anchor_cache();
             view_obj.rect.set(None);
-            let show_g1 = cand::capture(1, &ctx, &comp, &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G1");
+            let show_g1 = cand::capture(1, &ctx, Some(&comp), &out_a, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G1");
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_g1))));
             ctx_obj.fire_layout_change(&ctx, TF_LC_CHANGE).unwrap(); // queues stale gen read
             svc.invalidate_presentation(); // bumps ui_gen
-            let show_g2 = cand::capture(1, &ctx, &comp, &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G2");
+            let show_g2 = cand::capture(1, &ctx, Some(&comp), &out_b, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("G2");
             svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show_g2))));
             assert!(svc.layout_retry.borrow().is_some());
             assert!(ctx_obj.run_next_queued_read(14)); // runs stale gen read
@@ -10172,6 +10418,160 @@ mod tests {
             // deactivate() clears remaining entries.
             svc.deactivate().unwrap();
             assert_eq!(svc.full_width_ctxs.borrow().len(), 0);
+        }
+
+        /// SYMBOL-MENU-1 §4(2) / SEC-SM-01 / SEC-SM-03: verifies S0 `cand::capture(..., None, ...)`,
+        /// non-UILess invisible-modal `apply_row_action` teardown, `RealCtrlATeardownPort` cross-`ctx` `sel_ctx` release,
+        /// `handle_cand_action` S0 `same_com_identity` + `privacy.suppress_cand` abort, and `OnPopContext` / `OnUninitDocumentMgr` /
+        /// `OnKillThreadFocus` / `OnChange(OPENCLOSE=0)` (`SyncIconOnly`, zero `SYNC_WRITE`) cleanup.
+        #[test]
+        fn symbol_menu_s0_capture_privacy_visible_and_lifecycle() {
+            let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx_obj = ComObject::new(MockContext::new(dim.clone()));
+            let ctx: ITfContext = ctx_obj.to_interface();
+            let other_ctx: ITfContext = ComObject::new(MockContext::new(dim.clone())).to_interface();
+            let range: ITfRange = ComObject::new(MockRange { ctx: ctx.clone() }).to_interface();
+            let caret_rect = RECT { left: 100, top: 200, right: 100, bottom: 220 };
+            let normal_edit = create_test_edit_hwnd(false);
+            let pw_edit = create_test_edit_hwnd(true);
+            let view_obj = ComObject::new(MockContextView::new(normal_edit.0, Some(caret_rect)));
+            *ctx_obj.view.borrow_mut() = Some(view_obj.to_interface());
+            let out = cand_out();
+            let cfg = ClientConfig::default();
+            let mut cache = CompAnchorCache::default();
+
+            // (a) S0 cand::capture(..., None, ...): empty/failed GetSelection -> None (never falls back to GetGUIThreadInfo).
+            assert!(cand::capture(1, &ctx, None, &out, &cfg, 0, false, &mut cache).is_none());
+
+            // With valid GetSelection, IS_PASSWORD InputScope or ES_PASSWORD HWND -> None without GetTextExt.
+            *ctx_obj.selection_range.borrow_mut() = Some(range.clone());
+            let pw_scope: IUnknown = ComObject::new(MockInputScope { code: windows::Win32::UI::TextServices::IS_PASSWORD })
+                .to_interface::<windows::Win32::UI::TextServices::ITfInputScope>()
+                .cast()
+                .unwrap();
+            let pw_prop: ITfReadOnlyProperty = ComObject::new(MockReadOnlyProp { ctx: ctx.clone(), scope: pw_scope }).to_interface();
+            *ctx_obj.input_scope_prop.borrow_mut() = Some(pw_prop.clone());
+            assert!(cand::capture(1, &ctx, None, &out, &cfg, 0, false, &mut cache).is_none());
+            assert_eq!(view_obj.get_text_ext_calls.get(), 0, "S0 password InputScope must block before GetTextExt");
+
+            *ctx_obj.input_scope_prop.borrow_mut() = None;
+            view_obj.wnd.set(pw_edit.0);
+            assert!(cand::capture(1, &ctx, None, &out, &cfg, 0, false, &mut cache).is_none());
+            assert_eq!(view_obj.get_text_ext_calls.get(), 0, "S0 ES_PASSWORD HWND must block before GetTextExt");
+
+            // Normal S0 field -> captures caret rect with needs_layout_retry == false and leaves CompAnchorCache empty.
+            view_obj.wnd.set(normal_edit.0);
+            let show = cand::capture(1, &ctx, None, &out, &cfg, 0, false, &mut cache).expect("S0 normal capture succeeds");
+            assert_eq!(show.rect, Some(caret_rect));
+            assert!(!show.needs_layout_retry);
+            assert!(cache.is_empty(), "S0 capture must skip CompAnchorCache");
+            drop(show);
+
+            // (b) SEC-SM-01: non-UILess host with rect == None causes present_ui visible == false,
+            //     so apply_row_action immediately clears sel_open, sel_ctx, and page_keys_open in S0.
+            let svc = ComObject::new(TextService::new());
+            svc.active.set(true);
+            svc.set_sel_state(true, Some(&ctx));
+            svc.page_keys_open.set(true);
+            assert!(svc.sel_open.get() && svc.sel_ctx.borrow().is_some());
+            let no_rect_show = cand::Show {
+                rect: None,
+                owner: HWND::default(),
+                doc_mgr: None,
+                items: vec!["⋯".encode_utf16().collect()],
+                selected: Some(0),
+                mode: crate::candlayout::Mode::VerticalCand,
+                columns: 0,
+                candidate_first: 0,
+                candidate_total: 1,
+                key_scheme: 1,
+                candidate_size: 0,
+                show_settings: false,
+                t_out: 0,
+                needs_layout_retry: false,
+                anchor_span: None,
+            };
+            svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(no_rect_show))));
+            assert!(!svc.sel_open.get(), "SEC-SM-01: invisible S0 present_ui must clear sel_open");
+            assert!(svc.sel_ctx.borrow().is_none(), "SEC-SM-01: invisible S0 present_ui must clear sel_ctx");
+            assert!(!svc.page_keys_open.get(), "SEC-SM-01: invisible S0 present_ui must clear page_keys_open");
+
+            // (c) SEC-SM-03(2): RealCtrlATeardownPort releases sel_ctx's id even when Ctrl+A arrives on a different ctx.
+            svc.set_sel_state(true, Some(&ctx));
+            let mut ctrl_a_port = RealCtrlATeardownPort {
+                svc: &svc,
+                ec: 1,
+                ctx: &other_ctx,
+                tid: 1,
+                me: ctx_id(&other_ctx),
+                open: None,
+            };
+            let (has_open, release_ctx) = ctrl_a_port.take_and_clear_state();
+            assert!(!has_open);
+            assert_eq!(release_ctx, ctx_id(&ctx), "RealCtrlATeardownPort must release sel_ctx id across contexts");
+            assert!(!svc.sel_open.get() && svc.sel_ctx.borrow().is_none());
+
+            // (d) SEC-SM-03(3): handle_cand_action in S0 with privacy.suppress_cand aborts without calling host and clears sel state.
+            *ctx_obj.input_scope_prop.borrow_mut() = Some(pw_prop);
+            ctx_obj.sync_write_invoke.set(Some(5));
+            svc.set_sel_state(true, Some(&ctx));
+            svc.handle_cand_action(cand::CandAction::Pick(0));
+            assert_eq!(ctx_obj.sync_write_requests.get(), 1);
+            assert!(!svc.sel_open.get() && svc.sel_ctx.borrow().is_none(), "S0 CandAction in password field must clear sel_open/sel_ctx");
+
+            // (e) OnPopContext, OnUninitDocumentMgr, OnKillThreadFocus, OnSetFocus, sync_observed_openclose, and
+            //     OnChange(OPENCLOSE=0) (both SyncEnglishIdle and SyncIconOnly, zero SYNC_WRITE) all clear S0 sel state.
+            let before_writes = ctx_obj.sync_write_requests.get();
+            svc.set_sel_state(true, Some(&ctx));
+            svc.OnPopContext(Ref::from(&other_ctx)).unwrap();
+            assert!(svc.sel_open.get(), "unrelated OnPopContext must keep sel_ctx");
+            svc.OnPopContext(Ref::from(&ctx)).unwrap();
+            assert!(!svc.sel_open.get() && svc.sel_ctx.borrow().is_none(), "matching OnPopContext clears S0 sel state");
+
+            svc.set_sel_state(true, Some(&ctx));
+            *svc.last_focus_dim.borrow_mut() = Some(dim.clone());
+            svc.OnUninitDocumentMgr(Ref::from(&dim)).unwrap();
+            assert!(!svc.sel_open.get() && svc.sel_ctx.borrow().is_none(), "OnUninitDocumentMgr clears S0 sel state");
+
+            svc.set_sel_state(true, Some(&ctx));
+            svc.OnKillThreadFocus().unwrap();
+            assert!(!svc.sel_open.get() && svc.sel_ctx.borrow().is_none(), "OnKillThreadFocus clears S0 sel state");
+
+            // Use ModeRig for real OPENCLOSE=0 compartment transitions: SyncEnglishIdle, SyncIconOnly, sync_observed_openclose, OnSetFocus.
+            let rig = ModeRig::new();
+            let doc_a = rig.focused_doc();
+            let doc_b: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+
+            // OnSetFocus to another doc clears S0 sel state.
+            rig.svc.set_sel_state(true, Some(&ctx));
+            rig.set_focus(Some(&doc_b), Some(&doc_a));
+            assert!(!rig.svc.sel_open.get() && rig.svc.sel_ctx.borrow().is_none(), "OnSetFocus clears S0 sel state");
+
+            // OnChange(OPENCLOSE=0) via SyncEnglishIdle (focused) clears S0 sel state with zero SYNC_WRITE.
+            rig.svc.set_sel_state(true, Some(&ctx));
+            rig.external_write(false);
+            assert!(!rig.svc.sel_open.get() && rig.svc.sel_ctx.borrow().is_none(), "OnChange(OPENCLOSE=0) SyncEnglishIdle clears S0 sel state");
+
+            // OnChange(OPENCLOSE=0) via SyncIconOnly (thread_unfocused == true) clears S0 sel state with zero SYNC_WRITE.
+            rig.external_write(true);
+            rig.svc.set_sel_state(true, Some(&ctx));
+            rig.svc.thread_unfocused.set(true);
+            rig.external_write(false);
+            assert!(!rig.svc.sel_open.get() && rig.svc.sel_ctx.borrow().is_none(), "OnChange(OPENCLOSE=0) SyncIconOnly clears S0 sel state");
+
+            // sync_observed_openclose() observing OPENCLOSE=0 clears S0 sel state with zero SYNC_WRITE.
+            rig.svc.thread_unfocused.set(false);
+            rig.external_write(true);
+            rig.svc.set_sel_state(true, Some(&ctx));
+            rig.open.set(0);
+            assert!(!rig.svc.sync_observed_openclose());
+            assert!(!rig.svc.sel_open.get() && rig.svc.sel_ctx.borrow().is_none(), "sync_observed_openclose clears S0 sel state");
+            assert_eq!(ctx_obj.sync_write_requests.get(), before_writes, "lifecycle, sync_observed_openclose & OnChange teardowns must use zero SYNC_WRITE");
+
+            rig.svc.deactivate().unwrap();
+            svc.deactivate().unwrap();
+            cand::destroy();
         }
     }
 }
