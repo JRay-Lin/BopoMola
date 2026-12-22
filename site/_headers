@@ -19,3 +19,7 @@ https://bopomola-dev.pages.dev/*
 
 /assets/*
   Cache-Control: public, max-age=3600
+
+/assets/fonts/*.woff
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
