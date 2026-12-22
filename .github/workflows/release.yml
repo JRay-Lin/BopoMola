@@ -751,6 +751,7 @@ jobs:
   # vX.Y.Z's manifest for `publish`; a dry run signs the literal version 0.0.0 and keeps it as an artifact only
   # (docs/spec/install-and-update.md §7.6).
   sign-windows-feed:
+    if: false  # this fork builds only macOS
     needs: [build, sign-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1027,6 +1028,7 @@ jobs:
   # sha256_x64 against this run's build output and setup.exe, and the body snippet of sign-windows-feed against hostile
   # values. `publish` depends on it.
   verify-windows-feed:
+    if: false  # this fork builds only macOS
     needs: [build, sign-windows, sign-windows-feed]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1771,6 +1773,7 @@ jobs:
   # Builds the pinned ebourg/jsign shaded JAR on ubuntu-latest with zero permissions and zero secrets,
   # isolating Maven Central completely from the Windows signing credentials.
   build-jsign:
+    if: false  # this fork builds only macOS
     needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1830,6 +1833,7 @@ jobs:
   # MSIs before `environment: release` approval is consumed, and uploads ONLY `windows-unsigned-staging`
   # with ZERO secrets, NO `environment: release`, and `permissions: contents: read`.
   build-windows:
+    if: false  # this fork builds only macOS
     needs: gate
     runs-on: windows-2025
     timeout-minutes: 60
@@ -2216,6 +2220,7 @@ jobs:
   # Discrete step isolation: signing secrets are ONLY mounted in Steps S1, S2, and S3 (never during Prep,
   # MSI packing, offline setup.exe compilation, cache wipe, or post-sign verification).
   sign-windows:
+    if: false  # this fork builds only macOS
     needs: [build-jsign, build-windows]
     runs-on: windows-2025
     timeout-minutes: 90
@@ -2806,6 +2811,7 @@ jobs:
 
   # ---- Linux unsigned package builds (LINUX-C9b; NO environment, ZERO secrets) ----
   build-linux:
+    if: false  # this fork builds only macOS
     needs: gate
     uses: ./.github/workflows/linux-packages.yml
     with:
@@ -2817,6 +2823,7 @@ jobs:
   # Signing secrets (`LINUX_GPG_PRIVATE_KEY`, `LINUX_GPG_PASSPHRASE`) are mounted ONLY in Steps S1 and S2
   # (never job-level, never during S0 prep/APT staging, B1 createrepo_c/tarballs, cleanup, manifests, or upload).
   sign-linux:
+    if: false  # this fork builds only macOS
     needs: [build-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -3008,6 +3015,7 @@ jobs:
 
   # ---- Independent secret-less Linux repo, asset & AUR verification (LINUX-C9b / ARCH-PKG-1; NO environment, ZERO secrets) ----
   verify-linux-repo:
+    if: false  # this fork builds only macOS
     needs: [sign-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 60

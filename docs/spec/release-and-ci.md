@@ -2,6 +2,12 @@
 
 這份寫的是現在的行為。
 
+**這個 fork 只建置與測試 macOS App、`core` 與 `cli`。** `linux/`、`windows/` 保持 upstream 的原樣，方便日後合併，但不在 Cargo workspace 裡，也不編譯。下文提到的 Linux 與 Windows 專屬部分都已關閉（workflow 裡的 `if: false`）：
+
+- `ci.yml`：`linux-engine`、`linux-fcitx5-old`、`linux-settings-old`、`windows`、`windows-tests`、`windows-crates`、`windows-release-ids`、`windows-msi`、`rowstats` 這九個 job，加上 `debug` 與 `python` 裡的平台專屬步驟。在 Ubuntu 上測 `core`、`cli` 的 job 照常。
+- `linux-packages.yml`：全部 job，也沒有 `push`、`pull_request` 觸發。
+- `release.yml`：Linux 與 Windows 的建置、簽章與驗證。`publish` 需要這些 job，所以會跟著略過：推 `v*` tag 不會發布 GitHub Release。macOS 的 `build`、`sign` 仍會執行；`sign` 需要 `release` Environment 的簽章憑證，沒有設定時會在憑證檢查那一步失敗，有設定時會照常送 Apple 公證。
+
 範圍：`.github/workflows/ci.yml` 的 job 分工與略過判斷、`scripts/fetch-models.sh`、`scripts/ci-changes.sh`、`scripts/ci-shard.sh`、`scripts/ci-testset.py`、`scripts/check-ci-gate.sh`；`.github/workflows/release.yml` 的關卡、發版說明與 GitHub Release 的建立；`.github/workflows/latency-gate.yml`（在 macOS runner 上量延遲，§8）。簽章、公證與 Sparkle 的細節見 `docs/spec/install-and-update.md`；模型的命名與檔案見 `docs/spec/models.md`；評測與基準測試的量法見 `docs/spec/evaluation.md`。
 
 ## 1. CI 的觸發與略過

@@ -27,31 +27,7 @@ on:
         description: "Resolved bopomola-data version"
         value: ${{ jobs.unsigned-manifest.outputs.data-version }}
   workflow_dispatch:
-  push:
-    tags: ['v*']
-  pull_request:
-    # Not a required check, so the filter is plain `paths` (a required check would take ci.yml's `changes` job instead).
-    paths:
-      - 'linux/**'
-      - 'packaging/linux/**'
-      - 'core/**'
-      - 'windows/proto/**'
-      - 'windows/host/**'
-      - 'windows/tip/src/**'   # the engine compiles windows/host and windows/tip files by #[path] (linux/engine/src/main.rs)
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - 'cli/**'               # shanjie-eval builds lexicon-core.sjlx and predidx-core.sjpi of the data tree
-      - 'data/**'
-      - 'LICENSE'
-      - 'LICENSES/**'
-      - 'scripts/bundled-data.txt'
-      - 'scripts/cc-by-sa-4.0-attribution.txt.in'
-      - 'scripts/attribution.sh'
-      - 'scripts/fetch-models.sh'
-      - 'scripts/build-app.sh'
-      - '.github/workflows/ci.yml'   # the Rust toolchain version is its `toolchain:` constant
-      - '.github/workflows/linux-packages.yml'
+  # This fork builds only macOS: upstream's `push` and `pull_request` triggers are removed and every job is off.
 
 permissions:
   contents: read
@@ -63,6 +39,7 @@ concurrency:
 # No actions/cache or rust-cache anywhere: a cache a pull request writes could be read back by a tag build (§2.2 item 5).
 jobs:
   matrix:
+    if: false  # this fork builds only macOS
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -77,6 +54,7 @@ jobs:
   # The data tree is built once (x86_64, Debian 12): different images could build different .sjlx/.sjpi bytes. The same job builds the data
   # .deb; the data .rpm is built from the same tree below.
   data:
+    if: false  # this fork builds only macOS
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -158,6 +136,7 @@ jobs:
 
   # The noarch data .rpm from the same tree (x86_64, Fedora 45), with the data-only spec; every Fedora install cell installs this one.
   data-rpm:
+    if: false  # this fork builds only macOS
     needs: data
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -212,6 +191,7 @@ jobs:
 
   # The arch=('any') data .pkg.tar.zst from the same tree (x86_64, Arch Linux), reused by both Arch x86_64 and aarch64 install cells.
   data-pkg:
+    if: false  # this fork builds only macOS
     needs: data
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -265,6 +245,7 @@ jobs:
           if-no-files-found: error
 
   engine:
+    if: false  # this fork builds only macOS
     needs: matrix
     strategy:
       fail-fast: false
@@ -368,6 +349,7 @@ jobs:
   # §2.4 / LINUX-C9a2 §3.4: a clean container of the same distribution, no checkout inside (no data/): /t holds the four packages,
   # the test scripts and the expected lists only.
   install:
+    if: false  # this fork builds only macOS
     needs: [matrix, data, data-rpm, data-pkg, engine]
     strategy:
       fail-fast: false
@@ -427,6 +409,7 @@ jobs:
   # Post-install canonical manifest over all 51 unsigned packages (SEC-07 / ARCH-PKG-1): hands a single
   # SHA-256 commitment + version + data-version to release.yml's sign-linux before environment: release approval.
   unsigned-manifest:
+    if: false  # this fork builds only macOS
     needs: [matrix, data, data-rpm, data-pkg, engine, install]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -554,7 +537,7 @@ jobs:
   # can NEVER trigger it; uploads zero artifacts.
   repo-smoke:
     needs: [unsigned-manifest]
-    if: github.event_name == 'pull_request'
+    if: false  # this fork builds only macOS; upstream: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:

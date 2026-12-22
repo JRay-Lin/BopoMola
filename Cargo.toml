@@ -1,8 +1,9 @@
 [workspace]
-members = ["core", "cli", "linux/engine", "linux/fcitx5-client", "linux/settings-file", "windows/proto", "windows/host", "windows/tip", "windows/settings", "windows/installer-ca", "windows/setup-ui", "windows/maintain", "windows/setup"]
+members = ["core", "cli"]
+# This fork builds only the macOS app. linux/ and windows/ stay as upstream has them, so merges from upstream do not conflict there.
 # linux/settings (gtk4-rs, libadwaita) has its own Cargo.lock and builds only on Linux (LINUX-C7 §2.1): not a member, so
 # `cargo test` here never needs GTK.
-exclude = ["linux/settings"]
+exclude = ["linux/settings", "linux/engine", "linux/fcitx5-client", "linux/settings-file", "windows/proto", "windows/host", "windows/tip", "windows/settings", "windows/installer-ca", "windows/setup-ui", "windows/maintain", "windows/setup"]
 resolver = "2"
 
 [profile.release]

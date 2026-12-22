@@ -253,7 +253,7 @@ jobs:
   # all of them run in the `core` jobs (or `swift` on PRs). On PRs, runs when core=true or win=true (each step gated by its own flag).
   debug:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.core == 'true' || needs.changes.outputs.win == 'true')
+    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.core == 'true')
     # The image the Linux results were measured on, not ubuntu-latest: the goldens and libm-dependent tests are image facts.
     runs-on: ubuntu-24.04
     # A hung child process should not hold the runner for the 6-hour default. With the core test files still in this job, the last 25 runs
@@ -298,29 +298,29 @@ jobs:
       # docs/spec/windows-tip.md §5.10: the wire format of the Windows client and host is plain Rust; here in debug, in release below and in
       # the `windows-crates` job.
       - name: Tests (debug, Windows wire format)
-        if: github.event_name != 'pull_request' || needs.changes.outputs.win == 'true'
+        if: false  # this fork builds only macOS; upstream: github.event_name != 'pull_request' || needs.changes.outputs.win == 'true'
         run: cargo test --locked -p shanjie-win-proto
 
       # docs/spec/windows-tip.md §5.10: the eight Windows crates are plain Rust outside cfg(windows). Their release tests ran in the macOS
       # `core (share)` job until 2026-12; they run here so a pull request that changes only the Windows folders needs no macOS runner. On
       # Windows they run in `windows` (wire format, client, host, settings, setup-ui, maintain, setup) and `windows-msi` (with the release identity).
       - name: Tests (release, Windows crates)
-        if: github.event_name != 'pull_request' || needs.changes.outputs.win == 'true'
+        if: false  # this fork builds only macOS; upstream: github.event_name != 'pull_request' || needs.changes.outputs.win == 'true'
         run: cargo test --release --locked -p shanjie-win-proto -p shanjie-tip -p shanjie-host -p shanjie-settings -p shanjie-installer-ca -p shanjie-setup-ui -p shanjie-maintain -p shanjie-setup
 
       # docs/spec/windows-tip.md §2.9: the Linux side of the Windows comparison. The evaluation CLI in release, the six rowstats
       # (dev302, the typing test and the user-reported rows, chat and formal) with the shipping flags, and the files as an artifact for the
       # `rowstats` job to compare byte for byte with the `windows` job's (scripts/ci-rowstats.sh is the one copy of the six commands). Both sides run Rust 1.99.1.
       - name: Evaluation CLI (release)
-        if: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
+        if: false  # this fork builds only macOS; upstream: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
         run: cargo build --release --locked -p cli --bin shanjie-eval
 
       - name: Evaluation rowstats (the Linux side of the Windows comparison)
-        if: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
+        if: false  # this fork builds only macOS; upstream: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
         run: scripts/ci-rowstats.sh rowstats-linux
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
+        if: false  # this fork builds only macOS; upstream: github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true')
         with:
           name: rowstats-linux
           path: rowstats-linux
@@ -332,7 +332,7 @@ jobs:
   # and no learning folder. On PRs, runs when linux=true (scripts/ci-changes.sh).
   linux-engine:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -420,7 +420,7 @@ jobs:
   # are the container image's, not anything on a maintainer's machine.
   linux-fcitx5-old:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux_fcitx5_old == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux_fcitx5_old == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -451,7 +451,7 @@ jobs:
   # linux-engine, and the containers run as root, where the settings writer refuses by design.
   linux-settings-old:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.linux == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -530,7 +530,7 @@ jobs:
   # are gated by core=true). Every step runs in bash (Git Bash on the runner), not PowerShell. The core package's test files run in `windows-tests` beside it.
   windows:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win == 'true')
     runs-on: windows-2025
     # Raised 45 -> 60 on 2026-12-14: full `core=true && win=true` runs took 28m53s-44m00s
     # across recent green runs (with Windows client/host/settings/setup tests ~22-23m + core
@@ -836,7 +836,7 @@ jobs:
   # every key of 70-128 syllables). On PRs, runs when both core=true and win=true (scripts/ci-changes.sh).
   windows-tests:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true'))
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true'))
     strategy:
       fail-fast: false
       matrix:
@@ -891,7 +891,7 @@ jobs:
   # On PRs, runs when win=true (scripts/ci-changes.sh); a push to main runs whenever run=true.
   windows-crates:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win == 'true')
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -921,7 +921,7 @@ jobs:
   # (arm64 executables cannot run on the x64 runner.) On PRs, runs when win_msi=true; a push to main runs whenever run=true.
   windows-release-ids:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win_msi == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win_msi == 'true')
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -967,7 +967,7 @@ jobs:
   # The two signing steps are empty: certificates live only in the release workflow's protected environment, never in pull_request CI.
   windows-msi:
     needs: changes
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win_msi == 'true')
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.win_msi == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -1671,7 +1671,7 @@ jobs:
   # wait for `debug`. It runs whenever both succeed (the implicit success() of `if`); when either fails it is skipped and the run fails anyway.
   rowstats:
     needs: [changes, debug, windows]
-    if: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true'))
+    if: false  # this fork builds only macOS; upstream: needs.changes.outputs.run == 'true' && (github.event_name != 'pull_request' || (needs.changes.outputs.core == 'true' && needs.changes.outputs.win == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1892,9 +1892,11 @@ jobs:
 
       # WIN-CODESIGN-1: offline static/YAML security regression checks for release.yml, ci.yml, and sign-windows.ps1.
       - name: Windows signing workflow security checks (Python)
+        if: false  # this fork builds only macOS
         run: python3 -m unittest tools/test_sign_windows_workflow.py
 
       - name: Install sqv (Sequoia OpenPGP verifier)
+        if: false  # this fork builds only macOS
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends sqv
@@ -1902,6 +1904,7 @@ jobs:
 
       # LINUX-C9b: offline static/YAML security regression checks, build.sh host-env guards, GPG key policy, and R2 mock-S3 self-test.
       - name: Linux release repository security checks (Python)
+        if: false  # this fork builds only macOS
         run: python3 -m unittest tools/test_linux_release_workflow.py
 
       # docs/spec/lexicon-and-packs.md §13: the offline anime meme quotes pack builder (8-pack dedup, control/bidi hygiene,

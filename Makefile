@@ -101,10 +101,6 @@ test-python:
 	python3 -B eval/ablation/v0.7.0/gate_offline.py --self-test
 	# scripts/build-paper-html.sh: the numbering and the checks of the paper's reading page, on a synthetic paper.
 	python3 -B scripts/paper_html.py --self-test > /dev/null
-	# WIN-CODESIGN-1: offline security regression checks for the Windows code-signing release pipeline.
-	python3 -m unittest tools/test_sign_windows_workflow.py
-	# LINUX-C9b: offline security regression checks for the Linux GPG-signed APT/DNF repo & GitHub Release pipeline.
-	python3 -m unittest tools/test_linux_release_workflow.py
 	# The tw-conv guard (docs/spec/models.md §9.10, §9.8), last so the other suites report first.
 	python3 -W ignore -m unittest tools/test_tw_conv_guard.py
 

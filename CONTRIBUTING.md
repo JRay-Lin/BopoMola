@@ -36,6 +36,8 @@
 
 ## 建置與測試
 
+這個 fork 只建置與測試 macOS App、`core` 與 `cli`；`linux/`、`windows/` 保留 upstream 的原樣，不編譯（`docs/spec/release-and-ci.md`）。
+
 需要：
 
 | 項目 | 版本 |
@@ -44,7 +46,6 @@
 | Xcode | 27（CI 用 `xcode-27`） |
 | Rust | 1.99.1（和 CI 相同；評測的 golden 檔亦以此版本核對通過） |
 | GitHub CLI（已 `gh auth login`）或 curl | 下載語言模型與詞類表 |
-| GnuPG（`gpg`、`gpgv`） | 執行 `make test-python` 中的 Linux 發佈簽章測試 |
 
 步驟：
 
@@ -160,7 +161,7 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 
 PR 需要：
 
-- **CI 全綠**：Rust 測試、Swift 測試、Python 工具測試（`ci.yml` 的 `python` job；僅涵蓋 `make test-python` 的一部分，改到 Python 仍須在本機跑 `make test-python`）、bundle 檢查與 Windows CI（`windows`、`windows-tests`、`rowstats`、`windows-msi`）；純文件與網站改動會經 `scripts/ci-changes.sh` 略過重型建置。
+- **CI 全綠**：Rust 測試、Swift 測試、Python 工具測試（`ci.yml` 的 `python` job；僅涵蓋 `make test-python` 的一部分，改到 Python 仍須在本機跑 `make test-python`）與 bundle 檢查；純文件與網站改動會經 `scripts/ci-changes.sh` 略過重型建置。
 - **說明怎麼看到它有效**：測試名稱、評測數字，或實機操作的步驟。
 - **改到選字結果的改動，附開發集的前後數字**：
   - 在改動前後各跑一次，聊天與書面兩種設定都跑：
