@@ -126,7 +126,9 @@ pub struct KeypadNavState {
 }
 
 impl KeypadNavState {
-    pub fn clamp_to(&mut self, cat_count: usize, item_count: usize) {
+    /// Clamps indices and scroll offsets to valid ranges WITHOUT snapping the viewport back to the selection
+    /// (so mouse-wheel scrolling and tab-strip arrow clicks stay where the user scrolled them).
+    pub fn clamp_bounds(&mut self, cat_count: usize, item_count: usize) {
         if cat_count == 0 {
             *self = Self::default();
             return;
@@ -145,6 +147,19 @@ impl KeypadNavState {
             if self.scroll_row > max_scroll {
                 self.scroll_row = max_scroll;
             }
+        }
+        let max_tab = cat_count.saturating_sub(VISIBLE_TABS);
+        if self.tab_scroll > max_tab {
+            self.tab_scroll = max_tab;
+        }
+    }
+
+    pub fn clamp_to(&mut self, cat_count: usize, item_count: usize) {
+        self.clamp_bounds(cat_count, item_count);
+        if cat_count == 0 {
+            return;
+        }
+        if item_count > 0 {
             self.ensure_sel_visible(item_count);
         }
         self.ensure_tab_visible(cat_count);
@@ -1311,7 +1326,7 @@ mod win_impl {
         }
     }
 
-    fn redraw_current() {
+    fn redraw_current() -> bool {
         let snap = STATE.with(|s| {
             let Ok(g) = s.try_borrow() else { return None };
             let st = g.as_ref()?;
@@ -1321,14 +1336,17 @@ mod win_impl {
             Some((st.hwnd, st.x, st.y, st.dpi, st.nav, st.hover))
         });
         let Some((hwnd, x, y, dpi, mut nav, hover)) = snap else {
-            return;
+            return false;
         };
         let _dpi = DpiScope::enter();
-        let Some((d2d, dw)) = factories() else { return };
+        let Some((d2d, dw)) = factories() else {
+            hide();
+            return false;
+        };
         let light = light_theme();
         let built = with_categories(|cats| {
             let item_count = cats.get(nav.cat_idx).map_or(0, |c| c.items_utf16.len());
-            nav.clamp_to(cats.len(), item_count);
+            nav.clamp_bounds(cats.len(), item_count);
             let item_count = cats.get(nav.cat_idx).map_or(0, |c| c.items_utf16.len());
             let layout = KeypadLayout::compute(dpi, &nav, cats.len(), item_count);
             let frame = draw_keypad(&d2d, &dw, &layout, &nav, hover, cats, light)?;
@@ -1336,7 +1354,8 @@ mod win_impl {
         })
         .flatten();
         let Some((layout, frame, nav)) = built else {
-            return;
+            hide();
+            return false;
         };
         if present(hwnd, &frame, x, y) {
             STATE.with(|s| {
@@ -1349,6 +1368,11 @@ mod win_impl {
                     }
                 }
             });
+            true
+        } else {
+            // Fail closed: hide the keypad so stale `st.layout` can never be clicked against mutated `st.nav`.
+            hide();
+            false
         }
     }
 
@@ -1577,11 +1601,17 @@ mod win_impl {
                     });
                     match outcome {
                         ClickOutcome::None => {}
-                        ClickOutcome::LocalRedraw => redraw_current(),
-                        ClickOutcome::Dispatch(cb, action) => {
-                            redraw_current();
-                            dispatch_action(cb, action);
+                        ClickOutcome::LocalRedraw => {
+                            let _ = redraw_current();
                         }
+                        ClickOutcome::Dispatch(cb, action) => match action {
+                            KeypadAction::Close => dispatch_action(cb, action),
+                            KeypadAction::Insert(_) => {
+                                if redraw_current() {
+                                    dispatch_action(cb, action);
+                                }
+                            }
+                        },
                     }
                     LRESULT(0)
                 }
@@ -2038,6 +2068,21 @@ mod tests {
         assert!(moved && acc == 0 && nav.scroll_row == 2, "forged i16::MIN wheel steps AT MOST 1 row");
         let (acc, moved) = nav.apply_wheel(0, 32760, n);
         assert!(moved && acc == 0 && nav.scroll_row == 1, "forged +32760 wheel steps AT MOST 1 row back");
+
+        // Redraw clamping (`clamp_bounds`) must NOT snap wheel `scroll_row` or tab-strip `tab_scroll` back to `sel_idx`/`cat_idx`.
+        nav.select_category(emoji_cat, cats.len());
+        assert_eq!((nav.sel_idx, nav.scroll_row), (0, 0));
+        let (_, moved) = nav.apply_wheel(0, -120, n);
+        assert!(moved && nav.scroll_row == 1);
+        nav.clamp_bounds(cats.len(), n);
+        assert_eq!(nav.scroll_row, 1, "clamp_bounds must preserve mouse-wheel scroll_row while sel_idx == 0");
+
+        nav.select_category(0, cats.len());
+        assert_eq!((nav.cat_idx, nav.tab_scroll), (0, 0));
+        nav.step_tab_strip(1, cats.len());
+        assert_eq!(nav.tab_scroll, 1);
+        nav.clamp_bounds(cats.len(), cats[0].items_utf16.len());
+        assert_eq!(nav.tab_scroll, 1, "clamp_bounds must preserve tab-arrow tab_scroll while cat_idx == 0");
     }
 
     #[test]

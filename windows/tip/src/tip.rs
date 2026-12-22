@@ -4746,10 +4746,14 @@ impl TextService_Impl {
                     && !client::blocked()
                     && self.svc.keyboard_open()
                     && !self.svc.last_field_blocks_cand.get()
-                    && self.svc.comp.borrow().is_some()
                     && self.svc.sel_open.get()
                     && self.ctx.is_some_and(|c| {
-                        TextService_Impl::context_usable(c)
+                        self.svc
+                            .comp
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|comp| same_com_identity(&comp.ctx, c))
+                            && TextService_Impl::context_usable(c)
                             && !self.svc.is_ascii_mode(c)
                             // SAFETY: live `ITfContext`; read-only style/class query (zero `SendMessage`).
                             && unsafe { crate::privacy_gate::classify_context_edit(c) }
@@ -12748,14 +12752,32 @@ mod tests {
             }
             assert!(!svc.is_suspended_cand(), "PollSession::give_up must clear cand_suspend");
 
-            // 7. PR #531 `pending_ctx` cross-context identity guard on real COM `ITfContext`s.
-            let ctx_a: ITfContext = ComObject::new(MockContext::new()).to_interface();
-            let ctx_b: ITfContext = ComObject::new(MockContext::new()).to_interface();
+            // 7. PR #531 `pending_ctx` cross-context identity guard and `close_keypad_and_maybe_resume_cand`
+            // cross-context resume rejection on real COM `ITfContext`s sharing one `ITfDocumentMgr`.
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx_a: ITfContext = ComObject::new(MockContext::new(dim.clone())).to_interface();
+            let ctx_b: ITfContext = ComObject::new(MockContext::new(dim)).to_interface();
             *svc.pending_ctx.borrow_mut() = Some(ctx_a.clone());
             // Without an active client pending key, guard leaves pending_ctx untouched; with same ctx, matches == true.
             assert!(same_com_identity(&ctx_a, &ctx_a));
             assert!(!same_com_identity(&ctx_a, &ctx_b));
             svc.guard_pending_ctx_for_key(&ctx_b);
+
+            // Cross-context candidate resume must refuse when `ctx` != `comp.ctx` (even on same `ITfDocumentMgr`).
+            svc.active.set(true);
+            svc.set_sel_state(true, Some(&ctx_a));
+            let range_a: ITfRange = ComObject::new(MockRange { ctx: ctx_a.clone() }).to_interface();
+            let comp_a: ITfComposition = ComObject::new(MockComposition { range: range_a }).to_interface();
+            *svc.comp.borrow_mut() = Some(Comp {
+                composition: comp_a,
+                ctx: ctx_a.clone(),
+            });
+            svc.set_cand_suspend(CandSuspendState::Suspended(make_show(0x4E06)));
+            assert!(
+                !svc.close_keypad_and_maybe_resume_cand(true, Some(&ctx_b)),
+                "cross-context close must never resume suspended candidates onto another ITfContext"
+            );
+            assert!(!svc.is_suspended_cand(), "refused cross-context resume must clear cand_suspend");
 
             rig.svc.deactivate().unwrap();
             svc.deactivate().unwrap();

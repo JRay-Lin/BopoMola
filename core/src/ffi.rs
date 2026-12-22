@@ -5440,16 +5440,23 @@ mod tests {
 
         // 1. NULL checks (and *out nulled whenever out != NULL).
         let mut o = sentinel;
+        // SAFETY: `o` is a valid out-pointer; `shanjie_engine_insert_symbol` rejects NULL `engine`
+        // and writes NULL to `out` without dereferencing the sentinel value in `o`.
         assert_eq!(unsafe { shanjie_engine_insert_symbol(ptr::null_mut(), b",".as_ptr(), 1, &mut o) }, SHANJIE_ERR_NULL);
         assert!(o.is_null());
         o = sentinel;
+        // SAFETY: `e` is a live engine handle and `o` is a valid out-pointer; NULL `utf8` is rejected
+        // before any read and `out` is cleared to NULL without dereferencing `sentinel`.
         assert_eq!(unsafe { shanjie_engine_insert_symbol(e, ptr::null(), 1, &mut o) }, SHANJIE_ERR_NULL);
         assert!(o.is_null());
+        // SAFETY: `e` and `b","` are valid; NULL `out` is rejected before writing.
         assert_eq!(unsafe { shanjie_engine_insert_symbol(e, b",".as_ptr(), 1, ptr::null_mut()) }, SHANJIE_ERR_NULL);
 
         // 2. len == 0, len == 33, len == usize::MAX rejected strictly BEFORE slice::from_raw_parts (zero UB).
         for bad_len in [0usize, 33, usize::MAX] {
             o = sentinel;
+            // SAFETY: `len == 0 || len > 32` is rejected prior to forming any slice from `utf8`,
+            // so `b"!"` is never over-read and `sentinel` is overwritten with NULL without dereference.
             let rc = unsafe { shanjie_engine_insert_symbol(e, b"!".as_ptr(), bad_len, &mut o) };
             assert_eq!(rc, SHANJIE_ERR_INVALID, "len={bad_len} must return SHANJIE_ERR_INVALID");
             assert!(o.is_null());
@@ -5470,6 +5477,8 @@ mod tests {
         ];
         for bytes in invalid_cases {
             o = sentinel;
+            // SAFETY: `bytes` is a live slice of `bytes.len() <= 32` bytes and `o` is a valid out-pointer;
+            // invalid input writes NULL to `out` without dereferencing `sentinel`.
             let rc = unsafe { shanjie_engine_insert_symbol(e, bytes.as_ptr(), bytes.len(), &mut o) };
             assert_eq!(rc, SHANJIE_ERR_INVALID, "invalid symbol bytes must return SHANJIE_ERR_INVALID");
             assert!(o.is_null());
@@ -5478,16 +5487,21 @@ mod tests {
         // 4. Valid full-width comma and surrogate-pair emoji (😀) commit cleanly in S0.
         for sym in ["，", "😀", "⋯"] {
             o = ptr::null_mut();
+            // SAFETY: `e` is live, `sym` is valid UTF-8 with length in `1..=32`, and `o` is a valid out-pointer.
             let rc = unsafe { shanjie_engine_insert_symbol(e, sym.as_ptr(), sym.len(), &mut o) };
             assert_eq!(rc, SHANJIE_OK);
             assert!(!o.is_null());
+            // SAFETY: `o` was returned by `shanjie_engine_insert_symbol` with `SHANJIE_OK`; its `commit` and
+            // `preedit` fields are valid NUL-terminated UTF-8 C strings until `shanjie_output_free(o)` below.
             let commit = unsafe { CStr::from_ptr((*o).commit).to_str().unwrap().to_string() };
             let preedit = unsafe { CStr::from_ptr((*o).preedit).to_str().unwrap().to_string() };
             assert_eq!(commit, sym);
             assert!(preedit.is_empty());
+            // SAFETY: `o` is freed exactly once after reading its fields.
             unsafe { shanjie_output_free(o) };
         }
 
+        // SAFETY: `e` is freed exactly once at the end of the test.
         unsafe { shanjie_engine_free(e) };
         std::fs::remove_dir_all(dir).unwrap();
     }
