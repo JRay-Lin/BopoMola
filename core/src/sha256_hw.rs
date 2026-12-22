@@ -2,12 +2,12 @@
 //! (LOAD-HASH-HW). `eval::Sha256` owns everything else: buffering, padding and the length.
 //!
 //! Three functions with the same result for every input: `scalar` (plain Rust, the reference and the fallback), the aarch64 SHA2 and the x86-64
-//! SHA instructions. `compress` is the one place that chooses, and nothing outside this file can influence it:
+//! SHA instructions. `hw` is the one place that chooses, and nothing outside this file can influence it:
 //! - x86-64 Windows and Linux: the standard library's runtime detection of `sha`, `ssse3` and `sse4.1` (cached there);
-//! - Apple aarch64: `sha2` is part of the target's baseline, so the condition is a `cfg` and needs no detection;
+//! - aarch64 macOS: `sha2` is part of the target's baseline, so the condition is a `cfg` and needs no detection;
 //! - aarch64 Linux: runtime detection of `sha2`;
-//! - everything else, aarch64 Windows included: `scalar`. CI only builds aarch64 Windows and runs no test there, and a hand-written kernel that has
-//!   never run on a target is not used on it (the rule of the NEON kernels, docs/spec/semantic-rerank.md §2.4).
+//! - everything else, iOS and aarch64 Windows included: `scalar`. CI only compiles for those two and runs no test there, and a hand-written kernel
+//!   that has never run on a target is not used on it (the rule of the NEON kernels, docs/spec/semantic-rerank.md §2.4).
 //!
 //! The files that ship with the input method are checked against hashes made here, and the tools that write those files use the same function, so a
 //! wrong kernel would not always show as a refused file. The tests below are what guards it: literal digests on both paths, and equality with `scalar`.
@@ -58,7 +58,7 @@ fn hw(h: &mut State, blocks: &[Block]) -> bool {
     true
 }
 
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple", target_feature = "sha2"))]
+#[cfg(all(target_arch = "aarch64", target_os = "macos", target_feature = "sha2"))]
 fn hw(h: &mut State, blocks: &[Block]) -> bool {
     // SAFETY: this function exists only in a build with SHA2 (and so NEON) among its target features (the `cfg`), so every CPU the build may run on
     // has it.
@@ -69,7 +69,7 @@ fn hw(h: &mut State, blocks: &[Block]) -> bool {
 #[cfg(not(any(
     all(target_arch = "x86_64", any(target_os = "windows", target_os = "linux")),
     all(target_arch = "aarch64", target_endian = "little", target_os = "linux"),
-    all(target_arch = "aarch64", target_vendor = "apple", target_feature = "sha2"),
+    all(target_arch = "aarch64", target_os = "macos", target_feature = "sha2"),
 )))]
 fn hw(_h: &mut State, _blocks: &[Block]) -> bool {
     false
@@ -77,6 +77,8 @@ fn hw(_h: &mut State, _blocks: &[Block]) -> bool {
 
 /// The reference: FIPS 180-4 §6.2.2 as written.
 fn scalar(h: &mut State, blocks: &[Block]) {
+    #[cfg(test)]
+    tests::ran(false);
     for block in blocks {
         let mut w = [0u32; 64];
         for (i, c) in block.chunks_exact(4).enumerate() {
@@ -105,7 +107,7 @@ fn scalar(h: &mut State, blocks: &[Block]) {
 /// The aarch64 SHA2 instructions. Four rounds per step; `w` is a ring of the last 16 schedule words, `w[r % 4]` being the four of step `r`.
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little", target_os = "linux"),
-    all(target_arch = "aarch64", target_vendor = "apple", target_feature = "sha2"),
+    all(target_arch = "aarch64", target_os = "macos", target_feature = "sha2"),
 ))]
 mod arm {
     use super::{Block, State, K};
@@ -136,6 +138,8 @@ mod arm {
 
     #[target_feature(enable = "neon,sha2")]
     pub(super) fn compress(h: &mut State, blocks: &[Block]) {
+        #[cfg(test)]
+        super::tests::ran(true);
         let (k, _) = K.as_chunks::<4>();
         let (state, _) = h.as_chunks_mut::<4>();
         let (mut abcd, mut efgh) = (ld(&state[0]), ld(&state[1]));
@@ -192,6 +196,8 @@ mod x86 {
 
     #[target_feature(enable = "sha,ssse3,sse4.1")]
     pub(super) fn compress(h: &mut State, blocks: &[Block]) {
+        #[cfg(test)]
+        super::tests::ran(true);
         let (k, _) = K.as_chunks::<4>();
         let (state, _) = h.as_chunks_mut::<4>();
         let badc = _mm_shuffle_epi32::<0xB1>(ld(&state[0]));
@@ -231,6 +237,19 @@ mod tests {
 
     thread_local! {
         static SCALAR: Cell<bool> = const { Cell::new(false) };
+        /// Which kind of kernel ran last on this thread, set by the kernels themselves: true for a hardware one.
+        static RAN: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn ran(hardware: bool) {
+        RAN.set(Some(hardware));
+    }
+
+    /// `f`'s result and which kind of kernel it ran last.
+    fn traced<T>(f: impl FnOnce() -> T) -> (T, Option<bool>) {
+        RAN.set(None);
+        let r = f();
+        (r, RAN.get())
     }
 
     pub(super) fn scalar_forced() -> bool {
@@ -250,12 +269,12 @@ mod tests {
         f()
     }
 
-    /// Whether this CPU runs the hardware path; prints it. Fails instead of passing without it where it must be there: on Apple aarch64, and
+    /// Whether this CPU runs the hardware path; prints it. Fails instead of passing without it where it must be there: on aarch64 macOS, and
     /// wherever `SHANJIE_TEST_REQUIRE_SHA_HW=1` says so (the recorded run of each platform; CI's CPUs are not fixed, so CI does not set it).
     fn has_hw() -> bool {
         let on = hw(&mut [0; 8], &[]);
         println!("sha256 hardware path on {} {}: {on}", std::env::consts::OS, std::env::consts::ARCH);
-        let must = cfg!(all(target_arch = "aarch64", target_vendor = "apple")) || std::env::var("SHANJIE_TEST_REQUIRE_SHA_HW").is_ok_and(|v| v == "1");
+        let must = cfg!(all(target_arch = "aarch64", target_os = "macos")) || std::env::var("SHANJIE_TEST_REQUIRE_SHA_HW").is_ok_and(|v| v == "1");
         assert!(on || !must, "this machine must run the hardware path");
         on
     }
@@ -296,7 +315,7 @@ mod tests {
     /// Digests as literals (FIPS 180-4 examples; all of them equal `shasum -a 256`), so an error shared by both paths shows too.
     #[test]
     fn the_standard_messages_on_both_paths() {
-        has_hw();
+        let on = has_hw();
         let million = vec![b'a'; 1_000_000];
         let cases: [(&[u8], &str); 5] = [
             (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
@@ -309,8 +328,9 @@ mod tests {
             (&million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
         ];
         for (m, want) in cases {
-            assert_eq!(sha256_hex(m), want, "{} bytes, dispatched", m.len());
-            assert_eq!(on_scalar(|| sha256_hex(m)), want, "{} bytes, scalar", m.len());
+            // Also that each path is the one it is called: a dispatch that never used the hardware would still give the right digest.
+            assert_eq!(traced(|| sha256_hex(m)), (want.to_string(), Some(on)), "{} bytes, dispatched", m.len());
+            assert_eq!(traced(|| on_scalar(|| sha256_hex(m))), (want.to_string(), Some(false)), "{} bytes, scalar", m.len());
         }
     }
 
