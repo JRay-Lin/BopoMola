@@ -10,15 +10,13 @@ final class SettingsProtocolTests: XCTestCase {
             .hello(protocolVersion: SettingsWire.protocolVersion, build: "b0123456789abcdef"),
             .clearLearning, .setBackupExcluded(true), .setBackupExcluded(false), .removeAppProfile("com.apple.TextEdit"),
             .setDiagLog(true), .diagPreview, .copyDiag(id: 7), .closeDiagPreview, .checkNow, .setAutoCheck(false), .setNotify(true),
-            .install, .openNotificationSettings, .importShuangpin, .cancelShuangpinImport, .resetShuangpinScheme, .resetHalfPunctMask,
+            .install, .openNotificationSettings, .resetHalfPunctMask,
             .refreshExternal,
         ]
         for k in BoolSetting.allCases { c += [.set(.bool(k, true)), .set(.bool(k, false))] }
-        c += InputMode.allCases.map { .set(.layout($0)) }
         c += RerankLevel.allCases.map { .set(.rerankLevel($0)) }
         c += ShiftSide.allCases.map { .set(.shiftSide($0)) }
         c += PunctLayout.allCases.map { .set(.punctLayout($0)) }
-        c += ShuangpinScheme.allCases.map { .set(.shuangpinScheme($0)) }
         c += SpaceBehavior.allCases.map { .set(.spaceBehavior($0)) }
         c += ProfileMode.allCases.map { .set(.profileMode($0)) }
         c += SettingChange.fuzzyBits.flatMap { b in [SettingsCommand.set(.fuzzy(bit: b, on: true)), .set(.fuzzy(bit: b, on: false))] }
@@ -40,12 +38,9 @@ final class SettingsProtocolTests: XCTestCase {
 
     func testEveryEventRoundTrips() throws {
         var s = SettingsSnapshot()
-        s.layout = .flypy
         for (i, k) in BoolSetting.allCases.enumerated() { s.setBool(k, i % 2 == 0) }
         s.appProfiles = [AppProfileRow(bundle: "com.apple.TextEdit", chat: false), AppProfileRow(bundle: "com.tinyspeck.slackmacgap", chat: true)]
         s.models = [ModelRow(file: "bigram.sjlm", name: "通語", code: "SJ-LM-6-9.1M")]
-        s.shuangpinError = .invalid
-        s.shuangpinCustomName = "xiaohe.ini"
         s.location = .system
         var st = SettingsStatus()
         st.pausedSecure = true
@@ -72,13 +67,13 @@ final class SettingsProtocolTests: XCTestCase {
         refuse("")
         refuse("not json")
         refuse("[1,2]")
-        refuse(#"{"k":"layout","v":"flypy"}"#)                         // no kind
+        refuse(#"{"k":"shiftSide","v":"left"}"#)                       // no kind
         refuse(#"{"t":"sudo"}"#)                                       // unknown kind
         refuse(#"{"t":"checkNow","extra":1}"#)                         // unknown key on a bare command
-        refuse(#"{"t":"set","k":"layout","v":"dvorak"}"#)              // unknown enum value
-        refuse(#"{"t":"set","k":"layout","v":2}"#)                     // wrong type
-        refuse(#"{"t":"set","k":"layout"}"#)                           // missing value
-        refuse(#"{"t":"set","k":"layout","v":"flypy","x":1}"#)         // extra key
+        refuse(#"{"t":"set","k":"shiftSide","v":"middle"}"#)           // unknown enum value
+        refuse(#"{"t":"set","k":"shiftSide","v":2}"#)                  // wrong type
+        refuse(#"{"t":"set","k":"shiftSide"}"#)                        // missing value
+        refuse(#"{"t":"set","k":"shiftSide","v":"left","x":1}"#)       // extra key
         refuse(#"{"t":"set","k":"nosuch","v":true}"#)                  // unknown setting
         refuse(#"{"t":"set","k":"prediction","v":1}"#)                 // a number is not a Bool
         refuse(#"{"t":"set","k":"prediction","v":"true"}"#)
@@ -119,14 +114,14 @@ final class SettingsProtocolTests: XCTestCase {
         }
         let r = Recorder()
         let m = SettingsModel(backend: r)
-        m.selectLayout(.eten); m.setPrediction(true); m.setSpeedFirst(true); m.setAbbreviation(true); m.setSpacing(true); m.setSimplifiedOutput(true)
+        m.setPrediction(true); m.setSpeedFirst(true); m.setAbbreviation(true); m.setSpacing(true); m.setSimplifiedOutput(true)
         m.setBrowserFirstSyllable(true); m.setEnglish(true); m.setEnglishRawPreedit(true); m.setFuzzy(bit: 1, true); m.setTone3(true)
         m.setEnglishOverwrite(true); m.setEnglishKeyOrder(true); m.setEnglishReversalGuard(true); m.setDemote(true); m.setRerank(true)
         m.setRerankLevel(.aggressive); m.setAcgPack(true); m.setQuotePack(true); m.setItPack(true); m.setBeautyPack(true)
         m.setMemePack(true); m.setMedicalPack(true); m.setLegalPack(true); m.setAstroPack(true); m.setAcgmemePack(true)
         m.setShiftEnterCommitOnly(true); m.setShiftToggle(true); m.setShiftSide(.left); m.setPunctLayout(.mcbopomofo)
-        m.setHalfPunct(true); m.setHalfPunct(bit: 3, true); m.resetHalfPunctMask(); m.setCtrlPunct(true); m.setSpaceBehavior(.commit)
-        m.selectShuangpinScheme(.gb); m.importShuangpin(); m.cancelShuangpinImport(); m.resetShuangpinScheme(); m.setBackupExcluded(true)
+        m.setHalfPunct(true); m.setHalfPunct(bit: 3, true); m.resetHalfPunctMask(); m.setCtrlPunct(true); m.setSymbolMenu(true); m.setSpaceBehavior(.commit)
+        m.setBackupExcluded(true)
         m.setGlassTint(0.3); m.setGhostStrength(2); m.setCandidateVertical(true); m.setCandidateForward(true); m.setProfileMode(.chat)
         m.removeAppProfile("com.apple.TextEdit"); m.clear(); m.refreshExternal(); m.setDiagLog(false); m.openDiagPreview()
         m.apply(.diagPreview(id: 9, text: "x")); m.copyDiagPreview(); m.openDiagPreview(); m.apply(.diagPreview(id: 10, text: "y"))
@@ -136,11 +131,9 @@ final class SettingsProtocolTests: XCTestCase {
             if case .set(let s) = c {
                 switch s {
                 case .bool(let k, _): return "set." + k.rawValue
-                case .layout: return "set.layout"
                 case .rerankLevel: return "set.rerankLevel"
                 case .shiftSide: return "set.shiftSide"
                 case .punctLayout: return "set.punctLayout"
-                case .shuangpinScheme: return "set.shuangpinScheme"
                 case .spaceBehavior: return "set.spaceBehavior"
                 case .profileMode: return "set.profileMode"
                 case .fuzzy: return "set.fuzzy"

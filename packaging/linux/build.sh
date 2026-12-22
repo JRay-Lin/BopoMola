@@ -3,22 +3,26 @@
 # published. Each subcommand runs either on the runner ("host") or inside the distribution's container, mounted at /w:
 #
 #   host-env                       (host) prints VERSION, DATA_VERSION, SOURCE_DATE_EPOCH, RUST_VERSION, RUSTUP_VERSION, RUSTUP_SHA256 lines for $GITHUB_ENV
+#   ext-of deb|rpm|pkg             (host/container) prints package extension (deb, rpm, pkg.tar.zst)
 #   data-floor                     (host/container) prints the engine bound bopomola-data carries for $VERSION (data_floor)
-#   check-os-release <distro> [f]  (container/host) asserts /etc/os-release VERSION_CODENAME/VERSION_ID matches distros.json suite/releasever
+#   check-os-release <distro> [f] [arch]
+#                                  (container/host) asserts /etc/os-release matches distros.json / arch-distro.json (pure POSIX awk, no python3)
 #   host-source <w>                (host) git archive HEAD (without eval/, macos/, site/) to <w>/bopomola-src.tar.gz, extracted to <w>/src
 #   host-lock <w>                  (host) after vendoring: both Cargo.lock files unchanged, crates.io with checksum, local crates repo-internal only
-#   phase1 deb|rpm|data-rpm        (container, network) build dependencies, rustup-init (hash from rustup-init.sha256), the toolchain,
+#   phase1 deb|rpm|pkg|data-rpm|data-pkg
+#                                  (container, network) build dependencies, rustup-init (hash from rustup-init.sha256), the toolchain,
 #                                  `cargo vendor --versioned-dirs --sync linux/settings/Cargo.toml` into /w/src/vendor and /w/vendor.tar.gz.
-#                                  data-rpm installs no Rust.
-#   engine deb|rpm <root> <out>    (container, --network=none) builds bopomola-engine, bopomola-settings, bopomola-fcitx5 into <out>
+#                                  data-rpm and data-pkg install no Rust.
+#   engine deb|rpm|pkg <root> <out> (container, --network=none) builds bopomola-engine, bopomola-settings, bopomola-fcitx5 into <out>
+#   repro-check-pkg <dir-a> <dir-b> (container, --network=none) cross-path reproducibility check for Arch .pkg.tar.zst builds
 #   data-tree                      (container, --network=none) shanjie-eval, then the data stage /w/stage: data/{lexicon,packs,lm}, LICENSES/
-#   data-deb <out> | data-rpm <out> (container, --network=none) the data package from /w/stage
-#   check deb|rpm <pkg> <expected> (container) file list, owners and modes, ELF hardening, maintainer scripts, relationship fields
-#   expected deb|rpm <name>        (host) the full expected file list of a package (expanding @MULTIARCH@ for deb; bopomola-data's data part
+#   data-deb <out> | data-rpm <out> | data-pkg <out> (container, --network=none) the data package from /w/stage
+#   check deb|rpm|pkg <pkg> <expected> (container) file list, owners and modes, ELF hardening, maintainer scripts, relationship fields
+#   expected deb|rpm|pkg <name>    (host) the full expected file list of a package (expanding @MULTIARCH@ for deb; bopomola-data's data part
 #                                  from scripts/bundled-data.txt and data/models.tsv)
-#   lint deb|rpm <pkg>             (container, --network=none) lintian --fail-on error / rpmlint
+#   lint deb|rpm|pkg <pkg>         (container, --network=none) lintian --fail-on error / rpmlint / namcap
 #   probe ok|none                  (container) the network probe: must connect (phase 1) or must fail with a connection error (phase 2)
-#   self-test deb|rpm <pkg> <expected>
+#   self-test deb|rpm|pkg <pkg> <expected>
 #                                  (container) the comparison of `check` must fail when the package carries one more file, and an
 #                                  empty expected list must fail
 #
@@ -29,6 +33,15 @@ REPO="$(cd "$HERE/../.." && pwd)"
 export LC_ALL=C.UTF-8
 fail() { echo "error: $*" >&2; exit 1; }
 rust_env() { export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="/opt/cargo/bin:$PATH"; }
+
+ext_of() {
+  case "${1:-}" in
+    deb) echo deb ;;
+    rpm) echo rpm ;;
+    pkg) echo pkg.tar.zst ;;
+    *) fail "ext_of: unsupported format '${1:-}'" ;;
+  esac
+}
 
 # The data ABI (§2.2 item 6): N, and for N >= 2 the engine version below which an engine is refused ("X~").
 abi() { awk '!/^#/ && NF {print $1; exit}' "$HERE/data-abi"; }
@@ -66,26 +79,133 @@ utc_ymd() {
 }
 
 check_os_release() {
-  local distro="${1:-}" osr="${2:-/etc/os-release}"
+  local distro="${1:-}" osr="${2:-/etc/os-release}" arch="${3:-${TARGET_ARCH:-$(uname -m)}}"
   [ -n "$distro" ] || fail "check-os-release: distro name is required"
   [ -f "$osr" ] || fail "check-os-release: $osr is missing"
-  local line fmt want_key want_val actual
-  line="$(grep -F "\"distro\": \"$distro\"" "$HERE/distros.json" || true)"
-  [ "$(printf '%s\n' "$line" | grep -c .)" -eq 1 ] || fail "check-os-release: distro '$distro' not found uniquely in $HERE/distros.json"
-  fmt="$(printf '%s\n' "$line" | sed -nE 's/.*"fmt":[[:space:]]*"([^"]+)".*/\1/p')"
+  case "$arch" in
+    arm64) arch=aarch64 ;;
+  esac
+  local json_files=()
+  if [ -n "${DISTROS_JSON:-}" ]; then
+    [ -f "$DISTROS_JSON" ] || fail "check-os-release: DISTROS_JSON '$DISTROS_JSON' is missing"
+    json_files=("$DISTROS_JSON")
+  else
+    json_files=("$HERE/distros.json")
+    if [ -f "$HERE/arch-distro.json" ]; then
+      json_files+=("$HERE/arch-distro.json")
+    fi
+  fi
+  local parsed fmt suite relver want_key want_val actual
+  parsed="$(awk -v target="$distro" '
+    function parse_obj(s,    n, i, ch, k, v) {
+      delete kv
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        while (i <= n && substr(s, i, 1) != "\"") i++
+        if (i > n) break
+        i++
+        k = ""
+        while (i <= n) {
+          ch = substr(s, i, 1)
+          if (ch == "\\") { i++; if (i <= n) k = k substr(s, i, 1); i++; continue }
+          if (ch == "\"") { i++; break }
+          k = k ch
+          i++
+        }
+        while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+        if (i > n || substr(s, i, 1) != ":") break
+        i++
+        while (i <= n && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+        if (i > n) break
+        ch = substr(s, i, 1)
+        v = ""
+        if (ch == "\"") {
+          i++
+          while (i <= n) {
+            ch = substr(s, i, 1)
+            if (ch == "\\") { i++; if (i <= n) v = v substr(s, i, 1); i++; continue }
+            if (ch == "\"") { i++; break }
+            v = v ch
+            i++
+          }
+          kv[k] = v
+        } else {
+          while (i <= n && substr(s, i, 1) !~ /[,}]/) {
+            v = v substr(s, i, 1)
+            i++
+          }
+          gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", v)
+          kv[k] = v
+        }
+      }
+      if (kv["distro"] == target) {
+        found++
+        out_fmt = kv["fmt"]
+        out_suite = kv["suite"]
+        out_relver = kv["releasever"]
+      }
+    }
+    {
+      line = $0
+      n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (in_str) {
+          if (depth > 0) obj = obj c
+          if (esc) { esc = 0 }
+          else if (c == "\\") { esc = 1 }
+          else if (c == "\"") { in_str = 0 }
+        } else {
+          if (c == "\"") {
+            in_str = 1
+            if (depth > 0) obj = obj c
+          } else if (c == "{") {
+            depth++
+            if (depth == 1) obj = "{"
+            else obj = obj c
+          } else if (c == "}") {
+            if (depth > 0) {
+              obj = obj "}"
+              depth--
+              if (depth == 0) {
+                parse_obj(obj)
+                obj = ""
+              }
+            }
+          } else if (depth > 0) {
+            obj = obj c
+          }
+        }
+      }
+      if (depth > 0 && !in_str) obj = obj " "
+    }
+    END {
+      if (found != 1) exit 2
+      printf "%s|%s|%s\n", out_fmt, out_suite, out_relver
+    }
+  ' "${json_files[@]}")" || fail "check-os-release: distro '$distro' not found uniquely in ${json_files[*]}"
+  IFS='|' read -r fmt suite relver <<< "$parsed"
   case "$fmt" in
     deb)
       want_key="VERSION_CODENAME"
-      want_val="$(printf '%s\n' "$line" | sed -nE 's/.*"suite":[[:space:]]*"([^"]+)".*/\1/p')" ;;
+      want_val="$suite" ;;
     rpm)
       want_key="VERSION_ID"
-      want_val="$(printf '%s\n' "$line" | sed -nE 's/.*"releasever":[[:space:]]*"([^"]+)".*/\1/p')" ;;
+      want_val="$relver" ;;
+    pkg)
+      want_key="ID"
+      case "$arch" in
+        x86_64) want_val="arch" ;;
+        aarch64) want_val="archarm" ;;
+        *) fail "check-os-release ($distro): unsupported arch '$arch' for fmt=pkg" ;;
+      esac ;;
     *) fail "check-os-release: unsupported fmt '$fmt' for distro '$distro'" ;;
   esac
-  [ -n "$want_val" ] || fail "check-os-release: missing suite/releasever for '$distro' in $HERE/distros.json"
+  [ -n "$want_val" ] || fail "check-os-release: missing expected value for '$distro' (fmt=$fmt)"
   actual="$(awk -F= -v k="$want_key" '$1 == k { v = substr($0, index($0, "=") + 1); gsub(/^["'"'"']|["'"'"']$/, "", v); print v; exit }' "$osr")"
-  [ "$actual" = "$want_val" ] || fail "check-os-release ($distro): $osr $want_key='$actual', expected '$want_val'"
-  echo "os-release ok: $distro ($want_key=$actual)"
+  [ "$actual" = "$want_val" ] || fail "check-os-release ($distro, arch=$arch): $osr $want_key='$actual', expected '$want_val'"
+  echo "os-release ok: $distro ($want_key=$actual, arch=$arch)"
 }
 
 host_env() {
@@ -177,6 +297,85 @@ for path, allowed_local in ((root_lock, ws_crates), (settings_lock, allowed_sett
 EOF
 }
 
+arch_pacman_setup() {
+  local arch keyring repo sig_out
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64)
+      keyring=archlinux
+      cat > /etc/pacman.d/mirrorlist <<'EOF'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+EOF
+      ;;
+    aarch64)
+      keyring=archlinuxarm
+      # Official Arch Docker images set DisableSandbox because Docker's default seccomp profile blocks
+      # pacman 7's Landlock ruleset; ALARM's rootfs tarball omits it. SigLevel stays strictly enforced below.
+      if ! grep -Eq '^[[:space:]]*DisableSandbox([[:space:]]|$)' /etc/pacman.conf; then
+        sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+      fi
+      cat > /etc/pacman.d/mirrorlist <<'EOF'
+Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://nj.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo
+Server = https://eu.mirror.archlinuxarm.org/$arch/$repo
+EOF
+      ;;
+    *) fail "arch_pacman_setup: unsupported arch '$arch'" ;;
+  esac
+  pacman-key --init
+  pacman-key --populate "$keyring"
+  # Fail-closed check: /etc/pacman.conf and effective pacman-conf SigLevel must never allow Never/TrustAll
+  # and must enforce PackageRequired + PackageTrustedOnly (F-ARM-02).
+  if awk '!/^[[:space:]]*#/ && /(^|[^A-Za-z0-9_])(Never|TrustAll)([^A-Za-z0-9_]|$)/' /etc/pacman.conf | grep -q .; then
+    fail "arch_pacman_setup: /etc/pacman.conf contains forbidden Never or TrustAll"
+  fi
+  sig_out="$(pacman-conf SigLevel)"
+  if grep -Eq 'Never|TrustAll' <<< "$sig_out"; then
+    fail "arch_pacman_setup: global pacman-conf SigLevel contains Never or TrustAll: $sig_out"
+  fi
+  grep -qxF 'PackageRequired' <<< "$sig_out" || fail "arch_pacman_setup: global pacman-conf SigLevel missing PackageRequired"
+  grep -qxF 'PackageTrustedOnly' <<< "$sig_out" || fail "arch_pacman_setup: global pacman-conf SigLevel missing PackageTrustedOnly"
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    sig_out="$(pacman-conf --repo="$repo" SigLevel)"
+    [ -n "$sig_out" ] || continue
+    if grep -Eq 'Never|TrustAll' <<< "$sig_out"; then
+      fail "arch_pacman_setup: repo '$repo' SigLevel contains Never or TrustAll: $sig_out"
+    fi
+    grep -qxF 'PackageRequired' <<< "$sig_out" || fail "arch_pacman_setup: repo '$repo' SigLevel missing PackageRequired"
+    grep -qxF 'PackageTrustedOnly' <<< "$sig_out" || fail "arch_pacman_setup: repo '$repo' SigLevel missing PackageTrustedOnly"
+  done < <(pacman-conf --repo-list)
+}
+
+arch_builder_setup() {
+  id builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+  rm -f /etc/sudoers.d/builder /etc/sudoers.d/99-builder
+  if [ -f /etc/sudoers ] && grep -Eq '^[[:space:]]*builder[[:space:]]' /etc/sudoers; then
+    fail "arch_builder_setup: builder must not have sudoers privileges"
+  fi
+  if [ -d /etc/sudoers.d ] && grep -rqE '^[[:space:]]*builder[[:space:]]' /etc/sudoers.d 2>/dev/null; then
+    fail "arch_builder_setup: builder must not appear in /etc/sudoers.d"
+  fi
+}
+
+arch_write_makepkg_conf() {
+  local dest="$1"
+  cp /etc/makepkg.conf "$dest"
+  cat >> "$dest" <<'EOF'
+
+# BopoMola deterministic Arch build overrides (F-ARM-03)
+PACKAGER="BopoMola CI <noreply@bopomola.dev>"
+PKGEXT='.pkg.tar.zst'
+OPTIONS=(strip !docs !libtool !staticlibs emptydirs zipman purge !debug !lto)
+BUILDENV=(!distcc !color !ccache !check !sign)
+COMPRESSZST=(zstd -c -T1 -)
+EOF
+  chmod 0644 "$dest"
+}
+
 phase1() {
   probe ok
   [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
@@ -191,11 +390,23 @@ phase1() {
       fedora_mirrors
       dnf install -y rpm-build rpmlint gcc curl binutils cpio tar gzip findutils diffutils gawk \
         pkgconf-pkg-config gtk4-devel libadwaita-devel cmake gcc-c++ fcitx5-devel make ;;
+    pkg)
+      arch_pacman_setup
+      pacman -Syu --noconfirm --needed base-devel cmake pkgconf gtk4 libadwaita fcitx5 namcap fakeroot zstd \
+        curl binutils diffutils findutils gawk tar
+      ! pacman -Q rust >/dev/null 2>&1 || fail "phase1 (pkg): Arch rust package must not be installed"
+      ! pacman -Q rustup >/dev/null 2>&1 || fail "phase1 (pkg): Arch rustup package must not be installed"
+      arch_builder_setup ;;
     data-rpm)
       . "$(dirname "${BASH_SOURCE[0]}")/fedora-mirrors.sh"
       fedora_mirrors
       dnf install -y rpm-build rpmlint binutils cpio tar gzip findutils diffutils gawk; return 0 ;;
-    *) fail "phase1: deb, rpm or data-rpm" ;;
+    data-pkg)
+      arch_pacman_setup
+      pacman -Syu --noconfirm --needed fakeroot binutils zstd namcap diffutils findutils gawk tar
+      arch_builder_setup
+      return 0 ;;
+    *) fail "phase1: deb, rpm, pkg, data-rpm or data-pkg" ;;
   esac
   # rustup-init at a versioned URL, checked against the hash kept in the repository (§2.2 item 3); the toolchain's own integrity rests on
   # TLS and rustup's manifest hashes, the trust level of ci.yml's dtolnay/rust-toolchain.
@@ -207,6 +418,7 @@ phase1() {
   rust_env
   rustup toolchain install "$RUST_VERSION" --profile minimal
   rustup default "$RUST_VERSION"
+  chmod -R a+rX /opt/rustup /opt/cargo
   rm -f /tmp/rustup-init
   cd /w/src
   cargo vendor --locked --versioned-dirs --sync linux/settings/Cargo.toml vendor > /dev/null
@@ -234,14 +446,16 @@ rpm_changelog() {  # rpm_changelog <version>
 }
 
 engine() {
-  local fmt="$1" root="$2" out="$3"
+  local fmt="$1" root="$2" out="$3" ext
+  ext="$(ext_of "$fmt")"
   probe none
   [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
   rust_env
   check_abi
   [ -n "${VERSION:-}" ] && [ -n "${SOURCE_DATE_EPOCH:-}" ] || fail "VERSION and SOURCE_DATE_EPOCH must be set"
   mkdir -p "$out"
-  rm -f "$out"/*."$fmt"
+  chmod 0755 "$out"
+  rm -f "$out"/*."$ext"
   case "$fmt" in
     deb)
       local b="$root/bopomola-$VERSION"
@@ -261,15 +475,170 @@ engine() {
       rpmbuild -bb --define "_topdir $t" "$t/SPECS/bopomola.spec"
       cp "$t"/RPMS/*/*.rpm "$out/"
       chmod 0644 "$out"/*.rpm ;;
-    *) fail "engine: deb or rpm" ;;
+    pkg)
+      [[ "$VERSION" =~ ^[0-9][0-9A-Za-z._~]*$ ]] || fail "engine (pkg): invalid VERSION '$VERSION' for PKGBUILD pkgver"
+      local b="$root/bopomola-pkg" data_abi
+      data_abi="$(abi)"
+      rm -rf "$b"
+      mkdir -p "$root"
+      chmod 0755 "$root"
+      mkdir -p "$b/src/bopomola" "$b/pkgdest"
+      tar -xzf /w/bopomola-src.tar.gz -C "$b/src/bopomola" --strip-components=1
+      tar -xzf /w/vendor.tar.gz -C "$b/src/bopomola"
+      arch_write_makepkg_conf "$b/makepkg.conf"
+      cat > "$b/PKGBUILD" <<'PKGBUILD_EOF'
+pkgbase=bopomola
+pkgname=('bopomola-engine' 'bopomola-settings' 'bopomola-fcitx5')
+pkgver=@VERSION@
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url='https://bopomola.dev'
+options=(strip !docs !libtool !staticlibs emptydirs zipman purge !debug !lto)
+_data_abi=@DATA_ABI@
+
+build() {
+  umask 022
+  cd "$srcdir/bopomola"
+  export BOPOMOLA_VERSION="$pkgver"
+  export BOPOMOLA_ENGINE_PATH="/usr/lib/bopomola/bopomola-engine"
+  export CARGO_NET_OFFLINE=true
+  export CARGO_PROFILE_RELEASE_STRIP=symbols
+  export RUSTFLAGS="--remap-path-prefix=$PWD=/build"
+  local cargo_config=(
+    --config 'source.crates-io.replace-with="vendored-sources"'
+    --config "source.vendored-sources.directory=\"$PWD/vendor\""
+  )
+
+  cargo build --release --locked --offline -p bopomola-engine "${cargo_config[@]}"
+  cargo build --release --locked --offline -p bopomola-fcitx5-client "${cargo_config[@]}"
+
+  rm -rf "$PWD/settings-ws"
+  mkdir -p "$PWD/settings-ws/windows" "$PWD/settings-ws/linux"
+  cp -a core data "$PWD/settings-ws/"
+  cp -a windows/proto "$PWD/settings-ws/windows/"
+  cp -a linux/settings-file linux/settings "$PWD/settings-ws/linux/"
+  cp linux/settings/Cargo.lock "$PWD/settings-ws/Cargo.lock"
+  printf '[workspace]\nmembers = ["linux/settings"]\nresolver = "2"\n' > "$PWD/settings-ws/Cargo.toml"
+
+  local gcc_ld
+  gcc_ld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin/gcc-ld"
+  test -x "$gcc_ld/ld.lld"
+  RUSTFLAGS="--remap-path-prefix=$PWD/settings-ws=/build --remap-path-prefix=$PWD=/build -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld" \
+    cargo build --release --locked --offline --manifest-path "$PWD/settings-ws/Cargo.toml" -p bopomola-settings "${cargo_config[@]}"
+
+  rm -rf "$PWD/fcitx5-build"
+  cmake -S linux/fcitx5 -B "$PWD/fcitx5-build" \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_SKIP_RPATH=ON \
+    -DBOPOMOLA_CLIENT_LIB="$PWD/target/release/libbopomola_fcitx5_client.a" \
+    -DBOPOMOLA_SETTINGS_PATH="/usr/lib/bopomola/bopomola-settings" \
+    -DCMAKE_CXX_FLAGS="-O2 -DNDEBUG -fPIC -fstack-protector-strong -fstack-clash-protection -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security -ffile-prefix-map=$PWD=/build" \
+    -DCMAKE_MODULE_LINKER_FLAGS="-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack"
+  cmake --build "$PWD/fcitx5-build" --parallel
+  strip --strip-unneeded "$PWD/fcitx5-build/libbopomola.so"
+
+  bash packaging/linux/vendored-licenses.sh --package bopomola-engine "$PWD/vendored-crates-engine.txt"
+  test -s "$PWD/vendored-crates-engine.txt" && grep -q '^zbus ' "$PWD/vendored-crates-engine.txt"
+  bash packaging/linux/vendored-licenses.sh --manifest-path linux/settings/Cargo.toml "$PWD/vendored-crates-settings.txt"
+  test -s "$PWD/vendored-crates-settings.txt" && grep -q '^libadwaita ' "$PWD/vendored-crates-settings.txt"
+  bash packaging/linux/vendored-licenses.sh --package bopomola-fcitx5-client "$PWD/vendored-crates-fcitx5.txt"
+  test -s "$PWD/vendored-crates-fcitx5.txt" && grep -q '^libc ' "$PWD/vendored-crates-fcitx5.txt"
+  ! grep -q '^libadwaita ' "$PWD/vendored-crates-fcitx5.txt"
+
+  sed -e 's|@ENGINE@|/usr/lib/bopomola/bopomola-engine|g' \
+      -e 's|@SETTINGS@|/usr/lib/bopomola/bopomola-settings|g' \
+      -e "s|<version>0.0.0</version>|<version>${pkgver}</version>|" \
+    linux/engine/data/bopomola.xml.in > "$PWD/bopomola.xml"
+  grep -qF "<version>${pkgver}</version>" "$PWD/bopomola.xml"
+  grep -qF '<setup>/usr/lib/bopomola/bopomola-settings</setup>' "$PWD/bopomola.xml"
+  ! grep -q '@[A-Za-z_]*@' "$PWD/bopomola.xml"
+
+  sed "s|^Version=0\.0\.0\$|Version=${pkgver}|" linux/fcitx5/data/bopomola-addon.conf > "$PWD/bopomola-addon.conf"
+  grep -qxF "Version=${pkgver}" "$PWD/bopomola-addon.conf"
+  ! grep -q '@[A-Za-z_]*@' "$PWD/bopomola-addon.conf"
+
+  local df
+  for df in dev.bopomola.Settings.desktop ibus-setup-bopomola.desktop; do
+    sed 's|^Exec=/usr/libexec/bopomola/bopomola-settings$|Exec=/usr/lib/bopomola/bopomola-settings|' \
+      "linux/settings/data/$df" > "$PWD/$df"
+    grep -qxF 'Exec=/usr/lib/bopomola/bopomola-settings' "$PWD/$df"
+  done
+}
+
+package_bopomola-engine() {
+  umask 022
+  pkgdesc='BopoMola Zhuyin input method engine for IBus'
+  license=('Apache-2.0 AND MIT AND Unicode-3.0')
+  depends=("bopomola-data-abi-${_data_abi}" 'glibc' 'gcc-libs')
+  optdepends=(
+    'ibus: IBus input method integration'
+    'bopomola-settings: graphical settings application'
+  )
+  cd "$srcdir/bopomola"
+  install -Dm0755 target/release/bopomola-engine "$pkgdir/usr/lib/bopomola/bopomola-engine"
+  install -Dm0644 bopomola.xml "$pkgdir/usr/share/ibus/component/bopomola.xml"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/bopomola-engine/LICENSE"
+  install -Dm0644 vendored-crates-engine.txt "$pkgdir/usr/share/licenses/bopomola-engine/vendored-crates.txt"
+  find "$pkgdir" -type d -exec chmod 0755 {} +
+}
+
+package_bopomola-settings() {
+  umask 022
+  pkgdesc='Settings application for the BopoMola Zhuyin input method'
+  license=('Apache-2.0 AND MIT AND Unicode-3.0')
+  depends=("bopomola-engine=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'glib2' 'gtk4' 'libadwaita')
+  cd "$srcdir/bopomola"
+  install -Dm0755 settings-ws/target/release/bopomola-settings "$pkgdir/usr/lib/bopomola/bopomola-settings"
+  install -Dm0644 dev.bopomola.Settings.desktop "$pkgdir/usr/share/applications/dev.bopomola.Settings.desktop"
+  install -Dm0644 ibus-setup-bopomola.desktop "$pkgdir/usr/share/applications/ibus-setup-bopomola.desktop"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/bopomola-settings/LICENSE"
+  install -Dm0644 vendored-crates-settings.txt "$pkgdir/usr/share/licenses/bopomola-settings/vendored-crates.txt"
+  find "$pkgdir" -type d -exec chmod 0755 {} +
+}
+
+package_bopomola-fcitx5() {
+  umask 022
+  pkgdesc='Fcitx5 addon for the BopoMola Zhuyin input method'
+  license=('Apache-2.0 AND (MIT OR Apache-2.0)')
+  depends=("bopomola-engine=${pkgver}-${pkgrel}" 'fcitx5' 'glibc' 'gcc-libs')
+  cd "$srcdir/bopomola"
+  install -Dm0755 fcitx5-build/libbopomola.so "$pkgdir/usr/lib/fcitx5/libbopomola.so"
+  install -Dm0644 bopomola-addon.conf "$pkgdir/usr/share/fcitx5/addon/bopomola.conf"
+  install -Dm0644 linux/fcitx5/data/bopomola-im.conf "$pkgdir/usr/share/fcitx5/inputmethod/bopomola.conf"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/bopomola-fcitx5/LICENSE"
+  install -Dm0644 vendored-crates-fcitx5.txt "$pkgdir/usr/share/licenses/bopomola-fcitx5/vendored-crates.txt"
+  find "$pkgdir" -type d -exec chmod 0755 {} +
+}
+PKGBUILD_EOF
+      sed -i -e "s|@VERSION@|$VERSION|g" -e "s|@DATA_ABI@|$data_abi|g" "$b/PKGBUILD"
+      ! grep -q '@\(VERSION\|DATA_ABI\)@' "$b/PKGBUILD" || fail "engine (pkg): placeholder left in PKGBUILD"
+      chmod 0755 "$b" "$b/src" "$b/src/bopomola" "$b/pkgdest"
+      chmod 0644 "$b/PKGBUILD"
+      chown -R builder:builder "$b"
+      runuser -u builder -- env -i \
+        HOME=/home/builder USER=builder LOGNAME=builder \
+        PATH="/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo \
+        CARGO_NET_OFFLINE=true \
+        LC_ALL=C.UTF-8 TZ=UTC \
+        SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+        PKGDEST="$b/pkgdest" \
+        bash -c 'umask 022 && cd "$1" && makepkg --config "$1/makepkg.conf" --nodeps --noextract' _ "$b"
+      cp "$b/pkgdest"/*.pkg.tar.zst "$out/"
+      chmod 0644 "$out"/*.pkg.tar.zst ;;
+    *) fail "engine: deb, rpm or pkg" ;;
   esac
-  # Assert the exact 3-package set (catches missing subpackages or stray -dbgsym/-debuginfo/-debugsource).
+  # Assert the exact 3-package set (catches missing subpackages or stray -dbgsym/-debuginfo/-debugsource/-debug).
   local f pkgs_actual pkgs_expected
   pkgs_expected="$(printf '%s\n' bopomola-engine bopomola-fcitx5 bopomola-settings)"
   pkgs_actual="$(
-    for f in "$out"/*."$fmt"; do
-      [ -e "$f" ] || fail "engine ($fmt): no .$fmt packages produced in $out"
-      if [ "$fmt" = deb ]; then dpkg-deb -f "$f" Package; else rpm -qp --qf '%{NAME}\n' "$f"; fi
+    for f in "$out"/*."$ext"; do
+      [ -e "$f" ] || fail "engine ($fmt): no .$ext packages produced in $out"
+      case "$fmt" in
+        deb) dpkg-deb -f "$f" Package ;;
+        rpm) rpm -qp --qf '%{NAME}\n' "$f" ;;
+        pkg) bsdtar -xOf "$f" .PKGINFO | awk -F' = ' '$1 == "pkgname" {print $2; exit}' ;;
+      esac
     done | LC_ALL=C sort
   )"
   if [ "$(printf '%s\n' "$pkgs_actual" | wc -l)" -ne 3 ] || [ "$pkgs_actual" != "$pkgs_expected" ]; then
@@ -277,6 +646,42 @@ engine() {
   fi
   ls -l "$out"
 }
+
+repro_check_pkg() (
+  local dir_a="$1" dir_b="$2" name pkg_a pkg_b tmp rel
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  for name in bopomola-engine bopomola-settings bopomola-fcitx5; do
+    pkg_a="$(ls "$dir_a"/"$name"-[0-9]*.pkg.tar.zst)"
+    pkg_b="$(ls "$dir_b"/"$name"-[0-9]*.pkg.tar.zst)"
+    [ "$(basename "$pkg_a")" = "$(basename "$pkg_b")" ] || fail "repro-check-pkg ($name): filename mismatch $(basename "$pkg_a") vs $(basename "$pkg_b")"
+    rm -rf "$tmp/a" "$tmp/b"
+    mkdir -p "$tmp/a" "$tmp/b"
+    bsdtar -xpf "$pkg_a" -C "$tmp/a"
+    bsdtar -xpf "$pkg_b" -C "$tmp/b"
+    # Verify tar ownership/mode listing for every entry except .BUILDINFO and .MTREE.
+    bsdtar --numeric-owner -tvf "$pkg_a" | awk '$9 != ".BUILDINFO" && $9 != ".MTREE" {print $1, $3 "/" $4, $5, $9}' | LC_ALL=C sort > "$tmp/list-a"
+    bsdtar --numeric-owner -tvf "$pkg_b" | awk '$9 != ".BUILDINFO" && $9 != ".MTREE" {print $1, $3 "/" $4, $5, $9}' | LC_ALL=C sort > "$tmp/list-b"
+    diff -u "$tmp/list-a" "$tmp/list-b" >&2 || fail "repro-check-pkg ($name): tar metadata differs outside .BUILDINFO/.MTREE"
+    # Verify extracted tree types, octal modes, sub-second mtimes, and sizes for everything except .BUILDINFO and .MTREE.
+    (cd "$tmp/a" && find . ! -path . ! -path ./.BUILDINFO ! -path ./.MTREE -printf '%P\t%y\t%m\t%T@\t%s\n' | LC_ALL=C sort) > "$tmp/meta-a"
+    (cd "$tmp/b" && find . ! -path . ! -path ./.BUILDINFO ! -path ./.MTREE -printf '%P\t%y\t%m\t%T@\t%s\n' | LC_ALL=C sort) > "$tmp/meta-b"
+    diff -u "$tmp/meta-a" "$tmp/meta-b" >&2 || fail "repro-check-pkg ($name): extracted modes/mtimes/sizes differ outside .BUILDINFO/.MTREE"
+    # Verify every regular file except .BUILDINFO and .MTREE is byte-for-byte identical.
+    while IFS= read -r rel; do
+      cmp "$tmp/a/$rel" "$tmp/b/$rel" || fail "repro-check-pkg ($name): file '$rel' differs between /build and /var/tmp/second-build-root"
+    done < <(cd "$tmp/a" && find . -type f ! -path ./.BUILDINFO ! -path ./.MTREE -printf '%P\n' | LC_ALL=C sort)
+    # Verify .BUILDINFO exists in both, actually recorded different paths, and differs ONLY in builddir/startdir.
+    [ -f "$tmp/a/.BUILDINFO" ] && [ -f "$tmp/b/.BUILDINFO" ] || fail "repro-check-pkg ($name): missing .BUILDINFO"
+    if cmp -s "$tmp/a/.BUILDINFO" "$tmp/b/.BUILDINFO"; then
+      fail "repro-check-pkg ($name): .BUILDINFO identical across two paths (positive control failed)"
+    fi
+    grep -Ev '^(builddir|startdir) = ' "$tmp/a/.BUILDINFO" > "$tmp/bi-a"
+    grep -Ev '^(builddir|startdir) = ' "$tmp/b/.BUILDINFO" > "$tmp/bi-b"
+    diff -u "$tmp/bi-a" "$tmp/bi-b" >&2 || fail "repro-check-pkg ($name): .BUILDINFO differs outside builddir/startdir"
+    echo "repro-check-pkg ok: $name (all non-.BUILDINFO/.MTREE files byte-identical; .BUILDINFO diff strictly builddir/startdir)"
+  done
+)
 
 spec_fill() {  # spec_fill <spec> <version>
   local conflicts="" floor
@@ -384,6 +789,71 @@ data_rpm() {
   ls -l "$out"
 }
 
+data_pkg() {
+  local out="$1"
+  probe none
+  [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
+  check_abi
+  [ -n "${VERSION:-}" ] && [ -n "${SOURCE_DATE_EPOCH:-}" ] || fail "VERSION and SOURCE_DATE_EPOCH must be set"
+  local v data_abi conflicts_line="" floor floor_no_tilde
+  v="$(data_version)"
+  data_abi="$(abi)"
+  if [ "$data_abi" -ge 2 ]; then
+    floor="$(data_floor)" || exit 1
+    floor_no_tilde="${floor%\~}"
+    [[ "$floor_no_tilde" =~ ^[0-9]+(\.[0-9]+)*$ ]] || fail "data-pkg: unexpected stripped floor '$floor_no_tilde' from '$floor'"
+    # Verify ALPM vercmp semantics inside the Arch container (F-PAC-05): stripping trailing ~ makes
+    # both exact floor and >= floor engines clear the conflict, while < floor engines are rejected.
+    [ "$(vercmp "$floor_no_tilde" "$floor_no_tilde")" -eq 0 ] || fail "vercmp($floor_no_tilde, $floor_no_tilde) != 0"
+    [ "$(vercmp "$VERSION" "$floor_no_tilde")" -ge 0 ] || fail "vercmp($VERSION, $floor_no_tilde) < 0"
+    if [ "$floor_no_tilde" != "0.0.0" ]; then
+      [ "$(vercmp 0.0.0 "$floor_no_tilde")" -lt 0 ] || fail "vercmp(0.0.0, $floor_no_tilde) >= 0"
+      [ "$(vercmp "$floor_no_tilde" "${floor_no_tilde}~")" -lt 0 ] || fail "vercmp($floor_no_tilde, ${floor_no_tilde}~) expected < 0"
+    fi
+    conflicts_line="conflicts=('bopomola-engine<${floor_no_tilde}')"
+  fi
+  local b=/build/bopomola-data-pkg
+  rm -rf "$b"
+  mkdir -p /build "$b/src/stage" "$b/pkgdest" "$out"
+  chmod 0755 /build "$b" "$b/src" "$b/src/stage" "$b/pkgdest" "$out"
+  cp -R /w/stage/data /w/stage/LICENSES "$b/src/stage/"
+  arch_write_makepkg_conf "$b/makepkg.conf"
+  cat > "$b/PKGBUILD" <<EOF
+pkgname=bopomola-data
+pkgver=${v}
+pkgrel=1
+pkgdesc='BopoMola Zhuyin input method data (language models and lexicon)'
+arch=('any')
+url='https://bopomola.dev'
+license=('CC-BY-SA-4.0 AND MIT AND BSD-3-Clause AND CC0-1.0 AND CC-BY-3.0 AND CC-BY-4.0 AND CC-BY-ND-3.0 AND Apache-2.0')
+depends=()
+provides=('bopomola-data-abi-${data_abi}')
+${conflicts_line}
+options=(!strip !docs !libtool !staticlibs emptydirs !zipman purge !debug !lto)
+
+package() {
+  umask 022
+  mkdir -p "\$pkgdir/usr/share/bopomola" "\$pkgdir/usr/share/licenses/bopomola-data"
+  cp -R "\$srcdir/stage/data" "\$pkgdir/usr/share/bopomola/"
+  cp -R "\$srcdir/stage/LICENSES/." "\$pkgdir/usr/share/licenses/bopomola-data/"
+  find "\$pkgdir" -type d -exec chmod 0755 {} +
+  find "\$pkgdir" -type f -exec chmod 0644 {} +
+}
+EOF
+  chmod 0644 "$b/PKGBUILD"
+  chown -R builder:builder "$b"
+  runuser -u builder -- env -i \
+    HOME=/home/builder USER=builder LOGNAME=builder \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LC_ALL=C.UTF-8 TZ=UTC \
+    SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+    PKGDEST="$b/pkgdest" \
+    bash -c 'umask 022 && cd "$1" && makepkg --config "$1/makepkg.conf" --nodeps --noextract' _ "$b"
+  cp "$b/pkgdest"/bopomola-data-*.pkg.tar.zst "$out/"
+  chmod 0644 "$out"/*.pkg.tar.zst
+  ls -l "$out"
+}
+
 # ---- checks ----
 
 # The expected list of a package, in the form `check` lists it: deb `./path` with a trailing / on folders, rpm `/path`; " elf" marks
@@ -438,6 +908,16 @@ list_pkg() {
   case "$1" in
     deb) dpkg-deb -c "$2" | awk '{print $1, $2, $6, (NF > 6 ? "SYMLINK" : "")}' ;;
     rpm) rpm -qplv "$2" | awk '{print $1, $3 "/" $4, $NF}' ;;
+    pkg)
+      bsdtar --numeric-owner -tvf "$2" | awk '
+        {
+          p = $9
+          if (p ~ /^\./) next
+          if (p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/) { print "error: unsafe path in pkg archive: " p > "/dev/stderr"; exit 1 }
+          print $1, $3 "/" $4, "/" p, (NF > 9 ? "LINK" : "")
+        }
+      ' ;;
+    *) fail "list_pkg: unsupported fmt '$1'" ;;
   esac
 }
 
@@ -496,19 +976,36 @@ check() {
   local fmt="$1" pkg="$2" exp="$3" tmp
   [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
   tmp="$(mktemp -d)"
-  local name
-  if [ "$fmt" = deb ]; then name="$(dpkg-deb -f "$pkg" Package)"; else name="$(rpm -qp --qf '%{NAME}' "$pkg")"; fi
+  local name pkgarch want_owner
+  case "$fmt" in
+    deb)
+      name="$(dpkg-deb -f "$pkg" Package)"
+      want_owner="root/root" ;;
+    rpm)
+      name="$(rpm -qp --qf '%{NAME}' "$pkg")"
+      want_owner="root/root" ;;
+    pkg)
+      name="$(bsdtar -xOf "$pkg" .PKGINFO | awk -F' = ' '$1 == "pkgname" {print $2; exit}')"
+      pkgarch="$(bsdtar -xOf "$pkg" .PKGINFO | awk -F' = ' '$1 == "arch" {print $2; exit}')"
+      if [ "$name" = bopomola-data ]; then
+        [ "$pkgarch" = any ] || fail "$name: .PKGINFO arch is '$pkgarch', expected 'any'"
+      else
+        [ "$pkgarch" = "$(uname -m)" ] || fail "$name: .PKGINFO arch is '$pkgarch', expected '$(uname -m)'"
+      fi
+      want_owner="0/0" ;;
+    *) fail "check: unsupported fmt '$fmt'" ;;
+  esac
   echo "== check $name ($pkg)"
   list_pkg "$fmt" "$pkg" > "$tmp/entries"
   awk '{print $3}' "$tmp/entries" | LC_ALL=C sort > "$tmp/actual"
   sed -E 's/ elf(-so)?$//' "$exp" | LC_ALL=C sort > "$tmp/expected"
   compare_lists "$tmp/actual" "$tmp/expected" || fail "$name: the file list differs from the expected list (above)"
-  # Owners and modes (§2.3 item 1, LINUX-C9a2 §2.3): root, folders and executables 0755, elf-so 0644 on deb and 0755 on rpm,
+  # Owners and modes (§2.3 item 1, LINUX-C9a2 §2.3): root (0/0 on pkg), folders and executables 0755, elf-so 0644 on deb and 0755 on rpm/pkg,
   # every other file 0644; nothing else (no setuid, setgid, sticky bit, link or world-writable entry).
   local mode owner path link want
   while read -r mode owner path link; do
     [ -z "$link" ] || fail "$name: $path is a link"
-    [ "$owner" = root/root ] || fail "$name: $path is owned by $owner"
+    [ "$owner" = "$want_owner" ] || fail "$name: $path is owned by $owner (expected $want_owner)"
     case "$mode" in
       d*) want=drwxr-xr-x ;;
       *)
@@ -522,12 +1019,17 @@ check() {
   done < "$tmp/entries"
   # ELF (§2.3 item 2): the ELF files found equal the ones the expected list marks (elf or elf-so).
   mkdir "$tmp/x"
-  if [ "$fmt" = deb ]; then dpkg-deb -x "$pkg" "$tmp/x"; else (cd "$tmp/x" && rpm2cpio "$pkg" | cpio -idm --quiet); fi
+  case "$fmt" in
+    deb) dpkg-deb -x "$pkg" "$tmp/x" ;;
+    rpm) (cd "$tmp/x" && rpm2cpio "$pkg" | cpio -idm --quiet) ;;
+    pkg) bsdtar -xf "$pkg" -C "$tmp/x" ;;
+  esac
   local e
   : > "$tmp/elf-found"
   while IFS= read -r -d '' e; do
+    local rel="${e#"$tmp/x"}"
+    if [ "$fmt" = pkg ] && [[ "$rel" == /.* ]]; then continue; fi
     if readelf -h "$e" >/dev/null 2>&1; then
-      local rel="${e#"$tmp/x"}"
       if [ "$fmt" = deb ]; then echo ".$rel"; else echo "$rel"; fi >> "$tmp/elf-found"
     fi
   done < <(find "$tmp/x" -type f -print0)
@@ -542,15 +1044,19 @@ check() {
     fi
     elf_checks "$fmt" "$kind" "$tmp/x/${e#./}"
   done < "$tmp/elf-found"
-  # Maintainer scripts and triggers (§2.3 item 3): exactly the whitelisted ones (none).
-  if [ "$fmt" = deb ]; then
-    mkdir "$tmp/ctl"; dpkg-deb -e "$pkg" "$tmp/ctl"
-    (cd "$tmp/ctl" && ls -1A | LC_ALL=C sort) > "$tmp/ctl-actual"
-    diff -u "$HERE/expected/deb/$name.control" "$tmp/ctl-actual" >&2 || fail "$name: control members differ from expected/deb/$name.control"
-  else
-    rpm -qp --scripts --triggers --filetriggers "$pkg" > "$tmp/scripts-actual"
-    diff -u "$HERE/expected/rpm/$name.scripts" "$tmp/scripts-actual" >&2 || fail "$name: scriptlets or triggers differ from expected/rpm/$name.scripts"
-  fi
+  # Maintainer scripts and triggers (§2.3 item 3): exactly the whitelisted ones (none; zero .INSTALL on pkg).
+  case "$fmt" in
+    deb)
+      mkdir "$tmp/ctl"; dpkg-deb -e "$pkg" "$tmp/ctl"
+      (cd "$tmp/ctl" && ls -1A | LC_ALL=C sort) > "$tmp/ctl-actual"
+      diff -u "$HERE/expected/deb/$name.control" "$tmp/ctl-actual" >&2 || fail "$name: control members differ from expected/deb/$name.control" ;;
+    rpm)
+      rpm -qp --scripts --triggers --filetriggers "$pkg" > "$tmp/scripts-actual"
+      diff -u "$HERE/expected/rpm/$name.scripts" "$tmp/scripts-actual" >&2 || fail "$name: scriptlets or triggers differ from expected/rpm/$name.scripts" ;;
+    pkg)
+      bsdtar -tf "$pkg" | grep '^\.' | LC_ALL=C sort > "$tmp/meta-actual"
+      diff -u "$HERE/expected/pkg/$name.meta" "$tmp/meta-actual" >&2 || fail "$name: pkg metadata dotfiles differ from expected/pkg/$name.meta" ;;
+  esac
   # Relationship fields (§2.4 item 5, LINUX-C9a2 §3.3 item 4): ours strictly; shlib deps by name/SONAME only.
   fields "$fmt" "$pkg" > "$tmp/fields-actual"
   expected_fields "$fmt" "$name" > "$tmp/fields-expected"
@@ -559,18 +1065,18 @@ check() {
   echo "check ok: $name"
 }
 
-# Expected relationship fields for a package; for bopomola-data with data-abi >= 2, include Breaks/conflicts before Provides/provides
+# Expected relationship fields for a package; for bopomola-data with data-abi >= 2, include Breaks/conflicts/conflict before Provides/provides
 # (matching fields() loop order), while abi == 1 keeps the base whitelist without Breaks/conflicts.
 expected_fields() {
   local fmt="$1" name="$2"
   check_abi
   if [ "$name" = bopomola-data ] && [ "$(abi)" -ge 2 ]; then
     local floor; floor="$(data_floor)" || exit 1
-    if [ "$fmt" = deb ]; then
-      echo "Breaks: bopomola-engine (<< $floor)"
-    else
-      echo "conflicts: bopomola-engine < $floor"
-    fi
+    case "$fmt" in
+      deb) echo "Breaks: bopomola-engine (<< $floor)" ;;
+      rpm) echo "conflicts: bopomola-engine < $floor" ;;
+      pkg) echo "conflict: bopomola-engine<${floor%\~}" ;;
+    esac
   fi
   sed "s/@DATA_ABI@/$(abi)/; s/@ABI_FLOOR@/$(abi_floor)/" "$HERE/expected/$fmt/$name.fields"
 }
@@ -578,31 +1084,44 @@ expected_fields() {
 # Relationship fields, minimally normalised:
 # - deb: exact `(= ${Version})` -> `(= @VERSION@)`, `(>= *)` for shlib lower bounds, and explicitly enumerated t64 library renames.
 # - rpm: exact `= ${EVR}` -> `= @EVR@`, arch tag `(@ARCH@)`, strip symbol-version & `(64bit)` suffixes while preserving every SONAME.
+# - pkg: exact `=${pkgver}` -> `=@VER@` from .PKGINFO relationship keys.
 fields() {
   local fmt="$1" pkg="$2"
-  if [ "$fmt" = deb ]; then
-    local k v ver ver_re
-    ver="$(dpkg-deb -f "$pkg" Version)"
-    ver_re="$(printf '%s' "$ver" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
-    for k in Pre-Depends Depends Recommends Suggests Enhances Breaks Conflicts Replaces Provides; do
-      v="$(dpkg-deb -f "$pkg" "$k")"
-      [ -z "$v" ] || echo "$k: $(sed -E \
-        -e "s/\(= ${ver_re}\)/(= @VERSION@)/g" \
-        -e 's/\(>= [^)]+\)/(>= *)/g' \
-        -e 's/\blibglib2\.0-0t64\b/libglib2.0-0/g' \
-        <<< "$v")"
-    done
-  else
-    local evr evr_re q
-    evr="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$pkg")"
-    evr_re="$(printf '%s' "$evr" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
-    for q in requires recommends suggests supplements enhances conflicts obsoletes provides; do
-      rpm -qp --"$q" "$pkg" | sed -E "s/= ${evr_re}\$/= @EVR@/; s/\((x86-64|aarch-64)\)/(@ARCH@)/" \
-        | sed -E '/^(rpmlib\(|rtld\(|ld-linux)/d' \
-        | sed -E 's/^([^[:space:]()]+\.so\.[0-9.]+)\(.*$/\1/' \
-        | LC_ALL=C sort -u | sed "s/^/$q: /"
-    done
-  fi
+  case "$fmt" in
+    deb)
+      local k v ver ver_re
+      ver="$(dpkg-deb -f "$pkg" Version)"
+      ver_re="$(printf '%s' "$ver" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
+      for k in Pre-Depends Depends Recommends Suggests Enhances Breaks Conflicts Replaces Provides; do
+        v="$(dpkg-deb -f "$pkg" "$k")"
+        [ -z "$v" ] || echo "$k: $(sed -E \
+          -e "s/\(= ${ver_re}\)/(= @VERSION@)/g" \
+          -e 's/\(>= [^)]+\)/(>= *)/g' \
+          -e 's/\blibglib2\.0-0t64\b/libglib2.0-0/g' \
+          <<< "$v")"
+      done ;;
+    rpm)
+      local evr evr_re q
+      evr="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$pkg")"
+      evr_re="$(printf '%s' "$evr" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
+      for q in requires recommends suggests supplements enhances conflicts obsoletes provides; do
+        rpm -qp --"$q" "$pkg" | sed -E "s/= ${evr_re}\$/= @EVR@/; s/\((x86-64|aarch-64)\)/(@ARCH@)/" \
+          | sed -E '/^(rpmlib\(|rtld\(|ld-linux)/d' \
+          | sed -E 's/^([^[:space:]()]+\.so\.[0-9.]+)\(.*$/\1/' \
+          | LC_ALL=C sort -u | sed "s/^/$q: /"
+      done ;;
+    pkg)
+      local pkginfo ver ver_re k
+      pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
+      ver="$(awk -F' = ' '$1 == "pkgver" {print $2; exit}' <<< "$pkginfo")"
+      ver_re="$(printf '%s' "$ver" | sed -E 's/[][\.^$*+?(){}|\\/]/\\&/g')"
+      for k in depend optdepend conflict provides replaces; do
+        awk -F' = ' -v key="$k" '$1 == key {print substr($0, length(key) + 4)}' <<< "$pkginfo" \
+          | sed -E "s/=${ver_re}\$/=@VER@/" \
+          | LC_ALL=C sort -u | sed "s/^/$k: /"
+      done ;;
+    *) fail "fields: unsupported fmt '$fmt'" ;;
+  esac
 }
 
 # The comparison of `check` must fail when the package carries one more file (§2.3 item 1, white-list self-test).
@@ -625,21 +1144,33 @@ lint() {
   case "$1" in
     deb) lintian --fail-on error --display-info "$2" ;;
     rpm) rpmlint "$2" ;;
+    pkg)
+      local out rc=0
+      out="$(namcap "$2" 2>&1)" || rc=$?
+      printf '%s\n' "$out"
+      [ "$rc" -eq 0 ] || fail "namcap exited $rc for $2"
+      if grep -qE '^[^[:space:]]+ E: ' <<< "$out"; then
+        fail "namcap reported error(s) for $2"
+      fi ;;
+    *) fail "lint: unsupported fmt '$1'" ;;
   esac
 }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
   host-env) host_env ;;
+  ext-of) ext_of "$@" ;;
   data-floor) check_abi; data_floor ;;
   check-os-release) check_os_release "$@" ;;
   host-source) host_source "$@" ;;
   host-lock) host_lock "$@" ;;
   phase1) phase1 "$@" ;;
   engine) engine "$@" ;;
+  repro-check-pkg) repro_check_pkg "$@" ;;
   data-tree) data_tree ;;
   data-deb) data_deb "$@" ;;
   data-rpm) data_rpm "$@" ;;
+  data-pkg) data_pkg "$@" ;;
   expected) expected "$@" ;;
   check) check "$@" ;;
   self-test) self_test "$@" ;;

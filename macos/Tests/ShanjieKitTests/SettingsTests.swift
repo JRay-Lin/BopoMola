@@ -88,7 +88,6 @@ final class SettingsTests: XCTestCase {
     func testEnglishFromTheWindowReachesStoreAndMenu() {
         let r = rig()
         XCTAssertFalse(r.model.english, "saved off")
-        XCTAssertTrue(r.model.englishEnabled)
         r.model.setEnglish(true)
         XCTAssertEqual(r.english.english, true)
         XCTAssertEqual(item(r, .toggleEnglish)?.checked, true)
@@ -97,26 +96,8 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(r.english.english, false)
     }
 
-    /// docs/spec/english-mixed.md §1.2: the Eten layout records no shadow, so the menu item and the window's toggle are
-    /// greyed there too (setting kept), and enabled again back in the standard layout. Both directions of the layout change: the
-    /// window's picker and the menu's item.
-    func testEnglishIsGreyedInTheEtenLayout() {
-        let r = rig()
-        r.model.setEnglish(true)
-        XCTAssertEqual(item(r, .toggleEnglish)?.enabled, true)
-        XCTAssertTrue(r.model.englishEnabled)
-        r.model.selectLayout(.eten)
-        XCTAssertEqual(item(r, .toggleEnglish)?.enabled, false, "the menu item in Eten")
-        XCTAssertEqual(item(r, .toggleEnglish)?.checked, true, "greyed, still showing the setting")
-        XCTAssertFalse(r.model.englishEnabled, "the window's toggle in Eten")
-        XCTAssertTrue(r.model.english)
-        r.controller.session.perform(.layout(.standard))
-        XCTAssertEqual(item(r, .toggleEnglish)?.enabled, true)
-        XCTAssertTrue(r.model.englishEnabled, "the window followed the menu's layout change")
-    }
-
     /// docs/spec/english-mixed.md §11 / 5.2 with docs/spec/english-mixed.md §10.1: the window's 重複打同一個位置算英文 choice has no value false (the store stays nil until chosen), goes to the
-    /// store, and is greyed with the 中英混打 switch off, and with the switch greyed (Eten); the setting is kept. The
+    /// store, and is greyed with the 中英混打 switch off; the setting is kept. The
     /// notes under the two choices are the spec's lines, and the "英文的顯示" choice is gone.
     func testEnglishOverwriteChoiceStoresAndFollowsTheSwitch() {
         let r = rig()
@@ -129,11 +110,6 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(r.english.englishOverwrite, true)
         XCTAssertTrue(r.model.englishOverwrite)
         XCTAssertTrue(r.model.englishOverwriteEnabled, "the choice itself does not grey it")
-        r.model.selectLayout(.eten)
-        XCTAssertFalse(r.model.englishOverwriteEnabled, "Eten greys the switch and so the choice")
-        XCTAssertTrue(r.model.englishOverwrite, "the setting is kept")
-        r.controller.session.perform(.layout(.standard))
-        XCTAssertTrue(r.model.englishOverwriteEnabled)
         r.controller.session.perform(.toggleEnglish)
         XCTAssertFalse(r.model.englishOverwriteEnabled, "the menu's switch off greys it too")
         XCTAssertEqual(MenuEntry.Text.englishOverwrite, "重複打同一個位置算英文")
@@ -144,7 +120,7 @@ final class SettingsTests: XCTestCase {
     }
 
     /// docs/spec/english-mixed.md §1.1, §3.2 / 3.4: the window's 快打時鍵序顛倒不當英文 choice has no value true (the store stays nil until chosen), goes to
-    /// the store as false when turned off, and is greyed on the key-order choice's conditions (switch off, Eten); the setting is kept.
+    /// the store as false when turned off, and is greyed on the key-order choice's condition (switch off); the setting is kept.
     func testEnglishReversalGuardChoiceStoresAndFollowsTheSwitch() {
         let r = rig()
         XCTAssertTrue(r.model.englishReversalGuard, "default true")
@@ -161,18 +137,13 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(r.model.englishReversalGuard, "the setting is kept")
         r.model.setEnglishKeyOrder(true)
         XCTAssertTrue(r.model.englishReversalGuardEnabled)
-        r.model.selectLayout(.eten)
-        XCTAssertFalse(r.model.englishReversalGuardEnabled, "Eten greys it")
-        XCTAssertFalse(r.model.englishReversalGuard, "the setting is kept")
-        r.controller.session.perform(.layout(.standard))
-        XCTAssertTrue(r.model.englishReversalGuardEnabled)
         r.controller.session.perform(.toggleEnglish)
         XCTAssertFalse(r.model.englishReversalGuardEnabled, "the menu's switch off greys it too")
     }
 
     /// docs/spec/english-mixed.md §11 / 5.3 with zhen-revert's default: the window's 依按鍵順序判斷英文 choice has no value true (the store stays nil
-    /// until chosen; a saved false stays false), goes to the store, and is greyed on the overwrite choice's conditions: the 中英混打 switch
-    /// off, the Eten layout; the setting is kept.
+    /// until chosen; a saved false stays false), goes to the store, and is greyed on the overwrite choice's condition: the 中英混打 switch
+    /// off; the setting is kept.
     func testEnglishKeyOrderChoiceStoresAndFollowsTheSwitch() {
         let r = rig()
         XCTAssertTrue(r.model.englishKeyOrder, "default true")
@@ -184,11 +155,6 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(r.english.englishKeyOrder, false)
         XCTAssertFalse(r.model.englishKeyOrder)
         XCTAssertTrue(r.model.englishKeyOrderEnabled, "the choice itself does not grey it")
-        r.model.selectLayout(.eten)
-        XCTAssertFalse(r.model.englishKeyOrderEnabled, "Eten greys it")
-        XCTAssertFalse(r.model.englishKeyOrder, "the setting is kept")
-        r.controller.session.perform(.layout(.standard))
-        XCTAssertTrue(r.model.englishKeyOrderEnabled)
         r.controller.session.perform(.toggleEnglish)
         XCTAssertFalse(r.model.englishKeyOrderEnabled, "the menu's switch off greys it too")
     }
@@ -254,49 +220,6 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(PunctLayout(stored: "vchewing"), .apple, "an unknown value")
         XCTAssertEqual(PunctLayout(stored: nil), .apple)
         XCTAssertEqual(PunctLayout(stored: "mcbopomofo"), .mcbopomofo)
-        XCTAssertEqual(PunctLayout(stored: "pinyin"), .pinyin)
-        XCTAssertEqual(PunctLayout.pinyin.code, 3)
-
-        // Layout-aware picker preserves .pinyin when switching to Zhuyin and shows fallback + note.
-        XCTAssertFalse(r.model.punctLayoutSupportsPinyin)
-        r.model.selectLayout(.flypy)
-        XCTAssertTrue(r.model.punctLayoutSupportsPinyin)
-        r.model.setPunctLayout(.pinyin)
-        XCTAssertEqual(r.layout.punctLayout, "pinyin")
-        XCTAssertEqual(r.model.punctLayout, .pinyin)
-        XCTAssertEqual(r.model.displayedPunctLayout, .pinyin)
-        XCTAssertNil(r.model.punctLayoutPreservedNote)
-
-        for zhuyin in [InputMode.standard, InputMode.eten] {
-            r.model.selectLayout(zhuyin)
-            XCTAssertFalse(r.model.punctLayoutSupportsPinyin)
-            XCTAssertEqual(r.layout.punctLayout, "pinyin", "stored value preserved on switch to Zhuyin")
-            XCTAssertEqual(r.model.punctLayout, .pinyin)
-            XCTAssertEqual(r.model.displayedPunctLayout, .apple)
-            XCTAssertEqual(r.model.punctLayoutPreservedNote, MenuEntry.Text.punctLayoutPreservedNote)
-        }
-
-        r.model.selectLayout(.pinyin)
-        XCTAssertTrue(r.model.punctLayoutSupportsPinyin)
-        XCTAssertEqual(r.model.displayedPunctLayout, .pinyin)
-        XCTAssertNil(r.model.punctLayoutPreservedNote)
-
-        // Actively picking another layout in Zhuyin updates the stored setting and clears the note.
-        r.model.selectLayout(.standard)
-        r.model.setPunctLayout(.mcbopomofo)
-        XCTAssertEqual(r.layout.punctLayout, "mcbopomofo")
-        XCTAssertEqual(r.model.displayedPunctLayout, .mcbopomofo)
-        XCTAssertNil(r.model.punctLayoutPreservedNote)
-    }
-
-    func testLayoutPickerCallsSelectLayout() {
-        let r = rig()
-        r.model.selectLayout(.eten)
-        XCTAssertEqual(r.layout.layout, "eten")
-        XCTAssertEqual(r.controller.session.layout, .eten)
-        XCTAssertEqual(r.model.layout, .eten)
-        r.controller.session.perform(.layout(.standard))
-        XCTAssertEqual(r.model.layout, .standard, "the model did not follow the menu")
     }
 
     func testAcgPackSwitchRebuildsTheEngineLikeTheMenu() {
@@ -633,7 +556,7 @@ final class SettingsTests: XCTestCase {
 
     func testMenuHasTheSettingsItemBeforeClear() {
         let r = rig()
-        XCTAssertEqual(r.controller.session.menu.map(\.title), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(r.controller.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         var opened = 0
         r.shell.onOpenSettings = { opened += 1 }
         r.controller.session.perform(.openSettings)

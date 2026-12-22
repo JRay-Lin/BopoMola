@@ -366,6 +366,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>LSHasLocalizedDisplayName</key><true/>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocSpaceEfficient</key><string>1</string>
+  </dict>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>InputMethodConnectionName</key><string>${BUNDLE_ID}_Connection</string>
   <key>InputMethodServerControllerClass</key><string>ShanjieInputController</string>
@@ -425,8 +429,8 @@ PLIST
 fi
 
 # docs/spec/install-and-update.md §2.3, §2.2, §3.6: exactly four entitlements, derived from BUNDLE_ID: the
-# sandbox, the network (the feed probe), read-only access to the file the user picks in the open panel (the 雙拼 custom scheme
-# import, docs/spec/macos-shell.md §9.3) and the IMK connection name (must equal InputMethodConnectionName above). Checked by
+# sandbox, the network (the feed probe), read-only access to user-picked files (unused since the 雙拼 custom scheme
+# import was removed) and the IMK connection name (must equal InputMethodConnectionName above). Checked by
 # scripts/check-entitlements.sh; release.yml signs with its own literals. The file stays next to the app
 # in $OUT_DIR (ignored by git).
 ENTITLEMENTS="$ROOT/$OUT_DIR/.entitlements-$BUNDLE_ID.plist"

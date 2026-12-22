@@ -24,7 +24,7 @@ public enum MenuText {
     public static let englishOverwriteNote = "ok、rust、gta6 這類字要靠它。開了之後，用重打同一個位置來改錯的注音也會變成英文（馬上按 Esc 變回注音）。"
     /// The Shift-toggle switch in the settings window and the line under it (docs/spec/keys-and-composition.md §9.1).
     public static let shiftToggle = "單按 Shift 切換中英"
-    public static let shiftToggleNote = "單按一下 Shift 在中文和英文之間切換（用哪一側可以在下面選），游標旁會短暫顯示「英」或「中」，換 App 或停打一陣子後開始打字時也會顯示。每個 App 各自記住；組字區有字時，之後打的字母接在後面當英文；倚天鍵盤或開著可省略韻母時，會先送出組字區。中英混打關著，或用倚天鍵盤、開著可省略韻母時，還沒打完的注音會丟掉。"
+    public static let shiftToggleNote = "單按一下 Shift 在中文和英文之間切換（用哪一側可以在下面選），游標旁會短暫顯示「英」或「中」，換 App 或停打一陣子後開始打字時也會顯示。每個 App 各自記住；組字區有字時，之後打的字母接在後面當英文；開著可省略韻母時，會先送出組字區。中英混打關著，或開著可省略韻母時，還沒打完的注音會丟掉。"
     /// The picker under the switch (docs/spec/keys-and-composition.md §9.1) and its three choices.
     public static let shiftSide = "用哪一側的 Shift"
     public static let shiftSideBoth = "左右都可"
@@ -34,38 +34,11 @@ public enum MenuText {
     public static let punctLayout = "標點排列"
     public static let punctLayoutApple = "macOS 注音"
     public static let punctLayoutMcbopomofo = "小麥注音"
-    public static let punctLayoutPinyin = "拼音／雙拼"
-    public static let punctLayoutPreservedNote = "已保留拼音／雙拼標點設定，切回雙拼或漢語拼音時自動恢復。"
     /// The 部分符號使用半形 switch and its customize disclosure group of the 鍵盤 section (docs/spec/keys-and-composition.md §8.1).
     public static let halfPunct = "部分符號使用半形"
     public static let halfPunctNote = "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可用 Option 組合鍵或按 ↓ 選取。"
     public static let halfPunctCustomize = "自訂半形符號"
     public static let halfPunctReset = "回復預設勾選"
-    public static let halfPunctEtenNote = "倚天排列下 '、= 為注音鍵，維持注音。"
-    public static let halfPunctFlypyNote = "雙拼下 = 用於候選翻頁（組字區空時直接送出半形）。"
-    /// Layout 2's name in the menu and the settings window (the preference value stays `flypy`).
-    public static let layoutShuangpin = "雙拼"
-    /// The 雙拼方案 controls of the 鍵盤 section (docs/spec/macos-shell.md §9.3), shown only while the layout is 雙拼.
-    public static let shuangpinScheme = "雙拼方案"
-    public static let shuangpinMicrosoft = "微軟雙拼"
-    public static let shuangpinGB = "國標雙拼"
-    public static let shuangpinCustom = "自訂"
-    public static let shuangpinImport = "匯入自訂方案…"
-    public static let shuangpinReset = "恢復預設"
-    /// The open panel's confirm button.
-    public static let shuangpinImportPrompt = "匯入"
-    public static let shuangpinNote = "可匯入 vChewing、Fcitx5、Rime 的雙拼方案檔或善解自己的 JSON（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。"
-    public static func shuangpinCustomFile(_ name: String) -> String { "自訂方案：\(name)" }
-    /// One fixed message per failure (R2: no path, name, length or system error).
-    public static func shuangpinError(_ f: ShuangpinImportFailure) -> String {
-        switch f {
-        case .unreadable: "無法讀取這個檔案。"
-        case .size: "檔案必須在 64 KB 以內，而且不能是空的。"
-        case .invalid: "這個檔案不是可用的雙拼方案。"
-        case .save: "無法存取方案檔，請再試一次。"
-        }
-    }
-    public static let halfPunctPinyinNote = "漢語拼音下 = 用於候選翻頁（組字區空時直接送出半形）。"
     /// The spacing toggle in the settings window and the line under it (docs/spec/english-mixed.md §9, §11).
     public static let spacing = "中英文之間自動加空格"
     public static let spacingNote = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字。"

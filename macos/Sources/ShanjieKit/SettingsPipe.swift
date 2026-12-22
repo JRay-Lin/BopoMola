@@ -274,11 +274,9 @@ public final class SettingsPipe {
         guard case .set(let s) = c else { return nil }
         switch s {
         case .bool(let k, _): return "b." + k.rawValue
-        case .layout: return "layout"
         case .rerankLevel: return "rerankLevel"
         case .shiftSide: return "shiftSide"
         case .punctLayout: return "punctLayout"
-        case .shuangpinScheme: return "shuangpinScheme"
         case .spaceBehavior: return "spaceBehavior"
         case .profileMode: return "profileMode"
         case .fuzzy(let bit, _): return "fuzzy.\(bit)"

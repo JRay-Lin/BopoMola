@@ -302,7 +302,7 @@ final class PredictionAsyncTests: XCTestCase {
     /// rerank is done: one timeout hide, no flicker.
     func testDeferredPredJobSurvivesTimeoutPlusEatenKey() {
         let r = rerankRig()
-        let head = Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ ㄇㄧㄥˊ ㄊㄧㄢ ㄧㄠˋ", eten: false), last = Layouts.keys("ㄐㄧㄠ", eten: false)
+        let head = Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ ㄇㄧㄥˊ ㄊㄧㄢ ㄧㄠˋ"), last = Layouts.keys("ㄐㄧㄠ")
         XCTAssertEqual(head + last, NoChangeRow.standardKeys)
         r.controller.type(head)
         r.reranks.drain()
@@ -367,7 +367,7 @@ final class PredictionAsyncTests: XCTestCase {
         // (d) a rebuilt engine drops it.
         r = rerankRig()
         r.controller.type(NoChangeRow.standardKeys)
-        r.controller.session.selectLayout(.eten)
+        r.controller.commitAndRebuild()
         XCTAssertFalse(r.shell.hasDeferredPred)
         balanced(r)
 
@@ -386,11 +386,11 @@ final class PredictionAsyncTests: XCTestCase {
 
         // (f) the row's take fails after a rerank job was taken: that job is freed once and counted.
         r = rerankRig()
-        r.controller.type(Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ", eten: false))
+        r.controller.type(Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ"))
         r.reranks.drain()
         r.preds.drain()
         r.shell.predTake = { _, _ in (nil, 4) }
-        r.controller.type(Layouts.keys("ㄇㄧㄥˊ ㄊㄧㄢ", eten: false))
+        r.controller.type(Layouts.keys("ㄇㄧㄥˊ ㄊㄧㄢ"))
         XCTAssertTrue(r.controller.client.marked.isEmpty, "a failed take is handled like a failed key")
         XCTAssertFalse(r.shell.hasDeferredPred)
         balanced(r)

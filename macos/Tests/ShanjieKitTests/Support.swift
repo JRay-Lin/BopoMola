@@ -448,26 +448,26 @@ enum Keys {
     }
 }
 
-/// docs/spec/keys-and-composition.md §2.1, transcribed independently of the core: symbol to (standard, ETen) key.
+/// docs/spec/keys-and-composition.md §2.1, transcribed independently of the core: symbol to key.
 enum Layouts {
-    static let symbols: [(String, Character, Character)] = [
-        ("ㄅ", "1", "b"), ("ㄆ", "q", "p"), ("ㄇ", "a", "m"), ("ㄈ", "z", "f"), ("ㄉ", "2", "d"),
-        ("ㄊ", "w", "t"), ("ㄋ", "s", "n"), ("ㄌ", "x", "l"), ("ㄍ", "e", "v"), ("ㄎ", "d", "k"),
-        ("ㄏ", "c", "h"), ("ㄐ", "r", "g"), ("ㄑ", "f", "7"), ("ㄒ", "v", "c"), ("ㄓ", "5", ","),
-        ("ㄔ", "t", "."), ("ㄕ", "g", "/"), ("ㄖ", "b", "j"), ("ㄗ", "y", ";"), ("ㄘ", "h", "'"),
-        ("ㄙ", "n", "s"), ("ㄧ", "u", "e"), ("ㄨ", "j", "x"), ("ㄩ", "m", "u"), ("ㄚ", "8", "a"),
-        ("ㄛ", "i", "o"), ("ㄜ", "k", "r"), ("ㄝ", ",", "w"), ("ㄞ", "9", "i"), ("ㄟ", "o", "q"),
-        ("ㄠ", "l", "z"), ("ㄡ", ".", "y"), ("ㄢ", "0", "8"), ("ㄣ", "p", "9"), ("ㄤ", ";", "0"),
-        ("ㄥ", "/", "-"), ("ㄦ", "-", "="),
+    static let symbols: [(String, Character)] = [
+        ("ㄅ", "1"), ("ㄆ", "q"), ("ㄇ", "a"), ("ㄈ", "z"), ("ㄉ", "2"),
+        ("ㄊ", "w"), ("ㄋ", "s"), ("ㄌ", "x"), ("ㄍ", "e"), ("ㄎ", "d"),
+        ("ㄏ", "c"), ("ㄐ", "r"), ("ㄑ", "f"), ("ㄒ", "v"), ("ㄓ", "5"),
+        ("ㄔ", "t"), ("ㄕ", "g"), ("ㄖ", "b"), ("ㄗ", "y"), ("ㄘ", "h"),
+        ("ㄙ", "n"), ("ㄧ", "u"), ("ㄨ", "j"), ("ㄩ", "m"), ("ㄚ", "8"),
+        ("ㄛ", "i"), ("ㄜ", "k"), ("ㄝ", ","), ("ㄞ", "9"), ("ㄟ", "o"),
+        ("ㄠ", "l"), ("ㄡ", "."), ("ㄢ", "0"), ("ㄣ", "p"), ("ㄤ", ";"),
+        ("ㄥ", "/"), ("ㄦ", "-"),
     ]
-    /// Tones 2-5; the first tone is the space bar on both layouts.
-    static let tones: [(String, Character, Character)] = [
-        ("ˊ", "6", "2"), ("ˇ", "3", "3"), ("ˋ", "4", "4"), ("˙", "7", "1"),
+    /// Tones 2-5; the first tone is the space bar.
+    static let tones: [(String, Character)] = [
+        ("ˊ", "6"), ("ˇ", "3"), ("ˋ", "4"), ("˙", "7"),
     ]
 
     /// Keys for space-separated syllables; a syllable without a tone mark ends with a space.
-    static func keys(_ zhuyin: String, eten: Bool) -> String {
-        let table = Dictionary(uniqueKeysWithValues: (symbols + tones).map { ($0.0, eten ? $0.2 : $0.1) })
+    static func keys(_ zhuyin: String) -> String {
+        let table = Dictionary(uniqueKeysWithValues: symbols + tones)
         return zhuyin.split(separator: " ").map { syl -> String in
             let ks = String(syl.map { table[String($0)]! })
             return tones.contains { syl.hasSuffix($0.0) } ? ks : ks + " "
@@ -478,7 +478,7 @@ enum Layouts {
 /// dev302 row 131 (docs/spec/macos-shell.md §6; row 10 before S2k, row 226 before dec-recombine, row 284 before 通語 SJ-LM-7-9.7M, see Selftest.swift).
 enum Row131 {
     static let zhuyin = "ㄅㄣˇ ㄕˋ ㄒㄧㄚˋ ㄓㄡ ㄙㄢ ㄏㄨㄟˋ ㄧㄡˇ ㄉㄚˋ ㄩˇ"
-    static let standardKeys = Layouts.keys(zhuyin, eten: false)
+    static let standardKeys = Layouts.keys(zhuyin)
     static let chat = "本市下週三會有大雨"
     // With trigram.sjt3 beside the model the formal profile gives 本是…; without the table it gives 本市…, so a test
     // (and the App selftest) that expects 本是 also catches a missing table. Checked with the CLI `--profile formal --context`, 2026-10-27;
@@ -642,7 +642,7 @@ final class FreeCounter: @unchecked Sendable {
 /// classes-v5, whose chat n-gram gave 我等一下再過去 already; the sentence of the docs/spec/semantic-rerank.md §8.4 selftest before that), which the 通語 SJ-LM-7-9.7M n-gram gets
 /// wrong again (`RerankRow`).
 enum NoChangeRow {
-    static let standardKeys = Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ ㄇㄧㄥˊ ㄊㄧㄢ ㄧㄠˋ ㄐㄧㄠ", eten: false)
+    static let standardKeys = Layouts.keys("ㄑㄧˊ ㄓㄨㄥ ㄅㄠˋ ㄍㄠˋ ㄇㄧㄥˊ ㄊㄧㄢ ㄧㄠˋ ㄐㄧㄠ")
     static let text = "期中報告明天要交"
 }
 
@@ -652,8 +652,7 @@ enum NoChangeRow {
 /// sentence under tinylm-v1 (`DeviceRow` below).
 enum RerankRow {
     static let zhuyin = "ㄨㄛˇ ㄉㄥˇ ㄧ ㄒㄧㄚˋ ㄗㄞˋ ㄍㄨㄛˋ ㄑㄩˋ"
-    static let standardKeys = Layouts.keys(zhuyin, eten: false)
-    static let etenKeys = Layouts.keys(zhuyin, eten: true)
+    static let standardKeys = Layouts.keys(zhuyin)
     static let ngram = "我等一下在過去"
     static let reranked = "我等一下再過去"
 }
@@ -663,7 +662,7 @@ enum RerankRow {
 /// (tinylm-v2's did not).
 enum DeviceRow {
     static let zhuyin = "ㄓˊ ㄒㄧㄥˊ ㄓㄜˋ ㄍㄜ˙ ㄔㄥˊ ㄕˋ"
-    static let standardKeys = Layouts.keys(zhuyin, eten: false)
+    static let standardKeys = Layouts.keys(zhuyin)
     static let ngram = "執行這個城市"
     static let reranked = "執行這個程式"
 }
@@ -713,6 +712,25 @@ final class HeldPackBuilder: PackBuilder {
     func complete(file: StaticString = #filePath, line: UInt = #line) {
         runWork(file: file, line: line)
         deliver(file: file, line: line)
+    }
+}
+
+extension Shell {
+    /// Rebuilds the engine as a word pack switch does. Only with nothing being composed (the swap waits for that) and an `ImmediatePackBuilder`.
+    func rebuildEngine(file: StaticString = #filePath, line: UInt = #line) {
+        let builds = engineBuilds
+        setAstroPack(!astroPackOn)
+        XCTAssertGreaterThan(engineBuilds, builds, "no build", file: file, line: line)
+        XCTAssertFalse(hasReady, "the new engine still waits: something is being composed", file: file, line: line)
+    }
+}
+
+extension Controller {
+    /// Commits the composition as leaving the text field does, rebuilds the engine, and comes back.
+    func commitAndRebuild(file: StaticString = #filePath, line: UInt = #line) {
+        session.deactivate()
+        session.shell.rebuildEngine(file: file, line: line)
+        session.activate()
     }
 }
 

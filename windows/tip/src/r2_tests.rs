@@ -5,7 +5,7 @@
 //! a child with the default hook panics unwrapped (the marker must show on stderr), a child calls `OutputDebugStringW` (the marker must
 //! arrive as a debug event). The marker is ASCII so a debug-output code page cannot hide it.
 use crate::candlayout::Mode;
-use crate::{cand, cjk_spacing, guard, modehint, uielem};
+use crate::{cand, cjk_spacing, guard, keypad, modehint, uielem};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::process::Command;
@@ -201,24 +201,28 @@ fn child_candidate_window() {
     };
 
     // Path 1: hide()
-    assert!(cand::present_ui(Some(&mgr), make_show(), None).is_none());
+    let (retry, visible) = cand::present_ui(Some(&mgr), make_show(), None);
+    assert!(retry.is_none() && visible);
     assert!(uielem::active_element_for_test().is_some());
     cand::hide();
     assert_cleared("hide");
 
     // Path 2: hide_later() (synchronous clear BEFORE timer fires!)
-    assert!(cand::present_ui(Some(&mgr), make_show(), None).is_none());
+    let (retry, visible) = cand::present_ui(Some(&mgr), make_show(), None);
+    assert!(retry.is_none() && visible);
     cand::hide_later();
     assert_cleared("hide_later");
     cand::hide();
 
     // Path 3: destroy()
-    assert!(cand::present_ui(Some(&mgr), make_show(), None).is_none());
+    let (retry, visible) = cand::present_ui(Some(&mgr), make_show(), None);
+    assert!(retry.is_none() && visible);
     cand::destroy();
     assert_cleared("destroy");
 
     // Path 4: caught panic cleanup
-    assert!(cand::present_ui(Some(&mgr), make_show(), None).is_none());
+    let (retry, visible) = cand::present_ui(Some(&mgr), make_show(), None);
+    assert!(retry.is_none() && visible);
     let r: Result<()> = guard::com_with(|| -> Result<()> { panic!("{MARKER}") }, || {
         cand::hide();
     });
@@ -447,21 +451,30 @@ fn child_present_ui_retry_zeroing() {
         anchor_span: Some((0, 1)),
     };
 
-    // 1. HostDraws (`bshow == FALSE`): present_ui must drop/zero `Show` immediately and return None.
+    // 1. HostDraws (`bshow == FALSE`): present_ui must drop/zero `Show` immediately and return (None, true);
+    //    present_ui_with_retain(..., true) returns (true, false, Some(Show)) and zeroes cleanly on drop.
     let mgr_obj = R2MockMgr::new();
     let mgr: ITfUIElementMgr = mgr_obj.to_interface();
-    assert!(cand::present_ui(Some(&mgr), make_retry_show(Some(rect)), None).is_none());
+    let (retry, visible) = cand::present_ui(Some(&mgr), make_retry_show(Some(rect)), None);
+    assert!(retry.is_none() && visible);
+    let (vis_ret, retry_ret, held_ret) = cand::present_ui_with_retain(Some(&mgr), make_retry_show(Some(rect)), None, true);
+    assert!(vis_ret && !retry_ret && held_ret.is_some());
+    drop(held_ret);
     cand::hide();
 
-    // 2. DrawD2D (no UIElementMgr) with fallback rect: present_ui returns Some(Show), then Drop zeroes it.
-    let returned = cand::present_ui(None, make_retry_show(Some(rect)), None).expect("DrawD2D && needs_layout_retry returns Some(Show)");
+    // 2. DrawD2D (no UIElementMgr) with fallback rect: present_ui returns (Some(Show), true), then Drop zeroes it.
+    let (returned, visible) = cand::present_ui(None, make_retry_show(Some(rect)), None);
+    let returned = returned.expect("DrawD2D && needs_layout_retry returns Some(Show)");
+    assert!(visible);
     assert!(returned.needs_layout_retry);
     assert_eq!(returned.anchor_span, Some((0, 1)));
     drop(returned);
     cand::hide();
 
-    // 3. DrawD2D with Fallback C (rect: None): returns Some(Show) without leaking marker, then panic drops & zeroes it.
-    let returned_none = cand::present_ui(None, make_retry_show(None), None).expect("Fallback C DrawD2D returns Some(Show)");
+    // 3. DrawD2D with Fallback C (rect: None): returns (Some(Show), false) without leaking marker, then panic drops & zeroes it.
+    let (returned_none, visible_none) = cand::present_ui(None, make_retry_show(None), None);
+    let returned_none = returned_none.expect("Fallback C DrawD2D returns Some(Show)");
+    assert!(!visible_none, "rect: None under DrawD2D must report visible == false (SEC-SM-01)");
     let r: Result<()> = guard::com_with(
         || -> Result<()> {
             let _held = returned_none;
@@ -483,4 +496,50 @@ fn r2_present_ui_retry_show_drop_never_leaks_text() {
     assert!(exit == 0, "present_ui retry child failed under debugger");
     assert!(contains(&dbg, RAN), "child really ran");
     assert!(!contains(&dbg, MARKER), "candidate text leaked to debug output");
+}
+
+/// WIN-PUNCT-KEYPAD-1 (`[F8]`) R2 check: keypad window has empty Win32 title, zeroes `SymbolUnits`
+/// on drop/panic, and never leaks `MARKER` to stdout, stderr, or `OutputDebugString`.
+#[test]
+fn child_keypad_window_r2() {
+    if !is_child("child_keypad_window_r2") {
+        return;
+    }
+    debug_string(RAN);
+    let marker_u16: Vec<u16> = MARKER.encode_utf16().collect();
+    keypad::set_test_categories(Some(vec![shanjie_win_proto::symbols::KeypadCategory {
+        name_utf16: marker_u16.clone(),
+        items_utf16: vec![marker_u16.clone()],
+    }]));
+    let rect = RECT { left: 100, top: 100, right: 160, bottom: 124 };
+    assert!(keypad::show(Some(rect), HWND::default(), None));
+    assert!(keypad::attempted(), "keypad::attempted() protects DllCanUnloadNow");
+    let Some((hwnd, shown)) = keypad::window_for_test() else {
+        panic!("keypad window missing");
+    };
+    // SAFETY: plain read-only queries on this thread's window.
+    let (visible, title_len, title) = unsafe {
+        let mut buf = [0u16; 16];
+        (style_visible(hwnd), GetWindowTextLengthW(hwnd), GetWindowTextW(hwnd, &mut buf))
+    };
+    assert!(shown && visible && title_len == 0 && title == 0, "keypad visible with empty title (R2)");
+    if let Some(sym) = keypad::selected_symbol() {
+        drop(sym);
+    }
+    let r: Result<()> = guard::com_with(|| -> Result<()> { panic!("{MARKER}") }, || keypad::hide());
+    assert!(r.is_err());
+    keypad::destroy();
+    keypad::clear_test_categories();
+}
+
+#[test]
+fn r2_keypad_window_never_leaks_text_or_title() {
+    let (ok, out, err) = run_child("child_keypad_window_r2");
+    assert!(ok, "keypad R2 child failed: {err}");
+    assert!(out.contains("1 passed"), "child actually ran");
+    assert!(!out.contains(MARKER) && !err.contains(MARKER), "marker reached stdout or stderr");
+    let (exit, dbg) = run_under_debugger("child_keypad_window_r2");
+    assert!(exit == 0, "keypad R2 child failed under debugger");
+    assert!(contains(&dbg, RAN), "child really ran");
+    assert!(!contains(&dbg, MARKER), "marker reached debug output");
 }

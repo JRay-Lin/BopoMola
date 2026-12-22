@@ -163,7 +163,7 @@ final class TimingTests: XCTestCase {
         // 4 the engine is rebuilt: the waiting job at once, the running one when it completes; then another session owns the composition
         c.type(RerankRow.standardKeys)
         e += Timing.shared.drain()
-        c.session.selectLayout(.eten)
+        c.commitAndRebuild()
         runner.complete()
         let rebuilt = Timing.shared.drain()
         XCTAssertEqual(reasons(rebuilt), [4, 4])
@@ -172,7 +172,7 @@ final class TimingTests: XCTestCase {
         // Without the sentence the switch committed as left context: repeated, every stretch is a confident no-op and no job is made
         // (docs/spec/semantic-rerank.md §6.1).
         c.client.selectedOverride = NSRange(location: NSNotFound, length: 0)
-        c.type(RerankRow.etenKeys)
+        c.type(RerankRow.standardKeys)
         runner.complete()
         e += Timing.shared.drain()
         let other = Controller(shell, bundle: "com.apple.MobileSMS")

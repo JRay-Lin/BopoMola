@@ -78,6 +78,12 @@ const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷�
 const CTRL_PUNCT_NOTE: &str = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同微軟注音習慣）。開啟後中文狀態下這些組合鍵不再交給 App；fcitx5 組字區空時單按 Ctrl+; 仍保留給剪貼簿。";
 /// Subtitle when `CtrlPunct` is disabled because `KeyScheme == 1` (Microsoft Zhuyin).
 const CTRL_PUNCT_DISABLED_MS: &str = "微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點";
+/// Note for `SymbolMenu` (docs/spec/keys-and-composition.md §4.1.2; docs/spec/linux.md §10.2).
+const SYMBOL_MENU_NOTE: &str = "中文狀態下按 ` 開啟兩層分類特殊符號選單（新酷音習慣同時支援 Ctrl+0／Ctrl+1；方向鍵、數字鍵或滑鼠選取，Esc／Backspace 關閉）。新酷音習慣預設開啟，Mac 與微軟注音習慣預設關閉。";
+/// Subtitle when `SymbolMenu` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
+const SYMBOL_MENU_DISABLED_LAYOUT: &str = "雙拼與漢語拼音維持原有 ` 標點前導鍵，不使用此設定";
+/// Subtitle when `SymbolMenu` is active under `KeyScheme == 1` (Microsoft Zhuyin).
+const SYMBOL_MENU_MS_SUBTITLE: &str = "開啟後取代原本的 ` 全形符號前導鍵";
 /// Labels for `SpaceBehavior` 0..=2 (index is the stored `SpaceBehavior` ID).
 const SPACE_BEHAVIOR_LABELS: &[&str] = &["選字（原有規則）", "句尾送出並加空格", "插入空格"];
 /// Note for `SpaceBehavior` (docs/spec/keys-and-composition.md §4.1.4; docs/spec/linux.md §10.2).
@@ -285,8 +291,27 @@ fn space_behavior_state(layout: u8) -> (bool, Option<&'static str>) {
     }
 }
 
+/// Sensitivity and subtitle for `SymbolMenu` (docs/spec/linux.md §10.2).
+/// Enabled iff `layout <= 1` (Standard / ETen Zhuyin; disabled on Shuangpin `2` and Hanyu Pinyin `3`);
+/// under Microsoft Zhuyin (`key_scheme == 1`), clarifies that enabling replaces the ` full-width symbol leader.
+fn symbol_menu_state(key_scheme: u8, layout: u8) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(SYMBOL_MENU_DISABLED_LAYOUT))
+    } else if key_scheme == 1 {
+        (true, Some(SYMBOL_MENU_MS_SUBTITLE))
+    } else {
+        (true, None)
+    }
+}
+
 fn apply_ctrl_punct_state(row: &adw::ActionRow, key_scheme: u8) {
     let (sensitive, subtitle) = ctrl_punct_state(key_scheme);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+fn apply_symbol_menu_state(row: &adw::ActionRow, key_scheme: u8, layout: u8) {
+    let (sensitive, subtitle) = symbol_menu_state(key_scheme, layout);
     row.set_sensitive(sensitive);
     row.set_subtitle(&esc(subtitle.unwrap_or("")));
 }
@@ -819,6 +844,45 @@ fn build(app: &adw::Application) {
             }
         });
     }
+    let (symbol_menu_row, symbol_menu_sw) = cx.switch_with_widget(&g, "按 ` 開啟特殊符號表", ws::VAL_SYMBOL_MENU, |s| s.symbol_menu);
+    info(&symbol_menu_row, SYMBOL_MENU_NOTE);
+    {
+        let r = symbol_menu_row.clone();
+        cx.on_refresh(move |s| apply_symbol_menu_state(&r, s.key_scheme, s.layout));
+    }
+    {
+        let me = cx.clone();
+        let sm_row = symbol_menu_row.clone();
+        let sm_sw = symbol_menu_sw.clone();
+        let ly_row = layout_row.clone();
+        key_scheme_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(r), selected_u8(&ly_row)) {
+                apply_symbol_menu_state(&sm_row, ks, ly);
+                // Re-sync the switch inside `syncing` guard so switching KeyScheme updates the displayed
+                // scheme-dependent default without writing `SymbolMenu=` into settings.conf (SYMBOL-MENU-1 §2.5).
+                let fresh = current();
+                me.syncing.set(true);
+                sm_sw.set_active(fresh.symbol_menu);
+                me.syncing.set(false);
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let sm_row = symbol_menu_row.clone();
+        let ks_row = key_scheme_row.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(&ks_row), selected_u8(r)) {
+                apply_symbol_menu_state(&sm_row, ks, ly);
+            }
+        });
+    }
     let space_behavior_row = cx.combo(&g, "空白鍵", SPACE_BEHAVIOR_LABELS, ws::VAL_SPACE_BEHAVIOR, |s| s.space_behavior);
     info(&space_behavior_row, SPACE_BEHAVIOR_NOTE);
     {
@@ -1321,6 +1385,7 @@ mod tests {
             (ws::VAL_SHUANGPIN_SCHEME, SHUANGPIN_ALL_LABELS.len() as u32),
             (ws::VAL_PUNCT_LAYOUT, PUNCT_LAYOUT_LABELS.len() as u32),
             (ws::VAL_CTRL_PUNCT, 2),
+            (ws::VAL_SYMBOL_MENU, 2),
             (ws::VAL_SPACE_BEHAVIOR, u32::from(ws::SPACE_BEHAVIOR_MAX) + 1),
             (sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2),
             (ws::VAL_PROFILE_MODE, 3),
@@ -1367,6 +1432,10 @@ mod tests {
         );
         assert!(!CTRL_PUNCT_NOTE.is_empty());
         assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
+        assert!(!SYMBOL_MENU_NOTE.is_empty());
+        assert!(!SYMBOL_MENU_DISABLED_LAYOUT.is_empty());
+        assert!(!SYMBOL_MENU_MS_SUBTITLE.is_empty());
+        assert_ne!(SYMBOL_MENU_DISABLED_LAYOUT, SYMBOL_MENU_MS_SUBTITLE);
         assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
         assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
         assert!(sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 0) && sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 1) && !sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2));
@@ -1456,6 +1525,22 @@ mod tests {
             let expected = if ks == 1 { (false, Some(CTRL_PUNCT_DISABLED_MS)) } else { (true, None) };
             assert_eq!(ctrl_punct_state(ks), expected, "ks={ks}");
         }
+        for ks in [0u8, 1, 2, 3, u8::MAX] {
+            for ly in [0u8, 1, 2, 3, 4, u8::MAX] {
+                let expected = if ly >= 2 {
+                    (false, Some(SYMBOL_MENU_DISABLED_LAYOUT))
+                } else if ks == 1 {
+                    (true, Some(SYMBOL_MENU_MS_SUBTITLE))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(symbol_menu_state(ks, ly), expected, "ks={ks} ly={ly}");
+            }
+        }
+        // Switching KeyScheme in settings.conf without writing SymbolMenu preserves unset default semantics.
+        let after_ks_switch = sf::apply("KeyScheme=2\n", &[(ws::VAL_KEY_SCHEME, 1)]);
+        assert!(!after_ks_switch.contains(ws::VAL_SYMBOL_MENU), "KeyScheme switch must not write SymbolMenu=");
+        assert!(!sf::parse(&after_ks_switch).symbol_menu);
         for ly in 0u8..=u8::MAX {
             let expected = if ly >= 2 { (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT)) } else { (true, None) };
             assert_eq!(space_behavior_state(ly), expected, "ly={ly}");
@@ -1544,7 +1629,7 @@ mod tests {
         }
         assert!(include_str!("../data/ibus-setup-bopomola.desktop").contains("\nNoDisplay=true\n"));
         let component = include_str!("../../engine/data/bopomola.xml.in");
-        assert!(component.contains(&format!("<setup>{SETUP_PATH}</setup>")));
+        assert!(component.contains("<setup>@SETTINGS@</setup>"));
         assert!(!SETUP_PATH.contains(' ') && SETUP_PATH.starts_with('/'));
     }
 }

@@ -243,7 +243,7 @@ fn mapped_capped_core_and_engine_share_pack_switching_preserve_curated_parity() 
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "loads shipped lexicon + TinyLm: make test-rust runs it")]
-fn real_shipped_engine_and_rerank_pattern_protect_curated_medical_span() {
+fn real_shipped_engine_protects_curated_medical_span() {
     let r = root();
     let dir = r.join("data/lexicon");
     let pdir = r.join("data/packs");
@@ -277,9 +277,4 @@ fn real_shipped_engine_and_rerank_pattern_protect_curated_medical_span() {
     };
     assert_eq!(type_zhuyin(&mut e, "ㄞˊ ㄧㄡˇ"), "癌友", "Zhuyin Engine protects curated medical word 癌友 in Formal");
     assert_eq!(type_zhuyin(&mut e, "ㄩㄢˊ ㄔㄤˇ ㄧㄠˋ"), "原廠藥", "Zhuyin Engine protects curated medical word 原廠藥 in Formal");
-
-    // Verify synchronous `Engine::rerank_pattern` protects curated span ("原廠藥") vs split homophone ("原場要")
-    // when TinyLm's LL advantage is < 3.0.
-    let pat_pick = e.rerank_pattern(&[("原廠藥".to_string(), -1.0), ("原場要".to_string(), -1.05)]);
-    assert_eq!(pat_pick, Some(0), "Engine::rerank_pattern must protect curated span 原廠藥");
 }

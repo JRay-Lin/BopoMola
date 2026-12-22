@@ -37,6 +37,8 @@ use std::cell::{Cell, RefCell};
 #[cfg(windows)]
 use std::ffi::{c_void, OsString};
 #[cfg(windows)]
+use std::mem::ManuallyDrop;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
 #[cfg(windows)]
 use std::rc::Rc;
@@ -81,7 +83,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, D
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 #[cfg(windows)]
-use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfDocumentMgr, ITfUIElementMgr};
+use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfDocumentMgr, ITfUIElementMgr, TF_DEFAULT_SELECTION, TF_SELECTION};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, IsWindowVisible, RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
@@ -288,13 +290,22 @@ pub struct Show {
 }
 
 #[cfg(windows)]
-impl Drop for Show {
-    fn drop(&mut self) {
+impl Show {
+    /// Immediately zeroes and empties all UTF-16 candidate buffers (safe inside edit sessions).
+    pub(crate) fn clear_and_zero_items(&mut self) {
         for item in &mut self.items {
             uielem::zero_u16_slice(item.as_mut_slice());
         }
+        self.items.clear();
         self.needs_layout_retry = false;
         self.anchor_span = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Show {
+    fn drop(&mut self) {
+        self.clear_and_zero_items();
     }
 }
 
@@ -356,7 +367,7 @@ fn gui_thread_caret() -> GuiCaret {
 pub fn capture(
     ec: u32,
     ctx: &ITfContext,
-    composition: &ITfComposition,
+    composition: Option<&ITfComposition>,
     out: &Out,
     cfg: &ClientConfig,
     t_out: u64,
@@ -376,64 +387,110 @@ pub fn capture(
         if crate::privacy_gate::classify_context_edit(ctx) == crate::privacy_gate::HwndEditKind::Password {
             return None;
         }
-        let range = composition.GetRange().ok()?;
-        if crate::privacy_gate::sample_range(ec, ctx, &range, false).suppress_cand {
-            return None;
-        }
         let doc_mgr = ctx.GetDocumentMgr().ok();
-        let anchor_span = candlayout::anchor_span(out);
-        let comp_key = crate::tip::com_identity_key(composition);
         let ctx_key = crate::tip::com_identity_key(ctx);
 
-        let mut primary: Option<(RECT, HWND)> = None;
-        if let Ok(view) = ctx.GetActiveView() {
-            let mut r = RECT::default();
-            let mut clipped = BOOL(0);
-            if let Some((start, len)) = anchor_span {
-                if let Some(sub) = crate::doc::sub_range(ec, &range, start, len) {
-                    if view.GetTextExt(ec, &sub, &mut r, &mut clipped).is_ok()
+        let (rect, owner, needs_layout_retry, anchor_span) = if let Some(composition) = composition {
+            let range = composition.GetRange().ok()?;
+            if crate::privacy_gate::sample_range(ec, ctx, &range, false).suppress_cand {
+                return None;
+            }
+            let anchor_span = candlayout::anchor_span(out);
+            let comp_key = crate::tip::com_identity_key(composition);
+
+            let mut primary: Option<(RECT, HWND)> = None;
+            if let Ok(view) = ctx.GetActiveView() {
+                let mut r = RECT::default();
+                let mut clipped = BOOL(0);
+                if let Some((start, len)) = anchor_span {
+                    if let Some(sub) = crate::doc::sub_range(ec, &range, start, len) {
+                        if view.GetTextExt(ec, &sub, &mut r, &mut clipped).is_ok()
+                            && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
+                        {
+                            primary = Some((r, view.GetWnd().unwrap_or_default()));
+                        }
+                    }
+                }
+                if primary.is_none() {
+                    r = RECT::default();
+                    clipped = BOOL(0);
+                    if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok()
                         && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
                     {
                         primary = Some((r, view.GetWnd().unwrap_or_default()));
                     }
                 }
             }
-            if primary.is_none() {
-                r = RECT::default();
-                clipped = BOOL(0);
+
+            let (rect, owner, needs_layout_retry) = if let Some((r, owner)) = primary {
+                anchor_cache.record(
+                    comp_key,
+                    ctx_key,
+                    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+                    owner.0 as usize,
+                );
+                (Some(r), owner, false)
+            } else if let Some((cached_rect, owner_raw)) = anchor_cache.get(comp_key, ctx_key) {
+                (
+                    Some(RECT {
+                        left: cached_rect.left,
+                        top: cached_rect.top,
+                        right: cached_rect.right,
+                        bottom: cached_rect.bottom,
+                    }),
+                    HWND(owner_raw as *mut c_void),
+                    true,
+                )
+            } else {
+                match gui_thread_caret() {
+                    GuiCaret::Hit(r, hwnd) => (Some(r), hwnd, true),
+                    GuiCaret::PasswordBlocked => return None,
+                    GuiCaret::None => (None, HWND::default(), true),
+                }
+            };
+            (rect, owner, needs_layout_retry, anchor_span)
+        } else {
+            // S0 candidate popup (symbol menu with empty composition): requires active selection (`selected.is_some()`),
+            // fail-closed `GetSelection` + `privacy_gate::sample_context` before any `GetTextExt` or `gui_thread_caret()`,
+            // and skips `CompAnchorCache` / `LayoutRetry` (SYMBOL-MENU-1 §2.3).
+            selected?;
+            struct SelGuard([TF_SELECTION; 1]);
+            impl Drop for SelGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0[0].range` was initialized by `Default` or filled by `GetSelection` and is dropped once.
+                    unsafe { ManuallyDrop::drop(&mut self.0[0].range) };
+                }
+            }
+            let mut sel = SelGuard([TF_SELECTION::default()]);
+            let mut fetched = 0u32;
+            if ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel.0, &mut fetched).is_err() || fetched == 0 {
+                return None;
+            }
+            let range = sel.0[0].range.as_ref()?.clone();
+            drop(sel);
+            if crate::privacy_gate::sample_context(ec, ctx, Some(&range)).suppress_cand {
+                return None;
+            }
+            let mut primary: Option<(RECT, HWND)> = None;
+            if let Ok(view) = ctx.GetActiveView() {
+                let mut r = RECT::default();
+                let mut clipped = BOOL(0);
                 if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok()
                     && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
                 {
                     primary = Some((r, view.GetWnd().unwrap_or_default()));
                 }
             }
-        }
-
-        let (rect, owner, needs_layout_retry) = if let Some((r, owner)) = primary {
-            anchor_cache.record(
-                comp_key,
-                ctx_key,
-                Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
-                owner.0 as usize,
-            );
-            (Some(r), owner, false)
-        } else if let Some((cached_rect, owner_raw)) = anchor_cache.get(comp_key, ctx_key) {
-            (
-                Some(RECT {
-                    left: cached_rect.left,
-                    top: cached_rect.top,
-                    right: cached_rect.right,
-                    bottom: cached_rect.bottom,
-                }),
-                HWND(owner_raw as *mut c_void),
-                true,
-            )
-        } else {
-            match gui_thread_caret() {
-                GuiCaret::Hit(r, hwnd) => (Some(r), hwnd, true),
-                GuiCaret::PasswordBlocked => return None,
-                GuiCaret::None => (None, HWND::default(), true),
-            }
+            let (rect, owner) = if let Some((r, owner)) = primary {
+                (Some(r), owner)
+            } else {
+                match gui_thread_caret() {
+                    GuiCaret::Hit(r, hwnd) => (Some(r), hwnd),
+                    GuiCaret::PasswordBlocked => return None,
+                    GuiCaret::None => (None, HWND::default()),
+                }
+            };
+            (rect, owner, false, None)
         };
 
         // Passive prediction rows never use UILess; if no text rect is available, nothing can be drawn.
@@ -473,7 +530,8 @@ pub struct HintShow {
 
 /// Captures the composition's screen rectangle for `"空白：英文斷開"`, suppressing `GetTextExt` in password/PIN
 /// fields, Win32 Edit/RichEdit `ES_PASSWORD` controls, and fail-closed `InputScope` errors via `privacy_gate`
-/// (preserving Win11 `RichEditNonPassword` initial `E_FAIL` allowance so Notepad still shows the hint).
+/// (preserving initial `E_FAIL` allowance via `HwndEditKind::allows_initial_e_fail()` for `RichEditNonPassword`
+/// and `WordDocCanvas` so Notepad and Word still show the hint).
 #[cfg(windows)]
 pub fn capture_hint(ec: u32, ctx: &ITfContext, composition: &ITfComposition, t_out: u64, suppress_cand: bool, candidate_size: u8) -> Option<HintShow> {
     if suppress_cand {
@@ -485,7 +543,7 @@ pub fn capture_hint(ec: u32, ctx: &ITfContext, composition: &ITfComposition, t_o
         if edit_kind == crate::privacy_gate::HwndEditKind::Password {
             return None;
         }
-        let allow_e_fail = matches!(edit_kind, crate::privacy_gate::HwndEditKind::RichEditNonPassword);
+        let allow_e_fail = edit_kind.allows_initial_e_fail();
         let range = composition.GetRange().ok()?;
         if crate::privacy_gate::sample_range(ec, ctx, &range, allow_e_fail).blocks_hint() {
             return None;
@@ -656,6 +714,11 @@ fn mine(h: HWND) -> bool {
 #[cfg(windows)]
 fn state() -> Option<(HWND, HWND, bool)> {
     STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| (st.hwnd, st.owner, st.shown))))
+}
+
+#[cfg(windows)]
+pub fn is_shown() -> bool {
+    is_d2d_shown()
 }
 
 #[cfg(windows)]
@@ -1822,19 +1885,31 @@ fn ensure_window(owner: HWND, x: i32, y: i32) -> Option<HWND> {
 }
 
 /// Presents `v` through `ITfUIElementMgr` (when `selected.is_some()`) and/or the DLL's D2D popup,
-/// strictly outside any edit session (W8-04, W8-07).
-/// - Passive prediction rows (`selected.is_none()`) NEVER call `BeginUIElement`; any prior UIElement is ended first.
-/// - When UILess returns `Decision::HostDraws` (`bshow == FALSE`), hides D2D without ending the UIElement.
-/// - When UILess returns `Decision::DrawD2D` (`bshow == TRUE`, fallback, or no manager), draws the D2D popup.
+/// strictly outside any edit session (W8-04, W8-07, `WIN-PUNCT-KEYPAD-1` §2.2).
+/// Returns `(visible, needs_retry, retained)`:
+/// - `Decision::HostDraws`: hides D2D without ending UIElement and returns `(true, false, retain.then_some(v))`
+///   (NEVER sets `needs_retry` so `layout_retry` is never armed on UILess hosts, preserving `r2_tests.rs`).
+/// - `Decision::DrawD2D`: draws the D2D popup; `needs_retry = v.needs_layout_retry && (drawn || v.rect.is_none())`;
+///   returns `(drawn, needs_retry, (needs_retry || (retain && drawn)).then_some(v))`.
 #[cfg(windows)]
-pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<ActionCb>) -> Option<Show> {
+pub fn present_ui_with_retain(
+    mgr: Option<&ITfUIElementMgr>,
+    v: Show,
+    on_action: Option<ActionCb>,
+    retain: bool,
+) -> (bool, bool, Option<Show>) {
     uielem::bump_hide_gen_and_cancel();
     if let Some(sel) = v.selected {
         match uielem::update_or_begin(mgr, &v.items, sel, v.columns, v.doc_mgr.clone()) {
             uielem::Decision::HostDraws => {
                 hide_d2d_only();
-                drop(v);
-                return None;
+                let retained = if retain {
+                    Some(v)
+                } else {
+                    drop(v);
+                    None
+                };
+                return (true, false, retained);
             }
             uielem::Decision::DrawD2D => {}
         }
@@ -1842,12 +1917,23 @@ pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<Acti
         uielem::end_active();
     }
     let drawn = show_with_action(&v, on_action);
-    if v.needs_layout_retry && (drawn || v.rect.is_none()) {
+    let needs_retry = v.needs_layout_retry && (drawn || v.rect.is_none());
+    let retained = if needs_retry || (retain && drawn) {
         Some(v)
     } else {
         drop(v);
         None
-    }
+    };
+    (drawn, needs_retry, retained)
+}
+
+/// Presents `v` through `ITfUIElementMgr` / D2D with `retain = false`, returning `(layout_retry_show, visible)`.
+#[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<ActionCb>) -> (Option<Show>, bool) {
+    let (visible, needs_retry, retained) = present_ui_with_retain(mgr, v, on_action, false);
+    let retry = if needs_retry { retained } else { None };
+    (retry, visible)
 }
 
 /// Draws `v` directly in the D2D popup window without an action callback (used by tests).

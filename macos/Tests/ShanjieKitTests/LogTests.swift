@@ -140,7 +140,7 @@ final class LogTests: XCTestCase {
         c.session.activate()
         c.type("su3")
         runner.drain()
-        c.session.selectLayout(.eten) // mode switch commits and rebuilds
+        c.commitAndRebuild()
         for action: MenuEntry.Action in [.clear, .toggleBackup, .toggleBackup] {
             c.session.perform(action)                   // S4 menu: clear, backup exclusion
         }
@@ -181,37 +181,6 @@ final class LogTests: XCTestCase {
         diagModel.copyDiagPreview(to: pasteboard)
         let diagEvents = diagText.split(separator: "\n").dropFirst().map { String($0.drop(while: { $0 != " " }).dropFirst()) }
         XCTAssertTrue(diagEvents.contains("shift left toggled") && diagText.contains(bundleMarker), "the diagnostic log did not record the tap")
-        // docs/spec/macos-shell.md §9.3, docs/spec/privacy.md §3: the Double Pinyin scheme import with a marked directory, marked file names and
-        // marked bytes: a valid import, an invalid one, a missing file, switches, a tampered stored file (live and at start-up), the reset.
-        let schemeMarker = "schememarker\(nonce)"
-        let schemeDir = learning.appendingPathComponent("schemes-\(pathMarker)", isDirectory: true)
-        let schemeFiles = DiskShuangpinFileStore(directory: schemeDir)
-        let schemeStore = MemoryShuangpinStore()
-        func schemeShell() -> Shell {
-            Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore("flypy"), learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
-                  shuangpinStore: schemeStore, shuangpinFileStore: schemeFiles)
-        }
-        let schemeModel = SettingsModel(shell: schemeShell())
-        let goodScheme = "good-\(nonce).ini", badScheme = "bad-\(nonce).json", missingScheme = "missing-\(nonce).yaml"
-        try? Data("# \(schemeMarker)\n\(ShuangpinTests.xiaoheINI)".utf8).write(to: learning.appendingPathComponent(goodScheme))
-        try? Data("{\"\(schemeMarker)\":1}".utf8).write(to: learning.appendingPathComponent(badScheme))
-        var schemeResults: [Bool] = []
-        for name in [goodScheme, badScheme, missingScheme] {
-            schemeModel.importShuangpinCustom(from: learning.appendingPathComponent(name)) { schemeResults.append($0) }
-            _ = spin(timeout: 10) { !schemeModel.shuangpinImportBusy }
-        }
-        XCTAssertEqual(schemeResults, [true, false, false], "the scheme imports did not run as planned")
-        XCTAssertEqual(schemeModel.shuangpinCustomName, goodScheme)
-        schemeModel.selectShuangpinScheme(.gb)
-        schemeModel.selectShuangpinScheme(.custom)
-        try? Data("[\(schemeMarker)]\n".utf8).write(to: schemeDir.appendingPathComponent(DiskShuangpinFileStore.fileName))
-        schemeModel.selectShuangpinScheme(.microsoft)
-        schemeModel.selectShuangpinScheme(.custom)               // the tampered file, live: refused, back to Microsoft
-        XCTAssertEqual(schemeModel.shuangpinScheme, .microsoft, "the tampered scheme file was used")
-        schemeStore.shuangpinScheme = ShuangpinScheme.custom.rawValue
-        XCTAssertEqual(schemeShell().shuangpinScheme, .microsoft, "the tampered scheme file was used at start-up")
-        schemeModel.resetShuangpinScheme()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: schemeDir.appendingPathComponent(DiskShuangpinFileStore.fileName).path))
         // SETTINGS-PROC-1 §1.2, docs/spec/macos-shell.md §9.4: the pipe to the settings program, with marked lines both ways: a
         // command naming the marked app, a diagnostics preview carrying the marked bundle out, then a malformed line carrying a
         // marker, which closes the connection. Nothing of it is logged.
@@ -271,8 +240,6 @@ final class LogTests: XCTestCase {
                       "the non-zero return code path (fail, reset 1) did not run")
         XCTAssertTrue(entries.contains { $0.subsystem == Log.subsystem && $0.text.contains("punctuation candidates: system table unavailable, using the built-in list") },
                       "the punctuation fallback did not log its fixed line")
-        XCTAssertTrue(entries.contains { $0.subsystem == Log.subsystem && $0.text.contains("custom Double Pinyin scheme unavailable, using the default") },
-                      "the scheme fallback did not log its fixed line")
 
         let negatives = [
             Row131.formal, Row131.chat, "你好", Row131.zhuyin, "ㄑㄧ", "ㄋㄧ",
@@ -280,7 +247,6 @@ final class LogTests: XCTestCase {
             bundleMarker, pathMarker, Self.contextMarker, asciiMarker, Self.englishMarker, leftText,
             recurAscii, Self.pairMarker, recurLeft,
             RerankRow.ngram, RerankRow.reranked, RerankRow.zhuyin, RerankRow.standardKeys, "回復你", "回覆你",
-            schemeMarker, goodScheme, badScheme, missingScheme, "Xiaohe Double Pinyin", "小鹤双拼", DiskShuangpinFileStore.fileName,
             pipeMarker,
         ]
         for marker in negatives {

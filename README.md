@@ -11,14 +11,14 @@
 <h1 align="center">善解輸入法（BopoMola）</h1>
 
 <p align="center">
-  <strong>以「選字正確」為第一優先的開源繁體中文輸入法（注音、雙拼、漢語拼音）：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
+  <strong>以「選字正確」為第一優先的開源繁體中文輸入法（注音）：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/Nanako0129/BopoMola/releases/latest"><img src="https://img.shields.io/github/v/release/Nanako0129/BopoMola?style=flat-square&color=B83B28" alt="GitHub Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
-  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
+  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora%20%2F%20Arch-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora / Arch">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0"></a>
   <a href="#安裝"><img src="https://img.shields.io/badge/%E5%85%AC%E8%AD%89%E8%88%87%E7%B0%BD%E7%AB%A0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2E7D32?style=flat-square" alt="公證與簽章：macOS Apple 公證 · Windows Authenticode · Linux GPG"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/線上試打-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="線上試打 bopomola.dev/try"></a>
@@ -36,9 +36,9 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）、Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式）與 Linux（Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45，x86_64 與 ARM64，支援 IBus 與 fcitx5），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。v1.3.0 在 macOS 打字中，輸入法程序的整個 RSS 尖峰約 `120 MiB`，停手 100 秒後約 `82`–`88 MiB`（預設記憶體優先，在 Apple 晶片的 macOS 虛擬機量真 App）；Windows 的背景程式打完字當下工作集約 `26 MiB`（私有提交約 `80 MiB`），停手後私有提交約 `29 MiB`，Linux 的引擎程序打字中 RSS 中位數約 `48 MiB`、停手後約 `36 MiB`（都在 x64 虛擬機量）；只算引擎、不含介面的話，在 Apple M1 實機打字後 RSS 約 `61 MiB`（v1.2.2 約 `286 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；延遲改用更貼近實際打字的量法，各版本重新量測中；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）、Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式）與 Linux（Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45、Arch Linux，x86_64 與 ARM64，支援 IBus 與 fcitx5），使用標準注音鍵盤，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。v1.3.1 在 macOS 打字中，輸入法程序的整個 RSS 尖峰約 `115 MiB`（活動監視器 `phys_footprint` 約 `58 MiB`），停手 100 秒後 RSS 約 `91 MiB`（`phys_footprint` 約 `44`–`46 MiB`；預設記憶體優先，在 Apple 晶片的 macOS 虛擬機量真 App）；其餘平台為 v1.3.0 實測：Windows 的背景程式打完字當下工作集約 `26 MiB`（私有提交約 `80 MiB`），停手後私有提交約 `29 MiB`，Linux 的引擎程序打字中 RSS 中位數約 `48 MiB`、停手後約 `36 MiB`（都在 x64 虛擬機量），只算引擎、不含介面的話，在 Apple M1 實機打字後 RSS 約 `61 MiB`（v1.2.2 約 `286 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；延遲改用更貼近實際打字的量法，各版本重新量測中；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
 
-> **三平台皆具官方簽章與公證**：**macOS** 應用程式與安裝程式皆經 Apple Developer ID 數位簽章、通過 Apple 公證並附帶公證票據（Notarized & stapled），內建更新驗證 EdDSA 簽章；**Windows**（v1.3.0 起）所有安裝程式、MSI 與程式檔皆具 Authenticode 數位簽章（發行者 `Open Source Developer Tsung-Han Tsai`），更新檢查清單亦附 EdDSA 簽章；**Linux** 官方 APT／DNF 套件庫與手動下載校驗檔以離線 Ed25519 GPG 主金鑰認證的簽章子金鑰簽章。詳細驗證方式見下方[安裝](#安裝)。
+> **三平台皆具官方簽章與公證**：**macOS** 應用程式與安裝程式皆經 Apple Developer ID 數位簽章、通過 Apple 公證並附帶公證票據（Notarized & stapled），內建更新驗證 EdDSA 簽章；**Windows**（v1.3.0 起）所有安裝程式、MSI 與程式檔皆具 Authenticode 數位簽章（發行者 `Open Source Developer Tsung-Han Tsai`），更新檢查清單亦附 EdDSA 簽章；**Linux** 官方 APT／DNF／pacman 套件庫、AUR `bopomola-bin` 與手動下載校驗檔以離線 Ed25519 GPG 主金鑰認證的簽章子金鑰簽章。詳細驗證方式見下方[安裝](#安裝)。
 
 ---
 
@@ -82,18 +82,18 @@ flowchart LR
 
 每一次按鍵都會依詞庫、詞頻搭配與讀音機率在本機重算整句候選；打完略作停頓或送出前，約 3,057 萬參數的小型字元模型「會意」（`SJ-SR-10-31M`）在背景讀取游標前最多 62 個字元，從既有的前 8 名候選中重排更通順的一句。你在候選窗改選的字只依前文記在本機沙盒資料夾，密碼欄與安全輸入時自動停讀前文與停學。
 
-### 記憶體組成（v1.3.0）
+### 記憶體組成（v1.3.1）
 
-v1.3.0 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體，用到哪一段才讀那一段，所以引擎的映射檔常駐是 `0 MiB`，行程 RSS 和 macOS 活動監視器看到的「記憶體」（`phys_footprint`）相近（這次量到 `78.2` 對 `71.6 MiB`）。下表是本機（Apple M6，macOS 27.2.1）以 v1.3.0 App 內附的資料檔與同版核心，載入預設 4 詞包與會意、以聊天設定、預測列關閉重播 `dev302` 並在每列打完後執行會意重排，依載入順序量 `phys_footprint` 的增量（三輪中位數）。同一支量測程式量 v1.2.0 的單次快照是 `262.0 MiB`（私有 `87.0` 加映射檔 `175.0`）。設定裡的「速度優先」會讓檔案在引擎存在期間一直映射著，用的記憶體較多。真 App 的整個 RSS 另含介面與系統框架，見上方。圖表與完整量測條件見 https://bopomola.dev/how#memory 。
+v1.3.1 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體，用到哪一段才讀那一段，所以引擎的映射檔常駐是 `0 MiB`，行程 RSS 和 macOS 活動監視器看到的「記憶體」（`phys_footprint`）相近（這次量到 `71.5` 對 `64.7 MiB`）。下表是本機（Apple M6，macOS 27.2.1）以 v1.3.1 App 內附的資料檔與同版核心，載入預設 4 詞包與會意、以聊天設定、預測列關閉重播 `dev302` 並在每列打完後執行會意重排，依載入順序量 `phys_footprint` 的增量（三輪中位數；同條件下 v1.3.0 為 `71.6 MiB`，同一支量測程式量 v1.2.0 的單次快照是 `262.0 MiB`，私有 `87.0` 加映射檔 `175.0`）。設定裡的「速度優先」會讓檔案在引擎存在期間一直映射著，用的記憶體較多。真 App 的整個 RSS 另含介面與系統框架，見上方。圖表與完整量測條件見 https://bopomola.dev/how#memory 。
 
 | 階段 | 包含項目 | 增加（MiB） | 佔比 |
 |---|---|---:|---:|
-| 程序基線 | 建引擎之前 | `1.8` | `2.5%` |
-| 建引擎與詞包 | 建立引擎並載入預設 4 詞包（不載詞包時 `9.0`） | `15.8` | `22.1%` |
-| 語言模型 | 載入二元與三元語言模型、詞類與平滑表，並載入預測索引、建立讀音表 | `31.0` | `43.3%` |
-| 會意 | 載入會意小模型（權重不常駐，推論時才讀）；之後載入口語表與套用設定時沒有再增加 | `0.2` | `0.3%` |
-| 打字之後 | 重播 `dev302`（302 句、8,336 鍵）並每列重排之後多出來的記憶體 | `22.8` | `31.8%` |
-| **合計** | 三輪 `71.5`–`71.7`；書面設定 `71.9`；不載詞包 `64.6`；映射檔常駐 `0` | **`71.6`** | `100%` |
+| 程序基線 | 建引擎之前 | `1.7` | `2.7%` |
+| 建引擎與詞包 | 建立引擎並載入預設 4 詞包（不載詞包時 `2.6`，v1.3.0 為 `9.0`） | `12.5` | `19.3%` |
+| 語言模型 | 載入二元與三元語言模型、詞類與平滑表，並載入預測索引、建立讀音表 | `28.3` | `43.8%` |
+| 會意 | 載入會意小模型（權重不常駐，推論時才讀）；之後載入口語表與套用設定時中位數沒有再增加 | `0.3` | `0.4%` |
+| 打字之後 | 重播 `dev302`（302 句、8,336 鍵）並每列重排之後多出來的記憶體 | `21.9` | `33.9%` |
+| **合計** | 三輪 `64.3`–`64.9`；書面設定 `63.9`；不載詞包 `57.2`；映射檔常駐 `0` | **`64.7`** | `100%` |
 
 ---
 
@@ -106,10 +106,10 @@ v1.3.0 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體�
 | 台灣詞庫與主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規、命理與占星、動畫迷因台詞等主題詞包 |
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換；Windows 與 Linux 按 `Ctrl+Alt+G` 或在設定切換（預設關，Windows 工作列圖示在簡體時顯示「簡」）。組字與候選仍顯示繁體，送出時才轉成簡體 |
-| 預測列 | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去（標準與倚天排列） |
+| 預測列 | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去 |
 | 送出與記憶體設定 | 三個平台都可設「Shift + Enter 只確認組字」（預設關，只送出不多一個換行）與「空白鍵」行為（選字／句尾送出並加空格／插入空格）；macOS 與 Windows 另有「速度優先」（預設關：詞庫和模型檔用到才讀取、平常佔的記憶體較少；開啟時常駐記憶體，兩種模式選字結果相同） |
-| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；標準與倚天排列的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
-| macOS 組字編輯 | 標準注音、倚天、雙拼與漢語拼音組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
+| 標點符號與空白鍵 | 提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
+| macOS 組字編輯 | 組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
 | 本機隱私、簽章與跨平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 經 Apple Developer ID 簽章與公證，Windows 具 Authenticode 數位簽章，Linux 套件庫採離線 Ed25519 GPG 簽章；三平台共用同一核心引擎 |
 
 ---
@@ -151,7 +151,7 @@ brew install --cask nanako0129/tap/bopomola
 
 ### Linux
 
-支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45（`x86_64` 與 `arm64`／`aarch64`），支援 IBus（GNOME）與 fcitx5（KDE Plasma 等）。官方套件庫為 https://pkg.bopomola.dev ，設定前請核對離線 Ed25519 主金鑰指紋 `4B8BB98026FF13EF7843713890B6CBC9051F9E24`；完整步驟見 https://bopomola.dev/install#linux 。
+支援 Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45、Arch Linux（`x86_64` 與 `arm64`／`aarch64`），支援 IBus（GNOME）與 fcitx5（KDE Plasma 等）。官方套件庫為 https://pkg.bopomola.dev ，設定前請核對離線 Ed25519 主金鑰指紋 `4B8BB98026FF13EF7843713890B6CBC9051F9E24`；完整步驟見 https://bopomola.dev/install#linux 。
 
 **Ubuntu／Debian（官方 APT 套件庫）**：
 
@@ -230,9 +230,37 @@ case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; 
 for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 ```
 
-**手動下載（GitHub Releases）**：亦可從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載對應發行版與架構的 `bopomola-<版本>-linux-<發行版>-<架構>.tar.gz`、共用 `bopomola-data` 套件與 `bopomola-linux-<版本>-SHA256SUMS{,.asc}`，並以上述同一把公鑰驗證後安裝。裝好後重新登入桌面（或執行 `ibus restart`），在 GNOME「設定 → 鍵盤 → 輸入來源」或 fcitx5 設定工具加入善解輸入法，從應用程式啟動器開啟「善解設定」（或執行 `/usr/libexec/bopomola/bopomola-settings`）。
+**Arch Linux（官方 pacman 套件庫）**：
 
-**官方版本只從這裡發佈**：這個 repo 的 Releases、官方 Linux 套件庫 https://pkg.bopomola.dev 、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。
+```bash
+# 1. 下載公鑰至暫存檔，核對主指紋（4B8BB98026FF13EF7843713890B6CBC9051F9E24）通過後再本機信任
+tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
+  gpg --show-keys --with-fingerprint "$tmp" &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
+  sudo pacman-key --add "$tmp" &&
+  sudo pacman-key --lsign-key 4B8BB98026FF13EF7843713890B6CBC9051F9E24
+rm -f "$tmp"
+
+# 2. 加入官方套件庫設定（同時啟用套件與資料庫簽章驗證）
+sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+
+[bopomola]
+SigLevel = Required DatabaseRequired
+Server = https://pkg.bopomola.dev/arch/$arch
+EOF
+
+# 3. 安裝（使用 fcitx5 請另裝 bopomola-fcitx5）
+sudo pacman -Syu bopomola-engine bopomola-settings
+# sudo pacman -S bopomola-fcitx5
+```
+
+亦提供官方 AUR 套件 `bopomola-bin`（`bopomola-engine-bin`、`bopomola-settings-bin`、`bopomola-fcitx5-bin`、`bopomola-data-bin`，以同一把主指紋 `4B8BB98026FF13EF7843713890B6CBC9051F9E24` 驗證官方 GitHub Releases 產物；與 `[bopomola]` 套件庫版本互為替代，擇一使用）。
+
+**手動下載（GitHub Releases）**：亦可從 [Releases 的 Latest](https://github.com/Nanako0129/BopoMola/releases/latest) 下載對應發行版與架構的 `bopomola-<版本>-linux-<發行版>-<架構>.tar.gz`、共用 `bopomola-data` 套件與 `bopomola-linux-<版本>-SHA256SUMS{,.asc}`，並以上述同一把公鑰驗證後安裝。裝好後重新登入桌面（或執行 `ibus restart`），在 GNOME「設定 → 鍵盤 → 輸入來源」或 fcitx5 設定工具加入善解輸入法，從應用程式啟動器開啟「善解設定」（Ubuntu／Debian／Fedora 為 `/usr/libexec/bopomola/bopomola-settings`，Arch Linux 為 `/usr/lib/bopomola/bopomola-settings`）。
+
+**官方版本只從這裡發佈**：這個 repo 的 Releases、官方 Linux 套件庫 https://pkg.bopomola.dev 、官方 AUR `bopomola-bin`、Homebrew 的 `nanako0129/tap/bopomola` 與 https://bopomola.dev 。
 
 ---
 
@@ -258,7 +286,7 @@ for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 | [輕羽注音](https://github.com/tavricccc/featherkey) | Windows 注音輸入法，輸入核心、詞庫與模型來自善解；使用上的問題請回報到該專案 |
 | [唯音輸入法（vChewing）](https://github.com/vChewing/vChewing-macOS) | 該輸入法並不同捆善解資料，但可載入以其原廠辭典建置格式專門建置的善解詞庫（詳見下一節）。 |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | 開源注音輸入法，模型、詞庫與程式獨立於善解訓練與實作；神經重排模型的架構與尺寸、二進位檔頭的命名方式、簡繁防護測試例句等設計參考善解公開的規格，技術對照見 [bopomola.dev/project-key](https://bopomola.dev/project-key) |
-| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；善解 v1.2.0 已內建繁體漢語拼音，原作者已封存並引導使用者改用官方版本 |
+| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；原作者已封存 |
 | [千秋輸入法（ChiaKey）](https://github.com/chiakich/ChiaKey) | 開源注音輸入法，核心、詞庫與統計模型皆獨立實作；2.0 版的語料治理與評測方法曾與善解交流技術 |
 
 ---

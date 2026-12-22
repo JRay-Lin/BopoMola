@@ -35,7 +35,7 @@ final class Tone3ShellTests: XCTestCase {
         model.setTone3(false)
         XCTAssertEqual(store.tone3Sandhi, false)
         XCTAssertFalse(model.tone3, "the window follows the shell's notification")
-        shell.selectLayout(.eten)  // builds a new engine
+        shell.rebuildEngine()
         XCTAssertEqual(shell.tone3Sent, [true, false])
         XCTAssertEqual(makeShell(MemoryFuzzyStore(tone3Sandhi: false)).tone3Sent, [false], "a stored off is sent to the first engine")
     }
@@ -47,13 +47,13 @@ final class Tone3ShellTests: XCTestCase {
         let model = SettingsModel(shell: shell)
         let c = Controller(shell)
         c.session.activate()
-        c.type(Layouts.keys("ㄨㄛˊ ㄒㄧㄤˇ", eten: false))
+        c.type(Layouts.keys("ㄨㄛˊ ㄒㄧㄤˇ"))
         XCTAssertEqual(c.client.marked, "我想")
         model.setTone3(false)
         XCTAssertEqual(c.client.marked, "我想", "the composition keeps a path: the syllable is stored as its third tone")
         let off = Controller(makeShell(MemoryFuzzyStore(tone3Sandhi: false)))
         off.session.activate()
-        off.type(Layouts.keys("ㄨㄛˊ ㄒㄧㄤˇ", eten: false))
+        off.type(Layouts.keys("ㄨㄛˊ ㄒㄧㄤˇ"))
         XCTAssertNotEqual(off.client.marked, "我想", "off: ㄨㄛˊ is not accepted")
     }
 
@@ -66,11 +66,11 @@ final class Tone3ShellTests: XCTestCase {
         for (reading, word) in [("ㄌㄧˋ ㄏㄞ˙", "厲害"), ("ㄖㄜˋ ㄊㄥ ㄊㄥ", "熱騰騰")] {
             let on = Controller(makeShell(MemoryFuzzyStore()))
             on.session.activate()
-            on.type(Layouts.keys(reading, eten: false))
+            on.type(Layouts.keys(reading))
             XCTAssertEqual(on.client.marked, word)
             let off = Controller(makeShell(MemoryFuzzyStore(tone3Sandhi: false)))
             off.session.activate()
-            off.type(Layouts.keys(reading, eten: false))
+            off.type(Layouts.keys(reading))
             XCTAssertNotEqual(off.client.marked, word, "off: \(reading)")
         }
     }

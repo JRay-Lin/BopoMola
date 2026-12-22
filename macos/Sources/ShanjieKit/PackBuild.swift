@@ -84,7 +84,6 @@ struct PackBuildOps: Sendable {
 struct PackBuildPlan: Sendable {
     var dataDir: String
     var packsDir: String
-    var layout: UInt32
     var mask: UInt32
     /// The settings order: mask bit and file name in `packsDir`.
     var packs: [(bit: UInt32, file: String)]
@@ -108,9 +107,8 @@ public final class PackBuildResult: @unchecked Sendable {
         return engine
     }
     var hasEngine: Bool { engine != nil }
-    /// What the build was asked for: the pack mask and the layout.
+    /// The pack mask the build was asked for.
     let requestedMask: UInt32
-    let layout: UInt32
     /// The pack bits really loaded (docs/spec/lexicon-and-packs.md §4.3), 0 without an engine.
     let loadedMask: UInt32
     /// Engines tried, as `Shell.engineBuilds` counts.
@@ -123,12 +121,11 @@ public final class PackBuildResult: @unchecked Sendable {
     let tinyLoaded: Bool
     let notes: [PackBuildNote]
 
-    init(engine: BuiltEngine?, requestedMask: UInt32, layout: UInt32, loadedMask: UInt32, attempts: Int, usedShared: Bool,
+    init(engine: BuiltEngine?, requestedMask: UInt32, loadedMask: UInt32, attempts: Int, usedShared: Bool,
          allLoaded: Bool, tinyLoaded: Bool, notes: [PackBuildNote], assetMode: UInt32 = 0) {
         self.engine = engine
         self.assetMode = assetMode
         self.requestedMask = requestedMask
-        self.layout = layout
         self.loadedMask = loadedMask
         self.attempts = attempts
         self.usedShared = usedShared
@@ -139,6 +136,9 @@ public final class PackBuildResult: @unchecked Sendable {
 }
 
 enum PackBuild {
+    /// The C ABI's layout argument: 0, the standard keyboard, is the only one.
+    private static let layout: UInt32 = 0
+
     /// One build, on whatever thread calls it: the engine for `plan.mask`, with the retries of docs/spec/lexicon-and-packs.md §4.3 when the combined build fails,
     /// from the files (`new_packs`, then `load_lm`, `load_tinylm`, `load_colloquial`) or, with `plan.shared`, with `shanjie_engine_new_shared` for every attempt (that call
     /// is all or nothing, so an engine it returns has all three loaded). The shared parts are released here, after the last attempt.
@@ -155,18 +155,18 @@ enum PackBuild {
             var out: OpaquePointer?
             var code: Int32
             if let shared = plan.shared?.pointer {
-                (out, code) = plan.ops.newShared(shared, plan.layout, packsDir, packs)
+                (out, code) = plan.ops.newShared(shared, layout, packsDir, packs)
             } else if let packsDir {
-                code = shanjie_engine_new_packs(plan.dataDir, plan.layout, packsDir, packs, &out)
+                code = shanjie_engine_new_packs(plan.dataDir, layout, packsDir, packs, &out)
             } else {
-                code = shanjie_engine_new(plan.dataDir, plan.layout, &out)
+                code = shanjie_engine_new(plan.dataDir, layout, &out)
             }
             guard code == 0, let out else { return (nil, code == 0 ? 4 : code) }
             plan.counter.made()
             return (out, 0)
         }
         func result(_ engine: OpaquePointer?, loaded: UInt32, allLoaded: Bool, tiny: Bool) -> PackBuildResult {
-            PackBuildResult(engine: engine.map { BuiltEngine($0, free: plan.engineFree) }, requestedMask: mask, layout: plan.layout, loadedMask: loaded,
+            PackBuildResult(engine: engine.map { BuiltEngine($0, free: plan.engineFree) }, requestedMask: mask, loadedMask: loaded,
                             attempts: attempts, usedShared: plan.shared != nil, allLoaded: allLoaded, tinyLoaded: tiny, notes: notes,
                             assetMode: engine.map { shanjie_engine_asset_mode($0) } ?? 0)
         }

@@ -8,7 +8,7 @@ import Foundation
 
 public enum SettingsWire {
     /// Bumped on any change of a message's shape; both programs compile it in, and `hello` carries it.
-    public static let protocolVersion = 1
+    public static let protocolVersion = 3
     /// The longest line the settings program may send (a command is a few dozen bytes).
     public static let maxLineToInputMethod = 4 * 1024
     /// The longest line the input method may send: the diagnostics preview is at most 1000 log lines.
@@ -28,17 +28,15 @@ public enum BoolSetting: String, CaseIterable, Sendable {
     case speedFirst
     case englishOverwrite, englishKeyOrder, englishReversalGuard, demote, rerank
     case acgPack, quotePack, itPack, beautyPack, memePack, medicalPack, legalPack, astroPack, acgmemePack
-    case shiftEnterCommitOnly, shiftToggle, halfPunct, ctrlPunct, spacing, candidateVertical, candidateForward
+    case shiftEnterCommitOnly, shiftToggle, halfPunct, ctrlPunct, symbolMenu, spacing, candidateVertical, candidateForward
 }
 
 /// One setting change, already in range.
 public enum SettingChange: Equatable, Sendable {
     case bool(BoolSetting, Bool)
-    case layout(InputMode)
     case rerankLevel(RerankLevel)
     case shiftSide(ShiftSide)
     case punctLayout(PunctLayout)
-    case shuangpinScheme(ShuangpinScheme)
     case spaceBehavior(SpaceBehavior)
     case profileMode(ProfileMode)
     /// One 模糊輸入 checkbox: bit 0-3 the pairs, 4 the adjacent-key slips, 5 the one-symbol typos.
@@ -71,9 +69,6 @@ public enum SettingsCommand: Equatable, Sendable {
     case setNotify(Bool)
     case install
     case openNotificationSettings
-    case importShuangpin
-    case cancelShuangpinImport
-    case resetShuangpinScheme
     case resetHalfPunctMask
     case refreshExternal
     case screen(ScreenAction)
@@ -96,11 +91,9 @@ extension SettingsCommand {
             o = ["t": "set"]
             switch c {
             case .bool(let k, let v): o["k"] = k.rawValue; o["v"] = v
-            case .layout(let m): o["k"] = "layout"; o["v"] = m.rawValue
             case .rerankLevel(let l): o["k"] = "rerankLevel"; o["v"] = l.rawValue
             case .shiftSide(let s): o["k"] = "shiftSide"; o["v"] = s.rawValue
             case .punctLayout(let p): o["k"] = "punctLayout"; o["v"] = p.rawValue
-            case .shuangpinScheme(let s): o["k"] = "shuangpinScheme"; o["v"] = s.rawValue
             case .spaceBehavior(let b): o["k"] = "spaceBehavior"; o["v"] = b.rawValue
             case .profileMode(let m): o["k"] = "profileMode"; o["v"] = m.rawValue
             case .fuzzy(let bit, let on): o["k"] = "fuzzy"; o["bit"] = bit; o["v"] = on
@@ -120,9 +113,6 @@ extension SettingsCommand {
         case .setNotify(let v): o = ["t": "setNotify", "v": v]
         case .install: o = ["t": "install"]
         case .openNotificationSettings: o = ["t": "openNotificationSettings"]
-        case .importShuangpin: o = ["t": "importShuangpin"]
-        case .cancelShuangpinImport: o = ["t": "cancelShuangpinImport"]
-        case .resetShuangpinScheme: o = ["t": "resetShuangpinScheme"]
         case .resetHalfPunctMask: o = ["t": "resetHalfPunctMask"]
         case .refreshExternal: o = ["t": "refreshExternal"]
         case .screen(let a): o = ["t": "screen", "v": a.rawValue]
@@ -165,11 +155,9 @@ extension SettingsCommand {
             let k = try string("k")
             if let b = BoolSetting(rawValue: k) { try keys(["k", "v"]); return .set(.bool(b, try bool("v"))) }
             switch k {
-            case "layout": try keys(["k", "v"]); return .set(.layout(try raw("v", InputMode.self)))
             case "rerankLevel": try keys(["k", "v"]); return .set(.rerankLevel(try raw("v", RerankLevel.self)))
             case "shiftSide": try keys(["k", "v"]); return .set(.shiftSide(try raw("v", ShiftSide.self)))
             case "punctLayout": try keys(["k", "v"]); return .set(.punctLayout(try raw("v", PunctLayout.self)))
-            case "shuangpinScheme": try keys(["k", "v"]); return .set(.shuangpinScheme(try raw("v", ShuangpinScheme.self)))
             case "spaceBehavior": try keys(["k", "v"]); return .set(.spaceBehavior(try raw("v", SpaceBehavior.self)))
             case "profileMode": try keys(["k", "v"]); return .set(.profileMode(try raw("v", ProfileMode.self)))
             case "fuzzy", "halfPunctBit":
@@ -207,8 +195,7 @@ extension SettingsCommand {
             let bare: [String: SettingsCommand] = [
                 "clearLearning": .clearLearning, "diagPreview": .diagPreview, "closeDiagPreview": .closeDiagPreview,
                 "checkNow": .checkNow, "install": .install, "openNotificationSettings": .openNotificationSettings,
-                "importShuangpin": .importShuangpin, "cancelShuangpinImport": .cancelShuangpinImport,
-                "resetShuangpinScheme": .resetShuangpinScheme, "resetHalfPunctMask": .resetHalfPunctMask,
+                "resetHalfPunctMask": .resetHalfPunctMask,
                 "refreshExternal": .refreshExternal,
             ]
             guard let c = bare[t] else { throw SettingsWireError.unknownKind }
@@ -227,16 +214,10 @@ public enum InstallLocation: String, Codable, Sendable {
 /// Every value `SettingsModel` shows that the input method's `Shell` holds (docs/spec/macos-shell.md §9.3), plus what the settings
 /// program used to read from the input method's own bundle (§1.2): the model list, the install location and the display name.
 public struct SettingsSnapshot: Codable, Equatable, Sendable {
-    public var layout = InputMode.standard
     public var bools: [String: Bool] = [:]
     public var browserFirstSyllableEnabled = true
-    public var englishEnabled = true
     public var englishRawPreeditEnabled = false
     public var fuzzyFlags: UInt32 = 0
-    public var fuzzySoundEnabled = true
-    public var candidateForwardEnabled = true
-    public var fuzzyAdjacentEnabled = true
-    public var fuzzyOneSymEnabled = true
     public var abbreviationEnabled = true
     public var englishOverwriteEnabled = false
     public var englishKeyOrderEnabled = false
@@ -247,13 +228,7 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public var shiftSide = ShiftSide.both
     public var punctLayout = PunctLayout.apple
     public var halfPunctMask: UInt32 = 0
-    public var shuangpinScheme = ShuangpinScheme.microsoft
-    public var hasCustomShuangpin = false
-    public var shuangpinCustomName: String?
-    public var shuangpinImportBusy = false
-    public var shuangpinError: ShuangpinImportFailure?
     public var spaceBehavior = SpaceBehavior.original
-    public var spaceBehaviorEnabled = true
     public var glassTint = 0.0
     public var ghostStrength = 1
     public var profileMode = ProfileMode.auto

@@ -113,6 +113,14 @@ final class SettingsPipeTests: XCTestCase {
         m.pipe.onClosed = { closed2.fulfill() }
         write(m, .hello(protocolVersion: SettingsWire.protocolVersion, build: "other"))
         await_(closed2)
+
+        // Version 1 still carried the keyboard layout and the double pinyin scheme, version 2 had no ghost text settings.
+        XCTAssertEqual(SettingsWire.protocolVersion, 3)
+        let old = try make(stall: 2, hello: false)
+        let closed3 = expectation(description: "closed on an older protocol")
+        old.pipe.onClosed = { closed3.fulfill() }
+        write(old, .hello(protocolVersion: 1, build: "test"))
+        await_(closed3)
     }
 
     /// §9.4: a child that never sends its `hello` is given up after the handshake limit (here 0.3 s), even though the pipe stays open.

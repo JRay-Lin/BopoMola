@@ -159,7 +159,6 @@ final class SettingsApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         // The only way out besides EOF and EPIPE (step 0: terminate-after-last-window ended the program before its window showed).
-        model.cancelShuangpinImport()
         DispatchQueue.main.async { exit(0) }
     }
 
@@ -194,7 +193,7 @@ final class SettingsApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.backgroundColor = .clear
         w.isReleasedWhenClosed = false
         w.isRestorable = false
-        // Above ordinary app windows (docs/spec/macos-shell.md §9.1); the input method's import panel is one level higher.
+        // Above ordinary app windows (docs/spec/macos-shell.md §9.1).
         w.level = .floating
         w.isFloatingPanel = true
         w.becomesKeyOnlyIfNeeded = false

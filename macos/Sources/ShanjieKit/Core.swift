@@ -273,12 +273,12 @@ final class CoreEngine {
 
     /// The defined bits of `shanjie_engine_set_fuzzy` (`FUZZY_ALL` in shanjie.h): bits 0-5. The core refuses a flag outside this mask.
     static let fuzzyAllMask: UInt32 = 0b11_1111
-    /// The one-symbol typo bit (`FUZZY_ONE_SYM`): works in both layouts.
+    /// The one-symbol typo bit (`FUZZY_ONE_SYM`).
     static let fuzzyOneSymBit = 5
 
     /// fuzzy-input (docs/spec/decoder.md §6.2): bits 0-3 the four sound pairs (ㄣ/ㄥ, ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ), bit 4 the
-    /// adjacent-key slips, bit 5 the one-symbol typos (the core's default is 0, which changes nothing; bit 4 does nothing in the
-    /// Eten layout, bit 5 works in both); returns the snapshot. Sent to every engine `Shell.build()` makes.
+    /// adjacent-key slips, bit 5 the one-symbol typos (the core's default is 0, which changes nothing; bit 4 needs the
+    /// standard keyboard); returns the snapshot. Sent to every engine `Shell.build()` makes.
     func setFuzzy(_ flags: UInt32) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return Self.take(shanjie_engine_set_fuzzy(handle, flags, &out), out)
@@ -378,6 +378,13 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_ctrl_punct(handle, on ? 1 : 0, &out), out)
     }
 
+    /// docs/spec/keys-and-composition.md §4.1.2: whether plain backtick opens the two-level symbol menu (`chewing-symbols.dat`, default off on macOS).
+    /// Sent to every engine `Shell.build()` makes and on every change; turning it off while the symbol menu is open closes it in the returned snapshot.
+    func setSymbolMenu(_ on: Bool) -> CoreResult {
+        var out: UnsafeMutablePointer<ShanjieOutput>?
+        return Self.take(shanjie_engine_set_symbol_menu(handle, on ? 1 : 0, &out), out)
+    }
+
     /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (the core's default is the rules as they are).
     /// Sent to every engine `Shell.build()` makes and on every change.
     func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult {
@@ -409,30 +416,6 @@ final class CoreEngine {
     func setProfile(_ profile: UInt32) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return Self.take(shanjie_engine_set_profile(handle, profile, &out), out)
-    }
-
-    /// The built-in Double Pinyin schemes and the custom scheme's byte cap (`SHANJIE_SHUANGPIN_*` in shanjie.h).
-    nonisolated static let shuangpinMicrosoft = UInt32(SHANJIE_SHUANGPIN_MICROSOFT)
-    nonisolated static let shuangpinGB = UInt32(SHANJIE_SHUANGPIN_GB)
-    nonisolated static let shuangpinMaxBytes = Int(SHANJIE_SHUANGPIN_MAX_BYTES)
-
-    /// `shanjie_shuangpin_validate`: stateless, callable on any thread (no engine). 0 valid; 1 NULL (an empty buffer); 2 bad length or
-    /// scheme; 4 internal. The bytes are user data: never logged.
-    nonisolated static func validateShuangpin(_ data: ShuangpinSchemeData) -> Int32 {
-        data.bytes.withUnsafeBufferPointer { shanjie_shuangpin_validate($0.baseAddress, $0.count) }
-    }
-
-    /// `shanjie_engine_set_shuangpin_scheme` (0 Microsoft, 1 GB): clears the composition and invalidates pending jobs; returns the cleared snapshot.
-    func setShuangpinScheme(_ id: UInt32) -> CoreResult {
-        var out: UnsafeMutablePointer<ShanjieOutput>?
-        return Self.take(shanjie_engine_set_shuangpin_scheme(handle, id, &out), out)
-    }
-
-    /// `shanjie_engine_set_shuangpin_custom`: validates and switches atomically (2: invalid, state unchanged; 4: the engine has reset itself).
-    func setShuangpinCustom(_ data: ShuangpinSchemeData) -> CoreResult {
-        var out: UnsafeMutablePointer<ShanjieOutput>?
-        let code = data.bytes.withUnsafeBufferPointer { shanjie_engine_set_shuangpin_custom(handle, $0.baseAddress, $0.count, &out) }
-        return Self.take(code, out)
     }
 
     /// Copies every field into Swift values, then frees the C output at once.

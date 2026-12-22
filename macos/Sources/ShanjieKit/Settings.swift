@@ -11,9 +11,6 @@ public final class SettingsHost {
     private let shell: Shell
     /// Every event for the window: snapshots after a change, status after an external read, the 關於 page's state, a preview.
     public var onEvent: ((SettingsEvent) -> Void)?
-    /// 匯入自訂方案…: the app opens the file panel (the user-selected-file permission is the input method's) and hands the chosen
-    /// file to `importShuangpinCustom(from:)`. Not set in the tests, which call that directly.
-    public var onImportRequest: (() -> Void)?
     /// What the window used to read from the input method's own bundle (§1.2): set once by the app.
     public var models: [ModelRow] = []
     public var location = InstallLocation.user
@@ -23,13 +20,6 @@ public final class SettingsHost {
 
     private var observer: NSObjectProtocol?
     private var updatesSink: AnyCancellable?
-    /// The 雙拼 import (docs/spec/macos-shell.md §9.3): one at a time; a read that comes back to another generation is dropped.
-    private var importBusy = false
-    /// The input method's file panel for the import is up (SETTINGS-PROC-1 §1.3): the window's controls are locked as during a read.
-    private var importPanelOpen = false
-    private var importError: ShuangpinImportFailure?
-    private var importGeneration = 0
-    private static let importQueue = DispatchQueue(label: "shanjie.shuangpin-import", qos: .userInitiated)
     /// The diagnostics preview this side exported (§1.6 P2-7): only its id may be copied, and only while `DiagLog.clears` is unchanged.
     private var preview: (id: Int, text: String, clears: Int)?
 
@@ -61,7 +51,6 @@ public final class SettingsHost {
 
     public func snapshot() -> SettingsSnapshot {
         var s = SettingsSnapshot()
-        s.layout = shell.layout
         let bools: [(BoolSetting, Bool)] = [
             (.prediction, shell.predictionOn), (.simplifiedOutput, shell.simplifiedOutputOn), (.speedFirst, shell.speedFirstOn),
             (.browserFirstSyllable, shell.browserFirstSyllableOn), (.abbreviation, shell.abbreviationOn),
@@ -71,18 +60,13 @@ public final class SettingsHost {
             (.acgPack, shell.acgPackOn), (.quotePack, shell.quotePackOn), (.itPack, shell.itPackOn), (.beautyPack, shell.beautyPackOn),
             (.memePack, shell.memePackOn), (.medicalPack, shell.medicalPackOn), (.legalPack, shell.legalPackOn),
             (.astroPack, shell.astroPackOn), (.acgmemePack, shell.acgmemePackOn), (.shiftEnterCommitOnly, shell.shiftEnterCommitOnly),
-            (.shiftToggle, shell.shiftToggleOn), (.halfPunct, shell.halfPunctOn), (.ctrlPunct, shell.ctrlPunctOn),
+            (.shiftToggle, shell.shiftToggleOn), (.halfPunct, shell.halfPunctOn), (.ctrlPunct, shell.ctrlPunctOn), (.symbolMenu, shell.symbolMenuOn),
             (.spacing, shell.spacingOn), (.candidateVertical, shell.candidateVertical), (.candidateForward, shell.candidateForward),
         ]
         for (k, v) in bools { s.setBool(k, v) }
         s.browserFirstSyllableEnabled = shell.browserFirstSyllableEnabled
-        s.englishEnabled = shell.englishEnabled
         s.englishRawPreeditEnabled = shell.englishRawPreeditEnabled
         s.fuzzyFlags = shell.fuzzyFlags
-        s.fuzzySoundEnabled = shell.fuzzySoundEnabled
-        s.candidateForwardEnabled = shell.candidateForwardEnabled
-        s.fuzzyAdjacentEnabled = shell.fuzzyAdjacentEnabled
-        s.fuzzyOneSymEnabled = shell.fuzzyOneSymEnabled
         s.abbreviationEnabled = shell.abbreviationEnabled
         s.englishOverwriteEnabled = shell.englishOverwriteEnabled
         s.englishKeyOrderEnabled = shell.englishKeyOrderEnabled
@@ -93,13 +77,7 @@ public final class SettingsHost {
         s.shiftSide = shell.shiftSide
         s.punctLayout = shell.punctLayout
         s.halfPunctMask = shell.halfPunctMask
-        s.shuangpinScheme = shell.shuangpinScheme
-        s.hasCustomShuangpin = shell.hasCustomShuangpin
-        s.shuangpinCustomName = shell.shuangpinCustomName
-        s.shuangpinImportBusy = importBusy || importPanelOpen
-        s.shuangpinError = importError
         s.spaceBehavior = shell.spaceBehavior
-        s.spaceBehaviorEnabled = shell.spaceBehaviorEnabled
         s.glassTint = shell.glassTint
         s.ghostStrength = shell.ghostStrength
         s.profileMode = shell.profileMode
@@ -180,13 +158,6 @@ public final class SettingsHost {
             u.install()
         case .openNotificationSettings: shell.updates?.openNotificationSettings()
         case .screen(let a): shell.ghostScreen?.perform(a)
-        case .importShuangpin:
-            guard !importBusy, !importPanelOpen else { return }
-            onImportRequest?()
-        case .cancelShuangpinImport: cancelShuangpinImport()
-        case .resetShuangpinScheme:
-            importError = shell.resetShuangpinScheme() ? nil : .save
-            sendSnapshot()
         case .resetHalfPunctMask: shell.applyHalfPunctMask(CoreEngine.halfPunctDefaultMask)
         case .refreshExternal:
             sendStatus()
@@ -202,16 +173,9 @@ public final class SettingsHost {
     private func apply(_ c: SettingChange) {
         switch c {
         case .bool(let k, let on): applyBool(k, on)
-        case .layout(let m): shell.selectLayout(m)
         case .rerankLevel(let l): shell.applyRerankLevel(l)
         case .shiftSide(let s): shell.setShiftSide(s)
         case .punctLayout(let p): shell.applyPunctLayout(p)
-        case .shuangpinScheme(let s):
-            // 自訂 with no loadable file falls back to 微軟雙拼 inside `applyShuangpinScheme`, which reads the stored file itself; the
-            // snapshot's `hasCustomShuangpin` may be older than the file (§1.2: fail closed, never a trap).
-            importError = nil
-            shell.applyShuangpinScheme(s)
-            sendSnapshot()
         case .spaceBehavior(let b): shell.applySpaceBehavior(b)
         case .profileMode(let m): shell.setProfileMode(m)
         case .fuzzy(let bit, let on):
@@ -253,56 +217,11 @@ public final class SettingsHost {
         case .shiftToggle: shell.applyShiftToggle(on)
         case .halfPunct: shell.applyHalfPunct(on)
         case .ctrlPunct: shell.applyCtrlPunct(on)
+        case .symbolMenu: shell.applySymbolMenu(on)
         case .spacing: shell.setSpacing(on)
         case .candidateVertical: shell.applyCandidateVertical(on)
         case .candidateForward: shell.applyCandidateForward(on)
         }
-    }
-
-    /// 匯入自訂方案…: `url` is what the open panel returned. One import at a time: false (nothing done) while one runs. The file is
-    /// read and validated on a background queue; back on the main thread, unless cancelled meanwhile, it is saved and applied
-    /// (`Shell.importShuangpinCustom`). `done` gets whether it was imported.
-    @discardableResult
-    public func importShuangpinCustom(from url: URL, done: (@MainActor @Sendable (Bool) -> Void)? = nil) -> Bool {
-        guard !importBusy else { return false }
-        importBusy = true
-        importError = nil
-        importGeneration &+= 1
-        let generation = importGeneration
-        let name = ShuangpinNameSanitizer.sanitize(url.lastPathComponent)
-        sendSnapshot()
-        Self.importQueue.async { [weak self] in
-            let result = ShuangpinImporter.read(url)
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.finishImport(generation, result, name: name, done: done) }
-            }
-        }
-        return true
-    }
-
-    private func finishImport(_ generation: Int, _ result: ShuangpinImportResult, name: String, done: (@MainActor @Sendable (Bool) -> Void)?) {
-        guard generation == importGeneration else { return }
-        importBusy = false
-        switch result {
-        case .ok(let data): importError = shell.importShuangpinCustom(data, name: name)
-        case .failed(let f): importError = f
-        }
-        sendSnapshot()
-        done?(importError == nil)
-    }
-
-    /// The app's file panel opened or closed (its response, if any, comes through `importShuangpinCustom(from:)`).
-    public func setImportPanelOpen(_ open: Bool) {
-        guard open != importPanelOpen else { return }
-        importPanelOpen = open
-        sendSnapshot()
-    }
-
-    /// The window closed or its import was cancelled: a read still running is dropped when it comes back.
-    public func cancelShuangpinImport() {
-        importGeneration &+= 1
-        importBusy = false
-        sendSnapshot()
     }
 
     /// The export as the preview line can carry it: the settings program ends on a line over `SettingsWire.maxLineToSettings`, so
@@ -323,8 +242,6 @@ public final class SettingsHost {
     /// The connection is gone (window closed, program ended or abandoned): drop what belonged to it.
     public func disconnected() {
         preview = nil
-        importError = nil  // the next window starts without the last one's import error (the scheme itself stays)
-        if importBusy { cancelShuangpinImport() }
     }
 }
 
@@ -355,14 +272,8 @@ extension SettingsModel {
         backend.host.sendAll()
     }
 
-    /// The in-process host behind a model made by `init(shell:)` (tests: imports, the pasteboard).
+    /// The in-process host behind a model made by `init(shell:)` (tests: the pasteboard).
     public var localHost: SettingsHost? { (backend as? LocalSettingsBackend)?.host }
-
-    /// 匯入自訂方案… with a chosen file (tests; the program goes through the input method's own panel).
-    @discardableResult
-    public func importShuangpinCustom(from url: URL, done: (@MainActor @Sendable (Bool) -> Void)? = nil) -> Bool {
-        localHost?.importShuangpinCustom(from: url, done: done) ?? false
-    }
 
     /// 複製 into `pasteboard` (tests).
     public func copyDiagPreview(to pasteboard: DiagPasteboard) {

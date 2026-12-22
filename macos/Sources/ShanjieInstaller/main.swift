@@ -770,10 +770,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var decision = InstallDecision(action: .account(.install))
     /// The copy this run enables: /Library's for "This Mac", the account's otherwise.
     private var target = Paths.installed
-    /// docs/spec/install-and-update.md §5.10: the installed copy's bundle ID and its enabled input modes, read
-    /// once at the start, before anything is swapped.
-    private var startBundleID: String?
-    private var startModes: Set<String> = []
     /// `watchSystemSettings`: the observer, its generation (a later watch is not ended by an earlier one's timer) and window.
     private var watchObserver: NSObjectProtocol?
     private var watchGeneration = 0
@@ -846,9 +842,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         accountCopy = Paths.hasAccountCopy()
         accountVersion = Paths.installedVersion()
         listedBeforeCopy = Registration.listedOrEnabled(bundleID: InstallerPlan.shippingBundleID)
-        let start = [Paths.installed, Paths.legacy].lazy.compactMap { Paths.info($0)?["CFBundleIdentifier"] as? String }.first
-        startBundleID = start
-        startModes = start.map(Registration.enabledModeIDs(bundleID:)) ?? []
         show(Screens.welcome(system: systemVersion, account: accountCopy ? (accountVersion ?? "") : nil, bundled: Paths.bundledVersion))
     }
 
@@ -891,23 +884,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// The ETen carry-over (docs/spec/install-and-update.md §5.10) with the state read at the start, before
-    /// `swap`, off the main thread; then `done` on the main thread with swap's result.
-    private func carryOverThen<T>(_ swap: @escaping () -> T, done: @escaping (T) -> Void) {
-        let (bundleID, modes) = (startBundleID, startModes)
+    /// Runs `work` off the main thread, then `done` on the main thread with its result.
+    private func inBackground<T>(_ work: @escaping () -> T, done: @escaping (T) -> Void) {
         // The controller lives as long as the app (it is the application delegate).
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = InstallerFlow.copy(bundleID: bundleID, modes: modes,
-                                            layoutOnDisk: { InstallerFlow.layoutOnDisk(bundleID: $0, home: Paths.home) },
-                                            swap: swap)
+            let result = work()
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
     }
 
     private func copyThenEnable() {
         show(Screens.working(Screens.copying))
-        // The fullFlow call after enabling stays; it does not rewrite a chosen layout.
-        carryOverThen(copyFiles) { failure in
+        inBackground(copyFiles) { failure in
             if let failure { self.fail(failure) } else { self.enable(afterCopy: true) }
         }
     }
@@ -964,37 +952,33 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return self.fail(Failure(message: L("裝到這台 Mac 時失敗了，原本裝著的沒有變動。", "Installing for this Mac failed; the installed copy was not changed."),
                                          detail: error[NSAppleScript.errorMessage] as? String))
             }
-            // The ETen carry-over only now (before the dialog, Cancel would leave it
-            // written), and still before the swap that matters: the sandboxed /Library copy cannot
-            // run yet, since the old processes are ended only in the user stage.
             self.userStageThenEnable()
         }
     }
 
-    /// docs/spec/install-and-update.md §5.7, items 1 to 3 (with the ETen carry-over first), then registration.
+    /// docs/spec/install-and-update.md §5.7, items 1 to 3, then registration.
     private func userStageThenEnable() {
         show(Screens.working(decision.movesAccountCopy ? Screens.movingAccountCopy : Screens.loading))
-        carryOverThen(userStage) { failure in
+        inBackground(userStage) { failure in
             if let failure { self.fail(failure) } else { self.enable(afterCopy: true) }
         }
     }
 
 
-    /// docs/spec/install-and-update.md §5.8: against the installed copy, with its own bundle ID and preference domain.
+    /// docs/spec/install-and-update.md §5.8: against the installed copy, with its own bundle ID.
     /// docs/spec/install-and-update.md §5.8, §6.2: only after a copy can the system's "not accepted" be a
     /// moment that passes, so only then is it polled; without a copy it goes straight to activate.
     /// docs/spec/install-and-update.md §5.8, §5.9: after a location change (`decision.moved`) registration is
     /// forced and the log-out screen follows.
     private func enable(afterCopy: Bool) {
         show(Screens.working(Screens.enabling))
-        guard let bundleID = Paths.info(target)?["CFBundleIdentifier"] as? String,
-              let defaults = UserDefaults(suiteName: bundleID) else {
+        guard let bundleID = Paths.info(target)?["CFBundleIdentifier"] as? String else {
             fail(Failure(message: L("找不到已安裝的善解輸入法。", "The installed input method was not found.")))
             return
         }
         let moved = decision.moved
         InstallerFlow.logRegistration(moved: moved)
-        let result = Registration.run(bundleURL: target, bundleID: bundleID, defaults: defaults, moved: moved)
+        let result = Registration.run(bundleURL: target, bundleID: bundleID, moved: moved)
         InstallerFlow.logOutcome(result.outcome)
         let screen = InstallerFlow.next(after: result.outcome, moved: moved, firstInstall: decision.firstInstall)
         switch screen {
@@ -1114,8 +1098,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// modes of earlier versions). Not accepted never reaches a TIS call that changes anything,
     /// whatever `run` would have decided.
     private func recheck() {
-        guard let bundleID = Paths.info(target)?["CFBundleIdentifier"] as? String,
-              let defaults = UserDefaults(suiteName: bundleID) else {
+        guard let bundleID = Paths.info(target)?["CFBundleIdentifier"] as? String else {
             fail(Failure(message: L("找不到已安裝的善解輸入法。", "The installed input method was not found.")))
             return
         }
@@ -1125,7 +1108,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         checkAccepted(bundleID: bundleID) { [weak self] accepted in
             guard let self else { return }
             guard accepted else { return self.showActivate(note: Screens.notDetected) }
-            let result = Registration.run(bundleURL: self.target, bundleID: bundleID, defaults: defaults)
+            let result = Registration.run(bundleURL: self.target, bundleID: bundleID)
             // A .notAccepted here is this process's stale list (the fresh check said accepted): the try screen, as for .done.
             switch result.outcome == .notAccepted ? .tryIt : InstallerFlow.next(after: result.outcome) {
             case .tryIt: self.showTry(note: result.legacyDisableFailed ? Screens.legacyNote : nil)
@@ -1153,13 +1136,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             // Accepted after the user answered in System Settings: bring the next screen to them.
             if !NSApp.isActive { self.comeBack() }
-            // Once accepted, a second run finishes the steps after the check (ETen carry-over, disabling the modes of earlier
+            // Once accepted, a second run finishes the steps after the check (disabling the modes of earlier
             // versions). It reads this process's own list, which may still say "not accepted" (see waitForAcceptance); that outcome
             // is not a legacy failure, since the fresh check said accepted, so it shows no legacy note.
-            let again = UserDefaults(suiteName: bundleID).map {
-                Registration.run(bundleURL: self.target, bundleID: bundleID, defaults: $0)
-            }
-            let finished = again.map { ($0.outcome == .done || $0.outcome == .notAccepted) && !$0.legacyDisableFailed } ?? false
+            let again = Registration.run(bundleURL: self.target, bundleID: bundleID)
+            let finished = (again.outcome == .done || again.outcome == .notAccepted) && !again.legacyDisableFailed
             self.showTry(note: finished ? nil : Screens.legacyNote)
         }, timedOut: { [weak self] in
             self?.showActivate()

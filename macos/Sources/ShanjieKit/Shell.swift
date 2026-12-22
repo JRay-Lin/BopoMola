@@ -306,27 +306,12 @@ public protocol CandidatePanel: AnyObject {
     var onSelect: ((Int) -> Void)? { get set }
 }
 
-/// The keyboard layout. Since docs/spec/macos-shell.md §7 it is chosen in the input
-/// method's menu and kept in a `LayoutStore` under its raw value; Info.plist has a single input
-/// mode, `<bundle ID>.zhuyin`, which maps to no layout.
-extension InputMode {
-    var layout: UInt32 {
-        switch self {
-        case .standard: 0
-        case .eten: 1
-        case .flypy: 2
-        case .pinyin: 3
-        }
-    }
-}
-
-/// Where the chosen layout is kept (docs/spec/macos-shell.md §7): the raw value of an `InputMode`. The app keeps
-/// it in its own UserDefaults (the Shanjie target); ShanjieKit and the tests only have the
+/// Where the keyboard choices are kept (docs/spec/macos-shell.md §7). The app keeps
+/// them in its own UserDefaults (the Shanjie target); ShanjieKit and the tests only have the
 /// in-memory store, so a test can never write the real preference.
 @MainActor
 public protocol LayoutStore: AnyObject {
-    var layout: String? { get set }
-    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1): `apple`, `mcbopomofo`, or `pinyin` (`PunctLayout`); absent or unknown is `apple`.
+    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1): `apple` or `mcbopomofo` (`PunctLayout`); absent or unknown is `apple`.
     var punctLayout: String? { get set }
     /// Consume Shift+Enter after a commit (§7.1). Absent means off.
     var shiftEnterCommitOnly: Bool? { get set }
@@ -335,11 +320,9 @@ public protocol LayoutStore: AnyObject {
 /// The in-memory LayoutStore.
 @MainActor
 public final class MemoryLayoutStore: LayoutStore {
-    public var layout: String?
     public var punctLayout: String?
     public var shiftEnterCommitOnly: Bool?
-    public init(_ layout: String? = nil, punctLayout: String? = nil) {
-        self.layout = layout
+    public init(punctLayout: String? = nil) {
         self.punctLayout = punctLayout
     }
 }
@@ -494,6 +477,7 @@ public protocol HalfPunctStore: AnyObject {
     var halfPunct: Bool? { get set }
     var halfPunctMask: UInt32? { get set }
     var ctrlPunct: Bool? { get set }
+    var symbolMenu: Bool? { get set }
     var spaceBehavior: String? { get set }
 }
 
@@ -503,11 +487,13 @@ public final class MemoryHalfPunctStore: HalfPunctStore {
     public var halfPunct: Bool?
     public var halfPunctMask: UInt32?
     public var ctrlPunct: Bool?
+    public var symbolMenu: Bool?
     public var spaceBehavior: String?
-    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, spaceBehavior: String? = nil) {
+    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, symbolMenu: Bool? = nil, spaceBehavior: String? = nil) {
         self.halfPunct = halfPunct
         self.halfPunctMask = halfPunctMask
         self.ctrlPunct = ctrlPunct
+        self.symbolMenu = symbolMenu
         self.spaceBehavior = spaceBehavior
     }
 }
@@ -702,7 +688,6 @@ extension PunctLayout {
         switch self {
         case .apple: return 0
         case .mcbopomofo: return 1
-        case .pinyin: return 3
         }
     }
 }
@@ -1103,6 +1088,8 @@ public final class Shell {
     public private(set) var halfPunctOn = false
     /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, default off): sent to every engine `build()` makes and on every change.
     public private(set) var ctrlPunctOn = false
+    /// 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2, default off): sent to every engine `build()` makes and on every change.
+    public private(set) var symbolMenuOn = false
     /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
     public private(set) var spaceBehavior = SpaceBehavior.original
     /// Shift + Enter 只確認組字 (docs/spec/keys-and-composition.md §7.1, default off).
@@ -1112,18 +1099,6 @@ public final class Shell {
     var effectiveHalfPunctMask: UInt32 { halfPunctOn ? halfPunctMask : 0 }
     /// What `setUp` sent to each engine it configured, in order (test hook, like `fuzzySent`).
     private(set) var halfPunctSent: [UInt32] = []
-    private let shuangpinStore: ShuangpinStore
-    /// Where the imported scheme file lives (docs/spec/privacy.md §6.1); `nil` (the tests' default) keeps none, so 自訂 never shows.
-    private let shuangpinFileStore: ShuangpinFileStore?
-    /// docs/spec/macos-shell.md §9.3: the Double Pinyin scheme layout 2 uses (default Microsoft). Falls back to Microsoft, in memory only, when
-    /// the custom file is missing or refused (fail closed).
-    public private(set) var shuangpinScheme = ShuangpinScheme.microsoft
-    /// Whether a custom scheme file is stored and loadable (read from the file, never from the preferences); 自訂 is offered only then.
-    public private(set) var hasCustomShuangpin = false
-    /// The sanitized basename of the imported file while one is stored, re-sanitized on every read; never a path.
-    public var shuangpinCustomName: String? {
-        hasCustomShuangpin ? ShuangpinNameSanitizer.sanitize(shuangpinStore.shuangpinCustomName) : nil
-    }
     /// docs/spec/macos-shell.md §13: the in-memory diagnostic log of the Shift toggle.
     public let diag: DiagLog
     /// docs/spec/macos-shell.md §13.1 (`flags`): the system's running count of `flagsChanged` events in this login session
@@ -1415,13 +1390,13 @@ public final class Shell {
     private let packBuilder: PackBuilder
     /// A build is with the builder (at most one at a time).
     private var buildInFlight = false
-    /// A finished build waiting for the composition to end (docs/spec/macos-shell.md §2.1); a switch or a layout change frees it.
+    /// A finished build waiting for the composition to end (docs/spec/macos-shell.md §2.1); a switch frees it.
     private var ready: PackBuildResult?
     /// Whether a finished build waits for the composition to end (test hook).
     var hasReady: Bool { ready != nil }
-    /// What the current engine was asked for when it was built (the pack mask and the layout), not what it loaded: a pack whose file is missing or broken
-    /// makes the two differ, and the stale check and the decision to build again compare the asked-for values only. `nil` with no engine.
-    private var engineRequested: (mask: UInt32, layout: UInt32)?
+    /// What the current engine was asked for when it was built (the pack mask), not what it loaded: a pack whose file is missing or broken
+    /// makes the two differ, and the stale check and the decision to build again compare the asked-for mask only. `nil` with no engine.
+    private var engineRequested: UInt32?
     /// Whether the current engine has the model, the small model and the colloquial table loaded: only then does a pack switch share them (`shanjie_engine_share`).
     private var engineAllLoaded = false
     /// Test hooks (like `rerankFree`): each engine's free and each shared-parts handle's free, and the core call that builds from the shared parts. Read when a build starts.
@@ -1449,29 +1424,14 @@ public final class Shell {
     /// The settings window's 強度 control (docs/spec/semantic-rerank.md §8.2) is enabled only when the switch is on and can do something, and the loaded
     /// model offers the conservative and the aggressive set (a version 3 file); otherwise it shows greyed with the stored choice.
     var rerankLevelEnabled: Bool { rerankOn && rerankEnabled && rerankLevels & 0b101 == 0b101 }
-    /// The 中英混打（實驗） menu item and settings toggle: available on Standard Zhuyin and Flypy (in Eten and Pinyin
-    /// English mixing does nothing, so the switch is greyed while the checkmark/toggle still shows the stored choice).
-    var englishEnabled: Bool { mode == .standard || mode == .flypy }
-    /// docs/spec/english-mixed.md §17: raw-key display is a Zhuyin shadow feature (standard layout, English mixing on, abbreviation off).
-    var englishRawPreeditEnabled: Bool { mode == .standard && englishOn && !abbreviationOn }
-    /// The four fuzzy sound-pair checkboxes: disabled in Pinyin, which has built-in tolerant fuzzy matching (`effective_fuzzy_for` == 0).
-    var fuzzySoundEnabled: Bool { mode != .pinyin }
-    /// 從游標右側選字 changes Zhuyin composition only (`standard` / `eten`); Flypy and Pinyin keep their own candidate rows,
-    /// so the toggle is greyed there (the value is kept; docs/spec/keys-and-composition.md §6.1).
-    var candidateForwardEnabled: Bool { mode != .flypy && mode != .pinyin }
-    /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): Double Pinyin and Hanyu Pinyin keep Space as their choosing key, so the picker is greyed there (the value is kept).
-    var spaceBehaviorEnabled: Bool { mode != .flypy && mode != .pinyin }
-    /// The adjacent-key checkbox of 模糊輸入: the core's neighbour table is the standard layout's keyboard, so bit 4 does nothing
-    /// in Eten, Flypy, or Pinyin and the checkbox is greyed there (the value is kept; docs/spec/decoder.md §6.1).
-    var fuzzyAdjacentEnabled: Bool { mode == .standard }
-    /// The one-symbol typo checkbox and abbreviation composer only apply to Zhuyin layouts (`standard` / `eten`).
-    var fuzzyOneSymEnabled: Bool { mode != .flypy && mode != .pinyin }
-    var abbreviationEnabled: Bool { mode != .flypy && mode != .pinyin && predictionOn }
-    /// The browser first-syllable passive prediction row hiding only applies to Zhuyin layouts (`standard` / `eten`),
-    /// so in Flypy and Pinyin (always-open candidate bar) the toggle is greyed while keeping its stored value.
-    var browserFirstSyllableEnabled: Bool { mode != .flypy && mode != .pinyin && predictionOn }
-    /// The 重複打同一個位置算英文 choice (Zhuyin-only): enabled in the standard layout while 中英混打 is on.
-    var englishOverwriteEnabled: Bool { mode == .standard && englishOn }
+    /// docs/spec/english-mixed.md §17: raw-key display needs English mixing on and abbreviation off.
+    var englishRawPreeditEnabled: Bool { englishOn && !abbreviationOn }
+    /// The abbreviation composer makes prediction rows: greyed while they are off (the value is kept).
+    var abbreviationEnabled: Bool { predictionOn }
+    /// The browser first-syllable switch hides a prediction row: greyed while they are off (the value is kept).
+    var browserFirstSyllableEnabled: Bool { predictionOn }
+    /// The 重複打同一個位置算英文 choice: enabled while 中英混打 is on.
+    var englishOverwriteEnabled: Bool { englishOn }
     /// The 依按鍵順序判斷英文 choice is greyed on the same condition as the overwrite choice.
     var englishKeyOrderEnabled: Bool { englishOverwriteEnabled }
     /// The 快打時鍵序顛倒不當英文 choice is greyed unless the key-order choice is enabled and on (the setting is kept). Trigger (b) and the tone
@@ -1511,7 +1471,15 @@ public final class Shell {
     private(set) var shownVertical = 0
     /// The `selected` of what the panel shows now (-1: no candidate window and no entered prediction row, also after it hid).
     /// Enter does not wait for a rerank while it is >= 0: the core applies none then (docs/spec/keys-and-composition.md §7.3).
-    private(set) var candidateSelected = -1
+    /// The index of the selected candidate (`-1` when no candidate window or entered prediction row is open).
+    /// Closing an S0 menu while `!composing` also lets a finished background engine build install (`scheduleInstall`).
+    private(set) var candidateSelected = -1 {
+        didSet {
+            if candidateSelected < 0 && oldValue >= 0 && !composing {
+                scheduleInstall()
+            }
+        }
+    }
     private(set) var candidateFirst = 0
     private(set) var candidateColumns = 0
     var verticalOpen: Bool { shownVertical == VerticalLayout.candidates }
@@ -1521,7 +1489,6 @@ public final class Shell {
     let panel: CandidatePanel
     let isSecureInput: () -> Bool
     private(set) var engine: CoreEngine?
-    private(set) var mode: InputMode = .standard
     private(set) var profile: UInt32 = Shell.chat
     /// S4: the learning directory (docs/spec/learning.md §10), `nil` for none (no file is opened or written).
     let learningDirectory: URL?
@@ -1575,9 +1542,8 @@ public final class Shell {
     /// `panel`: the one candidate panel (an NSPanel in the app).
     /// `isSecureInput`: IsSecureEventInputEnabled in the app (Carbon lives in the executable only);
     /// tests pass a fake.
-    /// `layoutStore`: the chosen layout. Required, with no default, so the app cannot silently
-    /// start without its preference (docs/spec/macos-shell.md §7); a missing or unknown value is the standard
-    /// layout.
+    /// `layoutStore`: the keyboard choices. Required, with no default, so the app cannot silently
+    /// start without its preferences (docs/spec/macos-shell.md §7).
     /// `learningDirectory`: where the core keeps learning.tsv (docs/spec/learning.md §10), `Shell.learningURL()`
     /// in the app; tests pass a temporary directory or nil. Required, with no default, so no caller
     /// can reach the real Application Support by omission.
@@ -1621,8 +1587,6 @@ public final class Shell {
     /// `Shell.shipsAbbreviation`, which the tests read.
     /// `halfPunctStore`: the 部分符號使用半形 switch and its 27-bit symbol mask (docs/spec/keys-and-composition.md §8.1). The default (in
     /// memory, off) is for the tests; the app passes its own.
-    /// `shuangpinStore`, `shuangpinFileStore`: the Double Pinyin scheme choice and the imported file (docs/spec/macos-shell.md §9.3). The defaults (in memory,
-    /// no file store) are for the tests; the app passes its UserDefaults-backed store and `DiskShuangpinFileStore(directory: Shell.shuangpinSchemesURL())`.
     /// `predictionAsyncStore`, `predRunner`: the diagnostic preferences of the prediction row's background mode and the timing log, and the runner of its jobs
     /// (docs/spec/macos-shell.md §14). The defaults (in memory with the background mode off, so the synchronous behaviour every other test rig expects; the
     /// app's queue runner) are for the tests; the app passes the `defaults`-backed store (absent means on) and `QueuePredRunner`.
@@ -1654,14 +1618,9 @@ public final class Shell {
                 halfPunctStore: HalfPunctStore = MemoryHalfPunctStore(),
                 predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
                 predRunner: PredRunner = QueuePredRunner(),
-                shuangpinStore: ShuangpinStore = MemoryShuangpinStore(),
-                shuangpinFileStore: ShuangpinFileStore? = nil,
                 simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore(),
                 assetModeStore: AssetModeStore = MemoryAssetModeStore()) {
         self.resources = resources
-        self.shuangpinStore = shuangpinStore
-        self.shuangpinFileStore = shuangpinFileStore
-        shuangpinScheme = shuangpinStore.shuangpinScheme.flatMap(ShuangpinScheme.init(rawValue:)) ?? .microsoft
         self.simplifiedOutputStore = simplifiedOutputStore
         simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
         self.assetModeStore = assetModeStore
@@ -1678,6 +1637,7 @@ public final class Shell {
         self.halfPunctStore = halfPunctStore
         halfPunctOn = halfPunctStore.halfPunct ?? false
         ctrlPunctOn = halfPunctStore.ctrlPunct ?? false
+        symbolMenuOn = halfPunctStore.symbolMenu ?? false
         spaceBehavior = SpaceBehavior(stored: halfPunctStore.spaceBehavior)
         halfPunctMask = (halfPunctStore.halfPunctMask ?? CoreEngine.halfPunctDefaultMask) & CoreEngine.halfPunctAllMask
         self.shiftHint = shiftHint
@@ -1685,8 +1645,7 @@ public final class Shell {
         self.englishNotice = englishNotice
         self.learningDirectory = learningDirectory
         self.dialogs = dialogs
-        // Read once: the converted table never changes while the process runs, and the layout
-        // switch that rebuilds the engine already blocks.
+        // Read once: the converted table never changes while the process runs.
         punctuation = PunctuationTable.load(from: punctuationTable)
         if punctuation == nil {
             Log.shell.notice("punctuation candidates: system table unavailable, using the built-in list")
@@ -1750,27 +1709,9 @@ public final class Shell {
         astroPackOn = astroPackStore.astroPack ?? false
         self.acgmemePackStore = acgmemePackStore
         acgmemePackOn = acgmemePackStore.acgmemePack ?? false
-        // The preference is read before the one engine is built (about 240 MB): building first
-        // and switching after would build twice.
-        mode = layoutStore.layout.flatMap(InputMode.init(rawValue:)) ?? .standard
         build()
         panel.onSelect = { [weak self] i in self?.owner?.candidateSelected(at: i) }
         diag.onClear = { [weak self] in self?.flagsIntervals = [] }
-    }
-
-    /// The current layout (the menu's checkmark).
-    public var layout: InputMode { mode }
-    /// Counts `selectLayout` calls from any path (input menu, settings window): a layout choice still waiting on the settings
-    /// window's throttle is older than any selection made after it was queued.
-    public private(set) var layoutSelections = 0
-
-    /// The menu's choice (docs/spec/macos-shell.md §7): the existing switch (commit, rebuild), then the choice is
-    /// stored.
-    public func selectLayout(_ newMode: InputMode) {
-        layoutSelections &+= 1
-        switchMode(to: newMode)
-        layoutStore.layout = newMode.rawValue
-        changed()
     }
 
     /// Set by the app to show the settings window; the menu's 善解設定… calls it.
@@ -1855,6 +1796,15 @@ public final class Shell {
 
     func applyCtrlPunct(_ on: Bool) {
         if let o = owner { o.applyCtrlPunct(on) } else { dropOnFailure(setCtrlPunct(on)) }
+    }
+
+    func applySymbolMenu(_ on: Bool) {
+        if let o = owner {
+            o.applySymbolMenu(on)
+        } else {
+            dropOnFailure(setSymbolMenu(on))
+            if !on { hideCandidates() }
+        }
     }
 
     func applySpaceBehavior(_ b: SpaceBehavior) {
@@ -2165,6 +2115,15 @@ public final class Shell {
         return engine?.setCtrlPunct(on)
     }
 
+    /// The settings window's 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2): stored and sent to the engine;
+    /// turning it off while a symbol menu window is open closes the window in the returned snapshot.
+    func setSymbolMenu(_ on: Bool) -> CoreResult? {
+        symbolMenuOn = on
+        halfPunctStore.symbolMenu = on
+        defer { changed() }
+        return engine?.setSymbolMenu(on)
+    }
+
     /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): stored, and sent to the engine, whose next Space reads it.
     /// Nothing shown changes, so the snapshot is not applied.
     func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult? {
@@ -2259,7 +2218,7 @@ public final class Shell {
     func waitForRerank(session: Session) {
         func mine(_ s: Session?, _ e: CoreEngine?) -> Bool { s === session && e != nil && e === engine }
         func relevant() -> Bool {
-            rerankOn && composing && ((mode == .flypy || mode == .pinyin) ? (candidateSelected == 0 && candidateFirst == 0 && candidateColumns == 0) : candidateSelected < 0)
+            rerankOn && composing && candidateSelected < 0
                 && (rerankRunning.map { mine($0.session, $0.engine) } ?? false || rerankPending.map { mine($0.session, $0.engine) } ?? false)
         }
 #if SHANJIE_TIMING
@@ -2481,9 +2440,9 @@ public final class Shell {
     }
 
     /// Whether the core's ASCII state is available, so that it keeps a composition through a switch to English (its `ascii_on()`): the
-    /// standard layout with the abbreviation composer off, or Flypy (`mode == .flypy`), whatever the English mixing switch says. Without it a switch to English first sends the
+    /// abbreviation composer is off, whatever the English mixing switch says. Without it a switch to English first sends the
     /// composition (docs/spec/keys-and-composition.md §9.2).
-    var asciiOn: Bool { (mode == .standard && !abbreviationOn) || mode == .flypy }
+    var asciiOn: Bool { !abbreviationOn }
 
     /// The settings window's 單按 Shift 切換中英: stored; off clears every app's state and the core's (docs/spec/keys-and-composition.md §9.1). The snapshot is shown by the owner.
     func applyShiftToggle(_ on: Bool) {
@@ -2508,31 +2467,15 @@ public final class Shell {
         changed()
     }
 
-    /// Creates the engine for the current mode on this thread, from the files, then loads the LM and the current profile (docs/spec/macos-shell.md §2.1: the first build and a layout change
-    /// stay synchronous, as the old engine would read the keys in the old layout). A failure leaves an engine without the LM (still usable) or no engine (every key passes).
+    /// Creates the first engine on this thread, from the files, then loads the LM and the current profile (docs/spec/macos-shell.md §2.1: the first build
+    /// stays synchronous). A failure leaves an engine without the LM (still usable) or no engine (every key passes).
     private func build() {
-        discardReady()  // a finished build waiting for the composition to end is for the old layout
-        engine = nil  // free the old engine first: the layout's build is the only one running
-        rerankAvailable = false
-        rerankLevels = 0
-#if SHANJIE_TIMING
-        if let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 4) }
-#endif
-        rerankPending = nil  // the old engine's; one still running is not applied (its engine is gone)
-        dropPredJobs()
-        predictionModelOn = false
-        loadedPackMask = 0
-        engineRequested = nil
-        engineAllLoaded = false
         // docs/spec/c-abi.md §5.6: the engine takes the process-wide mode when it is created.
         _ = shanjie_set_asset_mode(assetModeCode)
         let result = PackBuild.run(makePlan(shared: nil))
         engineBuilds += result.attempts
         packBuildShared.append(false)
         Shell.log(result.notes)
-        // docs/spec/macos-shell.md §9.3: whether 自訂 is offered comes from the file. Read on this synchronous path (start, layout change) only,
-        // and only for layout 2; with the custom scheme chosen, `setUp` reads it anyway.
-        if mode == .flypy, shuangpinScheme != .custom { hasCustomShuangpin = shuangpinFileStore?.load() != nil }
         guard let e = CoreEngine.adopt(result.takeEngine()) else { return }
         setUp(e, result)
     }
@@ -2540,7 +2483,7 @@ public final class Shell {
     private func makePlan(shared: SharedParts?) -> PackBuildPlan {
         let counter = engineCounter, free = engineFree
         return PackBuildPlan(
-            dataDir: resources.path, packsDir: resources.appendingPathComponent("packs").path, layout: mode.layout, mask: packMask,
+            dataDir: resources.path, packsDir: resources.appendingPathComponent("packs").path, mask: packMask,
             packs: Shell.packTable.map { ($0.bit, $0.file) },
             modelPath: resources.appendingPathComponent("bigram.sjlm").path, tinyPath: resources.appendingPathComponent(Shell.tinyLMFile).path,
             colloquialPath: resources.appendingPathComponent(Shell.colloquialFile).path,
@@ -2565,7 +2508,7 @@ public final class Shell {
         loadedPackMask = result.loadedMask
         rerankAvailable = result.tinyLoaded
         engineAllLoaded = result.allLoaded
-        engineRequested = (result.requestedMask, result.layout)
+        engineRequested = result.requestedMask
         if case .failed(let c) = e.setDemote(demoteOn) {
             Log.shell.error("shanjie_engine_set_demote failed, code \(c)")
         }
@@ -2594,11 +2537,11 @@ public final class Shell {
         }
         predLog.configure(enabled: predictionAsyncStore.predictionTimingLog == true, file: predictionAsyncStore.predictionTimingLogFile)
         predLog.mode(!predictionOn ? "off" : predictionAsyncOn ? "background" : "sync")
-        // A rebuilt engine (layout, word pack) starts with the core's default, so this is sent every time (docs/spec/prediction.md §6).
+        // A rebuilt engine (word pack) starts with the core's default, so this is sent every time (docs/spec/prediction.md §6).
         if case .failed(let c) = e.setAbbreviation(abbreviationOn) {
             Log.shell.error("shanjie_engine_set_abbreviation failed, code \(c)")
         }
-        // And the English mixing switch, every time: a rebuilt engine (layout, word pack) starts with the core's default, off.
+        // And the English mixing switch, every time: a rebuilt engine (word pack) starts with the core's default, off.
         if case .failed(let c) = e.setEnglish(englishOn) {
             Log.shell.error("shanjie_engine_set_english failed, code \(c)")
         }
@@ -2654,6 +2597,10 @@ public final class Shell {
         if case .failed(let c) = e.setCtrlPunct(ctrlPunctOn) {
             Log.shell.error("shanjie_engine_set_ctrl_punct failed, code \(c)")
         }
+        // And the two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2), every time: off by default on macOS.
+        if case .failed(let c) = e.setSymbolMenu(symbolMenuOn) {
+            Log.shell.error("shanjie_engine_set_symbol_menu failed, code \(c)")
+        }
         // And the Space preference (§4.1.4), every time: the core's default is the rules as they are.
         if case .failed(let c) = e.setSpaceBehavior(spaceBehavior) {
             Log.shell.error("shanjie_engine_set_space_behavior failed, code \(c)")
@@ -2685,9 +2632,6 @@ public final class Shell {
             learningOpenFailed = code != 0
             if code != 0 { Log.shell.error("shanjie_engine_learning_open failed, code \(code)") }
         }
-        // The Double Pinyin scheme (docs/spec/keys-and-composition.md §2.3): only a layout 2 engine gets it, and only the custom scheme reads the
-        // disk, so a pack swap of a built-in scheme or of another layout does no file I/O here.
-        if mode == .flypy { applyStoredShuangpin(to: e) }
         // MEM-MODE-SWITCH-1: the ASSET-MODE line, as on Windows and Linux, so a measurement can check the mode the engine was built
         // with. R2 (§6) allows static strings only, so each of the eight lines is its own literal; the engine's mode is read here, on the
         // main thread that owns it now.
@@ -2703,132 +2647,6 @@ public final class Shell {
         }
         assetModeReported = true
         engine = e
-    }
-
-    /// A new layout 2 engine starts with Microsoft; GB is sent, the custom file is loaded and sent. A custom file that is missing or refused
-    /// falls back to Microsoft, sent explicitly, in memory only (the caller posts the change: `installIfReady`, `selectLayout`; nothing in `init`).
-    private func applyStoredShuangpin(to e: CoreEngine) {
-        switch shuangpinScheme {
-        case .microsoft:
-            return
-        case .gb:
-            if case .failed(let c) = e.setShuangpinScheme(CoreEngine.shuangpinGB) {
-                Log.shell.error("shanjie_engine_set_shuangpin_scheme failed, code \(c)")
-            }
-        case .custom:
-            if let data = shuangpinFileStore?.load() {
-                switch e.setShuangpinCustom(data) {
-                case .ok:
-                    hasCustomShuangpin = true
-                    return
-                case .failed(let c):
-                    Log.shell.error("shanjie_engine_set_shuangpin_custom failed, code \(c)")
-                }
-            } else {
-                Log.shell.error("custom Double Pinyin scheme unavailable, using the default")
-            }
-            shuangpinScheme = .microsoft
-            hasCustomShuangpin = false
-            if case .failed(let c) = e.setShuangpinScheme(CoreEngine.shuangpinMicrosoft) {
-                Log.shell.error("shanjie_engine_set_shuangpin_scheme failed, code \(c)")
-            }
-        }
-    }
-
-    // MARK: the Double Pinyin scheme (docs/spec/macos-shell.md §9.3)
-
-    /// The settings window's 雙拼方案: stored, and sent to the current engine when it is layout 2 (other layouts get it when layout 2 is built).
-    /// 自訂 loads the stored file; a missing or refused one falls back to Microsoft (in memory, explicitly sent) and the choice is not stored.
-    func applyShuangpinScheme(_ s: ShuangpinScheme) {
-        defer { changed() }
-        let live = mode == .flypy ? engine : nil
-        switch s {
-        case .microsoft, .gb:
-            shuangpinScheme = s
-            shuangpinStore.shuangpinScheme = s.rawValue
-            if let live { finishShuangpinSwitch(live.setShuangpinScheme(s == .gb ? CoreEngine.shuangpinGB : CoreEngine.shuangpinMicrosoft)) }
-        case .custom:
-            var took = false
-            if let data = shuangpinFileStore?.load() {
-                took = live.map { finishShuangpinSwitch($0.setShuangpinCustom(data)) } ?? (CoreEngine.validateShuangpin(data) == 0)
-            }
-            if took {
-                shuangpinScheme = .custom
-                hasCustomShuangpin = true
-                shuangpinStore.shuangpinScheme = s.rawValue
-            } else {
-                Log.shell.error("custom Double Pinyin scheme unavailable, using the default")
-                shuangpinFallback()
-            }
-        }
-    }
-
-    /// An imported scheme, read and validated off the main thread (`ShuangpinImporter`): saved atomically first, then sent to the live layout 2
-    /// engine, then the choice and the sanitized name are stored. `nil` on success.
-    func importShuangpinCustom(_ data: ShuangpinSchemeData, name: String) -> ShuangpinImportFailure? {
-        defer { changed() }
-        guard let fileStore = shuangpinFileStore, fileStore.save(data) else {
-            Log.shell.error("custom Double Pinyin scheme: saving failed")
-            return .save
-        }
-        if mode == .flypy, let engine, !finishShuangpinSwitch(engine.setShuangpinCustom(data)) {
-            _ = fileStore.delete()
-            shuangpinStore.shuangpinCustomName = nil
-            shuangpinStore.shuangpinScheme = nil
-            shuangpinFallback()
-            return .invalid
-        }
-        shuangpinStore.shuangpinCustomName = ShuangpinNameSanitizer.sanitize(name)
-        shuangpinStore.shuangpinScheme = ShuangpinScheme.custom.rawValue
-        shuangpinScheme = .custom
-        hasCustomShuangpin = true
-        return nil
-    }
-
-    /// 恢復預設: the file (and a stale temporary file) deleted, the name and the choice cleared, Microsoft sent. False when the delete failed.
-    func resetShuangpinScheme() -> Bool {
-        defer { changed() }
-        let deleted = shuangpinFileStore?.delete() ?? true
-        if !deleted { Log.shell.error("custom Double Pinyin scheme: deleting failed") }
-        shuangpinStore.shuangpinCustomName = nil
-        shuangpinStore.shuangpinScheme = nil
-        shuangpinFallback()
-        hasCustomShuangpin = !deleted && shuangpinFileStore?.load() != nil
-        return deleted
-    }
-
-    /// Microsoft, in memory, sent to a live layout 2 engine.
-    private func shuangpinFallback() {
-        shuangpinScheme = .microsoft
-        hasCustomShuangpin = false
-        if mode == .flypy, let engine { finishShuangpinSwitch(engine.setShuangpinScheme(CoreEngine.shuangpinMicrosoft)) }
-    }
-
-    /// A live switch's result. 0: the core cleared the composition and made its jobs stale, so the waiting rerank and prediction jobs go (one running
-    /// gets 5 from the core) and the cleared snapshot is shown by the owner (or the panel hidden). 2: refused, state unchanged, nothing reset.
-    /// Anything else (4: the engine reset itself): handled like a failed key. Returns whether the switch took.
-    @discardableResult
-    private func finishShuangpinSwitch(_ r: CoreResult) -> Bool {
-        if case .failed(let c) = r, c == 2 {
-            Log.shell.error("Double Pinyin scheme refused, code \(c)")
-            return false
-        }
-#if SHANJIE_TIMING
-        if let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 4) }
-#endif
-        rerankPending = nil
-        dropPredJobs()
-        switch r {
-        case .ok(let o):
-            if let o2 = owner { o2.applyShuangpinOutput(o) } else {
-                hideCandidates()
-                composing = false
-            }
-            return true
-        case .failed(let c):
-            if let o2 = owner { o2.failShuangpin(c) } else { dropOnFailure(r) }
-            return false
-        }
     }
 
     /// Test hooks: whether a rerank job waits for the runner, and whether a prediction job is queued behind the running one.
@@ -2852,13 +2670,13 @@ public final class Shell {
         if let e = r.takeEngine() { packBuilder.dispose(consume e) }
     }
 
-    /// Builds the engine for what is wanted now (mask and layout) when the current one was asked for something else and no build is running.
+    /// Builds the engine for the pack mask wanted now when the current one was asked for something else and no build is running.
     private func reconcile() {
         guard !buildInFlight else { return }
         // docs/spec/c-abi.md §5.6, the shell rule: the engine's own load mode is compared with the setting, here and wherever the shell
         // chooses between a rebuild and new_shared; a different mode is a full rebuild (new_shared would keep the old engine's mode).
         let sameMode = engine?.assetMode == assetModeCode
-        if let r = engineRequested, r.mask == packMask, r.layout == mode.layout, sameMode { return }
+        if engineRequested == packMask, sameMode { return }
         // The shared parts are taken here, on the engine's own thread (a few reference copies); the build owns them from now on.
         var shared: SharedParts?
         if let engine, engineAllLoaded, sameMode {
@@ -2878,7 +2696,7 @@ public final class Shell {
         engineBuilds += result.attempts
         packBuildShared.append(result.usedShared)
         Shell.log(result.notes)
-        guard result.requestedMask == packMask, result.layout == mode.layout, !result.hasEngine || result.assetMode == assetModeCode else {
+        guard result.requestedMask == packMask, !result.hasEngine || result.assetMode == assetModeCode else {
             if let e = result.takeEngine() { packBuilder.dispose(consume e) }
             return reconcile()
         }
@@ -2913,24 +2731,6 @@ public final class Shell {
         setUp(e, result)
         installNanos.append(DispatchTime.now().uptimeNanoseconds - start)
         changed()
-    }
-
-    /// docs/spec/macos-shell.md §2.2: commit the composition to its owner, free the engine, rebuild with the new
-    /// layout, reload the LM and the current profile.
-    func switchMode(to newMode: InputMode) {
-        guard newMode != mode else { return }
-        commitThenRebuild { mode = newMode }
-        Log.shell.debug("input mode switched")
-    }
-
-    /// What a setting that lives in the engine's construction and needs the old engine gone first (the layout) does: commit the
-    /// composition to its owner (or drop an orphan), apply the change, build a new engine here and now. A word pack switch does not come through here (`packsChanged`).
-    private func commitThenRebuild(_ apply: () -> Void) {
-        if composing {
-            if let o = owner { o.finish(mode: 0) } else { discardOrphan() }
-        }
-        apply()
-        build()
     }
 
     func setProfile(_ p: UInt32) -> CoreResult? {
@@ -3026,7 +2826,7 @@ public final class Session {
     /// docs/spec/macos-shell.md §2.2: weak references already read nil here, so an owner that reads nil while the
     /// composition is non-empty means this session (or an earlier owner) is gone: discard.
     isolated deinit {
-        if shell.owner == nil && shell.composing { shell.discardOrphan() }
+        if shell.owner == nil && (shell.composing || shell.candidateSelected >= 0) { shell.discardOrphan() }
     }
 
     // MARK: IMK callbacks
@@ -3076,9 +2876,9 @@ public final class Session {
             let now = shell.idleClock()
             let due = shell.lastTypingAt.map { now - $0 >= Shell.modeHintIdleSeconds } ?? true
             shell.lastTypingAt = now
-            showModeHint = due && !shell.composing && shell.shiftToggleOn
+            showModeHint = due && !shell.composing && shell.candidateSelected < 0 && shell.shiftToggleOn
         }
-        defer { if showModeHint { showCaretHint(shell.engineAscii ? "英" : "中") } }
+        defer { if showModeHint && (shell.composing || shell.candidateSelected < 0) { showCaretHint(shell.engineAscii ? "英" : "中") } }
         // docs/spec/keys-and-composition.md §9.2: English state with nothing composed: keys go to the app, not through the core, except the first letter
         // or digit after a Han character when cjk-spacing is on (`asciiSpacing`, docs/spec/english-mixed.md §9).
         // Rule 1o there (docs/spec/keys-and-composition.md §9.2): Option with a key of the main block types the character the key gives without Option, as Apple
@@ -3108,13 +2908,17 @@ public final class Session {
                   : (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
         else {
             // nil, or a key outside the tables: never sent to the core.
-            if shell.composing { finish(mode: 0) }
+            if shell.composing {
+                finish(mode: 0)
+            } else if shell.candidateSelected >= 0 {
+                finish(mode: 1)
+            }
             return false
         }
         // docs/spec/keys-and-composition.md §7.3: after claim/applyProfile/syncAscii (a profile change would stale the job), right before
-        // the commit key (unmodified Space in Flypy/Pinyin, Enter otherwise, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.4)
+        // the commit key (Enter, and the unmodified Space that commits under 空白鍵's commit mode, §4.1.4)
         // reaches the core, the shown composition catches up with the rerank that is running for it, within the limit.
-        if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter || spaceCommits(key)) {
+        if key.kind == KeyMap.enter || spaceCommits(key) {
             shell.waitForRerank(session: self)
         }
         if ghostMode != 0, shell.composing, let handled = modelKey(key) { return handled }
@@ -3188,7 +2992,7 @@ public final class Session {
         return false
     }
 
-    /// docs/spec/keys-and-composition.md §9.2: this app goes to English or back to Chinese. Where the core's ASCII state is not available (`asciiOn` false: Eten,
+    /// docs/spec/keys-and-composition.md §9.2: this app goes to English or back to Chinese. Where the core's ASCII state is not available (`asciiOn` false:
     /// the abbreviation composer) the composition is sent first, without its unfinished syllable (reset mode 2). The hint shows which one
     /// (docs/spec/keys-and-composition.md §9.4).
     private func toggleAscii() {
@@ -3199,7 +3003,11 @@ public final class Session {
         }
         let app = asciiApp(bundle)
         let on = !shell.asciiApps.contains(app)
-        if on && shell.composing && !shell.asciiOn { finish(mode: 2) }
+        if on && shell.composing && !shell.asciiOn {
+            finish(mode: 2)
+        } else if on && !shell.composing && shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         if on { shell.asciiApps.insert(app) } else { shell.asciiApps.remove(app) }
         pushAscii(on)
         shell.lastTypingAt = shell.idleClock()  // docs/spec/english-mixed.md §11: this hint already shows the mode
@@ -3295,14 +3103,22 @@ public final class Session {
         }
         guard shell.owner === self else { return }
         // Never send the composition into a field that has just turned secure.
-        if shell.composing { finish(mode: shell.isSecureInput() ? 1 : 0) }
+        if shell.composing {
+            finish(mode: shell.isSecureInput() ? 1 : 0)
+        } else if shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         shell.hideCandidates()
         if !shell.composing { shell.ensureIdleTrimArmed() }
     }
 
     public func commitComposition() {
         guard shell.owner === self else { return }
-        if shell.composing { finish(mode: 0) }
+        if shell.composing {
+            finish(mode: 0)
+        } else if shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         shell.hideCandidates()
     }
 
@@ -3397,11 +3213,16 @@ public final class Session {
     /// A mouse click on a candidate (docs/spec/macos-shell.md §8.1): `i` is its position in the output the panel
     /// shows. The core picks it through the same path as Enter and checks the range (code 2 leaves
     /// everything as it was); the learning gate is sampled first, as for a key.
-    /// Returns whether a pick was sent to the core (false: not the owner, or the hint is what the panel shows).
+    /// Returns whether a pick was sent to the core (false: not the owner, the hint is what the panel shows, or S0 turned secure).
     @discardableResult
     public func candidateSelected(at i: Int) -> Bool {
         // The hint is on the panel, not a list: a click on it picks nothing and never reaches the core.
         guard shell.owner === self, let engine = shell.engine, !shell.hintShown else { return false }
+        // SEC-SM-05: if an S0 symbol menu click arrives after the field turned secure, discard and close without picking.
+        if !shell.composing && shell.isSecureInput() {
+            finish(mode: 1)
+            return false
+        }
         // docs/spec/macos-shell.md §14.3: while the row on screen is the previous one, waiting for its job, a click on it picks nothing (the row it shows is not the engine's).
         if shell.predWaiting && shell.rowShown { return true }
         applyLearningGate(engine)
@@ -3413,10 +3234,6 @@ public final class Session {
         return true
     }
 
-    /// The input method menu (docs/spec/macos-shell.md §7).
-    public var layout: InputMode { shell.layout }
-    public func selectLayout(_ m: InputMode) { shell.selectLayout(m) }
-
     // MARK: internals
 
     /// docs/spec/macos-shell.md §2.2: a composition owned by another session goes back to that session's client if it
@@ -3425,8 +3242,12 @@ public final class Session {
     @discardableResult
     func claim() -> Bool {
         guard shell.owner !== self else { return false }
-        if shell.composing {
-            if let previous = shell.owner { previous.finish(mode: 0) } else { shell.discardOrphan() }
+        if shell.composing || shell.candidateSelected >= 0 {
+            if let previous = shell.owner {
+                previous.finish(mode: shell.composing ? 0 : 1)
+            } else {
+                shell.discardOrphan()
+            }
         }
         shell.owner?.spacingPrev = nil
         spacingPrev = nil
@@ -3558,6 +3379,15 @@ public final class Session {
     /// 用 Ctrl 打全形標點: nothing shown changes, so only a failure is handled.
     func applyCtrlPunct(_ on: Bool) {
         if case .failed(let c)? = shell.setCtrlPunct(on) { _ = fail(c) }
+    }
+
+    /// 按 `` ` `` 開啟特殊符號表: turning it off while the symbol menu is open closes the window at once.
+    func applySymbolMenu(_ on: Bool) {
+        switch shell.setSymbolMenu(on) {
+        case .ok(let o)? where shell.owner === self: apply(o)
+        case .failed(let c)?: _ = fail(c)
+        default: break
+        }
     }
 
     /// 空白鍵: nothing shown changes, so only a failure is handled.
@@ -3704,13 +3534,18 @@ public final class Session {
         // 1o's Option keys and, with set_ctrl_punct, rule 1m's Control keys) start it without a left context.
         // docs/spec/english-mixed.md §9: p starts as unknown for every key that may start a composition, modifiers or not, and is
         // taken from the same read.
-        if !shell.composing {
+        let opensSymbolMenu = shell.symbolMenuOn
+            && !shell.engineAscii
+            && key.kind == KeyMap.char
+            && key.modifiers == 0
+            && key.ch == 0x60
+        if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
             shell.ghostLeft = nil
             shell.ghostSeenAsked = false
             if paused || shell.ghostSeen?.app != bundle || shell.ghostSeen.map({ ContinuousClock.now - $0.at > .seconds(3) }) == true { shell.forgetScreen() }
             shell.ghostOff = GhostSpike.mode != 0 && bundle?.hasPrefix("com.apple.Safari") == true && client.isNativeField
-            if key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
+            if !opensSymbolMenu && key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 shell.ghostLeft = read.map { $0.text ?? "" }
                 spacingPrev = read?.last
@@ -3720,10 +3555,7 @@ public final class Session {
         }
         let commitOnly = key.kind == KeyMap.enter && key.modifiers == KeyMap.modifiers(.shift)
             && shell.composing && shell.shiftEnterCommitOnly
-        // Hanyu Pinyin eats Shift+Enter without committing. Plain Enter commits its picked text and raw letters.
-        var coreKey = key
-        if commitOnly && shell.mode == .pinyin { coreKey.modifiers = 0 }
-        switch engine.key(coreKey) {
+        switch engine.key(key) {
         case .ok(let o):
             // handled 0 with nothing to commit is a pure pass-through (docs/spec/keys-and-composition.md §4.1 rules 1 and 22): the
             // core's state is unchanged, so the client is not touched either. The app inserts or moves
@@ -3848,7 +3680,12 @@ public final class Session {
             } else {
                 shell.hintAnchor = nil
                 let rect: NSRect?
-                if let c = shell.lineCache, c.preedit == o.preedit, c.cursor == cursor {
+                if o.preedit.isEmpty {
+                    // S0 candidate popup (two-level symbol menu with empty marked text): lineRect(cursor:) returns nil
+                    // when markedRange().length == 0, so query caretRect() and never reuse a stale preedit lineCache.
+                    shell.lineCache = nil
+                    rect = client.caretRect()
+                } else if let c = shell.lineCache, c.preedit == o.preedit, c.cursor == cursor {
                     rect = c.rect
                 } else {
                     rect = client.lineRect(cursor: cursor)
@@ -3870,7 +3707,7 @@ public final class Session {
 
     /// docs/spec/prediction.md §9.2, §9.4: a passive prediction row for the first syllable, in a browser, is not shown.
     func hidesFirstSyllableRow(_ o: CoreOutput) -> Bool {
-        guard shell.mode != .flypy && shell.mode != .pinyin && o.selected == -1 && !o.candidates.isEmpty && shell.browserFirstSyllableOn && !shell.abbreviationOn
+        guard o.selected == -1 && !o.candidates.isEmpty && shell.browserFirstSyllableOn && !shell.abbreviationOn
             && bundle.map(Shell.browserApps.contains) == true else { return false }
         let unfinished = shell.engine?.unfinishedSpan().map { NSRange(location: $0.start, length: $0.length) }
         return Shell.singleSyllable(o.preedit, unfinished: unfinished)
@@ -3938,11 +3775,4 @@ public final class Session {
     /// docs/spec/macos-shell.md §4: the marked text this session last sent to its client (nil after clearing it).
     private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int; let ghost: String; let tail: String }
     private var sentMarked: Marked?
-}
-
-extension Session {
-    /// The cleared snapshot of a Double Pinyin scheme switch (docs/spec/macos-shell.md §9.3): shown like any output, so the marked text goes.
-    func applyShuangpinOutput(_ o: CoreOutput) { apply(o) }
-    /// A failed scheme switch (4: the engine has reset itself): handled like a failed key.
-    func failShuangpin(_ code: Int32) { _ = fail(code) }
 }
