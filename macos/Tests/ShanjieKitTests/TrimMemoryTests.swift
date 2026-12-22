@@ -428,4 +428,96 @@ final class TrimMemoryTests: XCTestCase {
         XCTAssertEqual(brokenShell.convertCommit("這個"), "這個")
         XCTAssertEqual(brokenShell.simplifiedLoadAttempts, 1)
     }
+
+    func testBorderlessPanelTrimGuard() {
+        // Never-shown `defer: true` window (0×0) must not be inflated to 1×1.
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 0, height: 0, isVisible: false, animating: false))
+        // Already-collapsed window (1×1 or smaller) is a no-op.
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 1, height: 1, isVisible: false, animating: false))
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 0.5, height: 1, isVisible: false, animating: false))
+        // Visible or animating windows must never be collapsed.
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 320, height: 44, isVisible: true, animating: false))
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 320, height: 44, isVisible: false, animating: true))
+        XCTAssertFalse(BorderlessPanelTrimGuard.shouldCollapse(width: 320, height: 44, isVisible: true, animating: true))
+        // Hidden, non-animating panel larger than 1×1 collapses (including single-dimension overflow).
+        XCTAssertTrue(BorderlessPanelTrimGuard.shouldCollapse(width: 320, height: 44, isVisible: false, animating: false))
+        XCTAssertTrue(BorderlessPanelTrimGuard.shouldCollapse(width: 2, height: 1, isVisible: false, animating: false))
+        XCTAssertTrue(BorderlessPanelTrimGuard.shouldCollapse(width: 1, height: 2, isVisible: false, animating: false))
+    }
+
+    func testTitledNoticeTrimStateLazyIdempotentAndNonReentrant() {
+        var state = TitledNoticeTrimState()
+        var visibleCalls = 0
+        func probeVisible(_ value: Bool) -> () -> Bool {
+            {
+                visibleCalls += 1
+                return value
+            }
+        }
+
+        // Before first show: windowVisible closure is never invoked (lazy window stays uninstantiated).
+        XCTAssertFalse(state.windowLoaded)
+        XCTAssertFalse(state.hasNoticeContent)
+        XCTAssertFalse(state.closing)
+        XCTAssertFalse(state.isShown(windowVisible: probeVisible(true)))
+        let initialHide = state.beginHide(windowVisible: probeVisible(true))
+        XCTAssertFalse(initialHide.shouldOrderOut)
+        XCTAssertFalse(initialHide.shouldCollapse)
+        XCTAssertFalse(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+        XCTAssertEqual(visibleCalls, 0)
+
+        // Show once, then hide: orders out and collapses once.
+        state.markShown()
+        XCTAssertTrue(state.windowLoaded)
+        XCTAssertTrue(state.hasNoticeContent)
+        XCTAssertTrue(state.isShown(windowVisible: probeVisible(true)))
+        XCTAssertEqual(visibleCalls, 1)
+
+        let firstHide = state.beginHide(windowVisible: probeVisible(true))
+        XCTAssertTrue(firstHide.shouldOrderOut)
+        XCTAssertTrue(firstHide.shouldCollapse)
+        XCTAssertFalse(state.hasNoticeContent)
+
+        // Repeated hide() and trimIfHidden() after collapse are true no-ops.
+        let secondHide = state.beginHide(windowVisible: probeVisible(false))
+        XCTAssertFalse(secondHide.shouldOrderOut)
+        XCTAssertFalse(secondHide.shouldCollapse)
+        let checksBeforeTrim = visibleCalls
+        XCTAssertFalse(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+        XCTAssertEqual(visibleCalls, checksBeforeTrim, "already-collapsed notice must not probe window visibility")
+
+        // Close button path: re-entrant hide() inside windowWillClose is ignored; deferred collapse runs once if still hidden.
+        state.markShown()
+        state.beginWillClose()
+        XCTAssertTrue(state.closing)
+        let checksDuringClose = visibleCalls
+        let reentrantHide = state.beginHide(windowVisible: probeVisible(true))
+        XCTAssertFalse(reentrantHide.shouldOrderOut)
+        XCTAssertFalse(reentrantHide.shouldCollapse)
+        XCTAssertFalse(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+        XCTAssertEqual(visibleCalls, checksDuringClose)
+        state.endWillClose()
+        XCTAssertFalse(state.closing)
+
+        XCTAssertTrue(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+        XCTAssertFalse(state.hasNoticeContent)
+        XCTAssertFalse(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+
+        // Re-show before deferred async turn: takeDeferredCollapse leaves the visible window untouched.
+        state.markShown()
+        state.beginWillClose()
+        state.endWillClose()
+        XCTAssertFalse(state.takeDeferredCollapse(windowVisible: probeVisible(true)))
+        XCTAssertTrue(state.hasNoticeContent)
+        // Once hidden later, deferred collapse runs once.
+        XCTAssertTrue(state.takeDeferredCollapse(windowVisible: probeVisible(false)))
+        XCTAssertFalse(state.hasNoticeContent)
+
+        // No-screen show (content loaded, never ordered front): hide skips orderOut but still collapses content once.
+        state.markShown()
+        let noScreenHide = state.beginHide(windowVisible: probeVisible(false))
+        XCTAssertFalse(noScreenHide.shouldOrderOut)
+        XCTAssertTrue(noScreenHide.shouldCollapse)
+        XCTAssertFalse(state.hasNoticeContent)
+    }
 }

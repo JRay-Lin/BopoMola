@@ -444,10 +444,18 @@ impl Ents {
     pub(crate) fn view(&self) -> EntsView<'_> {
         match self {
             Ents::Built(v) => EntsView::Native(v),
-            Ents::Mapped { image, off, n } => match &**image {
-                Image::Owned(b) => EntsView::Le(b[*off..off + n * ENT_BYTES].as_chunks::<ENT_BYTES>().0),
-                Image::Cached { file, .. } => EntsView::Cached { file, off: *off, n: *n },
-            },
+            Ents::Mapped { image, off, n } => {
+                if let Some(b) = image.mapped_bytes() {
+                    let byte_end = n.checked_mul(ENT_BYTES).and_then(|d| off.checked_add(d)).expect("entry range overflow");
+                    assert!(byte_end <= b.len(), "entry range out of bounds");
+                    EntsView::Le(b[*off..byte_end].as_chunks::<ENT_BYTES>().0)
+                } else {
+                    match &**image {
+                        Image::Cached { file, .. } => EntsView::Cached { file, off: *off, n: *n },
+                        Image::Owned(_) => unreachable!("Image::Owned always returns Some from mapped_bytes"),
+                    }
+                }
+            }
         }
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = Ent> + '_ {
@@ -524,12 +532,15 @@ impl U32s {
             U32s::Mapped { image, off, n } => {
                 assert!(at.checked_add(len).is_some_and(|e| e <= *n), "a range past the end");
                 let byte_off = at.checked_mul(4).and_then(|d| off.checked_add(d)).expect("u32 offset overflow");
-                match &**image {
-                    Image::Owned(b) => {
-                        let byte_end = len.checked_mul(4).and_then(|d| byte_off.checked_add(d)).expect("u32 end overflow");
-                        U32View::Le(b[byte_off..byte_end].as_chunks::<4>().0)
+                if let Some(b) = image.mapped_bytes() {
+                    let byte_end = len.checked_mul(4).and_then(|d| byte_off.checked_add(d)).expect("u32 end overflow");
+                    assert!(byte_end <= b.len(), "u32 range out of bounds");
+                    U32View::Le(b[byte_off..byte_end].as_chunks::<4>().0)
+                } else {
+                    match &**image {
+                        Image::Cached { file, .. } => U32View::Cached { file, off: byte_off, n: len },
+                        Image::Owned(_) => unreachable!("Image::Owned always returns Some from mapped_bytes"),
                     }
-                    Image::Cached { file, .. } => U32View::Cached { file, off: byte_off, n: len },
                 }
             }
         }
@@ -1171,27 +1182,45 @@ impl Positions<'_> {
 }
 
 /// Streaming direct-read sliding window over `EntsView::Cached` for monotonically ascending
-/// bucket scans (`Merge`), stack-allocated (zero heap churn per query) and density-adaptive
-/// (32 KiB for dense buckets, 4 KiB for sparse buckets) so sequential scans avoid per-entry
-/// `BlockCache` locks and never evict hot model blocks.
+/// bucket scans (`Merge`), lazily allocated inside `ScanScratch` and density-adaptive
+/// (32 KiB for dense buckets, 4 KiB for sparse buckets) so `SpeedFirst` and short `MemoryFirst`
+/// buckets allocate 0 B while long sequential scans avoid per-entry `BlockCache` locks and never
+/// evict hot model blocks.
 struct EntWindow {
     start_idx: usize,
     count: usize,
     chunk_ents: usize,
-    buf: [u8; Self::MAX_ENTS * ENT_BYTES],
+    buf: Vec<u8>,
+}
+
+impl Default for EntWindow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EntWindow {
     const MAX_ENTS: usize = 1365; // 32,760 bytes (~32 KiB)
     const SPARSE_ENTS: usize = 170; // 4,080 bytes (~4 KiB)
 
-    fn new(bucket_len: usize, total_ents: usize) -> Self {
-        let chunk_ents = if bucket_len.saturating_mul(64) >= total_ents {
+    fn new() -> Self {
+        Self { start_idx: 0, count: 0, chunk_ents: Self::SPARSE_ENTS, buf: Vec::new() }
+    }
+
+    fn reset(&mut self, bucket_len: usize, total_ents: usize, use_stream: bool) {
+        self.start_idx = 0;
+        self.count = 0;
+        self.chunk_ents = if bucket_len.saturating_mul(64) >= total_ents {
             Self::MAX_ENTS
         } else {
             Self::SPARSE_ENTS
         };
-        Self { start_idx: 0, count: 0, chunk_ents, buf: [0u8; Self::MAX_ENTS * ENT_BYTES] }
+        if use_stream {
+            let need = self.chunk_ents * ENT_BYTES;
+            if self.buf.len() < need {
+                self.buf.resize(need, 0);
+            }
+        }
     }
 
     #[inline]
@@ -1220,16 +1249,32 @@ impl EntWindow {
     }
 }
 
-/// Chunked cursor for sequential `Positions::List(U32View::Cached)` reads inside `Merge`.
+/// Chunked cursor for sequential `Positions::List(U32View::Cached)` reads inside `Merge`,
+/// lazily allocated only when reading through `BlockCache` (`MemoryFirst`).
 struct PosBuf {
     start: usize,
     len: usize,
-    buf: [u32; 1024],
+    buf: Vec<u32>,
+    raw: Vec<u8>,
+}
+
+impl Default for PosBuf {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PosBuf {
+    const CHUNK: usize = 1024;
+
     fn new() -> Self {
-        Self { start: 0, len: 0, buf: [0; 1024] }
+        Self { start: 0, len: 0, buf: Vec::new(), raw: Vec::new() }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.start = 0;
+        self.len = 0;
     }
 
     #[inline]
@@ -1239,14 +1284,20 @@ impl PosBuf {
                 return self.buf[k - self.start] as usize;
             }
             assert!(k < n, "u32 view index out of bounds");
-            let take = (n - k).min(1024);
-            let mut raw = [0u8; 1024 * 4];
-            if direct {
-                file.read_direct_exact_at(off + k * 4, &mut raw[..take * 4]);
-            } else {
-                file.read_exact_at(off + k * 4, &mut raw[..take * 4]);
+            let take = (n - k).min(Self::CHUNK);
+            if self.buf.len() < take {
+                self.buf.resize(take, 0);
             }
-            for (dst, c) in self.buf[..take].iter_mut().zip(raw[..take * 4].chunks_exact(4)) {
+            let bytes = take * 4;
+            if self.raw.len() < bytes {
+                self.raw.resize(bytes, 0);
+            }
+            if direct {
+                file.read_direct_exact_at(off + k * 4, &mut self.raw[..bytes]);
+            } else {
+                file.read_exact_at(off + k * 4, &mut self.raw[..bytes]);
+            }
+            for (dst, c) in self.buf[..take].iter_mut().zip(self.raw[..bytes].chunks_exact(4)) {
                 *dst = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
             self.start = k;
@@ -1255,6 +1306,21 @@ impl PosBuf {
         }
         a.at(k)
     }
+}
+
+#[derive(Default)]
+struct MergeScratch {
+    pos_buf: PosBuf,
+    ent_win: EntWindow,
+}
+
+/// Reusable transient buffers for prediction bucket scans across cuts in one `PredJob`.
+/// Holds empty `Vec`s / `None` by default so `SpeedFirst` allocates 0 B for streaming buffers.
+#[derive(Default)]
+pub(crate) struct ScanScratch {
+    seen: HashSet<u32>,
+    merge: MergeScratch,
+    ahead: Ahead,
 }
 
 /// The entries of the two parts' position lists in index order: a merge of two sorted runs, the core's entries of a replaced reading left out.
@@ -1273,23 +1339,27 @@ struct Merge<'i> {
     /// How many of the core's next entries come before the layer's next entry.
     run: usize,
     use_stream: bool,
-    pos_buf: PosBuf,
-    ent_win: EntWindow,
 }
 
-impl<'i> Iterator for Merge<'i> {
+struct MergeAll<'i> {
+    merge: Merge<'i>,
+    scratch: MergeScratch,
+}
+
+impl Iterator for MergeAll<'_> {
     type Item = Hit;
     #[inline]
     fn next(&mut self) -> Option<Hit> {
-        self.next_pos().map(|p| self.hit_scan(p))
+        self.merge.next_pos(&mut self.scratch).map(|p| self.merge.hit_scan(&mut self.scratch, p))
     }
 }
 
 impl<'i> Merge<'i> {
-    fn new(idx: &'i Index, a: Positions<'i>, b: Positions<'i>) -> Merge<'i> {
+    fn new_with_scratch(idx: &'i Index, a: Positions<'i>, b: Positions<'i>, scratch: &mut MergeScratch) -> Merge<'i> {
         let ents = idx.core.ents.view();
         let use_stream = matches!(ents, EntsView::Cached { .. }) && a.len() > 32;
-        let ent_win = EntWindow::new(a.len(), ents.len());
+        scratch.pos_buf.reset();
+        scratch.ent_win.reset(a.len(), ents.len(), use_stream);
         Merge {
             idx,
             ents,
@@ -1301,20 +1371,18 @@ impl<'i> Merge<'i> {
             bi: 0,
             run: 0,
             use_stream,
-            pos_buf: PosBuf::new(),
-            ent_win,
         }
     }
 
     /// The entry at `p` during the sequential scan (refills the 32 KiB / 4 KiB direct-read window on `Cached`).
     #[inline]
-    fn hit_scan(&mut self, p: Pos) -> Hit {
+    fn hit_scan(&self, scratch: &mut MergeScratch, p: Pos) -> Hit {
         match (&self.idx.layer, p.1) {
             (Some(l), true) => Hit(l.ents[p.0 as usize], true),
             _ => {
                 if self.use_stream {
                     if let EntsView::Cached { file, off, n } = self.ents {
-                        return Hit(self.ent_win.get_or_refill(file, off, n, p.0 as usize), false);
+                        return Hit(scratch.ent_win.get_or_refill(file, off, n, p.0 as usize), false);
                     }
                 }
                 Hit(self.ents.get(p.0 as usize), false)
@@ -1324,11 +1392,11 @@ impl<'i> Merge<'i> {
 
     /// The entry at `p` (checks the sliding window first, falling back to `EntsView::get` for post-scan sorts).
     #[inline]
-    fn hit(&self, p: Pos) -> Hit {
+    fn hit(&self, scratch: &MergeScratch, p: Pos) -> Hit {
         match (&self.idx.layer, p.1) {
             (Some(l), true) => Hit(l.ents[p.0 as usize], true),
             _ => {
-                if let Some(e) = self.ent_win.get_cached(p.0 as usize) {
+                if let Some(e) = scratch.ent_win.get_cached(p.0 as usize) {
                     return Hit(e, false);
                 }
                 Hit(self.ents.get(p.0 as usize), false)
@@ -1359,12 +1427,12 @@ impl<'i> Merge<'i> {
     }
 
     /// The place of the next entry, in index order (`hit_scan` / `hit` reads the entry).
-    fn next_pos(&mut self) -> Option<Pos> {
+    fn next_pos(&mut self, scratch: &mut MergeScratch) -> Option<Pos> {
         let (idx, ents) = (self.idx, self.ents);
         let Some(l) = &idx.layer else {
             let k = self.ai;
             self.ai += 1;
-            return (k < self.a.len()).then(|| Pos(self.pos_buf.at(&self.a, k, self.use_stream) as u32, false));
+            return (k < self.a.len()).then(|| Pos(scratch.pos_buf.at(&self.a, k, self.use_stream) as u32, false));
         };
         if self.use_stream {
             // Streaming two-pointer merge: every element of `a` is visited sequentially through `pos_buf` +
@@ -1373,7 +1441,7 @@ impl<'i> Merge<'i> {
             let m = self.b.len();
             loop {
                 while self.ai < n {
-                    let i = self.pos_buf.at(&self.a, self.ai, true);
+                    let i = scratch.pos_buf.at(&self.a, self.ai, true);
                     if l.dead_ents[i / 64] >> (i % 64) & 1 == 0 {
                         break;
                     }
@@ -1387,14 +1455,14 @@ impl<'i> Merge<'i> {
                     }
                     return None;
                 }
-                let i = self.pos_buf.at(&self.a, self.ai, true);
+                let i = scratch.pos_buf.at(&self.a, self.ai, true);
                 if self.bi >= m {
                     self.ai += 1;
                     return Some(Pos(i as u32, false));
                 }
                 let yi = self.b.at(self.bi);
                 let y = l.ents[yi];
-                let x = self.hit_scan(Pos(i as u32, false)).0;
+                let x = self.hit_scan(scratch, Pos(i as u32, false)).0;
                 let core_before = y.lp.partial_cmp(&x.lp).unwrap_or(Ordering::Equal)
                     .then(x.wlen.cmp(&y.wlen))
                     .then(if x.rd < l.ins[y.rd as usize] { Ordering::Less } else { Ordering::Greater })
@@ -1445,7 +1513,7 @@ impl<'i> Merge<'i> {
                     return None;
                 }
             }
-            let i = self.pos_buf.at(&self.a, self.ai, self.use_stream);
+            let i = scratch.pos_buf.at(&self.a, self.ai, self.use_stream);
             self.ai += 1;
             self.run -= 1;
             if l.dead_ents[i / 64] >> (i % 64) & 1 == 0 {
@@ -1690,16 +1758,23 @@ impl Index {
     }
 
     /// The entries of the bucket of `prefix`, in index order.
-    fn bucket<'i>(&'i self, prefix: &[char]) -> Option<Merge<'i>> {
+    fn bucket_with_scratch<'i>(&'i self, prefix: &[char], scratch: &mut MergeScratch) -> Option<Merge<'i>> {
         let a = self.core.by_prefix.get(prefix);
         let b = self.layer.as_ref().and_then(|l| l.bucket_slice(prefix)).map(U32View::Native);
         let none = U32View::Native(&[]);
-        (a.is_some() || b.is_some()).then(|| Merge::new(self, Positions::List(a.unwrap_or(none)), Positions::List(b.unwrap_or(none))))
+        (a.is_some() || b.is_some()).then(|| Merge::new_with_scratch(self, Positions::List(a.unwrap_or(none)), Positions::List(b.unwrap_or(none)), scratch))
     }
 
     /// Every entry, in index order.
     fn all(&self) -> impl Iterator<Item = Hit> + '_ {
-        Merge::new(self, Positions::All(self.core.ents.len()), Positions::All(self.layer.as_ref().map_or(0, |l| l.ents.len())))
+        let mut scratch = MergeScratch::default();
+        let merge = Merge::new_with_scratch(
+            self,
+            Positions::All(self.core.ents.len()),
+            Positions::All(self.layer.as_ref().map_or(0, |l| l.ents.len())),
+            &mut scratch,
+        );
+        MergeAll { merge, scratch }
     }
 }
 
@@ -2527,6 +2602,22 @@ pub(crate) fn predict_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, bool, Vec<String>)> {
+    let mut scratch = ScanScratch::default();
+    predict_capped_with_scratch(idx, lm, cfg, v, units, mode, limit, max_chars, &mut scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_capped_with_scratch(
+    idx: &Index,
+    lm: &Lm,
+    cfg: impl Into<Scoring>,
+    v: &str,
+    units: &[Unit],
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+    scratch: &mut ScanScratch,
+) -> Vec<(String, f64, bool, Vec<String>)> {
     if limit == 0 || units.is_empty() {
         return Vec::new();
     }
@@ -2549,7 +2640,7 @@ pub(crate) fn predict_capped(
         }
         Some((tier, pctx.word_by_id_found(lm, cfg, wid, found, e.lp)))
     };
-    tiered(idx, units, mode, limit, max_chars, pre_filter, classify)
+    tiered_with_scratch(idx, units, mode, limit, max_chars, scratch, pre_filter, classify)
         .into_iter()
         .map(|(h, s, t)| (idx.hword(h).to_string(), s, t == 0, idx.reading_names(h)))
         .collect()
@@ -2625,6 +2716,8 @@ pub(crate) fn predict_next_word(
 /// that needs it pays), each tier ordered by (-score, word length, reading, word) and cut to `limit`, the tiers
 /// in order, at most `limit` in all: (entry, score, tier). When `max_chars` is `Some(mc)`, words longer than `mc` characters are skipped
 /// during the scan before `limit`. Shared by `predict`, `predict_digits` and `predict_english`.
+#[cfg(test)]
+#[allow(dead_code)]
 fn tiered<'i>(
     idx: &'i Index,
     units: &[Unit],
@@ -2632,38 +2725,57 @@ fn tiered<'i>(
     limit: usize,
     max_chars: Option<usize>,
     pre_filter: impl Fn(Hit, usize) -> bool,
+    classify: impl FnMut(Hit, usize) -> Option<(usize, f64)>,
+) -> Vec<(Hit, f64, usize)> {
+    let mut scratch = ScanScratch::default();
+    tiered_with_scratch(idx, units, mode, limit, max_chars, &mut scratch, pre_filter, classify)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tiered_with_scratch<'i>(
+    idx: &'i Index,
+    units: &[Unit],
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+    scratch: &mut ScanScratch,
+    pre_filter: impl Fn(Hit, usize) -> bool,
     mut classify: impl FnMut(Hit, usize) -> Option<(usize, f64)>,
 ) -> Vec<(Hit, f64, usize)> {
     if limit == 0 {
         return Vec::new();
     }
-    let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
-    let mut seen = HashSet::new();
+    scratch.seen.clear();
+    let Some(mut bucket) = units.first().and_then(|u| idx.bucket_with_scratch(u.chars.as_slice(), &mut scratch.merge)) else {
+        return Vec::new();
+    };
     // A tier keeps each word's score and the place of its entry, not the entry: a bucket lists tens of thousands of words.
     let mut tiers: [Vec<(f64, Pos)>; 3] = Default::default();
     let mut max_tier = 2usize;
     let core_mapped = idx.core.ents.is_mapped();
-    // Every entry in `idx.bucket(&units[0].chars)` has first syllable starting with `units[0].chars`,
+    // Every entry in `idx.bucket_with_scratch(&units[0].chars, ...)` has first syllable starting with `units[0].chars`,
     // so a single unfinished unit in `Mode::P`/`Mode::PA` is unconditionally compatible without reading `rd_to_lex`.
     let bucket_always_compat = mode != Mode::PT && units.len() == 1 && !units[0].done;
     let syl = |s: u32| idx.syl(s);
     // A long bucket is read ahead (`Ahead`) with the compatibility of its core readings; the same length checks as the scan's below, which
     // come before `pre_filter` (whose answer depends on the scan's order).
-    let mut ahead = (!bucket_always_compat && bucket.use_stream).then(Ahead::new);
+    let use_ahead = !bucket_always_compat && bucket.use_stream;
+    scratch.ahead.reset();
     let keep = |e: &Ent| {
         let w = e.wlen as usize;
         !(max_chars.is_some_and(|mc| w > mc) || (core_mapped && if mode == Mode::PT { w != units.len() } else { w < units.len() }))
     };
     loop {
-        let (p, h) = match ahead.as_mut() {
-            Some(a) => match a.next(&mut bucket, idx, units, mode, keep) {
+        let (p, h) = if use_ahead {
+            match scratch.ahead.next(&mut bucket, &mut scratch.merge, idx, units, mode, keep) {
                 Some(x) => x,
                 None => break,
-            },
-            None => match bucket.next_pos() {
-                Some(p) => (p, bucket.hit_scan(p)),
+            }
+        } else {
+            match bucket.next_pos(&mut scratch.merge) {
+                Some(p) => (p, bucket.hit_scan(&mut scratch.merge, p)),
                 None => break,
-            },
+            }
         };
         let e = &h.0;
         if max_chars.is_some_and(|mc| e.wlen as usize > mc) {
@@ -2681,7 +2793,7 @@ fn tiered<'i>(
         if !pre_filter(h, max_tier) {
             continue;
         }
-        let pre = ahead.as_ref().and_then(|a| a.get(&h));
+        let pre = use_ahead.then(|| scratch.ahead.get()).flatten();
         let ok = if bucket_always_compat {
             true
         } else if let Some((ok, _)) = pre {
@@ -2694,7 +2806,7 @@ fn tiered<'i>(
             Some((_, r)) => idx.excl.has_word(e.wix) && idx.excl.contains(e.wix, r),
             None => bucket.excluded(&h),
         };
-        if ok && !excluded(&bucket) && seen.insert(e.wix) {
+        if ok && !excluded(&bucket) && scratch.seen.insert(e.wix) {
             if let Some((t, s)) = classify(h, max_tier) {
                 tiers[t].push((s, p));
                 if t == 0 && tiers[0].len() >= limit {
@@ -2710,7 +2822,7 @@ fn tiered<'i>(
         // Equal in score, word length and reading: the word's bytes (the `wix` order is the byte order inside the core's part only).
         let order = |a: &(f64, Pos), b: &(f64, Pos)| {
             b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal).then_with(|| {
-                let (x, y) = (bucket.hit(a.1), bucket.hit(b.1));
+                let (x, y) = (bucket.hit(&scratch.merge, a.1), bucket.hit(&scratch.merge, b.1));
                 x.0.wlen.cmp(&y.0.wlen).then_with(|| idx.rk(x).cmp(&idx.rk(y))).then_with(|| if !x.1 && !y.1 { x.0.wix.cmp(&y.0.wix) } else { idx.hword(x).cmp(&idx.hword(y)) })
             })
         };
@@ -2719,7 +2831,7 @@ fn tiered<'i>(
             tier.truncate(limit);
         }
         tier.sort_by(order);
-        out.extend(tier.iter().map(|&(s, p)| (bucket.hit(p), s, t)));
+        out.extend(tier.iter().map(|&(s, p)| (bucket.hit(&scratch.merge, p), s, t)));
     }
     out.truncate(limit);
     out
@@ -2730,121 +2842,172 @@ impl Index {
     /// Probe (contract slowkey-0 §1.1): how many entries `compat_words` scans for `units`: the entries `bucket` walks for the first unit, that is the
     /// core's part without the readings a pack layer replaced plus the layer's part (0 with no bucket).
     pub(crate) fn probe_first_bucket_len(&self, units: &[Unit]) -> usize {
-        units.first().and_then(|u| self.bucket(u.chars.as_slice())).map_or(0, |b| b.count())
+        let mut ms = MergeScratch::default();
+        let Some(mut b) = units.first().and_then(|u| self.bucket_with_scratch(u.chars.as_slice(), &mut ms)) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        while b.next_pos(&mut ms).is_some() {
+            n += 1;
+        }
+        n
     }
 }
 
-/// Whether each reading of the core's part among a stretch of a bucket scan's entries is compatible with `units` (and the reading's lexicon
-/// index), worked out for the whole stretch in reading order before the scan goes through it (PERKEY-LOOKUP-1 §1.2). The scan visits its entries
-/// by score, so their readings come in no order and reading each one's key through the shared cache costs three lookups per entry; sorted, the
-/// readings, their `rd_to_lex` and their keys are runs of neighbouring values, read through a few block copies. Compatibility depends on the
-/// reading alone, so the scan's results are unchanged.
-struct CoreCompat {
-    /// The core part's reading numbers, ascending, distinct.
-    rds: Vec<u32>,
-    ok: Vec<bool>,
-    lex_r: Vec<u32>,
-}
-
-/// Block copies `CoreCompat::of` reads through (4 × 4 KiB): the reads run in order through `rd_to_lex`, then through the readings and their keys.
+/// Block copies `Ahead` reads through (4 × 4 KiB): the reads run in order through `rd_to_lex`, then through the readings and their keys.
 const COMPAT_BLOCKS: usize = 4;
 
 /// Entries a bucket scan reads ahead before going through them (`Ahead`): 2,048 × 40 bytes = 80 KiB, dropped with the scan. Long enough that
 /// a stretch's readings share their blocks, short enough to stay a small transient buffer (a bucket holds up to tens of thousands of entries).
 const SCAN_AHEAD: usize = 2048;
 
-impl CoreCompat {
-    /// The readings of `ents` (core part), or `None` when the core's part is not read through the shared cache.
-    fn of<'e>(idx: &Index, units: &[Unit], mode: Mode, ents: impl Iterator<Item = &'e Ent>) -> Option<CoreCompat> {
-        let U32View::Cached { file, off, n } = idx.core.rd_to_lex.all() else { return None };
-        let mut rds: Vec<u32> = ents.map(|e| e.rd).collect();
-        rds.sort_unstable();
-        rds.dedup();
-        let mut lb = crate::block_cache::LocalBlocks::new(COMPAT_BLOCKS);
-        let mut by_lex: Vec<(u32, u32)> = rds
-            .iter()
-            .enumerate()
-            .map(|(i, &rd)| {
-                assert!((rd as usize) < n, "u32 index out of bounds");
-                (lb.read_u32_le(file, off + rd as usize * 4), i as u32)
-            })
-            .collect();
-        by_lex.sort_unstable();
-        let keys = idx.lex.keys();
-        let (mut ok, mut lex_r) = (vec![false; rds.len()], vec![0u32; rds.len()]);
-        for (r, i) in by_lex {
-            ok[i as usize] = compat_in(units, mode, &keys.key_of_local(&mut lb, r as usize), |s| idx.syl(s));
-            lex_r[i as usize] = r;
-        }
-        Some(CoreCompat { rds, ok, lex_r })
-    }
+const _: () = assert!(SCAN_AHEAD <= u16::MAX as usize);
 
-    /// (compatible, lexicon index) of the core part's reading `rd`; `None` for a reading the stretch left out.
-    #[inline]
-    fn get(&self, rd: u32) -> Option<(bool, u32)> {
-        self.rds.binary_search(&rd).ok().map(|i| (self.ok[i], self.lex_r[i]))
-    }
-}
-
-/// A bucket scan's entries read ahead `SCAN_AHEAD` at a time, each stretch with the `CoreCompat` of the core entries `keep` lets through (at
-/// least those the scan checks; a reading left out is read the scan's own way). Every entry is read once, as the scan alone would read it.
+/// A bucket scan's entries read ahead `SCAN_AHEAD` at a time, each stretch resolving the compatibility of core entries `keep` lets through
+/// in reading order and scattering `(ok, lex_r)` into `slot_compat` for `O(1)` lookup by slot (no per-entry `binary_search`).
+/// Reuses `LocalBlocks` and scratch vectors across stretches and across cuts within one `PredJob`.
 struct Ahead {
     buf: Vec<(Pos, Hit)>,
+    slot_compat: Vec<Option<(bool, u32)>>,
     at: usize,
-    compat: Option<CoreCompat>,
+    lb: Option<crate::block_cache::LocalBlocks>,
+    rd_slots: Vec<(u32, u16)>,
+    by_lex: Vec<(u32, u32)>,
+    group_res: Vec<(bool, u32)>,
+}
+
+impl Default for Ahead {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Ahead {
     fn new() -> Ahead {
-        Ahead { buf: Vec::new(), at: 0, compat: None }
+        Ahead {
+            buf: Vec::new(),
+            slot_compat: Vec::new(),
+            at: 0,
+            lb: None,
+            rd_slots: Vec::new(),
+            by_lex: Vec::new(),
+            group_res: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.slot_compat.clear();
+        self.at = 0;
+        self.rd_slots.clear();
+        self.by_lex.clear();
+        self.group_res.clear();
     }
 
     /// The scan's next entry, and the compatibility of its stretch.
-    fn next(&mut self, b: &mut Merge<'_>, idx: &Index, units: &[Unit], mode: Mode, keep: impl Fn(&Ent) -> bool) -> Option<(Pos, Hit)> {
+    fn next(
+        &mut self,
+        b: &mut Merge<'_>,
+        ms: &mut MergeScratch,
+        idx: &Index,
+        units: &[Unit],
+        mode: Mode,
+        keep: impl Fn(&Ent) -> bool,
+    ) -> Option<(Pos, Hit)> {
         if self.at == self.buf.len() {
-            self.buf.clear();
-            self.at = 0;
+            self.reset();
             while self.buf.len() < SCAN_AHEAD {
-                let Some(p) = b.next_pos() else { break };
-                let h = b.hit_scan(p);
+                let Some(p) = b.next_pos(ms) else { break };
+                let h = b.hit_scan(ms, p);
                 self.buf.push((p, h));
             }
             if self.buf.is_empty() {
                 return None;
             }
-            self.compat = CoreCompat::of(idx, units, mode, self.buf.iter().filter(|(_, h)| !h.1 && keep(&h.0)).map(|(_, h)| &h.0));
+            self.slot_compat.resize(self.buf.len(), None);
+            for (slot, (_, h)) in self.buf.iter().enumerate() {
+                if !h.1 && keep(&h.0) {
+                    self.rd_slots.push((h.0.rd, slot as u16));
+                }
+            }
+            if !self.rd_slots.is_empty() {
+                if let U32View::Cached { file, off, n } = idx.core.rd_to_lex.all() {
+                    self.rd_slots.sort_unstable_by_key(|&(rd, _)| rd);
+                    let lb = self.lb.get_or_insert_with(|| crate::block_cache::LocalBlocks::new(COMPAT_BLOCKS));
+                    let mut num_groups = 0u32;
+                    let mut prev_rd: Option<u32> = None;
+                    for &(rd, _) in &self.rd_slots {
+                        if prev_rd != Some(rd) {
+                            assert!((rd as usize) < n, "u32 index out of bounds");
+                            let lex_r = lb.read_u32_le(file, off + rd as usize * 4);
+                            self.by_lex.push((lex_r, num_groups));
+                            num_groups += 1;
+                            prev_rd = Some(rd);
+                        }
+                    }
+                    self.by_lex.sort_unstable_by_key(|&(lex_r, _)| lex_r);
+                    let keys = idx.lex.keys();
+                    self.group_res.resize(num_groups as usize, (false, 0));
+                    for &(lex_r, group_idx) in &self.by_lex {
+                        let ok = compat_in(units, mode, &keys.key_of_local(lb, lex_r as usize), |s| idx.syl(s));
+                        self.group_res[group_idx as usize] = (ok, lex_r);
+                    }
+                    let mut group_idx = 0usize;
+                    let mut prev_rd = self.rd_slots[0].0;
+                    for &(rd, slot) in &self.rd_slots {
+                        if rd != prev_rd {
+                            group_idx += 1;
+                            prev_rd = rd;
+                        }
+                        self.slot_compat[slot as usize] = Some(self.group_res[group_idx]);
+                    }
+                }
+            }
         }
         self.at += 1;
         Some(self.buf[self.at - 1])
     }
 
-    /// (compatible, lexicon index) of a core entry's reading, from its stretch.
+    /// (compatible, lexicon index) of the current core entry, from its stretch in `O(1)`.
     #[inline]
-    fn get(&self, h: &Hit) -> Option<(bool, u32)> {
-        if h.1 { None } else { self.compat.as_ref().and_then(|c| c.get(h.0.rd)) }
+    fn get(&self) -> Option<(bool, u32)> {
+        self.slot_compat[self.at - 1]
     }
 }
 
 /// The words compatible (prefix reading) with `units`, one entry per word in bucket order: (word, score, model id). The first compatible
 /// entry of a word is its best, so the score is the word's best compatible lp (predict3.reference of the Python baseline).
 pub fn compat_words<'i>(idx: &'i Index, units: &[Unit]) -> Vec<(WordBuf<'i>, f64, Option<u32>)> {
-    let Some(mut bucket) = units.first().and_then(|u| idx.bucket(u.chars.as_slice())) else { return Vec::new() };
-    let mut ahead = bucket.use_stream.then(Ahead::new);
-    let mut seen = HashSet::new();
+    let mut scratch = ScanScratch::default();
+    compat_words_with_scratch(idx, units, &mut scratch)
+}
+
+pub(crate) fn compat_words_with_scratch<'i>(
+    idx: &'i Index,
+    units: &[Unit],
+    scratch: &mut ScanScratch,
+) -> Vec<(WordBuf<'i>, f64, Option<u32>)> {
+    scratch.seen.clear();
+    let Some(mut bucket) = units.first().and_then(|u| idx.bucket_with_scratch(u.chars.as_slice(), &mut scratch.merge)) else {
+        return Vec::new();
+    };
+    let use_ahead = bucket.use_stream;
+    scratch.ahead.reset();
     let mut out = Vec::new();
     loop {
-        let h = match ahead.as_mut() {
-            Some(a) => match a.next(&mut bucket, idx, units, Mode::P, |_| true) {
+        let h = if use_ahead {
+            match scratch.ahead.next(&mut bucket, &mut scratch.merge, idx, units, Mode::P, |_| true) {
                 Some(x) => x.1,
                 None => break,
-            },
-            None => match bucket.next() {
-                Some(h) => h,
+            }
+        } else {
+            match bucket.next_pos(&mut scratch.merge) {
+                Some(p) => bucket.hit_scan(&mut scratch.merge, p),
                 None => break,
-            },
+            }
         };
-        let ok = ahead.as_ref().and_then(|a| a.get(&h)).map(|x| x.0);
-        if ok.unwrap_or_else(|| compat_prefix(units, &bucket.syl_ids(&h), |s| idx.syl(s))) && seen.insert(h.0.wix) {
+        let ok = use_ahead.then(|| scratch.ahead.get()).flatten().map(|x| x.0);
+        if ok.unwrap_or_else(|| compat_prefix(units, &bucket.syl_ids(&h), |s| idx.syl(s))) && scratch.seen.insert(h.0.wix) {
             out.push((idx.hword(h), h.0.lp, (h.0.wid != u32::MAX).then_some(h.0.wid)));
         }
     }
@@ -3320,6 +3483,23 @@ pub(crate) fn predict_digits_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, Vec<String>)> {
+    let mut scratch = ScanScratch::default();
+    predict_digits_capped_with_scratch(idx, lm, table, words, cfg, v, units, limit, max_chars, &mut scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_digits_capped_with_scratch(
+    idx: &Index,
+    lm: &Lm,
+    table: &DigitTable,
+    words: &DigitWords,
+    cfg: impl Into<Scoring>,
+    v: &str,
+    units: &[Unit],
+    limit: usize,
+    max_chars: Option<usize>,
+    scratch: &mut ScanScratch,
+) -> Vec<(String, f64, Vec<String>)> {
     let cfg = cfg.into();
     if units.is_empty() {
         let rows = table.successors(v).filter_map(|w| {
@@ -3337,7 +3517,7 @@ pub(crate) fn predict_digits_capped(
         let p = table.p_w_given_vd(&word, v, lm.unigram_back(cfg, (e.wid != u32::MAX).then_some(e.wid), e.lp));
         Some((tier, if p > 0.0 { cfg.lam * p.log10() + (1.0 - cfg.lam) * e.lp } else { f64::NEG_INFINITY }))
     };
-    tiered(idx, units, Mode::P, limit, max_chars, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
+    tiered_with_scratch(idx, units, Mode::P, limit, max_chars, scratch, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
 }
 
 /// The words of a set that the lexicon has, ordered by (-score, word length, reading, word), at most `limit`: (word, score, reading).
@@ -3375,6 +3555,24 @@ pub(crate) fn predict_english_capped(
     limit: usize,
     max_chars: Option<usize>,
 ) -> Vec<(String, f64, Vec<String>)> {
+    let mut scratch = ScanScratch::default();
+    predict_english_capped_with_scratch(idx, lm, f, words, cfg, v, units, mode, limit, max_chars, &mut scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_english_capped_with_scratch(
+    idx: &Index,
+    lm: &Lm,
+    f: &Followers,
+    words: &DigitWords,
+    cfg: impl Into<Scoring>,
+    v: &str,
+    units: &[Unit],
+    mode: Mode,
+    limit: usize,
+    max_chars: Option<usize>,
+    scratch: &mut ScanScratch,
+) -> Vec<(String, f64, Vec<String>)> {
     let cfg = cfg.into();
     if units.is_empty() {
         let rows = f.words().filter_map(|w| {
@@ -3402,7 +3600,7 @@ pub(crate) fn predict_english_capped(
             Some((tier, pctx.word_by_id_found(lm, cfg, wid, found, e.lp)))
         }
     };
-    tiered(idx, units, mode, limit, max_chars, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
+    tiered_with_scratch(idx, units, mode, limit, max_chars, scratch, |_, _| true, classify).into_iter().map(|(h, s, _)| (idx.hword(h).to_string(), s, idx.reading_names(h))).collect()
 }
 
 #[cfg(test)]
@@ -3790,5 +3988,512 @@ mod tests {
         assert!(dw_direct.wix(&long_word).is_some());
         assert_eq!(dw_direct.core.entries.len(), 1);
         assert_eq!(dw_direct.core.overflow.len(), 1);
+    }
+
+    fn temp_predscan_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("shanjie-predscan-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Runs `name` alone in a single-threaded child process so process-global `BlockCache` and
+    /// `DIRECT_READS` counters cannot be moved by parallel unit tests.
+    fn in_child(name: &str) -> bool {
+        if std::env::var_os("SHANJIE_PREDSCAN_CHILD").is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env("SHANJIE_PREDSCAN_CHILD", "1")
+            .output()
+            .expect("spawn isolated predict test child");
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "isolated child {name} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        false
+    }
+
+    fn write_synthetic_images(dir: &std::path::Path, text: &str, lm: &Lm) {
+        let lex = Lexicon::parse(text).unwrap();
+        let mut meta = crate::lexbin::Meta {
+            tool: "shanjie lexbin predscan-test".into(),
+            neutral_delta_bits: crate::tone3::neutral_delta().to_bits(),
+            ..Default::default()
+        };
+        for (i, file) in crate::lexbin::SOURCES.iter().enumerate().take(crate::lexbin::REQUIRED_SOURCES) {
+            let p = dir.join(file);
+            let bytes = if i == 0 { text.as_bytes() } else { b"" };
+            std::fs::write(&p, bytes).unwrap();
+            meta.sources[i] = (bytes.len() as u64, crate::eval::sha256(bytes));
+        }
+        crate::lexbin::write_atomic(
+            &dir.join(crate::engine::LEXICON_BIN_FILE),
+            &crate::lexbin::encode(lex.core.to_parts(), &meta),
+        )
+        .unwrap();
+        let base = Arc::new(Lexicon::over(Arc::new(
+            crate::lexbin::open(
+                &dir.join(crate::engine::LEXICON_BIN_FILE),
+                dir,
+                true,
+                crate::tone3::neutral_delta(),
+                false,
+                crate::engine::AssetMode::MemoryFirst,
+            )
+            .unwrap(),
+        )));
+        let core_capped = crate::lm::CappedCore::build(&base, "", "", lm, None, None);
+        let built = core_capped.index_core(base.clone(), lm);
+        let bind = crate::predidx::Bind::of(&base, lm);
+        crate::lexbin::write_atomic(
+            &dir.join(crate::engine::PREDIDX_BIN_FILE),
+            &crate::predidx::encode(&core_capped, &built, &bind, crate::predidx::TOOL),
+        )
+        .unwrap();
+    }
+
+    fn open_synthetic_capped(
+        dir: &std::path::Path,
+        lm: &Lm,
+        pack: Option<&str>,
+        mode: crate::engine::AssetMode,
+    ) -> CappedLexicon {
+        let base = Arc::new(Lexicon::over(Arc::new(
+            crate::lexbin::open(
+                &dir.join(crate::engine::LEXICON_BIN_FILE),
+                dir,
+                true,
+                crate::tone3::neutral_delta(),
+                false,
+                mode,
+            )
+            .unwrap(),
+        )));
+        let core_capped = Arc::new(
+            crate::predidx::open_mode(&dir.join(crate::engine::PREDIDX_BIN_FILE), base.clone(), lm, None, mode)
+                .unwrap(),
+        );
+        let lex = match pack {
+            Some(p) => Arc::new(base.with_layer(p).unwrap()),
+            None => base,
+        };
+        CappedLexicon::layered(lex, core_capped, lm, None).unwrap()
+    }
+
+    fn cjk_word(idx: usize) -> String {
+        let c = char::from_u32(0x4E00 + (idx as u32 % 0x4000)).unwrap();
+        let d = char::from_u32(0x4E00 + ((idx as u32 / 0x4000) % 0x4000)).unwrap();
+        if idx < 0x4000 { c.to_string() } else { format!("{d}{c}") }
+    }
+
+    #[test]
+    fn speed_first_views_return_le_slices_without_streaming() {
+        let lm = lm();
+        let mut text = String::new();
+        for i in 0..48usize {
+            let syl = if i % 2 == 0 { "ㄅㄚ" } else { "ㄅㄛ" };
+            text.push_str(&format!("{syl} {} -{:.2}\n", cjk_word(i), 1.0 + i as f64 * 0.05));
+        }
+        for i in 0..6usize {
+            text.push_str(&format!("ㄆㄚ {} -{:.2}\n", cjk_word(500 + i), 1.0 + i as f64 * 0.05));
+        }
+        let dir = temp_predscan_dir("speedfirst");
+        write_synthetic_images(&dir, &text, &lm);
+
+        let spd = open_synthetic_capped(&dir, &lm, None, crate::engine::AssetMode::SpeedFirst);
+        let mem = open_synthetic_capped(&dir, &lm, None, crate::engine::AssetMode::MemoryFirst);
+        let sidx = spd.predict_index(&lm);
+        let midx = mem.predict_index(&lm);
+
+        assert!(sidx.core.ents.is_mapped());
+        assert!(matches!(sidx.core.ents.view(), EntsView::Le(_)));
+        assert!(matches!(sidx.core.rd_to_lex.all(), U32View::Le(_)));
+        assert!(matches!(sidx.core.by_prefix.pos.all(), U32View::Le(_)));
+
+        let mut scratch = ScanScratch::default();
+        let bucket = sidx.bucket_with_scratch(&['ㄅ'], &mut scratch.merge).unwrap();
+        assert!(!bucket.use_stream, "SpeedFirst must never enable streaming");
+        assert!(scratch.merge.ent_win.buf.is_empty());
+        assert!(scratch.merge.pos_buf.buf.is_empty());
+        assert!(scratch.merge.pos_buf.raw.is_empty());
+        assert!(scratch.ahead.lb.is_none());
+
+        let u_ba = [Unit { chars: vec!['ㄅ'], done: false, tone: None }];
+        let u_b_full = [Unit { chars: vec!['ㄅ', 'ㄚ'], done: true, tone: None }];
+        let u_pa = [Unit { chars: vec!['ㄆ'], done: false, tone: None }];
+
+        for u in [&u_ba[..], &u_b_full[..], &u_pa[..]] {
+            let s_pred = predict_capped_with_scratch(sidx, &lm, 0.5, "<s>", u, Mode::P, 20, None, &mut scratch);
+            let m_pred = predict_capped(midx, &lm, 0.5, "<s>", u, Mode::P, 20, None);
+            assert_eq!(
+                s_pred.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2, r.3.clone())).collect::<Vec<_>>(),
+                m_pred.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2, r.3.clone())).collect::<Vec<_>>(),
+            );
+            let s_cw = compat_words_with_scratch(sidx, u, &mut scratch);
+            let m_cw = compat_words(midx, u);
+            assert_eq!(
+                s_cw.iter().map(|r| (r.0.as_str().to_string(), r.1.to_bits(), r.2)).collect::<Vec<_>>(),
+                m_cw.iter().map(|r| (r.0.as_str().to_string(), r.1.to_bits(), r.2)).collect::<Vec<_>>(),
+            );
+        }
+        assert!(scratch.merge.ent_win.buf.is_empty(), "SpeedFirst must allocate 0 B for ent_win");
+        assert!(scratch.merge.pos_buf.buf.is_empty(), "SpeedFirst must allocate 0 B for pos_buf.buf");
+        assert!(scratch.merge.pos_buf.raw.is_empty(), "SpeedFirst must allocate 0 B for pos_buf.raw");
+        assert!(scratch.ahead.lb.is_none(), "SpeedFirst must allocate 0 B for ahead.lb");
+
+        drop(spd);
+        drop(mem);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_first_short_bucket_skips_ent_window_and_coalesces_positions() {
+        if !in_child("predict::tests::memory_first_short_bucket_skips_ent_window_and_coalesces_positions") {
+            return;
+        }
+        let lm = lm();
+        let mut text = String::new();
+        for i in 0..16usize {
+            text.push_str(&format!("ㄆㄚ {} -{:.2}\n", cjk_word(100 + i), 1.0 + i as f64 * 0.05));
+        }
+        for i in 0..64usize {
+            text.push_str(&format!("ㄅㄚ {} -{:.2}\n", cjk_word(200 + i), 1.0 + i as f64 * 0.05));
+        }
+        let dir = temp_predscan_dir("shortbucket");
+        write_synthetic_images(&dir, &text, &lm);
+
+        let mem = open_synthetic_capped(&dir, &lm, None, crate::engine::AssetMode::MemoryFirst);
+        let idx = mem.predict_index(&lm);
+
+        crate::block_cache::purge_all();
+        let mut scratch = ScanScratch::default();
+        let mut bucket = idx.bucket_with_scratch(&['ㄆ'], &mut scratch.merge).unwrap();
+        let len = bucket.a.len();
+        assert!((2..=32).contains(&len), "premise: short bucket length 2..=32, got {len}");
+        assert!(!bucket.use_stream, "short MemoryFirst bucket must not enable streaming");
+        assert!(scratch.merge.ent_win.buf.is_empty(), "short bucket must allocate 0 B for ent_win");
+
+        let (h0, m0) = crate::block_cache::stats();
+        let mut got = Vec::with_capacity(len);
+        while let Some(p) = bucket.next_pos(&mut scratch.merge) {
+            got.push(p.0 as usize);
+        }
+        let (h1, m1) = crate::block_cache::stats();
+        let lookups = (h1 - h0) + (m1 - m0);
+        let expected: Vec<usize> = (0..len).map(|k| bucket.a.at(k)).collect();
+        assert_eq!(got, expected);
+        assert!(scratch.merge.ent_win.buf.is_empty(), "ent_win must remain empty after short bucket scan");
+        assert!(
+            lookups <= 2,
+            "short bucket position coalescing expected <= 2 BlockCache lookups, got {lookups} (hits={}, misses={})",
+            h1 - h0,
+            m1 - m0
+        );
+
+        drop(mem);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_first_ahead_multi_stretch_matches_direct_scan_bit_for_bit() {
+        let lm = lm();
+        let syls = ["ㄅㄚ", "ㄅㄚˊ", "ㄅㄚˇ", "ㄅㄛ", "ㄅㄛˊ", "ㄅㄟ", "ㄅㄠ", "ㄅㄧ"];
+        let total = 2 * SCAN_AHEAD + 500;
+        let mut text = String::new();
+        for i in 0..total {
+            let syl = syls[i % syls.len()];
+            // Mix 1-char and 2-char words so `keep` (`max_chars = Some(1)`) excludes entries across every stretch.
+            let (reading, word) = if i % 5 == 0 {
+                (format!("{syl}-ㄇㄚ"), format!("{}媽", cjk_word(i)))
+            } else {
+                (syl.to_string(), cjk_word(i))
+            };
+            text.push_str(&format!("{reading} {word} -{:.4}\n", 1.0 + i as f64 * 0.001));
+        }
+        // Pack layer injects entries interleaved across the bucket under a brand-new reading.
+        let mut pack = String::new();
+        for i in 0..15usize {
+            pack.push_str(&format!("ㄅㄚˋ\t{}\t-{:.4}\tacg\n", cjk_word(10000 + i), 1.05 + i as f64 * 0.3));
+        }
+        let dir = temp_predscan_dir("aheadmulti");
+        write_synthetic_images(&dir, &text, &lm);
+
+        let mem = open_synthetic_capped(&dir, &lm, Some(&pack), crate::engine::AssetMode::MemoryFirst);
+        let idx = mem.predict_index(&lm);
+        let units = [Unit { chars: vec!['ㄅ', 'ㄚ'], done: false, tone: None }];
+        let mode = Mode::P;
+        let max_chars = Some(1usize);
+        let keep = |e: &Ent| !max_chars.is_some_and(|mc| e.wlen as usize > mc) && (e.wlen as usize) >= units.len();
+
+        let mut scratch = ScanScratch::default();
+        let mut ahead = Ahead::new();
+        let mut stretches_check = 0usize;
+        for pass in 0..2 {
+            let mut bucket = idx.bucket_with_scratch(&['ㄅ'], &mut scratch.merge).unwrap();
+            assert!(bucket.use_stream, "premise: multi-stretch bucket uses streaming");
+            ahead.reset();
+            let mut count = 0usize;
+            let mut layer_seen = 0usize;
+            let mut excluded_seen = 0usize;
+            let mut kept_core_seen = 0usize;
+            while let Some((p, h)) = ahead.next(&mut bucket, &mut scratch.merge, idx, &units, mode, keep) {
+                let got = ahead.get();
+                let want = if h.1 {
+                    layer_seen += 1;
+                    None
+                } else if !keep(&h.0) {
+                    excluded_seen += 1;
+                    None
+                } else {
+                    kept_core_seen += 1;
+                    let lex_r = bucket.lex_r(&h);
+                    let ok = compat_in(&units, mode, &bucket.syl_ids(&h), |s| idx.syl(s));
+                    Some((ok, lex_r))
+                };
+                assert_eq!(got, want, "pass={pass} entry={count} p=({}, {}) rd={}", p.0, p.1, h.0.rd);
+                count += 1;
+            }
+            assert!(count > 2 * SCAN_AHEAD, "must span at least 3 stretches, got {count}");
+            assert!(layer_seen > 0 && excluded_seen > 0 && kept_core_seen > 0);
+            stretches_check += count;
+        }
+        assert!(stretches_check > 4 * SCAN_AHEAD);
+
+        drop(mem);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pred_scan_scratch_reuse_across_cuts_matches_fresh_calls() {
+        if !in_child("predict::tests::pred_scan_scratch_reuse_across_cuts_matches_fresh_calls") {
+            return;
+        }
+        let lm = lm();
+        // Build total_ents > 64 * 60 so `ㄆ` (60 entries) is strictly sparse (`len > 32` && `len * 64 < total_ents`)
+        // while `ㄅ` (3,900 entries) is dense (`len * 64 >= total_ents`) and `ㄇ` (12 entries) is short (`2..=32`).
+        let mut text = String::new();
+        for i in 0..3900usize {
+            let syl = if i % 2 == 0 { "ㄅㄚ" } else { "ㄅㄛ" };
+            let w = cjk_word(i);
+            text.push_str(&format!("{syl} {w} -{:.4}\n", 1.0 + i as f64 * 0.001));
+        }
+        let mut sparse_words = Vec::new();
+        for i in 0..60usize {
+            let syl = if i % 2 == 0 { "ㄆㄚ" } else { "ㄆㄛ" };
+            let w = cjk_word(5000 + i);
+            if i < 10 {
+                sparse_words.push(w.clone());
+            }
+            text.push_str(&format!("{syl} {w} -{:.4}\n", 1.0 + i as f64 * 0.01));
+        }
+        for i in 0..12usize {
+            let w = cjk_word(6000 + i);
+            text.push_str(&format!("ㄇㄚ {w} -{:.4}\n", 1.0 + i as f64 * 0.05));
+        }
+        let dir = temp_predscan_dir("scratchreuse");
+        write_synthetic_images(&dir, &text, &lm);
+
+        let mem = open_synthetic_capped(&dir, &lm, None, crate::engine::AssetMode::MemoryFirst);
+        let idx = mem.predict_index(&lm);
+        assert!(idx.core.ents.len() == 3972);
+        assert!(3900usize * 64 >= idx.core.ents.len(), "premise: dense bucket");
+        assert!(60usize > 32 && 60usize * 64 < idx.core.ents.len(), "premise: sparse bucket");
+
+        let mut d_tsv = String::from("T\t100\nN\t10\nC\t1\t4\n");
+        let mut e_tsv = String::from("E\tapi\t100\n");
+        for w in sparse_words.iter().take(5) {
+            d_tsv.push_str(&format!("W\t{w}\t5\n"));
+            e_tsv.push_str(&format!("W\tapi\t{w}\t5\n"));
+        }
+        let dt = DigitTable::parse(&d_tsv).unwrap();
+        let et = crate::english_next::EnglishTable::parse(&e_tsv).unwrap();
+        let fol = et.get("api").unwrap();
+        let dw_d = idx.digit_words_shared(&dt.all_words());
+        let dw_e = idx.digit_words_shared(&et.all_words());
+
+        let u_dense = [Unit { chars: vec!['ㄅ', 'ㄚ'], done: false, tone: None }];
+        let u_sparse = [Unit { chars: vec!['ㄆ', 'ㄚ'], done: false, tone: None }];
+        let u_short = [Unit { chars: vec!['ㄇ'], done: false, tone: None }];
+
+        // Baseline fresh sparse direct_reads count.
+        let dr0 = crate::block_cache::direct_reads();
+        let fresh_sparse = predict_capped(idx, &lm, 0.5, "<s>", &u_sparse, Mode::P, 20, None);
+        let fresh_sparse_dr = crate::block_cache::direct_reads() - dr0;
+
+        let fresh_dense = predict_capped(idx, &lm, 0.5, "<s>", &u_dense, Mode::P, 20, None);
+        let fresh_short = predict_capped(idx, &lm, 0.5, "<s>", &u_short, Mode::P, 20, None);
+        let fresh_digits = predict_digits_capped(idx, &lm, &dt, &dw_d, 0.5, "<s>", &u_sparse, 20, None);
+        let fresh_eng = predict_english_capped(idx, &lm, fol, &dw_e, 0.5, "<s>", &u_sparse, Mode::P, 20, None);
+
+        let key_gen = |v: &[(String, f64, bool, Vec<String>)]| {
+            v.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2, r.3.clone())).collect::<Vec<_>>()
+        };
+        let key_de = |v: &[(String, f64, Vec<String>)]| {
+            v.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2.clone())).collect::<Vec<_>>()
+        };
+
+        // Reused ScanScratch: dense -> sparse -> dense -> short -> digits -> english.
+        let mut scratch = ScanScratch::default();
+        let r_dense1 = predict_capped_with_scratch(idx, &lm, 0.5, "<s>", &u_dense, Mode::P, 20, None, &mut scratch);
+        assert_eq!(scratch.merge.ent_win.chunk_ents, EntWindow::MAX_ENTS, "dense cut must use MAX_ENTS");
+        assert_eq!(key_gen(&r_dense1), key_gen(&fresh_dense));
+
+        let dr1 = crate::block_cache::direct_reads();
+        let r_sparse = predict_capped_with_scratch(idx, &lm, 0.5, "<s>", &u_sparse, Mode::P, 20, None, &mut scratch);
+        let reused_sparse_dr = crate::block_cache::direct_reads() - dr1;
+        assert_eq!(
+            scratch.merge.ent_win.chunk_ents,
+            EntWindow::SPARSE_ENTS,
+            "sparse cut after dense cut must reset chunk_ents to SPARSE_ENTS"
+        );
+        assert_eq!(
+            reused_sparse_dr, fresh_sparse_dr,
+            "sparse cut after dense cut must issue the exact same direct_reads as a fresh sparse cut"
+        );
+        assert_eq!(key_gen(&r_sparse), key_gen(&fresh_sparse));
+
+        let r_dense2 = predict_capped_with_scratch(idx, &lm, 0.5, "<s>", &u_dense, Mode::P, 20, None, &mut scratch);
+        assert_eq!(scratch.merge.ent_win.chunk_ents, EntWindow::MAX_ENTS);
+        assert_eq!(key_gen(&r_dense2), key_gen(&fresh_dense));
+
+        let r_short = predict_capped_with_scratch(idx, &lm, 0.5, "<s>", &u_short, Mode::P, 20, None, &mut scratch);
+        assert_eq!(key_gen(&r_short), key_gen(&fresh_short));
+
+        let r_digits = predict_digits_capped_with_scratch(idx, &lm, &dt, &dw_d, 0.5, "<s>", &u_sparse, 20, None, &mut scratch);
+        assert_eq!(key_de(&r_digits), key_de(&fresh_digits));
+
+        let r_eng = predict_english_capped_with_scratch(idx, &lm, fol, &dw_e, 0.5, "<s>", &u_sparse, Mode::P, 20, None, &mut scratch);
+        assert_eq!(key_de(&r_eng), key_de(&fresh_eng));
+
+        drop(dw_d);
+        drop(dw_e);
+        drop(mem);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_first_shipped_probe_counts() {
+        let root = data_root();
+        let lm_path = root.join("data/lm/bigram.sjlm");
+        if !lm_path.is_file() {
+            eprintln!("SKIP: data/lm/bigram.sjlm is absent");
+            return;
+        }
+        if !in_child("predict::tests::memory_first_shipped_probe_counts") {
+            return;
+        }
+        let dir = temp_predscan_dir("shippedprobe");
+        let lex_dir = dir.join("lex");
+        std::fs::create_dir_all(&lex_dir).unwrap();
+        for entry in std::fs::read_dir(root.join("data/lexicon")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), lex_dir.join(entry.file_name())).unwrap();
+            }
+        }
+        crate::lexbin::write_atomic(
+            &lex_dir.join(crate::engine::LEXICON_BIN_FILE),
+            &crate::lexbin::build_image(&lex_dir).unwrap(),
+        )
+        .unwrap();
+        crate::lexbin::write_atomic(
+            &lex_dir.join(crate::engine::PREDIDX_BIN_FILE),
+            &crate::predidx::build_image(&lex_dir, &lm_path).unwrap(),
+        )
+        .unwrap();
+
+        let lm = Lm::load(&lm_path).unwrap();
+        let mem = open_synthetic_capped(&lex_dir, &lm, None, crate::engine::AssetMode::MemoryFirst);
+        let idx = mem.predict_index(&lm);
+        let total = idx.core.ents.len();
+
+        // Pick one dense (> 32 && * 64 >= total), one sparse (> 32 && * 64 < total), and one short (2..=32) shipped prefix.
+        let mut dense_p: Option<Vec<char>> = None;
+        let mut sparse_p: Option<Vec<char>> = None;
+        let mut short_p: Option<Vec<char>> = None;
+        for i in 0..idx.core.by_prefix.len() {
+            let len = idx.core.by_prefix.bucket(i).len();
+            let key: Vec<char> = idx.core.by_prefix.key(i).iter().map(|c| char::from_u32(c).unwrap()).collect();
+            if dense_p.is_none() && len > 32 && len.saturating_mul(64) >= total {
+                dense_p = Some(key);
+            } else if sparse_p.is_none() && len > 32 && len.saturating_mul(64) < total {
+                sparse_p = Some(key);
+            } else if short_p.is_none() && (2..=32).contains(&len) {
+                short_p = Some(key);
+            }
+            if dense_p.is_some() && sparse_p.is_some() && short_p.is_some() {
+                break;
+            }
+        }
+        let prefixes = [dense_p.unwrap(), sparse_p.unwrap(), short_p.unwrap()];
+        let unit_sets: Vec<Vec<Unit>> = prefixes
+            .iter()
+            .map(|p| vec![Unit { chars: p.clone(), done: true, tone: None }])
+            .collect();
+
+        // Fresh independent calls.
+        crate::block_cache::purge_all();
+        let (fh0, fm0) = crate::block_cache::stats();
+        let fdr0 = crate::block_cache::direct_reads();
+        let mut fresh_pred = Vec::new();
+        let mut fresh_cw = Vec::new();
+        for u in &unit_sets {
+            fresh_pred.push(predict_capped(idx, &lm, 0.5, "<s>", u, Mode::P, 20, None));
+            fresh_cw.push(compat_words(idx, u).into_iter().map(|(w, s, id)| (w.as_str().to_string(), s.to_bits(), id)).collect::<Vec<_>>());
+        }
+        let (fh1, fm1) = crate::block_cache::stats();
+        let fdr1 = crate::block_cache::direct_reads();
+        let (fh, fm, fdr) = (fh1 - fh0, fm1 - fm0, fdr1 - fdr0);
+
+        // Reused ScanScratch calls.
+        crate::block_cache::purge_all();
+        let (rh0, rm0) = crate::block_cache::stats();
+        let rdr0 = crate::block_cache::direct_reads();
+        let mut scratch = ScanScratch::default();
+        let mut reused_pred = Vec::new();
+        let mut reused_cw = Vec::new();
+        for u in &unit_sets {
+            reused_pred.push(predict_capped_with_scratch(idx, &lm, 0.5, "<s>", u, Mode::P, 20, None, &mut scratch));
+            reused_cw.push(compat_words_with_scratch(idx, u, &mut scratch).into_iter().map(|(w, s, id)| (w.as_str().to_string(), s.to_bits(), id)).collect::<Vec<_>>());
+        }
+        let (rh1, rm1) = crate::block_cache::stats();
+        let rdr1 = crate::block_cache::direct_reads();
+        let (rh, rm, rdr) = (rh1 - rh0, rm1 - rm0, rdr1 - rdr0);
+
+        for (fp, rp) in fresh_pred.iter().zip(&reused_pred) {
+            assert_eq!(
+                fp.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2, r.3.clone())).collect::<Vec<_>>(),
+                rp.iter().map(|r| (r.0.clone(), r.1.to_bits(), r.2, r.3.clone())).collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(fresh_cw, reused_cw);
+
+        let line = format!(
+            "memory_first_shipped_probe_counts: fresh=(hits={fh}, misses={fm}, direct_reads={fdr}) reused=(hits={rh}, misses={rm}, direct_reads={rdr})"
+        );
+        println!("{line}");
+        eprintln!("{line}");
+
+        assert!(
+            rh + rm <= fh + fm,
+            "reused lookups {} exceeded fresh {}",
+            rh + rm,
+            fh + fm
+        );
+        assert!(
+            rdr <= fdr,
+            "reused direct_reads {rdr} exceeded fresh {fdr}"
+        );
+
+        drop(mem);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

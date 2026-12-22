@@ -5,7 +5,7 @@ use crate::colloquial::{self, Colloquial, ColloquialTable};
 use crate::learn::{context_key, is_single, digit_of, last_chars, english_of, english_or_space, is_han, is_space_unit, fine_key, mid_key, local_day, newword_score, next_key, record_key, Learner, Level, Record, EN_PREFIX, NEXT_PREFIX, SENTINEL, NEWWORD, NEWWORD_BREAK, NEWWORD_DIGITS, NEWWORD_MAX, NEWWORD_MIN, NEWWORD_SHADOW, PUNCT_PREFIX};
 use crate::learn_store::{LearnStore, Opened, StoreError, JOURNAL_MAX};
 use crate::predict::{
-    abbr_cuts, predict_capped, predict_digits_capped, predict_english_capped, predict_next_word, reading_matches_in,
+    abbr_cuts, predict_capped_with_scratch, predict_digits_capped_with_scratch, predict_english_capped_with_scratch, predict_next_word, reading_matches_in, ScanScratch,
     unit_of_syllable, DigitWords, Mode, Unit,
 };
 use crate::fuzzy::{FUZZY_ADJACENT, FUZZY_ALL, FUZZY_ONE_SYM, FUZZY_SOUND};
@@ -800,6 +800,7 @@ impl PredJob {
         let lm = &self.st.lm;
         let hit3 = |(word, _, reading): (String, f64, Vec<String>)| PHit { word, score: 0.0, is_succ: false, reading };
         let mut hits = Vec::with_capacity(self.plan.qs.len());
+        let mut scratch = ScanScratch::default();
         #[cfg(feature = "pred-probe")]
         let mut nanos = Vec::with_capacity(self.plan.qs.len());
         for q in &self.plan.qs {
@@ -807,14 +808,14 @@ impl PredJob {
             let started = std::time::Instant::now();
             let h: Vec<PHit> = match &q.call {
                 PCall::Digits(dv) => match (self.dtable.as_deref(), self.dcache.as_deref()) {
-                    (Some(t), Some(c)) => predict_digits_capped(idx, lm, t, &c.words, self.cfg, dv, &q.units, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    (Some(t), Some(c)) => predict_digits_capped_with_scratch(idx, lm, t, &c.words, self.cfg, dv, &q.units, q.limit, q.max_chars, &mut scratch).into_iter().map(hit3).collect(),
                     _ => Vec::new(),
                 },
                 PCall::English(word, v) => match (self.etable.as_deref().and_then(|t| t.get(word)), self.ecache.as_deref()) {
-                    (Some(f), Some(c)) => predict_english_capped(idx, lm, f, &c.words, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars).into_iter().map(hit3).collect(),
+                    (Some(f), Some(c)) => predict_english_capped_with_scratch(idx, lm, f, &c.words, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars, &mut scratch).into_iter().map(hit3).collect(),
                     _ => Vec::new(),
                 },
-                PCall::General(v) => predict_capped(idx, lm, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars)
+                PCall::General(v) => predict_capped_with_scratch(idx, lm, self.cfg, v, &q.units, q.mode, q.limit, q.max_chars, &mut scratch)
                     .into_iter()
                     .map(|(word, score, is_succ, reading)| PHit { word, score, is_succ, reading })
                     .collect(),
@@ -2156,9 +2157,11 @@ pub struct Engine {
     /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's, 2 libchewing's (used only under key scheme 2),
     /// 3 Pinyin/Shuangpin's (used only under `Layout::Flypy` / `Layout::Pinyin` with `key_scheme != 1`; falls back on Zhuyin layouts to 0 under scheme 0 and 2 under scheme 2).
     punct_layout: u8,
-    /// Key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the menu `` ` `` / `Ctrl+0` / `Ctrl+1` open, read from `chewing-symbols.dat` in the data folder; `None` when the file is
-    /// missing or unusable (the three keys are then eaten).
+    /// Two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2): opened by `` ` `` (plus `Ctrl+0` / `Ctrl+1` under key scheme 2) when enabled,
+    /// read from `chewing-symbols.dat` in the data folder; `None` when the file is missing or unusable (the trigger key is then eaten).
     sym_menu: Option<Arc<SymbolMenu>>,
+    /// Explicit override for whether the two-level symbol menu is enabled (`set_symbol_menu_enabled`); `None` defaults to `self.key_scheme == 2`.
+    symbol_menu_override: Option<bool>,
     /// The full-width state (`set_full_width`, toggled by `Shift+Space` under key scheme 2; default false). It survives reset and commit like `ascii`, and changes
     /// keys only under key scheme 2 (`fw`).
     full_width: bool,
@@ -3621,6 +3624,7 @@ impl Engine {
             vertical_expand: false,
             punct_layout: 0,
             sym_menu: None,
+            symbol_menu_override: None,
             full_width: false,
             half_punct_mask: 0,
             up_run: None,
@@ -4877,6 +4881,22 @@ impl Engine {
         self.handled()
     }
 
+    /// Whether the two-level symbol menu is enabled (`set_symbol_menu_enabled`), defaulting to `self.key_scheme == 2` when unset.
+    pub fn symbol_menu_enabled(&self) -> bool {
+        self.symbol_menu_override.unwrap_or(self.key_scheme == 2)
+    }
+
+    /// Enables or disables the two-level symbol menu across key schemes (docs/spec/keys-and-composition.md §4.1.2).
+    /// Turning it off while a symbol menu window (`c.sym != 0`) is open closes that window immediately.
+    pub fn set_symbol_menu_enabled(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.setting_changed();
+        self.symbol_menu_override = Some(on);
+        if !on && self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+            self.cands = None;
+        }
+        self.handled()
+    }
+
     /// The key scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows; default 0): 0 the rules as they are, 1 the Microsoft Zhuyin habits of the Windows text service, 2 the rules of
     /// scheme 0 with libchewing's symbol menu, `Shift+Space` full-width state and (with `set_punct_layout(2)`) punctuation keys (§4.1.2). Any other value changes nothing
     /// and gives `Ok(None)` (the C ABI's 2). Changing `key_scheme` clears an active `PunctPopup::Leader` (and scheme-1 `backtick_leader` / `pend_tone` when switching away from 1),
@@ -4895,6 +4915,9 @@ impl Engine {
             self.punct_popup = None;
         }
         self.key_scheme = scheme as u8;
+        if !self.symbol_menu_enabled() && self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+            self.cands = None;
+        }
         self.handled().map(Some)
     }
 
@@ -5336,6 +5359,9 @@ impl Engine {
         }
         if on {
             self.backtick_leader = false;
+            if self.cands.as_ref().is_some_and(|c| c.sym != 0) {
+                self.cands = None;
+            }
         }
         if !on {
             return self.settle_run();
@@ -10814,8 +10840,9 @@ impl Engine {
         if matches!(k.kind, KeyKind::PageUp | KeyKind::PageDown) && !(m == 0 && self.cands.as_ref().is_some_and(|c| c.vertical)) {
             return self.passthrough(String::new());
         }
-        // Key scheme 2 symbol menu (docs/spec/keys-and-composition.md §4.1.2): an open menu takes the keys of a window (the digits 1-9, Space, Enter, Esc, Backspace,
-        // the arrows, Page Up / Down) and eats every other key, with any modifier, as libchewing's does (no key closes it and goes on).
+        // Two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2): an open menu takes the keys of a window (the digits 1-9, Space, Enter, Esc, Backspace,
+        // the arrows, Page Up / Down). Rule 1 modifiers (`Option`, `Command`, `CapsLock` except scheme-1 Zhuyin `CapsLock+Shift+letter`, and `Ctrl+Keypad`) pass
+        // through without closing the menu or triggering `⌘⌫`/`Option`/rule 1m; every other key is eaten with no state change.
         if self.cands.as_ref().is_some_and(|c| c.sym != 0)
             && !(m == 0
                 && (matches!(
@@ -10823,6 +10850,18 @@ impl Engine {
                     KeyKind::Space | KeyKind::Enter | KeyKind::Esc | KeyKind::Backspace | KeyKind::Up | KeyKind::Down | KeyKind::Left | KeyKind::Right | KeyKind::PageUp | KeyKind::PageDown
                 ) || ((is_char || is_keypad) && ('1'..='9').contains(&k.ch))))
         {
+            let scheme1_caps_shift_letter = self.key_scheme == 1
+                && matches!(self.layout, Layout::Standard | Layout::Eten)
+                && !self.ascii
+                && is_char
+                && m == (MOD_SHIFT | MOD_CAPSLOCK)
+                && k.ch.is_ascii_alphabetic();
+            if m & (MOD_OPTION | MOD_COMMAND) != 0
+                || (m & MOD_CAPSLOCK != 0 && !scheme1_caps_shift_letter)
+                || (is_keypad && (m & MOD_CONTROL != 0))
+            {
+                return self.passthrough(String::new());
+            }
             self.mark_noop();
             return self.handled();
         }
@@ -11772,12 +11811,21 @@ impl Engine {
                 || (self.key_scheme == 1 && matches!(self.layout, Layout::Standard | Layout::Eten)))
     }
 
-    /// The keys that open the symbol menu under key scheme 2 (docs/spec/keys-and-composition.md §4.1.2): the plain backtick, `Ctrl+0` and `Ctrl+1`, outside the ASCII state.
+    /// The keys that open the two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2):
+    /// plain backtick (`` ` ``) on Zhuyin layouts outside the ASCII state when enabled, plus `Ctrl+0` and `Ctrl+1` under key scheme 2.
     fn symbol_menu_key(&self, k: &Key) -> bool {
-        self.key_scheme == 2
-            && !self.ascii
-            && k.kind == KeyKind::Char
-            && ((k.modifiers == 0 && k.ch == '`') || (k.modifiers == MOD_CONTROL && matches!(k.ch, '0' | '1')))
+        if !self.symbol_menu_enabled()
+            || self.ascii
+            || !matches!(self.layout, Layout::Standard | Layout::Eten)
+            || k.kind != KeyKind::Char
+        {
+            return false;
+        }
+        if self.key_scheme == 2 {
+            (k.modifiers == 0 && k.ch == '`') || (k.modifiers == MOD_CONTROL && matches!(k.ch, '0' | '1'))
+        } else {
+            k.modifiers == 0 && k.ch == '`'
+        }
     }
 
     /// Opens the first level of the symbol menu when nothing is unfinished and no window is open; otherwise (an unfinished syllable, a window open, no menu file) the key is
@@ -11895,6 +11943,96 @@ impl Engine {
         self.clear_pend();
         self.cands = None;
         self.insert_token_inner(format!("{PUNCT_PREFIX}{p}"), Some(p.to_string()), None, true)
+    }
+
+    /// Unified symbol validation shared with `windows/proto` (`WIN-PUNCT-KEYPAD-1` §2.3, `[F5]`):
+    /// 1..=8 Unicode scalars, 1..=16 UTF-16 code units, 1..=32 UTF-8 bytes, rejecting all Unicode
+    /// control characters (C0, DEL, C1 `U+0080..=U+009F`), `U+2028`/`U+2029`, and BiDi controls
+    /// (`U+202A..=U+202E`, `U+2066..=U+2069`).
+    pub fn is_valid_insert_symbol(sym: &str) -> bool {
+        if sym.is_empty() || sym.len() > 32 {
+            return false;
+        }
+        let mut scalars = 0usize;
+        let mut utf16 = 0usize;
+        for c in sym.chars() {
+            scalars += 1;
+            utf16 += c.len_utf16();
+            if scalars > 8 || utf16 > 16 {
+                return false;
+            }
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                return false;
+            }
+        }
+        scalars >= 1
+    }
+
+    /// Inserts a pre-validated punctuation/symbol string directly into the composition (or commits it
+    /// directly when idle) without learning the symbol itself (`WIN-PUNCT-KEYPAD-1` §2.3, `[F5]`):
+    /// - Returns `Ok(None)` when `sym` fails `is_valid_insert_symbol` (state unchanged).
+    /// - Clears any pending/owed prediction state before dispatching.
+    /// - `Layout::Standard | Layout::Eten`: settles any open `drun` by screen (preserving visible
+    ///   digits `r.buf[..r.m]`) or open English `run`, drops unfinished Zhuyin tails, and either
+    ///   commits `{sent}{sym}` when `syls` is empty (clearing left context) or inserts a
+    ///   `PUNCT_PREFIX`-tagged punctuation token at the cursor (prepending overflow `sent` if any)
+    ///   and runs `cap_after` + `mixed_sweep`.
+    /// - `Layout::Flypy | Layout::Pinyin`: commits `[composition] + sym` atomically via
+    ///   `commit_punct_popup_choice`, never writing into empty `self.syls`.
+    pub fn insert_symbol(&mut self, sym: &str) -> Result<Option<Output>, EngineError> {
+        if !Self::is_valid_insert_symbol(sym) {
+            return Ok(None);
+        }
+        self.clear_pred();
+        self.pred_dirty = false;
+        if matches!(self.layout, Layout::Flypy | Layout::Pinyin) {
+            return Ok(Some(self.commit_punct_popup_choice(sym)));
+        }
+        self.cap_snapshot();
+        self.punct_popup = None;
+        self.cands = None;
+        self.up_run = None;
+        self.last_digits = None;
+        self.last_short = None;
+        self.last_auto = None;
+        self.late = None;
+        let sent = if self.drun.is_some() {
+            let (sent, _) = self.digit_end(true)?;
+            self.pred_dirty = false;
+            sent
+        } else if !self.run.is_empty() {
+            let sent = self.end_run()?;
+            self.pred_dirty = false;
+            sent
+        } else {
+            String::new()
+        };
+        self.clear_pend();
+        if self.syls.is_empty() {
+            self.clear_left();
+            return Ok(Some(self.view(true, format!("{sent}{sym}"))));
+        }
+        let mut o = match self.insert_token(format!("{PUNCT_PREFIX}{sym}"), Some(sym.to_string()), None) {
+            Ok(o) => o,
+            Err(e) => {
+                self.clear_all();
+                return Err(e);
+            }
+        };
+        if !sent.is_empty() {
+            o.commit.insert_str(0, &sent);
+        }
+        if let Err(e) = self.cap_after(&mut o) {
+            self.clear_all();
+            return Err(e);
+        }
+        self.mixed_sweep();
+        Ok(Some(o))
     }
 
     /// docs/spec/keys-and-composition.md §4.3 mouse pick: `index` is a position in the last output's `candidates`: the candidate window's, or, with

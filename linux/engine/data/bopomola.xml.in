@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- IBus component of bopomola-engine (docs/spec/linux.md §2). @ENGINE@ is the installed engine path. -->
+<!-- IBus component of bopomola-engine (docs/spec/linux.md §2). @ENGINE@ and @SETTINGS@ are the installed paths. -->
 <component>
   <name>org.freedesktop.IBus.Bopomola</name>
   <description>BopoMola Zhuyin input method</description>
@@ -23,7 +23,7 @@
       <!-- docs/spec/linux.md §10: the settings program (an IBusEngineDesc property); ibus-setup and GNOME's input source
            settings button run it. The final path is the package's (LINUX-C9a2); linux/settings tests that it matches the
            desktop files. -->
-      <setup>/usr/libexec/bopomola/bopomola-settings</setup>
+      <setup>@SETTINGS@</setup>
     </engine>
   </engines>
 </component>

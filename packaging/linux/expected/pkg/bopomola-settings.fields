@@ -1,0 +1,6 @@
+depend: bopomola-engine=@VER@
+depend: gcc-libs
+depend: glib2
+depend: glibc
+depend: gtk4
+depend: libadwaita

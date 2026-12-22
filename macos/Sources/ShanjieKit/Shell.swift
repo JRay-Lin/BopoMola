@@ -330,6 +330,7 @@ public protocol HalfPunctStore: AnyObject {
     var halfPunct: Bool? { get set }
     var halfPunctMask: UInt32? { get set }
     var ctrlPunct: Bool? { get set }
+    var symbolMenu: Bool? { get set }
     var spaceBehavior: String? { get set }
 }
 
@@ -339,11 +340,13 @@ public final class MemoryHalfPunctStore: HalfPunctStore {
     public var halfPunct: Bool?
     public var halfPunctMask: UInt32?
     public var ctrlPunct: Bool?
+    public var symbolMenu: Bool?
     public var spaceBehavior: String?
-    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, spaceBehavior: String? = nil) {
+    public init(halfPunct: Bool? = nil, halfPunctMask: UInt32? = nil, ctrlPunct: Bool? = nil, symbolMenu: Bool? = nil, spaceBehavior: String? = nil) {
         self.halfPunct = halfPunct
         self.halfPunctMask = halfPunctMask
         self.ctrlPunct = ctrlPunct
+        self.symbolMenu = symbolMenu
         self.spaceBehavior = spaceBehavior
     }
 }
@@ -939,6 +942,8 @@ public final class Shell {
     public private(set) var halfPunctOn = false
     /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1, default off): sent to every engine `build()` makes and on every change.
     public private(set) var ctrlPunctOn = false
+    /// 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2, default off): sent to every engine `build()` makes and on every change.
+    public private(set) var symbolMenuOn = false
     /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4, default the rules as they are): sent to every engine `build()` makes and on every change.
     public private(set) var spaceBehavior = SpaceBehavior.original
     /// Shift + Enter 只確認組字 (docs/spec/keys-and-composition.md §7.1, default off).
@@ -1326,7 +1331,15 @@ public final class Shell {
     private(set) var shownVertical = 0
     /// The `selected` of what the panel shows now (-1: no candidate window and no entered prediction row, also after it hid).
     /// Enter does not wait for a rerank while it is >= 0: the core applies none then (docs/spec/keys-and-composition.md §7.3).
-    private(set) var candidateSelected = -1
+    /// The index of the selected candidate (`-1` when no candidate window or entered prediction row is open).
+    /// Closing an S0 menu while `!composing` also lets a finished background engine build install (`scheduleInstall`).
+    private(set) var candidateSelected = -1 {
+        didSet {
+            if candidateSelected < 0 && oldValue >= 0 && !composing {
+                scheduleInstall()
+            }
+        }
+    }
     private(set) var candidateFirst = 0
     private(set) var candidateColumns = 0
     var verticalOpen: Bool { shownVertical == VerticalLayout.candidates }
@@ -1493,6 +1506,7 @@ public final class Shell {
         self.halfPunctStore = halfPunctStore
         halfPunctOn = halfPunctStore.halfPunct ?? false
         ctrlPunctOn = halfPunctStore.ctrlPunct ?? false
+        symbolMenuOn = halfPunctStore.symbolMenu ?? false
         spaceBehavior = SpaceBehavior(stored: halfPunctStore.spaceBehavior)
         halfPunctMask = (halfPunctStore.halfPunctMask ?? CoreEngine.halfPunctDefaultMask) & CoreEngine.halfPunctAllMask
         self.shiftHint = shiftHint
@@ -1670,6 +1684,15 @@ public final class Shell {
 
     func applyCtrlPunct(_ on: Bool) {
         if let o = owner { o.applyCtrlPunct(on) } else { dropOnFailure(setCtrlPunct(on)) }
+    }
+
+    func applySymbolMenu(_ on: Bool) {
+        if let o = owner {
+            o.applySymbolMenu(on)
+        } else {
+            dropOnFailure(setSymbolMenu(on))
+            if !on { hideCandidates() }
+        }
     }
 
     func applySpaceBehavior(_ b: SpaceBehavior) {
@@ -1974,6 +1997,15 @@ public final class Shell {
         halfPunctStore.ctrlPunct = on
         defer { changed() }
         return engine?.setCtrlPunct(on)
+    }
+
+    /// The settings window's 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2): stored and sent to the engine;
+    /// turning it off while a symbol menu window is open closes the window in the returned snapshot.
+    func setSymbolMenu(_ on: Bool) -> CoreResult? {
+        symbolMenuOn = on
+        halfPunctStore.symbolMenu = on
+        defer { changed() }
+        return engine?.setSymbolMenu(on)
     }
 
     /// The settings window's 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): stored, and sent to the engine, whose next Space reads it.
@@ -2465,6 +2497,10 @@ public final class Shell {
         if case .failed(let c) = e.setCtrlPunct(ctrlPunctOn) {
             Log.shell.error("shanjie_engine_set_ctrl_punct failed, code \(c)")
         }
+        // And the two-level symbol menu (docs/spec/keys-and-composition.md §4.1.2), every time: off by default on macOS.
+        if case .failed(let c) = e.setSymbolMenu(symbolMenuOn) {
+            Log.shell.error("shanjie_engine_set_symbol_menu failed, code \(c)")
+        }
         // And the Space preference (§4.1.4), every time: the core's default is the rules as they are.
         if case .failed(let c) = e.setSpaceBehavior(spaceBehavior) {
             Log.shell.error("shanjie_engine_set_space_behavior failed, code \(c)")
@@ -2737,8 +2773,8 @@ public final class Shell {
     /// What a setting that lives in the engine's construction and needs the old engine gone first (the layout) does: commit the
     /// composition to its owner (or drop an orphan), apply the change, build a new engine here and now. A word pack switch does not come through here (`packsChanged`).
     private func commitThenRebuild(_ apply: () -> Void) {
-        if composing {
-            if let o = owner { o.finish(mode: 0) } else { discardOrphan() }
+        if composing || candidateSelected >= 0 {
+            if let o = owner { o.finish(mode: composing ? 0 : 1) } else { discardOrphan() }
         }
         apply()
         build()
@@ -2833,7 +2869,7 @@ public final class Session {
     /// docs/spec/macos-shell.md §2.2: weak references already read nil here, so an owner that reads nil while the
     /// composition is non-empty means this session (or an earlier owner) is gone: discard.
     isolated deinit {
-        if shell.owner == nil && shell.composing { shell.discardOrphan() }
+        if shell.owner == nil && (shell.composing || shell.candidateSelected >= 0) { shell.discardOrphan() }
     }
 
     // MARK: IMK callbacks
@@ -2874,9 +2910,9 @@ public final class Session {
             let now = shell.idleClock()
             let due = shell.lastTypingAt.map { now - $0 >= Shell.modeHintIdleSeconds } ?? true
             shell.lastTypingAt = now
-            showModeHint = due && !shell.composing && shell.shiftToggleOn
+            showModeHint = due && !shell.composing && shell.candidateSelected < 0 && shell.shiftToggleOn
         }
-        defer { if showModeHint { showCaretHint(shell.engineAscii ? "英" : "中") } }
+        defer { if showModeHint && (shell.composing || shell.candidateSelected < 0) { showCaretHint(shell.engineAscii ? "英" : "中") } }
         // docs/spec/keys-and-composition.md §9.2: English state with nothing composed: keys go to the app, not through the core, except the first letter
         // or digit after a Han character when cjk-spacing is on (`asciiSpacing`, docs/spec/english-mixed.md §9).
         // Rule 1o there (docs/spec/keys-and-composition.md §9.2): Option with a key of the main block types the character the key gives without Option, as Apple
@@ -2906,7 +2942,11 @@ public final class Session {
                   : (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
         else {
             // nil, or a key outside the tables: never sent to the core.
-            if shell.composing { finish(mode: 0) }
+            if shell.composing {
+                finish(mode: 0)
+            } else if shell.candidateSelected >= 0 {
+                finish(mode: 1)
+            }
             return false
         }
         // docs/spec/keys-and-composition.md §7.3: after claim/applyProfile/syncAscii (a profile change would stale the job), right before
@@ -2989,7 +3029,11 @@ public final class Session {
         }
         let app = asciiApp(bundle)
         let on = !shell.asciiApps.contains(app)
-        if on && shell.composing && !shell.asciiOn { finish(mode: 2) }
+        if on && shell.composing && !shell.asciiOn {
+            finish(mode: 2)
+        } else if on && !shell.composing && shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         if on { shell.asciiApps.insert(app) } else { shell.asciiApps.remove(app) }
         pushAscii(on)
         shell.lastTypingAt = shell.idleClock()  // docs/spec/english-mixed.md §11: this hint already shows the mode
@@ -3083,25 +3127,38 @@ public final class Session {
         }
         guard shell.owner === self else { return }
         // Never send the composition into a field that has just turned secure.
-        if shell.composing { finish(mode: shell.isSecureInput() ? 1 : 0) }
+        if shell.composing {
+            finish(mode: shell.isSecureInput() ? 1 : 0)
+        } else if shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         shell.hideCandidates()
         if !shell.composing { shell.ensureIdleTrimArmed() }
     }
 
     public func commitComposition() {
         guard shell.owner === self else { return }
-        if shell.composing { finish(mode: 0) }
+        if shell.composing {
+            finish(mode: 0)
+        } else if shell.candidateSelected >= 0 {
+            finish(mode: 1)
+        }
         shell.hideCandidates()
     }
 
     /// A mouse click on a candidate (docs/spec/macos-shell.md §8.1): `i` is its position in the output the panel
     /// shows. The core picks it through the same path as Enter and checks the range (code 2 leaves
     /// everything as it was); the learning gate is sampled first, as for a key.
-    /// Returns whether a pick was sent to the core (false: not the owner, or the hint is what the panel shows).
+    /// Returns whether a pick was sent to the core (false: not the owner, the hint is what the panel shows, or S0 turned secure).
     @discardableResult
     public func candidateSelected(at i: Int) -> Bool {
         // The hint is on the panel, not a list: a click on it picks nothing and never reaches the core.
         guard shell.owner === self, let engine = shell.engine, !shell.hintShown else { return false }
+        // SEC-SM-05: if an S0 symbol menu click arrives after the field turned secure, discard and close without picking.
+        if !shell.composing && shell.isSecureInput() {
+            finish(mode: 1)
+            return false
+        }
         // docs/spec/macos-shell.md §14.3: while the row on screen is the previous one, waiting for its job, a click on it picks nothing (the row it shows is not the engine's).
         if shell.predWaiting && shell.rowShown { return true }
         applyLearningGate(engine)
@@ -3125,8 +3182,12 @@ public final class Session {
     @discardableResult
     func claim() -> Bool {
         guard shell.owner !== self else { return false }
-        if shell.composing {
-            if let previous = shell.owner { previous.finish(mode: 0) } else { shell.discardOrphan() }
+        if shell.composing || shell.candidateSelected >= 0 {
+            if let previous = shell.owner {
+                previous.finish(mode: shell.composing ? 0 : 1)
+            } else {
+                shell.discardOrphan()
+            }
         }
         shell.owner?.spacingPrev = nil
         spacingPrev = nil
@@ -3258,6 +3319,15 @@ public final class Session {
     /// 用 Ctrl 打全形標點: nothing shown changes, so only a failure is handled.
     func applyCtrlPunct(_ on: Bool) {
         if case .failed(let c)? = shell.setCtrlPunct(on) { _ = fail(c) }
+    }
+
+    /// 按 `` ` `` 開啟特殊符號表: turning it off while the symbol menu is open closes the window at once.
+    func applySymbolMenu(_ on: Bool) {
+        switch shell.setSymbolMenu(on) {
+        case .ok(let o)? where shell.owner === self: apply(o)
+        case .failed(let c)?: _ = fail(c)
+        default: break
+        }
     }
 
     /// 空白鍵: nothing shown changes, so only a failure is handled.
@@ -3404,9 +3474,15 @@ public final class Session {
         // 1o's Option keys and, with set_ctrl_punct, rule 1m's Control keys) start it without a left context.
         // docs/spec/english-mixed.md §9: p starts as unknown for every key that may start a composition, modifiers or not, and is
         // taken from the same read.
-        if !shell.composing {
+        let opensSymbolMenu = shell.symbolMenuOn
+            && !shell.engineAscii
+            && shell.mode.layout <= 1
+            && key.kind == KeyMap.char
+            && key.modifiers == 0
+            && key.ch == 0x60
+        if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
-            if key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
+            if !opensSymbolMenu && key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
@@ -3527,7 +3603,12 @@ public final class Session {
             } else {
                 shell.hintAnchor = nil
                 let rect: NSRect?
-                if let c = shell.lineCache, c.preedit == o.preedit, c.cursor == cursor {
+                if o.preedit.isEmpty {
+                    // S0 candidate popup (two-level symbol menu with empty marked text): lineRect(cursor:) returns nil
+                    // when markedRange().length == 0, so query caretRect() and never reuse a stale preedit lineCache.
+                    shell.lineCache = nil
+                    rect = client.caretRect()
+                } else if let c = shell.lineCache, c.preedit == o.preedit, c.cursor == cursor {
                     rect = c.rect
                 } else {
                     rect = client.lineRect(cursor: cursor)

@@ -27,6 +27,7 @@ struct SettingsData {
     uint8_t layout = 0;
     uint8_t punct_layout = 0;
     bool ctrl_punct = false;
+    bool symbol_menu = false;
     uint8_t space_behavior = 0;
     bool shift_enter_commit_only = false;
     bool half_punct = false;
@@ -186,6 +187,7 @@ inline AppState LoadInitialState() {
             dst.punct_layout = static_cast<uint8_t>((v == 0u || v == 1u || v == 3u) ? v : 0u);
         }
         if (auto* p = s->Get("ctrl_punct")) dst.ctrl_punct = p->AsBool(false);
+        if (auto* p = s->Get("symbol_menu")) dst.symbol_menu = p->AsBool(false);
         if (auto* p = s->Get("space_behavior")) dst.space_behavior = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("shift_enter_commit_only")) dst.shift_enter_commit_only = p->AsBool(false);
         if (auto* p = s->Get("half_punct")) dst.half_punct = p->AsBool(false);

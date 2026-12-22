@@ -17,6 +17,9 @@ pub mod block_cache_probe {
     pub fn stats() -> (u64, u64) {
         crate::block_cache::stats()
     }
+    pub fn direct_reads() -> u64 {
+        crate::block_cache::direct_reads()
+    }
 }
 pub mod colloquial;
 pub mod digits;
@@ -41,6 +44,7 @@ pub mod pinyin;
 pub mod predict;
 pub mod predidx;
 pub mod reading;
+mod sha256_hw;
 pub mod symbols;
 pub mod tinylm;
 pub mod tone3;

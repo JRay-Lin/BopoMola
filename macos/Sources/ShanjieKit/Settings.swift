@@ -71,7 +71,7 @@ public final class SettingsHost {
             (.acgPack, shell.acgPackOn), (.quotePack, shell.quotePackOn), (.itPack, shell.itPackOn), (.beautyPack, shell.beautyPackOn),
             (.memePack, shell.memePackOn), (.medicalPack, shell.medicalPackOn), (.legalPack, shell.legalPackOn),
             (.astroPack, shell.astroPackOn), (.acgmemePack, shell.acgmemePackOn), (.shiftEnterCommitOnly, shell.shiftEnterCommitOnly),
-            (.shiftToggle, shell.shiftToggleOn), (.halfPunct, shell.halfPunctOn), (.ctrlPunct, shell.ctrlPunctOn),
+            (.shiftToggle, shell.shiftToggleOn), (.halfPunct, shell.halfPunctOn), (.ctrlPunct, shell.ctrlPunctOn), (.symbolMenu, shell.symbolMenuOn),
             (.spacing, shell.spacingOn), (.candidateVertical, shell.candidateVertical), (.candidateForward, shell.candidateForward),
         ]
         for (k, v) in bools { s.setBool(k, v) }
@@ -240,6 +240,7 @@ public final class SettingsHost {
         case .shiftToggle: shell.applyShiftToggle(on)
         case .halfPunct: shell.applyHalfPunct(on)
         case .ctrlPunct: shell.applyCtrlPunct(on)
+        case .symbolMenu: shell.applySymbolMenu(on)
         case .spacing: shell.setSpacing(on)
         case .candidateVertical: shell.applyCandidateVertical(on)
         case .candidateForward: shell.applyCandidateForward(on)

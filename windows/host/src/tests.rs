@@ -582,6 +582,13 @@ fn may_eat_matches_the_core_in_both_schemes() {
                 s.ctrl_punct = true;
                 by_layout[layout as usize].push(s);
             }
+            if layout <= 1 {
+                let mut s = Settings::default();
+                s.key_scheme = scheme;
+                s.layout = layout;
+                s.symbol_menu = true;
+                by_layout[layout as usize].push(s);
+            }
         }
     }
     std::thread::scope(|scope| {
@@ -598,36 +605,52 @@ fn may_eat_matches_the_core_in_both_schemes() {
                         unsafe { core_ffi::shanjie_output_free(setter_out) };
                     }
                     check(setter_rc == 0, "shanjie_engine_set_ctrl_punct succeeds");
+                    let mut sym_out: *mut ShanjieOutput = ptr::null_mut();
+                    // SAFETY: `core.0` is exclusively owned by this test loop; `sym_out` is freed at once.
+                    let sym_rc = unsafe { core_ffi::shanjie_engine_set_symbol_menu(core.0, u32::from(s.symbol_menu), &mut sym_out) };
+                    if !sym_out.is_null() {
+                        // SAFETY: output returned by `shanjie_engine_set_symbol_menu`.
+                        unsafe { core_ffi::shanjie_output_free(sym_out) };
+                    }
+                    check(sym_rc == 0, "shanjie_engine_set_symbol_menu succeeds");
                     let cfg = s.to_client_config(1, 0, shanjie_win_proto::LEARNING_STATUS_UNAVAILABLE);
                     if s.layout == 1 {
                         for fw in [false, true] {
                             check(!may_eat(&cfg, false, false, fw, chr('5')) && !may_eat(&cfg, false, false, fw, chr('6')), "ETen S0 5 and 6 must return false");
                         }
                     }
-                    let states: [(&str, fn(&Direct), bool, bool); 4] = match s.layout {
-                        0 => [("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)],
-                        1 => [
+                    let open_s0_symbol_menu = |core: &Direct| {
+                        Direct::reset(core);
+                        let snap = core.key(chr('`'));
+                        check(snap.handled && snap.preedit.is_empty() && snap.selected == 0, "S0 symbol menu opens");
+                    };
+                    let mut states: Vec<(&str, fn(&Direct), bool, bool)> = match s.layout {
+                        0 => vec![("empty", Direct::reset, false, false), ("syllable", open_syllable, true, false), ("composition", open_composition, true, false), ("window", open_window, true, true)],
+                        1 => vec![
                             ("empty", Direct::reset, false, false),
                             ("syllable", open_syllable_eten, true, false),
                             ("composition", open_composition_eten, true, false),
                             ("window", open_window_eten, true, true),
                         ],
-                        2 => [
+                        2 => vec![
                             ("empty", Direct::reset, false, false),
                             ("syllable", open_syllable_flypy, true, false),
                             ("composition", open_composition_flypy, true, false),
                             ("window", open_window_flypy, true, true),
                         ],
-                        _ => [
+                        _ => vec![
                             ("empty", Direct::reset, false, false),
                             ("syllable", open_syllable_pinyin, true, false),
                             ("composition", open_composition_pinyin, true, false),
                             ("window", open_window_pinyin, true, true),
                         ],
                     };
+                    if s.symbol_menu && s.layout <= 1 {
+                        states.push(("symbol_menu", open_s0_symbol_menu, false, true));
+                    }
                     let (mut combos, mut eaten, mut taken) = (0u32, 0u32, 0u32);
                     for full_width in [false, true] {
-                        for (name, prepare, composing, window) in states {
+                        for &(name, prepare, composing, window) in &states {
                             for &vk in vks {
                                 for bits in 0..8u32 {
                                     let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
@@ -3476,8 +3499,26 @@ fn proto_18_full_width_pipe_lifecycle_and_sec03_isolation() {
     check(!ascii_out.core_error && ascii_out.full_width, "SetAscii stamps authoritative full_width=true");
     let _ = a.call(&ClientMsg::SetAscii { ctx: 10, on: false, allow_learning: false });
 
-    // 3. SEC-03: non-owner (connection B) SetFullWidth MUST NOT increment `activity_seq()` and MUST NOT touch owner A's full_width!
+    // `T_INSERT_SYMBOL` (`WIN-PUNCT-KEYPAD-1` §2.3 & §4): owner dispatch over the real named pipe
+    // exercises `server.rs` (`ZeroU16Buf`, `insert_symbol_with_auth`, `stamp_out_full_width`) and
+    // preserves authoritative `full_width = true` while inserting a surrogate-pair Emoji into preedit.
+    let ins_owner = match a.call(&ClientMsg::InsertSymbol { ctx: 10, symbol_utf16: w("😀"), allow_learning: false }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("owner InsertSymbol did not return Out"),
+    };
+    check(
+        ins_owner.handled && !ins_owner.core_error && !ins_owner.took_over && ins_owner.full_width && ins_owner.preedit.ends_with(&w("😀")),
+        "owner InsertSymbol over pipe inserts surrogate-pair Emoji and stamps full_width=true",
+    );
+
+    // 3. SEC-03: non-owner (connection B) SetFullWidth & InsertSymbol MUST NOT increment `activity_seq()` and MUST NOT touch owner A!
     let seq_before = engine::activity_seq();
+    let b_ins = match b.call(&ClientMsg::InsertSymbol { ctx: 99, symbol_utf16: w("，"), allow_learning: true }) {
+        ServerMsg::Out(o) => o,
+        _ => fail("non-owner InsertSymbol did not return Out"),
+    };
+    check(b_ins.took_over && b_ins.core_error && !b_ins.handled, "non-owner InsertSymbol over pipe returns took_over + core_error");
+    check(engine::activity_seq() == seq_before, "non-owner InsertSymbol over pipe MUST NOT increment activity_seq()");
     let b_fw = match b.call(&ClientMsg::SetFullWidth { ctx: 99, on: false }) {
         ServerMsg::Out(o) => o,
         _ => fail("non-owner SetFullWidth did not return Out"),

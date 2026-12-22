@@ -289,6 +289,13 @@ struct SettingsPageForm: View {
                     Toggle(SettingsModel.ctrlPunctTitle, isOn: Binding(get: { model.ctrlPunct }, set: { model.setCtrlPunct($0) }))
                     Text(SettingsModel.ctrlPunctNote)
                         .font(.caption).foregroundStyle(.secondary)
+                    // docs/spec/keys-and-composition.md §4.1.2: two-level symbol menu on plain backtick; greyed in Double Pinyin and Hanyu Pinyin.
+                    Group {
+                        Toggle(SettingsModel.symbolMenuTitle, isOn: Binding(get: { model.symbolMenu }, set: { model.setSymbolMenu($0) }))
+                        Text(SettingsModel.symbolMenuNote)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .disabled(!model.symbolMenuEnabled)
                     // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
                     Group {
                         Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {

@@ -86,6 +86,7 @@
       <!-- docs/spec/english-mixed.md §1.2: sorted binary image of english.tsv (build-msi.ps1 builds it into the binaries folder; english.tsv stays installed). -->
       <Component Id="CLexEngAuto" Directory="LexiconDir" Guid="*"><File Id="FLexEngAuto" Source="$(var.Bin)\english-auto.sjea" KeyPath="yes" /></Component>
       <Component Id="CLexMixed" Directory="LexiconDir" Guid="*"><File Id="FLexMixed" Source="$(var.Repo)\data\lexicon\mixed-words.tsv" KeyPath="yes" /></Component>
+      <Component Id="CLexChewingSymbols" Directory="LexiconDir" Guid="*"><File Id="FLexChewingSymbols" Source="$(var.Repo)\data\lexicon\chewing-symbols.dat" KeyPath="yes" /></Component>
 
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAcgSources" Directory="PacksDir" Guid="*"><File Id="FPackAcgSources" Source="$(var.Repo)\data\packs\acg-sources.tsv" KeyPath="yes" /></Component>
@@ -144,6 +145,7 @@
       <Component Id="CLicColloquial" Directory="LicensesDir" Guid="*"><File Id="FLicColloquial" Source="$(var.Repo)\data\lm\colloquial-attribution.tsv" KeyPath="yes" /></Component>
       <Component Id="CLicCcBySa" Directory="LicensesDir" Guid="*"><File Id="FLicCcBySa" Source="$(var.Gen)\CC-BY-SA-4.0-attribution.txt" KeyPath="yes" /></Component>
       <Component Id="CLicOpencc" Directory="LicensesDir" Guid="*" Win64="yes"><File Id="FLicOpencc" Source="$(var.Repo)\LICENSES\OpenCC-Apache-2.0.txt" KeyPath="yes" /></Component>
+      <Component Id="CLicChewingSymbols" Directory="LicensesDir" Guid="*"><File Id="FLicChewingSymbols" Source="$(var.Repo)\LICENSES\libchewing-data-CC-BY-4.0.txt" KeyPath="yes" /></Component>
       <Component Id="CLicOfl" Directory="LicensesDir" Guid="*" Win64="yes"><File Id="FLicOfl" Source="$(var.Repo)\LICENSES\NotoSerifTC-OFL-1.1.txt" KeyPath="yes" /></Component>
 
       <!-- Modular self-contained Windows App SDK (WinUI 3) payload for shanjie-settings.exe (generated into winui-payload.wxs by build-msi.ps1). -->

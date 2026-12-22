@@ -10,16 +10,20 @@
 set -euo pipefail
 PY="$1"
 C=/usr/share/ibus/component/bopomola.xml
+LIBEXEC_DIR="${BOPOMOLA_LIBEXEC_DIR:-/usr/libexec/bopomola}"
 [ "$(id -u)" != 0 ] || { echo "FAIL run as an ordinary user, not root"; exit 2; }
-# The component runs exactly the installed engine, and no placeholder is left.
-python3 - "$C" <<'EOF'
+# The component runs exactly the installed engine and setup path, and no placeholder is left.
+python3 - "$C" "$LIBEXEC_DIR" <<'EOF'
 import re, sys, xml.etree.ElementTree as ET
-path = sys.argv[1]
+path, libexec_dir = sys.argv[1], sys.argv[2]
 text = open(path, encoding="utf-8").read()
-exec_ = ET.parse(path).getroot().findtext("exec")
-assert exec_ == "/usr/libexec/bopomola/bopomola-engine --ibus", f"component <exec> is {exec_!r}"
+root = ET.parse(path).getroot()
+exec_ = root.findtext("exec")
+assert exec_ == f"{libexec_dir}/bopomola-engine --ibus", f"component <exec> is {exec_!r}"
+setup_ = root.findtext(".//setup")
+assert setup_ == f"{libexec_dir}/bopomola-settings", f"component <setup> is {setup_!r}"
 assert not re.search(r"@[A-Za-z_]+@", text), "a @...@ placeholder is left in the component"
-print("PASS component <exec> is the installed engine, no placeholder")
+print(f"PASS component <exec> and <setup> use {libexec_dir}, no placeholder")
 EOF
 T=$(mktemp -d)
 cat > "$T/inner.sh" <<'EOF'

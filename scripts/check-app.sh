@@ -59,6 +59,7 @@ fi
 [ "$(pb InputMethodServerControllerClass)" = ShanjieInputController ] || fail "InputMethodServerControllerClass"
 [ "$(pb InputMethodServerDelegateClass)" = ShanjieInputController ] || fail "InputMethodServerDelegateClass"
 [ "$(pb LSUIElement)" = true ] || fail "LSUIElement"
+[ "$(pb LSEnvironment:MallocSpaceEfficient)" = 1 ] || fail "LSEnvironment:MallocSpaceEfficient"
 # Exactly one input mode: its entries are the only lines indented by one level.
 [ "$(pb ComponentInputModeDict:tsInputModeListKey | grep -E '^    [^ }]' | sed 's/ = .*//')" = "    $MODE" ] \
   || fail "the input mode list is not exactly $MODE"
