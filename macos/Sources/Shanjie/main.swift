@@ -454,6 +454,8 @@ func runServer() -> Never {
 #if SHANJIE_TIMING
     Timing.start()
 #endif
+    // SPIKE ghost text: the overlay on and the small model ordering the row, from the first launch.
+    UserDefaults.standard.register(defaults: ["ghostSpike": 1, "predictionModel": true])
     // docs/spec/macos-shell.md §2.2: the engine is built after the IMK server exists.
     let panel = CandidatePanelAdapter()
     let shiftHint = ShiftHintAdapter()
@@ -474,6 +476,9 @@ func runServer() -> Never {
         halfPunctStore: DefaultsHalfPunctStore(),
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
+    App.shell?.ghostPanel = GhostAdapter()
+    App.shell?.ghostScreen = ScreenAdapter()
+    if #available(macOS 26.0, *) { App.shell?.ghostCompleter = AppleCompleter() }
     App.shell?.onTrimMemory = {
         panel.trimIfHidden()
         shiftHint.trimIfHidden()

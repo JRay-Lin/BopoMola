@@ -282,6 +282,7 @@ public final class SettingsPipe {
         case .fuzzy(let bit, _): return "fuzzy.\(bit)"
         case .halfPunctBit(let bit, _): return "half.\(bit)"
         case .glassTint: return "glassTint"
+        case .ghostStrength: return "ghostStrength"
         }
     }
 }

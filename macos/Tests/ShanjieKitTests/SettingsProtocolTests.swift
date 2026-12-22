@@ -22,6 +22,8 @@ final class SettingsProtocolTests: XCTestCase {
         c += SettingChange.fuzzyBits.flatMap { b in [SettingsCommand.set(.fuzzy(bit: b, on: true)), .set(.fuzzy(bit: b, on: false))] }
         c += SettingChange.halfPunctBits.map { .set(.halfPunctBit(bit: $0, on: $0 % 2 == 0)) }
         c += [0, 0.25, 1].map { .set(.glassTint($0)) }
+        c += (0...2).map { .set(.ghostStrength($0)) }
+        c += ScreenAction.allCases.map { .screen($0) }
         return c
     }
 
@@ -83,6 +85,7 @@ final class SettingsProtocolTests: XCTestCase {
         refuse(#"{"t":"set","k":"halfPunctBit","bit":27,"v":true}"#)   // out of 0..<27
         refuse(#"{"t":"set","k":"glassTint","v":"0.5"}"#)
         refuse(#"{"t":"set","k":"glassTint","v":true}"#)
+        refuse(#"{"t":"set","k":"ghostStrength","v":3}"#)
         refuse(#"{"t":"set","k":"glassTint","v":1e999}"#)              // infinite
         refuse(#"{"t":"removeAppProfile","bundle":""}"#)
         refuse("{\"t\":\"removeAppProfile\",\"bundle\":\"" + String(repeating: "a", count: 256) + "\"}")
@@ -119,10 +122,10 @@ final class SettingsProtocolTests: XCTestCase {
         m.setShiftEnterCommitOnly(true); m.setShiftToggle(true); m.setShiftSide(.left); m.setPunctLayout(.mcbopomofo)
         m.setHalfPunct(true); m.setHalfPunct(bit: 3, true); m.resetHalfPunctMask(); m.setCtrlPunct(true); m.setSymbolMenu(true); m.setSpaceBehavior(.commit)
         m.setBackupExcluded(true)
-        m.setGlassTint(0.3); m.setCandidateVertical(true); m.setCandidateForward(true); m.setProfileMode(.chat)
+        m.setGlassTint(0.3); m.setGhostStrength(2); m.setCandidateVertical(true); m.setCandidateForward(true); m.setProfileMode(.chat)
         m.removeAppProfile("com.apple.TextEdit"); m.clear(); m.refreshExternal(); m.setDiagLog(false); m.openDiagPreview()
         m.apply(.diagPreview(id: 9, text: "x")); m.copyDiagPreview(); m.openDiagPreview(); m.apply(.diagPreview(id: 10, text: "y"))
-        m.closeDiagPreview(); m.checkNow(); m.setAutoCheck(true); m.setNotify(true); m.installUpdate(); m.openNotificationSettings()
+        m.closeDiagPreview(); m.checkNow(); m.setAutoCheck(true); m.setNotify(true); m.installUpdate(); m.openNotificationSettings(); m.performScreen(.screen)
 
         func kind(_ c: SettingsCommand) -> String {
             if case .set(let s) = c {
@@ -136,6 +139,7 @@ final class SettingsProtocolTests: XCTestCase {
                 case .fuzzy: return "set.fuzzy"
                 case .halfPunctBit: return "set.halfPunctBit"
                 case .glassTint: return "set.glassTint"
+                case .ghostStrength: return "set.ghostStrength"
                 }
             }
             return String(String(describing: c).prefix { $0 != "(" })

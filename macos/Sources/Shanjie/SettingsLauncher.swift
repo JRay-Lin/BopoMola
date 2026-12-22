@@ -233,7 +233,7 @@ final class SettingsLauncher {
             case .refreshExternal, .checkNow:
                 if throttled(c, Self.debounce) { continue }
                 host.apply(c)
-            case .diagPreview, .install, .openNotificationSettings, .clearLearning:
+            case .diagPreview, .install, .openNotificationSettings, .clearLearning, .screen:
                 if throttled(c, Self.heavyInterval) { continue }
                 host.apply(c)
             default: host.apply(c)

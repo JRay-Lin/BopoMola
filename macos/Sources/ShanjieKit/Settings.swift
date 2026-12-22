@@ -79,6 +79,7 @@ public final class SettingsHost {
         s.halfPunctMask = shell.halfPunctMask
         s.spaceBehavior = shell.spaceBehavior
         s.glassTint = shell.glassTint
+        s.ghostStrength = shell.ghostStrength
         s.profileMode = shell.profileMode
         s.appProfiles = shell.appProfiles.keys.sorted().map { AppProfileRow(bundle: $0, chat: shell.appProfiles[$0] == Shell.chat) }
         s.showsAbbreviation = shell.showsAbbreviation
@@ -90,11 +91,17 @@ public final class SettingsHost {
         return s
     }
 
+    /// SPIKE screen context: the helper's last answer; asked again on every `refreshExternal`.
+    private var screenPermissions: (accessibility: Bool, screen: Bool)?
+
     /// State the Shell does not announce: secure input, the backup flag (a resourceValues read), the core's write status, the log.
     public func status() -> SettingsStatus {
         var s = SettingsStatus()
         s.backupExcluded = shell.backupExcluded
         s.pausedSecure = shell.isSecureInput()
+        s.screenHelper = screenPermissions != nil
+        s.screenAccessibility = screenPermissions?.accessibility ?? false
+        s.screenCapture = screenPermissions?.screen ?? false
         s.unavailable = shell.learningUnavailable
         s.diagLog = shell.diag.enabled
         s.diagLogEmpty = shell.diag.isEmpty
@@ -150,9 +157,14 @@ public final class SettingsHost {
             guard let u = shell.updates, u.available != nil else { return }
             u.install()
         case .openNotificationSettings: shell.updates?.openNotificationSettings()
+        case .screen(let a): shell.ghostScreen?.perform(a)
         case .resetHalfPunctMask: shell.applyHalfPunctMask(CoreEngine.halfPunctDefaultMask)
         case .refreshExternal:
             sendStatus()
+            shell.ghostScreen?.permissions { [weak self] accessibility, screen in
+                self?.screenPermissions = (accessibility, screen)
+                self?.sendStatus()
+            }
             // docs/spec/install-and-update.md §3.8: the user may have just changed it in System Settings and come back.
             shell.updates?.refreshPermission()
         }
@@ -173,6 +185,7 @@ public final class SettingsHost {
             let b = UInt32(1) << UInt32(bit)
             shell.applyHalfPunctMask(on ? (shell.halfPunctMask | b) : (shell.halfPunctMask & ~b))
         case .glassTint(let v): shell.setGlassTint(v)
+        case .ghostStrength(let v): shell.setGhostStrength(v)
         }
     }
 
