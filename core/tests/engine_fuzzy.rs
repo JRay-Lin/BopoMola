@@ -707,6 +707,18 @@ fn the_flags_choose_the_table_and_its_penalty() {
     assert!(core::fuzzy::DELTA_ONE_SYM > core::fuzzy::DELTA_ADJACENT, "the adjacent-key reading ranks above the wider net");
 }
 
+/// docs/spec/decoder.md §6.1: with bits 4 and 5 both on, the window of an accepted ㄅㄩ lists 憋, a word of the adjacent reading ㄅㄧㄝ.
+#[test]
+fn both_bits_list_the_adjacent_words_in_the_window() {
+    premises();
+    let mut e = engine(Layout::Standard, ONE | FUZZY_ADJACENT, false);
+    e.set_prediction(false).unwrap();
+    type_syls_in(&mut e, Layout::Standard, &[UNKNOWN]);
+    let o = press(&mut e, KeyKind::Space);
+    let list = window_list(&mut e, o);
+    assert!(list.iter().any(|w| w == "憋"), "{list:?}");
+}
+
 // ---- the English guard (docs/spec/keys-and-composition.md §3.3) ----
 
 /// The engine with the macOS defaults of English mixing (§4.1: english on, overwrite off, key order on, reversal guard on) and the flags.
