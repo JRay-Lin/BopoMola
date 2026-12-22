@@ -68,7 +68,7 @@ override_dh_auto_build:
 	bash packaging/linux/vendored-licenses.sh --package bopomola-fcitx5-client debian/vendored-crates-fcitx5.txt
 	test -s debian/vendored-crates-fcitx5.txt && grep -q '^libc ' debian/vendored-crates-fcitx5.txt
 	! grep -q '^libadwaita ' debian/vendored-crates-fcitx5.txt
-	sed -e 's|@ENGINE@|$(ENGINE)|' -e 's|<version>0.0.0</version>|<version>$(VERSION)</version>|' \
+	sed -e 's|@ENGINE@|$(ENGINE)|' -e 's|@SETTINGS@|$(SETTINGS)|' -e 's|<version>0.0.0</version>|<version>$(VERSION)</version>|' \
 	  linux/engine/data/bopomola.xml.in > debian/bopomola.xml
 	grep -qF '<version>$(VERSION)</version>' debian/bopomola.xml
 	! grep -q '@[A-Za-z_]*@' debian/bopomola.xml

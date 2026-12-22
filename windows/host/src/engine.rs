@@ -1137,6 +1137,7 @@ pub(crate) fn affects_in_place_setter(a: &Settings, b: &Settings) -> bool {
         || a.abbreviation != b.abbreviation
         || a.punct_layout.min(3) != b.punct_layout.min(3)
         || a.ctrl_punct != b.ctrl_punct
+        || a.symbol_menu != b.symbol_menu
         || a.space_behavior.min(2) != b.space_behavior.min(2)
         || a.effective_half_punct_mask() != b.effective_half_punct_mask()
         || affects_w3_english_setter(a, b)
@@ -1204,6 +1205,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
     let abbr = u32::from(s.abbreviation);
     let punct_layout = u32::from(s.punct_layout.min(3));
     let ctrl_punct = u32::from(s.ctrl_punct);
+    let symbol_menu = u32::from(s.symbol_menu);
     let space_behavior = u32::from(s.space_behavior.min(2));
     let half_punct = s.effective_half_punct_mask();
     let english = u32::from(s.english);
@@ -1225,6 +1227,7 @@ unsafe fn apply_active_setters_raw(e: *mut ShanjieEngine, s: &Settings) -> bool 
             && snap(|o| core_ffi::shanjie_engine_set_abbreviation(e, abbr, o))
             && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, punct_layout, o))
             && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, ctrl_punct, o))
+            && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, symbol_menu, o))
             && snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, space_behavior, o))
             && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, half_punct, o))
             && snap(|o| core_ffi::shanjie_engine_set_english(e, english, o))
@@ -1382,6 +1385,9 @@ unsafe fn apply_changed_setters_raw(e: *mut ShanjieEngine, old: &Settings, new: 
         if old.ctrl_punct != new.ctrl_punct {
             let _ = snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(new.ctrl_punct), o));
         }
+        if old.symbol_menu != new.symbol_menu {
+            let _ = snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(new.symbol_menu), o));
+        }
         if old.space_behavior.min(2) != new.space_behavior.min(2) {
             let _ = snap(|o| core_ffi::shanjie_engine_set_space_behavior(e, u32::from(new.space_behavior.min(2)), o));
         }
@@ -1458,6 +1464,13 @@ pub(crate) fn apply_settings_in_place_with_payload(new: &Settings, payload: &Shu
                 }
                 if old.affects_shuangpin(new) {
                     apply_shuangpin_locked(&mut g, payload, true);
+                }
+                // SEC-SM-04: turning off `symbol_menu` closes an S0 symbol menu (`c.sym != 0`) inside the core,
+                // so clear host composition/window/snapshot bookkeeping when preedit is empty.
+                if !new.symbol_menu && g.preedit_len == 0 && g.window {
+                    g.composing = false;
+                    g.window = false;
+                    g.snap = None;
                 }
                 // Re-read after setters: `set_english(false)` / `set_abbreviation(true)` can flush an open run and rewrite the learning store.
                 next_cfg.learning_status_flags = compute_learning_status_flags(&g);
@@ -2652,6 +2665,125 @@ pub fn key(me: Owner, k: Key) -> Answer {
     key_with_context_and_auth(me, k, ClientPolicy::chat_desktop(), &[], LearnAuth { write: false, read: true })
 }
 
+/// Zeroes a temporary UTF-8 byte buffer on every exit path (R2 / `[F8]`).
+struct ZeroUtf8Buf(Vec<u8>);
+
+impl Drop for ZeroUtf8Buf {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+/// Inserts a validated punctuation/symbol UTF-16 slice for `me` with verified learning authority (`WIN-PUNCT-KEYPAD-1` §2.3, `[F2]`, `[F8]`):
+/// - If `g.owner != Some(me)`: zero side effects (does NOT call `touch_activity()`), returns
+///   `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
+/// - Monotonically narrows `LearnAuth`: `set_learning_read(auth.read)` and
+///   `set_learning(auth.write && g.ctx_allow_learning)` so overflow commits in sensitive/private fields never learn.
+/// - Converts `symbol_utf16` to a temporary UTF-8 buffer wrapped in `ZeroUtf8Buf` (zeroed on every exit path),
+///   calls `shanjie_engine_insert_symbol`, drains `RR`/`PRED` and promotes `pending_eng` outside `SHARED` via
+///   `take_jobs_after_engine_call`.
+pub fn insert_symbol_with_auth(me: Owner, symbol_utf16: &[u16], auth: LearnAuth) -> Answer {
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return Answer::Busy,
+        Err(TryLockError::Poisoned(_)) => exit(EXIT_POISONED),
+    };
+    if g.eng.is_none() {
+        return Answer::NotReady;
+    }
+    if g.owner != Some(me) {
+        let mut o = empty_out(false);
+        o.config_gen = g.config_gen;
+        o.core_error = true;
+        o.took_over = true;
+        return Answer::Out(o);
+    }
+    g.snap = None;
+    let Some(e) = g.eng.as_ref().map(EngineBox::as_ptr) else {
+        return Answer::NotReady;
+    };
+    touch_activity();
+    if !shanjie_win_proto::symbol_utf16_ok(symbol_utf16) {
+        let pred_owed = unsafe { pred_pending_raw(e) };
+        let pending = rr().pending(me);
+        let pred_pending = pred_owed || pred::pending(me);
+        let cfg_gen = g.config_gen;
+        drop(g);
+        return Answer::Out(wire(cfg_gen, false, None, pending, pred_pending));
+    }
+    let Ok(sym_str) = String::from_utf16(symbol_utf16) else {
+        let pred_owed = unsafe { pred_pending_raw(e) };
+        let pending = rr().pending(me);
+        let pred_pending = pred_owed || pred::pending(me);
+        let cfg_gen = g.config_gen;
+        drop(g);
+        return Answer::Out(wire(cfg_gen, false, None, pending, pred_pending));
+    };
+    let utf8 = ZeroUtf8Buf(sym_str.into_bytes());
+    let allow_write = auth.write && g.ctx_allow_learning;
+    // SAFETY: `e` is the live `g.eng` under `SHARED`.
+    unsafe {
+        let _ = core_ffi::shanjie_engine_set_learning_read(e, u32::from(auth.read));
+        let _ = core_ffi::shanjie_engine_set_learning(e, u32::from(allow_write));
+    }
+    let mut o_ptr: *mut ShanjieOutput = ptr::null_mut();
+    // SAFETY: `e` is the live `g.eng` under `SHARED`; `utf8.0` is valid UTF-8 of 1..=32 bytes; `o_ptr` is a valid out pointer.
+    let rc = unsafe { core_ffi::shanjie_engine_insert_symbol(e, utf8.0.as_ptr(), utf8.0.len(), &mut o_ptr) };
+    drop(utf8);
+    // SAFETY: output of the call above, copied and freed once.
+    let out = unsafe { copy_out(e, o_ptr) };
+    sync_learning_flags_if_changed(&mut g);
+    match rc {
+        0 => {
+            if let Some(o) = &out {
+                g.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
+                g.window = o.candidate_selected >= 0;
+                g.preedit_len = o.preedit.len();
+                g.selected_top = o.candidate_selected == 0 && o.candidate_first == 0 && o.candidate_columns == 0;
+                g.space_commits_ready = space_commits_ready_from(o);
+            } else {
+                g.composing = false;
+                g.window = false;
+                g.preedit_len = 0;
+                g.selected_top = false;
+                g.space_commits_ready = false;
+            }
+            // SAFETY: `e` is still the live `g.eng` under `SHARED`.
+            let (jobs_ok, old_eng) = unsafe { take_jobs_after_engine_call(&mut g, e, me, out.as_ref()) };
+            let pending = rr().pending(me);
+            let pred_pending = if jobs_ok && old_eng.is_none() { (unsafe { pred_pending_raw(e) }) || pred::pending(me) } else { false };
+            let cfg_gen = g.config_gen;
+            drop(g);
+            drop_displaced_engines(old_eng, None);
+            Answer::Out(wire(cfg_gen, false, out, pending, pred_pending))
+        }
+        2 => {
+            let pred_owed = unsafe { pred_pending_raw(e) };
+            if !pred_owed {
+                pred::discard();
+            }
+            let pending = rr().pending(me);
+            let pred_pending = pred_owed || pred::pending(me);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            Answer::Out(wire(cfg_gen, false, None, pending, pred_pending))
+        }
+        _ => {
+            // SAFETY: `e` is live under `SHARED`.
+            unsafe {
+                let _ = core_ffi::shanjie_engine_set_left_context(e, ptr::null());
+            }
+            own(&mut g, None);
+            let old_eng = promote_pending(&mut g);
+            let cfg_gen = g.config_gen;
+            drop(g);
+            drop_displaced_engines(old_eng, None);
+            Answer::Out(wire(cfg_gen, false, None, false, false))
+        }
+    }
+}
+
 /// Mouse pick of index `index` for `me` with verified learning authority (WIN-W2 §1.1, WIN-W4 §1.2):
 /// - If `g.owner != Some(me)`: touches nothing and returns `Out { ran: true, core_error: true, took_over: true, handled: false, .. }`.
 /// - If `g.owner == Some(me)`: NEVER calls `catch_up()`; enforces `set_learning_read(auth.read)` and
@@ -3693,6 +3825,7 @@ mod tests {
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
                     && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(s.symbol_menu), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -3868,6 +4001,7 @@ mod tests {
             let applied = unsafe {
                 snap(|o| core_ffi::shanjie_engine_set_key_scheme(e, u32::from(s.key_scheme), o))
                     && snap(|o| core_ffi::shanjie_engine_set_ctrl_punct(e, u32::from(s.ctrl_punct), o))
+                    && snap(|o| core_ffi::shanjie_engine_set_symbol_menu(e, u32::from(s.symbol_menu), o))
                     && snap(|o| core_ffi::shanjie_engine_set_punct_layout(e, u32::from(s.punct_layout), o))
                     && snap(|o| core_ffi::shanjie_engine_set_half_punct(e, s.effective_half_punct_mask(), o))
                     && snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(s.english), o))
@@ -4297,5 +4431,387 @@ mod tests {
             after_commit.handled && after_commit.commit == "nihao" && after_commit.preedit.is_empty(),
             "normal Pinyin Shift+Enter still commits raw letters under ShiftEnterCommitOnly",
         );
+    }
+
+    #[test]
+    fn symbol_menu_in_place_hot_reload_and_s0_may_eat() {
+        use crate::keys::{map_key, may_eat, may_eat_either, passthrough_ascii, Mods};
+
+        // 1. Settings classification: `symbol_menu` is in-place only (not rebuild, not ClientConfig).
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.symbol_menu = true;
+        check(affects_in_place_setter(&a, &b), "symbol_menu affects in-place setter");
+        check(!affects_rebuild(&a, &b), "symbol_menu does not trigger engine rebuild");
+        check(!a.affects_client_config(&b), "symbol_menu does not alter ClientConfig (PROTO stays 18)");
+
+        // 2. Live host in-place hot-reload: does not bump eng_gen, and turning off while S0 symbol menu
+        //    is open clears g.composing and g.window (SEC-SM-04).
+        let dir = repo_root().join("data").join("lexicon");
+        let mut s = Settings::default();
+        s.key_scheme = 1;
+        s.layout = 0;
+        s.symbol_menu = false;
+        let _serial = crate::testkit::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut raw_e: *mut ShanjieEngine = ptr::null_mut();
+        let c_dir = CString::new(dir.to_str().need("utf8")).need("cstr");
+        // SAFETY: `c_dir` points to `data/lexicon`; `raw_e` is wrapped in `EngineBox` and installed under `SHARED`.
+        let rc = unsafe { core_ffi::shanjie_engine_new(c_dir.as_ptr(), 0, &mut raw_e) };
+        check(rc == 0 && !raw_e.is_null(), "engine_new succeeds");
+        // SAFETY: live engine handle exclusively owned here before installing into `SHARED`.
+        check(unsafe { apply_active_setters_raw(raw_e, &s) }, "initial setters succeed");
+        let eng_box = EngineBox { ptr: raw_e, layout: 0, loaded_packs_mask: 0 };
+        let prev_state = {
+            let mut g = lock_wait();
+            let prev = (
+                g.eng.take(),
+                g.settings.take(),
+                g.owner.take(),
+                g.composing,
+                g.window,
+                g.preedit_len,
+                g.live_layout,
+            );
+            g.eng = Some(eng_box);
+            g.settings = Some(s.clone());
+            g.owner = None;
+            g.composing = false;
+            g.window = false;
+            g.preedit_len = 0;
+            g.live_layout = 0;
+            g.client_config = s.to_client_config(g.config_gen, g.rerank_levels_mask, 0);
+            prev
+        };
+        let eng_gen_before = {
+            let g = lock_wait();
+            g.eng_gen
+        };
+        // Turn symbol_menu on in place -> eng_gen unchanged; pressing ` opens S0 symbol menu (preedit empty, window true).
+        s.symbol_menu = true;
+        let _ = apply_settings_in_place(&s);
+        {
+            let g = lock_wait();
+            check(g.eng_gen == eng_gen_before, "enabling symbol_menu does not increment eng_gen");
+        }
+        let open_out = match key(Owner { conn: 1, ctx: 1 }, chr('`')) {
+            Answer::Out(o) => o,
+            _ => panic!("S0 ` must return Answer::Out"),
+        };
+        check(shanjie_win_proto::out_ok(&open_out), "S0 ` symbol menu Out must pass wire proto::out_ok");
+        check(open_out.handled && open_out.preedit.is_empty() && open_out.candidate_selected == 0, "S0 ` opens symbol menu");
+        {
+            let g = lock_wait();
+            check(g.composing && g.window && g.preedit_len == 0, "host tracks S0 symbol menu as composing=true, window=true, preedit_len=0");
+        }
+        // Descend into category 3 (`常用符號`) -> Level 2 Out must also pass proto::out_ok.
+        let lvl2_out = match key(Owner { conn: 1, ctx: 1 }, chr('3')) {
+            Answer::Out(o) => o,
+            _ => panic!("S0 category 3 must return Answer::Out"),
+        };
+        check(shanjie_win_proto::out_ok(&lvl2_out), "S0 level-2 symbol menu Out must pass wire proto::out_ok");
+        check(lvl2_out.handled && lvl2_out.preedit.is_empty() && lvl2_out.candidate_selected == 0, "S0 category 3 opens level 2");
+        // Turn symbol_menu off in place while S0 symbol menu is open -> eng_gen unchanged AND g.composing/g.window cleared (SEC-SM-04)!
+        s.symbol_menu = false;
+        let _ = apply_settings_in_place(&s);
+        {
+            let mut g = lock_wait();
+            check(g.eng_gen == eng_gen_before, "disabling symbol_menu does not increment eng_gen");
+            check(!g.composing && !g.window && g.preedit_len == 0, "SEC-SM-04: disabling symbol_menu clears S0 g.composing and g.window");
+            // Restore prior SHARED state for sibling tests.
+            g.eng = prev_state.0;
+            g.settings = prev_state.1;
+            g.owner = prev_state.2;
+            g.composing = prev_state.3;
+            g.window = prev_state.4;
+            g.preedit_len = prev_state.5;
+            g.live_layout = prev_state.6;
+        }
+
+        // 3. Full `may_eat` vs core parity matrix for `symbol_menu = true` in both empty (S0) and open S0 symbol menu
+        //    (`composing = false, window = true`) across scheme 0/1, Standard/ETen, and half/full width (SEC-SM-02).
+        struct RawEngine(*mut ShanjieEngine);
+        impl Drop for RawEngine {
+            fn drop(&mut self) {
+                // SAFETY: owned by this test.
+                unsafe { core_ffi::shanjie_engine_free(self.0) };
+            }
+        }
+        let mut vks: Vec<u32> = vec![0x20, 0x0D, 0x08, 0x2E, 0x1B, 0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x09, 0x21, 0x22, 0x70, 0xA0, 0x10];
+        vks.extend(0x30..=0x39);
+        vks.extend(0x41..=0x5A);
+        vks.extend(0x60..=0x6F);
+        vks.extend(0xBA..=0xC0);
+        vks.extend(0xDB..=0xDE);
+
+        for layout in [0u8, 1] {
+            let mut raw: *mut ShanjieEngine = ptr::null_mut();
+            // SAFETY: `c_dir` points to `data/lexicon`.
+            let rc = unsafe { core_ffi::shanjie_engine_new(c_dir.as_ptr(), u32::from(layout), &mut raw) };
+            check(rc == 0 && !raw.is_null(), "Zhuyin engine initializes");
+            let eng = RawEngine(raw);
+            let e = eng.0;
+            for scheme in [0u8, 1] {
+                let mut cfg_s = Settings::default();
+                cfg_s.layout = layout;
+                cfg_s.key_scheme = scheme;
+                cfg_s.symbol_menu = true;
+                cfg_s.candidate_vertical = true;
+                // SAFETY: exclusive ownership of `e`.
+                check(unsafe { apply_active_setters_raw(e, &cfg_s) }, "apply_active_setters_raw succeeds");
+                let cfg = cfg_s.to_client_config(1, 0, LEARNING_STATUS_UNAVAILABLE);
+                for full_width in [false, true] {
+                    for (state_name, open_menu, window) in [("empty", false, false), ("s0_symbol_menu", true, true)] {
+                        for &vk in &vks {
+                            for bits in 0..8u32 {
+                                let mods = Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, caps: bits & 4 != 0, ..Mods::default() };
+                                let Some(k) = map_key(vk, mods, window) else { continue };
+                                // SAFETY: exclusive ownership of `e`.
+                                check(unsafe { reset(e) }, "reset succeeds");
+                                check(unsafe { snap(|o| core_ffi::shanjie_engine_set_full_width(e, u32::from(full_width), o)) }, "set_full_width succeeds");
+                                if open_menu {
+                                    let opened = send_key(e, chr('`'));
+                                    check(opened.handled && opened.preedit.is_empty() && opened.candidate_selected == 0, "S0 symbol menu opens");
+                                }
+                                let out = send_key(e, k);
+                                let core_takes = out.handled || !out.commit.is_empty();
+                                let eat = may_eat(&cfg, false, window, full_width, k);
+                                let what = format!("symbol_menu=true scheme={scheme} layout={layout} fw={full_width} {state_name} vk={vk:#x} mods={bits}");
+                                check(!core_takes || eat, &format!("{what}: core takes key, may_eat must say true"));
+                                let allow_caps_shift_letter = scheme == 1 && window && mods.shift && !mods.ctrl && (0x41..=0x5A).contains(&vk);
+                                if mods.caps {
+                                    if allow_caps_shift_letter {
+                                        check(eat && core_takes, &format!("{what}: SEC-SM-02 scheme 1 S0 symbol menu Caps+Shift+letter must be eaten"));
+                                    } else {
+                                        check(!eat && !core_takes, &format!("{what}: Rule 1 CapsLock must pass through"));
+                                    }
+                                }
+                                if !window {
+                                    check(!eat || core_takes, &format!("{what}: empty may_eat must not eat key core passes through"));
+                                    if !full_width {
+                                        check(may_eat_either(k) || !eat, &format!("{what}: may_eat_either must match"));
+                                    }
+                                } else if eat && !out.handled && out.preedit.is_empty() && out.candidate_selected < 0 && !mods.ctrl && !mods.alt && !mods.win {
+                                    let is_printable_vk = (0x41..=0x5A).contains(&vk)
+                                        || (0x30..=0x39).contains(&vk)
+                                        || matches!(vk, 0x20 | 0xBA | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0xBB | 0xBD | 0xBC | 0xBE);
+                                    if is_printable_vk {
+                                        check(passthrough_ascii(vk, mods).is_some(), &format!("{what}: Rule 21 passthrough mapped"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. WIN-PUNCT-KEYPAD-1 (§4(1)): cross-crate chewing-symbols.dat parser parity, insert_symbol_with_auth
+        //    owner/activity_seq guard, overflow allow_learning=false zero learning write, pred_owed/drun drain,
+        //    and simplified_output=true preservation of punctuation & surrogate-pair emoji.
+        {
+            let sym_path = dir.join("chewing-symbols.dat");
+            let sym_bytes = std::fs::read(&sym_path).expect("read data/lexicon/chewing-symbols.dat");
+            let core_menu = shanjie_core::symbols::SymbolMenu::parse(&sym_bytes).expect("core parses chewing-symbols.dat");
+            let proto_menu = shanjie_win_proto::symbols::SymbolMenu::parse(&sym_bytes).expect("proto parses chewing-symbols.dat");
+            check(core_menu.entries.len() == proto_menu.entries.len(), "core and proto SymbolMenu entry count parity");
+            for (c, p) in core_menu.entries.iter().zip(proto_menu.entries.iter()) {
+                check(c.name == p.name && c.items == p.items, "core and proto SymbolMenu entry/item 100% parity");
+            }
+        }
+        {
+            let install_root = repo_root();
+            let conv = SimplifiedConverter::load_from_install_dir(&install_root).ok().expect("load real OpenCC tables");
+            for sym in ["，", "。", "「", "」", "⋯", "※", "😀", "👍", "台灣，😀"] {
+                let out = wire_with(
+                    1,
+                    false,
+                    Some(CoreOut {
+                        handled: true,
+                        commit: sym.to_string(),
+                        preedit: String::new(),
+                        cursor: 0,
+                        candidate_selected: -1,
+                        candidate_first: 0,
+                        candidate_total: 0,
+                        candidate_vertical: 0,
+                        candidate_columns: 0,
+                        english_run_utf16_start: 0,
+                        english_run_utf16_len: 0,
+                        active_span_utf16_start: 0,
+                        active_span_utf16_len: 0,
+                        unfinished_span_utf16_start: 0,
+                        unfinished_span_utf16_len: 0,
+                        candidates: vec![],
+                    }),
+                    false,
+                    false,
+                    true,
+                    Some(&conv),
+                );
+                let got = String::from_utf16_lossy(&out.commit);
+                if sym == "台灣，😀" {
+                    check(got == "台湾，😀", "simplified_output converts Han while keeping punctuation & emoji intact");
+                } else {
+                    check(got == sym, "simplified_output leaves punctuation and surrogate-pair emoji unchanged");
+                }
+            }
+        }
+        {
+            let lm_path = repo_root().join("data").join("lm").join("bigram.sjlm");
+            let c_lm = std::ffi::CString::new(lm_path.to_str().unwrap()).unwrap();
+            let mut raw: *mut ShanjieEngine = ptr::null_mut();
+            let rc = unsafe { core_ffi::shanjie_engine_new(c_dir.as_ptr(), 0, &mut raw) };
+            check(rc == 0 && !raw.is_null(), "insert_symbol host test engine new");
+            check(unsafe { core_ffi::shanjie_engine_load_lm(raw, c_lm.as_ptr()) } == 0, "insert_symbol host test load_lm");
+            let mut s = Settings::default();
+            s.key_scheme = 1;
+            s.layout = 0;
+            s.english = true;
+            s.prediction = true;
+            check(unsafe { apply_active_setters_raw(raw, &s) }, "apply settings");
+            check(unsafe { core_ffi::shanjie_engine_set_pred_async(raw, 1) } == 0, "enable pred_async");
+
+            let learn_dir = std::env::temp_dir().join(format!("shanjie-host-ins-sym-learn-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&learn_dir);
+            std::fs::create_dir_all(&learn_dir).unwrap();
+            let c_learn = std::ffi::CString::new(learn_dir.to_str().unwrap()).unwrap();
+            check(unsafe { core_ffi::shanjie_engine_learning_open(raw, c_learn.as_ptr()) } == 0, "learning_open");
+
+            let prev_state = {
+                let mut g = lock_wait();
+                let prev = (g.eng.take(), g.settings.clone(), g.owner, g.composing, g.window, g.preedit_len, g.live_layout, g.ctx_allow_learning);
+                g.eng = Some(unsafe { EngineBox::from_raw(raw) });
+                g.settings = Some(s.clone());
+                g.owner = None;
+                g.composing = false;
+                g.window = false;
+                g.preedit_len = 0;
+                g.live_layout = 0;
+                g.ctx_allow_learning = false;
+                prev
+            };
+            let me = Owner { conn: 77, ctx: 1 };
+            let other = Owner { conn: 88, ctx: 2 };
+            let auth_no_write = LearnAuth { write: false, read: true };
+            let auth_write = LearnAuth { write: true, read: true };
+            let comma: Vec<u16> = "，".encode_utf16().collect();
+            let emoji: Vec<u16> = "😀".encode_utf16().collect();
+
+            let mut last_ni = None;
+            for c in ['s', 'u', '3'] {
+                last_ni = Some(key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write));
+            }
+            match last_ni.unwrap() {
+                Answer::Out(o) => check(o.pred_pending, "pre-condition: completed syllable has pred_pending == true before insert_symbol"),
+                _ => panic!("expected Out for su3"),
+            }
+            let act_before = activity_seq();
+            let non_owner_ans = insert_symbol_with_auth(other, &comma, auth_write);
+            let act_after = activity_seq();
+            check(act_before == act_after, "non-owner insert_symbol_with_auth must NOT refresh touch_activity()");
+            match non_owner_ans {
+                Answer::Out(o) => check(o.took_over && o.core_error && !o.handled, "non-owner gets took_over + core_error"),
+                _ => panic!("non-owner insert_symbol_with_auth must return Answer::Out"),
+            }
+
+            let ans = insert_symbol_with_auth(me, &emoji, auth_write);
+            match ans {
+                Answer::Out(o) => {
+                    check(o.handled && !o.core_error && !o.took_over, "owner insert_symbol succeeds");
+                    check(!o.pred_pending, "insert_symbol drains PRED and returns pred_pending == false");
+                    check(String::from_utf16_lossy(&o.preedit) == "你😀", "emoji inserted into preedit");
+                }
+                _ => panic!("owner insert_symbol must return Answer::Out"),
+            }
+            let p_after = poll(me, 0);
+            check(!p_after.pred_pending && matches!(p_after.what, PollResult::Idle), "PRED job is fully drained after insert_symbol");
+
+            let mut last_drun = None;
+            for c in ['2', '0', '2', '6'] {
+                last_drun = Some(key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write));
+            }
+            match last_drun.unwrap() {
+                Answer::Out(o) => check(!o.preedit.is_empty(), "drun 2026 active in preedit before insert_symbol"),
+                _ => panic!("expected Out for drun 2026"),
+            }
+            let ans_drun = insert_symbol_with_auth(me, &comma, auth_write);
+            match ans_drun {
+                Answer::Out(o) => {
+                    check(o.handled && !o.pred_pending, "drun insert_symbol returns pred_pending == false");
+                    let pre = String::from_utf16_lossy(&o.preedit);
+                    check(pre.contains("2026，"), "drun visible digits kept immediately before comma");
+                }
+                _ => panic!("drun insert_symbol must return Answer::Out"),
+            }
+
+            // Falsifying 3-way monotonic LearnAuth narrowing check on MS_MAX_SYLLABLES (32-unit) overflow commit:
+            // teaches a non-top-1 candidate at unit 0 (via `DOWN` + `pick(1)`) so `learn_commit` WILL write
+            // `learning.tsv` whenever `self.learning == true`, proving both narrowed `false` paths truly suppress writes.
+            let down_key = Key { kind: 10, ch: 0, modifiers: 0 };
+            let fill_31_with_taught_pick = |key_auth: LearnAuth| {
+                release(me);
+                for c in ['s', 'u', '3'] {
+                    let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], key_auth);
+                }
+                match key_with_context_and_auth(me, down_key, ClientPolicy::chat_desktop(), &[], key_auth) {
+                    Answer::Out(o) => check(o.candidate_selected >= 0 && o.candidates.len() >= 2, "opens candidate window for taught pick"),
+                    _ => panic!("expected Out for DOWN"),
+                }
+                match pick_with_auth(me, 1, auth_write) {
+                    Answer::Out(o) => check(!o.core_error, "taught pick_with_auth(1) succeeds"),
+                    _ => panic!("expected Out for pick_with_auth"),
+                }
+                for _ in 0..30 {
+                    for c in ['s', 'u', '3'] {
+                        let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], key_auth);
+                    }
+                }
+            };
+            let learn_file = learn_dir.join("learning.tsv");
+
+            // (a) `ctx_allow_learning == true && auth.write == false` -> MUST NOT write learning.tsv.
+            fill_31_with_taught_pick(auth_write);
+            check(probe::ctx_allow_learning(), "case (a): ctx_allow_learning is true before insert_symbol");
+            match insert_symbol_with_auth(me, &comma, auth_no_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (a): 32nd unit overflow commits"),
+                _ => panic!("case (a): overflow insert_symbol must return Answer::Out"),
+            }
+            check(std::fs::read(&learn_file).unwrap_or_default().is_empty(), "case (a): auth.write=false overflow writes zero learning data");
+
+            // (b) `ctx_allow_learning == false && auth.write == true` -> MUST NOT write learning.tsv.
+            fill_31_with_taught_pick(auth_no_write);
+            check(!probe::ctx_allow_learning(), "case (b): ctx_allow_learning stays false on private composition");
+            match insert_symbol_with_auth(me, &comma, auth_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (b): 32nd unit overflow commits"),
+                _ => panic!("case (b): overflow insert_symbol must return Answer::Out"),
+            }
+            check(std::fs::read(&learn_file).unwrap_or_default().is_empty(), "case (b): ctx_allow_learning=false overflow writes zero learning data");
+
+            // (c) Positive control (`ctx_allow_learning == true && auth.write == true`) -> MUST persist to learning.tsv.
+            fill_31_with_taught_pick(auth_write);
+            check(probe::ctx_allow_learning(), "case (c): ctx_allow_learning is true for authorized composition");
+            match insert_symbol_with_auth(me, &comma, auth_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (c): 32nd unit overflow commits"),
+                _ => panic!("case (c): overflow insert_symbol must return Answer::Out"),
+            }
+            let learned_text = std::fs::read_to_string(&learn_file).unwrap_or_default();
+            check(!learned_text.is_empty() && learned_text.contains('\t'), "case (c) positive control: authorized overflow persists learning.tsv");
+
+            {
+                let mut g = lock_wait();
+                let test_eng = g.eng.take();
+                g.eng = prev_state.0;
+                g.settings = prev_state.1;
+                g.owner = prev_state.2;
+                g.composing = prev_state.3;
+                g.window = prev_state.4;
+                g.preedit_len = prev_state.5;
+                g.live_layout = prev_state.6;
+                g.ctx_allow_learning = prev_state.7;
+                drop(g);
+                drop(test_eng);
+            }
+            let _ = std::fs::remove_dir_all(&learn_dir);
+        }
     }
 }

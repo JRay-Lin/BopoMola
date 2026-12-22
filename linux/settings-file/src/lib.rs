@@ -94,6 +94,13 @@ pub fn parse_all(text: &str) -> (Settings, LinuxExtras) {
     };
     s.key_scheme = clamp_max(VAL_KEY_SCHEME, 2);
     s.punct_layout = clamp_max(VAL_PUNCT_LAYOUT, 3);
+    // SYMBOL-MENU-1 §2.5: unset or out-of-range `SymbolMenu` defaults to `s.key_scheme == 2` (on for Chewing, off for Mac/MS);
+    // explicit `0` or `1` always wins.
+    s.symbol_menu = match vals.get(ws::VAL_SYMBOL_MENU) {
+        Some(&0) => false,
+        Some(&1) => true,
+        _ => s.key_scheme == 2,
+    };
     // Linux default for `ShiftToggle` stays off (docs/spec/linux.md §4.1); missing or out-of-range falls back to false.
     s.shift_toggle = matches!(vals.get(VAL_SHIFT_TOGGLE), Some(&1));
     // MEM-MODE-SWITCH-1: Linux has no load-mode switch and always loads memory first (docs/spec/linux.md §4.1); an `AssetMode`
@@ -120,6 +127,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_LAYOUT, 3),
     (ws::VAL_PUNCT_LAYOUT, 3),
     (ws::VAL_CTRL_PUNCT, 1),
+    (ws::VAL_SYMBOL_MENU, 1),
     (ws::VAL_SPACE_BEHAVIOR, ws::SPACE_BEHAVIOR_MAX as u32),
     (VAL_SHIFT_ENTER_COMMIT_ONLY, 1),
     (ws::VAL_HALF_PUNCT, 1),
@@ -442,6 +450,27 @@ mod tests {
         assert_eq!(se_out, "# note\nShiftEnterCommitOnly=1\r\nKeyScheme=2\n");
         assert!(parse_all(&se_out).1.shift_enter_commit_only);
         assert_eq!(apply("# note\nKeyScheme=2", &[(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)]), "# note\nKeyScheme=2\nShiftEnterCommitOnly=1\n");
+    }
+
+    #[test]
+    fn symbol_menu_defaults_overrides_and_range_validation() {
+        // Unset follows KeyScheme == 2 (true on scheme 2, false on schemes 0 and 1).
+        assert!(parse("").symbol_menu);
+        assert!(parse("KeyScheme=2\n").symbol_menu);
+        assert!(!parse("KeyScheme=0\n").symbol_menu);
+        assert!(!parse("KeyScheme=1\n").symbol_menu);
+        // Explicit 0/1 override every scheme.
+        assert!(!parse("KeyScheme=2\nSymbolMenu=0\n").symbol_menu);
+        assert!(parse("KeyScheme=0\nSymbolMenu=1\n").symbol_menu);
+        assert!(parse("KeyScheme=1\nSymbolMenu=1\n").symbol_menu);
+        // Out-of-range values fall back to KeyScheme == 2.
+        assert!(parse("KeyScheme=2\nSymbolMenu=2\n").symbol_menu);
+        assert!(!parse("KeyScheme=0\nSymbolMenu=2\n").symbol_menu);
+        assert!(!parse("KeyScheme=1\nSymbolMenu=99\n").symbol_menu);
+        // Writer allowlist accepts 0..=1 and rejects >= 2.
+        assert!(valid(ws::VAL_SYMBOL_MENU, 0));
+        assert!(valid(ws::VAL_SYMBOL_MENU, 1));
+        assert!(!valid(ws::VAL_SYMBOL_MENU, 2));
     }
 
     #[cfg(unix)]

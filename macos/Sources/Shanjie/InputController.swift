@@ -203,6 +203,9 @@ final class PanelWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Collapsed frame for hidden borderless panels so backing buffers shrink without inflating never-shown `0×0` windows.
+private let collapsedPanelFrame = NSRect(origin: .zero, size: NSSize(width: 1, height: 1))
+
 /// The 英/中 hint of the Shift toggle (docs/spec/keys-and-composition.md §9.4): a small glass capsule of its own, above the cursor
 /// line, one character, shown `SHIFT_HINT_SECONDS` and then faded with the system's default animation. Display only; it logs nothing.
 @MainActor
@@ -264,12 +267,28 @@ final class ShiftHintAdapter: ShiftHintPanel {
                 guard let self else { return }
                 guard self.shows == mine else { return }
                 NSAnimationContext.runAnimationGroup({ _ in self.window.animator().alphaValue = 0 }, completionHandler: {
-                    MainActor.assumeIsolated { if self.shows == mine { self.window.orderOut(nil) } }
+                    MainActor.assumeIsolated {
+                        guard self.shows == mine else { return }
+                        self.window.orderOut(nil)
+                        self.collapseIfHidden()
+                    }
                 })
             }
         }
         fade = work
         DispatchQueue.main.asyncAfter(deadline: .now() + SHIFT_HINT_SECONDS, execute: work)
+    }
+
+    func trimIfHidden() {
+        collapseIfHidden()
+    }
+
+    private func collapseIfHidden() {
+        if BorderlessPanelTrimGuard.shouldCollapse(width: Double(window.frame.size.width),
+                                                   height: Double(window.frame.size.height),
+                                                   isVisible: window.isVisible, animating: false) {
+            window.setFrame(collapsedPanelFrame, display: false)
+        }
     }
 }
 
@@ -322,6 +341,8 @@ final class CandidatePanelAdapter: CandidatePanel {
     private let cellSet = CandidateCells()
     /// The chevron/separator or scroll thumb in `row`, and the ones held back until the animation ends.
     private let decor = DecorSet()
+    /// The bar's expand mark: made once and only moved (`BarMark` says why).
+    private let barMark = BarMark()
     /// True from the start of an expand or collapse animation until it ends; a `show` or `hide` in
     /// that time replaces the running animation (see `settle`). `animation` numbers the groups, so the
     /// completion of an older group cannot end a newer one.
@@ -625,7 +646,7 @@ final class CandidatePanelAdapter: CandidatePanel {
                 cell.setFrameOrigin(starts[i])
                 if !update.reused[i] { row.addSubview(cell) }
             }
-            var newDecor: [NSView] = grid || hint ? [] : chevron(barSize: size)
+            var newDecor: [NSView] = grid || hint ? [] : barMark.views(barSize: size)
             if grid, total > candidates.count {
                 newDecor.append(scrollThumb(first: first, total: total, columns: columns, count: candidates.count,
                                          width: size.width, height: size.height))
@@ -687,21 +708,6 @@ final class CandidatePanelAdapter: CandidatePanel {
     func setGlassTint(_ glassTint: Double) { applyTint(glassTint) }
 
 
-    /// a-3's expand mark at the bar's right end: a separator line and a chevron, both secondary.
-    /// Display only: the bar expands with the down arrow; a click on it does nothing.
-    private func chevron(barSize: NSSize) -> [NSView] {
-        let left = barSize.width - Metrics.chevronArea
-        let line = FilledView(frame: NSRect(x: left + Metrics.chevronSeparatorInset, y: ((barSize.height - Metrics.chevronSeparatorHeight) / 2).rounded(),
-                                            width: 1, height: Metrics.chevronSeparatorHeight), color: .separatorColor)
-        let config = NSImage.SymbolConfiguration(pointSize: Metrics.chevronPointSize, weight: .medium)
-        guard let image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else { return [line] }
-        let view = NSImageView(image: image)
-        view.contentTintColor = .tertiaryLabelColor  // h-3: secondary and semibold were brighter than a-3
-        view.frame = NSRect(x: left + Metrics.chevronImageInset, y: 0, width: Metrics.chevronArea - Metrics.chevronImageInset, height: barSize.height)
-        return [line, view]
-    }
-
     /// a-4's scroll indicator: a thin pill in the gutter, sized and placed by the visible rows' share
     /// of all rows.
     private func scrollThumb(first: Int, total: Int, columns: Int, count: Int, width: CGFloat, height: CGFloat) -> NSView {
@@ -723,6 +729,23 @@ final class CandidatePanelAdapter: CandidatePanel {
         resetContent()
         shownPlan = nil
         hintShown = false
+        collapseIfHidden()
+    }
+
+    func trimIfHidden() {
+        guard !window.isVisible && !animating else { return }
+        resetContent()
+        shownPlan = nil
+        hintShown = false
+        collapseIfHidden()
+    }
+
+    private func collapseIfHidden() {
+        if BorderlessPanelTrimGuard.shouldCollapse(width: Double(window.frame.size.width),
+                                                   height: Double(window.frame.size.height),
+                                                   isVisible: window.isVisible, animating: animating) {
+            window.setFrame(collapsedPanelFrame, display: false)
+        }
     }
 }
 

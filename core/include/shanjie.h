@@ -205,6 +205,17 @@ int32_t shanjie_engine_key(ShanjieEngine *engine, ShanjieKey key, ShanjieOutput 
 //   1 when engine or out is NULL; 2 when there is neither a candidate window nor a prediction row, or
 //   index is outside that output (state unchanged); 4 internal (engine reset). *out is NULL on any error.
 int32_t shanjie_engine_pick(ShanjieEngine *engine, uint32_t index, ShanjieOutput **out);
+// insert_symbol (docs/spec/c-abi.md, WIN-PUNCT-KEYPAD-1): directly inserts a UTF-8 punctuation/symbol string
+//   (1..=8 Unicode scalars, 1..=16 UTF-16 code units, 1..=32 UTF-8 bytes; rejects C0/DEL/C1 controls,
+//   U+2028/U+2029, and BiDi controls U+202A..=U+202E / U+2066..=U+2069) without learning the symbol itself.
+//   Clears any pending/owed prediction state before dispatching. Under Standard / ETen: settles an open digit
+//   run by screen (keeping visible digits before the symbol) or an open English run, drops any unfinished Zhuyin
+//   tail, commits directly when idle (clearing left context) or inserts a PUNCT_PREFIX token at the cursor
+//   (prepending any overflow commit). Under Flypy / Pinyin: commits [composition] + symbol atomically and clears.
+//   Strict error order: *out set to NULL whenever out != NULL; 1 if engine, utf8, or out is NULL; 2 if len == 0
+//   or len > 32 (checked before reading utf8) or invalid UTF-8 / disallowed code point (state unchanged);
+//   4 internal error (engine reset in discard mode).
+int32_t shanjie_engine_insert_symbol(ShanjieEngine *engine, const uint8_t *utf8, size_t len, ShanjieOutput **out);
 int32_t shanjie_engine_reset(ShanjieEngine *engine, uint32_t mode, ShanjieOutput **out); // mode 0 commit what is shown (unfinished zhuyin included, like ENTER; an open English run goes out in its writing, docs/spec/english-mixed.md §4.4, like ENTER too) then clear, 1 discard, 2 drop the unfinished syllable (every unfinished unit of the abbreviation composer, what ESC clears under rule 12) and then as mode 0 ("" when there was nothing else); any other value returns 2
 void    shanjie_output_free(ShanjieOutput *output);
 // S2c / TRIGRAM-SLIM-2A (docs/spec/c-abi.md, docs/spec/models.md §2.2, §3.4):
@@ -254,6 +265,14 @@ int32_t shanjie_engine_set_candidate_forward(ShanjieEngine *engine, uint32_t ena
 //   the same conditions (none with an English run, a digit-showing run or the ASCII state); Ctrl+\ stays key_scheme 0's rule 2.
 //   key_scheme 1 ignores it. Nothing shown changes, so apart from handled 1 and commit "" the snapshot equals the output before the call. Call it after every engine creation.
 int32_t shanjie_engine_set_ctrl_punct(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
+// symbol-menu (docs/spec/keys-and-composition.md §4.1.2): set_symbol_menu 0 or 1 (2 otherwise, state unchanged), like
+//   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. When never called,
+//   the default is `key_scheme == 2` (off on schemes 0 and 1, on on scheme 2). With 1 on Zhuyin layouts (Standard / ETen) outside
+//   the ASCII state, plain backtick (`` ` ``) opens the two-level symbol menu loaded from `chewing-symbols.dat` (and under scheme 2
+//   also `Ctrl+0` / `Ctrl+1`; schemes 0 and 1 never claim `Ctrl+0` / `Ctrl+1`). Turning it off (or switching key_scheme so it becomes
+//   off) while a symbol menu window is open closes the symbol menu immediately in the returned snapshot. Survives reset like set_ctrl_punct.
+//   Flypy and Pinyin layouts ignore it and keep their `PunctPopup::Leader` backtick behavior. Call it after every engine creation.
+int32_t shanjie_engine_set_symbol_menu(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
 // space-behavior (docs/spec/keys-and-composition.md §4.1.4): set_space_behavior 0, 1 or 2 (2 otherwise, state unchanged), default 0, like
 //   set_candidate_vertical in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. What a plain Space does on a
 //   composition with no unfinished syllable, window, entered row or digit run, in every key scheme, Zhuyin layouts only: 0 the rules as they are
@@ -303,12 +322,12 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   current setting. So a window that is already open keeps its scheme for every key, also for the keys it closes under and lets go on (Ctrl+, Ctrl+.
 //   Shift+letter, Tab, Space ...); a setting changed with a window open reaches the next key after the window closed. Call it after every engine
 //   creation, like set_candidate_vertical.
-//   2 (docs/spec/keys-and-composition.md §4.1.2) is scheme 0 with libchewing's habits added, for the Linux shells; switching to 0 or 2 drops the scheme 1 backtick_leader and pend_tone, any key_scheme change drops an active Flypy/Pinyin PunctPopup::Leader, and any open PunctPopup::Window remains latched to its opening scheme. Everything under
-//   scheme 2 that differs from 0: (a) with no unfinished syllable and no window open, the plain backtick (`` ` ``), Control+0 and Control+1 (outside the ASCII state) open the symbol menu, a
+//   2 (docs/spec/keys-and-composition.md §4.1.2) is scheme 0 with libchewing's habits added, for the Linux shells; switching to 0 or 2 drops the scheme 1 backtick_leader and pend_tone, any key_scheme change drops an active Flypy/Pinyin PunctPopup::Leader (and closes an open symbol menu when symbol_menu_enabled() becomes false), and any open PunctPopup::Window remains latched to its opening scheme. Everything under
+//   scheme 2 that differs from 0: (a) with no unfinished syllable and no window open and the symbol menu enabled (default on under scheme 2; configurable across schemes via `shanjie_engine_set_symbol_menu`), the plain backtick (`` ` ``), Control+0 and Control+1 (outside the ASCII state) open the symbol menu, a
 //   window of candidates of its own: the first level is the entries of the file `chewing-symbols.dat` in the data folder (libchewing-data's symbols.dat: 22 entries, each a symbol or a category), choosing a
 //   category (digit, Enter, mouse pick) opens its symbols as the second level, choosing a symbol inserts it at the cursor as a punctuation unit (reading starts with the punctuation prefix, so it is
-//   never learned or added as a word) and closes the menu; Esc or Backspace closes the whole menu at either level; the menu takes only the keys of a window (1-9, Space, Enter, Esc, Backspace, the arrows,
-//   Page Up / Down) and eats every other key. An unfinished syllable, an open window, or a missing, oversized (> 64 KiB) or non-UTF-8 file (an empty menu) makes the three keys eaten with no change.
+//   never learned or added as a word) and closes the menu; Esc or Backspace closes the whole menu at either level; the menu takes the keys of a window (1-9, Space, Enter, Esc, Backspace, the arrows,
+//   Page Up / Down), passes through Rule 1 modifiers (`Option`, `Command`, `CapsLock` except scheme-1 Zhuyin `CapsLock+Shift+letter`, and `Ctrl+Keypad`) without closing the menu, and eats every other key. An unfinished syllable, an open window, or a missing, oversized (> 64 KiB) or non-UTF-8 file (an empty menu) makes the trigger keys eaten with no change.
 //   (b) Shift+Space toggles the full-width state (`set_full_width`, `full_width`) when nothing is unfinished and no run, row or digit run is open, also in the ASCII state; with a window open it is eaten; with an
 //   unfinished syllable it is the Space that closes it. With the state on: Space on an empty composition sends U+3000; Shift+letter is the full-width capital (sent at once, or a unit of the composition); in the
 //   ASCII state every printable character (and Space) settles the open run and goes in as a full-width unit. (c) With `set_punct_layout(2)` the punctuation keys are libchewing's (docs/spec/keys-and-composition.md §8.1)

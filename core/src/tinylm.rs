@@ -2176,9 +2176,9 @@ struct Layer {
 ///   Reserving capacity touches zero physical pages beyond the historical high-water mark, and
 ///   dropping `Scratch` on `trim_memory()` unmaps 100% of its pages from `phys_footprint`
 ///   immediately without touching Apple `xzone_malloc`'s Deferred Reclaim ring.
-/// - On non-Unix (Windows): backed by `Vec<f32>` with fallible `try_reserve(cap)` and lazy
-///   `resize(need, 0.0)` on first touch, preserving the zero-eager-fault high-water-mark contract
-///   without writing untouched reserved capacity.
+/// - On non-Unix (Windows): backed by lazy `Vec<f32>` (`Vec::new()`, omitting upfront worst-case
+///   `try_reserve(cap)` because Windows commits `HeapAlloc`/`VirtualAlloc` capacity eagerly into
+///   `PrivateUsage`), growing via `resize(need, 0.0)` only to the actual touched high-water mark.
 enum ScratchStorage {
     #[cfg(unix)]
     Anon(crate::mmap::AnonBuf<f32>),
@@ -2220,9 +2220,10 @@ struct ScratchBuf {
 }
 
 impl ScratchBuf {
-    /// Lazy heap backing (`Vec::new()` + fallible `try_reserve(cap)`, `len == 0`) so untouched
-    /// reserved capacity is never zero-written upfront. Used directly on non-Unix (Windows) and as
-    /// the Unix fallback when `AnonBuf::try_new_zeroed` returns `None`.
+    /// Lazy heap backing (`Vec::new()` + optional fallible `try_reserve(cap)`, `len == 0`) so
+    /// untouched reserved capacity is never zero-written upfront. `with_capacity` passes `None`
+    /// on non-Unix (Windows) to avoid eager `VirtualAlloc` commit into `PrivateUsage`, and on Unix
+    /// when falling back after `AnonBuf::try_new_zeroed` returns `None`.
     fn with_heap_capacity(cap: Option<usize>) -> Self {
         let mut v = Vec::new();
         if let Some(n) = cap {
@@ -2245,7 +2246,8 @@ impl ScratchBuf {
         }
         #[cfg(not(unix))]
         {
-            Self::with_heap_capacity(cap)
+            let _ = cap;
+            Self::with_heap_capacity(None)
         }
     }
 
@@ -9150,6 +9152,126 @@ mod tests {
         // Extreme capacity fails `try_reserve` cleanly without aborting and still grows on demand.
         let mut huge = ScratchBuf::with_heap_capacity(Some(usize::MAX));
         assert_eq!(huge.ensure_len(8).len(), 8);
+    }
+
+    /// WIN-PRIVATE-SLIM-1: `ScratchBuf::with_heap_capacity(None)` starts with 0 len and 0 capacity,
+    /// grows lazily across incremental `ensure_len` calls, and produces bit-identical `ll_batch`,
+    /// prefix-KV `rerank_ll_with`, and `ll_pred_at` scores compared to upfront-reserved `Scratch`.
+    #[test]
+    fn scratch_buf_none_capacity_starts_empty_and_grows_lazily() {
+        let mut buf = ScratchBuf::with_heap_capacity(None);
+        match &buf.storage {
+            ScratchStorage::Heap(v) => {
+                assert_eq!(buf.len, 0);
+                assert_eq!(v.len(), 0);
+                assert_eq!(v.capacity(), 0, "None capacity must allocate 0 B upfront");
+            }
+            #[cfg(unix)]
+            ScratchStorage::Anon(_) => panic!("with_heap_capacity(None) must construct Heap storage"),
+        }
+
+        let s1 = buf.ensure_len(32);
+        assert_eq!(s1.len(), 32);
+        assert!(s1.iter().all(|&x| x == 0.0));
+        s1[0] = 1.25;
+        s1[31] = -4.5;
+
+        // Smaller request retains high-water mark and existing contents.
+        let s2 = buf.ensure_len(8);
+        assert_eq!(s2.len(), 8);
+        assert_eq!(s2[0], 1.25);
+        assert_eq!(buf.len(), 32);
+
+        // Larger request preserves prefix and zero-initializes the grown tail.
+        let s3 = buf.ensure_len(512);
+        assert_eq!(s3.len(), 512);
+        assert_eq!(s3[0], 1.25);
+        assert_eq!(s3[31], -4.5);
+        assert!(s3[32..].iter().all(|&x| x == 0.0));
+
+        // Bit-exact inference parity when all Scratch & PredCache buffers start at 0 capacity.
+        let bytes = random_file_dims(Store::Int8, 2, 4, 64, 24, 120);
+        let m_base = TinyLm::parse(&bytes).unwrap();
+        let m_lazy = TinyLm::parse(&bytes).unwrap();
+
+        let make_lazy_scratch = || Scratch {
+            x: ScratchBuf::with_heap_capacity(None),
+            ln: ScratchBuf::with_heap_capacity(None),
+            proj: ScratchBuf::with_heap_capacity(None),
+            rows: ScratchBuf::with_heap_capacity(None),
+            big: ScratchBuf::with_heap_capacity(None),
+            kv: ScratchBuf::with_heap_capacity(None),
+            pred: None,
+        };
+        let mut lazy_pred_scratch = make_lazy_scratch();
+        lazy_pred_scratch.pred = Some(PredCache {
+            toks: ScratchBuf::with_heap_capacity(None),
+            kv: ScratchBuf::with_heap_capacity(None),
+            x: ScratchBuf::with_heap_capacity(None),
+            len: 0,
+            epoch: m_lazy.pred_epoch(),
+        });
+        *m_lazy.scratch.cell.lock().unwrap() = Some(make_lazy_scratch());
+        *m_lazy.pred_scratch.cell.lock().unwrap() = Some(lazy_pred_scratch);
+
+        let cands = ["\u{4e00}\u{4e01}", "\u{4e01}\u{4e00}", "\u{4e02}\u{4e03}\u{4e04}", "\u{4e05}"];
+        let short_k = "\u{4e00}";
+        let long_k = "\u{4e00}\u{4e01}\u{4e02}\u{4e03}\u{4e04}\u{4e05}\u{4e06}\u{4e07}\u{4e08}\u{4e09}\u{4e0a}\u{4e0b}";
+
+        for k in [short_k, long_k] {
+            let want = bits(&m_base.rerank_ll_with(Backend::Plain, &cands, k).unwrap());
+            let got = bits(&m_lazy.rerank_ll_with(Backend::Plain, &cands, k).unwrap());
+            assert_eq!(got, want, "lazy-heap Scratch rerank mismatch for key len {}", k.chars().count());
+        }
+        let ep_base = m_base.pred_epoch();
+        let ep_lazy = m_lazy.pred_epoch();
+        for k in [short_k, long_k] {
+            let want = bits(&m_base.ll_pred_at(&cands, k, ep_base).unwrap().unwrap());
+            let got = bits(&m_lazy.ll_pred_at(&cands, k, ep_lazy).unwrap().unwrap());
+            assert_eq!(got, want, "lazy-heap PredCache ll_pred_at mismatch for key len {}", k.chars().count());
+        }
+    }
+
+    /// WIN-PRIVATE-SLIM-1 (non-Unix / Windows): `Scratch::new` and `PredCache::new` at shipped
+    /// dimensions must allocate 0 B upfront (`buf.len == 0 && v.len() == 0 && v.capacity() == 0`)
+    /// so Windows does not commit 39.94 MiB per slot into `PrivateUsage`, while `WeightScratch::q_buf`
+    /// keeps its exact `d * d * 4` (`1.00 MiB`) upfront reservation to avoid 0.75 -> 1.50 MiB doubling.
+    #[cfg(not(unix))]
+    #[test]
+    fn windows_scratch_new_omits_upfront_commit() {
+        fn assert_empty_heap(buf: &ScratchBuf, field: &str) {
+            assert_eq!(buf.len, 0, "{field}: ScratchBuf::len must start at 0");
+            match &buf.storage {
+                ScratchStorage::Heap(v) => {
+                    assert_eq!(v.len(), 0, "{field}: Vec::len must start at 0");
+                    assert_eq!(v.capacity(), 0, "{field}: Vec::capacity must start at 0 on non-Unix");
+                }
+            }
+        }
+
+        let s = Scratch::new(8, 512, 64, 10378);
+        assert_empty_heap(&s.x, "Scratch::x");
+        assert_empty_heap(&s.ln, "Scratch::ln");
+        assert_empty_heap(&s.proj, "Scratch::proj");
+        assert_empty_heap(&s.rows, "Scratch::rows");
+        assert_empty_heap(&s.big, "Scratch::big");
+        assert_empty_heap(&s.kv, "Scratch::kv");
+
+        let pc = PredCache::new(8, 512, 64, 0);
+        assert_empty_heap(&pc.toks, "PredCache::toks");
+        assert_empty_heap(&pc.kv, "PredCache::kv");
+        assert_empty_heap(&pc.x, "PredCache::x");
+
+        let ws = WeightScratch::new(512);
+        match &ws.q_buf.storage {
+            ScratchStorageU8::Heap(v) => {
+                assert_eq!(v.len(), 0, "WeightScratch::q_buf len must start at 0");
+                assert!(
+                    v.capacity() >= 512 * 512 * 4,
+                    "WeightScratch::q_buf must retain exact 1.00 MiB upfront reservation"
+                );
+            }
+        }
     }
 
     /// SEC-3A-01: `TinyLm::trim_memory` drops `Scratch` immediately when idle, drops it on

@@ -38,6 +38,12 @@
 #include <utility>
 #include <vector>
 
+#ifndef BOPOMOLA_SETTINGS_PATH
+#define BOPOMOLA_SETTINGS_PATH "/usr/libexec/bopomola/bopomola-settings"
+#endif
+
+static_assert(BOPOMOLA_SETTINGS_PATH[0] == '/', "BOPOMOLA_SETTINGS_PATH must be an absolute path");
+
 namespace fcitx {
 
 FCITX_CONFIG_ENUM(BopomolaKeyScheme, Mac, Microsoft, Chewing)
@@ -62,7 +68,7 @@ FCITX_CONFIGURATION(
     Option<bool> rerank{this, "Rerank", "語意校正", true};
     Option<bool> candidateVertical{this, "CandidateVertical", "直排候選窗", true};
     ExternalOption openSettings{this, "OpenSettings", "開啟善解設定",
-                                "/usr/libexec/bopomola/bopomola-settings"};);
+                                BOPOMOLA_SETTINGS_PATH};);
 
 } // namespace fcitx
 

@@ -18,7 +18,7 @@
   <a href="https://github.com/Nanako0129/BopoMola/releases/latest"><img src="https://img.shields.io/github/v/release/Nanako0129/BopoMola?style=flat-square&color=B83B28&label=Release" alt="GitHub Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111111?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <img src="https://img.shields.io/badge/Windows-10%2022H2%20%2F%2011%20x64%20%26%20ARM64-0078D4?style=flat-square" alt="Windows 10/11 x64 & ARM64">
-  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora">
+  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%2F%20Debian%20%2F%20Fedora%20%2F%20Arch-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux Ubuntu / Debian / Fedora / Arch">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
   <a href="#installation"><img src="https://img.shields.io/badge/Signed%20%26%20Notarized-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-2E7D32?style=flat-square" alt="Signed and Notarized on macOS, Windows, and Linux"></a>
   <a href="https://bopomola.dev/try"><img src="https://img.shields.io/badge/Try%20Online-bopomola.dev%2Ftry-2E6F95?style=flat-square" alt="Try Online at bopomola.dev/try"></a>
@@ -42,7 +42,7 @@ On every keystroke, BopoMola decodes the entire sentence locally using text alre
 
 Try it in your browser at [bopomola.dev/try](https://bopomola.dev/try), or visit [bopomola.dev](https://bopomola.dev) for guides and documentation.
 
-> **Signed & notarized on all three platforms:** The **macOS** app and installer are signed with Apple Developer ID, Apple-notarized, and stapled, with EdDSA-verified Sparkle updates; **Windows** (from v1.3.0) installers, MSI packages, and binaries carry Authenticode signatures (verified publisher `Open Source Developer Tsung-Han Tsai`) with an EdDSA-signed update manifest; **Linux** official APT/DNF repositories and release checksums are signed by a subkey certified by an offline Ed25519 GPG primary key. See [Installation](#installation) below for verification details.
+> **Signed & notarized on all three platforms:** The **macOS** app and installer are signed with Apple Developer ID, Apple-notarized, and stapled, with EdDSA-verified Sparkle updates; **Windows** (from v1.3.0) installers, MSI packages, and binaries carry Authenticode signatures (verified publisher `Open Source Developer Tsung-Han Tsai`) with an EdDSA-signed update manifest; **Linux** official APT/DNF/pacman repositories, AUR `bopomola-bin`, and release checksums are signed by a subkey certified by an offline Ed25519 GPG primary key. See [Installation](#installation) below for verification details.
 
 ---
 
@@ -103,20 +103,20 @@ Background pass, no unseen words"]
 2. **Background semantic reranking**: On a typing pause or before commit, the ~30.57M-parameter character language model (`SJ-SR-10-31M`) reads up to 62 characters before the cursor and reranks the top 8 candidates without introducing unseen characters.
 3. **Local selection memory**: Corrections made in the candidate window and picks from prediction are saved per context inside the local app sandbox and never leave the device.
 
-On v1.3.0 the whole RSS of the real input-method process on macOS peaks at about **120 MiB** while typing and **82–88 MiB** 100 seconds after typing stops (default memory-first mode, measured in a macOS VM on Apple silicon); on Windows the background process has a working set of about **26 MiB** right after typing (about **80 MiB** private commit) and about **29 MiB** of private commit after typing stops, and on Linux the engine process RSS has a median of about **48 MiB** while typing and **36 MiB** after it stops (both measured in x64 VMs); counting the engine alone without the UI, RSS on a real Apple M1 is about **61 MiB** right after typing (v1.2.2: about **286 MiB**); `dev302` whole-sentence accuracy is **95.7%** (Chat) / **96.4%** (Formal). Latency is being re-measured for every version with a method closer to real typing. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
+On v1.3.1 the whole RSS of the real input-method process on macOS peaks at about **115 MiB** while typing (Activity Monitor `phys_footprint` about **58 MiB**) and **91 MiB** RSS 100 seconds after typing stops (`phys_footprint` **44–46 MiB**; default memory-first mode, measured in a macOS VM on Apple silicon). Other platforms reflect v1.3.0 measurements: on Windows the background process has a working set of about **26 MiB** right after typing (about **80 MiB** private commit) and about **29 MiB** of private commit after typing stops, on Linux the engine process RSS has a median of about **48 MiB** while typing and **36 MiB** after it stops (both measured in x64 VMs), and counting the engine alone without the UI, RSS on a real Apple M1 is about **61 MiB** right after typing (v1.2.2: about **286 MiB**). `dev302` whole-sentence accuracy is **95.7%** (Chat) / **96.4%** (Formal). Latency is being re-measured for every version with a method closer to real typing. Full methodology and benchmark tables live at [bopomola.dev/how#memory](https://bopomola.dev/how#memory) and [bopomola.dev/benchmark](https://bopomola.dev/benchmark).
 
-### Memory Breakdown (v1.3.0)
+### Memory Breakdown (v1.3.1)
 
-v1.3.0 defaults to memory-first mode: the model and lexicon files are no longer mapped into memory, and only the part in use is read, so the engine has `0 MiB` of mapped-file residency and the process RSS is close to macOS Activity Monitor's Memory column (`phys_footprint`): `78.2` against `71.6 MiB` in this run. The table below was measured on a local Mac (Apple M6, macOS 27.2.1) with the data files shipped in the v1.3.0 App and the same version's core: default 4 packs and TinyLM loaded, `dev302` replayed in the Chat profile with the prediction row off and a rerank after each row, `phys_footprint` read after each loading stage (median of three runs). The same probe's single snapshot of v1.2.0 is `262.0 MiB` (`87.0` private plus `175.0` mapped files). The "Speed first" setting keeps the files mapped for the engine's life and uses more memory. The real App's whole RSS also includes the UI and system frameworks; see above. Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
+v1.3.1 defaults to memory-first mode: the model and lexicon files are no longer mapped into memory, and only the part in use is read, so the engine has `0 MiB` of mapped-file residency and the process RSS is close to macOS Activity Monitor's Memory column (`phys_footprint`): `71.5` against `64.7 MiB` in this run. The table below was measured on a local Mac (Apple M6, macOS 27.2.1) with the data files shipped in the v1.3.1 App and the same version's core: default 4 packs and TinyLM loaded, `dev302` replayed in the Chat profile with the prediction row off and a rerank after each row, `phys_footprint` read after each loading stage (median of three runs; under the same setup v1.3.0 is `71.6 MiB`, and the same probe's single snapshot of v1.2.0 is `262.0 MiB` — `87.0` private plus `175.0` mapped files). The "Speed first" setting keeps the files mapped for the engine's life and uses more memory. The real App's whole RSS also includes the UI and system frameworks; see above. Charts and full conditions are at [bopomola.dev/how#memory](https://bopomola.dev/how#memory).
 
 | Stage | Contents | Added (MiB) | Share |
 |---|---|---:|---:|
-| Process baseline | Before the engine is built | `1.8` | `2.5%` |
-| Engine and packs | Building the engine with the default 4 packs (`9.0` without packs) | `15.8` | `22.1%` |
-| Language models | Loading the bigram and trigram models, word classes and smoothing tables, and loading the prediction index and building the reading table | `31.0` | `43.3%` |
-| TinyLM | Loading the small model (weights are not kept resident; read during inference); loading the colloquial table and applying settings afterwards added nothing | `0.2` | `0.3%` |
-| After typing | Added after replaying `dev302` (302 rows, 8,336 keys) with a rerank after each row | `22.8` | `31.8%` |
-| **Total** | Three runs `71.5`–`71.7`; Formal `71.9`; without packs `64.6`; mapped files `0` | **`71.6`** | `100%` |
+| Process baseline | Before the engine is built | `1.7` | `2.7%` |
+| Engine and packs | Building the engine with the default 4 packs (`2.6` without packs; `9.0` in v1.3.0) | `12.5` | `19.3%` |
+| Language models | Loading the bigram and trigram models, word classes and smoothing tables, and loading the prediction index and building the reading table | `28.3` | `43.8%` |
+| TinyLM | Loading the small model (weights are not kept resident; read during inference); loading the colloquial table and applying settings afterwards added a median of `0` | `0.3` | `0.4%` |
+| After typing | Added after replaying `dev302` (302 rows, 8,336 keys) with a rerank after each row | `21.9` | `33.9%` |
+| **Total** | Three runs `64.3`–`64.9`; Formal `63.9`; without packs `57.2`; mapped files `0` | **`64.7`** | `100%` |
 
 ---
 
@@ -177,7 +177,7 @@ Supports **Windows 10 22H2** and **Windows 11** (64-bit, **x64** and **ARM64**; 
 
 ### Linux
 
-Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, and **Fedora 44 / 45** (`x86_64` and `arm64`/`aarch64`), with both **IBus** (GNOME) and **fcitx5** (KDE Plasma, etc.) frontends. Official APT and DNF repositories are hosted at [pkg.bopomola.dev](https://pkg.bopomola.dev) and signed with an offline Ed25519 primary key whose fingerprint is `4B8BB98026FF13EF7843713890B6CBC9051F9E24`. Full Linux guide: [bopomola.dev/install#linux](https://bopomola.dev/install#linux).
+Supports **Ubuntu 22.04 / 24.04 / 26.04**, **Debian 12 / 13**, **Fedora 44 / 45**, and **Arch Linux** (`x86_64` and `arm64`/`aarch64`), with both **IBus** (GNOME) and **fcitx5** (KDE Plasma, etc.) frontends. Official APT, DNF, and pacman repositories are hosted at [pkg.bopomola.dev](https://pkg.bopomola.dev) and signed with an offline Ed25519 primary key whose fingerprint is `4B8BB98026FF13EF7843713890B6CBC9051F9E24`. Full Linux guide: [bopomola.dev/install#linux](https://bopomola.dev/install#linux).
 
 **Ubuntu / Debian (official APT repository)**:
 
@@ -256,7 +256,35 @@ case "${XDG_CACHE_HOME:-}" in /*) k="$XDG_CACHE_HOME" ;; *) k="$HOME/.cache" ;; 
 for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 ```
 
-**Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages, and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings`.
+**Arch Linux (official pacman repository & AUR `bopomola-bin`)**:
+
+```sh
+# 1. Download the signing key to a temp file, verify primary fingerprint 4B8BB98026FF13EF7843713890B6CBC9051F9E24, then locally sign it in pacman's keyring
+tmp="$(mktemp)"
+curl -fsSL https://pkg.bopomola.dev/gpg.asc -o "$tmp" &&
+  gpg --show-keys --with-fingerprint "$tmp" &&
+  keys="$(gpg --batch --show-keys --with-colons --with-fingerprint "$tmp")" &&
+  printf '%s\n' "$keys" | awk -F: '$1=="sec"||$1=="ssb"{bad=1} $1=="pub"{p++; want=1} $1=="fpr"&&want{f=$10; want=0} END{exit !(p==1 && !bad && f=="4B8BB98026FF13EF7843713890B6CBC9051F9E24")}' &&
+  sudo pacman-key --add "$tmp" &&
+  sudo pacman-key --lsign-key 4B8BB98026FF13EF7843713890B6CBC9051F9E24
+rm -f "$tmp"
+
+# 2. Add the official repository with required package and database signature verification
+sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+
+[bopomola]
+SigLevel = Required DatabaseRequired
+Server = https://pkg.bopomola.dev/arch/$arch
+EOF
+
+# 3. Install (also install bopomola-fcitx5 for fcitx5)
+sudo pacman -Syu bopomola-engine bopomola-settings
+# sudo pacman -S bopomola-fcitx5
+```
+
+Official AUR split packages are also published under `bopomola-bin` (`bopomola-engine-bin`, `bopomola-settings-bin`, `bopomola-fcitx5-bin`, `bopomola-data-bin`), verifying GitHub Release assets against `validpgpkeys=('4B8BB98026FF13EF7843713890B6CBC9051F9E24')`. Choose either the `[bopomola]` repository or AUR `bopomola-bin`.
+
+**Manual download & first use**: Release tarballs (`bopomola-<version>-linux-<distro>-<arch>.tar.gz`), shared `bopomola-data` packages (`.deb`, `.noarch.rpm`, or `-any.pkg.tar.zst`), and `bopomola-linux-<version>-SHA256SUMS{,.asc}` are also published on [GitHub Releases](https://github.com/Nanako0129/BopoMola/releases/latest) and can be verified with the same public key. After installing, log out and back in (or run `ibus restart`), add BopoMola in GNOME **Settings → Keyboard → Input Sources** or fcitx5 configuration, and open BopoMola Settings (`善解設定`) from the app launcher or `/usr/libexec/bopomola/bopomola-settings` (`/usr/lib/bopomola/bopomola-settings` on Arch Linux).
 
 ---
 
@@ -265,7 +293,8 @@ for p in "$c" "$d" "$k"; do case "$p" in /*) rm -rf "$p/bopomola" ;; esac; done
 Official builds are distributed only through:
 
 - This GitHub repository's [Releases](https://github.com/Nanako0129/BopoMola/releases/latest)
-- Official Linux APT/DNF repository at [pkg.bopomola.dev](https://pkg.bopomola.dev)
+- Official Linux APT/DNF/pacman repository at [pkg.bopomola.dev](https://pkg.bopomola.dev)
+- Official AUR package base `bopomola-bin` on `aur.archlinux.org`
 - Homebrew cask `nanako0129/tap/bopomola`
 - [bopomola.dev](https://bopomola.dev)
 

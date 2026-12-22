@@ -378,6 +378,13 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_ctrl_punct(handle, on ? 1 : 0, &out), out)
     }
 
+    /// docs/spec/keys-and-composition.md §4.1.2: whether plain backtick opens the two-level symbol menu (`chewing-symbols.dat`, default off on macOS).
+    /// Sent to every engine `Shell.build()` makes and on every change; turning it off while the symbol menu is open closes it in the returned snapshot.
+    func setSymbolMenu(_ on: Bool) -> CoreResult {
+        var out: UnsafeMutablePointer<ShanjieOutput>?
+        return Self.take(shanjie_engine_set_symbol_menu(handle, on ? 1 : 0, &out), out)
+    }
+
     /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition (the core's default is the rules as they are).
     /// Sent to every engine `Shell.build()` makes and on every change.
     func setSpaceBehavior(_ b: SpaceBehavior) -> CoreResult {

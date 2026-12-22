@@ -33,16 +33,19 @@ permissions: {}
 #              HOMEBREW_TAP_DEPLOY_KEY (write deploy key of Nanako0129/homebrew-tap),
 #              WIN_SIGN_EMAIL, WIN_SIGN_TOTP_SECRET, optional WIN_SIGN_CARD,
 #              LINUX_GPG_PRIVATE_KEY, LINUX_GPG_PASSPHRASE (Ed25519 sec# signing subkey, docs/spec/linux.md §9),
-#              R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (Cloudflare R2 pkg.bopomola.dev)
+#              R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (Cloudflare R2 pkg.bopomola.dev),
+#              AUR_SSH_KEY (Ed25519 SSH key for aur.archlinux.org/bopomola-bin.git)
 #   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID,
 #              WIN_SIGN_CERT_SHA1, WIN_SIGN_STORETYPE, WIN_SIGN_TSA_URLS
-# `sign`, `sign-windows`, `sign-windows-feed`, `sign-linux`, `publish`, and `publish-linux-repo` enter it. An Environment secret reaches a job only where
-# the job references it: `sign` references only the macOS signing material and the Sparkle key, `sign-windows` only
-# the Windows signing credentials inside its three signing steps (never during prep, packing, offline setup build,
-# cache wipe, or verification), `sign-windows-feed` only the Sparkle key (with zero `actions/checkout` and zero
-# repository code), `sign-linux` only `LINUX_GPG_*` inside its S1 and S2 signing steps, `publish` only the tap key,
-# and `publish-linux-repo` only `R2_*` inside its single upload step.
-# `build`, `build-jsign`, `build-windows`, `verify-windows-feed`, `build-linux`, and `verify-linux-repo` run with zero secrets.
+# Exactly 5 jobs enter `environment: release`: `sign`, `sign-windows`, `sign-windows-feed`, `sign-linux`, and the
+# consolidated `publish` job. An Environment secret reaches a job only where the job references it: `sign` references
+# only the macOS signing material and the Sparkle key, `sign-windows` only the Windows signing credentials inside its
+# three signing steps (never during prep, packing, offline setup build, cache wipe, or verification),
+# `sign-windows-feed` only the Sparkle key (with zero `actions/checkout` and zero repository code), `sign-linux` only
+# `LINUX_GPG_*` inside its S1 and S2 signing steps, and `publish` uses strictly step-scoped disjoint credentials
+# (GitHub Release/feeds: `GH_TOKEN`, Homebrew tap: `HOMEBREW_TAP_DEPLOY_KEY`, R2: `R2_*`, AUR: `AUR_SSH_KEY`).
+# `build`, `build-jsign`, `build-windows`, `verify-windows-feed`, `build-linux`, `verify-linux-repo`, and
+# `verify-live-publish` run with zero secrets and no `environment`.
 # `publish` depends on `[build, sign, sign-windows, sign-windows-feed, verify-windows-feed]` so the GitHub
 # release atomically attaches both macOS signed zips and the signed Windows installers (x64 and ARM64, MSI +
 # self-made setup.exe each, docs/spec/windows-tip.md §8), and windows-update.txt names exactly the signed x64
@@ -736,7 +739,7 @@ jobs:
           name: signed
           path: ${{ runner.temp }}/out
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # The Windows update manifest windows-update.txt (docs/spec/windows-tip.md §7, WIN-W9; contract WIN-UPDFEED), signed with
   # the Sparkle key: the Windows client (windows/settings/src/updater.rs) verifies it with the same public key, kept apart from
@@ -1017,7 +1020,7 @@ jobs:
           name: windows-feed
           path: ${{ runner.temp }}/windows-feed
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # The client's own check of what sign-windows-feed signed (WIN-UPDFEED §1.3). No secrets, no Environment, read-only token:
   # windows/settings's parse_and_verify_manifest with PROD_PUBKEY_B64 (an ignored test run on its own), the version and
@@ -1100,23 +1103,35 @@ jobs:
           grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$LOG" || fail "the client check did not run exactly once"
           echo "windows-update.txt verifies with the client's parser: version $VERSION, sha256_x64 $SHA"
 
-  # The only job that writes: the GitHub release, appcast.xml on main, windows-update.txt on main, then the cask in the
-  # tap (docs/spec/release-and-ci.md). Tags only; a dry run never gets here. Rerunning it with the same artifact
-  # finishes a release whose manifest write or cask bump failed.
+  # The only job that writes externally: the GitHub release (33 assets = 12 macOS/Windows + 21 Linux),
+  # appcast.xml on main, windows-update.txt on main, Homebrew cask, Cloudflare R2 pkg.bopomola.dev, and AUR
+  # bopomola-bin (docs/spec/release-and-ci.md; ARCH-PKG-1 F-APP-01/03/04, F-AUR-03). Tags only; a dry run never
+  # gets here. Strictly step-scoped disjoint secrets, zero job-level secrets, zero `sudo apt-get`.
+  # Post-publish live HTTPS/GPG/Cloudflare verification runs downstream in the zero-secret `verify-live-publish` job.
   publish:
     needs: [build, sign, sign-windows, sign-windows-feed, verify-windows-feed, build-linux, sign-linux, verify-linux-repo]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     environment: release
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
+    outputs:
+      r2-published: ${{ steps.r2-upload.outputs.published }}
     env:
       VERSION: ${{ needs.build.outputs.version }}
       WIN_VERSION: ${{ needs.sign-windows.outputs.version }}
       WIN_SUMS_SHA256: ${{ needs.sign-windows.outputs.sums-sha256 }}
       LINUX_VERSION: ${{ needs.sign-linux.outputs.version }}
       LINUX_DATA_VERSION: ${{ needs.sign-linux.outputs.data-version }}
+      LINUX_REPO_SUMS_SHA256: ${{ needs.sign-linux.outputs.repo-sums-sha256 }}
       LINUX_RELEASE_ASSETS_SUMS_SHA256: ${{ needs.sign-linux.outputs.release-assets-sums-sha256 }}
+      AUR_SUMS_SHA256: ${{ needs.verify-linux-repo.outputs.aur-sums-sha256 }}
+      EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
       ZIP: bopomola-${{ needs.build.outputs.version }}-macos.zip
       IZIP: bopomola-${{ needs.build.outputs.version }}-macos-installer.zip
       WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
@@ -1124,23 +1139,53 @@ jobs:
       WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
       WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe
     steps:
-      - name: Require a release tag
+      - name: Require a release tag and non-dry-run version parity
         run: |
+          set -euo pipefail
           case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
             push:refs/tags/v*) ;;
             *) echo "error: publishing refused for $GITHUB_EVENT_NAME on $GITHUB_REF" >&2; exit 1 ;;
           esac
+          [ "$VERSION" != "0.0.0" ] || { echo "error: refusing to publish dry-run version 0.0.0" >&2; exit 1; }
+          [ "v$VERSION" = "$GITHUB_REF_NAME" ] \
+            || { echo "error: version v$VERSION != GITHUB_REF_NAME $GITHUB_REF_NAME" >&2; exit 1; }
+          [ "$WIN_VERSION" = "$VERSION" ] \
+            || { echo "error: version mismatch between build ($VERSION) and sign-windows ($WIN_VERSION)" >&2; exit 1; }
+          [ "$LINUX_VERSION" = "$VERSION" ] \
+            || { echo "error: version mismatch between build ($VERSION) and sign-linux ($LINUX_VERSION)" >&2; exit 1; }
+          for digest_var in WIN_SUMS_SHA256 LINUX_REPO_SUMS_SHA256 LINUX_RELEASE_ASSETS_SUMS_SHA256 AUR_SUMS_SHA256; do
+            [[ "${!digest_var}" =~ ^[0-9a-f]{64}$ ]] \
+              || { echo "error: $digest_var is not 64 lowercase hex digits" >&2; exit 1; }
+          done
 
-      # Before anything is published. Checked here only: `sign` must not reference the tap key.
+      # Disjoint preflight checks before any external write (fail-closed if any publish secret is missing).
       - name: Require the tap deploy key
         env:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: '[ -n "$HOMEBREW_TAP_DEPLOY_KEY" ] || { echo "error: HOMEBREW_TAP_DEPLOY_KEY is empty in the release Environment" >&2; exit 1; }'
 
-      # For scripts/render-cask.sh and its template, and the release notes.
+      - name: Require the R2 credentials
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          for v in R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            [ -n "${!v}" ] || { echo "error: $v is empty in the release Environment" >&2; exit 1; }
+          done
+
+      - name: Require the AUR deploy key
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: '[ -n "$AUR_SSH_KEY" ] || { echo "error: AUR_SSH_KEY is empty in the release Environment" >&2; exit 1; }'
+
+      # For scripts/render-cask.sh and its template, packaging/linux/*, and the release notes.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          submodules: false
           sparse-checkout: |
             scripts
             packaging
@@ -1164,11 +1209,74 @@ jobs:
           name: windows-feed
           path: ${{ runner.temp }}/windows-feed
 
-      # Isolated staging folder for the 18 Linux GitHub Release assets + release-assets-sums.sha256.
+      # Isolated staging folder for the 21 Linux GitHub Release assets + release-assets-sums.sha256.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: linux-release-assets
           path: ${{ runner.temp }}/linux-release-assets
+
+      # Isolated staging folder for the signed APT/DNF/Arch R2 repository + repo-sums.sha256.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: linux-repo-signed
+          path: ${{ runner.temp }}/repo-signed
+
+      # Isolated staging folder for verified AUR bopomola-bin PKGBUILD + .SRCINFO + aur-sums.sha256.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: aur-bopomola-bin
+          path: ${{ runner.temp }}/aur-bopomola-bin
+
+      # Zero-secret comprehensive pre-check of all Linux Release, R2 repo, and AUR manifests BEFORE any external write.
+      - name: Verify all signed Linux, R2 repo, and AUR manifests (zero secrets)
+        run: |
+          set -euo pipefail
+          [ "$VERSION" != "0.0.0" ] || { echo "error: refusing to publish 0.0.0" >&2; exit 1; }
+
+          # 1. Verify linux-repo-signed against repo-sums.sha256 and committed keyring
+          R="$RUNNER_TEMP/repo-signed"
+          [ -f "$R/repo-sums.sha256" ] && [ ! -L "$R/repo-sums.sha256" ] \
+            || { echo "error: repo-sums.sha256 missing" >&2; exit 1; }
+          GOT_REPO_SUMS="$(sha256sum "$R/repo-sums.sha256" | cut -d ' ' -f 1)"
+          [ "$GOT_REPO_SUMS" = "$LINUX_REPO_SUMS_SHA256" ] \
+            || { echo "error: repo-sums.sha256 mismatch ($GOT_REPO_SUMS != $LINUX_REPO_SUMS_SHA256)" >&2; exit 1; }
+          if [ -n "$(find "$R" -type l)" ]; then
+            echo "error: symlink forbidden in $R" >&2; exit 1
+          fi
+          (cd "$R" && sha256sum -c --strict repo-sums.sha256)
+          diff -u \
+            <(cd "$R" && find . -type f ! -path './repo-sums.sha256' | sed 's|^\./||' | LC_ALL=C sort) \
+            <(sed 's/^[0-9a-f]\{64\}  //' "$R/repo-sums.sha256" | LC_ALL=C sort) \
+            || { echo "error: $R file set does not match repo-sums.sha256" >&2; exit 1; }
+          cmp -s "$R/gpg.asc" packaging/linux/bopomola-archive-keyring.asc \
+            || { echo "error: staged gpg.asc does not match committed keyring" >&2; exit 1; }
+          [ "$(cat "$R/release-version.txt")" = "$VERSION" ] \
+            || { echo "error: staged release-version.txt does not match $VERSION" >&2; exit 1; }
+
+          # 2. Verify aur-bopomola-bin against aur-sums.sha256
+          A="$RUNNER_TEMP/aur-bopomola-bin"
+          [ -f "$A/aur-sums.sha256" ] && [ ! -L "$A/aur-sums.sha256" ] \
+            || { echo "error: aur-sums.sha256 missing" >&2; exit 1; }
+          GOT_AUR_SUMS="$(sha256sum "$A/aur-sums.sha256" | cut -d ' ' -f 1)"
+          [ "$GOT_AUR_SUMS" = "$AUR_SUMS_SHA256" ] \
+            || { echo "error: aur-sums.sha256 mismatch ($GOT_AUR_SUMS != $AUR_SUMS_SHA256)" >&2; exit 1; }
+          if [ -n "$(find "$A" -type l)" ]; then
+            echo "error: symlink forbidden in $A" >&2; exit 1
+          fi
+          ACTUAL_AUR="$(find "$A" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
+          WANT_AUR="$(printf '%s\n' .SRCINFO PKGBUILD aur-sums.sha256 | LC_ALL=C sort)"
+          [ "$ACTUAL_AUR" = "$WANT_AUR" ] \
+            || { echo "error: unexpected aur-bopomola-bin contents: $ACTUAL_AUR" >&2; exit 1; }
+          (cd "$A" && sha256sum -c --strict aur-sums.sha256)
+          grep -qxF "pkgver=$VERSION" "$A/PKGBUILD" \
+            || { echo "error: AUR PKGBUILD pkgver does not match $VERSION" >&2; exit 1; }
+          grep -qxF "validpgpkeys=('$EXPECTED_LINUX_GPG_PRIMARY_FPR')" "$A/PKGBUILD" \
+            || { echo "error: AUR PKGBUILD validpgpkeys mismatch" >&2; exit 1; }
+          ! grep -qF "SKIP" "$A/PKGBUILD" \
+            || { echo "error: AUR PKGBUILD must not contain SKIP" >&2; exit 1; }
+          grep -qxF $'\tpkgver = '"$VERSION" "$A/.SRCINFO" \
+            || { echo "error: AUR .SRCINFO pkgver does not match $VERSION" >&2; exit 1; }
+          echo "pre-check ok: verified repo-sums.sha256 and aur-sums.sha256 for $VERSION"
 
       # Before anything is published (Syrtis's pattern, docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4): the
       # new feed extends the tagged commit's appcast.xml. If main's has changed since (another release
@@ -1290,7 +1398,7 @@ jobs:
             cp -P -- "$WIN_DIR/$w" "$WIN_DIR/$w.sha256" .
           done
 
-          # Validate `linux-release-assets` in isolation (exact 18 assets + verified release-assets-sums.sha256 +
+          # Validate `linux-release-assets` in isolation (exact 21 assets + verified release-assets-sums.sha256 +
           # cross-platform version & data-version parity + zero filename overlap with macOS/Windows assets).
           [ "$LINUX_VERSION" = "$VERSION" ] \
             || { echo "error: version mismatch between build ($VERSION) and sign-linux ($LINUX_VERSION)" >&2; exit 1; }
@@ -1310,6 +1418,7 @@ jobs:
           LINUX_ASSETS=(
             "bopomola-data_${LINUX_DATA_VERSION}_all.deb"
             "bopomola-data-${LINUX_DATA_VERSION}-1.noarch.rpm"
+            "bopomola-data-${LINUX_DATA_VERSION}-1-any.pkg.tar.zst"
             "$LINUX_SUMS_ASSET"
             "$LINUX_SUMS_ASSET.asc"
           )
@@ -1319,8 +1428,8 @@ jobs:
               "bopomola-$VERSION-linux-$distro-aarch64.tar.gz"
             )
           done < <(jq -r '.[].distro' "$GITHUB_WORKSPACE/packaging/linux/distros.json")
-          [ "${#LINUX_ASSETS[@]}" -eq 18 ] \
-            || { echo "error: expected 18 Linux assets, got ${#LINUX_ASSETS[@]}" >&2; exit 1; }
+          [ "${#LINUX_ASSETS[@]}" -eq 21 ] \
+            || { echo "error: expected 21 Linux assets, got ${#LINUX_ASSETS[@]}" >&2; exit 1; }
           ACTUAL_LINUX="$(find "$LINUX_DIR" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
           WANT_LINUX="$(printf '%s\n' "${LINUX_ASSETS[@]}" release-assets-sums.sha256 | LC_ALL=C sort)"
           [ "$ACTUAL_LINUX" = "$WANT_LINUX" ] \
@@ -1386,8 +1495,8 @@ jobs:
               LINUX_VERIFIED=$((LINUX_VERIFIED + 1))
             done < "$LINUX_SUMS_FILE"
             rm -rf "$TMP_VERIFY" "$RELEASE_JSON"
-            [ "$LINUX_VERIFIED" -eq 18 ] \
-              || { echo "error: expected 18 verified Linux assets on rerun, got $LINUX_VERIFIED" >&2; exit 1; }
+            [ "$LINUX_VERIFIED" -eq 21 ] \
+              || { echo "error: expected 21 verified Linux assets on rerun, got $LINUX_VERIFIED" >&2; exit 1; }
             for ls_check in "$LINUX_SUMS_ASSET" "$LINUX_SUMS_ASSET.asc"; do
               rm -f "$RUNNER_TEMP/published-linux.check"
               gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p "$ls_check" -O "$RUNNER_TEMP/published-linux.check"
@@ -1503,8 +1612,9 @@ jobs:
           sha=$(cut -d ' ' -f 1 "$RUNNER_TEMP/signed/$ZIP.sha256")
           scripts/render-cask.sh "$VERSION" "$sha" > "$RUNNER_TEMP/bopomola.rb"
 
-      # Only git and ssh run with the key. Never --force: the tap's ruleset also refuses it. A
-      # concurrent push from another project's release fails as non-fast-forward; rerun this job.
+      # Only git and ssh run with the key. Hard-pinned GitHub Ed25519 host key + StrictHostKeyChecking=yes (F-AUR-03).
+      # Never --force: the tap's ruleset also refuses it. A concurrent push from another project's release fails as
+      # non-fast-forward; rerun this job.
       - name: Bump the Homebrew cask
         env:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
@@ -1512,10 +1622,16 @@ jobs:
           set -euo pipefail
           umask 077
           KEY="$RUNNER_TEMP/tap_deploy_key"
-          trap 'rm -f "$KEY"' EXIT
+          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts_github"
+          trap 'rm -f "$KEY" "$KNOWN_HOSTS"' EXIT
           printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$KEY"
           unset HOMEBREW_TAP_DEPLOY_KEY
-          export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o IdentityAgent=none -F /dev/null -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=accept-new"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$KNOWN_HOSTS"
+          chmod 0600 "$KNOWN_HOSTS"
+          GOT_FP="$(ssh-keygen -lf "$KNOWN_HOSTS" | awk '{print $2}')"
+          [ "$GOT_FP" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] \
+            || { echo "error: GitHub SSH host key fingerprint mismatch: $GOT_FP" >&2; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -F /dev/null -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes"
           git clone -q git@github.com:Nanako0129/homebrew-tap.git "$RUNNER_TEMP/tap"
           cd "$RUNNER_TEMP/tap"
           mkdir -p Casks
@@ -1529,6 +1645,127 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" \
             commit -q -m "bopomola $VERSION"
           git push -q origin HEAD
+
+      # Disjoint step-scoped R2 upload (F-APP-03, F-PAC-03). Runs AFTER GitHub Release creation; emits `published`
+      # output (0 or 1) forwarded to the zero-secret `verify-live-publish` job.
+      - name: Publish pkg.bopomola.dev (R2)
+        id: r2-upload
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          bash packaging/linux/repo-publish-r2.sh \
+            --repo-dir "$RUNNER_TEMP/repo-signed" \
+            --version "$VERSION" \
+            --expected-keyring packaging/linux/bopomola-archive-keyring.asc \
+            --github-output "$GITHUB_OUTPUT"
+
+      # Disjoint step-scoped AUR push (F-AUR-03): fail-closed on empty AUR_SSH_KEY or 0.0.0, hard-pinned
+      # aur.archlinux.org Ed25519 host key + StrictHostKeyChecking=yes, numeric SemVer monotonic guard without
+      # sourcing remote PKGBUILD, git checkout -B master + git push origin HEAD:refs/heads/master (NEVER --force).
+      - name: Push AUR bopomola-bin
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ -n "${AUR_SSH_KEY:-}" ] || { echo "error: AUR_SSH_KEY is empty" >&2; exit 1; }
+          [ "$VERSION" != "0.0.0" ] || { echo "error: refusing to push dry-run version 0.0.0 to AUR" >&2; exit 1; }
+          KEY="$RUNNER_TEMP/aur_ssh_key"
+          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts_aur"
+          trap 'rm -f "$KEY" "$KNOWN_HOSTS"' EXIT
+          printf '%s\n' "$AUR_SSH_KEY" > "$KEY"
+          unset AUR_SSH_KEY
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$KNOWN_HOSTS"
+          chmod 0600 "$KNOWN_HOSTS"
+          GOT_FP="$(ssh-keygen -lf "$KNOWN_HOSTS" | awk '{print $2}')"
+          [ "$GOT_FP" = "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4" ] \
+            || { echo "error: AUR SSH host key fingerprint mismatch: $GOT_FP" >&2; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -F /dev/null -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes"
+
+          # aur_push:begin
+          aur_sync_repo() {
+            local repo_url="$1" stage_dir="$2" target_ver="$3" work_dir="$4"
+            if [ "$target_ver" = "0.0.0" ] || ! [[ "$target_ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "error: invalid target AUR version '$target_ver'" >&2
+              return 1
+            fi
+            rm -rf "$work_dir"
+            git clone -q "$repo_url" "$work_dir"
+            (
+              cd "$work_dir"
+              if git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null 2>&1; then
+                git checkout -q -B master refs/remotes/origin/master
+              else
+                git checkout -q -B master
+              fi
+
+              if [ -f PKGBUILD ]; then
+                local cmp_rc=0
+                python3 -I - "$target_ver" "$work_dir/PKGBUILD" "$work_dir/.SRCINFO" "$stage_dir/PKGBUILD" "$stage_dir/.SRCINFO" <<'PY' || cmp_rc=$?
+          import pathlib, re, sys
+
+          target_ver, cur_pb, cur_si, new_pb, new_si = sys.argv[1:6]
+          ver_re = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          m_new = ver_re.fullmatch(target_ver)
+          if not m_new:
+              sys.stderr.write(f"error: invalid target version {target_ver!r}\n")
+              sys.exit(1)
+          new_t = tuple(int(m_new.group(i)) for i in (1, 2, 3))
+
+          pb_text = pathlib.Path(cur_pb).read_text(encoding="utf-8")
+          matches = re.findall(r"(?m)^pkgver=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", pb_text)
+          if len(matches) != 1:
+              sys.stderr.write(f"error: remote PKGBUILD must contain exactly 1 clean SemVer pkgver= line (found {len(matches)})\n")
+              sys.exit(1)
+          old_t = tuple(int(x) for x in matches[0])
+          old_ver = ".".join(str(x) for x in old_t)
+
+          if new_t < old_t:
+              print(f"::warning::AUR bopomola-bin target {target_ver} < live {old_ver}; skipping AUR push")
+              sys.exit(10)
+          if new_t == old_t:
+              cur_si_p = pathlib.Path(cur_si)
+              if not cur_si_p.is_file():
+                  sys.stderr.write(f"error: remote AUR repo at {old_ver} is missing .SRCINFO (drift)\n")
+                  sys.exit(1)
+              if (
+                  pathlib.Path(cur_pb).read_bytes() == pathlib.Path(new_pb).read_bytes()
+                  and cur_si_p.read_bytes() == pathlib.Path(new_si).read_bytes()
+              ):
+                  print(f"AUR bopomola-bin already at {target_ver} with identical PKGBUILD and .SRCINFO")
+                  sys.exit(11)
+              sys.stderr.write(f"error: AUR bopomola-bin already at {target_ver} but PKGBUILD/.SRCINFO drifted\n")
+              sys.exit(1)
+          sys.exit(0)
+          PY
+                if [ "$cmp_rc" -eq 10 ] || [ "$cmp_rc" -eq 11 ]; then
+                  exit 0
+                elif [ "$cmp_rc" -ne 0 ]; then
+                  exit "$cmp_rc"
+                fi
+              elif git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+                echo "error: non-empty AUR repository is missing PKGBUILD" >&2
+                exit 1
+              fi
+
+              cp -P -- "$stage_dir/PKGBUILD" "$stage_dir/.SRCINFO" .
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR bopomola-bin has no staged diff"
+                exit 0
+              fi
+              git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" \
+                commit -q -m "Update to $target_ver"
+              git push -q origin HEAD:refs/heads/master
+            )
+          }
+          # aur_push:end
+
+          aur_sync_repo "ssh://aur@aur.archlinux.org/bopomola-bin.git" "$RUNNER_TEMP/aur-bopomola-bin" "$VERSION" "$RUNNER_TEMP/aur-repo"
 
   # ---- Isolated secret-less ebourg/jsign build (SEC-08) ----
   # Builds the pinned ebourg/jsign shaded JAR on ubuntu-latest with zero permissions and zero secrets,
@@ -2565,7 +2802,7 @@ jobs:
           name: windows-release
           path: build/win/release
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ---- Linux unsigned package builds (LINUX-C9b; NO environment, ZERO secrets) ----
   build-linux:
@@ -2635,10 +2872,14 @@ jobs:
             || { echo "error: $K is missing or not a regular file" >&2; exit 1; }
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"
 
-      - name: "Step S0d: Install repo signing and packaging tools"
+      - name: "Step S0d: Install repo signing tools and pre-pull pinned Arch repo-add container"
         run: |
+          set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends rpm createrepo-c apt-utils sqv gnupg
+          sudo apt-get install -yq --no-install-recommends rpm createrepo-c apt-utils sqv gnupg zstd
+          ARCH_IMAGE="$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/distros.json)"
+          [[ "$ARCH_IMAGE" =~ ^archlinux:base@sha256:[0-9a-f]{64}$ ]] || { echo "error: invalid Arch image pin '$ARCH_IMAGE'" >&2; exit 1; }
+          docker pull "$ARCH_IMAGE"
 
       - name: "Step S0e: Download data-deb"
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -2652,6 +2893,12 @@ jobs:
           name: data-rpm
           path: ${{ runner.temp }}/in/data-rpm
 
+      - name: "Step S0f2: Download data-pkg"
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: data-pkg
+          path: ${{ runner.temp }}/in/data-pkg
+
       - name: "Step S0g: Download engine artifacts"
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -2664,7 +2911,7 @@ jobs:
           name: linux-unsigned-sums
           path: ${{ runner.temp }}/sums
 
-      - name: "Step S0: Verify unsigned manifest and stage APT metadata (zero secrets)"
+      - name: "Step S0: Verify unsigned manifest (51 pkgs) and stage APT metadata (zero secrets)"
         id: s0
         run: |
           set -euo pipefail
@@ -2678,7 +2925,7 @@ jobs:
             --repo-out "$RUNNER_TEMP/repo-out" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: "Step S1: Sign bopomola-data RPM once and 12 Fedora binary RPMs (step-scoped LINUX_GPG_* ONLY)"
+      - name: "Step S1: Sign RPMs (13) and Arch .pkg.tar.zst (7, raw binary .sig) (step-scoped LINUX_GPG_* ONLY)"
         env:
           LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
           LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
@@ -2687,24 +2934,26 @@ jobs:
           bash packaging/linux/repo-build.sh s1 \
             --in "$RUNNER_TEMP/in" \
             --signed-rpms-out "$RUNNER_TEMP/signed-rpms" \
+            --signed-pkgs-out "$RUNNER_TEMP/signed-pkgs" \
             --version "$LINUX_VERSION" \
             --data-version "$LINUX_DATA_VERSION" \
             --expected-primary-fpr "$EXPECTED_LINUX_GPG_PRIMARY_FPR" \
             --expected-keyring packaging/linux/bopomola-archive-keyring.asc
 
-      - name: "Step B1: Build DNF repodata, 14 deterministic tarballs, and SHA256SUMS (zero secrets)"
+      - name: "Step B1: Build DNF repodata, Arch pacman repos (--network=none repo-add), 16 tarballs, and SHA256SUMS (zero secrets)"
         run: |
           set -euo pipefail
           bash packaging/linux/repo-build.sh b1 \
             --in "$RUNNER_TEMP/in" \
             --signed-rpms "$RUNNER_TEMP/signed-rpms" \
+            --signed-pkgs "$RUNNER_TEMP/signed-pkgs" \
             --repo-out "$RUNNER_TEMP/repo-out" \
             --release-out "$RUNNER_TEMP/release-out" \
             --version "$LINUX_VERSION" \
             --data-version "$LINUX_DATA_VERSION" \
             --source-date-epoch "$SOURCE_DATE_EPOCH"
 
-      - name: "Step S2: Sign APT InRelease/Release.gpg, DNF repomd.xml.asc, and SHA256SUMS.asc (step-scoped LINUX_GPG_* ONLY)"
+      - name: "Step S2: Sign APT InRelease/Release.gpg, DNF repomd.xml.asc, Arch DB .sig, and SHA256SUMS.asc (step-scoped LINUX_GPG_* ONLY)"
         env:
           LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
           LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
@@ -2728,7 +2977,7 @@ jobs:
           gpgconf --kill gpg-agent 2>/dev/null || true
           rm -rf /tmp/gpg-sign-* "$RUNNER_TEMP"/gpg-sign-* 2>/dev/null || true
 
-      - name: "Step Manifests: Emit separate repo-sums.sha256 and release-assets-sums.sha256 (zero secrets)"
+      - name: "Step Manifests: Emit separate repo-sums.sha256 and release-assets-sums.sha256 (21 assets, zero secrets)"
         id: manifests
         run: |
           set -euo pipefail
@@ -2745,7 +2994,7 @@ jobs:
           name: linux-repo-signed
           path: ${{ runner.temp }}/repo-out
           if-no-files-found: error
-          # 7 days only for a tag release (push of v*), so publish-linux-repo can be re-run from these same signed bytes; the
+          # 7 days only for a tag release (push of v*), so `publish` can be re-run from these same signed bytes; the
           # dry run's production-signed output stays downloadable for 1 day (docs/spec/linux.md §9.1, LINUX-DRYRUN-RETENTION).
           retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
@@ -2757,11 +3006,11 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
-  # ---- Independent secret-less Linux repo & asset verification (LINUX-C9b; NO environment, ZERO secrets) ----
+  # ---- Independent secret-less Linux repo, asset & AUR verification (LINUX-C9b / ARCH-PKG-1; NO environment, ZERO secrets) ----
   verify-linux-repo:
     needs: [sign-linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     env:
@@ -2770,18 +3019,27 @@ jobs:
       REPO_SUMS_SHA256: ${{ needs.sign-linux.outputs.repo-sums-sha256 }}
       RELEASE_ASSETS_SUMS_SHA256: ${{ needs.sign-linux.outputs.release-assets-sums-sha256 }}
       EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
+    outputs:
+      aur-sums-sha256: ${{ steps.aur.outputs.aur-sums-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           submodules: false
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
-            packaging/linux
+            /packaging/linux/
+            /scripts/bundled-data.txt
+            /data/models.tsv
 
-      - name: Install verification tools
+      - name: Install verification tools and pre-pull pinned Arch container
         run: |
+          set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends rpm createrepo-c sqv gnupg
+          sudo apt-get install -yq --no-install-recommends rpm createrepo-c sqv gnupg zstd
+          ARCH_IMAGE="$(jq -r '.[] | select(.distro == "archlinux") | .image_x86_64' packaging/linux/distros.json)"
+          [[ "$ARCH_IMAGE" =~ ^archlinux:base@sha256:[0-9a-f]{64}$ ]] || { echo "error: invalid Arch image pin '$ARCH_IMAGE'" >&2; exit 1; }
+          docker pull "$ARCH_IMAGE"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -2793,7 +3051,7 @@ jobs:
           name: linux-release-assets
           path: ${{ runner.temp }}/release-assets
 
-      - name: Verify signed repo, 18 GitHub Release assets, 7 distros, and 7 tamper tests
+      - name: Verify signed repo, 21 GitHub Release assets, 8 distros, and 12 tamper tests
         run: |
           set -euo pipefail
           bash packaging/linux/repo-verify.sh \
@@ -2806,39 +3064,45 @@ jobs:
             --expected-keyring packaging/linux/bopomola-archive-keyring.asc \
             --expected-primary-fpr "$EXPECTED_LINUX_GPG_PRIMARY_FPR"
 
-  # ---- Serialized Cloudflare R2 APT/DNF repo publish (LINUX-C9b; tags ONLY, AFTER GitHub Release publish) ----
-  publish-linux-repo:
-    needs: [build, sign-linux, verify-linux-repo, publish]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Render & verify official AUR 4-split bopomola-bin in two-stage zero-secret Arch container
+        id: aur
+        run: |
+          set -euo pipefail
+          python3 -I packaging/linux/aur-render.py verify \
+            --version "$LINUX_VERSION" \
+            --data-version "$LINUX_DATA_VERSION" \
+            --release-dir "$RUNNER_TEMP/release-assets" \
+            --repo-dir "$RUNNER_TEMP/repo-signed" \
+            --expected-keyring packaging/linux/bopomola-archive-keyring.asc \
+            --out-dir "$RUNNER_TEMP/aur-bopomola-bin" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload verified AUR bopomola-bin artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: aur-bopomola-bin
+          path: ${{ runner.temp }}/aur-bopomola-bin
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
+
+  # ---- Independent zero-secret post-publish live verification (F-APP-03, F-PAC-03; NO environment, ZERO secrets) ----
+  verify-live-publish:
+    needs: [build, publish]
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.outputs.r2-published == '1') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: release
+    timeout-minutes: 15
     concurrency:
-      group: publish-linux-repo-release
+      group: publish-release
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      LINUX_VERSION: ${{ needs.sign-linux.outputs.version }}
-      REPO_SUMS_SHA256: ${{ needs.sign-linux.outputs.repo-sums-sha256 }}
+      PUBLISHED: ${{ needs.publish.outputs.r2-published }}
       EXPECTED_LINUX_GPG_PRIMARY_FPR: "4B8BB98026FF13EF7843713890B6CBC9051F9E24"
     steps:
-      - name: Require release tag and version parity
-        run: |
-          set -euo pipefail
-          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
-            push:refs/tags/v*) ;;
-            *) echo "error: publish-linux-repo refused for $GITHUB_EVENT_NAME on $GITHUB_REF" >&2; exit 1 ;;
-          esac
-          [ "$LINUX_VERSION" = "$VERSION" ] \
-            || { echo "error: version mismatch between build ($VERSION) and sign-linux ($LINUX_VERSION)" >&2; exit 1; }
-          [ "$VERSION" != "0.0.0" ] || { echo "error: refusing to publish 0.0.0" >&2; exit 1; }
-          [ "v$VERSION" = "$GITHUB_REF_NAME" ] \
-            || { echo "error: version v$VERSION != GITHUB_REF_NAME $GITHUB_REF_NAME" >&2; exit 1; }
-          [[ "$REPO_SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
-            || { echo "error: REPO_SUMS_SHA256 is not 64 lowercase hex digits" >&2; exit 1; }
-
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -2846,51 +3110,7 @@ jobs:
           sparse-checkout: |
             packaging/linux
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: linux-repo-signed
-          path: ${{ runner.temp }}/repo-signed
-
-      - name: Re-verify repo-sums.sha256 and keyring parity (zero secrets)
-        run: |
-          set -euo pipefail
-          R="$RUNNER_TEMP/repo-signed"
-          [ -f "$R/repo-sums.sha256" ] && [ ! -L "$R/repo-sums.sha256" ] \
-            || { echo "error: repo-sums.sha256 missing" >&2; exit 1; }
-          GOT="$(sha256sum "$R/repo-sums.sha256" | cut -d ' ' -f 1)"
-          [ "$GOT" = "$REPO_SUMS_SHA256" ] \
-            || { echo "error: repo-sums.sha256 mismatch ($GOT != $REPO_SUMS_SHA256)" >&2; exit 1; }
-          if [ -n "$(find "$R" -type l)" ]; then
-            echo "error: symlink forbidden in $R" >&2; exit 1
-          fi
-          (cd "$R" && sha256sum -c --strict repo-sums.sha256)
-          diff -u \
-            <(cd "$R" && find . -type f ! -path './repo-sums.sha256' | sed 's|^\./||' | LC_ALL=C sort) \
-            <(sed 's/^[0-9a-f]\{64\}  //' "$R/repo-sums.sha256" | LC_ALL=C sort) \
-            || { echo "error: $R file set does not match repo-sums.sha256" >&2; exit 1; }
-          cmp -s "$R/gpg.asc" packaging/linux/bopomola-archive-keyring.asc \
-            || { echo "error: staged gpg.asc does not match committed keyring" >&2; exit 1; }
-          [ "$(cat "$R/release-version.txt")" = "$VERSION" ] \
-            || { echo "error: staged release-version.txt does not match $VERSION" >&2; exit 1; }
-
-      - name: Upload ordered 4-phase repo to Cloudflare R2 (step-scoped R2_* ONLY)
-        id: upload
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          bash packaging/linux/repo-publish-r2.sh \
-            --repo-dir "$RUNNER_TEMP/repo-signed" \
-            --version "$VERSION" \
-            --expected-keyring packaging/linux/bopomola-archive-keyring.asc \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Post-publish live HTTPS, GPG signature, and Cloudflare cache verification (zero secrets)
-        env:
-          PUBLISHED: ${{ steps.upload.outputs.published }}
+      - name: Post-publish live HTTPS, GPG signature (APT/DNF/Arch), and Cloudflare cache verification (zero secrets)
         run: |
           set -euo pipefail
           sudo apt-get update -q
@@ -2908,6 +3128,12 @@ jobs:
           fetch "$BASE/apt/dists/noble/InRelease" "$D/InRelease" "$D/inrelease.hdr"
           fetch "$BASE/rpm/fedora/45/x86_64/repodata/repomd.xml" "$D/repomd.xml" "$D/repomd.hdr"
           fetch "$BASE/rpm/fedora/45/x86_64/repodata/repomd.xml.asc" "$D/repomd.xml.asc" "$D/repomd-asc.hdr"
+          for arch in x86_64 aarch64; do
+            fetch "$BASE/arch/$arch/bopomola.db" "$D/arch-$arch-bopomola.db" "$D/arch-$arch-db.hdr"
+            fetch "$BASE/arch/$arch/bopomola.db.sig" "$D/arch-$arch-bopomola.db.sig" "$D/arch-$arch-db-sig.hdr"
+            fetch "$BASE/arch/$arch/bopomola.files" "$D/arch-$arch-bopomola.files" "$D/arch-$arch-files.hdr"
+            fetch "$BASE/arch/$arch/bopomola.files.sig" "$D/arch-$arch-bopomola.files.sig" "$D/arch-$arch-files-sig.hdr"
+          done
           fetch "$BASE/release-version.txt" "$D/release-version.txt" "$D/ver.hdr"
 
           cmp -s "$D/gpg.asc" packaging/linux/bopomola-archive-keyring.asc \
@@ -2916,7 +3142,39 @@ jobs:
           sqv --keyring packaging/linux/bopomola-archive-keyring.asc "$D/repomd.xml.asc" "$D/repomd.xml"
 
           gpg --batch --no-tty --dearmor --output "$D/keyring.gpg" packaging/linux/bopomola-archive-keyring.asc
-          gpgv --keyring "$D/keyring.gpg" "$D/InRelease"
+          check_validsig() {
+            local status_out="$1" label="$2"
+            awk -v want="$EXPECTED_LINUX_GPG_PRIMARY_FPR" -v lbl="$label" '
+              $1 != "[GNUPG:]" { next }
+              $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {
+                print "error: " lbl " gpgv failure status " $2 > "/dev/stderr"; exit 1
+              }
+              $2 == "VALIDSIG" {
+                n++
+                if ($9 != "22") { print "error: " lbl " pubkey algo " $9 " != 22 (EdDSA)" > "/dev/stderr"; exit 1 }
+                if ($10 != "8") { print "error: " lbl " hash algo " $10 " != 8 (SHA256)" > "/dev/stderr"; exit 1 }
+                if (toupper($12) != want) { print "error: " lbl " primary FPR " $12 " != " want > "/dev/stderr"; exit 1 }
+              }
+              END { if (n != 1) { print "error: " lbl " expected 1 VALIDSIG, got " n+0 > "/dev/stderr"; exit 1 } }
+            ' <<< "$status_out"
+          }
+
+          inrel_st="$(gpgv --status-fd 1 --keyring "$D/keyring.gpg" "$D/InRelease")"
+          check_validsig "$inrel_st" "live InRelease"
+          relgpg_st="$(gpgv --status-fd 1 --keyring "$D/keyring.gpg" "$D/Release.gpg" "$D/Release")"
+          check_validsig "$relgpg_st" "live Release.gpg"
+          rmd_st="$(gpgv --status-fd 1 --keyring "$D/keyring.gpg" "$D/repomd.xml.asc" "$D/repomd.xml")"
+          check_validsig "$rmd_st" "live repomd.xml.asc"
+          for arch in x86_64 aarch64; do
+            for kind in db files; do
+              sqv --keyring packaging/linux/bopomola-archive-keyring.asc \
+                "$D/arch-$arch-bopomola.$kind.sig" "$D/arch-$arch-bopomola.$kind"
+              st="$(gpgv --status-fd 1 --keyring "$D/keyring.gpg" \
+                "$D/arch-$arch-bopomola.$kind.sig" "$D/arch-$arch-bopomola.$kind")"
+              check_validsig "$st" "live arch/$arch/bopomola.$kind"
+            done
+          done
+
           LIVE_GNUPGHOME="$(mktemp -d "$D/gnupg-XXXXXX")"
           chmod 0700 "$LIVE_GNUPGHOME"
           trap 'GNUPGHOME="$LIVE_GNUPGHOME" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$LIVE_GNUPGHOME"' EXIT
@@ -2929,7 +3187,7 @@ jobs:
           grep -qx 'Suite: noble' "$D/InRelease.body" \
             || { echo "error: live InRelease payload missing Suite: noble" >&2; exit 1; }
 
-          for hf in "$D/gpg.hdr" "$D/inrelease.hdr" "$D/release.hdr" "$D/release-gpg.hdr" "$D/repomd.hdr" "$D/repomd-asc.hdr" "$D/ver.hdr"; do
+          for hf in "$D"/*.hdr; do
             cf_st="$(awk -F: 'tolower($1) == "cf-cache-status" { gsub(/[[:space:]\r]/, "", $2); print toupper($2); exit }' "$hf")"
             case "$cf_st" in
               DYNAMIC|BYPASS) echo "pointer cache ok ($hf): cf-cache-status=$cf_st" ;;
@@ -2941,7 +3199,7 @@ jobs:
           if [ "$PUBLISHED" = "1" ]; then
             [ "$LIVE_VER" = "$VERSION" ] \
               || { echo "error: live release-version.txt ($LIVE_VER) != published version ($VERSION)" >&2; exit 1; }
-            echo "post-publish ok: live pkg.bopomola.dev verified at $LIVE_VER"
+            echo "post-publish ok: live pkg.bopomola.dev verified (APT/DNF/Arch) at $LIVE_VER"
           elif [ "$PUBLISHED" = "0" ]; then
             echo "post-publish ok: older maintenance tag $VERSION skipped pointer overwrite; live repo healthy at $LIVE_VER"
           else

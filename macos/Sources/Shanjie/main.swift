@@ -184,6 +184,11 @@ final class DefaultsHalfPunctStore: HalfPunctStore {
         get { UserDefaults.standard.object(forKey: "ctrlPunct") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "ctrlPunct") }
     }
+    /// 按 `` ` `` 開啟特殊符號表 (docs/spec/keys-and-composition.md §4.1.2), key `symbolMenu` (Bool); absent means off.
+    var symbolMenu: Bool? {
+        get { UserDefaults.standard.object(forKey: "symbolMenu") as? Bool }
+        set { UserDefaults.standard.set(newValue, forKey: "symbolMenu") }
+    }
     /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4), key `spaceBehavior` (String: original, commit or compose); absent or unknown means original.
     var spaceBehavior: String? {
         get { UserDefaults.standard.string(forKey: "spaceBehavior") }
@@ -472,8 +477,11 @@ func runServer() -> Never {
     Timing.start()
 #endif
     // docs/spec/macos-shell.md §2.2: the engine is built after the IMK server exists.
+    let panel = CandidatePanelAdapter()
+    let shiftHint = ShiftHintAdapter()
+    let englishNotice = EnglishNoticeAdapter()
     App.shell = Shell(
-        resources: resources.absoluteURL, panel: CandidatePanelAdapter(),
+        resources: resources.absoluteURL, panel: panel,
         isSecureInput: { IsSecureEventInputEnabled() }, layoutStore: DefaultsLayoutStore(),
         learningDirectory: Shell.learningURL(), dialogs: AlertDialogs(), demoteStore: DefaultsDemoteStore(), predictionStore: DefaultsPredictionStore(), abbreviationStore: DefaultsAbbreviationStore(), englishStore: DefaultsEnglishStore(), acgPackStore: DefaultsAcgPackStore(), quotePackStore: DefaultsQuotePackStore(),
         glassTintStore: DefaultsGlassTintStore(), candidateOrientationStore: DefaultsCandidateOrientationStore(),
@@ -481,8 +489,8 @@ func runServer() -> Never {
         profileModeStore: DefaultsProfileModeStore(), appProfileStore: DefaultsAppProfileStore(), packBuilder: QueuePackBuilder(), fuzzyStore: DefaultsFuzzyStore(),
         // 可省略韻母 is offered (default off); the constant is in ShanjieKit so the tests can read the value the app passes.
         showsAbbreviation: Shell.shipsAbbreviation, spacingStore: DefaultsSpacingStore(), itPackStore: DefaultsItPackStore(), beautyPackStore: DefaultsBeautyPackStore(), memePackStore: DefaultsMemePackStore(), medicalPackStore: DefaultsMedicalPackStore(), legalPackStore: DefaultsLegalPackStore(), astroPackStore: DefaultsAstroPackStore(), acgmemePackStore: DefaultsAcgmemePackStore(),
-        shiftToggleStore: DefaultsShiftToggleStore(), shiftHint: ShiftHintAdapter(),
-        englishNoticeStore: DefaultsEnglishNoticeStore(), englishNotice: EnglishNoticeAdapter(), diagLogStore: DefaultsDiagLogStore(),
+        shiftToggleStore: DefaultsShiftToggleStore(), shiftHint: shiftHint,
+        englishNoticeStore: DefaultsEnglishNoticeStore(), englishNotice: englishNotice, diagLogStore: DefaultsDiagLogStore(),
         // docs/spec/macos-shell.md §13.1: the only place the real counter is passed; no permission needed.
         flagsCounter: { CGEventSource.counterForEventType(.combinedSessionState, eventType: .flagsChanged) },
         halfPunctStore: DefaultsHalfPunctStore(),
@@ -490,6 +498,11 @@ func runServer() -> Never {
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
         shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
+    App.shell?.onTrimMemory = {
+        panel.trimIfHidden()
+        shiftHint.trimIfHidden()
+        englishNotice.trimIfHidden()
+    }
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

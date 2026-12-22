@@ -1,0 +1,13 @@
+# The paths of bopomola-data-*.pkg.tar.zst besides the data and licence files, which packaging/linux/build.sh adds from
+# scripts/bundled-data.txt and data/models.tsv (ARCH-PKG-BUILD-1). No ELF file.
+/usr/
+/usr/share/
+/usr/share/bopomola/
+/usr/share/bopomola/data/
+/usr/share/bopomola/data/lexicon/
+/usr/share/bopomola/data/lm/
+/usr/share/bopomola/data/opencc/
+/usr/share/bopomola/data/packs/
+/usr/share/licenses/
+/usr/share/licenses/bopomola-data/
+/usr/share/licenses/bopomola-data/CC-BY-SA-4.0-attribution.txt

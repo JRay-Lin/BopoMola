@@ -1,0 +1,13 @@
+# Every path of bopomola-settings-*.pkg.tar.zst as `pacman -Ql` lists it (ARCH-PKG-BUILD-1); " elf" marks ELF executables.
+/usr/
+/usr/lib/
+/usr/lib/bopomola/
+/usr/lib/bopomola/bopomola-settings elf
+/usr/share/
+/usr/share/applications/
+/usr/share/applications/dev.bopomola.Settings.desktop
+/usr/share/applications/ibus-setup-bopomola.desktop
+/usr/share/licenses/
+/usr/share/licenses/bopomola-settings/
+/usr/share/licenses/bopomola-settings/LICENSE
+/usr/share/licenses/bopomola-settings/vendored-crates.txt

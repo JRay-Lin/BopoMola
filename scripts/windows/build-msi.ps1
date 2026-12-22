@@ -527,7 +527,7 @@ $gen = Join-Path $work 'gen'
 New-Item -ItemType Directory -Force $gen | Out-Null
 
 # ---- CC-BY-SA-4.0-attribution.txt: the text of scripts/cc-by-sa-4.0-attribution.txt.in (one copy of it, scripts/attribution.sh), plus the Rust crates linked into the Windows binaries ----
-# The lines before the template's notice marker, then the notice, then the medical and legal packs' paragraphs after the marker (Windows ships all 7 packs, excluding only the chewing-symbols.dat paragraph at the end).
+# The lines before the template's notice marker, then the notice, then all paragraphs after the marker (Windows ships all 9 packs and chewing-symbols.dat).
 $template = [IO.File]::ReadAllLines((Join-Path $Repo 'scripts\cc-by-sa-4.0-attribution.txt.in'))
 $marker = '@name-suggestion-index-BSD-3-Clause.txt@'
 $marks = @(0..($template.Count - 1) | Where-Object { $template[$_] -ceq $marker })
@@ -536,7 +536,6 @@ if ($marks[0] -lt 1) { throw 'cc-by-sa-4.0-attribution.txt.in: no text before th
 if ($marks[0] + 1 -ge $template.Count) { throw 'cc-by-sa-4.0-attribution.txt.in: no text after the notice marker' }
 $chewingMarks = @(($marks[0] + 1)..($template.Count - 1) | Where-Object { $template[$_] -cmatch '^chewing-symbols\.dat:' })
 if ($chewingMarks.Count -ne 1) { throw "cc-by-sa-4.0-attribution.txt.in: expected one line matching '^chewing-symbols\\.dat:' after the notice marker, found $($chewingMarks.Count)" }
-if ($chewingMarks[0] -le ($marks[0] + 1)) { throw 'cc-by-sa-4.0-attribution.txt.in: no tail paragraphs between the notice marker and chewing-symbols.dat' }
 $body = [Collections.Generic.List[string]]::new()
 foreach ($line in $template[0..($marks[0] - 1)]) {
     $body.Add($line)
@@ -550,11 +549,11 @@ foreach ($line in $template[0..($marks[0] - 1)]) {
 }
 if (@($body | Where-Object { $_.EndsWith('Details: data.md.') }).Count -ne 1) { throw 'cc-by-sa-4.0-attribution.txt.in: expected one line ending "Details: data.md."' }
 $nsiNotice = ([IO.File]::ReadAllText((Join-Path $Repo 'LICENSES\name-suggestion-index-BSD-3-Clause.txt')) -replace "`r`n", "`n").TrimEnd("`n")
-$tailLines = @($template[($marks[0] + 1)..($chewingMarks[0] - 1)])
+$tailLines = @($template[($marks[0] + 1)..($template.Count - 1)])
 $tailText = (($tailLines -join "`n").TrimEnd("`n"))
 $attribution = ($body -join "`n") + "`n" + $nsiNotice + "`n" + $tailText + "`n"
-# The Windows package ships all nine packs (including meme, medical, legal, astro, and acgmeme, whose filenames and CC BY-SA 4.0 paragraphs stay intact)
-# and ships english.tsv (English typing is on on Windows). Assert all stay intact and unshipped items are absent.
+# The Windows package ships all nine packs (including meme, medical, legal, astro, and acgmeme, whose filenames and CC BY-SA 4.0 paragraphs stay intact),
+# english.tsv (English typing is on on Windows), and chewing-symbols.dat (symbol menu, CC BY 4.0). Assert all stay intact and unshipped items are absent.
 $memeBlock = [regex]'(?m)^packs/meme-add\.tsv: .*\n(?:  .*\n)*'
 if ($memeBlock.Matches($attribution).Count -ne 1) { throw 'the attribution text must retain exactly one packs/meme-add.tsv paragraph' }
 $medicalBlock = [regex]'(?m)^packs/medical-add\.tsv, packs/medical-boost\.tsv, packs/medical-sources\.tsv and packs/medical\.json: .*\n(?:  .*\n?)*'
@@ -569,11 +568,16 @@ if ($acgmemeMatches.Count -ne 1) { throw 'the attribution text must retain exact
 foreach ($credit in 'miyago9267/mygo-searcher', '@miyago9267') {
     if ($acgmemeMatches[0].Value -notmatch [regex]::Escape($credit)) { throw "the packs/acgmeme-add.tsv paragraph does not credit $credit" }
 }
-foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'packs/astro-add.tsv', 'packs/astro-boost.tsv', 'packs/astro-sources.tsv', 'packs/astro.json', 'packs/acgmeme-add.tsv', 'packs/acgmeme.json', 'english.tsv') {
+$chewingBlock = [regex]'(?m)^chewing-symbols\.dat: .*\n(?:  .*\n?)*'
+$chewingBlockMatches = $chewingBlock.Matches($attribution)
+if ($chewingBlockMatches.Count -ne 1) { throw 'the attribution text must retain exactly one chewing-symbols.dat paragraph' }
+foreach ($req in 'libchewing-data', 'CC BY 4.0', 'libchewing-data-CC-BY-4.0.txt') {
+    if ($chewingBlockMatches[0].Value -notmatch [regex]::Escape($req)) { throw "the chewing-symbols.dat paragraph does not contain $req" }
+}
+foreach ($name in 'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json', 'packs/medical-add.tsv', 'packs/medical-boost.tsv', 'packs/medical-sources.tsv', 'packs/medical.json', 'packs/legal-add.tsv', 'packs/legal-boost.tsv', 'packs/legal-sources.tsv', 'packs/legal.json', 'packs/astro-add.tsv', 'packs/astro-boost.tsv', 'packs/astro-sources.tsv', 'packs/astro.json', 'packs/acgmeme-add.tsv', 'packs/acgmeme.json', 'english.tsv', 'chewing-symbols.dat') {
     if ($attribution -notmatch [regex]::Escape($name)) { throw "the attribution text does not name $name, which the Windows package ships" }
 }
 if ($attribution -match 'Sparkle') { throw 'the attribution text names Sparkle, which the Windows package does not ship' }
-if ($attribution -match 'chewing-symbols\.dat') { throw 'the attribution text names chewing-symbols.dat, which the Windows package does not ship' }
 [IO.File]::WriteAllText((Join-Path $gen 'CC-BY-SA-4.0-attribution.txt'), $attribution, [Text.UTF8Encoding]::new($false))
 
 # ---- winui-payload.wxs (deterministic WiX 3.14 fragment for modular self-contained WinUI 3 payload) ----
