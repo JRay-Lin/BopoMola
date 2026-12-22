@@ -4,7 +4,7 @@
 
 - 回報選錯的字；
 - 修正詞庫；
-- 改 Swift 殼或 Rust 核心。
+- 改 Rust 核心或各平台介面（macOS Swift、Windows TSF、Linux IBus／fcitx5）。
 
 先看網站的「更新紀錄」與「路線圖」（https://bopomola.dev/updates 、https://bopomola.dev/roadmap ），知道現在做到哪裡；現在的行為與規格在 `docs/spec/`，評測方法在 `docs/spec/evaluation.md`，建置、CI 與本機關卡在 `docs/spec/release-and-ci.md`。
 
@@ -146,7 +146,7 @@ $B report $OUT      # 背景臂（-now）對同一臂列關的 Engine::key、Pre
 | `linux/` | Linux 常駐引擎 `bopomola-engine`（本身是 IBus 引擎；狀態機與 `windows/host` 共用原始碼），見 `docs/spec/linux.md`；`linux/engine/e2e/e2e.sh` 是不碰桌面的 IBus 按鍵 E2E |
 | `windows/` | Windows TSF 輸入法：`tip`、`host`、`proto`、`installer`／`installer-ca`，見 `docs/spec/windows-tip.md` 與 `docs/windows/install.md` |
 | `site/` | 官網 `bopomola.dev` 與 `/try` 試打頁，部署腳本 `scripts/deploy-site.sh` |
-| `packaging/` | Homebrew cask 範本 `packaging/Casks/bopomola.rb` |
+| `packaging/` | Homebrew cask 範本 `packaging/Casks/bopomola.rb` 與 Linux 發行版打包設定 `packaging/linux/`（DEB／RPM／Arch／AUR） |
 | `LICENSES/` | 第三方與資料授權檔 |
 
 ## 怎麼提改動
@@ -189,7 +189,7 @@ PR 需要：
   - 只要求不退步：dev302 的聊天設定只報、不擋，書面照擋；聊天另由不在 repo 裡的調參集 cvtune-clean-tw0（正解不套 TWPhrases）守門，見 `docs/spec/evaluation.md` §6.1、§11.4；
   - 有進步的話寫出是哪幾句。
 - **對應的文件一起更新**：`docs/spec/` 的規格、README。
-- **commit 加上 DCO 簽署**（見下一節）。
+- **commit 加上 DCO 簽署，不列 AI 工具共同作者**（見下一節）。
 
 PR 以 merge commit 合併（不 squash，保留每個 commit 方便 `git bisect`）。合併後 GitHub 會自動刪掉本 repo 裡的 PR 分支，但不會刪你 fork 裡的分支；fork 的分支、本機的分支與 worktree 請自己清掉：
 
@@ -224,6 +224,8 @@ Signed-off-by: 你的名字 <你的 email>
 ```
 
 忘了加的話，用 `git commit --amend -s`，或 `git rebase --signoff <你的分支開始的地方>`（例如 `upstream/main`）補上。
+
+**不要加上 AI 工具的共同作者或自動署名行**：DCO 1.1 由自然人提交者承擔責任；即使開發過程有使用 AI 工具輔助，commit 訊息與作者欄位也請不要加入 AI 帳號的 `Co-Authored-By`（例如 Claude、Copilot 等）或工具產生的署名行，讓提交紀錄與專案貢獻者清單只保留真實參與的人類貢獻者。
 
 ## 授權
 
