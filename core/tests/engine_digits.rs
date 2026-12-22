@@ -553,28 +553,6 @@ fn row41_abbreviation_excludes_digits() {
     assert!(syls(&e).is_empty());
 }
 
-/// #42: the Eten engine behaves the same with the switch on and off (every output of the rows).
-#[test]
-fn row42_eten_ignores_the_switch() {
-    let s = shared();
-    let mk = |on: bool| {
-        let mut e = Engine::with_lexicon(s.lex.clone(), Layout::Eten);
-        e.set_lm(s.lm.clone(), s.capped.clone());
-        e.set_digit_table(Some(s.table.clone()));
-        e.set_english(on).unwrap();
-        e
-    };
-    let (mut on, mut off) = (mk(true), mk(false));
-    for (name, sc) in rows() {
-        on.reset(ResetMode::Discard);
-        off.reset(ResetMode::Discard);
-        for t in sc.split_whitespace() {
-            let (a, b) = (send(&mut on, t), send(&mut off, t));
-            assert!(a == b, "{name} {t}: {} vs {}", line(&a), line(&b));
-        }
-    }
-}
-
 /// #43: a digit string after a re-picked word is the neighbour `^>_punct_num` in the learning key, whichever digit it is.
 #[test]
 fn row43_the_learning_key_of_a_digit_neighbour() {

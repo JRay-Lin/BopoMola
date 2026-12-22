@@ -325,7 +325,7 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   CHECK(860, shanjie_engine_set_punct_layout(0, 1, &o) == 1 && o == 0);
   CHECK(861, shanjie_engine_set_punct_layout(e, 1, 0) == 1);
   o = &dummy;
-  CHECK(862, shanjie_engine_set_punct_layout(e, 4, &o) == 2 && o == 0);
+  CHECK(862, shanjie_engine_set_punct_layout(e, 3, &o) == 2 && o == 0);
   CHECK(863, shanjie_engine_set_punct_layout(e, 1, &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, ""));
   shanjie_output_free(o);
   o = type_last(e, "'s"); /* the mark, then an unfinished syllable */
@@ -337,8 +337,6 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   shanjie_output_free(o);
   o = &dummy;
   CHECK(866, shanjie_engine_reset(e, 3, &o) == 2 && o == 0);
-  CHECK(890, shanjie_engine_set_punct_layout(e, 3, &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, ""));
-  shanjie_output_free(o);
   o = 0;
   CHECK(867, shanjie_engine_set_punct_layout(e, 0, &o) == 0 && o != 0);
   shanjie_output_free(o);
@@ -661,25 +659,10 @@ static int run_packs(const char *dir) {
   CHECK(702, shanjie_engine_new_packs(dir, 0, 0, 1u, &e) == 1 && e == 0); /* a pack without a directory */
   CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO | SHANJIE_PACK_ACGMEME) << 1, &e) == 2 && e == 0); /* a bit outside the mask (512) */
   CHECK(704, shanjie_engine_new_packs(dir, 4u, 0, 0u, &e) == 2 && e == 0);   /* layout out of range */
-  CHECK(7041, shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 0 && e != 0);  /* Flypy layout */
-  {
-    ShanjieOutput *fo = 0;
-    CHECK(7042, type(e, "ni"));
-    CHECK(7043, shanjie_engine_reset(e, 1, &fo) == 0 && fo != 0 && str_eq(fo->commit, "") && str_eq(fo->preedit, ""));
-    shanjie_output_free(fo);
-  }
-  shanjie_engine_free(e);
-  e = 0;
-  CHECK(7044, shanjie_engine_new_packs(dir, 3u, 0, 0u, &e) == 0 && e != 0);  /* Pinyin layout */
-  {
-    ShanjieOutput *po = 0;
-    CHECK(7045, type(e, "ni"));
-    CHECK(7046, shanjie_engine_page(e, 0, &po) == 2 && po == 0);             /* invalid delta rejected in Pinyin */
-    CHECK(7047, shanjie_engine_reset(e, 1, &po) == 0 && po != 0 && str_eq(po->commit, "") && str_eq(po->preedit, ""));
-    shanjie_output_free(po);
-  }
-  shanjie_engine_free(e);
-  e = 0;
+  e = (ShanjieEngine *)dir;
+  CHECK(7041, shanjie_engine_new_packs(dir, 1u, 0, 0u, &e) == 2 && e == 0);  /* ETen, removed */
+  CHECK(7042, shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 2 && e == 0);  /* Shuangpin, removed */
+  CHECK(7043, shanjie_engine_new_packs(dir, 3u, 0, 0u, &e) == 2 && e == 0);  /* Pinyin, removed */
   CHECK(705, shanjie_engine_new_packs(dir, 0, 0, 0u, &e) == 0 && e != 0);    /* mask 0: packs_dir may be NULL */
   shanjie_engine_free(e);
   e = 0;
@@ -820,24 +803,9 @@ static int run_share(const char *dir, const char *lm) {
   CHECK(1209, shanjie_engine_new_shared(sh, 0, 0, 0, 0) == 1);
   ne = (ShanjieEngine *)&dummy;
   CHECK(1210, shanjie_engine_new_shared(sh, 4, 0, 0, &ne) == 2 && ne == 0);    /* layout out of range */
-  CHECK(12101, shanjie_engine_new_shared(sh, 2, 0, 0, &ne) == 0 && ne != 0);   /* Flypy layout */
-  {
-    ShanjieOutput *fo = 0;
-    CHECK(12102, type(ne, "ni"));
-    CHECK(12103, shanjie_engine_reset(ne, 1, &fo) == 0 && fo != 0 && str_eq(fo->commit, "") && str_eq(fo->preedit, ""));
-    shanjie_output_free(fo);
-  }
-  shanjie_engine_free(ne);
-  ne = 0;
-  CHECK(12104, shanjie_engine_new_shared(sh, 3, 0, 0, &ne) == 0 && ne != 0);   /* Pinyin layout */
-  {
-    ShanjieOutput *po = 0;
-    CHECK(12105, type(ne, "ni"));
-    CHECK(12106, shanjie_engine_reset(ne, 1, &po) == 0 && po != 0 && str_eq(po->commit, "") && str_eq(po->preedit, ""));
-    shanjie_output_free(po);
-  }
-  shanjie_engine_free(ne);
-  ne = 0;
+  CHECK(12101, shanjie_engine_new_shared(sh, 1, 0, 0, &ne) == 2 && ne == 0);   /* ETen, removed */
+  CHECK(12102, shanjie_engine_new_shared(sh, 2, 0, 0, &ne) == 2 && ne == 0);   /* Shuangpin, removed */
+  CHECK(12103, shanjie_engine_new_shared(sh, 3, 0, 0, &ne) == 2 && ne == 0);   /* Pinyin, removed */
   ne = (ShanjieEngine *)&dummy;
   CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 512u, &ne) == 2 && ne == 0); /* an unknown pack bit (32, 64, 128 and 256 are the medical, legal, astro and acgmeme packs) */
   ne = (ShanjieEngine *)&dummy;
@@ -1002,72 +970,6 @@ static int run_w8_core(const char *dir) {
   return 0;
 }
 
-/* SHUANGPIN-SCHEME-1: shanjie_shuangpin_validate, shanjie_engine_set_shuangpin_scheme, shanjie_engine_set_shuangpin_custom. */
-static int run_shuangpin_scheme(const char *dir) {
-  static ShanjieOutput dummy;
-  static const char custom_json[] =
-      "{\"format\":\"shanjie.shuangpin.v1\",\"initials\":{\"n\":\"\xe3\x84\x8b\",\"h\":\"\xe3\x84\x8f\",\"q\":\"\xe3\x84\x85\"},"
-      "\"zero_starts\":[\"o\"],\"pairs\":{\"ni\":[\"\xe3\x84\x8b\xe3\x84\xa7\"],"
-      "\"hk\":[\"\xe3\x84\x8f\xe3\x84\xa0\"],\"q;\":[\"\xe3\x84\x85\xe3\x84\xa7\xe3\x84\xa5\"]}}";
-  static const char bad_json[] = "{\"format\":\"shanjie.shuangpin.v1\",\"unknown\":1}";
-  ShanjieEngine *e = 0;
-  ShanjieOutput *o = 0;
-  size_t custom_len = sizeof(custom_json) - 1u;
-  size_t bad_len = sizeof(bad_json) - 1u;
-  size_t size_max = (size_t)-1;
-
-  CHECK(1401, shanjie_shuangpin_validate(0, 0u) == 1);
-  CHECK(1402, shanjie_shuangpin_validate(0, size_max) == 1);
-  CHECK(1403, shanjie_shuangpin_validate((const uint8_t *)custom_json, 0u) == 2);
-  CHECK(1404, shanjie_shuangpin_validate((const uint8_t *)custom_json, (size_t)SHANJIE_SHUANGPIN_MAX_BYTES + 1u) == 2);
-  CHECK(1405, shanjie_shuangpin_validate((const uint8_t *)custom_json, size_max) == 2);
-  CHECK(1406, shanjie_shuangpin_validate((const uint8_t *)bad_json, bad_len) == 2);
-  CHECK(1407, shanjie_shuangpin_validate((const uint8_t *)custom_json, custom_len) == 0);
-
-  CHECK(1408, shanjie_engine_new(dir, 2u, &e) == 0 && e != 0);
-  o = &dummy;
-  CHECK(1409, shanjie_engine_set_shuangpin_scheme(0, SHANJIE_SHUANGPIN_MICROSOFT, &o) == 1 && o == 0);
-  CHECK(1410, shanjie_engine_set_shuangpin_scheme(e, SHANJIE_SHUANGPIN_MICROSOFT, 0) == 1);
-  o = &dummy;
-  CHECK(1411, shanjie_engine_set_shuangpin_scheme(e, 2u, &o) == 2 && o == 0);
-
-  o = &dummy;
-  CHECK(1412, shanjie_engine_set_shuangpin_custom(0, (const uint8_t *)custom_json, custom_len, &o) == 1 && o == 0);
-  o = &dummy;
-  CHECK(1413, shanjie_engine_set_shuangpin_custom(e, 0, custom_len, &o) == 1 && o == 0);
-  CHECK(1414, shanjie_engine_set_shuangpin_custom(e, (const uint8_t *)custom_json, custom_len, 0) == 1);
-  o = &dummy;
-  CHECK(1415, shanjie_engine_set_shuangpin_custom(e, (const uint8_t *)custom_json, size_max, &o) == 2 && o == 0);
-
-  /* Default Microsoft Double Pinyin: nihk -> 你好; invalid custom preserves composition. */
-  o = type_last(e, "nihk");
-  CHECK(1416, o != 0 && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd"));
-  shanjie_output_free(o);
-  o = &dummy;
-  CHECK(1417, shanjie_engine_set_shuangpin_custom(e, (const uint8_t *)bad_json, bad_len, &o) == 2 && o == 0);
-  CHECK(1418, shanjie_engine_key(e, kind_key(2u), &o) == 0 && o != 0 && str_eq(o->commit, "\xe4\xbd\xa0\xe5\xa5\xbd"));
-  shanjie_output_free(o);
-
-  /* Built-in GB/T 34947-2017 (scheme_id = 1): nihc -> 你好. */
-  o = 0;
-  CHECK(1419, shanjie_engine_set_shuangpin_scheme(e, SHANJIE_SHUANGPIN_GB, &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, ""));
-  shanjie_output_free(o);
-  o = type_last(e, "nihc");
-  CHECK(1420, o != 0 && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd"));
-  shanjie_output_free(o);
-
-  /* Custom JSON with semicolon final: q; (q = ㄅ here; both built-ins read q as ㄑ) decodes ㄅㄧㄥ and clears prior composition. */
-  o = 0;
-  CHECK(1421, shanjie_engine_set_shuangpin_custom(e, (const uint8_t *)custom_json, custom_len, &o) == 0 && o != 0 && str_eq(o->preedit, ""));
-  shanjie_output_free(o);
-  o = type_last(e, "q;");
-  CHECK(1422, o != 0 && o->handled == 1 && o->candidate_count >= 1 && has_cand(o, "\xe4\xb8\xa6") && !str_eq(o->preedit, "q;"));
-  shanjie_output_free(o);
-
-  shanjie_engine_free(e);
-  return 0;
-}
-
 /* NUMPAD-1: KeyKind::Keypad = 16 ABI checks (empty passthrough, composing literal, invalid ch/kind). */
 static int run_keypad(const char *dir) {
   ShanjieEngine *e = 0;
@@ -1184,7 +1086,6 @@ int main(int argc, char **argv) {
   int rc;
   if (argc != 3 && argc != 4) return 2;
   rc = run(argv[1], 0, "su3cl3", "su3", 100);
-  if (rc == 0) rc = run(argv[1], 1, "ne3hz3", "ne3", 200);
   if (rc == 0) rc = run_lm(argv[1], argv[2], "/nonexistent/shanjie-missing.sjlm");
   if (rc == 0) rc = run_punct(argv[1]);
   if (rc == 0) rc = run_grid(argv[1]);
@@ -1199,7 +1100,6 @@ int main(int argc, char **argv) {
   if (rc == 0) rc = run_share(argv[1], argv[2]);
   if (rc == 0) rc = run_half_punct(argv[1]);
   if (rc == 0) rc = run_w8_core(argv[1]);
-  if (rc == 0) rc = run_shuangpin_scheme(argv[1]);
   if (rc == 0) rc = run_keypad(argv[1]);
   if (rc == 0) rc = run_trim_memory(argv[1], argv[2]);
   if (rc == 0) rc = run_insert_symbol(argv[1]);

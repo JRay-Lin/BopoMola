@@ -1,4 +1,4 @@
-//! docs/spec/keys-and-composition.md §10: replay the 302 rows of `--set dev --limit 302` as key presses, both layouts.
+//! docs/spec/keys-and-composition.md §10: replay the 302 rows of `--set dev --limit 302` as key presses.
 #[path = "common/key_budget.rs"]
 mod key_budget;
 
@@ -86,10 +86,6 @@ fn replay(layout: Layout, english: bool, switches: bool) {
 #[test]
 fn replay_standard_302_of_302() {
     replay(Layout::Standard, false, false);
-}
-#[test]
-fn replay_eten_302_of_302() {
-    replay(Layout::Eten, false, false);
 }
 #[test]
 fn replay_with_english_on() {

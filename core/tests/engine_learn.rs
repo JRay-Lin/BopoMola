@@ -1066,6 +1066,34 @@ fn store_commit_writes_the_file_and_reopen_restores() {
     assert_eq!(n_records(&reopen(&dir).0), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// The fixture was written by the engine that still had the shuangpin and pinyin layouts: 公事 learned on the standard
+/// layout, 異議 on shuangpin, 試演 on pinyin. Every row keeps working on the standard layout, and the file stays writable.
+#[test]
+fn a_store_written_before_the_layout_removal_loads() {
+    chat_only();
+    let dir = tmp_dir("before-layout-removal");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root().join("core/tests/fixtures/learning-before-layout-removal.tsv"), dir.join("learning.tsv")).unwrap();
+    let learned = [("ㄍㄨㄥ ㄕˋ", "公事"), ("ㄧˋ ㄧˋ", "異議"), ("ㄕˋ ㄧㄢˇ", "試演")];
+    let mut fresh = engine();
+    let mut e = engine();
+    e.learning_open(&dir).unwrap();
+    assert_eq!(n_records(&e), learned.len());
+    for (reading, word) in learned {
+        assert_ne!(type_syls(&mut fresh, reading).preedit, word, "{word} shows without learning: the row proves nothing");
+        fresh.key(k(KeyKind::Esc)).unwrap();
+        assert_eq!(type_syls(&mut e, reading).preedit, word);
+        e.key(k(KeyKind::Esc)).unwrap();
+    }
+    type_syls(&mut e, "ㄕˋ ㄌㄧˋ");
+    pick(&mut e, 2, 2, "勢力");
+    e.key(k(KeyKind::Enter)).unwrap();
+    assert_eq!(n_records(&e), learned.len() + 1);
+    let mut again = engine();
+    again.learning_open(&dir).unwrap();
+    assert_eq!(sorted(&again), sorted(&e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 /// ⌘⌫ on a word picked in this same composition must also drop that pick's
 /// pending learn, or the next Enter teaches the forgotten word again and appends it back to disk.
 #[test]

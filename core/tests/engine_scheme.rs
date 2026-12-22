@@ -759,26 +759,6 @@ fn rule_2m_all_plain_and_shifted_symbols_and_mac_preserved() {
         }
     }
 
-    // Scheme 1 ETen: plain ' and = stay Zhuyin (ㄘ, ㄦ), [ ] \ take Rule 2m, and plain ` opens the Rule 2b backtick leader.
-    for (ch, zh) in [('\'', "ㄘ"), ('=', "ㄦ")] {
-        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
-        e.set_key_scheme(1).unwrap();
-        let o = k(&mut e, Key::ch(ch, 0));
-        assert!(o.handled && o.preedit == zh, "ETen scheme 1 plain {ch} stays Zhuyin");
-    }
-    for ch in ['[', ']', '\\'] {
-        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
-        e.set_key_scheme(1).unwrap();
-        let o = k(&mut e, Key::ch(ch, 0));
-        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "ETen scheme 1 plain {ch} passes through in S0");
-    }
-    {
-        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
-        e.set_key_scheme(1).unwrap();
-        let o = k(&mut e, Key::ch('`', 0));
-        assert!(o.handled && o.commit.is_empty() && o.preedit == "`", "ETen scheme 1 plain ` enters Rule 2b leader");
-    }
-
     // Scheme 0 (Mac): full-width punctuation across PunctLayout 0/1 and HalfPunctMask remains untouched.
     let mac_shift0 = [
         (',', '，'), ('.', '。'), ('/', '？'), ('1', '！'), (';', '：'),
@@ -1134,22 +1114,7 @@ fn scheme_1_backtick_leader_matrix_and_states() {
         assert!(o == w, "S3 plain ` is eaten and keeps candidate window open");
     }
 
-    // 7. ETen layout under scheme 1: ` + ' -> 、 and ` + = -> ＝; ETen / abbreviation + set_ascii(true) clears open leader and does NOT enter leader.
-    {
-        let mut e = Engine::with_lexicon(lex(30), Layout::Eten);
-        e.set_key_scheme(1).unwrap();
-        let _ = k(&mut e, Key::ch('`', 0));
-        assert_eq!(k(&mut e, Key::ch('\'', 0)).preedit, "、");
-        e.reset(ResetMode::Discard);
-        let _ = k(&mut e, Key::ch('`', 0));
-        assert_eq!(k(&mut e, Key::ch('=', 0)).preedit, "＝");
-        e.reset(ResetMode::Discard);
-        let _ = k(&mut e, Key::ch('`', 0));
-        let a = e.set_ascii(true).unwrap();
-        assert!(a.preedit.is_empty(), "ETen set_ascii(true) clears open backtick leader");
-        let o = k(&mut e, Key::ch('`', 0));
-        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "ETen scheme 1 + set_ascii(true) must not enter leader");
-    }
+    // 7. The abbreviation composer + set_ascii(true) clears an open leader and does NOT enter leader.
     {
         let mut e = eng(30, Some(1));
         e.set_abbreviation(true).unwrap();
@@ -1318,7 +1283,7 @@ fn mac_scheme0_punct_matrix_unchanged() {
         }
     }
 
-    // 2. All 6 plain symbol keys across Standard (PunctLayout {0, 1}) and ETen (`'`=ㄘ, `=`=ㄦ) in S0..S3.
+    // 2. All 6 plain symbol keys across PunctLayout {0, 1} in S0..S3.
     for punct_layout in [0u32, 1] {
         for ch in PLAIN_SYMBOLS {
             let expected = if punct_layout == 1 {
@@ -1336,17 +1301,6 @@ fn mac_scheme0_punct_matrix_unchanged() {
                 let want = if state == "S0" || state == "S1" { expected.to_string() } else { format!("{prefix}{expected}") };
                 assert!(o.handled && o.commit.is_empty() && o.selected.is_none() && o.preedit == want, "Std pl={punct_layout} {state} plain {ch}");
             }
-        }
-    }
-    for ch in PLAIN_SYMBOLS {
-        let (mut s0, mut def) = pair(Layout::Eten, 0, HALF_PUNCT_ALL_MASK);
-        let o = send_both(&mut s0, &mut def, Key::ch(ch, 0));
-        if ch == '\'' {
-            assert!(o.handled && o.preedit == "ㄘ", "ETen scheme 0 plain ' stays ㄘ");
-        } else if ch == '=' {
-            assert!(o.handled && o.preedit == "ㄦ", "ETen scheme 0 plain = stays ㄦ");
-        } else {
-            assert!(o.handled && o.preedit == ch.to_string(), "ETen scheme 0 half_punct plain {ch}");
         }
     }
 
@@ -2529,56 +2483,42 @@ fn ms_mixed_word_cmd_backspace_leaves_window_and_learning_untouched() {
 // ---------- WIN-S1-FW-CAPSHIFT-1: key scheme 1 full-width & composing Caps+Shift+letter ----------
 
 #[test]
-fn s1_shift_space_full_width_toggle_and_layout_gates() {
-    // 1. Standard & ETen under scheme 1: Shift+Space toggles in Chinese & ASCII modes.
-    for layout in [Layout::Standard, Layout::Eten] {
-        let mut e = Engine::with_lexicon(lex(30), layout);
-        e.set_candidate_vertical(true).unwrap();
-        e.set_key_scheme(1).unwrap();
-        assert!(!e.full_width());
+fn s1_shift_space_full_width_toggle() {
+    // Scheme 1: Shift+Space toggles in Chinese & ASCII modes.
+    let layout = Layout::Standard;
+    let mut e = Engine::with_lexicon(lex(30), layout);
+    e.set_candidate_vertical(true).unwrap();
+    e.set_key_scheme(1).unwrap();
+    assert!(!e.full_width());
 
-        let o = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(o.handled && o.commit.is_empty() && o.preedit.is_empty() && e.full_width());
-        let o2 = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(o2.handled && o2.commit.is_empty() && !e.full_width());
+    let o = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(o.handled && o.commit.is_empty() && o.preedit.is_empty() && e.full_width());
+    let o2 = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(o2.handled && o2.commit.is_empty() && !e.full_width());
 
-        // ASCII mode also toggles full_width.
-        e.set_ascii(true).unwrap();
-        let oa = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(oa.handled && oa.commit.is_empty() && e.full_width());
-        let oa2 = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(oa2.handled && oa2.commit.is_empty() && !e.full_width());
-        e.set_ascii(false).unwrap();
+    // ASCII mode also toggles full_width.
+    e.set_ascii(true).unwrap();
+    let oa = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(oa.handled && oa.commit.is_empty() && e.full_width());
+    let oa2 = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(oa2.handled && oa2.commit.is_empty() && !e.full_width());
+    e.set_ascii(false).unwrap();
 
-        // Candidate window open: Shift+Space is eaten without toggling full_width.
-        let syl_keys = if layout == Layout::Standard { "su3" } else { "ne3" };
-        typ(&mut e, syl_keys);
-        let w = kk(&mut e, KeyKind::Down);
-        assert!(w.selected == Some(0));
-        let in_win = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(in_win == w && !e.full_width(), "Shift+Space in open candidate window must not toggle");
-        kk(&mut e, KeyKind::Esc);
-        kk(&mut e, KeyKind::Esc);
+    // Candidate window open: Shift+Space is eaten without toggling full_width.
+    let syl_keys = if layout == Layout::Standard { "su3" } else { "ne3" };
+    typ(&mut e, syl_keys);
+    let w = kk(&mut e, KeyKind::Down);
+    assert!(w.selected == Some(0));
+    let in_win = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(in_win == w && !e.full_width(), "Shift+Space in open candidate window must not toggle");
+    kk(&mut e, KeyKind::Esc);
+    kk(&mut e, KeyKind::Esc);
 
-        // Backtick leader open: Shift+Space is eaten without toggling full_width.
-        let lead = k(&mut e, Key::ch('`', 0));
-        assert!(lead.handled && lead.preedit == "`");
-        let in_lead = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(in_lead.handled && in_lead.preedit == "`" && !e.full_width(), "Shift+Space in backtick leader must not toggle");
-    }
-
-    // 2. Flypy & Pinyin (layout 2 & 3) do NOT enable full-width under scheme 1.
-    for layout in [Layout::Flypy, Layout::Pinyin] {
-        let mut e = Engine::with_lexicon(lex(30), layout);
-        e.set_key_scheme(1).unwrap();
-        e.set_full_width(true).unwrap();
-        // Plain Space on empty composition passes through (not U+3000).
-        let sp = kk(&mut e, KeyKind::Space);
-        assert!(!sp.handled && sp.commit.is_empty(), "layout {} must not apply full-width", layout as u8);
-        // Shift+Space on empty composition passes through (does not toggle).
-        let sh_sp = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
-        assert!(!sh_sp.handled && e.full_width(), "layout {} Shift+Space must not toggle full_width", layout as u8);
-    }
+    // Backtick leader open: Shift+Space is eaten without toggling full_width.
+    let lead = k(&mut e, Key::ch('`', 0));
+    assert!(lead.handled && lead.preedit == "`");
+    let in_lead = k(&mut e, with_mod(KeyKind::Space, MOD_SHIFT));
+    assert!(in_lead.handled && in_lead.preedit == "`" && !e.full_width(), "Shift+Space in backtick leader must not toggle");
 }
 
 #[test]
@@ -2691,53 +2631,43 @@ fn s1_full_width_chinese_mode_matrix_and_punct_reachability() {
     bt.set_full_width(true).unwrap();
     assert_eq!(k(&mut bt, Key::ch('`', 0)).preedit, "`");
     assert_eq!(k(&mut bt, Key::ch(',', 0)).preedit, "，");
-
-    // ETen S0 plain '5' and '6' pass through even in full-width mode.
-    let mut eten = Engine::with_lexicon(lex(30), Layout::Eten);
-    eten.set_key_scheme(1).unwrap();
-    eten.set_full_width(true).unwrap();
-    for ch in ['5', '6'] {
-        let o = k(&mut eten, Key::ch(ch, 0));
-        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "ETen S0 plain {ch} passes through in full-width");
-    }
 }
 
 #[test]
 fn s1_full_width_idle_ascii_direct_commit_empty_preedit() {
-    for layout in [Layout::Standard, Layout::Eten] {
-        for abbr in [false, true] {
-            let mut e = Engine::with_lexicon(lex(30), layout);
-            e.set_key_scheme(1).unwrap();
-            e.set_abbreviation(abbr).unwrap();
-            e.set_ascii(true).unwrap();
-            e.set_full_width(true).unwrap();
+    let layout = Layout::Standard;
+    for abbr in [false, true] {
+        let mut e = Engine::with_lexicon(lex(30), layout);
+        e.set_key_scheme(1).unwrap();
+        e.set_abbreviation(abbr).unwrap();
+        e.set_ascii(true).unwrap();
+        e.set_full_width(true).unwrap();
 
-            for (key, want) in [
-                (Key::ch('a', 0), "ａ"),
-                (Key::ch('1', 0), "１"),
-                (Key::new(KeyKind::Space), "\u{3000}"),
-                (Key::ch('a', MOD_SHIFT), "Ａ"),
-                (Key::ch('1', MOD_SHIFT), "！"),
-                (Key::ch('a', MOD_CAPSLOCK), "Ａ"),
-                (Key::ch('1', MOD_CAPSLOCK), "１"),
-                (Key::ch('a', MOD_SHIFT | MOD_CAPSLOCK), "ａ"),
-                (Key::ch('1', MOD_SHIFT | MOD_CAPSLOCK), "！"),
-                (Key::ch('\'', 0), "＇"),
-                (Key::ch('.', 0), "．"),
-            ] {
-                let o = k(&mut e, key);
-                assert!(
-                    o.handled && o.commit == want && o.preedit.is_empty(),
-                    "idle ASCII fw layout={} abbr={abbr} ch={:?} mod={} -> expected {want}",
-                    layout as u8,
-                    key.ch,
-                    key.modifiers
-                );
-            }
-            // Non-printable / Ctrl+Caps still pass through.
-            let ctrl_caps = k(&mut e, Key::ch('a', MOD_CONTROL | MOD_CAPSLOCK));
-            assert!(!ctrl_caps.handled && ctrl_caps.commit.is_empty());
+        for (key, want) in [
+            (Key::ch('a', 0), "ａ"),
+            (Key::ch('1', 0), "１"),
+            (Key::new(KeyKind::Space), "\u{3000}"),
+            (Key::ch('a', MOD_SHIFT), "Ａ"),
+            (Key::ch('1', MOD_SHIFT), "！"),
+            (Key::ch('a', MOD_CAPSLOCK), "Ａ"),
+            (Key::ch('1', MOD_CAPSLOCK), "１"),
+            (Key::ch('a', MOD_SHIFT | MOD_CAPSLOCK), "ａ"),
+            (Key::ch('1', MOD_SHIFT | MOD_CAPSLOCK), "！"),
+            (Key::ch('\'', 0), "＇"),
+            (Key::ch('.', 0), "．"),
+        ] {
+            let o = k(&mut e, key);
+            assert!(
+                o.handled && o.commit == want && o.preedit.is_empty(),
+                "idle ASCII fw layout={} abbr={abbr} ch={:?} mod={} -> expected {want}",
+                layout as u8,
+                key.ch,
+                key.modifiers
+            );
         }
+        // Non-printable / Ctrl+Caps still pass through.
+        let ctrl_caps = k(&mut e, Key::ch('a', MOD_CONTROL | MOD_CAPSLOCK));
+        assert!(!ctrl_caps.handled && ctrl_caps.commit.is_empty());
     }
 }
 
@@ -2745,70 +2675,68 @@ fn s1_full_width_idle_ascii_direct_commit_empty_preedit() {
 fn s1_composing_caps_shift_letter_emits_lowercase_and_respects_gates() {
     let caps_sh = |c: char| Key::ch(c, MOD_SHIFT | MOD_CAPSLOCK);
 
-    // 1. Standard & ETen under scheme 1: S0 idle passes through (Rule 1); S1/S2/S3 handle Caps+Shift+letter.
-    for layout in [Layout::Standard, Layout::Eten] {
-        let syl_keys = if layout == Layout::Standard { "su3" } else { "ne3" };
-        let pend_key = if layout == Layout::Standard { "s" } else { "n" };
+    // 1. Scheme 1: S0 idle passes through (Rule 1); S1/S2/S3 handle Caps+Shift+letter.
+    let layout = Layout::Standard;
+    let (syl_keys, pend_key) = ("su3", "s");
 
-        // S0 idle -> Rule 1 passthrough (even with full_width on).
-        let mut e = Engine::with_lexicon(lex(30), layout);
-        e.set_candidate_vertical(true).unwrap();
-        e.set_key_scheme(1).unwrap();
-        let s0 = k(&mut e, caps_sh('a'));
-        assert!(!s0.handled && s0.commit.is_empty());
-        e.set_full_width(true).unwrap();
-        let s0_fw = k(&mut e, caps_sh('a'));
-        assert!(!s0_fw.handled && s0_fw.commit.is_empty());
-        e.set_full_width(false).unwrap();
+    // S0 idle -> Rule 1 passthrough (even with full_width on).
+    let mut e = Engine::with_lexicon(lex(30), layout);
+    e.set_candidate_vertical(true).unwrap();
+    e.set_key_scheme(1).unwrap();
+    let s0 = k(&mut e, caps_sh('a'));
+    assert!(!s0.handled && s0.commit.is_empty());
+    e.set_full_width(true).unwrap();
+    let s0_fw = k(&mut e, caps_sh('a'));
+    assert!(!s0_fw.handled && s0_fw.commit.is_empty());
+    e.set_full_width(false).unwrap();
 
-        // S1 (unfinished syllable) half-width -> drops pending & commits lowercase 'a'.
-        typ(&mut e, pend_key);
-        let s1 = k(&mut e, caps_sh('a'));
-        assert!(s1.handled && s1.commit == "a" && s1.preedit.is_empty());
+    // S1 (unfinished syllable) half-width -> drops pending & commits lowercase 'a'.
+    typ(&mut e, pend_key);
+    let s1 = k(&mut e, caps_sh('a'));
+    assert!(s1.handled && s1.commit == "a" && s1.preedit.is_empty());
 
-        // S1 full-width -> drops pending & commits full-width lowercase 'ａ'.
-        e.set_full_width(true).unwrap();
-        typ(&mut e, pend_key);
-        let s1_fw = k(&mut e, caps_sh('a'));
-        assert!(s1_fw.handled && s1_fw.commit == "ａ" && s1_fw.preedit.is_empty());
-        e.set_full_width(false).unwrap();
+    // S1 full-width -> drops pending & commits full-width lowercase 'ａ'.
+    e.set_full_width(true).unwrap();
+    typ(&mut e, pend_key);
+    let s1_fw = k(&mut e, caps_sh('a'));
+    assert!(s1_fw.handled && s1_fw.commit == "ａ" && s1_fw.preedit.is_empty());
+    e.set_full_width(false).unwrap();
 
-        // S2 (composing) half-width -> inserts lowercase 'a'.
-        let base = typ(&mut e, syl_keys).preedit;
-        let s2 = k(&mut e, caps_sh('a'));
-        assert!(s2.handled && s2.commit.is_empty() && s2.preedit == format!("{base}a"));
-        kk(&mut e, KeyKind::Esc);
+    // S2 (composing) half-width -> inserts lowercase 'a'.
+    let base = typ(&mut e, syl_keys).preedit;
+    let s2 = k(&mut e, caps_sh('a'));
+    assert!(s2.handled && s2.commit.is_empty() && s2.preedit == format!("{base}a"));
+    kk(&mut e, KeyKind::Esc);
 
-        // S2 full-width -> inserts full-width lowercase 'ａ'.
-        e.set_full_width(true).unwrap();
-        let base_fw = typ(&mut e, syl_keys).preedit;
-        let s2_fw = k(&mut e, caps_sh('a'));
-        assert!(s2_fw.handled && s2_fw.commit.is_empty() && s2_fw.preedit == format!("{base_fw}ａ"));
-        e.set_full_width(false).unwrap();
-        kk(&mut e, KeyKind::Esc);
+    // S2 full-width -> inserts full-width lowercase 'ａ'.
+    e.set_full_width(true).unwrap();
+    let base_fw = typ(&mut e, syl_keys).preedit;
+    let s2_fw = k(&mut e, caps_sh('a'));
+    assert!(s2_fw.handled && s2_fw.commit.is_empty() && s2_fw.preedit == format!("{base_fw}ａ"));
+    e.set_full_width(false).unwrap();
+    kk(&mut e, KeyKind::Esc);
 
-        // S3 (candidate window open) -> eaten no-op, window stays open.
-        typ(&mut e, syl_keys);
-        let win = kk(&mut e, KeyKind::Down);
-        assert!(win.selected == Some(0));
-        let s3 = k(&mut e, caps_sh('a'));
-        assert!(s3 == win, "S3 Caps+Shift+letter eaten no-op");
-        kk(&mut e, KeyKind::Esc);
-        kk(&mut e, KeyKind::Esc);
+    // S3 (candidate window open) -> eaten no-op, window stays open.
+    typ(&mut e, syl_keys);
+    let win = kk(&mut e, KeyKind::Down);
+    assert!(win.selected == Some(0));
+    let s3 = k(&mut e, caps_sh('a'));
+    assert!(s3 == win, "S3 Caps+Shift+letter eaten no-op");
+    kk(&mut e, KeyKind::Esc);
+    kk(&mut e, KeyKind::Esc);
 
-        // Backtick leader open -> eaten no-op.
-        let lead = k(&mut e, Key::ch('`', 0));
-        assert_eq!(lead.preedit, "`");
-        let in_lead = k(&mut e, caps_sh('a'));
-        assert!(in_lead.handled && in_lead.preedit == "`");
-        kk(&mut e, KeyKind::Esc);
+    // Backtick leader open -> eaten no-op.
+    let lead = k(&mut e, Key::ch('`', 0));
+    assert_eq!(lead.preedit, "`");
+    let in_lead = k(&mut e, caps_sh('a'));
+    assert!(in_lead.handled && in_lead.preedit == "`");
+    kk(&mut e, KeyKind::Esc);
 
-        // Plain CapsLock (no Shift) while composing -> STILL Rule 1 passthrough!
-        typ(&mut e, syl_keys);
-        let plain_caps = k(&mut e, Key::ch('a', MOD_CAPSLOCK));
-        assert!(!plain_caps.handled && plain_caps.commit.is_empty());
-        kk(&mut e, KeyKind::Esc);
-    }
+    // Plain CapsLock (no Shift) while composing -> STILL Rule 1 passthrough!
+    typ(&mut e, syl_keys);
+    let plain_caps = k(&mut e, Key::ch('a', MOD_CAPSLOCK));
+    assert!(!plain_caps.handled && plain_caps.commit.is_empty());
+    kk(&mut e, KeyKind::Esc);
 
     // 2. Open English run (`run_key`) under scheme 1: Caps+Shift+letter pushes lowercase.
     let mut e_run = eng(30, Some(1));
@@ -2845,20 +2773,11 @@ fn s1_composing_caps_shift_letter_emits_lowercase_and_respects_gates() {
     let o_d2 = k(&mut ed, caps_sh('a'));
     assert!(o_d2.handled && o_d2.commit.is_empty() && o_d2.preedit == "123a");
 
-    // 4. Scheme 0 and Flypy / Pinyin (layout 2 & 3) keep Rule 1 passthrough while composing.
+    // 4. Scheme 0 keeps Rule 1 passthrough while composing.
     let mut s0_eng = eng(30, Some(0));
     typ(&mut s0_eng, "su3");
     let s0_out = k(&mut s0_eng, caps_sh('a'));
     assert!(!s0_out.handled && s0_out.commit.is_empty(), "scheme 0 composing Caps+Shift+a stays Rule 1 passthrough");
-
-    for layout in [Layout::Flypy, Layout::Pinyin] {
-        let mut e_py = Engine::with_lexicon(lex(30), layout);
-        e_py.set_key_scheme(1).unwrap();
-        let started = k(&mut e_py, Key::ch('n', 0));
-        assert!(started.handled && !started.preedit.is_empty());
-        let py_out = k(&mut e_py, caps_sh('a'));
-        assert!(!py_out.handled && py_out.commit.is_empty(), "layout {} composing Caps+Shift+a stays Rule 1 passthrough", layout as u8);
-    }
 }
 
 #[test]

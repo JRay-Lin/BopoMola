@@ -777,10 +777,6 @@ fn shift_letter_is_the_old_rules_without_mixing() {
     assert!(!o.handled && o.commit == zh, "{} {}", o.handled, o.commit);
     let o = run(&mut e, "S-w");
     assert!(!o.handled && o.commit.is_empty());
-    // With Eten the shadow is not recorded and the run does not open, whatever the switch says.
-    let mut e = Engine::with_lexicon(real(), Layout::Eten);
-    e.set_english(true).unwrap();
-    assert!(!run(&mut e, "S-w").handled);
 }
 
 #[test]
@@ -1492,17 +1488,16 @@ fn revert_hook_describes_only_the_latest_key() {
 }
 
 #[test]
-fn eten_abbreviation_and_off_are_bitwise_today() {
+fn abbreviation_and_off_are_bitwise_today() {
     let build = |kind: &str, on: bool| {
-        let layout = if kind == "eten" { Layout::Eten } else { Layout::Standard };
-        let mut e = Engine::with_lexicon(real(), layout);
+        let mut e = Engine::with_lexicon(real(), Layout::Standard);
         if kind == "abbr" {
             e.set_abbreviation(true).unwrap();
         }
         e.set_english(on && kind != "off").unwrap();
         e
     };
-    for kind in ["eten", "abbr", "off"] {
+    for kind in ["abbr", "off"] {
         for script in ["o k _", "l s _", "g t a 6 _", "c u p _", "s 7"] {
             let (mut with, mut without) = (build(kind, true), build(kind, false));
             let (a, b) = (run_all(&mut with, script), run_all(&mut without, script));
@@ -2012,19 +2007,6 @@ fn ascii_lone_digit_run_settles_as_the_digit_token() {
     run(&mut e, "3");
     let o = run(&mut e, "_");
     assert!(o.preedit == "3 " && e.syllables() == ["_punct_3", "_punct_ "], "{} {:?}", o.preedit, e.syllables());
-}
-
-#[test]
-fn ascii_without_a_shadow_leaves_the_composition_alone() {
-    let mut e = Engine::with_lexicon(real(), Layout::Eten);
-    e.set_english(true).unwrap();
-    let before = run(&mut e, "s e").preedit; // two Zhuyin keys pending in the Eten layout
-    assert!(!before.is_empty());
-    let o = e.set_ascii(true).unwrap();
-    assert!(o.preedit == before && fields(&o) == (0, 0), "{} / {before}", o.preedit);
-    // The ASCII branch does not apply either: the key is a Zhuyin key as ever.
-    let o = run(&mut e, "a");
-    assert!(fields(&o) == (0, 0) && o.preedit != before, "{}", o.preedit);
 }
 
 #[test]
@@ -2828,15 +2810,9 @@ fn english_of_test(reading: &str) -> Option<&str> {
     reading.strip_prefix("_punct_").filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// Where the ASCII state is not available (Eten, the abbreviation composer) `set_ascii(1)` only records it, with mixing off as with it on.
+/// Where the ASCII state is not available (the abbreviation composer) `set_ascii(1)` only records it, with mixing off as with it on.
 #[test]
-fn ascii_without_mixing_is_only_recorded_in_eten_and_with_the_composer() {
-    let mut e = Engine::with_lexicon(real(), Layout::Eten);
-    let before = run(&mut e, "s e").preedit;
-    let o = e.set_ascii(true).unwrap();
-    assert!(o.preedit == before && has_zhuyin(&o.preedit) && fields(&o) == (0, 0), "{} / {before}", o.preedit);
-    let o = run(&mut e, "a");
-    assert!(fields(&o) == (0, 0) && o.preedit != before && has_zhuyin(&o.preedit), "a Zhuyin key as ever: {}", o.preedit);
+fn ascii_without_mixing_is_only_recorded_with_the_composer() {
     let mut e = plain_eng();
     e.set_abbreviation(true).unwrap();
     let before = run(&mut e, "c").preedit; // ㄏ
@@ -2850,17 +2826,17 @@ fn ascii_without_mixing_is_only_recorded_in_eten_and_with_the_composer() {
 
 #[test]
 fn reset_commit_finished_drops_the_unfinished_syllable() {
-    // Eten: 打 (ㄉㄚˇ: d a 3) and an unfinished ㄉㄚ.
-    let mut e = Engine::with_lexicon(real(), Layout::Eten);
-    let da = run(&mut e, "d a 3").preedit;
-    let o = run(&mut e, "d a");
+    // 打 (ㄉㄚˇ: 2 8 3) and an unfinished ㄉㄚ.
+    let mut e = plain_eng();
+    let da = run(&mut e, "2 8 3").preedit;
+    let o = run(&mut e, "2 8");
     assert!(da == "打" && o.preedit.starts_with("打") && has_zhuyin(&o.preedit), "premise: {}", o.preedit);
     let o = e.reset(ResetMode::CommitFinished);
     assert!(o.handled && o.commit == "打" && o.preedit.is_empty(), "{}", o.commit);
     assert!(is_empty(&mut e));
     // Only an unfinished syllable: nothing is sent.
-    let mut e = Engine::with_lexicon(real(), Layout::Eten);
-    run(&mut e, "d a");
+    let mut e = plain_eng();
+    run(&mut e, "2 8");
     let o = e.reset(ResetMode::CommitFinished);
     assert!(o.commit.is_empty() && o.preedit.is_empty() && is_empty(&mut e));
     // The abbreviation composer: every unfinished unit goes.

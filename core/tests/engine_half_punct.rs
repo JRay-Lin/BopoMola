@@ -1,5 +1,5 @@
 //! Slice A (`MIXED-PUNCT-A`): partial half-width punctuation (`Engine::set_half_punct`).
-//! Covers the 27-bit mask, Standard and ETen layouts, key scheme 1 rule 2m, `set_ascii(1)`,
+//! Covers the 27-bit mask, key scheme 1 rule 2m, `set_ascii(1)`,
 //! `set_english(0)` / `set_abbreviation(1)` / `set_english(1)` `drun`/`run`, rule 1o and `Down`
 //! full-width recovery, learning exclusion, and invalid-mask error handling.
 
@@ -168,8 +168,8 @@ fn mask_zero_matches_baseline_across_punct_layouts_and_guards_ascii_and_rule2m()
 }
 
 #[test]
-fn all_mask_inserts_all_27_keys_respects_eten_and_yields_to_rule2m() {
-    // Standard: all 21 Shift+ keys and 6 plain keys insert half-width without premature commit.
+fn all_mask_inserts_all_27_keys_and_yields_to_rule2m() {
+    // All 21 Shift+ keys and 6 plain keys insert half-width without premature commit.
     for s in &SPECS {
         let mut e = eng(Layout::Standard);
         e.set_half_punct(HALF_PUNCT_ALL_MASK).unwrap();
@@ -181,25 +181,6 @@ fn all_mask_inserts_all_27_keys_respects_eten_and_yields_to_rule2m() {
         assert_eq!(e.syllables().last().unwrap(), &format!("_punct_{}", s.ascii));
         let ent = kk(&mut e, KeyKind::Enter);
         assert_eq!(ent.commit, format!("{prefix}{}", s.ascii));
-    }
-
-    // ETen: all 21 Shift+ keys and 4 non-Zhuyin plain keys (` [ ] \) become half-width;
-    // plain `'` stays ㄘ and plain `=` stays ㄦ.
-    for s in &SPECS {
-        let mut e = eng(Layout::Eten);
-        e.set_half_punct(HALF_PUNCT_ALL_MASK).unwrap();
-        let o = k(&mut e, spec_key(s));
-        if !s.shifted && s.keycap == '\'' {
-            assert_eq!(o.preedit, "ㄘ", "ETen ' must stay Zhuyin");
-            assert!(e.syllables().is_empty());
-        } else if !s.shifted && s.keycap == '=' {
-            assert_eq!(o.preedit, "ㄦ", "ETen = must stay Zhuyin");
-            assert!(e.syllables().is_empty());
-        } else {
-            assert!(o.handled && o.commit.is_empty() && o.preedit == s.ascii.to_string(), "ETen bit {}", s.bit);
-            assert_eq!(e.syllables(), &[format!("_punct_{}", s.ascii)]);
-            assert_eq!(kk(&mut e, KeyKind::Enter).commit, s.ascii.to_string());
-        }
     }
 
     // `key_scheme == 1`: Rule 2m handles the 26 non-backtick symbol keys as half-width ASCII directly regardless of

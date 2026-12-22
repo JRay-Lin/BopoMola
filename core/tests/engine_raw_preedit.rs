@@ -161,10 +161,6 @@ fn default_off_and_unsupported_modes_keep_existing_output() {
     e.set_english(true).unwrap();
     e.set_abbreviation(true).unwrap();
     assert!(keys(&mut e, "su").preedit == "ㄋㄧ");
-    let lex = core::Lexicon::parse("ㄋㄧˇ 你 -1\n").unwrap();
-    let mut eten = Engine::with_lexicon(Arc::new(lex), Layout::Eten);
-    eten.set_english(true).unwrap();
-    assert!(keys(&mut eten, "ne").preedit == "ㄋㄧ");
 }
 
 #[test]

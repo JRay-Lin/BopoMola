@@ -151,12 +151,6 @@ fn replay_standard_formal() {
     let _ = p95(times); // recorded (docs/spec/decoder.md §10), no threshold of its own
 }
 
-#[test]
-fn replay_eten_chat() {
-    let mut e = engine(Layout::Eten, Profile::Chat);
-    check_replay(&replay(&mut e, Layout::Eten).0, &golden_top1(0));
-}
-
 // ---------- acceptance 5: fixed words ----------
 
 /// Type `syls`, put the cursor after syllable `end`, open the candidates and choose `word`.

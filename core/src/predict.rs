@@ -1139,19 +1139,6 @@ impl std::ops::Deref for Index {
 #[derive(Clone, Copy)]
 pub(crate) struct Hit(Ent, bool);
 
-/// Bitmask over `LpzCore` full-syllable leaf indices matching a Flypy first-syllable body filter.
-pub(crate) struct FirstBodyLeafMask {
-    words: Vec<u64>,
-}
-
-impl FirstBodyLeafMask {
-    #[inline]
-    fn contains(&self, leaf: u16) -> bool {
-        let i = leaf as usize;
-        self.words.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 != 0)
-    }
-}
-
 /// Where an entry is: its position in its part's entries and whether the part is the layer's. 8 bytes where a `Hit` is 32: what a scan
 /// keeps of every word it lists (`tiered`), the entry being read again from its place where the order needs it.
 #[derive(Clone, Copy)]
@@ -1570,114 +1557,8 @@ impl Index {
         }
     }
 
-    #[inline]
-    pub(crate) fn hlp(&self, h: Hit) -> f64 {
-        h.0.lp
-    }
-
-    #[inline]
-    pub(crate) fn hwlen(&self, h: Hit) -> usize {
-        h.0.wlen as usize
-    }
-
     pub(crate) fn reading_names(&self, h: Hit) -> Vec<String> {
         self.hsyl_ids(h).iter().map(|s| self.lex.syl_names()[s as usize].clone()).collect()
-    }
-
-    /// Precomputes a bitmask of `LpzCore` leaf indices whose syllable body matches sorted `allowed_bodies`.
-    /// Returns `None` when `LpzCore::fast` is off (e.g., small indices without fast prefix tables).
-    pub(crate) fn first_body_leaf_mask(&self, allowed_bodies: &[u32], syl_body: impl Fn(usize) -> Option<u32>) -> Option<FirstBodyLeafMask> {
-        let c = &self.core.lpz;
-        if !c.fast {
-            return None;
-        }
-        let mut words = vec![0u64; c.tabs.len().div_ceil(64)];
-        for (s, syl) in self.core.syls.iter().enumerate() {
-            let Some(syl) = syl.as_ref() else { continue };
-            if !syl_body(s).is_some_and(|b| allowed_bodies.binary_search(&b).is_ok()) {
-                continue;
-            }
-            if let Some(&leaf) = c.ids.get(&syl.chars) {
-                let i = leaf as usize;
-                words[i / 64] |= 1u64 << (i % 64);
-            }
-        }
-        Some(FirstBodyLeafMask { words })
-    }
-
-    /// Best live entry for `wid` whose character length is in `min_len..=max_len` and whose first syllable
-    /// body belongs to sorted `allowed_first_bodies` (when `Some`). Used by Flypy bigram completions.
-    pub(crate) fn best_wid_entry_matching(
-        &self,
-        wid: u32,
-        min_len: usize,
-        max_len: usize,
-        syl_body: impl Fn(usize) -> Option<u32>,
-        allowed_first_bodies: Option<&[u32]>,
-        leaf_mask: Option<&FirstBodyLeafMask>,
-    ) -> Option<Hit> {
-        let c = &self.core.lpz;
-        if !c.fast {
-            return None;
-        }
-        let matches = |h: Hit| -> bool {
-            let syls = self.hsyl_ids(h);
-            if syls.len() != h.0.wlen as usize {
-                return false;
-            }
-            match allowed_first_bodies {
-                Some(bodies) => syls
-                    .first()
-                    .and_then(|s| syl_body(s as usize))
-                    .is_some_and(|b| bodies.binary_search(&b).is_ok()),
-                None => true,
-            }
-        };
-
-        let mut best: Option<Hit> = None;
-        if let Some(&v) = c.leaf_by_wid.get(wid as usize).filter(|&&v| v != LEAF_NONE) {
-            let skip_core = (v & LEAF_MULTI) == 0 && leaf_mask.is_some_and(|m| !m.contains(v));
-            if !skip_core {
-                let mut pos = c.pos_by_wid[wid as usize];
-                loop {
-                    let dead = self.layer.as_ref().is_some_and(|l| l.dead_ents[pos as usize / 64] >> (pos % 64) & 1 == 1);
-                    if !dead {
-                        let h = Hit(self.core.ents.get(pos as usize), false);
-                        let wlen = h.0.wlen as usize;
-                        if !(min_len..=max_len).contains(&wlen) {
-                            break;
-                        }
-                        if matches(h) {
-                            best = Some(h);
-                            break;
-                        }
-                    }
-                    if v & LEAF_MULTI == 0 {
-                        break;
-                    }
-                    match c.next(pos) {
-                        Some(n) => pos = n,
-                        None => break,
-                    }
-                }
-            }
-        }
-        if let Some(l) = self.layer.as_ref().filter(|l| l.lpz.has_wid(wid)) {
-            for i in l.lpz.of_wid(wid) {
-                let h = Hit(l.ents[i as usize], true);
-                let wlen = h.0.wlen as usize;
-                if !(min_len..=max_len).contains(&wlen) {
-                    break;
-                }
-                if matches(h) {
-                    if best.is_none_or(|b| h.0.lp > b.0.lp) {
-                        best = Some(h);
-                    }
-                    break;
-                }
-            }
-        }
-        best
     }
 
     /// Best live entry for `wid` in O(1) via `LpzCore::pos_by_wid` and `LayerLpz::of_wid` (0 B extra memory).
