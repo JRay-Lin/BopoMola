@@ -1177,6 +1177,7 @@ mod win_impl {
     thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
         static DISPATCHING: Cell<bool> = const { Cell::new(false) };
+        static IN_DPI_CHANGE: Cell<bool> = const { Cell::new(false) };
     }
 
     struct DispatchGuard;
@@ -1197,6 +1198,29 @@ mod win_impl {
     impl Drop for DispatchGuard {
         fn drop(&mut self) {
             DISPATCHING.with(|d| d.set(false));
+        }
+    }
+
+    /// Separate re-entrancy guard for `WM_DPICHANGED` so `abort_on_redraw_failure(true)` can still
+    /// deliver `KeypadAction::Aborted` through `DispatchGuard` without self-blocking.
+    struct DpiChangeGuard;
+
+    impl DpiChangeGuard {
+        fn enter() -> Option<Self> {
+            IN_DPI_CHANGE.with(|d| {
+                if d.get() {
+                    None
+                } else {
+                    d.set(true);
+                    Some(Self)
+                }
+            })
+        }
+    }
+
+    impl Drop for DpiChangeGuard {
+        fn drop(&mut self) {
+            IN_DPI_CHANGE.with(|d| d.set(false));
         }
     }
 
@@ -1653,7 +1677,7 @@ mod win_impl {
                     LRESULT(0)
                 }
                 WM_DPICHANGED => {
-                    let Some(_guard) = DispatchGuard::enter() else {
+                    let Some(_dpi_guard) = DpiChangeGuard::enter() else {
                         return LRESULT(0);
                     };
                     // Clamp DPI strictly to 96..=480; never dereference `lparam` so forged messages cannot crash (`[F7]`).
@@ -2207,11 +2231,17 @@ mod tests {
         set_test_categories(Some(sample_cats()));
         let hits = std::rc::Rc::new(AtomicUsize::new(0));
         let hits2 = hits.clone();
+        let aborts = std::rc::Rc::new(AtomicUsize::new(0));
+        let aborts2 = aborts.clone();
         let ok = show(
             Some(RECT { left: 100, top: 100, right: 120, bottom: 120 }),
             windows::Win32::Foundation::HWND::default(),
-            Some(std::rc::Rc::new(move |_| {
-                hits2.fetch_add(1, Ordering::Relaxed);
+            Some(std::rc::Rc::new(move |act| {
+                if matches!(act, KeypadAction::Aborted) {
+                    aborts2.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    hits2.fetch_add(1, Ordering::Relaxed);
+                }
             })),
         );
         assert!(ok && is_open());
@@ -2244,6 +2274,13 @@ mod tests {
             let _ = SendMessageW(hwnd, WM_MOUSEWHEEL, Some(WPARAM(((i16::MIN as u16) as usize) << 16)), Some(LPARAM(0)));
             let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(0xFFFF_FFFF)), Some(LPARAM(0)));
+            assert_eq!(aborts.load(Ordering::Relaxed), 0, "healthy WM_DPICHANGED must not abort");
+
+            // Redraw failure inside WM_DPICHANGED must hide keypad AND deliver KeypadAction::Aborted (not blocked by DispatchGuard).
+            set_test_categories(None);
+            let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM((144usize << 16) | 144)), Some(LPARAM(0)));
+            assert!(!is_open(), "failed WM_DPICHANGED redraw must hide keypad");
+            assert_eq!(aborts.load(Ordering::Relaxed), 1, "failed WM_DPICHANGED redraw must emit KeypadAction::Aborted");
         }
 
         destroy();
