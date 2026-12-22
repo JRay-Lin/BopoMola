@@ -1,11 +1,11 @@
 #!/bin/bash
-# GPG-signed APT + DNF repository & GitHub Release asset builder (LINUX-C9b; docs/spec/linux.md §9).
+# GPG-signed APT + DNF + Arch pacman repository & GitHub Release asset builder (LINUX-C9b / ARCH-PKG-1; docs/spec/linux.md §9).
 # Subcommands match sign-linux step isolation (S0 -> S1 -> B1 -> S2 -> manifests):
-#   s0        (zero secrets) validate unsigned-sums.sha256 & inputs; stage APT pool/, Packages*, by-hash/{SHA256,SHA512}, unsigned Release
-#   s1        (LINUX_GPG_* in env) verify sec#/Ed25519/FPR; rpmsign bopomola-data once + 12 Fedora binary RPMs (RAM-only passphrase fd)
-#   b1        (zero secrets) stage signed RPMs under <sha256-16>/, createrepo_c --no-database --unique-md-filenames, 14 deterministic tarballs, SHA256SUMS
-#   s2        (LINUX_GPG_* in env) verify sec#/Ed25519/FPR; sign InRelease, Release.gpg, repomd.xml.asc, SHA256SUMS.asc; stage gpg.asc + release-version.txt
-#   manifests (zero secrets) emit canonical repo-sums.sha256 & release-assets-sums.sha256 + their SHA-256 digests
+#   s0        (zero secrets) validate unsigned-sums.sha256 (51 pkgs) & inputs; stage APT pool/, Packages*, by-hash/{SHA256,SHA512}, unsigned Release
+#   s1        (LINUX_GPG_* in env) verify sec#/Ed25519/FPR; rpmsign bopomola-data once + 12 Fedora binary RPMs & raw binary --no-armor .sig on bopomola-data once + 6 Arch binary .pkg.tar.zst (RAM-only memfd passphrase fd)
+#   b1        (zero secrets) stage signed RPMs under <sha256-16>/, createrepo_c --no-database --unique-md-filenames; stage flat content-addressed Arch pkgs + pinned --network=none archlinux:base repo-add (regular .db/.files, zero symlinks); 16 deterministic tarballs + 3 data pkgs + SHA256SUMS
+#   s2        (LINUX_GPG_* in env) verify sec#/Ed25519/FPR; sign InRelease, Release.gpg, repomd.xml.asc, raw binary Arch bopomola.{db,files}.tar.zst.sig + regular .{db,files}.sig, SHA256SUMS.asc; stage gpg.asc + release-version.txt
+#   manifests (zero secrets) emit canonical repo-sums.sha256 & release-assets-sums.sha256 (21 Release assets) + their SHA-256 digests
 #   check-key (LINUX_GPG_* in env) verify key/passphrase policy only (used by offline tests and PR smoke checks)
 set -euo pipefail
 umask 077
@@ -53,15 +53,27 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
+ARCH_IMAGE_PIN_RE = re.compile(r"^archlinux:base@sha256:[0-9a-f]{64}$")
+
+
 def load_distros(here: pathlib.Path) -> list[dict]:
     data = json.loads((here / "distros.json").read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         fail("distros.json must be a non-empty list")
     for cell in data:
-        if cell.get("fmt") == "deb" and not cell.get("suite"):
-            fail(f"distros.json deb entry missing suite: {cell}")
-        if cell.get("fmt") == "rpm" and not cell.get("releasever"):
-            fail(f"distros.json rpm entry missing releasever: {cell}")
+        fmt = cell.get("fmt")
+        if fmt == "deb":
+            if not cell.get("suite"):
+                fail(f"distros.json deb entry missing suite: {cell}")
+        elif fmt == "rpm":
+            if not cell.get("releasever"):
+                fail(f"distros.json rpm entry missing releasever: {cell}")
+        elif fmt == "pkg":
+            img = cell.get("image_x86_64", "")
+            if not ARCH_IMAGE_PIN_RE.fullmatch(str(img)):
+                fail(f"distros.json pkg entry missing pinned archlinux:base@sha256:<digest>: {cell}")
+        else:
+            fail(f"distros.json unsupported fmt {fmt!r}: {cell}")
     return data
 
 
@@ -174,6 +186,7 @@ def expected_input_packages(distros: list[dict], version: str, data_version: str
     want = [
         f"data-deb/bopomola-data_{data_version}_all.deb",
         f"data-rpm/bopomola-data-{data_version}-1.noarch.rpm",
+        f"data-pkg/bopomola-data-{data_version}-1-any.pkg.tar.zst",
     ]
     for cell in distros:
         distro = cell["distro"]
@@ -184,9 +197,14 @@ def expected_input_packages(distros: list[dict], version: str, data_version: str
                 da = DEB_ARCH_MAP[arch]
                 for pkg in BINARY_PKGS:
                     want.append(f"{prefix}/{pkg}_{version}_{da}.deb")
-            else:
+            elif fmt == "rpm":
                 for pkg in BINARY_PKGS:
                     want.append(f"{prefix}/{pkg}-{version}-1.{arch}.rpm")
+            elif fmt == "pkg":
+                for pkg in BINARY_PKGS:
+                    want.append(f"{prefix}/{pkg}-{version}-1-{arch}.pkg.tar.zst")
+            else:
+                fail(f"unsupported fmt {fmt!r} in distros.json")
     want.sort()
     return want
 
@@ -285,6 +303,7 @@ def cmd_s0(here: pathlib.Path, args: argparse.Namespace) -> None:
     allowed_sidecars = {
         "data-deb/SHA256SUMS",
         "data-rpm/SHA256SUMS",
+        "data-pkg/SHA256SUMS",
         "unsigned-sums.sha256",
         "linux-unsigned-sums/unsigned-sums.sha256",
     }
@@ -399,7 +418,7 @@ def cmd_s0(here: pathlib.Path, args: argparse.Namespace) -> None:
         with open(args.github_output, "a", encoding="ascii") as fh:
             fh.write(f"version={args.version}\n")
             fh.write(f"data-version={args.data_version}\n")
-    print(f"s0 ok: verified 44 unsigned packages and staged {len(deb_distros)} APT suites (version={args.version}, data={args.data_version})")
+    print(f"s0 ok: verified {len(want_pkgs)} unsigned packages and staged {len(deb_distros)} APT suites (version={args.version}, data={args.data_version})")
 
 
 def parse_gpg_colons_for_keyring(keyring_path: pathlib.Path, expected_fpr: str) -> None:
@@ -790,17 +809,23 @@ def cmd_s1(here: pathlib.Path, args: argparse.Namespace) -> None:
 
     in_dir = pathlib.Path(args.in_dir)
     out_dir = pathlib.Path(args.signed_rpms_out)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, mode=0o755)
+    pkgs_out_dir = pathlib.Path(args.signed_pkgs_out)
+    for d in (out_dir, pkgs_out_dir):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, mode=0o755)
 
     rpm_rels = [f"data-rpm/bopomola-data-{args.data_version}-1.noarch.rpm"]
+    pkg_rels = [f"data-pkg/bopomola-data-{args.data_version}-1-any.pkg.tar.zst"]
     for cell in distros:
-        if cell["fmt"] != "rpm":
-            continue
-        for arch in ARCHES:
-            for pkg in BINARY_PKGS:
-                rpm_rels.append(f"engine-{cell['distro']}-{arch}/{pkg}-{args.version}-1.{arch}.rpm")
+        if cell["fmt"] == "rpm":
+            for arch in ARCHES:
+                for pkg in BINARY_PKGS:
+                    rpm_rels.append(f"engine-{cell['distro']}-{arch}/{pkg}-{args.version}-1.{arch}.rpm")
+        elif cell["fmt"] == "pkg":
+            for arch in ARCHES:
+                for pkg in BINARY_PKGS:
+                    pkg_rels.append(f"engine-{cell['distro']}-{arch}/{pkg}-{args.version}-1-{arch}.pkg.tar.zst")
 
     to_sign: list[pathlib.Path] = []
     for rel in rpm_rels:
@@ -811,6 +836,16 @@ def cmd_s1(here: pathlib.Path, args: argparse.Namespace) -> None:
         dst = out_dir / rel
         copy_regular_0644(src, dst)
         to_sign.append(dst)
+
+    pkgs_to_sign: list[pathlib.Path] = []
+    for rel in pkg_rels:
+        validate_relpath(rel, args.test_keyring)
+        src = in_dir / rel
+        if not src.exists():
+            fail(f"s1 missing Arch pkg input: {rel}")
+        dst = pkgs_out_dir / rel
+        copy_regular_0644(src, dst)
+        pkgs_to_sign.append(dst)
 
     with EphemeralGpgSession(args.expected_primary_fpr, pathlib.Path(args.expected_keyring)) as sess:
         if sess.memfd is None:
@@ -870,8 +905,27 @@ def cmd_s1(here: pathlib.Path, args: argparse.Namespace) -> None:
                 fail(f"rpmsign failed for {rpm_file.name}: {proc.stderr.strip() or proc.stdout.strip()}")
             os.chmod(rpm_file, 0o644)
 
+        # Sign Arch .pkg.tar.zst packages (bopomola-data once + 6 binary packages) with raw binary --no-armor .sig (F-PAC-02).
+        for pkg_file in pkgs_to_sign:
+            sig_file = pkg_file.with_name(pkg_file.name + ".sig")
+            if sig_file.exists():
+                sig_file.unlink()
+            res = sess.run_gpg(
+                ["--no-armor", "--detach-sign", "-u", f"{sess.subkey_fpr}!", "--output", str(sig_file), str(pkg_file)]
+            )
+            if res.returncode != 0:
+                fail(f"gpg binary detach-sign failed for {pkg_file.name}: {res.stderr.decode('utf-8', 'replace').strip()}")
+            raw_sig = sig_file.read_bytes()
+            if not raw_sig or raw_sig.startswith(b"-----BEGIN PGP"):
+                fail(f"Arch package signature {sig_file.name} is empty or unexpectedly ASCII-armored")
+            os.chmod(sig_file, 0o644)
+
     ensure_world_readable_dirs(out_dir)
-    print(f"s1 ok: signed {len(to_sign)} RPMs (1 bopomola-data + 12 Fedora binary RPMs) with Ed25519/SHA-256")
+    ensure_world_readable_dirs(pkgs_out_dir)
+    print(
+        f"s1 ok: signed {len(to_sign)} RPMs (1 bopomola-data + 12 Fedora binary RPMs) and "
+        f"{len(pkgs_to_sign)} Arch packages (1 bopomola-data + 6 Arch binary .pkg.tar.zst) with Ed25519/SHA-256"
+    )
 
 
 def build_deterministic_tarball(
@@ -929,11 +983,13 @@ def cmd_b1(here: pathlib.Path, args: argparse.Namespace) -> None:
 
     in_dir = pathlib.Path(args.in_dir)
     signed_rpms = pathlib.Path(args.signed_rpms)
+    signed_pkgs = pathlib.Path(args.signed_pkgs)
     repo_out = pathlib.Path(args.repo_out)
     release_out = pathlib.Path(args.release_out)
 
     walk_regular_tree(in_dir, args.test_keyring)
     walk_regular_tree(signed_rpms, args.test_keyring)
+    walk_regular_tree(signed_pkgs, args.test_keyring)
     if not repo_out.is_dir():
         fail(f"repo-out {repo_out} must already exist from s0")
 
@@ -986,7 +1042,88 @@ def cmd_b1(here: pathlib.Path, args: argparse.Namespace) -> None:
                 if not re.match(r"^[0-9a-f]{64}-", item.name):
                     fail(f"repodata blob lacks 64-hex content hash prefix: {item.name}")
 
-    # Build 14 deterministic tarballs (SEC-11)
+    # Build Arch pacman repositories (F-PAC-01, F-PAC-02): flat content-addressed bopomola-data,
+    # single authoritative pinned --network=none archlinux:base container running real repo-add (NO --sign),
+    # symlinks immediately replaced with regular files.
+    pkg_distros = [c for c in distros if c["fmt"] == "pkg"]
+    if len(pkg_distros) != 1:
+        fail(f"expected exactly 1 pkg distro in distros.json, found {len(pkg_distros)}")
+    arch_cell = pkg_distros[0]
+    arch_image = arch_cell["image_x86_64"]
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        fail("docker is required in B1 for pinned --network=none archlinux:base repo-add")
+    signed_data_pkg = signed_pkgs / f"data-pkg/bopomola-data-{args.data_version}-1-any.pkg.tar.zst"
+    signed_data_sig = signed_pkgs / f"data-pkg/bopomola-data-{args.data_version}-1-any.pkg.tar.zst.sig"
+    if not signed_data_pkg.is_file() or not signed_data_sig.is_file():
+        fail(f"signed bopomola-data Arch pkg or .sig missing: {signed_data_pkg}")
+    data_hash16 = hashlib.sha256(signed_data_pkg.read_bytes() + signed_data_sig.read_bytes()).hexdigest()[:16]
+    flat_data_name = f"bopomola-data-{args.data_version}-1-{data_hash16}-any.pkg.tar.zst"
+    flat_data_sig = f"{flat_data_name}.sig"
+    clean_docker_env = {k: v for k, v in os.environ.items() if not k.startswith("LINUX_GPG_")}
+
+    for arch in ARCHES:
+        arch_repo_dir = repo_out / "arch" / arch
+        if arch_repo_dir.exists():
+            shutil.rmtree(arch_repo_dir)
+        arch_repo_dir.mkdir(parents=True, mode=0o755)
+        copy_regular_0644(signed_data_pkg, arch_repo_dir / flat_data_name)
+        copy_regular_0644(signed_data_sig, arch_repo_dir / flat_data_sig)
+        for pkg in BINARY_PKGS:
+            fname = f"{pkg}-{args.version}-1-{arch}.pkg.tar.zst"
+            src_pkg = signed_pkgs / f"engine-{arch_cell['distro']}-{arch}" / fname
+            src_sig = signed_pkgs / f"engine-{arch_cell['distro']}-{arch}" / f"{fname}.sig"
+            if not src_pkg.is_file() or not src_sig.is_file():
+                fail(f"signed Arch binary pkg or .sig missing: {src_pkg}")
+            copy_regular_0644(src_pkg, arch_repo_dir / fname)
+            copy_regular_0644(src_sig, arch_repo_dir / f"{fname}.sig")
+
+        proc = subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "--rm",
+                "--network=none",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "LC_ALL=C.UTF-8",
+                "-e",
+                "TZ=UTC",
+                "-v",
+                f"{arch_repo_dir.resolve()}:/repo",
+                arch_image,
+                "bash",
+                "-c",
+                "set -euo pipefail; cd /repo; repo-add --include-sigs bopomola.db.tar.zst *.pkg.tar.zst",
+            ],
+            env=clean_docker_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            fail(
+                f"repo-add container failed for arch/{arch}: "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+
+        for base_tar in ("bopomola.db.tar.zst", "bopomola.files.tar.zst"):
+            tp = arch_repo_dir / base_tar
+            if not tp.exists() or tp.is_symlink() or not tp.is_file():
+                fail(f"repo-add did not produce regular {base_tar} in {arch_repo_dir}")
+            os.chmod(tp, 0o644)
+        for alias, target in (("bopomola.db", "bopomola.db.tar.zst"), ("bopomola.files", "bopomola.files.tar.zst")):
+            ap = arch_repo_dir / alias
+            if ap.is_symlink() or ap.exists():
+                ap.unlink()
+            copy_regular_0644(arch_repo_dir / target, ap)
+        # Assert zero symlinks or unexpected paths remain in arch/{arch}/.
+        walk_regular_tree(arch_repo_dir, args.test_keyring)
+
+    # Build 16 deterministic tarballs (SEC-11)
     release_files: list[str] = []
     for cell in distros:
         distro = cell["distro"]
@@ -1001,19 +1138,28 @@ def cmd_b1(here: pathlib.Path, args: argparse.Namespace) -> None:
                     in_dir / f"engine-{distro}-{arch}" / f"{pkg}_{args.version}_{da}.deb"
                     for pkg in BINARY_PKGS
                 ]
-            else:
+            elif fmt == "rpm":
                 pkgs = [
                     signed_rpms / f"engine-{distro}-{arch}" / f"{pkg}-{args.version}-1.{arch}.rpm"
                     for pkg in BINARY_PKGS
                 ]
+            elif fmt == "pkg":
+                pkgs = [
+                    signed_pkgs / f"engine-{distro}-{arch}" / f"{pkg}-{args.version}-1-{arch}.pkg.tar.zst"
+                    for pkg in BINARY_PKGS
+                ]
+            else:
+                fail(f"unsupported fmt {fmt!r} for release tarball")
             build_deterministic_tarball(release_out / tgz_name, bundle_name, pkgs, sde)
             release_files.append(tgz_name)
 
     data_deb_name = f"bopomola-data_{args.data_version}_all.deb"
     data_rpm_name = f"bopomola-data-{args.data_version}-1.noarch.rpm"
+    data_pkg_name = f"bopomola-data-{args.data_version}-1-any.pkg.tar.zst"
     copy_regular_0644(in_dir / "data-deb" / data_deb_name, release_out / data_deb_name)
     copy_regular_0644(signed_data_rpm, release_out / data_rpm_name)
-    release_files.extend([data_deb_name, data_rpm_name])
+    copy_regular_0644(signed_data_pkg, release_out / data_pkg_name)
+    release_files.extend([data_deb_name, data_rpm_name, data_pkg_name])
     release_files.sort()
 
     sums_name = f"bopomola-linux-{args.version}-SHA256SUMS"
@@ -1022,7 +1168,7 @@ def cmd_b1(here: pathlib.Path, args: argparse.Namespace) -> None:
 
     ensure_world_readable_dirs(repo_out)
     ensure_world_readable_dirs(release_out)
-    print(f"b1 ok: staged 4 Fedora DNF repos and {len(release_files)} GitHub Release files + {sums_name}")
+    print(f"b1 ok: staged 4 Fedora DNF repos, 2 Arch pacman repos, and {len(release_files)} GitHub Release files + {sums_name}")
 
 
 def cmd_s2(here: pathlib.Path, args: argparse.Namespace) -> None:
@@ -1046,6 +1192,21 @@ def cmd_s2(here: pathlib.Path, args: argparse.Namespace) -> None:
                 fail(f"gpg --detach-sign failed for {src}: {res.stderr.decode('utf-8', 'replace').strip()}")
             os.chmod(dst, 0o644)
 
+        def detach_sign_binary(src: pathlib.Path, dst: pathlib.Path) -> None:
+            if not src.is_file() or src.is_symlink():
+                fail(f"s2 binary signing source missing or not regular: {src}")
+            if dst.exists():
+                dst.unlink()
+            res = sess.run_gpg(
+                ["--no-armor", "--detach-sign", "-u", f"{sess.subkey_fpr}!", "--output", str(dst), str(src)]
+            )
+            if res.returncode != 0:
+                fail(f"gpg binary --detach-sign failed for {src}: {res.stderr.decode('utf-8', 'replace').strip()}")
+            raw_sig = dst.read_bytes()
+            if not raw_sig or raw_sig.startswith(b"-----BEGIN PGP"):
+                fail(f"Arch DB signature {dst.name} is empty or unexpectedly ASCII-armored")
+            os.chmod(dst, 0o644)
+
         def clear_sign(src: pathlib.Path, dst: pathlib.Path) -> None:
             if not src.is_file() or src.is_symlink():
                 fail(f"s2 clearsign source missing or not regular: {src}")
@@ -1063,11 +1224,20 @@ def cmd_s2(here: pathlib.Path, args: argparse.Namespace) -> None:
                 suite_dir = repo_out / "apt" / "dists" / cell["suite"]
                 detach_sign(suite_dir / "Release", suite_dir / "Release.gpg")
                 clear_sign(suite_dir / "Release", suite_dir / "InRelease")
-            else:
+            elif cell["fmt"] == "rpm":
                 relver = cell["releasever"]
                 for arch in ARCHES:
                     rd = repo_out / "rpm" / "fedora" / relver / arch / "repodata"
                     detach_sign(rd / "repomd.xml", rd / "repomd.xml.asc")
+            elif cell["fmt"] == "pkg":
+                for arch in ARCHES:
+                    ad = repo_out / "arch" / arch
+                    detach_sign_binary(ad / "bopomola.db.tar.zst", ad / "bopomola.db.tar.zst.sig")
+                    detach_sign_binary(ad / "bopomola.files.tar.zst", ad / "bopomola.files.tar.zst.sig")
+                    copy_regular_0644(ad / "bopomola.db.tar.zst.sig", ad / "bopomola.db.sig")
+                    copy_regular_0644(ad / "bopomola.files.tar.zst.sig", ad / "bopomola.files.sig")
+            else:
+                fail(f"s2 unsupported fmt {cell['fmt']!r}")
 
         sums_file = release_out / f"bopomola-linux-{args.version}-SHA256SUMS"
         detach_sign(sums_file, release_out / f"bopomola-linux-{args.version}-SHA256SUMS.asc")
@@ -1076,7 +1246,7 @@ def cmd_s2(here: pathlib.Path, args: argparse.Namespace) -> None:
     write_bytes_0644(repo_out / "release-version.txt", f"{args.version}\n".encode("ascii"))
     ensure_world_readable_dirs(repo_out)
     ensure_world_readable_dirs(release_out)
-    print("s2 ok: signed 5 APT suites, 4 DNF repomd.xml, and GitHub Release SHA256SUMS.asc")
+    print("s2 ok: signed 5 APT suites, 4 DNF repomd.xml, 2 Arch pacman repos, and GitHub Release SHA256SUMS.asc")
 
 
 def cmd_manifests(here: pathlib.Path, args: argparse.Namespace) -> None:
@@ -1101,6 +1271,7 @@ def cmd_manifests(here: pathlib.Path, args: argparse.Namespace) -> None:
     want_release = [
         f"bopomola-data_{args.data_version}_all.deb",
         f"bopomola-data-{args.data_version}-1.noarch.rpm",
+        f"bopomola-data-{args.data_version}-1-any.pkg.tar.zst",
         f"bopomola-linux-{args.version}-SHA256SUMS",
         f"bopomola-linux-{args.version}-SHA256SUMS.asc",
     ]
@@ -1153,6 +1324,7 @@ def main() -> None:
     p_s1 = sub.add_parser("s1")
     p_s1.add_argument("--in", dest="in_dir", required=True)
     p_s1.add_argument("--signed-rpms-out", required=True)
+    p_s1.add_argument("--signed-pkgs-out", required=True)
     p_s1.add_argument("--version", required=True)
     p_s1.add_argument("--data-version", required=True)
     p_s1.add_argument("--expected-primary-fpr", required=True)
@@ -1161,6 +1333,7 @@ def main() -> None:
     p_b1 = sub.add_parser("b1")
     p_b1.add_argument("--in", dest="in_dir", required=True)
     p_b1.add_argument("--signed-rpms", required=True)
+    p_b1.add_argument("--signed-pkgs", required=True)
     p_b1.add_argument("--repo-out", required=True)
     p_b1.add_argument("--release-out", required=True)
     p_b1.add_argument("--version", required=True)

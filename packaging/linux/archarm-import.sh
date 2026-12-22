@@ -62,56 +62,73 @@ HTTPS_MIRRORS=(
   "https://sg.mirror.archlinuxarm.org/os"
 )
 
-fetched=0
+verified=0
 for base in "${HTTPS_MIRRORS[@]}"; do
   rm -f "$tarball" "$sig"
   echo "Fetching ArchLinuxARM-aarch64-latest from $base ..."
-  if curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL \
+  if ! curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL \
        --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 5 \
        -o "$sig" "$base/ArchLinuxARM-aarch64-latest.tar.gz.sig" \
-     && curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL \
+     || ! curl --proto '=https' --tlsv1.2 --proto-redir '=https' -fsSL \
        --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 5 \
        -o "$tarball" "$base/ArchLinuxARM-aarch64-latest.tar.gz"; then
-    fetched=1
-    break
+    rm -f "$tarball" "$sig"
+    echo "warning: mirror $base download failed, trying next..." >&2
+    continue
   fi
-  echo "warning: mirror $base failed, trying next..." >&2
-done
-[ "$fetched" -eq 1 ] || fail "failed to download ArchLinuxARM-aarch64-latest.tar.gz and .sig from all HTTPS mirrors"
-[ -s "$tarball" ] && [ -s "$sig" ] || fail "downloaded ArchLinuxARM tarball or signature is empty"
+  if [ ! -s "$tarball" ] || [ ! -s "$sig" ]; then
+    rm -f "$tarball" "$sig"
+    echo "warning: mirror $base returned empty tarball or signature, trying next..." >&2
+    continue
+  fi
 
-# Fail-closed OpenPGP verification via gpgv --status-fd 1.
-status_out="$(gpgv --status-fd 1 --keyring "$keyring_gpg" "$sig" "$tarball")" || fail "gpgv rejected ArchLinuxARM-aarch64-latest.tar.gz.sig"
-awk -v want="$EXPECTED_FPR" '
-  $1 != "[GNUPG:]" { next }
-  $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {
-    print "error: gpgv reported failure status " $2 > "/dev/stderr"; exit 1
-  }
-  $2 == "GOODSIG" { goodsig++; next }
-  $2 == "VALIDSIG" {
-    validsig++
-    sig_fpr = $3
-    hash_algo = $10
-    sig_class = $11
-    prim_fpr = (NF >= 12 && $12 != "" ? $12 : $3)
-    if (prim_fpr != want) {
-      print "error: VALIDSIG primary FPR " prim_fpr " != expected " want > "/dev/stderr"; exit 1
+  # Fail-closed OpenPGP verification via gpgv --status-fd 1 inside the mirror loop so a
+  # mid-sync mirror with mismatched .tar.gz/.sig cleanly rolls over to the next HTTPS mirror.
+  if ! status_out="$(gpgv --status-fd 1 --keyring "$keyring_gpg" "$sig" "$tarball")"; then
+    rm -f "$tarball" "$sig"
+    echo "warning: mirror $base failed gpgv verification, trying next..." >&2
+    continue
+  fi
+  if ! awk -v want="$EXPECTED_FPR" '
+    $1 != "[GNUPG:]" { next }
+    $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {
+      print "error: gpgv reported failure status " $2 > "/dev/stderr"; exit 1
     }
-    if (hash_algo != "8" && hash_algo != "9" && hash_algo != "10") {
-      print "error: weak/unsupported OpenPGP hash algorithm " hash_algo " (require SHA-256/384/512: 8/9/10)" > "/dev/stderr"; exit 1
+    $2 == "GOODSIG" { goodsig++; next }
+    $2 == "VALIDSIG" {
+      validsig++
+      sig_fpr = $3
+      hash_algo = $10
+      sig_class = $11
+      prim_fpr = (NF >= 12 && $12 != "" ? $12 : $3)
+      if (prim_fpr != want) {
+        print "error: VALIDSIG primary FPR " prim_fpr " != expected " want > "/dev/stderr"; exit 1
+      }
+      if (hash_algo != "8" && hash_algo != "9" && hash_algo != "10") {
+        print "error: weak/unsupported OpenPGP hash algorithm " hash_algo " (require SHA-256/384/512: 8/9/10)" > "/dev/stderr"; exit 1
+      }
+      if (sig_class != "00") {
+        print "error: unexpected signature class " sig_class " (expected 00 binary document)" > "/dev/stderr"; exit 1
+      }
+      print "gpgv ok: VALIDSIG primary=" prim_fpr " sig=" sig_fpr " hash_algo=" hash_algo
     }
-    if (sig_class != "00") {
-      print "error: unexpected signature class " sig_class " (expected 00 binary document)" > "/dev/stderr"; exit 1
+    END {
+      if (goodsig != 1 || validsig != 1) {
+        print "error: expected exactly 1 GOODSIG and 1 VALIDSIG (got goodsig=" goodsig ", validsig=" validsig ")" > "/dev/stderr"
+        exit 1
+      }
     }
-    print "gpgv ok: VALIDSIG primary=" prim_fpr " sig=" sig_fpr " hash_algo=" hash_algo
-  }
-  END {
-    if (goodsig != 1 || validsig != 1) {
-      print "error: expected exactly 1 GOODSIG and 1 VALIDSIG (got goodsig=" goodsig ", validsig=" validsig ")" > "/dev/stderr"
-      exit 1
-    }
-  }
-' <<< "$status_out"
+  ' <<< "$status_out"; then
+    rm -f "$tarball" "$sig"
+    echo "warning: mirror $base failed VALIDSIG policy check, trying next..." >&2
+    continue
+  fi
+
+  verified=1
+  break
+done
+[ "$verified" -eq 1 ] || fail "failed to download and gpgv-verify ArchLinuxARM-aarch64-latest.tar.gz from all HTTPS mirrors"
+[ -s "$tarball" ] && [ -s "$sig" ] || fail "verified ArchLinuxARM tarball or signature is missing"
 
 # Stream verified tarball directly into docker import (never extracted on host).
 docker import \

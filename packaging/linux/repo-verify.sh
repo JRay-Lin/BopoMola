@@ -1,16 +1,18 @@
 #!/bin/bash
-# Offline & container-isolated verification harness for GPG-signed APT/DNF repos and GitHub Release assets
-# (LINUX-C9b; docs/spec/linux.md §9; SEC-05, SEC-08, SEC-10, SEC-11).
+# Offline & container-isolated verification harness for GPG-signed APT/DNF/Arch pacman repos and GitHub Release assets
+# (LINUX-C9b / ARCH-PKG-1; docs/spec/linux.md §9; SEC-05, SEC-08, SEC-10, SEC-11, F-PAC-04).
 # Runs with ZERO signing/R2 secrets.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 exec python3 -I - "$HERE" "$@" <<'PY'
 import argparse
+import base64
 import datetime
 import email.utils
 import functools
 import hashlib
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -647,6 +649,195 @@ def verify_dnf_metadata(
     return ref_data_rpm
 
 
+def parse_pacman_desc(text: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    cur_key: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            cur_key = None
+            continue
+        if line.startswith("%") and line.endswith("%") and len(line) >= 3:
+            cur_key = line[1:-1]
+            out.setdefault(cur_key, [])
+        elif cur_key is not None:
+            out[cur_key].append(line)
+        else:
+            fail(f"malformed pacman desc line outside section: {raw_line!r}")
+    return out
+
+
+def read_zst_tar_members(db_path: pathlib.Path) -> dict[str, bytes]:
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        fail("zstd is required to inspect Arch pacman .db.tar.zst / .files.tar.zst archives")
+    proc = subprocess.run([zstd_bin, "-dc", str(db_path)], capture_output=True, check=False)
+    if proc.returncode != 0:
+        fail(f"zstd -dc failed for {db_path}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    members: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for m in tf.getmembers():
+            if m.isfile():
+                ex = tf.extractfile(m)
+                assert ex is not None
+                members[m.name.lstrip("./")] = ex.read()
+    return members
+
+
+def verify_arch_metadata(
+    repo_dir: pathlib.Path,
+    distros: list[dict],
+    version: str,
+    data_version: str,
+    keyring_asc: pathlib.Path,
+    gpgv_keyring: pathlib.Path,
+    expected_primary_fpr: str,
+) -> pathlib.Path:
+    pkg_distros = [c for c in distros if c["fmt"] == "pkg"]
+    if len(pkg_distros) != 1:
+        fail(f"expected exactly 1 pkg distro in distros.json, found {len(pkg_distros)}")
+
+    ref_data_pkg: pathlib.Path | None = None
+    ref_data_pkg_sha: str | None = None
+    ref_data_sig_sha: str | None = None
+
+    for arch in ARCHES:
+        adir = repo_dir / "arch" / arch
+        if not adir.is_dir():
+            fail(f"missing Arch repository directory {adir}")
+
+        data_matches = sorted(adir.glob(f"bopomola-data-{data_version}-1-*-any.pkg.tar.zst"))
+        if len(data_matches) != 1:
+            fail(f"expected exactly 1 flat content-addressed bopomola-data package in {adir}, found {len(data_matches)}")
+        d_pkg = data_matches[0]
+        d_sig = adir / f"{d_pkg.name}.sig"
+        if not d_sig.is_file():
+            fail(f"missing Arch data signature {d_sig}")
+        m_data = re.fullmatch(
+            rf"bopomola-data-{re.escape(data_version)}-1-([0-9a-f]{{16}})-any\.pkg\.tar\.zst",
+            d_pkg.name,
+        )
+        if not m_data:
+            fail(f"malformed flat content-addressed Arch data filename: {d_pkg.name!r}")
+        want_hash16 = hashlib.sha256(d_pkg.read_bytes() + d_sig.read_bytes()).hexdigest()[:16]
+        if m_data.group(1) != want_hash16:
+            fail(f"{d_pkg.name} hash16 {m_data.group(1)} != sha256(pkg+sig)[:16] {want_hash16}")
+
+        d_pkg_sha = sha256_file(d_pkg)
+        d_sig_sha = sha256_file(d_sig)
+        if ref_data_pkg_sha is None:
+            ref_data_pkg_sha = d_pkg_sha
+            ref_data_sig_sha = d_sig_sha
+            ref_data_pkg = d_pkg
+        else:
+            if d_pkg_sha != ref_data_pkg_sha or d_sig_sha != ref_data_sig_sha:
+                fail(f"bopomola-data .pkg.tar.zst or .sig in arch/{arch} differs from single-signed copy")
+
+        expected_files = {
+            d_pkg.name,
+            d_sig.name,
+            "bopomola.db.tar.zst",
+            "bopomola.db.tar.zst.sig",
+            "bopomola.db",
+            "bopomola.db.sig",
+            "bopomola.files.tar.zst",
+            "bopomola.files.tar.zst.sig",
+            "bopomola.files",
+            "bopomola.files.sig",
+        }
+        pkg_files = [d_pkg]
+        for pkg in BINARY_PKGS:
+            bp = adir / f"{pkg}-{version}-1-{arch}.pkg.tar.zst"
+            bs = adir / f"{bp.name}.sig"
+            if not bp.is_file() or not bs.is_file():
+                fail(f"missing Arch binary package or .sig in {adir}: {bp.name}")
+            expected_files.add(bp.name)
+            expected_files.add(bs.name)
+            pkg_files.append(bp)
+
+        actual_files = {p.name for p in adir.iterdir()}
+        if actual_files != expected_files:
+            fail(
+                f"unexpected files in {adir}: extra={sorted(actual_files - expected_files)}, "
+                f"missing={sorted(expected_files - actual_files)}"
+            )
+
+        # Regular file parity for .db/.files and their .sig copies (zero symlinks enforced by walk_regular_tree)
+        for a, b in (
+            ("bopomola.db", "bopomola.db.tar.zst"),
+            ("bopomola.db.sig", "bopomola.db.tar.zst.sig"),
+            ("bopomola.files", "bopomola.files.tar.zst"),
+            ("bopomola.files.sig", "bopomola.files.tar.zst.sig"),
+        ):
+            if (adir / a).read_bytes() != (adir / b).read_bytes():
+                fail(f"arch/{arch}/{a} differs from {b}")
+
+        # Verify all 8 binary detached .sig files (4 packages + 4 DB/files) via gpgv --status-fd 1 + sqv
+        sig_pairs = [(adir / f"{p.name}.sig", p) for p in pkg_files] + [
+            (adir / "bopomola.db.tar.zst.sig", adir / "bopomola.db.tar.zst"),
+            (adir / "bopomola.db.sig", adir / "bopomola.db"),
+            (adir / "bopomola.files.tar.zst.sig", adir / "bopomola.files.tar.zst"),
+            (adir / "bopomola.files.sig", adir / "bopomola.files"),
+        ]
+        for sp, dp in sig_pairs:
+            raw_sig = sp.read_bytes()
+            if not raw_sig or raw_sig.startswith(b"-----BEGIN PGP"):
+                fail(f"Arch signature {sp} must be raw binary (--no-armor), not empty or ASCII-armored")
+            verify_openpgp_sig_sha256(
+                sp,
+                dp,
+                keyring_asc,
+                gpgv_keyring,
+                clearsigned=False,
+                expected_primary_fpr=expected_primary_fpr,
+            )
+
+        # Inspect bopomola.db.tar.zst and bopomola.files.tar.zst entries: no '/' in %FILENAME%, %PGPSIG% == base64(.sig)
+        db_members = read_zst_tar_members(adir / "bopomola.db.tar.zst")
+        files_members = read_zst_tar_members(adir / "bopomola.files.tar.zst")
+        db_descs = {k: v for k, v in db_members.items() if k.endswith("/desc")}
+        if len(db_descs) != 4:
+            fail(f"arch/{arch}/bopomola.db.tar.zst expected 4 desc entries, found {len(db_descs)}")
+
+        seen_names: set[str] = set()
+        for desc_path, desc_bytes in sorted(db_descs.items()):
+            entry_dir = desc_path.rsplit("/", 1)[0]
+            if files_members.get(desc_path) != desc_bytes:
+                fail(f"arch/{arch}/bopomola.files.tar.zst desc mismatch for {desc_path}")
+            if f"{entry_dir}/files" not in files_members:
+                fail(f"arch/{arch}/bopomola.files.tar.zst missing {entry_dir}/files")
+            kv = parse_pacman_desc(desc_bytes.decode("utf-8"))
+            pname = (kv.get("NAME") or [""])[0]
+            pver = (kv.get("VERSION") or [""])[0]
+            fname = (kv.get("FILENAME") or [""])[0]
+            csum = (kv.get("SHA256SUM") or [""])[0]
+            pgpsig = "".join(kv.get("PGPSIG") or [])
+            if not pname or not fname or not csum or not pgpsig:
+                fail(f"arch/{arch} desc {desc_path} missing NAME/FILENAME/SHA256SUM/PGPSIG")
+            if "/" in fname:
+                fail(f"arch/{arch} desc {desc_path} %FILENAME% contains forbidden '/': {fname!r}")
+            want_ver = f"{data_version}-1" if pname == "bopomola-data" else f"{version}-1"
+            if pver != want_ver:
+                fail(f"arch/{arch} {pname} VERSION={pver!r}, expected {want_ver!r}")
+            pkg_p = adir / fname
+            sig_p = adir / f"{fname}.sig"
+            if not pkg_p.is_file() or not sig_p.is_file():
+                fail(f"arch/{arch} desc references missing file {fname!r}")
+            if sha256_file(pkg_p) != csum:
+                fail(f"arch/{arch} {fname} %SHA256SUM% mismatch")
+            want_b64 = base64.b64encode(sig_p.read_bytes()).decode("ascii")
+            if pgpsig != want_b64:
+                fail(f"arch/{arch} {fname} %PGPSIG% != base64({fname}.sig)")
+            seen_names.add(pname)
+
+        if seen_names != {"bopomola-data", *BINARY_PKGS}:
+            fail(f"arch/{arch} DB package set mismatch: {sorted(seen_names)}")
+
+    assert ref_data_pkg is not None
+    print("arch metadata ok: verified x86_64 + aarch64 binary .sig (sqv+gpgv), .db/.files parity, %PGPSIG%, flat %FILENAME%, and single-signed bopomola-data")
+    return ref_data_pkg
+
+
 def verify_release_assets(
     repo_dir: pathlib.Path,
     release_dir: pathlib.Path,
@@ -655,6 +846,7 @@ def verify_release_assets(
     data_version: str,
     ref_data_deb: pathlib.Path,
     ref_data_rpm: pathlib.Path,
+    ref_data_pkg: pathlib.Path,
     keyring_asc: pathlib.Path,
     gpgv_keyring: pathlib.Path,
     rpmdb_dir: pathlib.Path,
@@ -675,17 +867,20 @@ def verify_release_assets(
 
     data_deb_name = f"bopomola-data_{data_version}_all.deb"
     data_rpm_name = f"bopomola-data-{data_version}-1.noarch.rpm"
+    data_pkg_name = f"bopomola-data-{data_version}-1-any.pkg.tar.zst"
     if sha256_file(release_dir / data_deb_name) != sha256_file(ref_data_deb):
         fail("release bopomola-data .deb differs from APT pool copy")
     if sha256_file(release_dir / data_rpm_name) != sha256_file(ref_data_rpm):
         fail("release bopomola-data .rpm differs from single-signed DNF copy")
+    if sha256_file(release_dir / data_pkg_name) != sha256_file(ref_data_pkg):
+        fail("release bopomola-data .pkg.tar.zst differs from single-signed Arch repo copy")
     verify_rpm_checksig(release_dir / data_rpm_name, rpmdb_dir)
 
-    want_16 = [data_deb_name, data_rpm_name]
+    want_19 = [data_deb_name, data_rpm_name, data_pkg_name]
     for cell in distros:
         for arch in ARCHES:
-            want_16.append(f"bopomola-{version}-linux-{cell['distro']}-{arch}.tar.gz")
-    want_16.sort()
+            want_19.append(f"bopomola-{version}-linux-{cell['distro']}-{arch}.tar.gz")
+    want_19.sort()
 
     sums_map: dict[str, str] = {}
     for line in sums_path.read_text(encoding="ascii").splitlines():
@@ -693,8 +888,8 @@ def verify_release_assets(
         if not m:
             fail(f"malformed line in {sums_name}: {line!r}")
         sums_map[m.group(2)] = m.group(1)
-    if sorted(sums_map.keys()) != want_16:
-        fail(f"{sums_name} does not list exact 16 expected assets")
+    if sorted(sums_map.keys()) != want_19:
+        fail(f"{sums_name} does not list exact 19 expected assets")
     for fn, want_h in sums_map.items():
         if sha256_file(release_dir / fn) != want_h:
             fail(f"{sums_name} hash mismatch for {fn}")
@@ -742,8 +937,12 @@ def verify_release_assets(
                     if fmt == "deb":
                         da = DEB_ARCH_MAP[arch]
                         want_pkgs = [f"{p}_{version}_{da}.deb" for p in BINARY_PKGS]
-                    else:
+                    elif fmt == "rpm":
                         want_pkgs = [f"{p}-{version}-1.{arch}.rpm" for p in BINARY_PKGS]
+                    elif fmt == "pkg":
+                        want_pkgs = [f"{p}-{version}-1-{arch}.pkg.tar.zst" for p in BINARY_PKGS]
+                    else:
+                        fail(f"unsupported fmt {fmt!r}")
                     want_names = sorted(["SHA256SUMS", *want_pkgs])
                     if sorted(reg_bytes.keys()) != want_names:
                         fail(f"tarball {tgz.name} file set mismatch: {sorted(reg_bytes.keys())} != {want_names}")
@@ -763,15 +962,17 @@ def verify_release_assets(
                             fail(f"tarball {tgz.name} inner SHA256SUMS mismatch for {pn}")
                         if fmt == "deb":
                             repo_p = repo_dir / "apt" / "pool" / cell["suite"] / "main" / "b" / "bopomola" / pn
-                        else:
+                        elif fmt == "rpm":
                             repo_p = repo_dir / "rpm" / "fedora" / cell["releasever"] / arch / "packages" / pn
+                        else:
+                            repo_p = repo_dir / "arch" / arch / pn
                         if got_h != sha256_file(repo_p):
                             fail(f"tarball {tgz.name} {pn} differs from repo copy")
                         if fmt == "rpm":
                             ext_p = pathlib.Path(ttmp) / f"{distro}-{arch}-{pn}"
                             ext_p.write_bytes(reg_bytes[pn])
                             verify_rpm_checksig(ext_p, rpmdb_dir)
-    print("release assets ok: verified all 18 GitHub Release assets, deterministic tarballs, inner SHA256SUMS, and RPM signatures")
+    print("release assets ok: verified all 21 GitHub Release assets, deterministic tarballs, inner SHA256SUMS, and RPM/Arch repo parity")
 
 
 def resolve_loopback_path(root_dir: pathlib.Path, raw_path: str, test_keyring: bool) -> pathlib.Path | None:
@@ -896,14 +1097,15 @@ def verify_positive_containers(
     distros: list[dict],
     version: str,
     keyring_asc: pathlib.Path,
+    expected_primary_fpr: str,
     test_keyring: bool,
     fedora_mirrors_sh: str,
 ) -> None:
     with LoopbackRepoServer(repo_dir, test_keyring) as port:
         for cell in distros:
             distro = cell["distro"]
-            image = cell["image"]
             fmt = cell["fmt"]
+            image = cell["image_x86_64"] if fmt == "pkg" else cell["image"]
             if fmt == "deb":
                 suite = cell["suite"]
                 script = f"""
@@ -934,7 +1136,7 @@ GOT_VER="$(/usr/libexec/bopomola/bopomola-engine --version)"
 [ "$GOT_VER" = "{version}" ] || {{ echo "engine version '$GOT_VER' != '{version}'" >&2; exit 1; }}
 echo "PASS positive deb {distro} ({suite}): $GOT_VER"
 """
-            else:
+            elif fmt == "rpm":
                 relver = cell["releasever"]
                 # fedora-mirrors.sh defines fedora_mirrors (pinned mirrors for the stock repos, as in build.sh and install-test.sh).
                 script = fedora_mirrors_sh + f"""
@@ -961,6 +1163,47 @@ GOT_VER="$(/usr/libexec/bopomola/bopomola-engine --version)"
 [ "$GOT_VER" = "{version}" ] || {{ echo "engine version '$GOT_VER' != '{version}'" >&2; exit 1; }}
 echo "PASS positive rpm {distro} (fedora {relver}): $GOT_VER"
 """
+            elif fmt == "pkg":
+                script = f"""
+set -euo pipefail
+export BOPOMOLA_LIBEXEC_DIR=/usr/lib/bopomola
+. /etc/os-release
+[ "${{ID:-}}" = "arch" ] || {{ echo "os-release ID=${{ID:-}} != arch" >&2; exit 1; }}
+cat > /etc/pacman.d/mirrorlist <<'EOF'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+EOF
+pacman-key --init
+pacman-key --populate archlinux
+pacman-key --add /tmp/bopomola-key.asc
+pacman-key --lsign-key "{expected_primary_fpr}"
+cat >> /etc/pacman.conf <<'EOF'
+
+[bopomola]
+SigLevel = Required DatabaseRequired
+Server = http://127.0.0.1:{port}/arch/$arch
+EOF
+sig_out="$(pacman-conf --repo=bopomola SigLevel)"
+if grep -Eq 'Never|TrustAll' <<< "$sig_out"; then
+  echo "bopomola repo SigLevel contains Never or TrustAll: $sig_out" >&2; exit 1
+fi
+for want_sig in PackageRequired PackageTrustedOnly DatabaseRequired DatabaseTrustedOnly; do
+  grep -qxF "$want_sig" <<< "$sig_out" || {{ echo "bopomola repo SigLevel missing $want_sig: $sig_out" >&2; exit 1; }}
+done
+pacman -Syu --noconfirm bopomola-engine bopomola-settings bopomola-fcitx5
+for pkg in bopomola-data bopomola-engine bopomola-settings bopomola-fcitx5; do
+  pacman -Q "$pkg" >/dev/null
+done
+GOT_VER="$("$BOPOMOLA_LIBEXEC_DIR/bopomola-engine" --version)"
+[ "$GOT_VER" = "{version}" ] || {{ echo "engine version '$GOT_VER' != '{version}'" >&2; exit 1; }}
+useradd -m tester
+SET_VER="$(runuser -u tester -- "$BOPOMOLA_LIBEXEC_DIR/bopomola-settings" --version)"
+[ "$SET_VER" = "{version}" ] || {{ echo "settings version '$SET_VER' != '{version}'" >&2; exit 1; }}
+echo "PASS positive pkg {distro} (x86_64): $GOT_VER"
+"""
+            else:
+                fail(f"unsupported fmt {fmt!r}")
             res = run_container(image, keyring_asc, script)
             if res.returncode != 0:
                 fail(
@@ -1026,11 +1269,23 @@ def make_throwaway_ed25519_key(work_dir: pathlib.Path, uid: str) -> tuple[pathli
     return gnupghome, pub_asc, fpr
 
 
-def gpg_sign_with_sandbox(gnupghome: pathlib.Path, fpr: str, src: pathlib.Path, dst: pathlib.Path, clearsign: bool = False) -> None:
+def gpg_sign_with_sandbox(
+    gnupghome: pathlib.Path,
+    fpr: str,
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    clearsign: bool = False,
+    binary: bool = False,
+) -> None:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(gnupghome), "GNUPGHOME": str(gnupghome), "LC_ALL": "C.UTF-8"}
     if dst.exists():
         dst.unlink()
-    mode = ["--clearsign"] if clearsign else ["--armor", "--detach-sign"]
+    if clearsign:
+        mode = ["--clearsign"]
+    elif binary:
+        mode = ["--no-armor", "--detach-sign"]
+    else:
+        mode = ["--armor", "--detach-sign"]
     subprocess.run(
         ["gpg", "--batch", "--no-tty", "--passphrase", "", "--pinentry-mode", "loopback",
          "--digest-algo", "SHA256", "--cert-digest-algo", "SHA256", *mode, "-u", f"{fpr}!", "--output", str(dst), str(src)],
@@ -1185,17 +1440,86 @@ echo "NEGATIVE_OK rc=$rc installed=0"
         )
 
 
+def run_arch_negative_container(
+    arch_image: str,
+    port: int,
+    keyring_asc: pathlib.Path,
+    trust_fpr: str,
+    install_after_sync: bool,
+    expected_diag_re: str,
+    case_label: str,
+) -> None:
+    if install_after_sync:
+        stage_block = """
+if ! pacman --config /tmp/bopomola-pacman.conf -Sy --noconfirm; then
+  echo "NEGATIVE_FAIL: pacman -Sy unexpectedly failed" >&2
+  exit 1
+fi
+echo "STAGE1_OK"
+rc=0
+stage_out="$(pacman --config /tmp/bopomola-pacman.conf -S --noconfirm bopomola-data 2>&1)" || rc=$?
+printf '=== FAIL_STAGE_BEGIN ===\\n%s\\n=== FAIL_STAGE_END ===\\n' "$stage_out"
+"""
+    else:
+        stage_block = """
+rc=0
+stage_out="$(pacman --config /tmp/bopomola-pacman.conf -Sy --noconfirm 2>&1)" || rc=$?
+printf '=== FAIL_STAGE_BEGIN ===\\n%s\\n=== FAIL_STAGE_END ===\\n' "$stage_out"
+"""
+    script = f"""
+set -uo pipefail
+pacman-key --init >/dev/null 2>&1
+pacman-key --add /tmp/bopomola-key.asc >/dev/null 2>&1
+pacman-key --lsign-key "{trust_fpr}" >/dev/null 2>&1
+cat > /tmp/bopomola-pacman.conf <<'EOF'
+[options]
+Architecture = auto
+DisableSandbox
+SigLevel = Required DatabaseRequired
+
+[bopomola]
+SigLevel = Required DatabaseRequired
+Server = http://127.0.0.1:{port}/arch/$arch
+EOF
+{stage_block}
+installed="$(pacman -Q 2>/dev/null | awk '$1 ~ /^bopomola-/ {{print $1}}' || true)"
+if [ "$rc" -eq 0 ]; then
+  echo "FAIL_OPEN: pacman succeeded unexpectedly" >&2
+  exit 1
+fi
+if [ -n "$installed" ]; then
+  echo "FAIL_RESIDUE: packages installed after failure: $installed" >&2
+  exit 1
+fi
+echo "NEGATIVE_OK rc=$rc installed=0"
+"""
+    res = run_container(arch_image, keyring_asc, script)
+    if res.returncode != 0 or "NEGATIVE_OK" not in res.stdout:
+        fail(f"Arch negative tamper test ({case_label}) failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+    if install_after_sync and "STAGE1_OK" not in res.stdout:
+        fail(f"Arch negative tamper test ({case_label}) did not pass Stage 1 (pacman -Sy):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+    stage_out = _extract_fail_stage_output(res.stdout, case_label)
+    if not re.search(expected_diag_re, stage_out, re.IGNORECASE):
+        fail(
+            f"Arch negative tamper test ({case_label}) failed for unexpected reason "
+            f"(missing /{expected_diag_re}/i):\nSTAGE_OUT:\n{stage_out}\nSTDERR:\n{res.stderr}"
+        )
+
+
 def verify_negative_tamper_tests(
     repo_dir: pathlib.Path,
     distros: list[dict],
     data_version: str,
     keyring_asc: pathlib.Path,
+    expected_primary_fpr: str,
     test_keyring: bool,
 ) -> None:
     deb_cell = next(c for c in distros if c["distro"] == "debian-13")
     rpm_cell = next(c for c in distros if c["distro"] == "fedora-45")
+    arch_cell = next(c for c in distros if c["fmt"] == "pkg")
     deb_img, deb_suite = deb_cell["image"], deb_cell["suite"]
     rpm_img, rpm_ver = rpm_cell["image"], rpm_cell["releasever"]
+    arch_img = arch_cell["image_x86_64"]
 
     # Case 1: Tampered .deb in pool/
     with tempfile.TemporaryDirectory(prefix="neg1-deb-") as tmp:
@@ -1371,6 +1695,151 @@ def verify_negative_tamper_tests(
             )
     print("PASS negative #7: stripped signatures rejected by both APT and DNF without unsigned fallback (zero packages installed)")
 
+    # Case 8 (Arch #1): Tampered .pkg.tar.zst in arch/x86_64/ (F-PAC-04)
+    with tempfile.TemporaryDirectory(prefix="neg8-arch-pkg-") as tmp:
+        clone = pathlib.Path(tmp) / "repo"
+        hardlink_clone(repo_dir, clone)
+        pkg_target = next((clone / "arch" / "x86_64").glob(f"bopomola-data-{data_version}-1-*-any.pkg.tar.zst"))
+        mutate_file_copy(pkg_target, flip_byte)
+        with LoopbackRepoServer(clone, test_keyring) as port:
+            run_arch_negative_container(
+                arch_img,
+                port,
+                keyring_asc,
+                expected_primary_fpr,
+                install_after_sync=True,
+                expected_diag_re=r"invalid or corrupted package|PGP signature|checksum|signature.*invalid",
+                case_label="Case 8 (Arch #1): tampered .pkg.tar.zst",
+            )
+    print("PASS negative #8 (Arch #1): tampered .pkg.tar.zst rejected by pacman (zero packages installed)")
+
+    # Case 9 (Arch #2): Tampered bopomola.db (F-PAC-04)
+    with tempfile.TemporaryDirectory(prefix="neg9-arch-db-") as tmp:
+        clone = pathlib.Path(tmp) / "repo"
+        hardlink_clone(repo_dir, clone)
+        arch_dir = clone / "arch" / "x86_64"
+        mutate_file_copy(arch_dir / "bopomola.db", flip_byte)
+        mutate_file_copy(arch_dir / "bopomola.db.tar.zst", flip_byte)
+        with LoopbackRepoServer(clone, test_keyring) as port:
+            run_arch_negative_container(
+                arch_img,
+                port,
+                keyring_asc,
+                expected_primary_fpr,
+                install_after_sync=False,
+                expected_diag_re=r"invalid or corrupted database|PGP signature|signature.*invalid",
+                case_label="Case 9 (Arch #2): tampered bopomola.db",
+            )
+    print("PASS negative #9 (Arch #2): tampered bopomola.db rejected by pacman DatabaseRequired (zero packages installed)")
+
+    # Case 10 (Arch #3): Missing bopomola.db.sig (F-PAC-04)
+    with tempfile.TemporaryDirectory(prefix="neg10-arch-nosig-") as tmp:
+        clone = pathlib.Path(tmp) / "repo"
+        hardlink_clone(repo_dir, clone)
+        arch_dir = clone / "arch" / "x86_64"
+        (arch_dir / "bopomola.db.sig").unlink()
+        (arch_dir / "bopomola.db.tar.zst.sig").unlink()
+        with LoopbackRepoServer(clone, test_keyring) as port:
+            run_arch_negative_container(
+                arch_img,
+                port,
+                keyring_asc,
+                expected_primary_fpr,
+                install_after_sync=False,
+                expected_diag_re=r"missing required signature|404|failed to retrieve|failed retrieving file|bopomola\.db\.sig|invalid or corrupted database",
+                case_label="Case 10 (Arch #3): missing bopomola.db.sig",
+            )
+    print("PASS negative #10 (Arch #3): missing bopomola.db.sig rejected by pacman DatabaseRequired (zero packages installed)")
+
+    # Case 11 (Arch #4): Wrong-key re-sign + fake /gpg.asc (F-PAC-04)
+    with tempfile.TemporaryDirectory(prefix="neg11-arch-wrongkey-") as tmp:
+        tmp_p = pathlib.Path(tmp)
+        clone = tmp_p / "repo"
+        hardlink_clone(repo_dir, clone)
+        rogue_gpg, rogue_pub, rogue_fpr = make_throwaway_ed25519_key(tmp_p / "rogue-arch", "Rogue Arch <rogue-arch@invalid>")
+        try:
+            arch_dir = clone / "arch" / "x86_64"
+            for name in ("bopomola.db.tar.zst", "bopomola.files.tar.zst"):
+                gpg_sign_with_sandbox(rogue_gpg, rogue_fpr, arch_dir / name, arch_dir / f"{name}.sig", binary=True)
+            for alias, src in (("bopomola.db.sig", "bopomola.db.tar.zst.sig"), ("bopomola.files.sig", "bopomola.files.tar.zst.sig")):
+                if (arch_dir / alias).exists():
+                    (arch_dir / alias).unlink()
+                shutil.copyfile(arch_dir / src, arch_dir / alias)
+                os.chmod(arch_dir / alias, 0o644)
+        finally:
+            kill_sandbox_gpg(rogue_gpg)
+        (clone / "gpg.asc").unlink()
+        shutil.copyfile(rogue_pub, clone / "gpg.asc")
+        os.chmod(clone / "gpg.asc", 0o644)
+        with LoopbackRepoServer(clone, test_keyring) as port:
+            run_arch_negative_container(
+                arch_img,
+                port,
+                keyring_asc,
+                expected_primary_fpr,
+                install_after_sync=False,
+                expected_diag_re=r"unknown trust|invalid or corrupted database|PGP signature|could not be looked up|signature.*invalid",
+                case_label="Case 11 (Arch #4): wrong-key re-sign + fake /gpg.asc",
+            )
+    print("PASS negative #11 (Arch #4): wrong-key Arch DB signatures + rogue HTTP /gpg.asc rejected by pacman (zero packages installed)")
+
+    # Case 12 (Arch #5): Validly-signed DB (built via the same pinned --network=none repo-add container) containing an unsigned .pkg.tar.zst (F-PAC-04)
+    with tempfile.TemporaryDirectory(prefix="neg12-arch-unsigned-pkg-") as tmp:
+        tmp_p = pathlib.Path(tmp)
+        clone = tmp_p / "repo"
+        hardlink_clone(repo_dir, clone)
+        arch_dir = clone / "arch" / "x86_64"
+        data_pkg = next(arch_dir.glob(f"bopomola-data-{data_version}-1-*-any.pkg.tar.zst"))
+        (arch_dir / f"{data_pkg.name}.sig").unlink()
+        for old_db in (
+            "bopomola.db", "bopomola.db.sig", "bopomola.db.tar.zst", "bopomola.db.tar.zst.sig",
+            "bopomola.files", "bopomola.files.sig", "bopomola.files.tar.zst", "bopomola.files.tar.zst.sig",
+        ):
+            p = arch_dir / old_db
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        proc = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network=none",
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "-e", "HOME=/tmp", "-e", "LC_ALL=C.UTF-8", "-e", "TZ=UTC",
+                "-v", f"{arch_dir.resolve()}:/repo",
+                arch_img,
+                "bash", "-c", "set -euo pipefail; cd /repo; repo-add --include-sigs bopomola.db.tar.zst *.pkg.tar.zst",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            fail(f"neg12 repo-add container failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        for alias, target in (("bopomola.db", "bopomola.db.tar.zst"), ("bopomola.files", "bopomola.files.tar.zst")):
+            ap = arch_dir / alias
+            if ap.is_symlink() or ap.exists():
+                ap.unlink()
+            shutil.copyfile(arch_dir / target, ap)
+            os.chmod(ap, 0o644)
+        sb_gpg, sb_pub, sb_fpr = make_throwaway_ed25519_key(tmp_p / "sandbox-arch", "Neg12 Sandbox <neg12@invalid>")
+        try:
+            for name in ("bopomola.db.tar.zst", "bopomola.files.tar.zst"):
+                gpg_sign_with_sandbox(sb_gpg, sb_fpr, arch_dir / name, arch_dir / f"{name}.sig", binary=True)
+            for alias, src in (("bopomola.db.sig", "bopomola.db.tar.zst.sig"), ("bopomola.files.sig", "bopomola.files.tar.zst.sig")):
+                shutil.copyfile(arch_dir / src, arch_dir / alias)
+                os.chmod(arch_dir / alias, 0o644)
+        finally:
+            kill_sandbox_gpg(sb_gpg)
+        with LoopbackRepoServer(clone, test_keyring) as port:
+            run_arch_negative_container(
+                arch_img,
+                port,
+                sb_pub,
+                sb_fpr,
+                install_after_sync=True,
+                expected_diag_re=r"missing required signature|invalid or corrupted package|PGP signature|404|failed to retrieve|failed retrieving file",
+                case_label="Case 12 (Arch #5): validly-signed DB containing unsigned .pkg.tar.zst",
+            )
+    print("PASS negative #12 (Arch #5): validly-signed DB containing unsigned .pkg.tar.zst rejected by pacman Required (zero packages installed)")
+
 
 def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1410,8 +1879,8 @@ def main() -> None:
     verify_keyring_fpr(keyring_asc, args.expected_primary_fpr)
     verify_manifest(repo_dir, "repo-sums.sha256", args.repo_sums_sha256, test_keyring)
     release_files = verify_manifest(release_dir, "release-assets-sums.sha256", args.release_assets_sums_sha256, test_keyring)
-    if len(release_files) != 18:
-        fail(f"expected 18 release assets, found {len(release_files)}")
+    if len(release_files) != 21:
+        fail(f"expected 21 release assets, found {len(release_files)}")
 
     if (repo_dir / "gpg.asc").read_bytes() != keyring_asc.read_bytes():
         fail("staged gpg.asc does not match expected keyring byte-for-byte")
@@ -1441,6 +1910,9 @@ def main() -> None:
         ref_data_rpm = verify_dnf_metadata(
             repo_dir, distros, args.version, args.data_version, keyring_asc, gpgv_keyring, rpmdb_dir, args.expected_primary_fpr
         )
+        ref_data_pkg = verify_arch_metadata(
+            repo_dir, distros, args.version, args.data_version, keyring_asc, gpgv_keyring, args.expected_primary_fpr
+        )
         verify_release_assets(
             repo_dir,
             release_dir,
@@ -1449,6 +1921,7 @@ def main() -> None:
             args.data_version,
             ref_data_deb,
             ref_data_rpm,
+            ref_data_pkg,
             keyring_asc,
             gpgv_keyring,
             rpmdb_dir,
@@ -1457,9 +1930,22 @@ def main() -> None:
 
     if not args.skip_containers:
         verify_positive_containers(
-            repo_dir, distros, args.version, keyring_asc, test_keyring, (here / "fedora-mirrors.sh").read_text()
+            repo_dir,
+            distros,
+            args.version,
+            keyring_asc,
+            args.expected_primary_fpr,
+            test_keyring,
+            (here / "fedora-mirrors.sh").read_text(),
         )
-        verify_negative_tamper_tests(repo_dir, distros, args.data_version, keyring_asc, test_keyring)
+        verify_negative_tamper_tests(
+            repo_dir,
+            distros,
+            args.data_version,
+            keyring_asc,
+            args.expected_primary_fpr,
+            test_keyring,
+        )
 
     print(f"REPO VERIFY PASSED (version={args.version}, test_keyring={test_keyring}, containers={not args.skip_containers})")
 
