@@ -981,6 +981,41 @@ pub unsafe extern "C" fn shanjie_engine_set_ctrl_punct(
     rc
 }
 
+/// docs/spec/keys-and-composition.md §4.1.2: enables or disables the two-level symbol menu (`chewing-symbols.dat`) across key schemes
+/// (0 or 1; 2 otherwise, state unchanged; default when never called is `key_scheme == 2`). Turning it off while a symbol menu window is open
+/// closes that window in the returned snapshot.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_symbol_menu(
+    engine: *mut ShanjieEngine,
+    enabled: u32,
+    out: *mut *mut ShanjieOutput,
+) -> i32 {
+    let rc = guard(|| {
+        // SAFETY: forwarded caller contract.
+        if !unsafe { clear_out(out) } || engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if enabled > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        match e.set_symbol_menu_enabled(enabled == 1) {
+            // SAFETY: `out` checked non-NULL above.
+            Ok(o) => unsafe { emit(o, out) },
+            Err(_) => SHANJIE_ERR_INTERNAL,
+        }
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
 /// docs/spec/keys-and-composition.md §4.1.4: what a plain Space does on a composition, in every key scheme (default 0): 0 the rules as they are, 1 at the end
 /// commit the composition and a space, 2 a space unit at the cursor. Nothing shown changes; the snapshot equals the output before the call. Any value
 /// above 2 changes nothing and returns 2.
@@ -3150,6 +3185,18 @@ mod tests {
         }
         for v in [1, 0] {
             assert!(unsafe { shanjie_engine_set_ctrl_punct(e, v, &mut o) } == 0 && !o.is_null(), "ctrl punct: set");
+            assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
+            unsafe { shanjie_output_free(o) };
+        }
+        // set_symbol_menu: 0 or 1, the same codes; its effect is core/tests/engine_symbol_menu.rs's. Back to 0 before the checks below.
+        assert!(unsafe { shanjie_engine_set_symbol_menu(e, 1, ptr::null_mut()) } == 1, "symbol menu: out NULL");
+        assert!(unsafe { shanjie_engine_set_symbol_menu(ptr::null_mut(), 1, &mut o) } == 1 && o.is_null(), "symbol menu: engine NULL");
+        for v in [2, u32::MAX] {
+            o = sentinel();
+            assert!(unsafe { shanjie_engine_set_symbol_menu(e, v, &mut o) } == 2 && o.is_null(), "symbol menu: out of range");
+        }
+        for v in [1, 0] {
+            assert!(unsafe { shanjie_engine_set_symbol_menu(e, v, &mut o) } == 0 && !o.is_null(), "symbol menu: set");
             assert!(unsafe { (*o).handled == 1 && CStr::from_ptr((*o).commit).to_bytes().is_empty() });
             unsafe { shanjie_output_free(o) };
         }

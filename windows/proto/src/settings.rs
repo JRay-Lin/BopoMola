@@ -16,6 +16,7 @@ pub const VAL_KEY_SCHEME: &str = "KeyScheme";
 pub const VAL_LAYOUT: &str = "Layout";
 pub const VAL_PUNCT_LAYOUT: &str = "PunctLayout";
 pub const VAL_CTRL_PUNCT: &str = "CtrlPunct";
+pub const VAL_SYMBOL_MENU: &str = "SymbolMenu";
 pub const VAL_SPACE_BEHAVIOR: &str = "SpaceBehavior";
 /// Highest valid `SpaceBehavior` (`0` open candidates / `1` commit at end + space / `2` insert space unit).
 pub const SPACE_BEHAVIOR_MAX: u8 = 2;
@@ -164,6 +165,8 @@ pub struct Settings {
     pub punct_layout: u8,
     /// Whether Mac `KeyScheme == 0` enables the 11 MS Zhuyin Ctrl full-width punctuation shortcuts (default false).
     pub ctrl_punct: bool,
+    /// Whether plain backtick (`` ` ``) on Zhuyin layouts opens the two-level symbol menu (default false on Windows; not in `ClientConfig`).
+    pub symbol_menu: bool,
     /// Zhuyin plain Space behavior (`0` open candidates / `1` commit at end + space / `2` insert space unit, default 0).
     pub space_behavior: u8,
     /// Whether `Shift+Enter` commits active composition without forwarding the key to the app (default false). Not in `ClientConfig`.
@@ -238,6 +241,7 @@ impl Default for Settings {
             layout: 0,
             punct_layout: 0,
             ctrl_punct: false,
+            symbol_menu: false,
             space_behavior: 0,
             shift_enter_commit_only: false,
             half_punct: false,
@@ -409,6 +413,7 @@ impl Settings {
             layout: clamp_enum(get(VAL_LAYOUT), 3, def.layout),
             punct_layout: clamp_win_punct_layout(get(VAL_PUNCT_LAYOUT), def.punct_layout),
             ctrl_punct: clamp_bool(get(VAL_CTRL_PUNCT), def.ctrl_punct),
+            symbol_menu: clamp_bool(get(VAL_SYMBOL_MENU), def.symbol_menu),
             space_behavior: clamp_enum(get(VAL_SPACE_BEHAVIOR), SPACE_BEHAVIOR_MAX, def.space_behavior),
             shift_enter_commit_only: clamp_bool(get(VAL_SHIFT_ENTER_COMMIT_ONLY), def.shift_enter_commit_only),
             half_punct: clamp_bool(get(VAL_HALF_PUNCT), def.half_punct),
@@ -562,6 +567,7 @@ mod tests {
         assert_eq!(s.layout, 0);
         assert_eq!(s.punct_layout, 0);
         assert!(!s.ctrl_punct);
+        assert!(!s.symbol_menu);
         assert_eq!(s.space_behavior, 0);
         assert!(!s.shift_enter_commit_only);
         assert!(!s.half_punct);
@@ -1038,6 +1044,14 @@ mod tests {
             assert_eq!(s.ctrl_punct, want, "ctrl_punct raw={raw}");
             assert_eq!(s.to_client_config(1, 0, 0).ctrl_punct, want);
             assert_eq!(s.affects_client_config(&def), want);
+        }
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SYMBOL_MENU, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.symbol_menu, want, "symbol_menu raw={raw}");
+            assert!(!s.affects_client_config(&def), "symbol_menu is not in ClientConfig (PROTO stays 18)");
         }
 
         for raw in 0u32..=u32::from(SPACE_BEHAVIOR_MAX) {

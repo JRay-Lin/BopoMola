@@ -132,7 +132,7 @@
 
 判斷順序（`dispatch_key`）：
 
-1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）；符號選單開著時（`key_scheme == 2`、`cands.sym != 0`）緊接在後處理，只收無修飾鍵視窗鍵（含 `CHAR` 與 `KEYPAD` `'1'`–`'9'`），其餘鍵（含數字鍵盤 `'0'`、運算子與修飾鍵）一律吃掉不動（§4.1.2、§4.1.3）。
+1. Page Up／Page Down：不是「直排候選窗開著、沒有修飾鍵」時，一律不處理、不改任何狀態（規則 5q）；符號選單開著時（`cands.sym != 0`）緊接在後處理，只收無修飾鍵視窗鍵（含 `CHAR` 與 `KEYPAD` `'1'`–`'9'`），規則 1 修飾鍵（`Option`、`Command`、非方案 1 注音 `CapsLock+Shift+字母` 之 `CapsLock`、`Ctrl+Keypad`）直通且不關窗，其餘鍵（含數字鍵盤 `'0'`、運算子與 `Ctrl+Char` 等）一律吃掉不動（§4.1.2、§4.1.3）。
 2. 預測列已進入時的 ⌘⌫（規則 0）；候選窗開著時的 ⌘⌫（遺忘選取的詞，見 `docs/spec/learning.md`；規則 0a）。這兩條在規則 1 之前，否則 ⌘ 會被直通。
 3. 規則 1o（Option 加主鍵區的鍵：全形字元）、規則 1w（Option+Backspace 刪詞），再規則 1（修飾鍵直通；習慣 2 的 `Ctrl+0`、`Ctrl+1` 是符號選單的鍵，不直通，§4.1.2）。
 4. 單按 Shift 切換的英數狀態（§9.3；`KEYPAD` 見 §4.1.3 第 3 步）。
@@ -248,15 +248,16 @@
 
 `shanjie_engine_set_key_scheme(engine, 2, out)`：以按鍵習慣 0（Mac 規則，上面的表）為底，只換下面各項；沒列到的鍵、規則與預設都照習慣 0。Linux 版的預設是習慣 2（`docs/spec/linux.md`）；macOS 殼與 Windows 的設定值範圍（0、1）不變，不會把引擎設成 2。設成 0 或 2 都會清掉習慣 1 的 `` ` `` 前導與聲調暫存（只在習慣 1 才有這兩個狀態；雙拼／漢語拼音切換習慣時亦清掉 `PunctPopup::Leader`，保留已鎖存 `ms` 之 `PunctPopup::Window`）。雙拼（`layout = 2`）與漢語拼音（`layout = 3`）下，習慣 2 依標點排列使用排列 0／1／2／3（`punct_layout = 3` 於此兩排列啟用拼音／雙拼標點；排列 2 且未設自訂表時於 `` ` `` 前導候選使用 `CHEWING_DOWN_ROWS`；`half_punct` 位元 `21` 關閉時單按 `` ` `` 開啟 `PunctPopup::Leader`），其餘照習慣 0：沒有符號選單，全形狀態僅在非 ASCII 狀態組字中以字面送出右方數字鍵盤鍵時生效（`0`、`.`、`+`、`-`、`*`、`/`、`=`，以及漢語拼音無候選時的 `1`–`9`，不含雙拼英文段內的數字與 `-`；見 §2.3、§2.4）。
 
-**判斷順序**：符號選單開著時的鍵檢查（下面第 1 點）在規則 1 之前；`Ctrl+0`、`Ctrl+1` 在規則 1 之前不直通（沒有英文段與數字串開著時）；`Shift+Space` 在英數狀態的規則（§9.3）之前；`` ` `` 的符號選單在規則 2 的位置（英文段、數字串之後）。
+**判斷順序**：符號選單開著時的鍵檢查（下面第 1 點）在規則 1 之前；`Ctrl+0`、`Ctrl+1` 在規則 1 之前不直通（僅習慣 2 且開啟符號選單、且沒有英文段與數字串開著時）；`Shift+Space` 在英數狀態的規則（§9.3）之前；`` ` `` 的符號選單在規則 2 的位置（英文段、數字串之後，先於習慣 1 的 `backtick_leader` 與習慣 0／2 的 `half_punct_of`/`PLAIN_PUNCT`）。
 
-1. **符號選單**（`` ` ``、`Ctrl+0`、`Ctrl+1`；中文模式，不在 ASCII 狀態）：
-   - 沒有未完成音節、沒有開著的候選窗時，三個鍵開兩層選單。選單就是一個候選窗：第一層的候選是檔案 `chewing-symbols.dat` 的條目（沒有 `=` 的行是一個符號，`名稱=符號…` 的行是分類，名稱當候選字串）；選分類（數字鍵、Enter、滑鼠）進第二層，候選是這個分類的每個符號；選到符號就插在游標處，選單關閉，**不送出**（要 Enter 才送出）。第二層的 Esc 或 Backspace 關掉整個選單（不回第一層）；下次開又從第一層開始。
-   - 選單開著時只吃窗的鍵（數字 1–9、空白、Enter、Esc、Backspace、方向鍵、Page Up／Page Down，都不帶修飾鍵），其他鍵（含任何帶修飾鍵的鍵）一律吃掉、不改變任何東西，不會關窗後再往下走。
-   - 有未完成音節、候選窗已開（一般的詞窗）或選單是空的時，這三個鍵被吃掉、不改變任何東西。
+1. **兩層分類特殊符號選單**（`set_symbol_menu_enabled`，C ABI `shanjie_engine_set_symbol_menu`，未設定時預設等於 `key_scheme == 2`；中文模式、標準或倚天注音排列，不在 ASCII 狀態；雙拼與漢語拼音排列不啟用、維持既有 `` ` `` `PunctPopup::Leader`）：
+   - **觸發鍵與跨平台預設**：三平台（macOS／Windows／Linux）皆可於設定開關（macOS 與 Windows 預設關，Linux 預設依按鍵習慣 `key_scheme == 2` 開啟、方案 0／1 未明寫時關閉）。啟用時，按鍵習慣 0 與 1 **僅**無修飾鍵 `` ` `` 開啟（絕不攔截 `Ctrl+0`／`Ctrl+1`）；按鍵習慣 2 為 `` ` ``、`Ctrl+0`、`Ctrl+1` 三鍵（關閉時三鍵一併停用，`` ` `` 依原習慣回落為 `·` 或習慣 1 的 `` ` `` 全形符號前導鍵）。關閉設定、或未覆寫時切換 `key_scheme` 導致停用、或 `set_ascii(true)`（含 `!ascii_on()` 之倚天／可省略韻母）時若符號選單正開著（`c.sym != 0`），立即關閉選單。`Engine::reset` 保留開關覆寫值。
+   - 沒有未完成音節、沒有開著的候選窗時開啟兩層選單。選單就是一個候選窗：第一層的候選是檔案 `chewing-symbols.dat` 的條目（沒有 `=` 的行是一個符號，`名稱=符號…` 的行是分類，名稱當候選字串）；選分類（數字鍵、Enter、滑鼠）進第二層，候選是這個分類的每個符號；選到符號就插在游標處，選單關閉，**不送出**（要 Enter 才送出）。第二層的 Esc 或 Backspace 關掉整個選單（不回第一層）；下次開又從第一層開始。
+   - 選單開著時收窗的鍵（數字 1–9、空白、Enter、Esc、Backspace、方向鍵、Page Up／Page Down，都不帶修飾鍵）；規則 1 修飾鍵（`Option`、`Command`、除方案 1 注音 `CapsLock+Shift+字母` 以外之 `CapsLock`，以及 `Ctrl+Keypad`）回傳 `handled = false` 直通且**保留選單開啟、不觸發 `⌘⌫`／`Option`／規則 1m**（與 Windows `may_eat` 100% 一致）；其餘鍵（含方案 1 注音 `CapsLock+Shift+字母`、`Ctrl+Char`、`Ctrl+Shift+Char`、`Shift+Char`、一般字母鍵、`Tab`、`Home`、`` ` ``）一律吃掉不動。
+   - 有未完成音節、候選窗已開（一般的詞窗）或選單是空的時，觸發鍵被吃掉、不改變任何東西。
    - 插入的符號是標點單位：讀音是 `_punct_` 加符號，所以不會被學習、不會成為新詞的一部分，標點候選（§8.3）照一般標點查表。
    - 開窗的方向（橫排、直排）、翻頁與選取的鍵都和一般候選窗相同（§4.3）。
-   - **資料檔**：`chewing-symbols.dat` 放在核心的資料夾（`shanjie_engine_new*` 的詞庫資料夾，也就是 `data/lexicon/`）。內容取自 libchewing-data 的 `misc/symbols.dat`（CC BY 4.0，來源 commit 與檔案雜湊在 `LICENSES/data.md`），一字不改；第一層 22 項（`⋯`、`※` 兩個符號與 20 個分類），每個分類的符號是一個字一個候選。核心載入時的邊界：檔案超過 64 KiB 或不是 UTF-8 整份不收；最多 64 個條目，每個分類最多 512 個符號，分類名稱 1 到 16 個字元；不合格的行略過（符號行要剛好一個可印字元，空白、控制字元、零寬字元、變體選擇符都不算符號）；沒有任何可用的行，或檔案不存在、讀不到，選單是空的（沒有訊息）。macOS 的 App 把這個檔放進 `Resources/`（`scripts/build-app.sh`、`scripts/check-app.sh` 核對逐位元組相同），Linux 的路徑見 `docs/spec/linux.md` §2。
+   - **資料檔**：`chewing-symbols.dat` 放在核心的資料夾（`shanjie_engine_new*` 的詞庫資料夾，也就是 `data/lexicon/`）。內容取自 libchewing-data 的 `misc/symbols.dat`（CC BY 4.0，來源 commit 與檔案雜湊在 `LICENSES/data.md`），一字不改；第一層 22 項（`⋯`、`※` 兩個符號與 20 個分類），每個分類的符號是一個字一個候選。核心載入時的邊界：檔案超過 64 KiB 或不是 UTF-8 整份不收；最多 64 個條目，每個分類最多 512 個符號，分類名稱 1 到 16 個字元；不合格的行略過（符號與分類名皆過濾空白、控制字元、零寬字元、BiDi 控制字元、變體選擇符與 BOM）；沒有任何可用的行，或檔案不存在、讀不到，選單是空的（沒有訊息）。三平台皆隨安裝檔內附（macOS `Resources/`、Windows MSI `data\lexicon\chewing-symbols.dat`＋`LICENSES\libchewing-data-CC-BY-4.0.txt`、Linux 見 `docs/spec/linux.md` §2）。
 2. **`Shift+Space` 全形狀態**（核心的 `set_full_width`、`full_width`，C 介面見 `core/include/shanjie.h`）：
    - 沒有未完成音節、沒有英文段、數字串與已進入的預測列，且沒有候選窗時，`Shift+Space`（修飾鍵恰為 Shift）切換全形狀態，吃掉這個鍵，畫面不變；英數狀態下也一樣。有候選窗開著時吃掉、不切換；有未完成音節時它就是一般的空白鍵（結束音節，規則 10）；有英文段或數字串開著時照它們自己的規則。
    - 全形狀態在按鍵習慣 1 與 2（標準與倚天注音排列）下改變按鍵，預設關，不受重設與送出影響（同 `set_ascii`）。**狀態每個擁有者一份，存放在殼／常駐程序**：殼或常駐程序在每個鍵之前把這個擁有者的值用 `set_full_width` 交給核心，鍵之後用 `full_width` 讀回（`windows/host` 與 `linux/engine` 共用 `key_with_full_width` 與 `T_SET_FULL_WIDTH` 並透過 `Out.full_width` 回報權威狀態）。習慣 1 採用純全形表 `full_ascii_s1`（見 §4.1.1），習慣 2 保留下述新酷音全形表 `full_ascii`。
@@ -285,7 +286,7 @@
 
 右方數字鍵盤的 16 個字元鍵（`'0'`–`'9'`、`.`、`+`、`-`、`*`、`/`、`=`）由各平台殼以 `KeyKind::Keypad`（`kind = 16`）送入核心（數字鍵盤 Enter 仍對應 `KeyKind::Enter = 3`）；雙拼與漢語拼音排列見 §2.3 與 §2.4，標準與倚天排列在 `dispatch_key` 的精確執行順序如下：
 
-1. **符號選單（`key_scheme == 2`、`cands.sym != 0`）**：無修飾鍵的 `'1'`–`'9'` 選取選單第 1–9 項（與主鍵列 `1`–`9` 相同）；其餘 `KEYPAD` 鍵（`'0'`、`.`、`+`、`-`、`*`、`/`、`=`、`MOD_SHIFT`）被符號選單吃掉不動（`mark_noop`、`handled = 1`）。
+1. **符號選單（`cands.sym != 0`）**：無修飾鍵的 `'1'`–`'9'` 選取選單第 1–9 項（與主鍵列 `1`–`9` 相同）；帶 `MOD_OPTION`、`MOD_COMMAND`、`MOD_CAPSLOCK` 或 `MOD_CONTROL` 的 `KEYPAD` 鍵直通（`handled = 0`）且不關選單；其餘 `KEYPAD` 鍵（`'0'`、`.`、`+`、`-`、`*`、`/`、`=`、`MOD_SHIFT`）被符號選單吃掉不動（`mark_noop`、`handled = 1`）。
 2. **規則 1（修飾鍵直通）**：帶 `MOD_OPTION`、`MOD_COMMAND`、`MOD_CAPSLOCK` 或 `MOD_CONTROL` 的 `KEYPAD` 鍵一律直通（`handled = 0`、`commit` 空），不走規則 1o（Option 表只對應主鍵區 `KeyKind::Char`）。
 3. **ASCII 狀態（`self.ascii && self.ascii_on()`，標準排列且可省略韻母關）**：
    - **組字區非空且無修飾鍵（`m == 0`）**：關掉候選窗與預測列；若沒有開著的英文段則把 `typed` 移入 `run` 並清掉未完成音節；開著習慣 2 全形（`fw()`）或鍵為 `+`、`*`、`=` 時先以 `end_run()` 結算開著的英文段，再以 `p = full_ascii(ch)`（`fw()`）或半形 `ch` 插入 `_punct_<p>` 標點單位並把結算輸出接在 `commit` 前頭；否則（未開全形且為 `0`–`9`、`.`、`/`、`-`）推入英文段 `run_push`（達 32 字元上限先結算，且在段開頭或滿段時若游標在組字中間則重算）。

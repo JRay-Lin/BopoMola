@@ -134,6 +134,8 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::TextBlock punctSubtitle{nullptr};
         ToggleBinding ctrlPunctToggle{};
         winrt::Microsoft::UI::Xaml::Controls::TextBlock ctrlPunctSubtitle{nullptr};
+        ToggleBinding symbolMenuToggle{};
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock symbolMenuSubtitle{nullptr};
         winrt::Microsoft::UI::Xaml::Controls::ComboBox spaceBehaviorCombo{nullptr};
         winrt::Microsoft::UI::Xaml::Controls::TextBlock spaceBehaviorSubtitle{nullptr};
         ToggleBinding shiftEnterCommitOnlyToggle{};

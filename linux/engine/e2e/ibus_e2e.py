@@ -1229,6 +1229,103 @@ def shift_enter_commit_only_steps(c):
     c.commits.clear()
 
 
+def symbol_menu_steps(c):
+    """SYMBOL-MENU-1 §4(4): verify default KeyScheme=2 (` and Ctrl+0), SymbolMenu=0 regression (`, Ctrl+0, Ctrl+1),
+    KeyScheme=0 + SymbolMenu=1/0 hot-reload (` opens menu while Ctrl+0/Ctrl+1 pass through), and clean restore."""
+
+    def backtick_probe():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled = c.press("`")
+        table = list(c.table)
+        pre = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return handled, pre, table[:3]
+
+    # 1. Default KeyScheme=2 (SymbolMenu unset -> ON): ` and Ctrl+0 open S0 Level 1.
+    res_def = backtick_probe()
+    check("SymbolMenu default (KeyScheme=2): backtick opens S0 Level 1",
+          res_def == (True, "", ["⋯", "※", "常用符號"]), repr(res_def))
+    c.press("Escape")
+    c.commits.clear()
+    h_c0 = c.press("0", ctrl=True)
+    tbl_c0 = list(c.table)
+    c.press("Escape")
+    check("SymbolMenu default (KeyScheme=2): Ctrl+0 opens S0 Level 1",
+          h_c0 is True and tbl_c0[:3] == ["⋯", "※", "常用符號"], repr((h_c0, tbl_c0[:3])))
+
+    # 2. Hot-reload SymbolMenu=0 under KeyScheme=2: ` falls back to · (no menu); Ctrl+0 / Ctrl+1 pass through.
+    write_settings("KeyScheme=2\nSymbolMenu=0\n")
+    t0 = time.time()
+    res_off = backtick_probe()
+    while time.time() - t0 < 6 and res_off != (True, "·", []):
+        pump(0.25)
+        res_off = backtick_probe()
+    check("SymbolMenu=0 hot-reload (KeyScheme=2): backtick inserts · without opening menu",
+          res_off == (True, "·", []), repr(res_off))
+    c.press("Escape")
+    c.commits.clear()
+    h_off0 = c.press("0", ctrl=True)
+    h_off1 = c.press("1", ctrl=True)
+    check("SymbolMenu=0 (KeyScheme=2): Ctrl+0 and Ctrl+1 pass through",
+          h_off0 is False and h_off1 is False and c.table == [] and c.preedit == "",
+          repr((h_off0, h_off1, c.table, c.preedit)))
+
+    # 3. Hot-reload KeyScheme=0 + SymbolMenu=1: ` opens S0 Level 1 -> 3 -> 1 -> Return commits ，; Ctrl+0/Ctrl+1 pass through.
+    write_settings("KeyScheme=0\nSymbolMenu=1\n")
+    t0 = time.time()
+    res_s0_on = backtick_probe()
+    while time.time() - t0 < 15 and res_s0_on != (True, "", ["⋯", "※", "常用符號"]):
+        pump(0.35)
+        res_s0_on = backtick_probe()
+    check("KeyScheme=0 + SymbolMenu=1 hot-reload: backtick opens S0 Level 1",
+          res_s0_on == (True, "", ["⋯", "※", "常用符號"]), repr(res_s0_on))
+    c.press("Escape")
+    c.commits.clear()
+    c.press("`")
+    c.press("3")
+    lvl2 = list(c.table)
+    c.press("1")
+    pre_pick = c.preedit
+    c.press("Return")
+    got_pick = list(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("KeyScheme=0 + SymbolMenu=1: ` -> 3 -> 1 -> Return commits ，",
+          lvl2[:2] == ["，", "、"] and pre_pick == "，" and got_pick == ["，"],
+          repr((lvl2[:2], pre_pick, got_pick)))
+    h_s0_c0 = c.press("0", ctrl=True)
+    h_s0_c1 = c.press("1", ctrl=True)
+    check("KeyScheme=0 + SymbolMenu=1: Ctrl+0 and Ctrl+1 pass through",
+          h_s0_c0 is False and h_s0_c1 is False and c.table == [],
+          repr((h_s0_c0, h_s0_c1, c.table)))
+
+    # 4. In-place hot-reload KeyScheme=0 + SymbolMenu=0: backtick inserts · without opening menu.
+    write_settings("KeyScheme=0\nSymbolMenu=0\n")
+    t0 = time.time()
+    res_s0_off = backtick_probe()
+    while time.time() - t0 < 6 and res_s0_off != (True, "·", []):
+        pump(0.25)
+        res_s0_off = backtick_probe()
+    check("KeyScheme=0 + SymbolMenu=0 hot-reload: backtick inserts · without opening menu",
+          res_s0_off == (True, "·", []), repr(res_s0_off))
+
+    # 5. Restore default KeyScheme=2 (SymbolMenu unset -> ON).
+    write_settings("KeyScheme=2\n")
+    t0 = time.time()
+    res_rest = backtick_probe()
+    while time.time() - t0 < 15 and res_rest != (True, "", ["⋯", "※", "常用符號"]):
+        pump(0.35)
+        res_rest = backtick_probe()
+    check("SymbolMenu restored via hot-reload (KeyScheme=2 default ON)",
+          res_rest == (True, "", ["⋯", "※", "常用符號"]), repr(res_rest))
+    c.press("Escape")
+    c.commits.clear()
+
+
 def busy_check():
     """Subprocess check: a worker whose ibus.sock.lock is busy still serves IBus normally."""
     c = Client("bopomola-e2e-busy")
@@ -2399,6 +2496,7 @@ def main():
     space_and_ctrl_punct_steps(c)
     simplified_output_steps(c)
     shift_enter_commit_only_steps(c)
+    symbol_menu_steps(c)
     ibus_ctrl_socket_steps(c)
     notready_buf_steps()
 
