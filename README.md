@@ -11,7 +11,7 @@
 <h1 align="center">善解輸入法（BopoMola）</h1>
 
 <p align="center">
-  <strong>以「選字正確」為第一優先的開源繁體中文輸入法（注音、雙拼、漢語拼音）：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
+  <strong>以「選字正確」為第一優先的開源繁體中文輸入法（注音）：每按一鍵在本機整句解碼，停頓時以小模型重排前 8 名。</strong>
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
   <a href="#贊助">贊助</a>
 </p>
 
-**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）、Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式）與 Linux（Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45、Arch Linux，x86_64 與 ARM64，支援 IBus 與 fcitx5），內建標準注音、倚天鍵盤、雙拼與無聲調連續漢語拼音四種鍵盤排列，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。v1.3.1 在 macOS 打字中，輸入法程序的整個 RSS 尖峰約 `115 MiB`（活動監視器 `phys_footprint` 約 `58 MiB`），停手 100 秒後 RSS 約 `91 MiB`（`phys_footprint` 約 `44`–`46 MiB`；預設記憶體優先，在 Apple 晶片的 macOS 虛擬機量真 App）；其餘平台為 v1.3.0 實測：Windows 的背景程式打完字當下工作集約 `26 MiB`（私有提交約 `80 MiB`），停手後私有提交約 `29 MiB`，Linux 的引擎程序打字中 RSS 中位數約 `48 MiB`、停手後約 `36 MiB`（都在 x64 虛擬機量），只算引擎、不含介面的話，在 Apple M1 實機打字後 RSS 約 `61 MiB`（v1.2.2 約 `286 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；延遲改用更貼近實際打字的量法，各版本重新量測中；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
+**善解輸入法（BopoMola）**（原名 `shanjie`）支援 macOS 14（Sonoma）以上（Apple 晶片）、Windows 10 22H2／Windows 11（x64 與 ARM64，皆支援 32 位元程式）與 Linux（Ubuntu 22.04／24.04／26.04、Debian 12／13、Fedora 44／45、Arch Linux，x86_64 與 ARM64，支援 IBus 與 fcitx5），使用標準注音鍵盤，所有解碼、預測與選字記憶都在本機完成，除了檢查更新之外不連網。v1.3.1 在 macOS 打字中，輸入法程序的整個 RSS 尖峰約 `115 MiB`（活動監視器 `phys_footprint` 約 `58 MiB`），停手 100 秒後 RSS 約 `91 MiB`（`phys_footprint` 約 `44`–`46 MiB`；預設記憶體優先，在 Apple 晶片的 macOS 虛擬機量真 App）；其餘平台為 v1.3.0 實測：Windows 的背景程式打完字當下工作集約 `26 MiB`（私有提交約 `80 MiB`），停手後私有提交約 `29 MiB`，Linux 的引擎程序打字中 RSS 中位數約 `48 MiB`、停手後約 `36 MiB`（都在 x64 虛擬機量），只算引擎、不含介面的話，在 Apple M1 實機打字後 RSS 約 `61 MiB`（v1.2.2 約 `286 MiB`）；開發集 `dev302` 整句正確率為聊天 `95.7%`／書面 `96.4%`；延遲改用更貼近實際打字的量法，各版本重新量測中；詳細方法與完整數據見 https://bopomola.dev/how#memory 與 https://bopomola.dev/benchmark 。
 
 > **三平台皆具官方簽章與公證**：**macOS** 應用程式與安裝程式皆經 Apple Developer ID 數位簽章、通過 Apple 公證並附帶公證票據（Notarized & stapled），內建更新驗證 EdDSA 簽章；**Windows**（v1.3.0 起）所有安裝程式、MSI 與程式檔皆具 Authenticode 數位簽章（發行者 `Open Source Developer Tsung-Han Tsai`），更新檢查清單亦附 EdDSA 簽章；**Linux** 官方 APT／DNF／pacman 套件庫、AUR `bopomola-bin` 與手動下載校驗檔以離線 Ed25519 GPG 主金鑰認證的簽章子金鑰簽章。詳細驗證方式見下方[安裝](#安裝)。
 
@@ -106,10 +106,10 @@ v1.3.1 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體�
 | 台灣詞庫與主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規、命理與占星、動畫迷因台詞等主題詞包 |
 | 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換；Windows 與 Linux 按 `Ctrl+Alt+G` 或在設定切換（預設關，Windows 工作列圖示在簡體時顯示「簡」）。組字與候選仍顯示繁體，送出時才轉成簡體 |
-| 預測列 | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去（標準與倚天排列） |
+| 預測列 | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去 |
 | 送出與記憶體設定 | 三個平台都可設「Shift + Enter 只確認組字」（預設關，只送出不多一個換行）與「空白鍵」行為（選字／句尾送出並加空格／插入空格）；macOS 與 Windows 另有「速度優先」（預設關：詞庫和模型檔用到才讀取、平常佔的記憶體較少；開啟時常駐記憶體，兩種模式選字結果相同） |
-| 鍵盤排列與標點符號 | 支援標準注音、倚天鍵盤、雙拼（內建微軟雙拼、國標雙拼，可匯入自訂方案，例如 Rime 公開的[小鶴雙拼方案檔](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)）與無聲調連續漢語拼音（簡拼、容錯與撇號分隔）；提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；標準與倚天排列的「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
-| macOS 組字編輯 | 標準注音、倚天、雙拼與漢語拼音組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
+| 標點符號與空白鍵 | 提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
+| macOS 組字編輯 | 組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
 | 本機隱私、簽章與跨平台架構 | 解碼、預測與選字記憶皆在本機完成，密碼欄不學不讀；macOS 經 Apple Developer ID 簽章與公證，Windows 具 Authenticode 數位簽章，Linux 套件庫採離線 Ed25519 GPG 簽章；三平台共用同一核心引擎 |
 
 ---
@@ -286,7 +286,7 @@ sudo pacman -Syu bopomola-engine bopomola-settings
 | [輕羽注音](https://github.com/tavricccc/featherkey) | Windows 注音輸入法，輸入核心、詞庫與模型來自善解；使用上的問題請回報到該專案 |
 | [唯音輸入法（vChewing）](https://github.com/vChewing/vChewing-macOS) | 該輸入法並不同捆善解資料，但可載入以其原廠辭典建置格式專門建置的善解詞庫（詳見下一節）。 |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | 開源注音輸入法，模型、詞庫與程式獨立於善解訓練與實作；神經重排模型的架構與尺寸、二進位檔頭的命名方式、簡繁防護測試例句等設計參考善解公開的規格，技術對照見 [bopomola.dev/project-key](https://bopomola.dev/project-key) |
-| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；善解 v1.2.0 已內建繁體漢語拼音，原作者已封存並引導使用者改用官方版本 |
+| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | 社群參考分支（已封存）：基於善解加入繁體漢語拼音與簡體輸出模式原型；原作者已封存 |
 | [千秋輸入法（ChiaKey）](https://github.com/chiakich/ChiaKey) | 開源注音輸入法，核心、詞庫與統計模型皆獨立實作；2.0 版的語料治理與評測方法曾與善解交流技術 |
 
 ---

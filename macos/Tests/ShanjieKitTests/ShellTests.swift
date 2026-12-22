@@ -107,29 +107,6 @@ final class ShellTests: XCTestCase {
         XCTAssertFalse(c.press(Keys.enter, flags: .shift))
     }
 
-    func testShiftEnterCommitOnlyPreservesRawPinyinInput() {
-        for (layout, keys) in [("flypy", "nihk"), ("pinyin", "women")] {
-            let store = MemoryLayoutStore(layout)
-            store.shiftEnterCommitOnly = true
-            let c = Controller(makeShell(store: store, english: MemoryEnglishStore(false)))
-            c.session.activate()
-            c.type(keys)
-            XCTAssertTrue(c.press(Keys.enter, flags: .shift), layout)
-            XCTAssertEqual(c.client.text, keys, layout)
-            XCTAssertEqual(c.client.marked, "", layout)
-            XCTAssertFalse(c.press(Keys.enter, flags: .shift), layout)
-        }
-    }
-
-    func testPinyinShiftEnterLeavesCompositionIntactByDefault() {
-        let c = Controller(makeShell(store: MemoryLayoutStore("pinyin")))
-        c.session.activate()
-        c.type("women")
-        XCTAssertTrue(c.press(Keys.enter, flags: .shift))
-        XCTAssertEqual(c.client.marked, "women")
-        XCTAssertEqual(c.client.text, "")
-    }
-
     func testShiftEnterCommitOnlySelectsAnEnteredPredictionBeforeCommitting() throws {
         let store = MemoryLayoutStore()
         store.shiftEnterCommitOnly = true
@@ -180,23 +157,6 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(c.client.marked, "你2好")
         XCTAssertTrue(c.press(Keys.enter))
         XCTAssertEqual(c.client.text, "你2好")
-    }
-
-    func testOptionDeleteClearsMarkedTextInDoublePinyinAndHanyuPinyin() {
-        let delete = UInt16(kVK_Delete)
-        for (layout, word, marked, next) in [("flypy", "nihk", "你好", "h"), ("pinyin", "women", "women", "w")] {
-            let c = Controller(makeShell(store: MemoryLayoutStore(layout), english: MemoryEnglishStore(false)))
-            c.session.activate()
-            c.type(word)
-            XCTAssertEqual(c.client.marked, marked, layout)
-            XCTAssertTrue(c.press(delete, flags: .option), layout)
-            XCTAssertEqual(c.client.marked, "", layout)
-            XCTAssertEqual(c.client.text, "", layout)
-            XCTAssertFalse(c.panel.visible, layout)
-            XCTAssertFalse(c.press(delete, flags: .option), layout)
-            c.type(next)
-            XCTAssertEqual(c.client.marked, next, layout)
-        }
     }
 
     func testCandidatesShowThenNumberSelects() throws {
@@ -713,55 +673,11 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(a.client.text, "你" + Row131.chat)
     }
 
-    // MARK: keyboard layout (docs/spec/macos-shell.md §7)
-
-    /// `s` is ㄋ on the standard layout and ㄙ on ETen (docs/spec/keys-and-composition.md §2.1).
-    private static let probe = "s", standardProbe = "ㄋ", etenProbe = "ㄙ"
-
-    func testStoredEtenLayoutAppliesFromTheStart() {
-        let store = MemoryLayoutStore("eten")
-        let c = Controller(makeShell(store: store))
-        c.session.activate()
-        XCTAssertEqual(c.session.layout, .eten)
-        c.type(Self.probe)
-        XCTAssertEqual(c.client.marked, Self.etenProbe, "the stored layout was not used to build the engine")
-        XCTAssertEqual(store.layout, "eten")
-    }
-
-    func testMissingOrInvalidLayoutIsStandard() {
-        for value in [nil, "", "bogus", "zhuyin", "ETEN", "com.nyanako.inputmethod.shanjie.eten"] as [String?] {
-            let c = Controller(makeShell(store: MemoryLayoutStore(value)))
-            c.session.activate()
-            XCTAssertEqual(c.session.layout, .standard, "\(value ?? "nil")")
-            c.type(Self.probe)
-            XCTAssertEqual(c.client.marked, Self.standardProbe, "\(value ?? "nil")")
-        }
-    }
-
-    func testMenuSelectionCommitsSwitchesAndStores() {
-        let store = MemoryLayoutStore()
-        let c = Controller(makeShell(store: store))
-        c.session.activate()
-        c.type("su3")
-        c.session.selectLayout(.eten)
-        XCTAssertEqual(c.client.text, "你", "the composition is committed before the switch")
-        XCTAssertEqual(c.client.marked, "")
-        XCTAssertEqual(store.layout, "eten")
-        XCTAssertEqual(c.session.layout, .eten)
-        c.type(Self.probe)
-        XCTAssertEqual(c.client.marked, Self.etenProbe)
-        c.press(Keys.esc)
-        c.session.selectLayout(.standard)
-        XCTAssertEqual(store.layout, "standard")
-        c.type(Self.probe)
-        XCTAssertEqual(c.client.marked, Self.standardProbe)
-    }
-
     /// sw (docs/spec/decoder.md §2.4): the menu item is checked by default, flips the
     /// core's setting (the frozen probe's row ㄍㄠˇ ㄨㄢˊ ㄌㄜ˙; the user report ㄍㄠˇ ㄨㄢˊ ㄓㄜˋ ㄅㄛ is right on the 通語 SJ-LM-7-9.7M files with or without the table), is stored, and a new shell reads the stored
-    /// choice (a stored off survives a restart and a layout switch rebuild).
+    /// choice (a stored off survives a restart and a rebuild).
     func testDemoteMenuItemTogglesStoresAndSurvivesRestart() {
-        let report = Layouts.keys("ㄍㄠˇ ㄨㄢˊ ㄌㄜ˙", eten: false)
+        let report = Layouts.keys("ㄍㄠˇ ㄨㄢˊ ㄌㄜ˙")
         let store = MemoryDemoteStore()
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: store, predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
@@ -784,8 +700,7 @@ final class ShellTests: XCTestCase {
         c.type(report)
         XCTAssertEqual(c.client.marked, "睪丸了")
         c.press(Keys.esc)
-        c.session.selectLayout(.eten)      // the rebuilt engine gets the stored setting too
-        c.session.selectLayout(.standard)
+        c.session.shell.rebuildEngine()  // the rebuilt engine gets the stored setting too
         c.type(report)
         XCTAssertEqual(c.client.marked, "睪丸了")
         c.press(Keys.esc)
@@ -968,11 +883,6 @@ final class ShellTests: XCTestCase {
         c.type("st")
         XCTAssertEqual(c.client.marked, "ㄋㄔ", "the rebuilt engine got the setting")
         c.press(Keys.esc)
-        c.session.perform(.layout(.eten))  // a layout switch rebuilds it too; Eten: n = ㄋ, b = ㄅ
-        c.type("nb")
-        XCTAssertEqual(c.client.marked, "ㄋㄅ", "the engine rebuilt by a layout switch got the setting")
-        c.press(Keys.esc)
-        c.session.perform(.layout(.standard))
         c.session.perform(.togglePrediction)
         XCTAssertEqual(item()?.enabled, false, "greyed while the row is off")
         XCTAssertEqual(item()?.checked, true)
@@ -1003,11 +913,7 @@ final class ShellTests: XCTestCase {
         let c = Controller(shell)
         c.session.activate()
         XCTAssertEqual(sent(c, "'"), "、", "a new shell reads the stored choice")
-        c.session.perform(.layout(.eten))  // a layout switch rebuilds the engine; in Eten ' is a Zhuyin key, \ is not
-        XCTAssertEqual(sent(c, "\\"), "＼", "the engine rebuilt by a layout switch got the setting")
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(sent(c, "'"), "、", "and the one rebuilt by the switch back")
-        c.session.perform(.toggleAcgPack)  // a word pack switch rebuilds it too
+        c.session.perform(.toggleAcgPack)  // a word pack switch rebuilds the engine
         XCTAssertEqual(sent(c, "'"), "、", "the engine rebuilt by a word pack switch got the setting")
         // With an owner session and a composition open, from the settings window.
         let model = SettingsModel(shell: shell)
@@ -1023,48 +929,6 @@ final class ShellTests: XCTestCase {
         let again = Controller(make())
         again.session.activate()
         XCTAssertEqual(sent(again, "'"), "‘", "a new shell reads the stored macOS 注音")
-    }
-
-    func testPunctLayoutPinyinWorksInFlypyPinyinAndPreservesAcrossZhuyinSwitch() {
-        let store = MemoryLayoutStore("flypy", punctLayout: "pinyin")
-        let shell = makeShell(store: store)
-        let c = Controller(shell)
-        c.session.activate()
-
-        func typed(_ key: Character, flags: NSEvent.ModifierFlags = []) -> String {
-            let before = c.client.text
-            c.type(String(key), flags: flags)
-            if !c.client.marked.isEmpty {
-                c.press(Keys.enter)
-            }
-            return String(c.client.text.dropFirst(before.count))
-        }
-
-        // Flypy with PunctLayout.pinyin
-        XCTAssertEqual(typed(",", flags: .shift), "《")
-        XCTAssertEqual(typed(".", flags: .shift), "》")
-        XCTAssertEqual(typed("6", flags: .shift), "……")
-        XCTAssertEqual(typed("-", flags: .shift), "——")
-        XCTAssertEqual(typed("'", flags: .shift), "\u{FF02}")
-        XCTAssertEqual(typed("'"), "、")
-
-        // Switch to Standard: stored preference stays "pinyin", engine falls back to macOS Zhuyin (layout 0)
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(store.punctLayout, "pinyin")
-        XCTAssertEqual(typed(",", flags: .shift), "，")
-        XCTAssertEqual(typed("'"), "‘")
-
-        // Switch to Pinyin: automatically restores PunctLayout.pinyin
-        c.session.perform(.layout(.pinyin))
-        XCTAssertEqual(store.punctLayout, "pinyin")
-        XCTAssertEqual(typed(",", flags: .shift), "《")
-        XCTAssertEqual(typed("6", flags: .shift), "……")
-        XCTAssertEqual(typed("-", flags: .shift), "——")
-        XCTAssertEqual(typed("'"), "、")
-
-        // Switch back to Flypy: still active
-        c.session.perform(.layout(.flypy))
-        XCTAssertEqual(typed(".", flags: .shift), "》")
     }
 
     private func englishController(vertical: Bool = false) -> Controller {
@@ -1235,10 +1099,6 @@ final class ShellTests: XCTestCase {
         c.session.perform(.toggleAcgPack)
         XCTAssertEqual(token(c), "rust", "the rebuilt engine got the setting")
         c.press(Keys.esc)
-        c.session.perform(.layout(.eten))  // a layout switch rebuilds it too
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(token(c), "rust", "the engine rebuilt by a layout switch got the setting")
-        c.press(Keys.esc)
         c.session.perform(.toggleEnglish)  // off: nothing reverts
         XCTAssertEqual(token(c), "ㄔㄧ")
         c.press(Keys.esc)
@@ -1274,9 +1134,6 @@ final class ShellTests: XCTestCase {
         c.session.perform(.toggleAcgPack)  // rebuilds the engine
         c.session.perform(.toggleAcgPack)
         XCTAssertEqual(ok(c), "ok", "the rebuilt engine got the choice")
-        c.session.perform(.layout(.eten))
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(ok(c), "ok", "and the one rebuilt by a layout switch")
         // A new shell reads the stored choice.
         let again = Controller(make())
         again.session.activate()
@@ -1309,9 +1166,6 @@ final class ShellTests: XCTestCase {
         c.session.perform(.toggleAcgPack)  // rebuilds the engine
         c.session.perform(.toggleAcgPack)
         XCTAssertEqual(ls(c), "ㄋㄠ", "the rebuilt engine got the choice")
-        c.session.perform(.layout(.eten))
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(ls(c), "ㄋㄠ", "and the one rebuilt by a layout switch")
         // A new shell reads the stored choice: the stored false stays false, the stored true is true.
         let again = Controller(make())
         again.session.activate()
@@ -1345,9 +1199,6 @@ final class ShellTests: XCTestCase {
         c.session.perform(.toggleAcgPack)  // rebuilds the engine
         c.session.perform(.toggleAcgPack)
         XCTAssertEqual(ls(c), "ls", "the rebuilt engine got the choice")
-        c.session.perform(.layout(.eten))
-        c.session.perform(.layout(.standard))
-        XCTAssertEqual(ls(c), "ls", "and the one rebuilt by a layout switch")
         let again = Controller(make())
         again.session.activate()
         XCTAssertEqual(ls(again), "ls", "a new shell reads the stored false")
@@ -1467,7 +1318,7 @@ final class ShellTests: XCTestCase {
         let line = "資料更新至 2026-10-06（維基百科）"
         // docs/spec/lexicon-and-packs.md §4.2: the date line moved to Settings (SettingsTests); the menu has one non-clickable pack line instead.
         // No pack file in this fixture, so no 已開啟的詞包 section either (testPackLineNamesTheLoadedPacks covers it).
-        XCTAssertEqual(titles(on), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(titles(on), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         XCTAssertFalse(titles(on).contains(line), "the date is not in the menu")
         XCTAssertEqual(on.session.shell.acgDataDate.map(MenuEntry.Text.acgDataDate), line, "the date Settings shows")
         try #"{"version": "x"}"#.write(to: manifest, atomically: true, encoding: .utf8)
@@ -1906,20 +1757,16 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(shell.engineBuilds, 2)
     }
 
-    func testSwitchingLayoutCommitsThenUsesTheNewLayout() {
+    func testARebuiltEngineKeepsTheProfile() {
         let c = Controller(makeShell())
         c.session.activate()
         c.type("su3")
-        c.session.selectLayout(.eten)
+        c.commitAndRebuild()
         XCTAssertEqual(c.client.text, "你")
         XCTAssertEqual(c.client.marked, "")
-        c.type("ne3hz3")
-        c.press(Keys.enter)
-        XCTAssertEqual(c.client.text, "你你好")
-        c.session.selectLayout(.standard)
         c.type("su3cl3")
         c.press(Keys.enter)
-        XCTAssertEqual(c.client.text, "你你好你好")
+        XCTAssertEqual(c.client.text, "你你好")
         // The rebuilt engine keeps the profile (TextEdit: formal).
         c.type(Row131.standardKeys)
         c.press(Keys.enter)

@@ -11,7 +11,7 @@
 <h1 align="center">BopoMola (善解輸入法)</h1>
 
 <p align="center">
-  <strong>An open-source Traditional Chinese IME (Bopomofo, Double Pinyin, and Hanyu Pinyin) built for first-pass accuracy: whole-sentence decoding on every keystroke, local neural reranking on pause.</strong>
+  <strong>An open-source Traditional Chinese IME (Bopomofo) built for first-pass accuracy: whole-sentence decoding on every keystroke, local neural reranking on pause.</strong>
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
   <a href="#sponsor">Sponsor</a>
 </p>
 
-**BopoMola (善解輸入法)** (formerly `shanjie`) is an open-source Traditional Chinese input method (Standard/Eten Bopomofo, Double Pinyin, and toneless continuous Hanyu Pinyin) for macOS, Windows, and Linux focused on picking the right homophone on the first pass.
+**BopoMola (善解輸入法)** (formerly `shanjie`) is an open-source Traditional Chinese input method (standard Bopomofo layout) for macOS, Windows, and Linux focused on picking the right homophone on the first pass.
 
 On every keystroke, BopoMola decodes the entire sentence locally using text already committed before the cursor. When you pause or commit, a compact on-device language model reranks the top candidates in the background. Other than checking for updates, BopoMola does not connect to the internet.
 
@@ -124,8 +124,8 @@ v1.3.1 defaults to memory-first mode: the model and lexicon files are no longer 
 
 | Area | What BopoMola provides |
 |---|---|
-| **Keyboard & Punctuation** | Standard and Eten Bopomofo layouts, Double Pinyin (built-in Microsoft and GB/T schemes; custom schemes can be imported, such as Rime's public [Xiaohe scheme file](https://raw.githubusercontent.com/rime/rime-double-pinyin/master/double_pinyin_flypy.schema.yaml)), and toneless continuous Hanyu Pinyin (abbreviations, typo tolerance, apostrophe separator); Microsoft Bopomofo key habits option on Windows; optional Wheat Bopomofo (`小麥注音`) punctuation layout; customizable half-width symbol keys; `Option` + symbol full-width characters and Chinese punctuation on macOS; and an optional macOS "full-width punctuation with Ctrl" (`用 Ctrl 打全形標點`, off by default: `Ctrl` + `,` `.` `;` `'` `[` `]` and `Ctrl+Shift` + `1` `/` `;` `[` `]` type full-width marks, as in the Windows Microsoft Bopomofo key scheme; see the [key spec](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)); the macOS Space key (`空白鍵`) can commit with a trailing space at the end of the text or insert a space in the composition, with ↓ choosing words (default: Space chooses words as before; [key spec](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)) |
-| **macOS Composition Editing** | In Standard and Eten Bopomofo, Double Pinyin, and Hanyu Pinyin, `Option+Delete` removes the unfinished input or previous word from the composition. When the composition is empty, the app handles the key. |
+| **Keyboard & Punctuation** | Standard Bopomofo layout; Microsoft Bopomofo key habits option on Windows; optional Wheat Bopomofo (`小麥注音`) punctuation layout; customizable half-width symbol keys; `Option` + symbol full-width characters and Chinese punctuation on macOS; and an optional macOS "full-width punctuation with Ctrl" (`用 Ctrl 打全形標點`, off by default: `Ctrl` + `,` `.` `;` `'` `[` `]` and `Ctrl+Shift` + `1` `/` `;` `[` `]` type full-width marks, as in the Windows Microsoft Bopomofo key scheme; see the [key spec](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)); the macOS Space key (`空白鍵`) can commit with a trailing space at the end of the text or insert a space in the composition, with ↓ choosing words (default: Space chooses words as before; [key spec](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)) |
+| **macOS Composition Editing** | `Option+Delete` removes the unfinished input or previous word from the composition. When the composition is empty, the app handles the key. |
 | **Decoding & Profiles** | Per-keystroke whole-sentence decoding with pronunciation priors, tone-sandhi and colloquial reading support, and Chat / Formal profiles (automatic per-app switching or manual override) |
 | **Semantic Reranking** | Background ~30.57M-parameter character LM (`SJ-SR-10-31M`) reranking the top 8 candidates with selectable strength: Conservative, Standard, Aggressive, or Off |
 | **Prediction & Fuzzy Input** | Live next-word and multi-syllable prediction (`Tab` to enter, `↓` to expand); optional omit-finals prediction (initials-only or toneless); optional fuzzy pairs (`ㄣ`/`ㄥ`, `ㄓ`/`ㄗ`, `ㄔ`/`ㄘ`, `ㄕ`/`ㄙ`), adjacent-key tolerance on Standard layout, and single-symbol typo recovery |
@@ -133,7 +133,7 @@ v1.3.1 defaults to memory-first mode: the model and lexicon files are no longer 
 | **Lexicon & Domain Packs** | Built-in domain packs (Anime & Games, Tech & AI, Beauty & Skincare, Memes & Streaming, Classic Quotes, Medical & Drug Names, Legal & Regulations, Astrology & Divination, Anime Meme Quotes—the last five off by default) and an 8,516-entry proper-noun layer |
 | **Candidate Window & Memory** | Horizontal or vertical candidate window, light/dark appearance (plus Liquid Glass depth on macOS), per-context correction memory, 2–4 character word learning, `⌘⌫` (macOS) to forget an entry, and an optional "pick from the right of the cursor" on macOS and Windows under the Mac key scheme (`從游標右側選字`, off by default: Space and `↓` list candidates starting at the character after the cursor, as `↓` does in the Windows Microsoft Bopomofo key scheme; see the [key spec](docs/spec/keys-and-composition.md#61-候選範圍與排序)) |
 | **Simplified Chinese Output** | Optional toggle (`簡體中文輸出`, off by default): macOS via the input menu, Settings, or `⌃⌘G`; Windows and Linux via `Ctrl+Alt+G` or Settings (the Windows taskbar icon shows `簡` while it is on). Composition and candidates remain Traditional; committed text is converted to Simplified using OpenCC `t2s` phrase and character tables |
-| **Prediction Row** | Live suggestions for what you are likely to type next; after picking a word from the row it predicts the next one, so `Tab` can keep picking (Standard and ETen layouts) |
+| **Prediction Row** | Live suggestions for what you are likely to type next; after picking a word from the row it predicts the next one, so `Tab` can keep picking |
 | **Commit & Memory Settings** | On all three platforms: "Shift + Enter only confirms composition" (off by default: commit without an extra newline) and the Space key behaviour (pick candidates / commit with a trailing space at the end of a sentence / insert a space). macOS and Windows also have "Speed first" (off by default: lexicon and model files are read only when used, so less memory stays resident; when on they stay in memory; both modes pick the same candidates) |
 | **Signing, Notarization & Privacy** | Decoding, prediction, and selection memory stay on-device (disabled in password fields); macOS app and installer are Developer ID-signed and Apple-notarized, Windows installers and binaries carry Authenticode signatures, and Linux repositories and release checksums are signed with an Ed25519 GPG signing subkey (certified by an offline primary key); all three platforms share one core engine |
 
@@ -322,7 +322,7 @@ BopoMola's lexicon, models, and published specifications are open for other Bopo
 | [FeatherKey (輕羽注音)](https://github.com/tavricccc/featherkey) | Windows Bopomofo IME built on BopoMola's input core, lexicon, and models; please report issues in that repository |
 | [vChewing (唯音輸入法)](https://github.com/vChewing/vChewing-macOS) | Does not bundle BopoMola data, but can load a BopoMola dictionary built specifically in vChewing's own dictionary build format (see the next section). |
 | [Project Key](https://github.com/KoukeNeko/Project-Key) | Open-source Bopomofo IME whose models, lexicon, and code are trained and written independently of BopoMola; its neural reranker architecture and sizes, binary header naming, Traditional/Simplified guard test sentences, and other designs draw on BopoMola's published specifications. Technical comparison (Chinese): [bopomola.dev/project-key](https://bopomola.dev/project-key) |
-| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | Community reference fork (archived): prototype adding Traditional Hanyu Pinyin and Simplified output mode on top of BopoMola; since v1.2.0 ships built-in Traditional Hanyu Pinyin, the author has archived the fork and directs users to official BopoMola releases |
+| [pinyin-ime-tw](https://github.com/alstonhsiao/pinyin-ime-tw) | Community reference fork (archived): prototype adding Traditional Hanyu Pinyin and Simplified output mode on top of BopoMola |
 | [ChiaKey](https://github.com/chiakich/ChiaKey) | Open-source Bopomofo IME with an independently built engine, lexicon, and statistical model; collaborated with BopoMola on corpus methodology and evaluation practices for v2.0 |
 
 ## For vChewing Users

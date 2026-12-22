@@ -1,5 +1,5 @@
 //! Right-hand numeric keypad (`KeyKind::Keypad = 16`, `NUMPAD-1`) integration tests across
-//! Standard, ETen, Flypy, and Pinyin layouts, key schemes 0/1/2 (including `full_width`),
+//! key schemes 0/1/2 (including `full_width`),
 //! candidate/symbol/prediction windows, `drun`/`run`/`backtick_leader`, `MOD_SHIFT`, and `set_ascii`.
 use core::digits::DigitTable;
 use core::engine::*;
@@ -73,32 +73,26 @@ fn type_str(e: &mut Engine, s: &str) -> Output {
 }
 
 #[test]
-fn empty_and_rule1_modifiers_pass_through_all_layouts() {
+fn empty_and_rule1_modifiers_pass_through() {
     let all_kp = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '+', '-', '*', '/', '='];
-    for layout in [Layout::Standard, Layout::Eten, Layout::Flypy, Layout::Pinyin] {
-        let mut e = eng(layout);
-        for &c in &all_kp {
-            let o = e.key(Key::keypad(c, 0)).unwrap();
-            assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "empty passthrough {c}");
-            let o = e.key(Key::keypad(c, MOD_SHIFT)).unwrap();
-            assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "empty shift passthrough {c}");
-        }
-        // Compose something, then check Rule 1 modifiers pass through untouched.
-        match layout {
-            Layout::Standard => { type_str(&mut e, "hk4"); }
-            Layout::Eten => { type_str(&mut e, "h'4"); }
-            Layout::Flypy | Layout::Pinyin => { type_str(&mut e, "ce"); }
-        }
-        for mods in [MOD_CONTROL, MOD_OPTION, MOD_COMMAND, MOD_CAPSLOCK] {
-            let o = e.key(Key::keypad('1', mods)).unwrap();
-            assert!(!o.handled && o.commit.is_empty() && !o.preedit.is_empty(), "rule 1 mods={mods}");
-        }
+    let mut e = eng(Layout::Standard);
+    for &c in &all_kp {
+        let o = e.key(Key::keypad(c, 0)).unwrap();
+        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "empty passthrough {c}");
+        let o = e.key(Key::keypad(c, MOD_SHIFT)).unwrap();
+        assert!(!o.handled && o.commit.is_empty() && o.preedit.is_empty(), "empty shift passthrough {c}");
+    }
+    // Compose something, then check Rule 1 modifiers pass through untouched.
+    type_str(&mut e, "hk4");
+    for mods in [MOD_CONTROL, MOD_OPTION, MOD_COMMAND, MOD_CAPSLOCK] {
+        let o = e.key(Key::keypad('1', mods)).unwrap();
+        assert!(!o.handled && o.commit.is_empty() && !o.preedit.is_empty(), "rule 1 mods={mods}");
     }
 }
 
 #[test]
-fn standard_and_eten_composing_in_underline_middle_and_unfinished() {
-    // Standard: 測試 + keypad 1 2 3 . + - * / = stays inside underline and commits in order.
+fn composing_in_underline_middle_and_unfinished() {
+    // 測試 + keypad 1 2 3 . + - * / = stays inside underline and commits in order.
     let mut e = eng(Layout::Standard);
     let o = type_str(&mut e, "hk4g4");
     assert_eq!(o.preedit, "測試");
@@ -122,15 +116,6 @@ fn standard_and_eten_composing_in_underline_middle_and_unfinished() {
     assert_eq!(o.preedit, "ㄘㄜ");
     let o = e.key(Key::keypad('1', 0)).unwrap();
     assert!(o.handled && o.commit == "1" && o.preedit.is_empty());
-
-    // ETen layout: ㄋㄧˇ (ne3) + keypad 8 stays in underline.
-    let mut et = eng(Layout::Eten);
-    let o = type_str(&mut et, "ne3");
-    assert_eq!(o.preedit, "你");
-    let o = et.key(Key::keypad('8', 0)).unwrap();
-    assert!(o.handled && o.preedit == "你8" && o.commit.is_empty());
-    let o = et.key(Key::new(KeyKind::Enter)).unwrap();
-    assert_eq!(o.commit, "你8");
 }
 
 #[test]
@@ -302,8 +287,8 @@ fn backtick_leader_drun_and_english_run_interactions() {
 }
 
 #[test]
-fn ascii_mode_standard_and_flypy_and_pinyin_atomic_commit() {
-    // Standard ASCII mode: empty passes through; composing extends run on digit/'.' and inserts token on '+'.
+fn ascii_mode_extends_the_run_and_inserts_symbols() {
+    // ASCII mode: empty passes through; composing extends run on digit/'.' and inserts token on '+'.
     let mut std_ascii = eng(Layout::Standard);
     std_ascii.set_ascii(true).unwrap();
     let empty_kp = std_ascii.key(Key::keypad('1', 0)).unwrap();
@@ -319,66 +304,4 @@ fn ascii_mode_standard_and_flypy_and_pinyin_atomic_commit() {
     assert!(op.handled && op.preedit == "測1+");
     let fin = std_ascii.key(Key::new(KeyKind::Enter)).unwrap();
     assert_eq!(fin.commit, "測1+");
-
-    // Flypy: keypad 1-9 picks candidate; keypad 0/./+ commits best Chinese + literal char atomically; Shift+Keypad eaten.
-    let mut fl = eng(Layout::Flypy);
-    let open = type_str(&mut fl, "ceui"); // 測試
-    assert!(!open.candidates.is_empty());
-    let sk = fl.key(Key::keypad('1', MOD_SHIFT)).unwrap();
-    assert!(sk.handled && sk.commit.is_empty() && !sk.preedit.is_empty());
-    let dot = fl.key(Key::keypad('.', 0)).unwrap();
-    assert!(dot.handled && dot.preedit.is_empty() && dot.commit.ends_with('.') && !dot.commit.ends_with('。'), "Flypy keypad '.' must NOT map to Chinese full-width period: {:?}", dot.commit);
-    // Candidate pick with keypad '1'.
-    let open2 = type_str(&mut fl, "nihk");
-    assert!(!open2.candidates.is_empty());
-    let first = open2.candidates[0].clone();
-    let pick = fl.key(Key::keypad('1', 0)).unwrap();
-    assert!(pick.handled && pick.commit == first && pick.preedit.is_empty());
-
-    // Flypy English run (`Shift+V`) + keypad '2' extends run; keypad '+' commits atomically.
-    let fv = fl.key(Key::ch('v', MOD_SHIFT)).unwrap();
-    assert!(fv.handled && fv.preedit == "V");
-    let fv2 = fl.key(Key::keypad('2', 0)).unwrap();
-    assert!(fv2.handled && fv2.preedit == "V2" && fv2.commit.is_empty());
-    let fvp = fl.key(Key::keypad('+', 0)).unwrap();
-    assert!(fvp.handled && fvp.preedit.is_empty() && fvp.commit == "V2+", "got {:?}", fvp.commit);
-
-    // Flypy `set_ascii(true)` while composing: keypad '1' extends run, '+' appends symbol, Enter commits.
-    type_str(&mut fl, "nihk");
-    fl.set_ascii(true).unwrap();
-    let fa1 = fl.key(Key::keypad('1', 0)).unwrap();
-    assert!(fa1.handled && fa1.preedit.ends_with('1') && fa1.commit.is_empty());
-    let fap = fl.key(Key::keypad('+', 0)).unwrap();
-    assert!(fap.handled && fap.preedit.ends_with("1+") && fap.commit.is_empty());
-    let fa_done = fl.key(Key::new(KeyKind::Enter)).unwrap();
-    assert!(fa_done.handled && fa_done.commit.ends_with("1+") && fa_done.preedit.is_empty());
-    fl.set_ascii(false).unwrap();
-
-    // Pinyin: keypad 1-9 picks candidate; keypad 0/./+ commits best Chinese + literal atomically;
-    // empty-candidate-list + keypad '1' commits atomically; set_ascii(true) + keypad '1' commits raw + '1' with handled == true.
-    let mut py = eng(Layout::Pinyin);
-    let open = type_str(&mut py, "nihao");
-    assert!(!open.candidates.is_empty());
-    let first = open.candidates[0].clone();
-    let pick = py.key(Key::keypad('1', 0)).unwrap();
-    assert!(pick.handled && pick.commit == first && pick.preedit.is_empty());
-
-    type_str(&mut py, "ceshi");
-    let sk = py.key(Key::keypad('1', MOD_SHIFT)).unwrap();
-    assert!(sk.handled && sk.commit.is_empty() && !sk.preedit.is_empty());
-    let plus = py.key(Key::keypad('+', 0)).unwrap();
-    assert!(plus.handled && plus.preedit.is_empty() && plus.commit == "測試+", "got {:?}", plus.commit);
-
-    // Pinyin ASCII mode while composing: handled == true, commits raw + '1'.
-    type_str(&mut py, "nihao");
-    py.set_ascii(true).unwrap();
-    let asc = py.key(Key::keypad('1', 0)).unwrap();
-    assert!(asc.handled && asc.commit == "nihao1" && asc.preedit.is_empty(), "Pinyin ASCII keypad must commit atomically with handled=true: {:?}", asc.commit);
-    py.set_ascii(false).unwrap();
-
-    // Pinyin with empty candidate list (invalid syllable 'vvv') + keypad '1' commits raw + '1' with handled == true.
-    let bad = type_str(&mut py, "vvv");
-    assert!(bad.candidates.is_empty());
-    let bad_kp = py.key(Key::keypad('1', 0)).unwrap();
-    assert!(bad_kp.handled && bad_kp.commit == "vvv1" && bad_kp.preedit.is_empty());
 }

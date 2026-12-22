@@ -49,7 +49,6 @@ public final class SettingsModel: ObservableObject {
 
     // MARK: values (read from the snapshot)
 
-    public var layout: InputMode { snapshot.layout }
     public var prediction: Bool { snapshot.bool(.prediction) }
     public var simplifiedOutput: Bool { snapshot.bool(.simplifiedOutput) }
     /// 速度優先 (docs/spec/c-abi.md §5.6).
@@ -58,7 +57,6 @@ public final class SettingsModel: ObservableObject {
     public var browserFirstSyllableEnabled: Bool { snapshot.browserFirstSyllableEnabled }
     public var abbreviation: Bool { snapshot.bool(.abbreviation) }
     public var english: Bool { snapshot.bool(.english) }
-    public var englishEnabled: Bool { snapshot.englishEnabled }
     public var englishRawPreedit: Bool { snapshot.bool(.englishRawPreedit) }
     public var englishRawPreeditEnabled: Bool { snapshot.englishRawPreeditEnabled }
     public static let englishRawPreeditTitle = "未完成音節顯示原始按鍵"
@@ -66,17 +64,13 @@ public final class SettingsModel: ObservableObject {
     /// The 模糊輸入 flags (docs/spec/decoder.md §6.1): bits 0-3 the four sound pairs, bit 4 the adjacent-key slips, bit 5 the
     /// one-symbol typos, as `shanjie_engine_set_fuzzy`.
     public var fuzzyFlags: UInt32 { snapshot.fuzzyFlags }
-    public var fuzzySoundEnabled: Bool { snapshot.fuzzySoundEnabled }
-    public var candidateForwardEnabled: Bool { snapshot.candidateForwardEnabled }
-    public var fuzzyAdjacentEnabled: Bool { snapshot.fuzzyAdjacentEnabled }
-    public var fuzzyOneSymEnabled: Bool { snapshot.fuzzyOneSymEnabled }
     public var abbreviationEnabled: Bool { snapshot.abbreviationEnabled }
     /// The 變調與口語讀音 checkbox (docs/spec/decoder.md §6.6), default on.
     public var tone3: Bool { snapshot.bool(.tone3) }
     /// The checkbox's title and the sentence about it in the section's note (the settings window shows both; Tone3ShellTests pins them).
     public static let tone3Title = "變調與口語讀音"
     /// The sentence about the 單一注音打錯 checkbox in the same note (the window shows it; FuzzyShellTests pins it).
-    public static let oneSymNote = "單一注音打錯：打出詞庫沒有的讀音時，把聲母、介音或韻母換一個符號來猜（標準與倚天排列皆適用）。單獨開著時，多鍵小寫英文（如 line、steam）維持英文，部分簡短小寫英文（如 go、cp、cpu）會收成中文；同時開啟「鄰鍵打錯」時由鄰鍵規則優先；要英文可按住 Shift 打，或關閉此項。"
+    public static let oneSymNote = "單一注音打錯：打出詞庫沒有的讀音時，把聲母、介音或韻母換一個符號來猜。單獨開著時，多鍵小寫英文（如 line、steam）維持英文，部分簡短小寫英文（如 go、cp、cpu）會收成中文；同時開啟「鄰鍵打錯」時由鄰鍵規則優先；要英文可按住 Shift 打，或關閉此項。"
     public static let tone3Note = "變調與口語讀音：照實際讀音打的變調（眨眼打 ㄓㄚˊ ㄧㄢˇ、小姐打 ㄒㄧㄠˊ ˙ㄐㄧㄝ）與口語讀音（厲害打 ㄌㄧˋ ˙ㄏㄞ、熱騰騰打 ㄖㄜˋ ㄊㄥ ㄊㄥ）也解得出來。"
     public var englishOverwrite: Bool { snapshot.bool(.englishOverwrite) }
     public var englishOverwriteEnabled: Bool { snapshot.englishOverwriteEnabled }
@@ -110,21 +104,13 @@ public final class SettingsModel: ObservableObject {
     public var punctLayout: PunctLayout { snapshot.punctLayout }
     public var halfPunct: Bool { snapshot.bool(.halfPunct) }
     public var halfPunctMask: UInt32 { snapshot.halfPunctMask }
-    public var shuangpinScheme: ShuangpinScheme { snapshot.shuangpinScheme }
-    public var hasCustomShuangpin: Bool { snapshot.hasCustomShuangpin }
-    public var shuangpinCustomName: String? { snapshot.shuangpinCustomName }
-    /// An import is running (one at a time); its controls are locked meanwhile (SETTINGS-PROC-1 §1.3).
-    public var shuangpinImportBusy: Bool { snapshot.shuangpinImportBusy }
-    public var shuangpinError: String? { snapshot.shuangpinError.map(MenuText.shuangpinError) }
     public var ctrlPunct: Bool { snapshot.bool(.ctrlPunct) }
     public static let ctrlPunctTitle = "用 Ctrl 打全形標點"
     public static let ctrlPunctNote = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同 Windows 版微軟注音按鍵習慣）。開啟後，中文狀態下這些組合鍵不再交給 App，例如終端機的 Ctrl+[ 不再當 Esc。"
     public var symbolMenu: Bool { snapshot.bool(.symbolMenu) }
-    public var symbolMenuEnabled: Bool { layout == .standard || layout == .eten }
     public static let symbolMenuTitle = "按 ` 開啟特殊符號表"
-    public static let symbolMenuNote = "中文狀態下按 ` 開啟兩層分類特殊符號選單（方向鍵、數字鍵或滑鼠選取，Esc／Backspace 關閉）；關閉時維持按 ` 輸入間隔號「·」。僅適用於注音鍵盤排列（雙拼與漢語拼音維持原有 ` 標點前導鍵）。"
+    public static let symbolMenuNote = "中文狀態下按 ` 開啟兩層分類特殊符號選單（方向鍵、數字鍵或滑鼠選取，Esc／Backspace 關閉）；關閉時維持按 ` 輸入間隔號「·」。"
     public var spaceBehavior: SpaceBehavior { snapshot.spaceBehavior }
-    public var spaceBehaviorEnabled: Bool { snapshot.spaceBehaviorEnabled }
     public static let spaceBehaviorTitle = "空白鍵"
     public static func spaceBehaviorLabel(_ b: SpaceBehavior) -> String {
         switch b {
@@ -133,7 +119,7 @@ public final class SettingsModel: ObservableObject {
         case .compose: "插入空格"
         }
     }
-    public static let spaceBehaviorNote = "組字中按空白鍵時：「插入空格」在游標處打一個空格，留在組字區可再編輯；「句尾送出並加空格」在句尾把整句送出再加一個空格，在句中則插入空格。兩者都改用 ↓ 選字。注音打到一半時空白鍵仍是一聲，候選窗開著時照舊。雙拼與漢語拼音不適用。"
+    public static let spaceBehaviorNote = "組字中按空白鍵時：「插入空格」在游標處打一個空格，留在組字區可再編輯；「句尾送出並加空格」在句尾把整句送出再加一個空格，在句中則插入空格。兩者都改用 ↓ 選字。注音打到一半時空白鍵仍是一聲，候選窗開著時照舊。"
     /// The grey "資料更新至 …" line under the 動漫與遊戲詞 toggle (docs/spec/lexicon-and-packs.md §4.5); `nil` for no line.
     public var acgDataLine: String? { snapshot.acgDataDate.map(MenuText.acgDataDate) }
     public var glassTint: Double { snapshot.glassTint }
@@ -173,7 +159,6 @@ public final class SettingsModel: ObservableObject {
         diagPreviewID = nil
     }
 
-    public func selectLayout(_ m: InputMode) { set(.layout(m)) }
     public func setPrediction(_ on: Bool) { set(.bool(.prediction, on)) }
     public func setAbbreviation(_ on: Bool) { set(.bool(.abbreviation, on)) }
     public func setSpacing(_ on: Bool) { set(.bool(.spacing, on)) }
@@ -207,13 +192,6 @@ public final class SettingsModel: ObservableObject {
     public func setShiftToggle(_ on: Bool) { set(.bool(.shiftToggle, on)) }
     public func setShiftSide(_ side: ShiftSide) { set(.shiftSide(side)) }
     public func setPunctLayout(_ layout: PunctLayout) { set(.punctLayout(layout)) }
-    public var punctLayoutSupportsPinyin: Bool { layout == .flypy || layout == .pinyin }
-    public var displayedPunctLayout: PunctLayout {
-        (!punctLayoutSupportsPinyin && punctLayout == .pinyin) ? .apple : punctLayout
-    }
-    public var punctLayoutPreservedNote: String? {
-        (!punctLayoutSupportsPinyin && punctLayout == .pinyin) ? MenuText.punctLayoutPreservedNote : nil
-    }
     public func setHalfPunct(_ on: Bool) { set(.bool(.halfPunct, on)) }
     /// One checkbox of 自訂半形符號: `bit` is a bit of the 27-bit mask (`0..<27`).
     public func setHalfPunct(bit: Int, _ on: Bool) {
@@ -224,28 +202,6 @@ public final class SettingsModel: ObservableObject {
     public func setCtrlPunct(_ on: Bool) { set(.bool(.ctrlPunct, on)) }
     public func setSymbolMenu(_ on: Bool) { set(.bool(.symbolMenu, on)) }
     public func setSpaceBehavior(_ b: SpaceBehavior) { set(.spaceBehavior(b)) }
-    /// In Eten, `=` (bit 22, ㄦ) and `'` (bit 26, ㄘ) are Zhuyin keys; in Flypy and Pinyin, `=` (bit 22) pages candidates. Those
-    /// checkboxes stay greyed while keeping their bits.
-    public func isHalfPunctBitDisabled(_ bit: Int) -> Bool {
-        (layout == .eten && (bit == 22 || bit == 26)) || ((layout == .flypy || layout == .pinyin) && bit == 22)
-    }
-    public var showsHalfPunctEtenNote: Bool { layout == .eten }
-    public var halfPunctLayoutNote: String? {
-        switch layout {
-        case .standard: return nil
-        case .eten: return MenuText.halfPunctEtenNote
-        case .flypy: return MenuText.halfPunctFlypyNote
-        case .pinyin: return MenuText.halfPunctPinyinNote
-        }
-    }
-    /// Whether the 雙拼方案 controls are shown (they hide for the other layouts).
-    public var showsShuangpinScheme: Bool { layout == .flypy }
-    public func selectShuangpinScheme(_ s: ShuangpinScheme) { set(.shuangpinScheme(s)) }
-    /// 匯入自訂方案…: the input method opens the file panel (the user-selected-file permission is its own) and reads the file.
-    public func importShuangpin() { backend.send(.importShuangpin) }
-    public func cancelShuangpinImport() { backend.send(.cancelShuangpinImport) }
-    /// 恢復預設.
-    public func resetShuangpinScheme() { backend.send(.resetShuangpinScheme) }
     public func setBackupExcluded(_ on: Bool) { backend.send(.setBackupExcluded(on)) }
     public func setGlassTint(_ v: Double) { set(.glassTint(v.isFinite ? min(max(v, 0), 1) : 0)) }
     public func setCandidateVertical(_ on: Bool) { set(.bool(.candidateVertical, on)) }

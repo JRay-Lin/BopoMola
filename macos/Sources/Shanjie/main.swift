@@ -24,14 +24,14 @@ func install() -> Int32 {
         say("install: no bundle identifier")
         return 1
     }
-    let result = Registration.run(bundleURL: Bundle.main.bundleURL, bundleID: bundleID, defaults: .standard)
+    let result = Registration.run(bundleURL: Bundle.main.bundleURL, bundleID: bundleID)
     let accepted = Registration.waitUntilAccepted(result, isAccepted: { Registration.isAccepted(bundleID: bundleID) })
     let report = InstallCommand.report(result, acceptedAfterWait: accepted)
     for line in report.messages { say(line) }
     return report.exitCode
 }
 
-/// The chosen keyboard layout, in the app's own UserDefaults domain (its bundle ID), key `layout`
+/// The keyboard choices, in the app's own UserDefaults domain (its bundle ID)
 /// (docs/spec/macos-shell.md §7). Only the running input method creates this; tests use MemoryLayoutStore.
 @MainActor
 final class DefaultsLayoutStore: LayoutStore {
@@ -40,11 +40,7 @@ final class DefaultsLayoutStore: LayoutStore {
         set { UserDefaults.standard.set(newValue, forKey: "shiftEnterCommitOnly") }
     }
 
-    var layout: String? {
-        get { UserDefaults.standard.string(forKey: "layout") }
-        set { UserDefaults.standard.set(newValue, forKey: "layout") }
-    }
-    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1), key `punctLayout`: `apple`, `mcbopomofo`, or `pinyin`; absent means `apple`.
+    /// The 標點排列 choice (docs/spec/keys-and-composition.md §8.1), key `punctLayout`: `apple` or `mcbopomofo`; absent or unknown means `apple`.
     var punctLayout: String? {
         get { UserDefaults.standard.string(forKey: "punctLayout") }
         set { UserDefaults.standard.set(newValue, forKey: "punctLayout") }
@@ -417,24 +413,6 @@ final class DefaultsAppProfileStore: AppProfileStore {
     }
 }
 
-/// The 雙拼方案 choice and the imported file's sanitized basename (docs/spec/macos-shell.md §9.3), keys `shuangpinScheme` (`microsoft`, `gb` or
-/// `custom`; absent or anything else is `microsoft`) and `shuangpinCustomName` in the same domain. Read as `String` only (`object(forKey:) as? String`:
-/// a number planted there reads as absent); `nil` removes the key. No path is ever stored.
-@MainActor
-final class DefaultsShuangpinStore: ShuangpinStore {
-    var shuangpinScheme: String? {
-        get { UserDefaults.standard.object(forKey: "shuangpinScheme") as? String }
-        set { write(newValue, "shuangpinScheme") }
-    }
-    var shuangpinCustomName: String? {
-        get { UserDefaults.standard.object(forKey: "shuangpinCustomName") as? String }
-        set { write(newValue, "shuangpinCustomName") }
-    }
-    private func write(_ value: String?, _ key: String) {
-        if let value { UserDefaults.standard.set(value, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
-    }
-}
-
 /// The update settings and the last check (docs/spec/install-and-update.md §2.2, §3.3, §3.7, §3.8, §7.2–§7.4): keys `updateAutoCheck` (Bool, absent
 /// means on), `updateLastCheck` (Date), `updateStatus` (a dictionary of strings, see `UpdateStore`) and `updateNotify` (Bool, absent
 /// means on) in the same domain.
@@ -495,8 +473,6 @@ func runServer() -> Never {
         flagsCounter: { CGEventSource.counterForEventType(.combinedSessionState, eventType: .flagsChanged) },
         halfPunctStore: DefaultsHalfPunctStore(),
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
-        // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
-        shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
     App.shell?.onTrimMemory = {
         panel.trimIfHidden()

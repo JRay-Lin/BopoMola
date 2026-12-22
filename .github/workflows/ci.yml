@@ -1971,7 +1971,7 @@ jobs:
           cargo check --locked -p core --lib --tests --examples --target aarch64-apple-ios-sim
 
       # docs/spec/c-abi.md §9: compile the C header against the
-      # staticlib and drive both layouts, the LM and the profile switch.
+      # staticlib and drive the engine, the LM and the profile switch.
       # In this job since ci-speed-2 (off the slowest job, `core`), after the static library above.
       # macOS cc links without the native libs too, so an empty capture would
       # pass silently; it is captured and checked first.

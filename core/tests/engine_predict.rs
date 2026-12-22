@@ -3700,44 +3700,43 @@ fn layout_pend_keys(layout: Layout, chars: &str) -> Vec<Key> {
 }
 
 #[test]
-fn pred_chain_multistep_keyboard_and_mouse_standard_and_eten() {
-    for layout in [Layout::Standard, Layout::Eten] {
-        // Keyboard multi-step: Tab -> Enter, Tab -> Enter, Tab -> digit 2.
-        let mut ek = layout_engine(layout);
-        ek.set_left_context("我想");
-        let o0 = send(&mut ek, layout_pend_keys(layout, "ㄇㄧㄥ"));
-        assert_passive(&o0);
-        let idx_ming = row(&o0).iter().position(|w| w == "明天").expect("明天 in initial row");
-        ek.key(kind(KeyKind::Tab)).unwrap();
-        let o1 = ek.key(digit(idx_ming + 1)).unwrap();
-        assert_eq!(o1.preedit, "明天");
-        assert_passive(&o1);
-        let r1 = row(&o1);
-        assert!(r1.len() >= 2, "chain row after 明天: {r1:?}");
+fn pred_chain_multistep_keyboard_and_mouse() {
+    let layout = Layout::Standard;
+    // Keyboard multi-step: Tab -> Enter, Tab -> Enter, Tab -> digit 2.
+    let mut ek = layout_engine(layout);
+    ek.set_left_context("我想");
+    let o0 = send(&mut ek, layout_pend_keys(layout, "ㄇㄧㄥ"));
+    assert_passive(&o0);
+    let idx_ming = row(&o0).iter().position(|w| w == "明天").expect("明天 in initial row");
+    ek.key(kind(KeyKind::Tab)).unwrap();
+    let o1 = ek.key(digit(idx_ming + 1)).unwrap();
+    assert_eq!(o1.preedit, "明天");
+    assert_passive(&o1);
+    let r1 = row(&o1);
+    assert!(r1.len() >= 2, "chain row after 明天: {r1:?}");
 
-        ek.key(kind(KeyKind::Tab)).unwrap();
-        let o2 = ek.key(kind(KeyKind::Enter)).unwrap();
-        assert_eq!(o2.preedit, format!("明天{}", r1[0]));
-        assert_passive(&o2);
-        let r2 = row(&o2);
-        assert!(r2.len() >= 2, "2nd chain row: {r2:?}");
+    ek.key(kind(KeyKind::Tab)).unwrap();
+    let o2 = ek.key(kind(KeyKind::Enter)).unwrap();
+    assert_eq!(o2.preedit, format!("明天{}", r1[0]));
+    assert_passive(&o2);
+    let r2 = row(&o2);
+    assert!(r2.len() >= 2, "2nd chain row: {r2:?}");
 
-        ek.key(kind(KeyKind::Tab)).unwrap();
-        let o3 = ek.key(digit(2)).unwrap();
-        assert_eq!(o3.preedit, format!("明天{}{}", r1[0], r2[1]));
-        assert_passive(&o3);
+    ek.key(kind(KeyKind::Tab)).unwrap();
+    let o3 = ek.key(digit(2)).unwrap();
+    assert_eq!(o3.preedit, format!("明天{}{}", r1[0], r2[1]));
+    assert_passive(&o3);
 
-        // Mouse pick multi-step must be bit-for-bit equivalent to keyboard.
-        let mut em = layout_engine(layout);
-        em.set_left_context("我想");
-        send(&mut em, layout_pend_keys(layout, "ㄇㄧㄥ"));
-        let m1 = em.pick(idx_ming).unwrap().unwrap();
-        assert_eq!((m1.preedit.as_str(), row(&m1), m1.selected), (o1.preedit.as_str(), r1.clone(), None));
-        let m2 = em.pick(0).unwrap().unwrap();
-        assert_eq!((m2.preedit.as_str(), row(&m2), m2.selected), (o2.preedit.as_str(), r2.clone(), None));
-        let m3 = em.pick(1).unwrap().unwrap();
-        assert_eq!((m3.preedit.as_str(), row(&m3), m3.selected), (o3.preedit.as_str(), row(&o3), None));
-    }
+    // Mouse pick multi-step must be bit-for-bit equivalent to keyboard.
+    let mut em = layout_engine(layout);
+    em.set_left_context("我想");
+    send(&mut em, layout_pend_keys(layout, "ㄇㄧㄥ"));
+    let m1 = em.pick(idx_ming).unwrap().unwrap();
+    assert_eq!((m1.preedit.as_str(), row(&m1), m1.selected), (o1.preedit.as_str(), r1.clone(), None));
+    let m2 = em.pick(0).unwrap().unwrap();
+    assert_eq!((m2.preedit.as_str(), row(&m2), m2.selected), (o2.preedit.as_str(), r2.clone(), None));
+    let m3 = em.pick(1).unwrap().unwrap();
+    assert_eq!((m3.preedit.as_str(), row(&m3), m3.selected), (o3.preedit.as_str(), row(&o3), None));
 
     // Non-interference: Enter commits, Zhuyin key clears chain & starts syllable, Backspace clears chain & deletes syllable, Esc clears all.
     let start_chain = || {
@@ -4273,24 +4272,7 @@ fn pred_chain_limits_settings_and_non_goals() {
     let o_picked_mix = e_en.pick(cp_idx).unwrap().unwrap();
     assert_no_row(&o_picked_mix);
 
-    // 6. Layout::Flypy & Layout::Pinyin remain unaffected.
-    let mut e_fl = layout_engine(Layout::Flypy);
-    let ofl = send(&mut e_fl, "ming".chars().map(|c| Key::ch(c, 0)).collect());
-    assert!(!ofl.candidates.is_empty(), "premise: Flypy has candidates for ming");
-    let ofl_pick = e_fl.pick(0).unwrap().unwrap();
-    assert!(
-        ofl_pick.candidates.is_empty() || ofl_pick.selected.is_some(),
-        "Flypy pick does not trigger Zhuyin passive chain row: candidates={:?} selected={:?}",
-        ofl_pick.candidates,
-        ofl_pick.selected
-    );
-
-    let mut e_py = layout_engine(Layout::Pinyin);
-    e_py.key(Key::ch('n', 0)).unwrap();
-    let opy = e_py.key(Key::ch('i', 0)).unwrap();
-    assert_ne!(opy.selected, None, "Pinyin layout unaffected");
-
-    // 7. Picking a carried extended prediction item from INSIDE the candidate window (`choose`) closes the window with NO chain row.
+    // 6. Picking a carried extended prediction item from INSIDE the candidate window (`choose`) closes the window with NO chain row.
     let mut e_win = engine();
     typ(&mut e_win, &["ㄋㄧˇ"], "");
     let o_open = e_win.key(kind(KeyKind::Space)).unwrap();
@@ -4480,7 +4462,7 @@ fn refill_readings_stay_in_the_lexicon_and_out_of_the_prediction_list() {
         for line in text.lines().filter(|l| l.split('\t').nth(3) == Some("refill")) {
             let c: Vec<&str> = line.split('\t').collect();
             let syls: Vec<String> = c[0].split('-').map(String::from).collect();
-            assert!(s.lex.words_of(&syls).iter().any(|(w, _)| w.as_str() == c[1]), "{line}: the lexicon lost the reading");
+            assert!(s.lex.entries(&syls).iter().any(|(w, _)| w.as_str() == c[1]), "{line}: the lexicon lost the reading");
             let pending: String = syls.iter().map(|x| units_keys(x)).collect();
             for (mode, units) in [(Mode::P, units_of(&pending))] {
                 let got = predict(idx, &s.lm, Profile::Chat.lambda(), v, &units, mode, 200);

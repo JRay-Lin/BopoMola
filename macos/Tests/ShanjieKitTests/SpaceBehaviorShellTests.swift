@@ -62,27 +62,13 @@ final class SpaceBehaviorShellTests: XCTestCase {
         XCTAssertEqual(model.spaceBehavior, .commit, "a saved value is read")
         let c = Controller(shell)
         c.session.activate()
-        model.selectLayout(.eten)
-        model.selectLayout(.standard)
+        shell.rebuildEngine()
         c.type("su3 ")
         XCTAssertEqual(c.client.text, "你 ", "the rebuilt engine has the setting")
         let fresh = Controller(makeShell(store))
         fresh.session.activate()
         fresh.type("su3 ")
         XCTAssertEqual(fresh.client.text, "你 ", "and so has a new shell")
-    }
-
-    func testGreyedInDoublePinyinAndHanyuPinyinWithTheValueKept() {
-        let shell = makeShell(MemoryHalfPunctStore(spaceBehavior: "compose"))
-        let model = SettingsModel(shell: shell)
-        XCTAssertTrue(model.spaceBehaviorEnabled)
-        for layout in [InputMode.flypy, .pinyin] {
-            model.selectLayout(layout)
-            XCTAssertFalse(model.spaceBehaviorEnabled, "\(layout)")
-            XCTAssertEqual(model.spaceBehavior, .compose, "\(layout): the value is kept")
-        }
-        model.selectLayout(.eten)
-        XCTAssertTrue(model.spaceBehaviorEnabled)
     }
 
     /// Only the Space that commits waits for the rerank: not the first tone of an unfinished syllable, not one in the middle, not compose mode.
@@ -129,21 +115,12 @@ final class SpaceBehaviorShellTests: XCTestCase {
         XCTAssertEqual(LeftContext.han("你好 ", truncated: false), nil, "the default han reading: a trailing space ends the Han tail")
     }
 
-    /// Double Pinyin and Hanyu Pinyin do not use the preference: a stored commit mode there reads the text as it is.
-    func testAStoredCommitModeDoesNotTrimInDoublePinyinOrHanyuPinyin() {
-        for layout in [InputMode.flypy, .pinyin] {
-            let shell = makeShell(MemoryHalfPunctStore(spaceBehavior: "commit"))
-            SettingsModel(shell: shell).selectLayout(layout)
-            let c = Controller(shell)
-            c.session.activate()
-            c.client.before = "T "
-            XCTAssertEqual(c.readLeft().text, "T ", "\(layout): the space stays context")
-        }
+    func testAStoredCommitModeTrims() {
         let shell = makeShell(MemoryHalfPunctStore(spaceBehavior: "commit"))
         let c = Controller(shell)
         c.session.activate()
         c.client.before = "T "
-        XCTAssertEqual(c.readLeft().text, "T", "standard layout: commit mode trims")
+        XCTAssertEqual(c.readLeft().text, "T")
     }
 
     func testAfterACommitWithASpaceTheNextCompositionStillSeesTheText() {

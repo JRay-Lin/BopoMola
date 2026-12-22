@@ -191,7 +191,6 @@ struct SettingsPageForm: View {
     let page: SettingsPage
     @ObservedObject var model: SettingsModel
     let appLabels: AppLabels
-    /// Opens the 匯入自訂方案… sheet (`SettingsWindowController.importShuangpin`).
     /// The 可省略韻母 try field's text; not saved.
     @State private var tryText = ""
     /// Whether the 速度優先 row's ⓘ popover is open.
@@ -202,48 +201,10 @@ struct SettingsPageForm: View {
             switch page {
             case .general:
                 Section("鍵盤") {
-                    Picker("鍵盤排列", selection: Binding(get: { model.layout }, set: { model.selectLayout($0) })) {
-                        Text("標準").tag(InputMode.standard)
-                        Text("倚天").tag(InputMode.eten)
-                        Text(MenuText.layoutShuangpin).tag(InputMode.flypy)
-                        Text("漢語拼音").tag(InputMode.pinyin)
-                    }
-                    // docs/spec/macos-shell.md §9.3: only for 雙拼. 自訂 is listed while a loadable file is stored; its basename is shown under the picker.
-                    if model.showsShuangpinScheme {
-                        Picker(MenuText.shuangpinScheme, selection: Binding(get: { model.shuangpinScheme }, set: { model.selectShuangpinScheme($0) })) {
-                            Text(MenuText.shuangpinMicrosoft).tag(ShuangpinScheme.microsoft)
-                            Text(MenuText.shuangpinGB).tag(ShuangpinScheme.gb)
-                            if model.hasCustomShuangpin {
-                                Text(MenuText.shuangpinCustom).tag(ShuangpinScheme.custom)
-                            }
-                        }
-                        .disabled(model.shuangpinImportBusy)
-                        if let name = model.shuangpinCustomName {
-                            Text(verbatim: MenuText.shuangpinCustomFile(name))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button(MenuText.shuangpinImport) { model.importShuangpin() }
-                            Button(MenuText.shuangpinReset) { model.resetShuangpinScheme() }
-                        }
-                        .disabled(model.shuangpinImportBusy)
-                        Text(MenuText.shuangpinNote)
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let error = model.shuangpinError {
-                            Text(verbatim: error).font(.caption).foregroundStyle(.red)
-                        }
-                    }
                     // docs/spec/keys-and-composition.md §8.1: a native Picker; the next key follows it.
-                    Picker(MenuText.punctLayout, selection: Binding(get: { model.displayedPunctLayout }, set: { model.setPunctLayout($0) })) {
+                    Picker(MenuText.punctLayout, selection: Binding(get: { model.punctLayout }, set: { model.setPunctLayout($0) })) {
                         Text(MenuText.punctLayoutApple).tag(PunctLayout.apple)
                         Text(MenuText.punctLayoutMcbopomofo).tag(PunctLayout.mcbopomofo)
-                        if model.punctLayoutSupportsPinyin {
-                            Text(MenuText.punctLayoutPinyin).tag(PunctLayout.pinyin)
-                        }
-                    }
-                    if let note = model.punctLayoutPreservedNote {
-                        Text(note)
-                            .font(.caption).foregroundStyle(.secondary)
                     }
                     // docs/spec/keys-and-composition.md §8.1: native Toggle, caption note, and collapsed DisclosureGroup with 2-column checkboxes.
                     Toggle(MenuText.halfPunct, isOn: Binding(get: { model.halfPunct }, set: { model.setHalfPunct($0) }))
@@ -269,14 +230,9 @@ struct SettingsPageForm: View {
                                                 )
                                             )
                                             .toggleStyle(.checkbox)
-                                            .disabled(model.isHalfPunctBitDisabled(item.bit))
                                         }
                                     }
                                 }
-                            }
-                            if let note = model.halfPunctLayoutNote {
-                                Text(note)
-                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             Button(MenuText.halfPunctReset) {
                                 model.resetHalfPunctMask()
@@ -285,33 +241,25 @@ struct SettingsPageForm: View {
                         .padding(.top, Self.halfPunctTopPadding)
                     }
                     .disabled(!model.halfPunct)
-                    // docs/spec/keys-and-composition.md §4.1.1: rule 1m's Ctrl keys under key scheme 0; every layout.
+                    // docs/spec/keys-and-composition.md §4.1.1: rule 1m's Ctrl keys under key scheme 0.
                     Toggle(SettingsModel.ctrlPunctTitle, isOn: Binding(get: { model.ctrlPunct }, set: { model.setCtrlPunct($0) }))
                     Text(SettingsModel.ctrlPunctNote)
                         .font(.caption).foregroundStyle(.secondary)
-                    // docs/spec/keys-and-composition.md §4.1.2: two-level symbol menu on plain backtick; greyed in Double Pinyin and Hanyu Pinyin.
-                    Group {
-                        Toggle(SettingsModel.symbolMenuTitle, isOn: Binding(get: { model.symbolMenu }, set: { model.setSymbolMenu($0) }))
-                        Text(SettingsModel.symbolMenuNote)
-                            .font(.caption).foregroundStyle(.secondary)
+                    // docs/spec/keys-and-composition.md §4.1.2: two-level symbol menu on plain backtick.
+                    Toggle(SettingsModel.symbolMenuTitle, isOn: Binding(get: { model.symbolMenu }, set: { model.setSymbolMenu($0) }))
+                    Text(SettingsModel.symbolMenuNote)
+                        .font(.caption).foregroundStyle(.secondary)
+                    // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition.
+                    Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {
+                        ForEach(SpaceBehavior.allCases, id: \.self) { Text(SettingsModel.spaceBehaviorLabel($0)).tag($0) }
                     }
-                    .disabled(!model.symbolMenuEnabled)
-                    // docs/spec/keys-and-composition.md §4.1.4: what Space does on a composition; greyed in Double Pinyin and Hanyu Pinyin.
-                    Group {
-                        Picker(SettingsModel.spaceBehaviorTitle, selection: Binding(get: { model.spaceBehavior }, set: { model.setSpaceBehavior($0) })) {
-                            ForEach(SpaceBehavior.allCases, id: \.self) { Text(SettingsModel.spaceBehaviorLabel($0)).tag($0) }
-                        }
-                        Text(SettingsModel.spaceBehaviorNote)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .disabled(!model.spaceBehaviorEnabled)
+                    Text(SettingsModel.spaceBehaviorNote)
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("Shift + Enter 只確認組字", isOn: Binding(
                         get: { model.shiftEnterCommitOnly },
                         set: { model.setShiftEnterCommitOnly($0) }
                     ))
-                    Text(model.layout == .pinyin
-                        ? "關閉時，按下會保留組字。開啟後，會把已選字和還沒轉換的拼音字母輸入到 App。組字區空白時，按鍵照常交給 App。"
-                        : "關閉時，確認組字後，App 仍可能換行。開啟後，善解會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。")
+                    Text("關閉時，確認組字後，App 仍可能換行。開啟後，善解會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("聊天／書面") {
@@ -360,21 +308,18 @@ struct SettingsPageForm: View {
                 }
             case .candidates:
                 Section("選字") {
-                    // docs/spec/keys-and-composition.md §6.1: the range of Space and Down; an open window keeps its own. Greyed in pinyin mode.
-                    Group {
-                        Toggle(SettingsModel.candidateForwardTitle, isOn: Binding(get: { model.candidateForward }, set: { model.setCandidateForward($0) }))
-                        Text(SettingsModel.candidateForwardNote)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .disabled(!model.candidateForwardEnabled)
+                    // docs/spec/keys-and-composition.md §6.1: the range of Space and Down; an open window keeps its own.
+                    Toggle(SettingsModel.candidateForwardTitle, isOn: Binding(get: { model.candidateForward }, set: { model.setCandidateForward($0) }))
+                    Text(SettingsModel.candidateForwardNote)
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle(MenuText.prediction, isOn: Binding(get: { model.prediction }, set: { model.setPrediction($0) }))
-                    // docs/spec/prediction.md §9.4: right under 即時預測, greyed (setting kept) while it is off or in Flypy/Pinyin; not in the menu.
+                    // docs/spec/prediction.md §9.4: right under 即時預測, greyed (setting kept) while it is off; not in the menu.
                     Toggle(MenuText.browserFirstSyllable,
                            isOn: Binding(get: { model.browserFirstSyllable }, set: { model.setBrowserFirstSyllable($0) }))
                         .disabled(!model.browserFirstSyllableEnabled)
                     Text(MenuText.browserFirstSyllableNote)
                         .font(.caption).foregroundStyle(.secondary)
-                    // Greyed while the prediction row is off or in Flypy (docs/spec/prediction.md §6).
+                    // Greyed while the prediction row is off (docs/spec/prediction.md §6).
                     if model.showsAbbreviation {
                         Toggle(MenuText.abbreviation, isOn: Binding(get: { model.abbreviation }, set: { model.setAbbreviation($0) }))
                             .disabled(!model.abbreviationEnabled)
@@ -387,9 +332,8 @@ struct SettingsPageForm: View {
                         // A plain system text field the input method composes into: typing here is typing with 善解 itself.
                         TextField(MenuText.abbreviationTry, text: $tryText)
                     }
-                    // Same place as in the menu (after 即時預測 and 可省略韻母 when shown); greyed (setting kept) when the layout is Eten or Pinyin, like the menu item (docs/spec/english-mixed.md §1.1, §11).
+                    // Same place as in the menu (after 即時預測 and 可省略韻母 when shown) (docs/spec/english-mixed.md §1.1, §11).
                     Toggle(MenuText.english, isOn: Binding(get: { model.english }, set: { model.setEnglish($0) }))
-                        .disabled(!model.englishEnabled)
                     // docs/spec/english-mixed.md §1.1: one line under the toggle, as the 聊天／書面 note above is written.
                     Text(MenuText.englishDigitsNote)
                         .font(.caption).foregroundStyle(.secondary)
@@ -459,23 +403,18 @@ struct SettingsPageForm: View {
                     Toggle(MenuText.astroPack, isOn: Binding(get: { model.astroPack }, set: { model.setAstroPack($0) }))
                     Toggle(MenuText.acgmemePack, isOn: Binding(get: { model.acgmemePack }, set: { model.setAcgmemePack($0) }))
                 }
-                // docs/spec/decoder.md §6.1: all off by default. The adjacent-key checkbox is greyed (value kept) in the Eten layout, where
-                // the core does nothing with it.
+                // docs/spec/decoder.md §6.1: all off by default.
                 Section("模糊輸入") {
                     ForEach(0..<Self.fuzzyPairs.count, id: \.self) { bit in
                         Toggle(Self.fuzzyPairs[bit], isOn: fuzzyBinding(bit))
-                            .disabled(!model.fuzzySoundEnabled)
                     }
                     Toggle("鄰鍵打錯", isOn: fuzzyBinding(4))
-                        .disabled(!model.fuzzyAdjacentEnabled)
-                    // Bit 5: works in Zhuyin layouts (`standard` / `eten`), greyed in Flypy.
                     Toggle("單一注音打錯", isOn: fuzzyBinding(5))
-                        .disabled(!model.fuzzyOneSymEnabled)
                     // docs/spec/decoder.md §6.6: on by default; a native checkbox like the others in the section (third-tone and colloquial sandhi, one switch).
                     Toggle(SettingsModel.tone3Title, isOn: Binding(get: { model.tone3 }, set: { model.setTone3($0) }))
                     Text(SettingsModel.oneSymNote)
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("鄰鍵打錯：打出詞庫沒有的讀音時，改用鍵盤上左右相鄰的鍵來猜；只適用標準鍵盤排列。開著時 go、cp、cup 這類字會被收成中文，不會變英文；要英文就按住 Shift 打，或把這個關掉。" + SettingsModel.tone3Note)
+                    Text("鄰鍵打錯：打出詞庫沒有的讀音時，改用鍵盤上左右相鄰的鍵來猜。開著時 go、cp、cup 這類字會被收成中文，不會變英文；要英文就按住 Shift 打，或把這個關掉。" + SettingsModel.tone3Note)
                         .font(.caption).foregroundStyle(.secondary)
                 }
             case .appearance:

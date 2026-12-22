@@ -100,34 +100,30 @@ final class KeyMapTests: XCTestCase {
         XCTAssertEqual(KeyMap.translate(keyCode: UInt16(kVK_ANSI_KeypadEnter), flags: [])?.kind, KeyMap.enter)
     }
 
-    /// Both layouts: every one of the 37 symbol keys and 5 tone keys, typed through the shell into
+    /// Every one of the 37 symbol keys and 5 tone keys, typed through the shell into
     /// the real core, shows that symbol (or completes the syllable).
     @MainActor
-    func testBothLayoutsThroughTheCore() throws {
+    func testTheLayoutThroughTheCore() throws {
         // 中英混打 saved off: with it on (the default) a digit-row key may show as the digit (docs/spec/english-mixed.md §7), which is not what this checks.
         let res = try XCTUnwrap(TestData.resources())
         let shell = Shell(resources: res, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(false), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         let c = Controller(shell)
         c.session.activate()
-        for eten in [false, true] {
-            if eten { c.session.selectLayout(.eten) }
-            XCTAssertEqual(Layouts.symbols.count, 37)
-            for (symbol, std, et) in Layouts.symbols {
-                XCTAssertTrue(c.type(String(eten ? et : std)).allSatisfy { $0 })
-                XCTAssertEqual(c.client.marked, symbol, "layout \(eten ? "eten" : "standard")")
-                c.press(Keys.esc)  // rule 12: drop the pending syllable
-                XCTAssertEqual(c.client.marked, "")
-            }
-            // ㄇㄚ with each of the five tones completes a syllable: no Zhuyin left in the preedit.
-            let ma = eten ? "ma" : "a8"
-            for tone in [" "] + Layouts.tones.map({ String(eten ? $0.2 : $0.1) }) {
-                c.type(ma + tone)
-                XCTAssertFalse(c.client.marked.isEmpty)
-                XCTAssertFalse(c.client.marked.contains { ("ㄅ"..."ㄩ").contains(String($0)) }, "tone key")
-                c.press(Keys.esc)  // rule 20: clear the composition
-                XCTAssertEqual(c.client.marked, "")
-            }
-            XCTAssertEqual(c.client.text, "", "nothing is committed")
+        XCTAssertEqual(Layouts.symbols.count, 37)
+        for (symbol, key) in Layouts.symbols {
+            XCTAssertTrue(c.type(String(key)).allSatisfy { $0 })
+            XCTAssertEqual(c.client.marked, symbol)
+            c.press(Keys.esc)  // rule 12: drop the pending syllable
+            XCTAssertEqual(c.client.marked, "")
         }
+        // ㄇㄚ with each of the five tones completes a syllable: no Zhuyin left in the preedit.
+        for tone in [" "] + Layouts.tones.map({ String($0.1) }) {
+            c.type("a8" + tone)
+            XCTAssertFalse(c.client.marked.isEmpty)
+            XCTAssertFalse(c.client.marked.contains { ("ㄅ"..."ㄩ").contains(String($0)) }, "tone key")
+            c.press(Keys.esc)  // rule 20: clear the composition
+            XCTAssertEqual(c.client.marked, "")
+        }
+        XCTAssertEqual(c.client.text, "", "nothing is committed")
     }
 }

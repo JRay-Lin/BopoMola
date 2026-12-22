@@ -1,5 +1,5 @@
-//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition, in every key scheme, Zhuyin layouts
-//! only. 0 the rules as they are, 1 commit and a space at the end (a space unit elsewhere), 2 a space unit at the cursor. Output has no Debug:
+//! `set_space_behavior` (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition, in every key scheme.
+//! 0 the rules as they are, 1 commit and a space at the end (a space unit elsewhere), 2 a space unit at the cursor. Output has no Debug:
 //! compare with `assert!(a == b)`.
 use core::engine::*;
 use std::sync::Arc;
@@ -259,21 +259,6 @@ fn an_open_symbol_menu_keeps_its_space() {
     }
 }
 
-/// Double Pinyin and Hanyu Pinyin keep Space as their choosing key: the preference changes nothing there.
-#[test]
-fn double_pinyin_and_hanyu_pinyin_ignore_it() {
-    for layout in [Layout::Flypy, Layout::Pinyin] {
-        for b in [1, 2] {
-            let mut on = eng_in(layout, None, Some(b));
-            let mut off = eng_in(layout, None, Some(0));
-            for c in "nihao  ni ".chars() {
-                let key = if c == ' ' { SPACE } else { Key::ch(c, 0) };
-                assert!(k(&mut on, key) == k(&mut off, key), "{b} {c:?}");
-            }
-        }
-    }
-}
-
 #[test]
 fn changing_it_commits_nothing_and_shows_nothing_new() {
     let mut e = eng(None, Some(0));
@@ -344,22 +329,6 @@ fn space_that_turns_keys_into_english_also_types_the_space() {
         k(&mut m, Key::new(KeyKind::Left));
         let o = typ(&mut m, "hello ");
         assert!(o.commit.is_empty() && o.preedit == "hello 你");
-    }
-}
-
-/// Key scheme 0 or 2 on the Eten layout: the preference is the layout's too (`ne3` is ㄋㄧˇ, `hz3` ㄏㄠˇ there).
-#[test]
-fn the_eten_layout_takes_the_preference() {
-    for scheme in [None, Some(2)] {
-        let mut c = eng_in(Layout::Eten, scheme, Some(1));
-        let o = typ(&mut c, "ne3hz3 ");
-        assert!(o.commit == "你好 " && o.preedit.is_empty(), "{scheme:?}");
-        let mut p = eng_in(Layout::Eten, scheme, Some(2));
-        let o = typ(&mut p, "ne3hz3 ");
-        assert!(o.preedit == "你好 " && o.commit.is_empty(), "{scheme:?}");
-        // The unfinished syllable's Space is still tone 1 there (`ma` is ㄇㄛ).
-        let mut t = eng_in(Layout::Eten, scheme, Some(2));
-        assert!(typ(&mut t, "mo ").preedit == "摸", "{scheme:?}");
     }
 }
 

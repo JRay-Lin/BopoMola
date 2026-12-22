@@ -222,30 +222,6 @@ fn overflow_with_english_run_and_drun_prepends_sent_without_dropping_chars() {
 }
 
 #[test]
-fn flypy_and_pinyin_commit_atomically_without_touching_syls() {
-    let a = real_assets();
-    for (name, layout) in [("Flypy", Layout::Flypy), ("Pinyin", Layout::Pinyin)] {
-        let mut e = Engine::with_lexicon(a.lex.clone(), layout);
-        e.set_lm(a.lm.clone(), a.capped.clone());
-
-        // S0 direct commit
-        let o = e.insert_symbol("，").unwrap().expect("S0");
-        assert!(o.handled && o.commit == "，" && o.preedit.is_empty());
-        assert!(e.syllables().is_empty());
-
-        // Composing atomic commit: type "ni"
-        let o = send_keys(&mut e, "ni");
-        assert!(!o.preedit.is_empty());
-        let o = e.insert_symbol("！").unwrap().expect("composing atomic");
-        assert!(o.handled);
-        assert!(o.preedit.is_empty(), "{name} must clear preedit after atomic commit");
-        assert!(o.commit.ends_with('！') && o.commit.chars().count() >= 2, "{name} commit={:?}", o.commit);
-        assert!(e.syllables().is_empty(), "{name} must never populate Zhuyin syls");
-        assert!(!e.pred_pending());
-    }
-}
-
-#[test]
 fn invalid_symbols_are_rejected_without_changing_state() {
     let mut e = Engine::with_lexicon(lex(), Layout::Standard);
     let before = send_keys(&mut e, "su3");

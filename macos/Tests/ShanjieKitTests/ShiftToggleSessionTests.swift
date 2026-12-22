@@ -365,11 +365,13 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertTrue(shell.asciiApps.isEmpty)
     }
 
-    /// Where the core's ASCII state is not available (the Eten layout) the composition is sent first.
+    /// Where the core's ASCII state is not available (the abbreviation composer) the composition is sent first.
     func testWithoutAShadowTheCompositionIsSentFirst() {
-        let c = Controller(makeShell(layout: MemoryLayoutStore("eten"), hint: FakeShiftHint()))
+        let shell = makeShell(hint: FakeShiftHint())
+        shell.applyAbbreviation(true)
+        let c = Controller(shell)
         c.session.activate()
-        c.type(Layouts.keys("ㄋㄧˇ ㄏㄠˇ", eten: true))
+        c.type("su3cl3")
         XCTAssertEqual(c.client.marked, "你好")
         tap(c)
         XCTAssertEqual(c.client.text, "你好")
@@ -402,15 +404,8 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertEqual(c.client.text, "")
     }
 
-    /// Eten, or the abbreviation composer: the composition is sent first, without its unfinished syllable (reset mode 2).
+    /// The abbreviation composer: the composition is sent first, without its unfinished syllable (reset mode 2).
     func testTheCompositionSentFirstLeavesOutTheUnfinishedSyllable() {
-        let eten = Controller(makeShell(layout: MemoryLayoutStore("eten"), hint: FakeShiftHint()))
-        eten.session.activate()
-        eten.type(Layouts.keys("ㄉㄚˇ", eten: true) + "da")
-        XCTAssertEqual(eten.client.marked, "打ㄉㄚ")
-        tap(eten)
-        XCTAssertEqual(eten.client.text, "打", "no Zhuyin symbol is sent")
-        XCTAssertEqual(eten.client.marked, "")
         let shell = makeShell(english: MemoryEnglishStore(false), hint: FakeShiftHint())
         shell.applyAbbreviation(true)
         let c = Controller(shell)
@@ -548,7 +543,7 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertFalse(a.press(Keys.code(for: "h")), "A's key claims it back: A is English")
     }
 
-    /// A rebuilt engine (layout, word pack) starts with set_ascii off in the core: `build()` sends the state again.
+    /// A rebuilt engine (word pack) starts with set_ascii off in the core: `build()` sends the state again.
     func testRebuildSendsTheStateToTheNewEngine() {
         let shell = makeShell(hint: FakeShiftHint())
         let c = Controller(shell)

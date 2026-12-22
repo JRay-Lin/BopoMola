@@ -13,7 +13,7 @@
 - 殼不需要任何權限，會讀兩個系統層級的數值：距離上一次滑鼠按下的時間（判斷 Shift 是不是單按，`Shell.mouseAgo`），以及修飾鍵事件的累計數（診斷紀錄 §11，只在記憶體裡和輸入法收到的數量比成「全部、部分、沒有」三個值）。兩者都不含按了哪個鍵、打了什麼字。
 - 診斷紀錄（§11）存在輸入法程序的記憶體裡；預覽開著時，全文另有一份在設定程式的記憶體裡供顯示。只有使用者按「複製診斷紀錄…」、看過全文、按「複製」時，輸入法才把它寫進剪貼簿。
 - 組字、候選、前文、送出的文字、路徑、bundle ID 不進任何日誌、錯誤訊息、當機報告（§3、§4）。診斷紀錄（§11）不是日誌：它在記憶體裡記 bundle ID，只經使用者的複製離開程序。
-- 寫到磁碟的使用者內容只有學習檔（§6）、使用者匯入的雙拼方案檔（§6.1）與偏好設定（§7）；都只在使用者本機，不上傳。
+- 寫到磁碟的使用者內容只有學習檔（§6）與偏好設定（§7）；都只在使用者本機，不上傳。
 - 輸入法在 App 沙盒裡執行，entitlements 只有四個鍵（§2）。對外不說「輸入內容無法外流」，因為沙盒擋不住把輸入內容送出去；對外的說法是：輸入法在 App 沙盒裡執行；更新由另一個不在沙盒裡、只會更新已安裝那一份善解的小程式完成。
 
 ## 2. 程序的權限
@@ -25,7 +25,7 @@
   - `com.apple.security.temporary-exception.mach-register.global-name = [<bundle ID>_Connection]`，必須逐字等於 Info.plist 的 `InputMethodConnectionName`，由 `BUNDLE_ID` 產生，不寫死。
 - 設定程式 `善解設定.app` 的 entitlements 恰好兩個鍵，同樣逐鍵比對：`com.apple.security.app-sandbox = true` 與 `com.apple.security.inherit = true`。它因此繼承輸入法程序的沙盒與上面四項權限，自己不另外加任何權限。
 - Sparkle 的程式碼位置與 `善解更新.app` 沒有 entitlements；安裝程式（`com.nyanako.shanjie.installer`）沒有 entitlements。
-- 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`、雙拼方案資料夾 `~/Library/Application Support/shanjie-schemes`（兩者在沙盒版實際都在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外只讀使用者在開啟面板選的那一個檔（§6.1），從不寫。沒有其他快取、暫存檔或日誌檔。
+- 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`（沙盒版實際在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外不讀也不寫。沒有其他快取、暫存檔或日誌檔。
 - 讀取：模型、詞庫與詞包都來自 bundle 的 `Resources`；全部隨附二進位資產（主詞庫預編譯檔 `lexicon-core.sjlx`、會意模型 `tinylm.sjtl`、通語 `bigram.sjlm`、索引 `bigram.sjli`、常談 `colloquial.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、三元表 `trigram*.sjt3` 與預測索引主詞庫部分 `predidx-core.sjpi`）在記憶體優先（預設）時皆僅於載入期建立暫時唯讀映射（`TempMapped`，位於內層作用域、保證早於 `File` 釋放）完成驗證，驗證後立即解除映射（0 個持久 `mmap` VMA）並保留同一已開 `File` handle 改由 `BlockFile` 讀取——其中 `tinylm.sjtl` 以直接定位 I/O 繞過 `BlockCache` 串流進可回收匿名 `WeightScratchSlot`（模式 A 已退役 Apple 33 塊逐矩陣 Mach 可清除記憶體 slab，`docs/spec/semantic-rerank.md` §2.4），其餘資產經行程內共用 4 KiB 固定容量 `BlockCache` 隨需讀取；速度優先時這些資產都改為持久唯讀映射、不經 `BlockCache`（`docs/spec/c-abi.md` §5.6）；系統標點表來自 `/System/Library/PrivateFrameworks/CoreChineseEngine.framework`，不寫任何檔。
 - 沙盒版第一次啟動時，系統把舊版（沒有沙盒）的學習資料夾與偏好設定搬進 container；移轉清單 `container-migration.plist`（`Move = [${ApplicationSupport}/shanjie]`）只放在正式 bundle ID 的組建，開發版與拋棄式組建不帶，所以不會搬走真正的學習資料。偏好設定不在清單裡，系統自己搬。
 - 本機組建預設用開發版 bundle ID（`com.nyanako.inputmethod.shanjie.dev`），不碰正式 ID 的資料；`scripts/check-app.sh` 在 `CI` 未設定時拒絕執行正式 ID 的組建。
@@ -85,16 +85,6 @@
 - **備份**：預設會被 Time Machine 備份；選單「不要備份選字記憶」在資料夾上設 `isExcludedFromBackup`（設在資料夾，不設在檔案，因為清除會刪檔）；失敗時旗標與勾選不變。
 - 學習檔無法開啟或核心回報寫入失敗時，選單多一列不可點的「選字記憶無法存檔」。
 - 加密：靠 FileVault，不另加密。
-
-### 6.1 雙拼方案檔
-
-- 來源：設定視窗「一般 → 鍵盤」在排列選雙拼時的「匯入自訂方案…」，由使用者在系統的開啟面板選一個檔（`docs/spec/macos-shell.md` §9.3）。輸入法只讀那一個檔：在背景佇列以 `O_RDONLY|O_NONBLOCK` 開（指向一般檔的連結照跟，FIFO、資料夾、裝置一律拒收），`fstat` 必須是一般檔、1–65,536 位元組，最多讀 65,537 位元組、超過就拒收；再交核心的無狀態檢查 `shanjie_shuangpin_validate`。路徑不進核心、不存、不記日誌。
-- 位置 `~/Library/Application Support/shanjie-schemes/shuangpin-custom.scheme`（路徑由 `FileManager` 算出）。和學習資料夾是兄弟資料夾，所以「不要備份選字記憶」的旗標與「清除選字記憶…」都不碰它。
-- 寫入：資料夾不在時建 0700（只建最末一層，不改 `Application Support`）；每次操作先以 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` 開資料夾、確認是本人擁有的資料夾，之後全部用 `*at` 系列在這個 descriptor 上做（資料夾被換成連結也不受影響）；權限有 group/other 位元時改正為 0700；先 unlink 固定名稱的暫存檔 `shuangpin-custom.scheme.tmp`，以 `O_CREAT|O_EXCL|O_NOFOLLOW`、0600 建立，寫完 `F_BARRIERFSYNC`（失敗改 `F_FULLFSYNC`）再 rename；任何一步失敗都刪暫存檔。
-- 載入：`O_NOFOLLOW|O_NONBLOCK`，`fstat` 必須是本人擁有的一般檔、1–65,536 位元組；不符、讀不到或核心拒收都 fail closed：改用微軟雙拼（只改記憶體裡的選擇，並明確送給核心），設定視窗不再列「自訂」。
-- 內容：使用者選的檔的原始位元組，不加任何東西。偏好設定只多兩個字串鍵：`shuangpinScheme`（`microsoft`／`gb`／`custom`）與 `shuangpinCustomName`（清理過的檔名，只取最後一段；去掉控制字元、雙向控制字元、行段分隔與零寬字元，前後空白修掉，最多 64 個 Unicode 純量值；從不存路徑）。兩個鍵都只以字串讀，其他型別當作沒有。
-- 切回內建方案時檔案與檔名保留；「恢復預設」刪掉檔案與暫存檔、清掉兩個鍵。
-- 日誌與錯誤訊息只有固定字串與 C ABI 回傳碼（§3）；設定視窗的錯誤訊息是固定的中文句子，不含檔名、路徑、大小或系統錯誤。
 
 ## 7. 偏好設定中的 App 識別
 

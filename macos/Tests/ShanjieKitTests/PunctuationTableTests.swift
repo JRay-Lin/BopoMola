@@ -127,36 +127,4 @@ final class PunctuationTableTests: XCTestCase {
         XCTAssertEqual(comma(shell), ["，", "〈", "《", "︿", "︽"])
     }
 
-    func testSystemTableAndNamesReachFlypyAndPinyinViaBacktickLeader() throws {
-        let tablePath = PunctuationTable.systemURL.path
-        let namesPath = PunctuationNames.systemURL.path
-        XCTAssertTrue(FileManager.default.fileExists(atPath: tablePath), "the system punctuation table is missing: \(tablePath)")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: namesPath), "the system punctuation names are missing: \(namesPath)")
-        let resources = try XCTUnwrap(TestData.resources())
-
-        for layout in ["flypy", "pinyin"] {
-            let c: Controller = { // scoped: one ~240 MB engine per iteration
-                let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(layout), learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
-                return Controller(shell)
-            }()
-            c.session.activate()
-            c.press(Keys.code(for: "`"))
-            XCTAssertEqual(c.client.marked, "`", "\(layout): backtick opens leader")
-            XCTAssertFalse(c.panel.visible, "\(layout): leader shows no candidate panel")
-
-            c.press(Keys.code(for: ","))
-            XCTAssertTrue(c.panel.visible, "\(layout): follow-up key opens punctuation candidate panel")
-            XCTAssertEqual(c.panel.items.first, "，")
-            XCTAssertTrue(c.panel.items.contains("、"), "\(layout): system table alternatives reached panel")
-            let named = Dictionary(zip(c.panel.items, c.panel.notes), uniquingKeysWith: { a, _ in a })
-            XCTAssertEqual(named["，"], "全形逗號")
-            XCTAssertEqual(named["、"], "頓號")
-
-            let want = c.panel.items[1]
-            c.panel.click(1)
-            XCTAssertFalse(c.panel.visible)
-            XCTAssertEqual(c.client.marked, "")
-            XCTAssertEqual(c.client.text, want, "\(layout): panel click commits candidate without name")
-        }
-    }
 }

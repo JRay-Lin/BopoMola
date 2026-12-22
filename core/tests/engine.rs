@@ -75,7 +75,6 @@ fn open_shi(e: &mut Engine) -> Vec<String> {
 const SYMS: &str = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ";
 // The key table transcribed independently of engine.rs, one key per symbol in SYMS order.
 const STD_T: &str = "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
-const ETEN_T: &str = "bpmfdtnlvkhg7c,./j;'sexuaorwiqzy890-=";
 
 fn layout_covers(l: Layout, table: &str, tones: [char; 4]) {
     assert!(SYMS.chars().count() == 37 && table.chars().count() == 37);
@@ -83,7 +82,7 @@ fn layout_covers(l: Layout, table: &str, tones: [char; 4]) {
         let o = k(&mut eng(l), plain(key));
         assert!(o.handled && o.preedit == sym.to_string(), "symbol key");
     }
-    let (m, a) = (table.chars().nth(2).unwrap(), if l == Layout::Standard { '8' } else { 'a' }); // ㄇ ㄚ
+    let (m, a) = (table.chars().nth(2).unwrap(), '8'); // ㄇ ㄚ
     for (i, tk) in std::iter::once(' ').chain(tones).enumerate() {
         let mut e = eng(l);
         typ(&mut e, &format!("{m}{a}"));
@@ -94,10 +93,6 @@ fn layout_covers(l: Layout, table: &str, tones: [char; 4]) {
 #[test]
 fn layout_standard_covers_37_symbols_and_5_tones() {
     layout_covers(Layout::Standard, STD_T, ['6', '3', '4', '7']);
-}
-#[test]
-fn layout_eten_covers_37_symbols_and_5_tones() {
-    layout_covers(Layout::Eten, ETEN_T, ['2', '3', '4', '1']);
 }
 
 // ---------- row 1 ----------
@@ -130,32 +125,31 @@ fn row1_passthrough_keys_leave_no_trace() {
 }
 
 #[test]
-fn option_backspace_deletes_the_previous_word_in_both_zhuyin_layouts() {
+fn option_backspace_deletes_the_previous_word() {
     let delete = Key { modifiers: MOD_OPTION, ..Key::new(KeyKind::Backspace) };
-    for (layout, nihao, ni) in [(Layout::Standard, NIHAO, "su"), (Layout::Eten, "ne3hz3", "ne")] {
-        let mut e = eng(layout);
-        assert!(k(&mut e, delete) == blank(false));
-        assert_eq!(typ(&mut e, nihao).preedit, "你好");
-        k(&mut e, Key::ch(',', MOD_SHIFT));
-        typ(&mut e, nihao);
-        assert!(kk(&mut e, KeyKind::Space).selected.is_some());
-        let deleted = k(&mut e, delete);
-        assert!(deleted.handled && deleted.commit.is_empty() && deleted.selected.is_none());
-        assert_eq!(deleted.preedit, "你好，");
+    let (nihao, ni) = (NIHAO, "su");
+    let mut e = std();
+    assert!(k(&mut e, delete) == blank(false));
+    assert_eq!(typ(&mut e, nihao).preedit, "你好");
+    k(&mut e, Key::ch(',', MOD_SHIFT));
+    typ(&mut e, nihao);
+    assert!(kk(&mut e, KeyKind::Space).selected.is_some());
+    let deleted = k(&mut e, delete);
+    assert!(deleted.handled && deleted.commit.is_empty() && deleted.selected.is_none());
+    assert_eq!(deleted.preedit, "你好，");
 
-        assert_eq!(typ(&mut e, ni).preedit, "你好，ㄋㄧ");
-        assert_eq!(k(&mut e, delete).preedit, "你好，", "the whole unfinished syllable is removed first");
-        assert_eq!(kk(&mut e, KeyKind::Enter).commit, "你好，");
+    assert_eq!(typ(&mut e, ni).preedit, "你好，ㄋㄧ");
+    assert_eq!(k(&mut e, delete).preedit, "你好，", "the whole unfinished syllable is removed first");
+    assert_eq!(kk(&mut e, KeyKind::Enter).commit, "你好，");
 
-        typ(&mut e, nihao);
-        kk(&mut e, KeyKind::Left);
-        let deleted = k(&mut e, delete);
-        assert_eq!(deleted.preedit, "好", "the part to the right of the cursor stays");
-        assert_eq!(deleted.cursor_utf16, 0);
-        let at_start = k(&mut e, delete);
-        assert!(at_start.handled && at_start.commit.is_empty());
-        assert_eq!(at_start.preedit, "好", "the App cannot delete through the composition at its start");
-    }
+    typ(&mut e, nihao);
+    kk(&mut e, KeyKind::Left);
+    let deleted = k(&mut e, delete);
+    assert_eq!(deleted.preedit, "好", "the part to the right of the cursor stays");
+    assert_eq!(deleted.cursor_utf16, 0);
+    let at_start = k(&mut e, delete);
+    assert!(at_start.handled && at_start.commit.is_empty());
+    assert_eq!(at_start.preedit, "好", "the App cannot delete through the composition at its start");
 }
 
 #[test]
@@ -191,8 +185,7 @@ const PUNCT_TABLE: [(char, char); 13] = [
 /// Unshifted keys that are punctuation (Apple's Zhuyin, key probe 2026-10-05).
 const PLAIN_PUNCT_TABLE: [(char, char); 6] = [('[', '「'), (']', '」'), ('\\', '、'), ('\'', '‘'), ('=', '＝'), ('`', '·')];
 
-/// The bracket row without Shift goes into the composition like the Shift table; in Eten, ' and = stay
-/// Zhuyin keys (they are symbols there), the others still give punctuation.
+/// The bracket row without Shift goes into the composition like the Shift table.
 #[test]
 fn row2_unshifted_bracket_row_is_punctuation() {
     for (c, p) in PLAIN_PUNCT_TABLE {
@@ -202,15 +195,6 @@ fn row2_unshifted_bracket_row_is_punctuation() {
         assert!(o.handled && o.commit.is_empty() && o.preedit == format!("你好{p}"), "{c}");
         let o = kk(&mut e, KeyKind::Enter);
         assert!(o.commit == format!("你好{p}"), "{c}");
-    }
-    for (c, p) in PLAIN_PUNCT_TABLE {
-        let o = k(&mut eng(Layout::Eten), plain(c));
-        if c == '\'' || c == '=' {
-            let zy = if c == '\'' { "ㄘ" } else { "ㄦ" };
-            assert!(o.handled && o.preedit == zy, "Eten {c} is the Zhuyin key {zy}");
-        } else {
-            assert!(o.handled && o.preedit == p.to_string(), "Eten {c}");
-        }
     }
 }
 
@@ -825,40 +809,38 @@ fn row22_empty_composition_passes_through() {
     }
 }
 /// Row 22a: on an empty composition a tone key types its mark into the composition, like
-/// punctuation, in both layouts (Apple Zhuyin, 2026-10-05: 3 Enter 4 Enter 6 Enter 7 Enter typed
+/// punctuation (Apple Zhuyin, 2026-10-05: 3 Enter 4 Enter 6 Enter 7 Enter typed
 /// "ˇ\nˋ\nˊ\n˙\n"; Apple commits at once, we keep it composing by design). Backspace
 /// takes it back; Enter sends it. A second tone key with the mark composing is rule 16 (ignored).
 #[test]
 fn row22a_tone_key_on_empty_composition_types_its_mark() {
-    for (name, layout, keys) in [("standard", Layout::Standard, ['6', '3', '4', '7']), ("eten", Layout::Eten, ['2', '3', '4', '1'])] {
-        let mut e = eng(layout);
-        for (key, mark) in keys.iter().zip(["ˊ", "ˇ", "ˋ", "˙"]) {
-            let o = k(&mut e, plain(*key));
-            assert!(o.handled, "{name} {key}");
-            assert!(o.commit.is_empty(), "{name} {key}: nothing is sent yet");
-            assert_eq!(o.preedit, mark, "{name} {key}");
-            let again = k(&mut e, plain(*key));
-            assert!(again.handled && again.commit.is_empty() && again.preedit == mark, "{name} {key}: rule 16");
-            let gone = kk(&mut e, KeyKind::Backspace);
-            assert!(gone.handled && gone.preedit.is_empty() && gone.commit.is_empty(), "{name} {key}: Backspace");
-            k(&mut e, plain(*key));
-            let sent = kk(&mut e, KeyKind::Enter);
-            assert_eq!(sent.commit, mark, "{name} {key}: Enter sends the mark");
-            assert!(sent.preedit.is_empty());
-        }
-        // Shift with a tone key is not a tone key: it stays a pass-through (or punctuation), and no
-        // mark appears either sent or composing.
-        let o = k(&mut e, Key::ch(keys[1], MOD_SHIFT));
-        let marks = ['ˊ', 'ˇ', 'ˋ', '˙'];
-        assert!(!o.commit.contains(marks) && !o.preedit.contains(marks), "{name}: Shift+{}", keys[1]);
+    let keys = ['6', '3', '4', '7'];
+    let mut e = std();
+    for (key, mark) in keys.iter().zip(["ˊ", "ˇ", "ˋ", "˙"]) {
+        let o = k(&mut e, plain(*key));
+        assert!(o.handled, "{key}");
+        assert!(o.commit.is_empty(), "{key}: nothing is sent yet");
+        assert_eq!(o.preedit, mark, "{key}");
+        let again = k(&mut e, plain(*key));
+        assert!(again.handled && again.commit.is_empty() && again.preedit == mark, "{key}: rule 16");
+        let gone = kk(&mut e, KeyKind::Backspace);
+        assert!(gone.handled && gone.preedit.is_empty() && gone.commit.is_empty(), "{key}: Backspace");
+        k(&mut e, plain(*key));
+        let sent = kk(&mut e, KeyKind::Enter);
+        assert_eq!(sent.commit, mark, "{key}: Enter sends the mark");
+        assert!(sent.preedit.is_empty());
     }
+    // Shift with a tone key is not a tone key: it stays a pass-through (or punctuation), and no
+    // mark appears either sent or composing.
+    let o = k(&mut e, Key::ch(keys[1], MOD_SHIFT));
+    let marks = ['ˊ', 'ˇ', 'ˋ', '˙'];
+    assert!(!o.commit.contains(marks) && !o.preedit.contains(marks), "Shift+{}", keys[1]);
 }
 
-/// Row 22a with the English-mixing switch on and the digit feature live (docs/spec/english-mixed.md §7.4): in the standard layout a tone key
-/// on an empty composition is the digit token (3 types "3", not the mark ˇ); Backspace takes it back, Enter sends it. The Eten layout
-/// keeps the marks (the digit feature is standard-only), switch on or off. Needs the model and `data/lexicon/digits.tsv`.
+/// Row 22a with the English-mixing switch on and the digit feature live (docs/spec/english-mixed.md §7.4): a tone key
+/// on an empty composition is the digit token (3 types "3", not the mark ˇ); Backspace takes it back, Enter sends it. Needs the model and `data/lexicon/digits.tsv`.
 #[test]
-fn row22a_with_english_on_the_standard_tone_keys_type_digits() {
+fn row22a_with_english_on_the_tone_keys_type_digits() {
     use core::digits::DigitTable;
     use core::lm::{CappedLexicon, Lm};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -867,29 +849,23 @@ fn row22a_with_english_on_the_standard_tone_keys_type_digits() {
     let capped = Arc::new(CappedLexicon::new(lex(), &overlay, &lm, None).unwrap());
     let table = Arc::new(DigitTable::parse(&std::fs::read_to_string(root.join("data/lexicon/digits.tsv")).unwrap()).unwrap());
     let lm = Arc::new(lm);
-    let build = |layout: Layout, on: bool| {
-        let mut e = eng(layout);
+    let build = |on: bool| {
+        let mut e = std();
         e.set_lm(lm.clone(), capped.clone());
         e.set_digit_table(Some(table.clone()));
         e.set_english(on).unwrap();
         e
     };
     for (key, digit, mark) in [('6', "6", "ˊ"), ('3', "3", "ˇ"), ('4', "4", "ˋ"), ('7', "7", "˙")] {
-        let mut e = build(Layout::Standard, true);
+        let mut e = build(true);
         let o = k(&mut e, plain(key));
         assert!(o.handled && o.commit.is_empty() && o.preedit == digit, "standard {key}: the digit, not {mark}");
         let gone = kk(&mut e, KeyKind::Backspace);
         assert!(gone.handled && gone.preedit.is_empty(), "standard {key}: Backspace takes it back");
         k(&mut e, plain(key));
         assert_eq!(kk(&mut e, KeyKind::Enter).commit, digit, "standard {key}: Enter sends the digit");
-        let mut off = build(Layout::Standard, false);
+        let mut off = build(false);
         assert_eq!(k(&mut off, plain(key)).preedit, mark, "standard {key}: the switch off is rule 22a");
-    }
-    for (key, mark) in [('2', "ˊ"), ('3', "ˇ"), ('4', "ˋ"), ('1', "˙")] {
-        for on in [true, false] {
-            let mut e = build(Layout::Eten, on);
-            assert_eq!(k(&mut e, plain(key)).preedit, mark, "eten {key}, switch {on}");
-        }
     }
 }
 
@@ -1124,7 +1100,7 @@ fn punct_layout_0_is_unchanged() {
 }
 
 /// Layout 1 changes the ten cells only: the other keys keep layout 0's marks (`` ` `` and Shift+- among them, which the lexicon would
-/// give other marks), an Eten Zhuyin key stays one, and an unknown value is refused.
+/// give other marks), and an unknown value is refused.
 #[test]
 fn punct_layout_1_leaves_the_other_keys() {
     let mut e = layout1(Layout::Standard);
@@ -1141,14 +1117,9 @@ fn punct_layout_1_leaves_the_other_keys() {
             assert!(k(&mut layout1(Layout::Standard), plain(c)).preedit == p.to_string(), "{c}");
         }
     }
-    // Eten: ' is the Zhuyin key ㄘ; \ is no Zhuyin key there and gives layout 1's mark.
-    let mut e = layout1(Layout::Eten);
-    assert!(k(&mut e, plain('\'')).preedit == "ㄘ");
-    kk(&mut e, KeyKind::Esc);
-    assert!(k(&mut e, plain('\\')).preedit == "＼");
     // An unknown value: refused, the layout stays 1.
     let mut e = layout1(Layout::Standard);
-    assert!(e.set_punct_layout(4).unwrap().is_none());
+    assert!(e.set_punct_layout(3).unwrap().is_none());
     assert!(k(&mut e, plain('\'')).preedit == "、");
     // The snapshot of the call equals the output before it.
     let mut e = std();
@@ -1187,37 +1158,6 @@ fn single_char_base_refill_zi_appears_in_uncapped_candidate_window() {
         assert_eq!(all.first().map(String::as_str), Some("資"), "{profile:?}: first candidate is 資");
         assert!(all.iter().any(|c| c == "觜"), "{profile:?}: 觜 appears in the uncapped ㄗ candidate window");
     }
-}
-
-#[test]
-fn punct_layout_3_falls_back_to_layout_0_on_zhuyin_under_scheme_0() {
-    for (layout, label) in [(Layout::Standard, "std"), (Layout::Eten, "eten")] {
-        for &(ch, shift) in &[
-            (',', true), ('.', true), ('/', true), ('1', true), (';', true),
-            ('[', true), (']', true), ('9', true), ('0', true), ('`', true),
-            ('\\', true), ('\'', true), ('2', true), ('6', true), ('-', true),
-            ('[', false), (']', false), ('\\', false), ('\'', false), ('=', false), ('`', false),
-        ] {
-            for pre in ["", NIHAO] {
-                let mut l0 = eng(layout);
-                let mut l3 = eng(layout);
-                l0.set_punct_layout(0).unwrap();
-                l3.set_punct_layout(3).unwrap();
-                if !pre.is_empty() {
-                    let keys = if layout == Layout::Standard { NIHAO } else { "ne3hz3" };
-                    typ(&mut l0, keys);
-                    typ(&mut l3, keys);
-                }
-                let key = punct_key(ch, shift);
-                assert!(k(&mut l3, key) == k(&mut l0, key), "{label} ch={ch} shift={shift} pre={pre}");
-                assert!(kk(&mut l3, KeyKind::Enter) == kk(&mut l0, KeyKind::Enter));
-            }
-        }
-    }
-    // ETen ' stays Zhuyin ㄘ even with punct_layout = 3.
-    let mut eten = eng(Layout::Eten);
-    eten.set_punct_layout(3).unwrap();
-    assert_eq!(k(&mut eten, plain('\'')).preedit, "ㄘ");
 }
 
 /// Helper: convert a space-separated Bopomofo reading string into Standard-layout key presses.

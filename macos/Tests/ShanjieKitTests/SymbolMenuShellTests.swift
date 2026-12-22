@@ -65,7 +65,6 @@ final class SymbolMenuShellTests: XCTestCase {
         c.session.activate()
 
         XCTAssertFalse(model.symbolMenu)
-        XCTAssertTrue(model.symbolMenuEnabled)
         XCTAssertNil(store.symbolMenu, "untouched setting writes nothing")
         XCTAssertEqual(SettingsModel.symbolMenuTitle, "按 ` 開啟特殊符號表")
 
@@ -93,20 +92,12 @@ final class SymbolMenuShellTests: XCTestCase {
         XCTAssertFalse(panel.visible, "disabling symbolMenu while open closes panel immediately")
         XCTAssertEqual(shell.candidateSelected, -1)
 
-        // Saved true survives layout switch rebuild and fresh Shell creation.
+        // Saved true survives an engine rebuild and fresh Shell creation.
         model.setSymbolMenu(true)
-        model.selectLayout(.eten)
-        model.selectLayout(.standard)
+        shell.rebuildEngine()
         XCTAssertTrue(c.press(Keys.code(for: "`")))
         XCTAssertTrue(panel.visible)
         c.press(Keys.esc)
-
-        // Flypy/Pinyin disable the toggle in SettingsModel and keep PunctPopup::Leader.
-        model.selectLayout(.flypy)
-        XCTAssertFalse(model.symbolMenuEnabled)
-        XCTAssertTrue(c.press(Keys.code(for: "`")))
-        XCTAssertEqual(c.client.marked, "`")
-        XCTAssertFalse(panel.visible)
     }
 
     func testS0UsesCaretRectNotLineRectAndIgnoresStaleLineCache() {
@@ -193,18 +184,6 @@ final class SymbolMenuShellTests: XCTestCase {
             XCTAssertEqual(c2.client.marked, "你")
         }
 
-        // 4. switchMode (commitThenRebuild)
-        do {
-            let panel = FakePanel()
-            let shell = makeShell(store, panel: panel)
-            let c = Controller(shell)
-            c.session.activate()
-            openS0(c, panel)
-            shell.selectLayout(.eten)
-            XCTAssertFalse(panel.visible, "commitThenRebuild must close S0 symbol menu")
-            XCTAssertEqual(shell.candidateSelected, -1)
-        }
-
         // 5. Unmapped key (F1)
         do {
             let panel = FakePanel()
@@ -232,19 +211,18 @@ final class SymbolMenuShellTests: XCTestCase {
             XCTAssertEqual(shell.candidateSelected, -1)
         }
 
-        // 7. toggleAscii() across Standard, ETen (!asciiOn), and Standard+Abbreviation (!asciiOn)
-        for (layoutMode, abbr) in [(InputMode.standard, false), (InputMode.eten, false), (InputMode.standard, true)] {
+        // 7. toggleAscii() with the abbreviation composer off and on (!asciiOn)
+        for abbr in [false, true] {
             let panel = FakePanel()
             let shell = makeShell(
                 store, panel: panel,
-                layout: MemoryLayoutStore(layoutMode.rawValue),
                 abbreviation: MemoryAbbreviationStore(abbr)
             )
             let c = Controller(shell)
             c.session.activate()
             openS0(c, panel)
             tapShift(c)
-            XCTAssertFalse(panel.visible, "toggleAscii() must close S0 symbol menu (layout=\(layoutMode), abbr=\(abbr))")
+            XCTAssertFalse(panel.visible, "toggleAscii() must close S0 symbol menu (abbr=\(abbr))")
             XCTAssertEqual(shell.candidateSelected, -1)
             XCTAssertTrue(shell.engineAscii)
         }
@@ -297,26 +275,6 @@ final class SymbolMenuShellTests: XCTestCase {
         XCTAssertEqual(shell.candidateSelected, -1)
         XCTAssertEqual(c.client.marked, "")
         XCTAssertEqual(c.client.text, "")
-    }
-
-    func testFlypyFirstComposingKeyWithCandidatesStillShowsModeHint() {
-        let store = MemoryHalfPunctStore(symbolMenu: false)
-        let panel = FakePanel()
-        let hint = FakeShiftHint()
-        let shell = makeShell(
-            store, panel: panel,
-            layout: MemoryLayoutStore(InputMode.flypy.rawValue),
-            hint: hint
-        )
-        let c = Controller(shell)
-        c.session.activate()
-
-        let hintsBefore = hint.shown.count
-        XCTAssertTrue(c.session.handle(Keys.event(Keys.code(for: "n"), characters: "n")))
-        XCTAssertTrue(shell.composing, "Flypy 'n' starts a composition")
-        XCTAssertGreaterThanOrEqual(shell.candidateSelected, 0, "Flypy 'n' shows candidate row with selected >= 0")
-        XCTAssertEqual(hint.shown.count, hintsBefore + 1, "Normal composing key with candidates must still show 「中」 mode hint")
-        XCTAssertEqual(hint.shown.last?.text, "中")
     }
 
     func testOpeningS0ClearsStaleSpacingPrevWithoutReadingLeftContext() {

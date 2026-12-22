@@ -26,13 +26,6 @@ body:
     attributes:
       label: 前一句（如果有）
       description: 整句轉換會看前文。
-  - type: dropdown
-    id: layout
-    attributes:
-      label: 鍵盤
-      options: [標準, 倚天]
-    validations:
-      required: true
   - type: input
     id: app
     attributes:

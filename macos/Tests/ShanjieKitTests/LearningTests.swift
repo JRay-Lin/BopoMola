@@ -232,7 +232,7 @@ final class LearningTests: XCTestCase {
         let shell = makeShell(gate: gate)
         let text = Controller(shell), denied = Controller(shell, bundle: "org.keepassxc.keepassxc")
         let unknown = Controller(shell, bundle: nil)
-        XCTAssertEqual(text.session.menu.first?.title, "標準鍵盤", "nothing paused: no status line")
+        XCTAssertEqual(text.session.menu.first?.title, "簡體中文輸出", "nothing paused: no status line")
         XCTAssertFalse(text.session.menu.contains { $0.title.hasPrefix("學習已暫停") })
         XCTAssertEqual(denied.session.menu.first, MenuEntry(title: "學習已暫停（此 App）"))
         XCTAssertEqual(unknown.session.menu.first, MenuEntry(title: "學習已暫停（此 App）"))
@@ -248,7 +248,7 @@ final class LearningTests: XCTestCase {
         let dir = TestLearning.directory()
         let dialogs = FakeDialogs()
         let c = Controller(makeShell(learning: dir, dialogs: dialogs))
-        XCTAssertEqual(c.session.menu.map(\.title), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         XCTAssertEqual(c.session.menu.first { $0.title == "清除選字記憶…" }?.action, .clear)
         c.session.activate()
         try repick(c)
@@ -263,7 +263,7 @@ final class LearningTests: XCTestCase {
         XCTAssertEqual(dialogs.asked, 2)
         XCTAssertTrue(TestLearning.records(in: dir).isEmpty, "清除 did not clear")
         XCTAssertEqual(dialogs.failures, 0)
-        XCTAssertEqual(c.session.menu.map(\.title), ["標準鍵盤", "倚天鍵盤", "雙拼", "漢語拼音", "簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
     }
 
     /// The clear window's disclosure (docs/spec/learning.md §11.2): the words learned from character re-picks are named
@@ -433,13 +433,13 @@ final class LearningTests: XCTestCase {
         }
     }
 
-    func testLayoutSwitchReenablesLearning() throws {
+    func testARebuiltEngineLearnsAgain() throws {
         let dir = TestLearning.directory()
         let c = Controller(makeShell(learning: dir))
         c.session.activate()
-        c.session.selectLayout(.eten)    // a rebuilt engine starts with learning off
+        c.session.shell.rebuildEngine()  // a rebuilt engine starts with learning off
         c.client.before = "他們"         // a single character learns only after two Han characters (docs/spec/learning.md §5.3)
-        c.type("ne3 ")                   // ㄋㄧˇ on ETen, then the candidates
+        c.type("su3 ")                   // ㄋㄧˇ, then the candidates
         let second = try XCTUnwrap(c.panel.items.dropFirst().first)
         c.type("2")
         c.press(Keys.enter)

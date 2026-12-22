@@ -309,18 +309,6 @@ fn only_the_unknown_syllable_uses_its_alternative() {
     assert!(surfaces(BITS_0_4).iter().any(|w| w == "鱉星"), "with the pair on, the span of the known syllable alone is read through it");
 }
 
-/// docs/spec/decoder.md §6.4, ETen: the neighbour table is the standard layout's keyboard, so with the ETen layout bit 4 accepts nothing (the
-/// reading ㄅㄩ typed with ETen's keys would be accepted by a standard engine).
-#[test]
-fn eten_does_not_accept() {
-    let mut std = engine(Layout::Standard, FUZZY_ADJACENT, false);
-    assert!(is_han(&type_syls(&mut std, Layout::Standard, UNKNOWN).preedit), "the standard engine accepts it");
-    let mut eten = engine(Layout::Eten, FUZZY_ADJACENT, false);
-    let o = type_syls(&mut eten, Layout::Eten, UNKNOWN);
-    assert_eq!(o.preedit, UNKNOWN);
-    assert!(eten.syllables().is_empty());
-}
-
 // ---------- scores ----------
 
 /// The score of the path that is the single word `word` in the n-best of `syls`.
@@ -631,9 +619,6 @@ fn a_pack_only_syllable_without_a_single_entry_is_not_an_alternative() {
 // ---------- one symbol (bit 5, docs/spec/decoder.md §6) ----------
 
 const ONE: u32 = FUZZY_ONE_SYM;
-fn lname(l: Layout) -> &'static str {
-    if l == Layout::Eten { "Eten" } else { "Standard" }
-}
 /// ㄋㄟ: only the one-symbol table has an alternative; ㄐㄝ: only the adjacent-key one; ㄒㄧㄟˇ (a slip of ㄒㄧㄤˇ, 想) and ㄅㄩ (`UNKNOWN`) are in both.
 const ONLY_ONE: &str = "ㄋㄟ";
 const ONLY_ADJ: &str = "ㄐㄝ";
@@ -650,31 +635,30 @@ fn premises() {
     assert!(!lex.one_sym_alts(UNKNOWN).contains(&"ㄅㄧㄝ") && lex.adjacent_alts(UNKNOWN).contains(&"ㄅㄧㄝ"), "premise: {UNKNOWN} is read as ㄅㄧㄝ (憋) by the adjacent table only");
 }
 
-/// docs/spec/keys-and-composition.md §3.3 and docs/spec/decoder.md §6.4: with bit 5 (alone) a syllable the lexicon lacks is accepted on both layouts and the composition shows the word
+/// docs/spec/keys-and-composition.md §3.3 and docs/spec/decoder.md §6.4: with bit 5 (alone) a syllable the lexicon lacks is accepted and the composition shows the word
 /// read through the one-symbol alternatives (想 for ㄒㄧㄟˇ, between 我 and 去); with the bit off it is refused as before; choosing a window word rewrites the
 /// span to the lexicon reading.
 #[test]
-fn one_sym_accepts_a_slip_on_both_layouts_and_shows_the_word() {
+fn one_sym_accepts_a_slip_and_shows_the_word() {
     premises();
     let typed = ["ㄨㄛˇ", SLIP, "ㄑㄩˋ"];
-    for layout in [Layout::Standard, Layout::Eten] {
-        let mut e = engine(layout, ONE, false);
-        let o = type_syls_in(&mut e, layout, &typed);
-        assert_eq!(o.preedit, "我想去", "{}", lname(layout));
-        assert_eq!(e.syllables(), typed);
-        // The window lists the words of the other readings; choosing 寫 makes the span ㄒㄧㄝˇ.
-        e.set_prediction(false).unwrap();
-        press(&mut e, KeyKind::Left);
-        let o = press(&mut e, KeyKind::Space);
-        let list = window_list(&mut e, o);
-        assert!(list.iter().any(|w| w == "小") && list.iter().any(|w| w == "寫"), "{}: the one-symbol words are listed: {list:?}", lname(layout));
-        press(&mut e, KeyKind::Esc);
-        let o = press(&mut e, KeyKind::Space);
-        select(&mut e, o, "寫");
-        let o = press(&mut e, KeyKind::Enter);
-        assert!(o.preedit.contains('寫'), "{}: {}", lname(layout), o.preedit);
-        assert_eq!(e.syllables()[1], "ㄒㄧㄝˇ", "{}: the span is the word's lexicon reading", lname(layout));
-    }
+    let layout = Layout::Standard;
+    let mut e = engine(layout, ONE, false);
+    let o = type_syls_in(&mut e, layout, &typed);
+    assert_eq!(o.preedit, "我想去");
+    assert_eq!(e.syllables(), typed);
+    // The window lists the words of the other readings; choosing 寫 makes the span ㄒㄧㄝˇ.
+    e.set_prediction(false).unwrap();
+    press(&mut e, KeyKind::Left);
+    let o = press(&mut e, KeyKind::Space);
+    let list = window_list(&mut e, o);
+    assert!(list.iter().any(|w| w == "小") && list.iter().any(|w| w == "寫"), "the one-symbol words are listed: {list:?}");
+    press(&mut e, KeyKind::Esc);
+    let o = press(&mut e, KeyKind::Space);
+    select(&mut e, o, "寫");
+    let o = press(&mut e, KeyKind::Enter);
+    assert!(o.preedit.contains('寫'), "{}", o.preedit);
+    assert_eq!(e.syllables()[1], "ㄒㄧㄝˇ", "the span is the word's lexicon reading");
     let mut off = engine(Layout::Standard, 0, false);
     let o = type_syls(&mut off, Layout::Standard, &typed.join(" "));
     assert_eq!(off.syllables(), ["ㄨㄛˇ"], "bit 5 off: refused, the unfinished syllable stays: {}", o.preedit);
@@ -723,24 +707,16 @@ fn the_flags_choose_the_table_and_its_penalty() {
     assert!(core::fuzzy::DELTA_ONE_SYM > core::fuzzy::DELTA_ADJACENT, "the adjacent-key reading ranks above the wider net");
 }
 
-/// docs/spec/decoder.md §6.1: the ETen layout reads no adjacent key, so a flags value with bit 4 is bit 5 alone there (`effective_fuzzy_for`),
-/// and nothing of the standard keyboard shows through: the window of an accepted ㄅㄩ has no 憋 (a word of the adjacent reading ㄅㄧㄝ), and the standard
-/// layout with the same flags has it.
+/// docs/spec/decoder.md §6.1: with bits 4 and 5 both on, the window of an accepted ㄅㄩ lists 憋, a word of the adjacent reading ㄅㄧㄝ.
 #[test]
-fn eten_reads_bit_5_without_the_adjacent_table() {
+fn both_bits_list_the_adjacent_words_in_the_window() {
     premises();
-    assert_eq!(effective_fuzzy_for(Layout::Eten, 0b11_1111), 0b10_1111);
-    assert_eq!(effective_fuzzy_for(Layout::Standard, 0b11_1111), 0b11_1111);
-    let list = |layout| {
-        let mut e = engine(layout, ONE | FUZZY_ADJACENT, false);
-        e.set_prediction(false).unwrap();
-        type_syls_in(&mut e, layout, &[UNKNOWN]);
-        let o = press(&mut e, KeyKind::Space);
-        window_list(&mut e, o)
-    };
-    assert!(list(Layout::Standard).iter().any(|w| w == "憋"), "premise: the standard layout reads the adjacent table");
-    let eten = list(Layout::Eten);
-    assert!(!eten.is_empty() && !eten.iter().any(|w| w == "憋"), "ETen: {eten:?}");
+    let mut e = engine(Layout::Standard, ONE | FUZZY_ADJACENT, false);
+    e.set_prediction(false).unwrap();
+    type_syls_in(&mut e, Layout::Standard, &[UNKNOWN]);
+    let o = press(&mut e, KeyKind::Space);
+    let list = window_list(&mut e, o);
+    assert!(list.iter().any(|w| w == "憋"), "{list:?}");
 }
 
 // ---- the English guard (docs/spec/keys-and-composition.md §3.3) ----
@@ -841,14 +817,15 @@ fn turning_bit_5_on_alone_keeps_what_the_adjacent_table_read() {
     assert_eq!(e.syllables(), [ONLY_ONE]);
 }
 
-/// docs/spec/decoder.md §6.4 (switching the flags mid-composition), standard and ETen: bit 5 turned off (32 -> 0, ETen 48 -> 16) stores what it read as the lexicon reading, so the text stays, the syllables only that table
+/// docs/spec/decoder.md §6.4 (switching the flags mid-composition): bit 5 turned off stores what it read as the lexicon reading, so the text stays, the syllables only that table
 /// knew (ㄋㄟ) have a path, and the standard keyboard's neighbour table never shows through: no 憋 for ㄅㄩ, no 伈 for ㄒㄧㄟˇ in the window.
 #[test]
 fn turning_bit_5_off_keeps_the_text_and_never_leaks_the_adjacent_table() {
     premises();
     let typed = ["ㄨㄛˇ", SLIP, "ㄑㄩˋ"];
-    for (layout, from, to) in [(Layout::Standard, 32, 0), (Layout::Eten, 32, 0), (Layout::Eten, 48, 16), (Layout::Standard, 48, 0)] {
-        let what = format!("{} {from} -> {to}", lname(layout));
+    for (from, to) in [(32, 0), (48, 0)] {
+        let layout = Layout::Standard;
+        let what = format!("{from} -> {to}");
         let (mut e, shown) = composed(layout, from, &typed);
         assert_eq!(shown, "我想去", "{what}");
         switch(&mut e, to, &shown, &what);
@@ -860,15 +837,8 @@ fn turning_bit_5_off_keeps_the_text_and_never_leaks_the_adjacent_table() {
         press(&mut e, KeyKind::Esc);
         finish(&mut e, layout, &what);
     }
-    for (layout, from, to) in [(Layout::Eten, 32, 0), (Layout::Eten, 48, 16), (Layout::Standard, 32, 0)] {
-        let what = format!("{} {UNKNOWN} {from} -> {to}", lname(layout));
-        let (mut e, shown) = composed(layout, from, &[UNKNOWN]);
-        switch(&mut e, to, &shown, &what);
-        assert!(shown != "憋" || layout == Layout::Standard, "{what}");
-        let o = press(&mut e, KeyKind::Space);
-        let list = window_list(&mut e, o);
-        assert!(layout == Layout::Standard || !list.iter().any(|w| w == "憋"), "{what}: {list:?}");
-    }
+    let (mut e, shown) = composed(Layout::Standard, 32, &[UNKNOWN]);
+    switch(&mut e, 0, &shown, "ㄅㄩ 32 -> 0");
     // ㄋㄟ, which only the one-symbol table knows, is stored too: turning bit 5 off must not leave a syllable no decoder path covers.
     let (mut e, shown) = composed(Layout::Standard, 32, &[ONLY_ONE]);
     switch(&mut e, 0, &shown, "ㄋㄟ 32 -> 0");

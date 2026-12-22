@@ -50,7 +50,7 @@ final class NoticeCount: @unchecked Sendable {
 /// empty. Real Resources, the real core, a builder the tests complete by hand (`HeldPackBuilder`). The word ㄕㄣˊ ㄧㄡˊ ㄕˇ is 榊遊矢 with the ACG pack and something else without it.
 @MainActor
 final class PackSwitchTests: XCTestCase {
-    static let word = Layouts.keys("ㄕㄣˊ ㄧㄡˊ ㄕˇ", eten: false)
+    static let word = Layouts.keys("ㄕㄣˊ ㄧㄡˊ ㄕˇ")
     static let withPack = "榊遊矢"
 
     struct Rig {
@@ -338,36 +338,6 @@ final class PackSwitchTests: XCTestCase {
         r.controller.type("s")
         XCTAssertFalse(r.controller.panel.visible, "the new engine has prediction off")
         XCTAssertFalse(r.shell.predictionOn)
-    }
-
-    // i. a layout change is built here and now; the build that was running is for the old layout.
-    func testLayoutChangeMakesTheRunningBuildStale() throws {
-        let r = try rig()
-        let log = OrderLog()
-        let real = PackBuildOps().newShared
-        r.shell.packBuildOps.newShared = { a, b, c, d in
-            let out = real(a, b, c, d)
-            log.add("newShared")
-            return out
-        }
-        r.shell.sharedFree = { log.add("sharedFree"); shanjie_shared_free($0) }
-        weak var before = r.shell.engine
-        let base = r.shell.engineBuilds
-        r.shell.setAcgPack(false)
-        r.shell.selectLayout(.eten)
-        XCTAssertTrue(r.shell.engine !== before, "the layout is built at once")
-        XCTAssertEqual(r.shell.packMask, 28)
-        XCTAssertEqual(r.shell.loadedPackMask & CoreEngine.packACG, 0, "with the mask of now")
-        XCTAssertEqual(log.all, [], "the running build's shared parts are not freed by the layout change")
-        let current = r.shell.engine
-        r.builder.runWork()
-        XCTAssertEqual(log.all, ["newShared", "sharedFree"])
-        r.builder.deliver()
-        XCTAssertTrue(r.shell.engine === current, "the stale result was freed, not swapped in")
-        XCTAssertEqual(r.shell.engineBuilds - base, 2, "the layout's build and the stale one")
-        XCTAssertEqual(r.builder.received, 1)
-        r.builder.flushDisposed()
-        XCTAssertEqual(r.shell.engineCounter.live, 1)
     }
 
     // j. every handle is freed exactly once.
