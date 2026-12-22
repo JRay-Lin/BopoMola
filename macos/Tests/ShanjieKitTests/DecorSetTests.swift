@@ -63,8 +63,9 @@ final class DecorSetTests: XCTestCase {
         XCTAssertTrue(zip(first, second).allSatisfy { $0 === $1 })
     }
 
-    /// The bar is laid out on every key for as long as the input method runs, so laying it out must not leave anything behind: counts the
-    /// heap blocks in use over many keys and commits. A new image view per layout leaves about 11 blocks each time.
+    /// The bar is laid out on nearly every key for as long as the input method runs, so laying it out must not leave anything behind: counts the
+    /// heap blocks in use over many keys and commits. Making the mark anew per layout leaves about 11 blocks each time here:
+    /// what AppKit keeps of the image view, and layers that wait for a Core Animation commit this loop never reaches.
     func testLayingOutTheBarLeavesNoHeapBlocksBehind() {
         func blocks() -> Int {
             var s = malloc_statistics_t()

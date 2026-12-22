@@ -23,9 +23,9 @@ public final class FilledView: NSView {
 /// The collapsed bar's expand mark (docs/spec/macos-shell.md §8.5): a separator line and a chevron, both secondary, at the bar's right end.
 /// Display only: the bar expands with the down arrow; a click on it does nothing.
 ///
-/// The two views are made once and only moved. AppKit keeps four `NSKeyValueDependency` records (about 0.6 KB) for every `NSImageView` that
-/// was ever added to a view, after the image view itself is gone (macOS 26.6.2 and 27.2.1), and the bar is laid out on every key: a new image
-/// view each time grew the process for as long as it ran.
+/// The two views are made once and only moved. For every `NSImageView` that was shown in a visible window AppKit keeps four
+/// `NSKeyValueDependency` records (about 0.6 KB) after the image view itself is gone (macOS 26.6.2 and 27.2.1), and the bar is laid out on
+/// nearly every key: a new image view each time grew the process for as long as it ran.
 @MainActor
 public final class BarMark {
     private let line = FilledView(frame: .zero, color: .separatorColor)
