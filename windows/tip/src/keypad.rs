@@ -95,6 +95,8 @@ pub const fn scale_dip(dip: i32, dpi: u32) -> i32 {
 pub enum KeypadAction {
     Insert(SymbolUnits),
     Close,
+    /// Emitted when an in-window redraw/present fails fail-closed so the TIP clears any `Suspended` candidate state.
+    Aborted,
 }
 
 /// Owned UTF-16 symbol buffer that zeroes itself on `Drop` (`R2` defense-in-depth, omits `Debug`).
@@ -336,6 +338,7 @@ pub struct KeypadLayout {
     pub tab_next: Rect,
     pub tabs: Vec<(usize, Rect)>,
     pub cells: Vec<(usize, Rect)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub scrollbar_track: Option<Rect>,
     pub scrollbar_thumb: Option<Rect>,
 }
@@ -761,10 +764,11 @@ mod win_impl {
     }
 
     fn with_categories<R>(f: impl FnOnce(&[KeypadCategory]) -> R) -> Option<R> {
+        let mut f = Some(f);
         #[cfg(test)]
         {
             let override_res = TEST_CATEGORIES.with(|c| {
-                c.borrow().as_ref().map(|opt| opt.as_deref().map(&f))
+                c.borrow().as_ref().map(|opt| opt.as_deref().map(|cats| f.take().unwrap()(cats)))
             });
             if let Some(res) = override_res {
                 return res;
@@ -774,7 +778,7 @@ mod win_impl {
             let dir = dll::module_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))?;
             load_categories_from_dir(&dir)
         });
-        cats.as_deref().map(f)
+        cats.as_deref().map(f.take().unwrap())
     }
 
     /// True iff `data\lexicon\chewing-symbols.dat` loaded and parsed at least one category.
@@ -1326,7 +1330,20 @@ mod win_impl {
         }
     }
 
-    fn redraw_current() -> bool {
+    fn abort_on_redraw_failure(notify: bool) {
+        let cb = if notify {
+            STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().and_then(|st| st.on_action.clone())))
+        } else {
+            None
+        };
+        // Fail closed: hide the keypad first so stale `st.layout` can never be clicked against mutated `st.nav`.
+        hide();
+        if let Some(cb) = cb {
+            dispatch_action(cb, KeypadAction::Aborted);
+        }
+    }
+
+    fn redraw_current(notify_on_abort: bool) -> bool {
         let snap = STATE.with(|s| {
             let Ok(g) = s.try_borrow() else { return None };
             let st = g.as_ref()?;
@@ -1340,7 +1357,7 @@ mod win_impl {
         };
         let _dpi = DpiScope::enter();
         let Some((d2d, dw)) = factories() else {
-            hide();
+            abort_on_redraw_failure(notify_on_abort);
             return false;
         };
         let light = light_theme();
@@ -1354,7 +1371,7 @@ mod win_impl {
         })
         .flatten();
         let Some((layout, frame, nav)) = built else {
-            hide();
+            abort_on_redraw_failure(notify_on_abort);
             return false;
         };
         if present(hwnd, &frame, x, y) {
@@ -1370,8 +1387,7 @@ mod win_impl {
             });
             true
         } else {
-            // Fail closed: hide the keypad so stale `st.layout` can never be clicked against mutated `st.nav`.
-            hide();
+            abort_on_redraw_failure(notify_on_abort);
             false
         }
     }
@@ -1520,7 +1536,7 @@ mod win_impl {
                         }
                     }
                     if need_redraw {
-                        redraw_current();
+                        let _ = redraw_current(true);
                     }
                     LRESULT(0)
                 }
@@ -1535,7 +1551,7 @@ mod win_impl {
                         st.hover.take().is_some() && st.shown
                     });
                     if need_redraw {
-                        redraw_current();
+                        let _ = redraw_current(true);
                     }
                     LRESULT(0)
                 }
@@ -1602,12 +1618,12 @@ mod win_impl {
                     match outcome {
                         ClickOutcome::None => {}
                         ClickOutcome::LocalRedraw => {
-                            let _ = redraw_current();
+                            let _ = redraw_current(true);
                         }
                         ClickOutcome::Dispatch(cb, action) => match action {
-                            KeypadAction::Close => dispatch_action(cb, action),
+                            KeypadAction::Close | KeypadAction::Aborted => dispatch_action(cb, action),
                             KeypadAction::Insert(_) => {
-                                if redraw_current() {
+                                if redraw_current(true) {
                                     dispatch_action(cb, action);
                                 }
                             }
@@ -1632,7 +1648,7 @@ mod win_impl {
                         moved
                     });
                     if changed {
-                        redraw_current();
+                        let _ = redraw_current(true);
                     }
                     LRESULT(0)
                 }
@@ -1678,7 +1694,7 @@ mod win_impl {
                                     }
                                 }
                             });
-                            redraw_current();
+                            let _ = redraw_current(true);
                         }
                     }
                     LRESULT(0)
@@ -1717,7 +1733,7 @@ mod win_impl {
                 WM_SETTINGCHANGE => {
                     if is_immersive_color_set(lparam) {
                         LIGHT_THEME.store(-1, Ordering::Relaxed);
-                        redraw_current();
+                        let _ = redraw_current(true);
                     }
                     // SAFETY: default procedure outside `STATE` borrow.
                     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1977,8 +1993,8 @@ mod win_impl {
     }
 
     /// Applies one local keyboard navigation step (`Left`/`Right`/`Up`/`Down`/`Tab`/`Shift+Tab`/`PageUp`/`PageDown`)
-    /// and redraws (zero IPC).
-    pub fn handle_nav(nav_key: KeypadNavKey) {
+    /// and redraws (zero IPC). Returns `false` if redraw failed and the keypad was closed fail-closed.
+    pub fn handle_nav(nav_key: KeypadNavKey) -> bool {
         let changed = STATE.with(|s| {
             let Ok(mut g) = s.try_borrow_mut() else { return false };
             let Some(st) = g.as_mut() else { return false };
@@ -1988,7 +2004,9 @@ mod win_impl {
             with_categories(|cats| st.nav.apply_nav(nav_key, cats)).unwrap_or(false)
         });
         if changed {
-            redraw_current();
+            redraw_current(false)
+        } else {
+            is_open()
         }
     }
 

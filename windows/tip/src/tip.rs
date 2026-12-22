@@ -5188,6 +5188,12 @@ impl TextService_Impl {
         guard::run(
             (),
             || {
+                if matches!(action, keypad::KeypadAction::Aborted) {
+                    // Fail-closed redraw abort inside `keypad.rs`: always route through the Invariant 3 choke point
+                    // so `CandSuspendState::Suspended` is never orphaned.
+                    self.close_keypad_and_maybe_resume_cand(false, None);
+                    return;
+                }
                 if !self.active.get()
                     || self.thread_unfocused.get()
                     || client::blocked()
@@ -5223,6 +5229,9 @@ impl TextService_Impl {
                     }
                     keypad::KeypadAction::Insert(units) => {
                         self.insert_keypad_symbol(&ctx, units.as_slice());
+                    }
+                    keypad::KeypadAction::Aborted => {
+                        self.close_keypad_and_maybe_resume_cand(false, None);
                     }
                 }
             },
@@ -5587,6 +5596,9 @@ impl TextService_Impl {
                 let ctx = ctx.clone();
                 self.on_key_focus_reconcile(&ctx);
                 let _ = self.sync_observed_openclose();
+                if !keypad::is_open() {
+                    return Ok(true);
+                }
                 return self.handle_keypad_hotkey_down(&ctx, false);
             }
             if !self.active.get() || client::blocked() || client::has_pending_key() {
@@ -6608,7 +6620,9 @@ impl TextService_Impl {
                         return Ok(true);
                     }
                     other => {
-                        keypad::handle_nav(other);
+                        if !keypad::handle_nav(other) {
+                            self.close_keypad_and_maybe_resume_cand(false, None);
+                        }
                         return Ok(true);
                     }
                 }
@@ -6617,6 +6631,10 @@ impl TextService_Impl {
                 // candidate window is Suspended -> close keypad & restore candidate window BEFORE forwarding to core.
                 let _ = self.close_keypad_and_maybe_resume_cand(true, Some(&ctx));
             }
+        } else if self.is_suspended_cand() {
+            // Defense-in-depth (Invariant 3): if anything closed the keypad HWND outside the choke point,
+            // never leave `CandSuspendState::Suspended` orphaned across subsequent keystrokes.
+            let _ = self.close_keypad_and_maybe_resume_cand(true, Some(&ctx));
         }
         if !ctx_usable {
             self.last_char_kind.set(LastCharKind::Unknown);
@@ -12778,6 +12796,20 @@ mod tests {
                 "cross-context close must never resume suspended candidates onto another ITfContext"
             );
             assert!(!svc.is_suspended_cand(), "refused cross-context resume must clear cand_suspend");
+
+            // 8. `KeypadAction::Aborted` (fail-closed redraw failure inside `keypad.rs`) routes through
+            // `close_keypad_and_maybe_resume_cand(false, None)` and clears `CandSuspendState::Suspended`.
+            svc.set_sel_state(true, Some(&ctx_a));
+            let range_a2: ITfRange = ComObject::new(MockRange { ctx: ctx_a.clone() }).to_interface();
+            let comp_a2: ITfComposition = ComObject::new(MockComposition { range: range_a2 }).to_interface();
+            *svc.comp.borrow_mut() = Some(Comp {
+                composition: comp_a2,
+                ctx: ctx_a.clone(),
+            });
+            svc.set_cand_suspend(CandSuspendState::Suspended(make_show(0x4E07)));
+            svc.handle_keypad_action(keypad::KeypadAction::Aborted);
+            assert!(!svc.is_suspended_cand(), "KeypadAction::Aborted must clear cand_suspend (Invariant 3)");
+            assert!(svc.comp.borrow().is_none(), "KeypadAction::Aborted must tear down orphaned composition");
 
             rig.svc.deactivate().unwrap();
             svc.deactivate().unwrap();

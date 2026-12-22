@@ -1928,6 +1928,7 @@ pub fn present_ui_with_retain(
 
 /// Presents `v` through `ITfUIElementMgr` / D2D with `retain = false`, returning `(layout_retry_show, visible)`.
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn present_ui(mgr: Option<&ITfUIElementMgr>, v: Show, on_action: Option<ActionCb>) -> (Option<Show>, bool) {
     let (visible, needs_retry, retained) = present_ui_with_retain(mgr, v, on_action, false);
     let retry = if needs_retry { retained } else { None };
