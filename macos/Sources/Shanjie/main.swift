@@ -471,6 +471,8 @@ func runServer() -> Never {
 #if SHANJIE_TIMING
     Timing.start()
 #endif
+    // SPIKE ghost text: the overlay on and the small model ordering the row, from the first launch.
+    UserDefaults.standard.register(defaults: ["ghostSpike": 1, "predictionModel": true])
     // docs/spec/macos-shell.md §2.2: the engine is built after the IMK server exists.
     App.shell = Shell(
         resources: resources.absoluteURL, panel: CandidatePanelAdapter(),
@@ -490,6 +492,9 @@ func runServer() -> Never {
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
         shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
+    App.shell?.ghostPanel = GhostAdapter()
+    App.shell?.ghostScreen = ScreenAdapter()
+    if #available(macOS 26.0, *) { App.shell?.ghostCompleter = AppleCompleter() }
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

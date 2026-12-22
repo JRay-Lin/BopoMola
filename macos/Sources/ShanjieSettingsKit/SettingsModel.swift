@@ -133,6 +133,7 @@ public final class SettingsModel: ObservableObject {
     /// The grey "資料更新至 …" line under the 動漫與遊戲詞 toggle (docs/spec/lexicon-and-packs.md §4.5); `nil` for no line.
     public var acgDataLine: String? { snapshot.acgDataDate.map(MenuText.acgDataDate) }
     public var glassTint: Double { snapshot.glassTint }
+    public var ghostStrength: Int { snapshot.ghostStrength }
     /// The 候選窗方向 control (docs/spec/macos-shell.md §8.6.1): true is 直排.
     public var candidateVertical: Bool { snapshot.bool(.candidateVertical) }
     /// 從游標右側選字 (docs/spec/keys-and-composition.md §6.1).
@@ -153,6 +154,7 @@ public final class SettingsModel: ObservableObject {
     // MARK: commands
 
     /// The secure-input, backup and cannot-save rows have no notification: re-read when the window becomes key.
+    public func performScreen(_ a: ScreenAction) { backend.send(.screen(a)) }
     public func refreshExternal() { backend.send(.refreshExternal) }
     public func setDiagLog(_ on: Bool) { backend.send(.setDiagLog(on)) }
     /// 複製診斷紀錄…: the input method exports now and keeps that text; the sheet shows it.
@@ -242,6 +244,7 @@ public final class SettingsModel: ObservableObject {
     /// 恢復預設.
     public func resetShuangpinScheme() { backend.send(.resetShuangpinScheme) }
     public func setBackupExcluded(_ on: Bool) { backend.send(.setBackupExcluded(on)) }
+    public func setGhostStrength(_ v: Int) { set(.ghostStrength(v)) }
     public func setGlassTint(_ v: Double) { set(.glassTint(v.isFinite ? min(max(v, 0), 1) : 0)) }
     public func setCandidateVertical(_ on: Bool) { set(.bool(.candidateVertical, on)) }
     public func setCandidateForward(_ on: Bool) { set(.bool(.candidateForward, on)) }

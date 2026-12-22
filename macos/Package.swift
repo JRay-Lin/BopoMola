@@ -59,6 +59,8 @@ let package = Package(
             dependencies: ["ShanjieSettingsKit"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        // SPIKE screen context: 善解讀畫面.app (scripts/spike-screen.sh), never in the input method's bundle.
+        .executableTarget(name: "ShanjieScreen", dependencies: ["ShanjieSettingsKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
         // 安裝善解輸入法.app; AppKit only, the window is built in code.
         .executableTarget(
             name: "ShanjieInstaller",

@@ -255,7 +255,7 @@ final class SettingsLauncher {
                 if throttled(c, Self.debounce) { continue }
                 host.apply(c)
             case .set(.shuangpinScheme), .diagPreview, .install, .openNotificationSettings, .clearLearning, .importShuangpin,
-                 .resetShuangpinScheme:
+                 .resetShuangpinScheme, .screen:
                 if throttled(c, Self.heavyInterval) { continue }
                 host.apply(c)
             default: host.apply(c)

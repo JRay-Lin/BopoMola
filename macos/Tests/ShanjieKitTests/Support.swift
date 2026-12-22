@@ -248,6 +248,7 @@ final class FakeClient: TextClient {
     /// S4: the document's text before anything this client received; the insertion point is
     /// after `before + text`.
     var before = ""
+    var isNativeField = false
     /// Overrides for the left-context tests: no insertion point, or marked text left over.
     var selectedOverride: NSRange?
     var markedOverride: NSRange?

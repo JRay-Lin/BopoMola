@@ -47,6 +47,8 @@ public enum SettingChange: Equatable, Sendable {
     case halfPunctBit(bit: Int, on: Bool)
     /// 候選窗玻璃深淺, finite and in 0...1.
     case glassTint(Double)
+    /// 灰字深淺 (SPIKE ghost text): 0 淡, 1 中, 2 深.
+    case ghostStrength(Int)
 
     public static let fuzzyBits = 0..<6
     public static let halfPunctBits = 0..<27
@@ -74,6 +76,7 @@ public enum SettingsCommand: Equatable, Sendable {
     case resetShuangpinScheme
     case resetHalfPunctMask
     case refreshExternal
+    case screen(ScreenAction)
 
     /// A bundle ID is at most this long on the wire (the system's are far shorter).
     public static let maxBundleLength = 255
@@ -103,6 +106,7 @@ extension SettingsCommand {
             case .fuzzy(let bit, let on): o["k"] = "fuzzy"; o["bit"] = bit; o["v"] = on
             case .halfPunctBit(let bit, let on): o["k"] = "halfPunctBit"; o["bit"] = bit; o["v"] = on
             case .glassTint(let v): o["k"] = "glassTint"; o["v"] = v
+            case .ghostStrength(let v): o["k"] = "ghostStrength"; o["v"] = v
             }
         case .clearLearning: o = ["t": "clearLearning"]
         case .setBackupExcluded(let v): o = ["t": "setBackupExcluded", "v": v]
@@ -121,6 +125,7 @@ extension SettingsCommand {
         case .resetShuangpinScheme: o = ["t": "resetShuangpinScheme"]
         case .resetHalfPunctMask: o = ["t": "resetHalfPunctMask"]
         case .refreshExternal: o = ["t": "refreshExternal"]
+        case .screen(let a): o = ["t": "screen", "v": a.rawValue]
         }
         // Only strings, Bools, Ints and finite Doubles go in, so this never throws (a NaN tint is never encoded: the model clamps).
         return (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])) ?? Data()
@@ -174,6 +179,11 @@ extension SettingsCommand {
                 guard range.contains(bit) else { throw SettingsWireError.badField }
                 let on = try bool("v")
                 return .set(k == "fuzzy" ? .fuzzy(bit: bit, on: on) : .halfPunctBit(bit: bit, on: on))
+            case "ghostStrength":
+                try keys(["k", "v"])
+                let v = try int("v")
+                guard (0...2).contains(v) else { throw SettingsWireError.badField }
+                return .set(.ghostStrength(v))
             case "glassTint":
                 try keys(["k", "v"])
                 guard let n = o["v"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { throw SettingsWireError.badField }
@@ -191,6 +201,7 @@ extension SettingsCommand {
             let b = try string("bundle")
             guard !b.isEmpty, b.utf8.count <= SettingsCommand.maxBundleLength else { throw SettingsWireError.badField }
             return .removeAppProfile(b)
+        case "screen": try keys(["v"]); return .screen(try raw("v", ScreenAction.self))
         case "copyDiag": try keys(["id"]); return .copyDiag(id: try int("id"))
         default:
             let bare: [String: SettingsCommand] = [
@@ -244,6 +255,7 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public var spaceBehavior = SpaceBehavior.original
     public var spaceBehaviorEnabled = true
     public var glassTint = 0.0
+    public var ghostStrength = 1
     public var profileMode = ProfileMode.auto
     public var appProfiles: [AppProfileRow] = []
     public var showsAbbreviation = true
@@ -263,6 +275,10 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
 public struct SettingsStatus: Codable, Equatable, Sendable {
     public var backupExcluded = false
     public var pausedSecure = false
+    /// 善解讀畫面.app answered, and what it may do.
+    public var screenHelper = false
+    public var screenAccessibility = false
+    public var screenCapture = false
     public var unavailable = false
     public var diagLog = true
     public var diagLogEmpty = true

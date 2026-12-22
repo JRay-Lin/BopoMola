@@ -30,12 +30,176 @@ public protocol TextClient: AnyObject {
     func caretRect() -> NSRect?
     /// docs/spec/macos-shell.md §2.3, §8.1: the light or dark appearance of the view being typed into, `nil` if unknown.
     var appearance: NSAppearance? { get }
+    /// SPIKE ghost text: where the text after the composition cursor starts and the font there; nil when text follows.
+    func ghostAnchor(cursor: Int, preedit: String) -> (rect: NSRect, font: NSFont?)?
+    /// SPIKE ghost text: the color of the marked text, nil when the client does not say.
+    var markedTextColor: NSColor? { get }
+    /// SPIKE ghost text: an AppKit text field, not a web page.
+    var isNativeField: Bool { get }
     /// docs/spec/macos-shell.md §8.1: the window level of the window being typed into (`IMKTextInput.windowLevel()` in the app),
     /// `nil` if unknown.
     var windowLevel: Int? { get }
 }
 
+/// SPIKE ghost text (throwaway): the overlay drawing.
+@MainActor
+public protocol GhostPanel: AnyObject {
+    func show(_ text: String, at rect: NSRect, font: NSFont?, color: NSColor, level: Int)
+    func hide()
+}
+
+/// SPIKE ghost text (throwaway): writes on from the text before the cursor. `done` gets the raw reply, nil when there is none; a new
+/// call or `cancel` drops the one before it.
+@MainActor
+public protocol GhostCompleter: AnyObject {
+    func complete(_ context: String, screen: String, done: @escaping @MainActor (String?) -> Void)
+    func cancel()
+}
+
+/// SPIKE screen context (throwaway): the text around the caret in the window being typed into, nil when there is none.
+@MainActor
+public protocol GhostScreen: AnyObject {
+    func read(caret: NSRect, done: @escaping @MainActor (ScreenText?) -> Void)
+    /// Not called when the helper does not answer.
+    func permissions(_ done: @escaping @MainActor (_ accessibility: Bool, _ screen: Bool) -> Void)
+    func perform(_ action: ScreenAction)
+}
+
+/// SPIKE ghost text (throwaway): 0 off, 1 overlay, 2 the system's marked-text attribute. Ctrl+Cmd+J cycles.
+@MainActor
+public enum GhostSpike {
+    static let names = ["灰字：關", "灰字：A 浮動圖層", "灰字：B 系統標記"]
+    static var mode: Int {
+        get { min(max(UserDefaults.standard.integer(forKey: "ghostSpike"), 0), 2) }
+        set { UserDefaults.standard.set(newValue, forKey: "ghostSpike") }
+    }
+
+    /// The settings window's 灰字深淺, 0...2; 中 until chosen.
+    static var strength: Int {
+        get { min(max(UserDefaults.standard.object(forKey: "ghostStrength") as? Int ?? 1, 0), 2) }
+        set { UserDefaults.standard.set(newValue, forKey: "ghostStrength") }
+    }
+
+    /// The overlay's color: the app's own text color, fainter. Without one, white or black by the client's appearance, or in a
+    /// browser, whose pages choose their background themselves, a gray that reads on both. Fixed numbers, not a system color: Safari's
+    /// address bar turned `placeholderTextColor` into an opaque dark gray on light and dark alike (screenshots of 2026-12-22).
+    static func color(text: NSColor?, appearance: NSAppearance?, browser: Bool, strength: Int) -> NSColor {
+        let alpha: CGFloat = [0.25, 0.4, 0.55][strength]
+        let appearance = appearance ?? NSApplication.shared.effectiveAppearance
+        var own: NSColor?
+        appearance.performAsCurrentDrawingAppearance { own = text?.usingColorSpace(.sRGB) }
+        if let own { return own.withAlphaComponent(alpha) }
+        if browser { return NSColor(srgbRed: 0.5, green: 0.5, blue: 0.5, alpha: 1) }
+        let white: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 1 : 0
+        return NSColor(srgbRed: white, green: white, blue: white, alpha: alpha)
+    }
+
+    /// The core does not say where a row item starts, so the part already on screen is guessed from the overlap.
+    /// What the overlay learned about a client. `zeroIsEnd`: Chromium apps answer index 0 with the first character's right edge (Orca,
+    /// 2026-12-22), others with its left edge; later indexes are the left edge in both. `sizes`: by line height, with the number of
+    /// characters the size was measured over.
+    public struct Metrics {
+        public var zeroIsEnd = false
+        public var sizes: [CGFloat: (size: CGFloat, span: Int)] = [:]
+        /// By line height, how much smaller the text on screen is than the text the client measures. xterm.js (Orca's terminal) hands an
+        /// input method a hidden 16 pt field, whatever size the terminal draws.
+        public var shrink: [CGFloat: CGFloat] = [:]
+        public init(zeroIsEnd: Bool = false, sizes: [CGFloat: (size: CGFloat, span: Int)] = [:]) { self.zeroIsEnd = zeroIsEnd; self.sizes = sizes }
+    }
+
+    /// The overlay's place, right of `text`, and its font size. `rect` is the client's rectangle for a UTF-16 index of `text`. A
+    /// full-width character is as wide as the font size, so the distance between them is the size the app draws; its font attribute is
+    /// not (12 pt reported for 16 pt text). Clients round to whole points, so the longest run of full-width characters is measured.
+    public static func anchor(text: String, metrics m: inout Metrics, rect: (Int) -> NSRect) -> (rect: NSRect, size: CGFloat, measured: Bool)? {
+        guard let tail = text.last else { return nil }
+        let end = text.utf16.count - String(tail).utf16.count
+        let last = rect(end)
+        guard last.origin != .zero else { return nil }
+        func sameLine(_ r: NSRect) -> Bool { r.origin != .zero && abs(r.minY - last.minY) < 1 }
+        if end >= 1 {
+            let zero = rect(0), one = end == 1 ? last : rect(1)
+            // Not equality: in a terminal the two are up to 2 pt apart.
+            if let first = text.first, isWide(first), zero.origin != .zero, one.origin != .zero, abs(zero.minY - one.minY) < 1 {
+                m.zeroIsEnd = abs(zero.minX - one.minX) < last.height * 0.3
+                // The hidden field is as wide as the text on screen: index 0 stops at its edge, index 1 at the hidden character's end,
+                // or before it once the field has scrolled. So the largest difference seen is the real one.
+                let over = one.minX - zero.minX
+                if m.zeroIsEnd, over > 0.5 { m.shrink[last.height] = max(over, m.shrink[last.height] ?? 0) }
+                // Every character in its place, nothing scrolled: an ordinary field with the same line height.
+                if over == 0, end >= 2, let size = m.sizes[last.height]?.size, text.allSatisfy(isWide),
+                   abs(last.minX - zero.minX - size * CGFloat(end - 1)) < 0.6 { m.shrink[last.height] = nil }
+            }
+        }
+        let run = text.reversed().prefix { isWide($0) && String($0).utf16.count == 1 }.count
+        var begin = max(text.utf16.count - run, end == 1 && !m.zeroIsEnd ? 0 : 1)
+        if begin < end, !sameLine(rect(begin)) { begin = max(begin, end - 1) }
+        var measured = false
+        if run >= 2, begin < end {
+            let from = rect(begin), step = (last.minX - from.minX) / CGFloat(end - begin)
+            if sameLine(from), step > last.height * 0.5, step < last.height * 1.2 {
+                measured = true
+                let known = m.sizes[last.height]
+                // A larger difference than rounding allows is another field's size.
+                if known == nil || end - begin >= known!.span || abs(step - known!.size) > 1 / CGFloat(end - begin) + 0.1 { m.sizes[last.height] = (step, end - begin) }
+            }
+        }
+        var size = m.sizes[last.height]?.size ?? last.height * 0.82
+        func width(_ t: Substring) -> CGFloat {
+            t.reduce(0) { $0 + (isWide($1) ? size : (String($1) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size)]).width) }
+        }
+        var x = last.minX + (end == 0 && m.zeroIsEnd ? 0 : width(text.suffix(1)))
+        if m.zeroIsEnd, let shrink = m.shrink[last.height] {
+            size = (size - shrink).rounded()
+            let zero = rect(0)
+            if sameLine(zero) { x = zero.minX + width(text.dropFirst()) }
+        }
+        return (NSRect(x: x, y: last.minY, width: 0, height: last.height), size, measured)
+    }
+
+    static func isWide(_ c: Character) -> Bool {
+        guard let v = c.unicodeScalars.first?.value else { return false }
+        return (0x2E80...0x9FFF).contains(v) || (0xFF01...0xFF60).contains(v) || v >= 0x20000
+    }
+
+    /// The model's reply as text to insert: one line, without the tail of `context` it repeats.
+    static func clean(_ raw: String, context: String) -> String {
+        var t = (raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: "「」『』\"…"))
+        for n in stride(from: min(t.count, context.count), to: 0, by: -1) where context.hasSuffix(t.prefix(n)) {
+            t = String(t.dropFirst(n))
+            break
+        }
+        while let c = t.last, "。，、！？.,!?".contains(c) { t.removeLast() }
+        // It quoted a sentence of the screen that holds what was typed (能不能 → 林經理能不能出席): what follows is the answer.
+        for n in stride(from: min(6, context.count), to: 1, by: -1) {
+            if let r = t.range(of: String(context.suffix(n))), r.lowerBound > t.startIndex { t = String(t[r.upperBound...]); break }
+        }
+        // The model wrote the sentence again (這是 → 這就是, 請問一下 → 請問您) instead of what comes next.
+        let sentence = context.split { "。，、！？；：.,!?\n".contains($0) }.last ?? ""
+        if sentence.count >= 2, t.count >= 2 {
+            var rest = sentence.suffix(2)
+            for c in t.prefix(4) where c == rest.first { rest = rest.dropFirst() }
+            if rest.isEmpty || t.hasPrefix(sentence.prefix(2)) { return "" }
+        }
+        return t.count <= 14 ? t : ""
+    }
+
+    static func text(_ o: CoreOutput, unfinished: Int, chained: Bool) -> String {
+        guard mode != 0, o.selected == -1, let word = o.candidates.first, o.englishRunLength == 0,
+              Int(o.cursorUTF16) == o.preedit.utf16.count else { return "" }
+        let shown = String(decoding: Array(o.preedit.utf16).dropLast(unfinished), as: UTF16.self)
+        if chained && unfinished == 0 { return word }
+        for n in stride(from: min(word.count, shown.count), to: 0, by: -1) where shown.hasSuffix(word.prefix(n)) {
+            return String(word.dropFirst(n))
+        }
+        return unfinished > 0 ? word : "→" + word
+    }
+}
+
 extension TextClient {
+    public func ghostAnchor(cursor: Int, preedit: String) -> (rect: NSRect, font: NSFont?)? { nil }
+    public var markedTextColor: NSColor? { nil }
+    public var isNativeField: Bool { false }
     /// A client that cannot tell shows no hint.
     public func caretRect() -> NSRect? { nil }
     /// A client that cannot tell gets the default level.
@@ -1211,6 +1375,27 @@ public final class Shell {
     private var predWaitSeq = 0
     /// Whether the panel shows a passive prediction row now (no window, no entered row, no hint).
     private(set) var rowShown = false
+    /// SPIKE ghost text.
+    public var ghostPanel: GhostPanel?
+    var ghost = ""
+    var ghostChained = false
+    var ghostHidesRow = false
+    public var ghostCompleter: GhostCompleter?
+    /// The text before the composition (nil: not to be read, so the model gets nothing), accepted model text shown after the
+    /// composition, and the last answered or running request.
+    var ghostLeft: String?
+    /// The composition is in Safari's own address bar, which completes in the same place: the list is shown instead.
+    var ghostOff = false
+    var ghostTail = ""
+    var ghostAsk: (context: String, reply: String?)?
+    public var ghostScreen: GhostScreen?
+    /// What the screen said, kept in memory only and only for the app it came from.
+    var ghostSeen: (app: String, text: ScreenText?, at: ContinuousClock.Instant)?
+    /// Read at most once per composition.
+    var ghostSeenAsked = false
+    /// Drops the reply of a read the user has moved on from.
+    var ghostSeenID = 0
+    func forgetScreen() { ghostSeen = nil; ghostSeenID += 1 }
     /// docs/spec/macos-shell.md §14.5: set when an output hid the row while a job was still coming, so that the job's apply that draws it again is counted a flicker.
     var flickerArmed = false
     /// Jobs taken from the core; the tests compare it with the frees.
@@ -1749,6 +1934,10 @@ public final class Shell {
     }
 
     func changed() { NotificationCenter.default.post(name: Shell.didChangeSettings, object: self) }
+
+    /// SPIKE ghost text: 灰字深淺. The next ghost text uses it.
+    public var ghostStrength: Int { GhostSpike.strength }
+    public func setGhostStrength(_ value: Int) { GhostSpike.strength = value; changed() }
 
     /// The slider value 0...1 (docs/spec/macos-shell.md §8.7); unset is 0. Cached like the other settings.
     public private(set) var glassTint: Double = 0
@@ -2760,6 +2949,7 @@ public final class Shell {
         hintShown = false
         rowShown = selected < 0 && !list.isEmpty
         endPredWait()
+        if ghostHidesRow && rowShown { return panel.hide() }
         panel.show(list, notes: notes, selected: selected, columns: columns, first: first, total: total, vertical: vertical,
                    lineRect: lineRect, appearance: appearance, glassTint: glassTint, level: level)
     }
@@ -2791,6 +2981,8 @@ public final class Shell {
         candidateFirst = 0
         candidateColumns = 0
         rowShown = false
+        ghostPanel?.hide()
+        ghost = ""
         endPredWait()
         panel.hide()
     }
@@ -2801,6 +2993,7 @@ public final class Shell {
             Log.shell.error("shanjie_engine_reset failed, code \(c)")
         }
         composing = false
+        ghostTail = ""
         hideCandidates()
         dropPredJobs()  // the gone owner's jobs hold its text (docs/spec/privacy.md §5.2)
     }
@@ -2847,6 +3040,15 @@ public final class Session {
             if !event.isARepeat {
                 perform(.toggleSimplifiedOutput)
                 showCaretHint(shell.simplifiedOutputOn ? "簡體中文輸出：開" : "簡體中文輸出：關")
+            }
+            return true
+        }
+        if let event, event.type == .keyDown, event.keyCode == UInt16(kVK_ANSI_J),
+           event.modifierFlags.intersection([.control, .command, .option, .shift]) == [.control, .command] {
+            if !event.isARepeat {
+                if shell.composing { finish(mode: 0) }
+                GhostSpike.mode = (GhostSpike.mode + 1) % 3
+                showCaretHint(GhostSpike.names[GhostSpike.mode])
             }
             return true
         }
@@ -2915,6 +3117,14 @@ public final class Session {
         if (shell.mode == .flypy || shell.mode == .pinyin) ? (key.kind == KeyMap.space && key.modifiers == 0) : (key.kind == KeyMap.enter || spaceCommits(key)) {
             shell.waitForRerank(session: self)
         }
+        if ghostMode != 0, shell.composing, let handled = modelKey(key) { return handled }
+        if ghostMode != 0, shell.composing, key.kind == KeyMap.tab, shell.candidateSelected < 0, shell.verticalOpen == false {
+            if key.modifiers == KeyMap.modifiers(.shift), !shell.ghost.isEmpty {
+                return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
+            }
+            if key.modifiers == 0 { return acceptGhost() }
+        }
+        shell.ghostChained = false
         return send(key)
     }
 
@@ -3058,6 +3268,7 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §2.2 order: ownership first, then the profile for this client's app.
     public func activate() {
+        shell.forgetScreen()
         let claimed = claim()
         let bundle = client.bundleIdentifier
         if claimed { shell.diag.record(.owner(bundle: DiagLog.clean(bundle))) }
@@ -3072,6 +3283,7 @@ public final class Session {
     /// Only the owner acts; a late call from any other controller does nothing at all.
     public func deactivate() {
         spacingPrev = nil
+        if shell.owner === self { shell.forgetScreen() }
         shell.hideEnglishNotice()  // docs/spec/english-mixed.md §10.3: any deactivate, owner or not, only hides the window
         // docs/spec/macos-shell.md §13.1: no bundle read here; the one this session last read.
         let left = DiagLog.Event.deactivate(bundle: DiagLog.clean(bundle), owner: shell.owner === self, english: shell.engineAscii)
@@ -3092,6 +3304,94 @@ public final class Session {
         guard shell.owner === self else { return }
         if shell.composing { finish(mode: 0) }
         shell.hideCandidates()
+    }
+
+    /// SPIKE ghost text: the keys while the model's text is offered or already accepted; nil leaves the key to the usual path.
+    private func modelKey(_ key: ShanjieKey) -> Bool? {
+        let plain = key.modifiers == 0
+        if key.kind == KeyMap.tab, plain, let ask = shell.ghostAsk {
+            guard let reply = ask.reply else { return true }  // still being written: eaten
+            if !reply.isEmpty {
+                shell.ghostTail += reply
+                redraw()
+                return true
+            }
+        }
+        guard !shell.ghostTail.isEmpty else { return nil }
+        switch key.kind {
+        case KeyMap.tab: return true
+        case KeyMap.enter where plain: finish(mode: 0); return true
+        case KeyMap.esc where plain: shell.ghostTail = ""; redraw(); return true
+        case KeyMap.backspace where plain: shell.ghostTail.removeLast(); redraw(); return true
+        default: finish(mode: 0); return nil
+        }
+    }
+
+    /// The last output again (its commit is done), after the ghost text or the accepted text changed.
+    private func redraw() {
+        guard var o = lastOutput, shell.composing else { return }
+        o.commit = ""
+        apply(o)
+    }
+    private var lastOutput: CoreOutput?
+
+    private var ghostMode: Int { shell.ghostOff ? 0 : GhostSpike.mode }
+
+    /// Reads the screen in the background at the start of a composition, unless it was read in the last three seconds. An answer that comes
+    /// while the model still works on this composition asks it again with the new text; ghost text already shown stays.
+    private func readScreen() {
+        guard ghostMode != 0, let screen = shell.ghostScreen, shell.ghostLeft != nil, !shell.ghostSeenAsked, let app = bundle else { return }
+        shell.ghostSeenAsked = true
+        guard shell.ghostSeen == nil else { return }
+        guard let caret = client.lineRect(cursor: shell.composingCursor) else { return }
+        shell.ghostSeenID += 1
+        let id = shell.ghostSeenID
+        screen.read(caret: caret) { [weak self] text in
+            guard let self, self.shell.owner === self, self.shell.ghostSeenID == id, self.bundle == app, self.shell.learningPause(bundle: app) == nil else { return }
+            let before = self.shell.ghostSeen?.text
+            self.shell.ghostSeen = (app, text, .now)
+            if text != before, self.shell.composing, let ask = self.shell.ghostAsk, ask.reply == nil {
+                self.shell.ghostCompleter?.cancel()
+                self.shell.ghostAsk = nil
+                self.redraw()
+            }
+        }
+    }
+
+    /// What the model says after `context`: its answer, "" while it is asked, nil when it has nothing and the predictor's word is shown.
+    private func modelGhost(_ o: CoreOutput, unfinished: Int) -> String? {
+        guard ghostMode != 0, let completer = shell.ghostCompleter, let left = shell.ghostLeft, !shell.engineAscii,
+              !o.preedit.isEmpty, o.selected < 0, o.englishRunLength == 0, unfinished == 0, Int(o.cursorUTF16) == o.preedit.utf16.count,
+              // Measured with 26 openings: up to 3 characters the model often rewrites them, from 4 rarely.
+              (left + o.preedit).count >= 4 else {
+            shell.ghostCompleter?.cancel()
+            shell.ghostAsk = nil
+            return nil
+        }
+        if shell.ghostSeen != nil, shell.learningPause(bundle: bundle) != nil { shell.forgetScreen() }
+        let context = left + o.preedit + shell.ghostTail
+        if let ask = shell.ghostAsk, ask.context == context { return ask.reply.map { $0.isEmpty ? nil : $0 } ?? "" }
+        shell.ghostAsk = (context, nil)
+        completer.complete(context, screen: shell.ghostSeen?.text?.about(context) ?? "") { [weak self] raw in
+            guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
+            self.shell.ghostAsk = (context, GhostSpike.clean(raw ?? "", context: context))
+            self.redraw()
+        }
+        return ""
+    }
+
+    /// SPIKE ghost text: Tab takes the first item. While the row is still being computed, entering it makes the core catch up.
+    private func acceptGhost() -> Bool {
+        // A Tab faster than the next row in a chain is eaten too: sent on, it commits when that row turns out empty.
+        if shell.ghost.isEmpty && shell.ghostChained { return true }
+        if shell.ghost.isEmpty {
+            // Nothing to accept at the end of a Tab chain: eaten, so a repeated Tab does not commit and jump to the next field.
+            guard shell.engine?.predPending() == true else { return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0)) }
+            _ = send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
+            guard shell.candidateSelected == 0 else { return true }
+        }
+        shell.ghostChained = true
+        return candidateSelected(at: 0)
     }
 
     /// A mouse click on a candidate (docs/spec/macos-shell.md §8.1): `i` is its position in the output the panel
@@ -3406,8 +3706,13 @@ public final class Session {
         // taken from the same read.
         if !shell.composing {
             spacingPrev = nil
+            shell.ghostLeft = nil
+            shell.ghostSeenAsked = false
+            if paused || shell.ghostSeen?.app != bundle || shell.ghostSeen.map({ ContinuousClock.now - $0.at > .seconds(3) }) == true { shell.forgetScreen() }
+            shell.ghostOff = GhostSpike.mode != 0 && bundle?.hasPrefix("com.apple.Safari") == true && client.isNativeField
             if key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
+                shell.ghostLeft = read.map { $0.text ?? "" }
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
                 if code != 0 { Log.shell.error("shanjie_engine_set_left_context failed, code \(code)") }
@@ -3440,7 +3745,10 @@ public final class Session {
         guard let engine = shell.engine else { return }
         applyLearningGate(engine)
         switch engine.reset(mode: mode) {
-        case .ok(let o): apply(o)
+        case .ok(var o):
+            if mode != 1 { o.commit += shell.ghostTail }
+            shell.ghostTail = ""
+            apply(o)
         case .failed(let c): _ = fail(c)
         }
     }
@@ -3464,12 +3772,21 @@ public final class Session {
         if !o.commit.isEmpty {
             insertCommit(o.commit, addSpacing: shell.spacingOn)
         }
+        lastOutput = o
+        if o.preedit.isEmpty { shell.ghostTail = "" }
+        let tail = shell.ghostTail
+        let unfinished = shell.engine?.unfinishedSpan()?.length ?? 0
+        let model = modelGhost(o, unfinished: unfinished)
+        let ghost = model ?? (tail.isEmpty && ghostMode != 0 ? GhostSpike.text(o, unfinished: unfinished, chained: shell.ghostChained) : "")
+        var anchor: (rect: NSRect, font: NSFont?)?
+        defer { showGhost(ghost, o, anchor) }
+        let inline = ghostMode == 2 ? ghost : ""
         if !o.preedit.isEmpty {
             // docs/spec/macos-shell.md §4: an unchanged composition (Tab into the prediction row) is not sent again. Chromium hands the key
             // to the page before the composition, so a page that moves focus on the key would get the text a second time.
-            let marked = Marked(text: o.preedit, cursor: o.cursorUTF16, runStart: o.englishRunStart, runLength: o.englishRunLength)
+            let marked = Marked(text: o.preedit, cursor: o.cursorUTF16, runStart: o.englishRunStart, runLength: o.englishRunLength, ghost: inline, tail: tail)
             if marked != sentMarked || !o.commit.isEmpty {
-                client.setMarkedText(Self.marked(o), selectionRange: NSRange(location: o.cursorUTF16, length: 0))
+                client.setMarkedText(Self.marked(o, ghost: inline, tail: tail), selectionRange: NSRange(location: o.cursorUTF16 + tail.utf16.count, length: 0))
 #if SHANJIE_TIMING
                 Timing.marked()
 #endif
@@ -3479,6 +3796,10 @@ public final class Session {
             clearMarkedText()
         }
         shell.composing = !o.preedit.isEmpty
+        if ghostMode == 1 && !ghost.isEmpty { anchor = client.ghostAnchor(cursor: Int(o.cursorUTF16) + tail.utf16.count, preedit: o.preedit + tail) }
+        if shell.composing { readScreen() }
+        // The row stays the engine's (Down and Shift+Tab open it); only its panel gives way to the ghost text.
+        shell.ghostHidesRow = anchor != nil || !inline.isEmpty || model == "" || !tail.isEmpty
         shell.predLog.marked(seq)
         // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
         // decided, because the decision depends on whether one is coming.
@@ -3557,15 +3878,34 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §4 and docs/spec/english-mixed.md §4.6: the preedit with a single underline, and a thick one over the open English run
     /// (clamped to the text, so a wrong range from the core can never throw).
-    static func marked(_ o: CoreOutput) -> NSAttributedString {
+    static func marked(_ o: CoreOutput, ghost: String = "", tail: String = "") -> NSAttributedString {
         let text = NSMutableAttributedString(
-            string: o.preedit, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
+            string: o.preedit + tail, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
         let run = NSRange(location: o.englishRunStart, length: o.englishRunLength)
         let range = NSIntersectionRange(run, NSRange(location: 0, length: text.length))
         if range.length > 0 {
             text.addAttribute(.underlineStyle, value: NSUnderlineStyle.thick.rawValue, range: range)
         }
+        if !ghost.isEmpty {
+            text.append(NSAttributedString(string: ghost, attributes: [
+                NSAttributedString.Key("NSTextCompletion"): true, .foregroundColor: NSColor.placeholderTextColor]))
+        }
         return text
+    }
+
+    /// SPIKE ghost text: records what is offered and draws or hides the overlay.
+    private func showGhost(_ ghost: String, _ o: CoreOutput, _ anchor: (rect: NSRect, font: NSFont?)?) {
+        shell.ghost = shell.composing ? ghost : ""
+        guard !shell.ghost.isEmpty, let anchor else {
+            shell.ghostPanel?.hide()
+            return
+        }
+        let app = self.bundle ?? ""
+        let isBrowser = app.hasPrefix("com.apple.Safari") || Shell.browserApps.contains(app)
+        shell.ghostPanel?.show(ghost, at: anchor.rect, font: anchor.font,
+                               color: GhostSpike.color(text: client.markedTextColor, appearance: client.appearance,
+                                                       browser: isBrowser, strength: shell.ghostStrength),
+                               level: panelLevel())
     }
 
     /// docs/spec/macos-shell.md §4, non-zero return code: the core discards its composition too (reset mode 1; it
@@ -3579,6 +3919,7 @@ public final class Session {
         if case .failed(let c)? = shell.engine?.reset(mode: 1) {
             Log.shell.error("shanjie_engine_reset failed, code \(c)")
         }
+        shell.ghostTail = ""
         clearMarkedText()
         shell.composing = false
         shell.hideCandidates()
@@ -3595,7 +3936,7 @@ public final class Session {
     }
 
     /// docs/spec/macos-shell.md §4: the marked text this session last sent to its client (nil after clearing it).
-    private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int }
+    private struct Marked: Equatable { let text: String; let cursor: Int; let runStart: Int; let runLength: Int; let ghost: String; let tail: String }
     private var sentMarked: Marked?
 }
 

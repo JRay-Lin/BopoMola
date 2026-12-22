@@ -501,6 +501,27 @@ struct SettingsPageForm: View {
                         TintPreview(value: model.glassTint)
                         Spacer()
                     }
+                    Picker("灰字深淺", selection: Binding(get: { model.ghostStrength }, set: { model.setGhostStrength($0) })) {
+                        Text("淡").tag(0)
+                        Text("中").tag(1)
+                        Text("深").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("依畫面內容推薦") {
+                    if model.status.screenHelper {
+                        screenRow("輔助使用", on: model.status.screenAccessibility, .accessibility)
+                        screenRow("螢幕與系統錄音", on: model.status.screenCapture, .screen)
+                        if !model.status.screenAccessibility || !model.status.screenCapture {
+                            Button("在 Finder 顯示「善解讀畫面」") { model.performScreen(.reveal) }
+                            Text("按「允許…」後，在系統設定的清單裡打開「善解讀畫面」。清單裡沒有它時，把 Finder 顯示的「善解讀畫面」拖進清單。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("還沒連上「善解讀畫面」。").foregroundStyle(.secondary)
+                    }
+                    Text("只讀你正在打字的視窗。文字只留在記憶體，不存檔、不送出；密碼欄位不讀。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             case .memory:
                 Section("選字記憶") {
@@ -546,6 +567,12 @@ struct SettingsPageForm: View {
         }
     }
     /// One 模糊輸入 checkbox's binding (bit `bit` of the flags).
+    private func screenRow(_ title: String, on: Bool, _ action: ScreenAction) -> some View {
+        LabeledContent(title) {
+            if on { Label("已允許", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary) } else { Button("允許…") { model.performScreen(action) } }
+        }
+    }
+
     private func fuzzyBinding(_ bit: Int) -> Binding<Bool> {
         Binding(get: { (model.fuzzyFlags >> UInt32(bit)) & 1 == 1 }, set: { model.setFuzzy(bit: bit, $0) })
     }
