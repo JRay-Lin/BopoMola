@@ -375,7 +375,7 @@ host 是善解更新往上三層的 bundle（`<host>/Contents/Helpers/善解更�
 
 ### 5.7 使用者階段
 
-root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安裝程式程序裡以使用者身分，先做 §5.10 的倚天延續（不能晚於換檔），再執行 `install-ime.sh` 的不複製模式（`SHANJIE_INSTALL_NO_COPY=1`、`SHANJIE_INSTALL_SKIP_REGISTER=1`，參數是 `/Library/Input Methods/善解輸入法.app`）：
+root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安裝程式程序裡以使用者身分，執行 `install-ime.sh` 的不複製模式（`SHANJIE_INSTALL_NO_COPY=1`、`SHANJIE_INSTALL_SKIP_REGISTER=1`，參數是 `/Library/Input Methods/善解輸入法.app`）：
 
 1. 帳號層有正式 ID 那份時（含舊名 `shanjie.app`）：`lsregister -u` 它、移到 `~/Library/Input Methods/.shanjie-previous`（原有的先刪）；
 2. `lsregister -f` `/Library` 那份；
@@ -398,7 +398,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 | 認得、還沒接受、沒有舊模式 | 什麼都不改 | `notAccepted`，`skipped = true` |
 
 3. 模式不在清單且不是 `moved` 時，先每 0.25 秒重讀，最多 2 秒（剛換完檔，系統可能晚一點才列出），所以全新安裝會等滿 2 秒。`moved` 不重讀。
-4. 完整流程：`TISRegisterInputSource(bundleURL)`；找 `.zhuyin` 模式（找不到→ `modeNotListed`，或註冊也失敗時 `registrationFailed`）；啟用本體（沒有模式 ID 的那個 source）與 `.zhuyin`（任一失敗→ `enableFailed`）；確認 `accepted`（否→ `notAccepted`）；倚天延續（§5.10）；停用舊的 `.standard`、`.eten`（失敗只記 `legacyDisableFailed`，不改結果）。本體必須一併啟用，否則模式在任何地方都不列出。
+4. 完整流程：`TISRegisterInputSource(bundleURL)`；找 `.zhuyin` 模式（找不到→ `modeNotListed`，或註冊也失敗時 `registrationFailed`）；啟用本體（沒有模式 ID 的那個 source）與 `.zhuyin`（任一失敗→ `enableFailed`）；確認 `accepted`（否→ `notAccepted`）；停用舊的 `.standard`、`.eten`（失敗只記 `legacyDisableFailed`，不改結果）。本體必須一併啟用，否則模式在任何地方都不列出。
 5. 傳給 `run` 的 bundle URL 與 ID 是參數：安裝程式傳**已安裝那一份**（`/Library` 或 `~/Library` 那份）與從那個 bundle 讀出的 ID，用 `UserDefaults(suiteName: <ID>)`，絕不傳自己 bundle 裡的路徑（被 App Translocation 時那是隨機的唯讀路徑）；`shanjie install` 傳 `Bundle.main`、`UserDefaults.standard`。
 6. `listedOrEnabled(bundleID:)`（歡迎頁、複製之前讀一次，不重讀）：系統列出善解的模式，**或**使用者的已啟用清單裡有善解的 bundle ID（`com.apple.inputsources` 的 `AppleEnabledThirdPartyInputSources`、`com.apple.HIToolbox` 的 `AppleEnabledInputSources`）。為什麼兩者都看：用 `sudo rm -rf` 刪掉 `/Library` 那份之後，系統的輸入法列表數秒內不再列出善解，但已啟用清單還留著它（系統設定看到的就是它）；只看前者會把退回當成全新安裝。不能用 `run` 開頭的那次讀取，因為它在複製之後。
 7. 「系統是否已接受」一律用**新程序**讀（`--accepted-check`，§5.12）：安裝程式自己的程序讀到的輸入法列表不會跟著使用者在系統設定的回答更新（另一個程序 20 秒內就讀到已啟用，它 2 分鐘後仍讀成未接受）。
@@ -422,15 +422,12 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 - 「請登出，再加入」：「1. 請登出再登入一次。2. 登入後到『系統設定 → 鍵盤』，在『文字輸入』的『輸入方式』按『編輯⋯』，再按『+』。3. 選『繁體中文』裡的『善解輸入法』，按『加入』。」加「系統設定如果現在自己打開了：問要不要允許善解，就先按『允許』；然後可以關掉，登入後再加。登入後如果找不到善解，請重新打開這個安裝程式。」第一次安裝的系統不接受，登出後輸入選單裡也沒有善解；從別的位置換過來的善解是系統原本就列出的，登出後照樣列出，所以不叫使用者加入。
 - 換位置且結果是 `notAccepted` 時，登記後在背景等系統的答覆（每 0.5 秒一個新程序，最多 240 次，約 2 分鐘），讀到已接受時：第一次安裝的畫面從「請登出，再加入」換成「請登出」，並寫一行 `return:` log（接受時安裝程式在不在前景，或逾時）。這個等待本身不叫回安裝程式。
 - **系統設定叫回來**：系統在啟用呼叫的同一刻自己打開系統設定，蓋住安裝程式的最後一頁。`InstallerFlow.watchesSystemSettings`：只在兩個登出頁，而且這次登記真的呼叫了啟用（沒有跳過、結果是 `done`、`notAccepted` 或 `enableFailed`）才監看。接下來 10 秒內，`com.apple.systempreferences` 一拿到前景，就把安裝程式帶回前面（`activate`、`orderFrontRegardless`、`makeKeyAndOrderFront`）並讓 Dock 圖示跳（`.criticalRequest`，安裝程式變成 active 時自動停）；當下系統設定已在前面就立刻做；使用者按了任何按鈕就停止監看。叫使用者去系統設定的頁面（啟用、失敗）一律不叫回來。〔推論〕系統設定若問「允許」，那個問題會在安裝程式後面，所以兩個登出頁都寫「先按允許再登出」。
-- 靜態 log（subsystem `com.nyanako.shanjie.installer`）：`registration: forced (location changed)` 或 `registration: as before`；`registration outcome: <結果>`；`return: accepted, not in front`／`return: accepted, in front`／`return: not accepted within the wait`；倚天延續沒在換檔前寫進檔案時 `layout carry-over not on disk before the swap; continuing`。
+- 靜態 log（subsystem `com.nyanako.shanjie.installer`）：`registration: forced (location changed)` 或 `registration: as before`；`registration outcome: <結果>`；`return: accepted, not in front`／`return: accepted, in front`／`return: not accepted within the wait`。
 - 登出再登入後重開安裝程式，會落在「同版、沒有帳號層」：只啟用、照舊登記，系統還沒接受時才照一般流程引導到系統設定加入。所以「到系統設定加入」一律在登出之後。
 
-### 5.10 倚天排列沿用
+### 5.10 舊版的倚天設定
 
-從兩模式舊版升級時，只開了倚天模式、而且還沒選過排列，要保留倚天：`Registration.carryOverEten` 寫 `layout=eten`（條件：`layout` 沒設、`.eten` 已啟用、`.standard` 沒啟用；已選過排列不重寫）。
-
-- 沙盒版啟動後偏好設定在 container 裡，從外面寫的值不會被讀到，所以安裝程式在**換檔之前**、用開始時讀到的輸入法 ID 與已啟用模式呼叫一次（那時裝的是沒有沙盒的舊版、container 還不存在；之後第一次啟動沙盒版時這個值隨偏好設定一起搬）。寫了之後輪詢 `~/Library/Preferences/<ID>.plist` 直到磁碟上的檔案真的有 `layout`（每 0.25 秒、最多 10 秒；系統搬的是檔案，不是 cfprefsd 的快取），等不到記一行靜態 log、照樣安裝，不卡住。「這台 Mac」的 carry-over 在密碼框成功之後才做（取消不留下寫入）。
-- `fullFlow` 裡的呼叫保留：`shanjie install` 在沙盒裡跑，寫的是 container 的網域。container 已經存在時（從沙盒版再升級）從外面寫的值不會被讀到，但那時輸入法已經有自己的 `layout`，不需要沿用。
+倚天排列已移除，安裝程式不寫 `layout`。從只開倚天模式的舊版升級後使用標準鍵盤；舊模式照 §5.8 停用。
 
 ### 5.11 試打
 
@@ -448,7 +445,7 @@ root 階段成功之後（或 `moveToSystem` 時不經 root 階段），在安�
 - `shanjie-installer --render-steps <資料夾>`（剛好這兩個參數）：資料夾必須已存在；把每個畫面在淺色、深色下各畫成一張 2× 的 PNG（`<名稱>-light.png`、`<名稱>-dark.png`），以不覆蓋的方式寫（同名檔已存在就失敗），然後結束。畫面共 16 個（歡迎的三種狀態、同版、被擋下、安裝中、密碼、失敗、啟用中、啟用、試打、請登出、請登出再加入、失敗加登出、較新、帳號層較新），共 32 張；版本號與錯誤文字是寫死的假資料。不開視窗，不讀 `~/Library/Input Methods`，不呼叫複製、登記、TIS，也不寫那個資料夾以外的東西。真正的流程與畫面輸出共用同一份建畫面程式碼（`Screen`／`StepView`），建畫面的函式只接參數、不引用 `Paths`、`InstallerPlan.decide`、複製或登記。這是「agent 與 CI 不啟動安裝程式」之外唯一允許執行的形式，只由 main 在 repo 外的暫存資料夾對 `swift build` 出的裸執行檔執行。
 - `shanjie-installer --accepted-check <bundle ID>`（剛好這兩個參數）：在建立 `NSApplication` 之前，讀 `Registration.isAccepted`，已接受結束碼 0，否則 1。安裝程式用自己的執行檔以新程序呼叫它，逾時 5 秒當未接受。
 
-安裝程式不寫自己的偏好設定（只有 §5.10 寫進輸入法網域的 `layout`）、不連網、不留下背景程序；按「完成」或關閉視窗就結束。agent 與 CI 都不啟動它、不執行它的執行檔（CI 只檢查 bundle 結構與簽章）。
+安裝程式不寫任何偏好設定、不連網、不留下背景程序；按「完成」或關閉視窗就結束。agent 與 CI 都不啟動它、不執行它的執行檔（CI 只檢查 bundle 結構與簽章）。
 
 ## 6. install-ime.sh、`shanjie install` 與啟用小指令
 
@@ -671,7 +668,7 @@ EOF
 | `InstallerPlanTests` | `macos/Tests/ShanjieInstallTests/InstallerPlanTests.swift` | `InstallerPlan.decide` 與 §5.3 的決策表每一列一個案例（含反方向換位置、帳號層較新、`/Library` 讀不到版本、「複製前沒有列出」才算換位置） |
 | `RootStageTests` | `macos/Tests/ShanjieInstallTests/RootStageTests.swift` | root 指令以一般使用者對暫存根目錄執行：成功安裝與模式、重新安裝保留上一版、改名失敗保留上一版、staging 不被打開、更新、來源帶 ACL 時結果沒有 ACL、指向外面的連結不被跟隨、副本裡的連結保留、正式需求拒絕 ad-hoc 與未簽章的副本與開發版 ID、上層可寫／別人擁有／是符號連結都停、版本低於或高於常數被拒、降版被拒、目的地是符號連結被拒、路徑含不預期字元被拒、版本缺或格式錯被拒、正式參數值、AppleScript 來源還原後與指令逐字相同（含路徑裡的空格與全形字）、指定需求可解析且提早檢查用同一份 |
 | `RegistrationTests` | `macos/Tests/ShanjieInstallTests/RegistrationTests.swift` | 已啟用清單的判定、`decide` 全部組合、`accepted` 需要本體與 `.zhuyin`、未列出會重讀 2 秒、`moved` 永遠走完整流程、跳過時不改任何東西（以注入的計數斷言）、`waitUntilAccepted`（5 秒內接受／一直沒接受）、完整流程後不等 |
-| `InstallerFlowTests` | `macos/Tests/ShanjieInstallTests/InstallerFlowTests.swift` | 每個結果對應的畫面、換位置後的表格每一格、系統設定監看條件、挑 `.zhuyin` 模式、複製路徑的倚天延續（等檔案到磁碟才換檔、等待有上限、沒有延續時只換檔）、`layoutOnDisk` |
+| `InstallerFlowTests` | `macos/Tests/ShanjieInstallTests/InstallerFlowTests.swift` | 每個結果對應的畫面、換位置後的表格每一格、系統設定監看條件、挑 `.zhuyin` 模式 |
 | `InstallCommandTests` | `macos/Tests/ShanjieInstallTests/InstallCommandTests.swift` | `shanjie install` 的結束碼與訊息 |
 | `EnableCommandTests` | `macos/Tests/ShanjieInstallTests/EnableCommandTests.swift` | 啟用小指令（§6.3）的零參數限制、真實路徑與名稱和 ID 配對、正式與本機簽章的信任條件、自身簽章的判定（未簽章或 identifier 不符一律拒絕）、呼叫 TIS 前後與等待中重驗宿主（登記前被換掉不登記、登記後或等待中被換掉就停用）、升級時重讀最多 2 秒（含模式短暫不在列表）與跳過條件、簽章／系統版本／圖形介面的等待條件組合、每半秒重查且最多等 120 秒、各結果的結束碼與訊息 |
 

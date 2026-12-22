@@ -5,8 +5,8 @@
 # asserts:
 #   - no migration list, no move: the no-list build's container appears, the data stays put;
 #   - the shipping build moves the learning folder (same bytes, 0700/0600, the do-not-back-up flag)
-#     and the preferences (layout=eten, written with `defaults` before the first launch, as the
-#     installer does, docs/spec/install-and-update.md §5.10) into its container;
+#     and the preferences (layout=eten, written with `defaults` before the first launch: a value an
+#     earlier version saved, which the app no longer reads) into its container;
 #   - only once: a second launch moves nothing.
 #
 #   CI=true scripts/test-sandbox-migration.sh <善解輸入法.app (shipping ID)> <no-list build>

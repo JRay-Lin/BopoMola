@@ -6,8 +6,7 @@ import ShanjieKit
 /// 善解設定… (docs/spec/macos-shell.md §9.1, SETTINGS-PROC-1): the window runs in `Contents/Helpers/善解設定.app`, started here with
 /// `posix_spawn` (only fds 0 and 1 handed over, fd 2 to /dev/null, no environment, every other fd closed), so the input method never
 /// loads SwiftUI. One child at a time; a second 善解設定… brings the open window forward. The child's commands reach `SettingsHost`;
-/// nothing here blocks the main thread; the
-/// only log lines are two fixed texts (§1.1, §1.2): the program ended abnormally, or it sent something undecodable.
+/// nothing here blocks the main thread; the only log lines are two fixed texts (§1.1, §1.2): the program ended abnormally, or it sent something undecodable.
 @MainActor
 final class SettingsLauncher {
     /// After `close()`'s `close` event, SIGTERM when the child has not ended (provisional, SETTINGS-PROC-1 step 0 item 11 not measured).

@@ -4,7 +4,7 @@
 # them all):
 #   com.apple.security.app-sandbox                                     true
 #   com.apple.security.network.client                                  true (the feed probe)
-#   com.apple.security.files.user-selected.read-only                   true (the 雙拼 scheme import's open panel; read-only)
+#   com.apple.security.files.user-selected.read-only                   true (unused since the 雙拼 scheme import was removed; read-only)
 #   com.apple.security.temporary-exception.mach-register.global-name   [<ID>_Connection]
 # <ID> is the bundle's own CFBundleIdentifier, and the connection name must also equal its InputMethodConnectionName.
 # Contents/Helpers/善解設定.app (SETTINGS-PROC-1) must carry exactly these two, nothing more:

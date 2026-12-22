@@ -24,7 +24,7 @@
 ### 1.2 什麼時候有預測列
 
 - 必須同時成立：已載入語言模型、`set_prediction` 開著（預設開）、游標在組字區尾端、候選窗關閉、沒有開著的英文段（`run`）。例外：非英數狀態、全是字母的英文段（Shift 開的或直接中英混打回退開的）有自己的預測列（§3.5：中英混合詞與英文補完），不需要語言模型。
-- 重算的時機：注音鍵放進未完成音節、完成一個音節、Backspace 刪未完成音節的符號、開始新的未完成音節，以及標準／倚天注音排列下直接從預測列（`choose_pred`：`Tab → Enter/1–9` 或滑鼠 `pick`）選取中文詞後仍留在非空組字區且游標在尾端時（進入被動接續預測狀態 `pred_chain`，含 `MS_MAX_SYLLABLES` 滾動送出前段後的尾端；在候選窗內選取延長預測項不觸發接續）；這些處理完仍符合上一條時才重算或規劃（引擎內以 `pred_dirty` 標記，鍵與滑鼠 `pick` 處理完在 `cap_after` 後統一更新）。詞庫沒有的音節不完成時（`finish_syllable` 提早返回），預測列不變。
+- 重算的時機：注音鍵放進未完成音節、完成一個音節、Backspace 刪未完成音節的符號、開始新的未完成音節，以及直接從預測列（`choose_pred`：`Tab → Enter/1–9` 或滑鼠 `pick`）選取中文詞後仍留在非空組字區且游標在尾端時（進入被動接續預測狀態 `pred_chain`，含 `MS_MAX_SYLLABLES` 滾動送出前段後的尾端；在候選窗內選取延長預測項不觸發接續）；這些處理完仍符合上一條時才重算或規劃（引擎內以 `pred_dirty` 標記，鍵與滑鼠 `pick` 處理完在 `cap_after` 後統一更新）。詞庫沒有的音節不完成時（`finish_syllable` 提早返回），預測列不變。
 - 其他所有狀態變化都清掉預測列（並重設 `pred_chain`）：標點、聲調符號放進空組字區、開候選窗、候選窗裡的按鍵、游標移動、刪音節、送出、Esc、`reset`、`set_profile`、`set_demote`、`set_rerank`、`set_prediction(false)`、英文補完／中英混合詞預測列選取（`apply_word_pred`／`apply_mixed_pred`）、回傳碼 4、組字區達到 `MAX_SYLLABLES`（128）而自動送出。
 - Option+Backspace（`docs/spec/keys-and-composition.md` §4.1 規則 1w）清空舊預測列並撤銷舊工作。刪除後仍有開啟的英文段、數字串或未完成的縮寫單位時重算，讓剩餘單位仍可用 Tab 選字。刪除已完成的詞、最後一個未完成單位或在組字起點時不建立新的預測工作。
 - 什麼都不做的鍵（例如游標已在尾端時按 → 或 End）不清預測列。
@@ -87,7 +87,7 @@
 
 - 常開疊加層與名單層第 4 欄是 `refill` 的列（補讀音表裡詞庫已有的字與詞補上的讀音，`docs/spec/lexicon-and-packs.md` §2.15）：它的（詞, 讀音）不進注音預測列。同一個詞的其他讀音照常相容；同一個讀音底下的其他詞照常列出。
 - 第 4 欄是 `refill-pred` 的列（詞庫原本沒有的字）照常預測；詞庫已有的字的補讀音與多字詞的另一個讀音都是 `refill`，不進預測列。
-- 解碼、同音候選窗（音節打完後的完整詞庫清單）、讀音項、雙拼、漢語拼音、數字判讀的 `lp_z`、零鍵接續都看完整詞庫，不受這一條影響：被排除的讀音打完整個音節後照樣選得到。
+- 解碼、同音候選窗（音節打完後的完整詞庫清單）、讀音項、數字判讀的 `lp_z`、零鍵接續都看完整詞庫，不受這一條影響：被排除的讀音打完整個音節後照樣選得到。
 - 實作：載入時從這兩個檔的 `refill` 列收集（詞編號 `wix`, 詞庫讀音編號）成一份只在記憶體的集合（`lm::PredExcl`），掛在封頂後的主詞庫上（`CappedCore`），每個 `predict::Index` 共用同一份。三條載入路徑都收集：整份文字（`CappedCore::build`）、串流（`CapMask::feed_line_view`）、映射（`CapMask::feed_curated_line_view`，在只處理 `slang` 列的提前返回之前）。索引（`IndexCore`、`IndexLayer`）與 `predidx-core.sjpi` 照舊收全部項目，集合也不進 `cap_bits_sha256`。
 - `tiered`（`predict`、數字後、英文後三種查詢共用的掃描）在相容判斷之後、以詞去重之前跳過集合裡的項目：先跳過再去重，被排除的讀音就不會擋掉同詞的其他讀音；也在分層計數與 `limit` 之前，名次照常補位。單一未完成單位的快速路徑（不讀讀音就算相容）同樣經過這一步。查集合先看詞編號的位元，只有命中的詞才讀它的讀音編號。
 - 學習記錄不解除排除：學習只在已列出的候選之間重排。
@@ -133,7 +133,7 @@
 
 學習權重 = `learner.lookup(起點的前文鍵, 讀音, 今天)` 命中裡該詞的權重；只算 `Exact` 與 `LastChar` 層，`Global` 層算 0（全域記錄不能蓋過模型有把握的結果）。前文鍵是句首 `^` 時查 `^>$`（預測的詞結束在游標，後面還沒有音節）。學習記錄是空的時，預測列與沒有學習機制時逐項相同。
 
-候選字數上限（`set_candidate_length_cap`，預設關；iOS 鍵盤打開，macOS 殼不碰）：開著而且組字區有未送出的注音音節或未完成單位時，每一種帶注音的查詢（起點之後有完整音節或未完成單位，含多個起點、縮寫的各切法、只有完整音節而沒有未完成單位的查詢，以及數字脈絡 `predict_digits_capped`、英文脈絡 `predict_english_capped` 在有音節或單位時的查詢）中，候選詞的字數（`chars().count()`）不得超過「從起點到組字區結尾的完整音節數＋那種切法的未完成單位數」。超過上限的候選在 `tiered` 掃描桶時直接略過，不進已見詞集合、不算進 `PREDICT_MAX`／`PREDICT_SCAN` 的視窗，也不佔第 2 步 `i < 9` 的名次，因此預測列照樣補滿。音節與單位都沒有的那一列（送出後組字區空了、或數字／英文後面還沒打注音，只有後繼詞），以及英文段的預測列（`run_row`），不套用字數上限。雙拼（`Layout::Flypy`）下開著時，不納入長於精確 `(n + 1)` 尾鍵或目前解碼音節數的詞組前綴與多字接續補全（見 `docs/spec/keys-and-composition.md` §2.3）。上限關著時，預測列逐項和沒有這個開關時相同。
+候選字數上限（`set_candidate_length_cap`，預設關；iOS 鍵盤打開，macOS 殼不碰）：開著而且組字區有未送出的注音音節或未完成單位時，每一種帶注音的查詢（起點之後有完整音節或未完成單位，含多個起點、縮寫的各切法、只有完整音節而沒有未完成單位的查詢，以及數字脈絡 `predict_digits_capped`、英文脈絡 `predict_english_capped` 在有音節或單位時的查詢）中，候選詞的字數（`chars().count()`）不得超過「從起點到組字區結尾的完整音節數＋那種切法的未完成單位數」。超過上限的候選在 `tiered` 掃描桶時直接略過，不進已見詞集合、不算進 `PREDICT_MAX`／`PREDICT_SCAN` 的視窗，也不佔第 2 步 `i < 9` 的名次，因此預測列照樣補滿。音節與單位都沒有的那一列（送出後組字區空了、或數字／英文後面還沒打注音，只有後繼詞），以及英文段的預測列（`run_row`），不套用字數上限。上限關著時，預測列逐項和沒有這個開關時相同。
 
 設計取捨：
 
@@ -154,7 +154,7 @@
 - 預測選取的詞，在候選窗對同一段再選一次同一個詞時，保留原本的預測待學記錄。
 - 前文鍵是 `^` 的兩個字以上的詞，送出時換成 `^>` 加後面那個音節的讀音（後面沒有音節就是 `^>$`）。前文鍵不是剛好兩個漢字的單字不記。
 - 組字區達到 128（`MAX_SYLLABLES`）個單位時照一般規則自動送出，送出的文字放在這個輸出的 `commit`（組字區清空，無接續預測列）。
-- **選字後連續接詞預測（`PRED-CHAIN-2`）**：在 `Layout::Standard | Layout::Eten`、`predict_on`、`lm.is_some()` 下，直接從預測列（`choose_pred`：鍵盤 `Tab → Enter/1–9` 或滑鼠 `Engine::pick`）選取一個中文詞後，若組字區仍非空且游標在尾端（含 `MS_MAX_SYLLABLES` 滾動送出前段後之尾段），核心立即進入被動接續預測狀態（`pred_chain = true`，`candidate_selected = -1`），於 `key_timed` 與 `Engine::pick` 的 `cap_after`＋`mixed_sweep` 後執行 `refresh_pred()`；在候選窗內選取帶入的延長預測項（`choose`）一律關窗、不進入接續狀態：
+- **選字後連續接詞預測（`PRED-CHAIN-2`）**：在 `predict_on`、`lm.is_some()` 下，直接從預測列（`choose_pred`：鍵盤 `Tab → Enter/1–9` 或滑鼠 `Engine::pick`）選取一個中文詞後，若組字區仍非空且游標在尾端（含 `MS_MAX_SYLLABLES` 滾動送出前段後之尾段），核心立即進入被動接續預測狀態（`pred_chain = true`，`candidate_selected = -1`），於 `key_timed` 與 `Engine::pick` 的 `cap_after`＋`mixed_sweep` 後執行 `refresh_pred()`；在候選窗內選取帶入的延長預測項（`choose`）一律關窗、不進入接續狀態：
   - **候選來源與排序（`hybrid_next_first`）**：若路徑尾詞 `v` 為全漢字且非標點，發起 `PGroup::Next`（`PCall::NextWord { u, v }`）與原起點 `prev_start` 之 `PGroup::Long`（跳過 `pred_gate` 全表掃描，兩者皆全程使用 `Learner::context_records` O(bucket) 查詢，保留 2 字 `Level::LastChar` 比對）。`predict_next_word` 於 `PlainCtx::tot >= 10.0` 時以 Top-64 原始計數 min-heap 預篩 `PlainCtx::seen()`，經 O(1) `Index::primary_wid_entry`、`CappedLexicon::best_lp_delta`、完整 `demote` 扣分與 `Lm::word3_in`（Bigram＋Trigram）計分，對最終候選以 `word_info` 取標準主讀音。組裝順序（`assemble_chain_row`）：先放去重後的已學項（權重降冪、同權重 `Next` 優先），剩餘名額先保留至少 `PREDICT_CHAIN_NEXT_MIN`（6）槽給未學 `Next`（無延伸詞時補滿至 9 槽），尾端保留至多 `PREDICT_CHAIN_EXT_CAP`（3）槽給未學 `Long` 延伸詞。
   - **防誤學與清除邊界**：透過 `Pred::from_next == true` 標記，僅對零按鍵後繼詞中的多讀音詞（`Index::word_has_multiple_readings`）抑制待學記錄，不影響單音詞接續與既有注音前綴／縮寫學習；無動作／直通鍵（如尾端 `→`/`End`、`↑`、`⌘C`）於 `key_timed` 還原 `pred_chain`；`clear_pred()` 與 `set_prediction(false)` 一律清除 `pred_chain`（`plan_pred` 獨佔私有 `clear_pred_keep_chain()` 供重算／補算與 `⌘⌫` 保留接續狀態）。
 
@@ -252,7 +252,7 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
   - 上限：一種切法的單位數不超過 `ABBR_MAX_UNITS`，前面已有的完整音節數加單位數不超過 `MAX_SYLLABLES`。R3 的過濾與單位數上限都在截到 `ABBR_MAX_CUTS`（64）種之前做，最後取前 64 種（撞到 64 種上限＝過濾後還有第 65 種切法）。
 - 查詢與混排：每種切法各自的單位序列（起點後的完整音節＋那種切法的單位），模式照單位數（一個單位的切法用現有的多個起點與 P 模式；兩個以上單位只查游標、用 PA 模式）；`PREDICT_MAX`／`PREDICT_SCAN` 的上限、候選字數上限（開著時照那一種切法的單位數）、學習的權重與 gate（`reading_matches_in`）都用那一種切法自己的單位與模式。混排只取代游標那一步的候選（`cursor_items`）：各切法的候選合成一張清單，同一個詞只留最好的一筆（先比是否後繼詞，再比分數），照 `tiered` 的順序排，之後的排序與去重步驟不變。數字脈絡與英文的分支照舊用組字器的單位（能接就接的那一種切法）。只有一種切法時，預測列逐項和單一切法相同。縮寫選取與前綴補完的選取同樣被學習，從另一種切法出來時照樣有學習權重。
 - 關掉縮寫，或關掉預測列，而當時有兩個以上單位：清掉全部單位並回傳清掉後的狀態；只有一個單位時不動。打開縮寫不改任何已有狀態；同時結束進行中的英文段（見 `docs/spec/english-mixed.md`）。
-- 殼：存在 UserDefaults 鍵 `abbreviation`，預設關；`Shell.build()` 每建一個引擎就送一次設定（換排列、開關詞包都會重建引擎，新引擎的預設是 0）。選單項目「可省略韻母」緊接在「即時預測」之後，預測列關閉或排列為雙拼時反灰（仍顯示勾選狀態）。
+- 殼：存在 UserDefaults 鍵 `abbreviation`，預設關；`Shell.build()` 每建一個引擎就送一次設定（開關詞包會重建引擎，新引擎的預設是 0）。選單項目「可省略韻母」緊接在「即時預測」之後，預測列關閉時反灰（仍顯示勾選狀態）。
 - 打開縮寫時瀏覽器第一個音節的隱藏規則不生效（見 §9），因為「ㄋㄔ」是兩個未完成單位，只能靠預測列解決。
 
 ### 6.1 縮寫的離線量測 `shanjie-eval --abbr`
@@ -299,8 +299,8 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
 
 ## 7. 設定與 C ABI
 
-- `shanjie_engine_set_prediction(engine, 0|1, out)`：預設 1；0 或 1 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。雙拼（`Layout::Flypy`）下控制完整音節詞組前綴補全與更長尾鍵詞組補全，並立即刷新目前候選快照（保留仍存在的選取項，否則重設為第 0 項）。沒有載入模型時沒有效果。
-- `shanjie_engine_set_candidate_length_cap(engine, 0|1, out)`：預設 0（關）；0 或 1 回 0，其他值回 2（狀態不變），`engine` 或 `out` 為 NULL 回 1，內部錯誤回 4 並重置組字。組字區不空且預測列開著時依新設定重算預測列並回傳快照（雙拼組字開啟中亦刷新目前候選快照並保留仍存在的選取項）；其他時候只記住設定。與 `set_abbreviation` 開關獨立（見 §3.3）。iOS 鍵盤打開它，macOS 殼不呼叫。
+- `shanjie_engine_set_prediction(engine, 0|1, out)`：預設 1；0 或 1 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。沒有載入模型時沒有效果。
+- `shanjie_engine_set_candidate_length_cap(engine, 0|1, out)`：預設 0（關）；0 或 1 回 0，其他值回 2（狀態不變），`engine` 或 `out` 為 NULL 回 1，內部錯誤回 4 並重置組字。組字區不空且預測列開著時依新設定重算預測列並回傳快照；其他時候只記住設定。與 `set_abbreviation` 開關獨立（見 §3.3）。iOS 鍵盤打開它，macOS 殼不呼叫。
 - `set_profile` 的快照同時清掉預測列再重算。
 - `shanjie_engine_pick` 的規則見 §4.3，回傳碼：1（engine 或 out 為 NULL）、2（沒有候選窗也沒有預測列，或 index 超出）、4（內部錯誤，引擎重置）；錯誤時 `*out` 是 NULL。
 - `core/include/shanjie.h` 的註解與 `core/tests/c/abi_smoke.c`（第一鍵就有預測列、`set_prediction` 的 0、1、2 回傳碼）一致。ABI 的整體說明見 `docs/spec/c-abi.md`。
@@ -328,7 +328,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 預測列這個輸出（`candidate_selected == -1`、有候選、沒有英文段提示）在同時滿足下列條件時，殼不顯示（`hideCandidates()`）：
 
-- 開關 `browserFirstSyllable` 開著（預設關，給 Chrome 156 以前用；「即時預測」關掉或排列為雙拼／漢語拼音時這個開關反灰，設定保留；雙拼與漢語拼音沒有被動預測列，殼不套用此隱藏規則）。
+- 開關 `browserFirstSyllable` 開著（預設關，給 Chrome 156 以前用；「即時預測」關掉時這個開關反灰，設定保留）。
 - 「可省略韻母」關著。
 - 組字區只有一個音節（`Shell.singleSyllable`）：核心以唯讀的 `shanjie_engine_unfinished_span` 提供未完成音節在畫面上的 UTF-16 範圍；這段合算一個，即使原始按鍵顯示為 `su`。其餘連續的注音符號（ㄅ 至 ㄩ，U+3105 至 U+3129）與聲調（ˊ ˇ ˋ ˙）合算一個，其他每個字元各算一個，總數 ≤ 1 就算。「ㄘㄜ」「測」「1」、空字串與未完成的 `su` 都符合；「測ㄕ」及「你cl」不符合。英文段不當成未完成注音。
 - 目前 App 的 bundle ID 在 `Shell.browserApps`。
@@ -341,7 +341,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 9.4 開關與判斷位置
 
-- 設定視窗「選字」區，「即時預測」下面：開關「在瀏覽器裡，第一個字不顯示預測」，下面一行說明（給 Chrome 156 以前或同代 Chromium 瀏覽器的 Google 文件用、打開會擋掉第一個字的預測列、Chrome 157 起不需要）；「即時預測」關閉或排列為雙拼／漢語拼音時反灰，設定值保留（見 §9.2）；選單不加。
+- 設定視窗「選字」區，「即時預測」下面：開關「在瀏覽器裡，第一個字不顯示預測」，下面一行說明（給 Chrome 156 以前或同代 Chromium 瀏覽器的 Google 文件用、打開會擋掉第一個字的預測列、Chrome 157 起不需要）；「即時預測」關閉時反灰，設定值保留（見 §9.2）；選單不加。
 - 存在 `PredictionStore` 的 `browserFirstSyllable`（UserDefaults 鍵 `browserFirstSyllable`），沒存過算關；存過的（在設定裡改過，不論開或關）照存的值。
 - 判斷放在 `Session.apply(_:)`（`hidesFirstSyllableRow`），所以每一種輸出都照同一條：按鍵、點選、重排工作、各個設定的快照、activate。bundle 不另外讀：Session 記住最近一次既有讀取的值（`send` 每鍵讀的那一次，以及 `applyProfile(bundle:)` 收到的那一次），不新增 `bundleIdentifier` 讀取。
 
@@ -361,7 +361,6 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 - `testTheSwitchIsStored`：預設關；打開後存成 true、重建 Shell 仍是開；再關掉存成 false。
 - `testANonKeyOutputFollowsTheRule`：非按鍵的輸出（設定快照）也套用同一條。
 - `testAbbreviationOnKeepsTheRow`：縮寫開時預測列不隱藏。
-- `FlypyShellTests.testFlypyTrailingCompletionPhrasePrefixAndBrowserSwitchInShell` 與 `PinyinShellTests.testMenuAndSettingsModelExposePinyinAndDisableUnsupportedTogglesPreservingValues`：直接以合成被動輸出驗證 `hidesFirstSyllableRow` 於 `.flypy`／`.pinyin` 停用（僅 `.standard` 隱藏），且設定開關 `browserFirstSyllableEnabled` 於雙拼與漢語拼音時反灰。
 
 ### 9.6 已知限制
 
@@ -377,7 +376,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
   - 起點：`a_word_start_three_words_back_is_a_long_start`、`a_word_start_exactly_five_syllables_back_is_a_long_start`、`a_position_inside_a_word_adds_its_items_after_the_others`、`positions_inside_words_come_last_so_the_cursor_start_keeps_its_items`、`a_learned_item_of_a_position_inside_a_word_comes_first`、`positions_inside_a_word_the_user_fixed_are_not_starts`、`reading_matches_compares_the_first_syllable_as_before`。
   - 進出與按鍵：`tab_enters_and_shift_tab_leaves`、`another_key_leaves_and_is_handled_as_usual`、`digits_select_and_out_of_range_digits_are_swallowed`、`enter_selects_the_highlighted_item`、`enter_commits_with_a_passive_row_and_selects_with_an_entered_one`、`backspace_with_a_pending_unit_leaves_deletes_the_symbol_and_recomputes`、`backspace_with_only_whole_syllables_leaves_deletes_the_syllable_and_clears_the_row`、`the_row_is_cleared_by_other_state_changes`、`keys_that_do_nothing_keep_the_row`、`the_row_is_empty_when_the_cursor_is_not_at_the_end`、`no_model_no_row`、`pick_selects_from_the_passive_row_and_fails_without_any_row`。
   - 選取：`selection_replaces_the_readings_moves_the_cursor_and_fixes_the_word`、`a_prediction_pick_is_learned_like_a_repick`。
-  - 選字後連續接詞預測（§3.4，`core/tests/engine_predict.rs` 與 `core/tests/engine_pred_async.rs`）：`pred_chain_multistep_keyboard_and_mouse_standard_and_eten`、`pred_chain_slot_structure_demote_and_low_tot_guard`、`pred_chain_down_and_space_open_clean_homophone_window`、`pred_chain_clear_and_noop_boundaries`、`pred_chain_50k_last_char_from_next_and_cmd_backspace`、`pred_chain_limits_settings_and_non_goals`、`pred_chain_async_sync_equivalence_and_model_fusion`、`pred_chain_async_punct_english_digits_and_long_learned_guards`、`pred_chain_async_stale_rerank_and_catch_up`；延遲基準 `pred_chain_latency_bench_typing76_empty_50k_and_model`（`#[ignore]`）。
+  - 選字後連續接詞預測（§3.4，`core/tests/engine_predict.rs` 與 `core/tests/engine_pred_async.rs`）：`pred_chain_multistep_keyboard_and_mouse`、`pred_chain_slot_structure_demote_and_low_tot_guard`、`pred_chain_down_and_space_open_clean_homophone_window`、`pred_chain_clear_and_noop_boundaries`、`pred_chain_50k_last_char_from_next_and_cmd_backspace`、`pred_chain_limits_settings_and_non_goals`、`pred_chain_async_sync_equivalence_and_model_fusion`、`pred_chain_async_punct_english_digits_and_long_learned_guards`、`pred_chain_async_stale_rerank_and_catch_up`；延遲基準 `pred_chain_latency_bench_typing76_empty_50k_and_model`（`#[ignore]`）。
   - 學習（T1 至 T20 系列）：`t1_the_written_milk_case`、`t2_gates_record_nothing`、`t3_a_single_character_needs_a_han_context`、`t4_*`、`t5_a_global_record_does_not_move_the_row`、`t6_the_order_survives_a_restart`、`t7_cmd_backspace_on_the_entered_row_forgets_the_item`、`t8_the_switch`、`t10_*` 至 `t14_*`（學過的項目不受長起點上限限制）、`t15_*`、`t16*`（記錄的鍵）、`t17_*`、`t18_*`、`t19_*`、`t20_the_scan_gate_changes_nothing_but_time`。
   - 縮寫與候選字數上限：`abbreviation_two_units_show_and_select_milk_tea`、`abbreviation_needs_the_setting_the_row_and_the_end_of_the_composition`、`abbreviation_needs_a_model_and_stops_at_the_unit_cap`、`abbreviation_keys_with_two_units`、`abbreviation_esc_drops_only_the_units`、`abbreviation_off_or_row_off_drops_two_units_only`、`abbreviation_picks_are_learned_like_prefix_picks_and_come_first_next_time`、`abbreviation_cuts_follow_r3_and_match_64_cap`、`abbreviation_learned_pick_from_another_cut_keeps_its_weight`、`abbreviation_single_cut_matches_plain_prediction_entry_for_entry`、`candidate_length_cap_covers_all_composition_branches_and_exemptions`、`set_candidate_length_cap_recomputes_when_composing_and_remembers_otherwise`、`reading_matches_follows_the_query_mode`。
   - 直排：`the_prediction_row_carries_two_when_vertical_and_zero_when_horizontal`、`the_setter_snapshot_re_renders_a_shown_row_in_the_new_orientation`、`the_entered_vertical_row_moves_with_up_and_down_and_stops_at_both_ends`、`the_passive_vertical_row_keeps_down_as_open_and_up_as_ignore`、`the_horizontal_prediction_row_keeps_its_keys_and_output`。
