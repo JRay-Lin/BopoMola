@@ -80,7 +80,6 @@ package enum EnableCommand {
         host: Host, macOSMajorVersion: Int, hasGraphicAccess: Bool, hostStillTrusted: @escaping () -> Bool,
         emit: (String) -> Void
     ) -> Report {
-        guard let defaults = UserDefaults(suiteName: host.bundleID) else { return report(.invalidHost) }
         let bundleID = host.bundleID
         return run(
             readState: { Registration.readState(bundleID: bundleID) },
@@ -88,7 +87,7 @@ package enum EnableCommand {
             hostStillTrusted: hostStillTrusted,
             disable: { Registration.disableAll(bundleID: bundleID) }
         ) { verifyHost in
-            Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID, defaults: defaults) {
+            Registration.fullFlow(bundleURL: host.bundleURL, bundleID: bundleID) {
                 waitForAcceptance(selfIsDeveloperID: host.selfIsDeveloperID, macOSMajorVersion: macOSMajorVersion,
                                   hasGraphicAccess: hasGraphicAccess, hostStillTrusted: verifyHost, emit: emit,
                                   isAccepted: { Registration.isAccepted(bundleID: bundleID) })

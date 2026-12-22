@@ -5,7 +5,7 @@ import XCTest
 
 /// docs/spec/keys-and-composition.md §8.1 (Swift): 部分符號使用半形 defaults to off with `halfPunctDefaultMask`,
 /// masks unknown bits on load and write, sends the mask on every engine build/swap, applies live toggles immediately,
-/// preserves the custom mask while off, and keeps Eten's `'` / `=` as Zhuyin keys.
+/// and preserves the custom mask while off.
 @MainActor
 final class HalfPunctShellTests: XCTestCase {
     private var resources: URL!
@@ -85,7 +85,6 @@ final class HalfPunctShellTests: XCTestCase {
         )
         XCTAssertEqual(MenuEntry.Text.halfPunctCustomize, "自訂半形符號")
         XCTAssertEqual(MenuEntry.Text.halfPunctReset, "回復預設勾選")
-        XCTAssertEqual(MenuEntry.Text.halfPunctEtenNote, "倚天排列下 '、= 為注音鍵，維持注音。")
     }
 
     func testUnknownBitsAreMaskedOnLoadAndWrite() {
@@ -159,9 +158,9 @@ final class HalfPunctShellTests: XCTestCase {
         let expectedMask = CoreEngine.halfPunctDefaultMask | (UInt32(1) << 9)
         XCTAssertEqual(sent(c, "9", flags: .shift), "(")
 
-        // Layout rebuild: .eten -> .standard.
-        c.session.perform(.layout(.eten))
-        c.session.perform(.layout(.standard))
+        // Two rebuilds.
+        shell.rebuildEngine()
+        shell.rebuildEngine()
         XCTAssertEqual(shell.halfPunctSent.suffix(2), [expectedMask, expectedMask])
         XCTAssertEqual(sent(c, "9", flags: .shift), "(")
 
@@ -193,47 +192,4 @@ final class HalfPunctShellTests: XCTestCase {
         XCTAssertEqual(sent(restartedController, "`", flags: .shift), "~")
     }
 
-    func testEtenDisablesPrimeAndEqualsAndKeepsThemAsZhuyin() {
-        let store = MemoryHalfPunctStore(halfPunct: true, halfPunctMask: CoreEngine.halfPunctAllMask)
-        let shell = makeShell(store)
-        let model = SettingsModel(shell: shell)
-        let c = Controller(shell)
-        c.session.activate()
-
-        XCTAssertFalse(model.showsHalfPunctEtenNote)
-        XCTAssertFalse(model.isHalfPunctBitDisabled(22))
-        XCTAssertFalse(model.isHalfPunctBitDisabled(26))
-
-        model.selectLayout(.eten)
-        XCTAssertTrue(model.showsHalfPunctEtenNote)
-        XCTAssertTrue(model.isHalfPunctBitDisabled(22))
-        XCTAssertTrue(model.isHalfPunctBitDisabled(26))
-        for bit in [0, 1, 9, 15, 21, 23, 24, 25] {
-            XCTAssertFalse(model.isHalfPunctBitDisabled(bit))
-        }
-
-        // Plain ' and = stay Zhuyin ㄘ and ㄦ even with all 27 bits enabled.
-        c.type("'")
-        XCTAssertEqual(c.client.marked, "ㄘ")
-        XCTAssertEqual(c.client.text, "")
-        c.press(Keys.esc)
-
-        c.type("=")
-        XCTAssertEqual(c.client.marked, "ㄦ")
-        XCTAssertEqual(c.client.text, "")
-        c.press(Keys.esc)
-
-        // Non-Zhuyin Shift+` still sends ~ in Eten.
-        XCTAssertEqual(sent(c, "`", flags: .shift), "~")
-
-        // Flypy disables only bit 22 (`=`, candidate page key) and shows the Flypy layout note.
-        model.selectLayout(.flypy)
-        XCTAssertFalse(model.showsHalfPunctEtenNote)
-        XCTAssertEqual(model.halfPunctLayoutNote, MenuEntry.Text.halfPunctFlypyNote)
-        XCTAssertTrue(model.isHalfPunctBitDisabled(22))
-        XCTAssertFalse(model.isHalfPunctBitDisabled(26))
-        for bit in [0, 1, 9, 15, 21, 23, 24, 25, 26] {
-            XCTAssertFalse(model.isHalfPunctBitDisabled(bit))
-        }
-    }
 }

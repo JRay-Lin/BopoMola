@@ -51,9 +51,9 @@ final class RegistrationTests: XCTestCase {
         var pauses: [TimeInterval] = []
         var flows = 0
         let result = Registration.run(
-            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x", defaults: UserDefaults(suiteName: "RegistrationTests")!,
+            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x",
             readState: { _ in reads += 1; return .init(modeListed: reads >= 3, accepted: true, legacyEnabled: false) },
-            fullFlow: { _, _, _ in flows += 1; return Registration.Result(outcome: .done) },
+            fullFlow: { _, _ in flows += 1; return Registration.Result(outcome: .done) },
             pause: { pauses.append($0) })
         XCTAssertEqual(result, Registration.Result(outcome: .done, skipped: true))
         XCTAssertEqual(flows, 0)
@@ -64,9 +64,9 @@ final class RegistrationTests: XCTestCase {
         var waited: TimeInterval = 0
         var flows = 0
         _ = Registration.run(
-            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x", defaults: UserDefaults(suiteName: "RegistrationTests")!,
+            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x",
             readState: { _ in .init(modeListed: false, accepted: false, legacyEnabled: false) },
-            fullFlow: { _, _, _ in flows += 1; return Registration.Result(outcome: .done) },
+            fullFlow: { _, _ in flows += 1; return Registration.Result(outcome: .done) },
             pause: { waited += $0 })
         XCTAssertEqual(flows, 1)
         XCTAssertEqual(waited, 2.0)
@@ -83,9 +83,9 @@ final class RegistrationTests: XCTestCase {
     private func run(_ state: Registration.State, mutations: inout Int) -> Registration.Result {
         var count = 0
         let result = Registration.run(
-            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x", defaults: UserDefaults(suiteName: "RegistrationTests")!,
+            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x",
             readState: { _ in state },
-            fullFlow: { _, _, _ in count += 1; return Registration.Result(outcome: .done) },
+            fullFlow: { _, _ in count += 1; return Registration.Result(outcome: .done) },
             pause: { _ in })
         mutations = count
         return result
@@ -117,9 +117,9 @@ final class RegistrationTests: XCTestCase {
                       Registration.State(modeListed: false, accepted: false, legacyEnabled: false)] {
             var flows = 0, pauses = 0
             let result = Registration.run(
-                bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x", defaults: UserDefaults(suiteName: "RegistrationTests")!,
+                bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x",
                 moved: true, readState: { _ in state },
-                fullFlow: { _, _, _ in flows += 1; return Registration.Result(outcome: .notAccepted) },
+                fullFlow: { _, _ in flows += 1; return Registration.Result(outcome: .notAccepted) },
                 pause: { _ in pauses += 1 })
             XCTAssertEqual(flows, 1, "\(state)")
             XCTAssertEqual(pauses, 0, "\(state)")
@@ -140,9 +140,9 @@ final class RegistrationTests: XCTestCase {
         var mutations = 0
         var now = 0.0
         let result = Registration.run(
-            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x", defaults: UserDefaults(suiteName: "RegistrationTests")!,
+            bundleURL: URL(fileURLWithPath: "/nonexistent"), bundleID: "x",
             readState: { _ in .init(modeListed: true, accepted: false, legacyEnabled: false) },
-            fullFlow: { _, _, _ in mutations += 1; return Registration.Result(outcome: .done) })
+            fullFlow: { _, _ in mutations += 1; return Registration.Result(outcome: .done) })
         XCTAssertTrue(result.skipped)
         let accepted = Registration.waitUntilAccepted(result, isAccepted: { seconds.map { now >= $0 } ?? false }, sleep: { now += $0 })
         return (accepted, now, mutations)

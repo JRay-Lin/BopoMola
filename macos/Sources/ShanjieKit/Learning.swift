@@ -94,7 +94,6 @@ enum LeftContext {
 /// NSMenuItems. An entry without an action is shown disabled.
 public struct MenuEntry: Equatable, Sendable {
     public enum Action: Equatable, Sendable {
-        case layout(InputMode)
         case clear
         case toggleBackup
         case toggleDemote
@@ -245,7 +244,7 @@ extension Session {
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
-        let trim = shell.spaceBehaviorEnabled && shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2: commit mode in the Zhuyin layouts only
+        let trim = shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2
         return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
     }
 
@@ -259,20 +258,16 @@ extension Session {
         case .app?: items.append(MenuEntry(title: T.pausedApp))
         case nil: break
         }
-        items.append(MenuEntry(title: "標準鍵盤", action: .layout(.standard), checked: layout == .standard))
-        items.append(MenuEntry(title: "倚天鍵盤", action: .layout(.eten), checked: layout == .eten))
-        items.append(MenuEntry(title: T.layoutShuangpin, action: .layout(.flypy), checked: layout == .flypy))
-        items.append(MenuEntry(title: "漢語拼音", action: .layout(.pinyin), checked: layout == .pinyin))
         items.append(MenuEntry(title: T.simplifiedOutput, action: .toggleSimplifiedOutput, checked: shell.simplifiedOutputOn))
         items.append(MenuEntry(title: T.demote, action: .toggleDemote, checked: shell.demoteOn))
         items.append(MenuEntry(title: T.prediction, action: .togglePrediction, checked: shell.predictionOn))
-        // Greyed while the prediction row is off or in Flypy: the units it makes are Zhuyin-only (docs/spec/prediction.md §6).
+        // Greyed while the prediction row is off (docs/spec/prediction.md §6).
         if shell.showsAbbreviation {
             items.append(MenuEntry(title: T.abbreviation, action: .toggleAbbreviation, checked: shell.abbreviationOn, enabled: shell.abbreviationEnabled))
         }
         // docs/spec/english-mixed.md §1.1, §11: after 即時預測 and before 語意校正, where 可省略韻母 sits (shown in the app; a shell built with
-        // showsAbbreviation false has it follow 即時預測 directly); greyed (checkmark kept) when the layout is Eten.
-        items.append(MenuEntry(title: T.english, action: .toggleEnglish, checked: shell.englishOn, enabled: shell.englishEnabled))
+        // showsAbbreviation false has it follow 即時預測 directly).
+        items.append(MenuEntry(title: T.english, action: .toggleEnglish, checked: shell.englishOn))
         // docs/spec/semantic-rerank.md §8.2, §8.3 (F11): greyed while the demotion table is off or the small model did not load, where the core makes
         // no rerank job.
         items.append(MenuEntry(title: T.rerank, action: .toggleRerank, checked: shell.rerankOn, enabled: shell.rerankEnabled))
@@ -305,8 +300,6 @@ extension Session {
 
     public func perform(_ action: MenuEntry.Action) {
         switch action {
-        case .layout(let m):
-            shell.selectLayout(m)
         case .clear:
             shell.confirmAndClear()
         case .toggleBackup:

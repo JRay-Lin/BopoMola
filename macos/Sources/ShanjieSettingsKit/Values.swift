@@ -1,16 +1,7 @@
 import Foundation
 
 // SETTINGS-PROC-1 §1.1: the setting values the input method and the settings program both use. The core's codes for them
-// (`layout`, `code`) stay in ShanjieKit as extensions; the settings program never links the core.
-
-/// The keyboard layout. Since docs/spec/macos-shell.md §7 it is chosen in the input method's menu and kept in a `LayoutStore`
-/// under its raw value; Info.plist has a single input mode, `<bundle ID>.zhuyin`, which maps to no layout.
-public enum InputMode: String, Codable, CaseIterable, Sendable {
-    case standard
-    case eten
-    case flypy
-    case pinyin
-}
+// (`code`) stay in ShanjieKit as extensions; the settings program never links the core.
 
 /// 空白鍵 (docs/spec/keys-and-composition.md §4.1.4): what a plain Space does on a composition. Stored by raw value.
 public enum SpaceBehavior: String, Codable, CaseIterable, Sendable {
@@ -30,8 +21,6 @@ public enum PunctLayout: String, Codable, CaseIterable, Sendable {
     case apple
     /// McBopomofo's: ten cells differ.
     case mcbopomofo
-    /// Pinyin / Shuangpin punctuation keys (`3`, active under `.flypy` / `.pinyin`).
-    case pinyin
 
     /// The stored preference: absent or unknown is `apple`.
     public init(stored: String?) { self = stored.flatMap(PunctLayout.init(rawValue:)) ?? .apple }
@@ -59,22 +48,6 @@ public enum ShiftSide: String, Codable, CaseIterable, Sendable {
 
     /// The stored preference: absent or unknown is `both`.
     public init(stored: String?) { self = stored.flatMap(ShiftSide.init(rawValue:)) ?? .both }
-}
-
-/// The Double Pinyin scheme of layout 2 (docs/spec/macos-shell.md §9.3, docs/spec/keys-and-composition.md §2.3): the two built-in schemes
-/// (`SHANJIE_SHUANGPIN_MICROSOFT`, the default, and `SHANJIE_SHUANGPIN_GB`) and the imported one. Stored under its raw value.
-public enum ShuangpinScheme: String, Codable, Sendable, CaseIterable {
-    case microsoft
-    case gb
-    case custom
-}
-
-/// Why an import was refused; each has one fixed message (`MenuText`). No path, name, length or system error is kept (R2).
-public enum ShuangpinImportFailure: String, Codable, CaseIterable, Sendable, Equatable {
-    case unreadable
-    case size
-    case invalid
-    case save
 }
 
 /// The last update check's outcome (docs/spec/install-and-update.md §3.4–§3.6).

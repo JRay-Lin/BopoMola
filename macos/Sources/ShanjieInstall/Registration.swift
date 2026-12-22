@@ -122,18 +122,16 @@ public enum Registration {
         timer.invalidate()
     }
 
-    /// Runs the whole sequence. `defaults` is the input method's own domain: `shanjie install`
-    /// passes `UserDefaults.standard` (it runs as the input method), the installer passes
-    /// `UserDefaults(suiteName: <bundle ID>)`.
+    /// Runs the whole sequence.
     /// Reads the state first and changes nothing unless `decide` says `fullFlow`. `readState` and
     /// `fullFlow` are injected only by tests, to count the calls that would change something.
     /// A mode that is not listed is re-read for up to 2 s first (the system may list it a moment
     /// late right after the files were swapped; not measured), so a first install waits that long.
     /// With `moved` there is no re-read: the whole sequence runs whatever the state.
     public static func run(
-        bundleURL: URL, bundleID: String, defaults: UserDefaults, moved: Bool = false,
+        bundleURL: URL, bundleID: String, moved: Bool = false,
         readState: ((String) -> State)? = nil,
-        fullFlow: ((URL, String, UserDefaults) -> Result)? = nil,
+        fullFlow: ((URL, String) -> Result)? = nil,
         pause: (TimeInterval) -> Void = Registration.pause
     ) -> Result {
         let read = readState ?? Self.readState(bundleID:)
@@ -148,7 +146,7 @@ public enum Registration {
         case .skipDone: return Result(outcome: .done, skipped: true)
         case .skipNotAccepted: return Result(outcome: .notAccepted, skipped: true)
         case .fullFlow:
-            return fullFlow?(bundleURL, bundleID, defaults) ?? Self.fullFlow(bundleURL: bundleURL, bundleID: bundleID, defaults: defaults)
+            return fullFlow?(bundleURL, bundleID) ?? Self.fullFlow(bundleURL: bundleURL, bundleID: bundleID)
         }
     }
 
@@ -171,7 +169,7 @@ public enum Registration {
     }
 
     static func fullFlow(
-        bundleURL: URL, bundleID: String, defaults: UserDefaults,
+        bundleURL: URL, bundleID: String,
         waitForAcceptance: () -> Bool = { false }
     ) -> Result {
         // Registered here: a bundle ID TIS already knows may still carry the old two-mode list.
@@ -197,44 +195,11 @@ public enum Registration {
             return result
         }
 
-        // Kept for `shanjie install`, which runs sandboxed and so writes the container's domain; the
-        // installer also calls it before the files are swapped (docs/spec/install-and-update.md §5.10).
-        carryOverEten(enabledModeIDs: Set(sources.filter(isEnabled).compactMap(inputModeID)), bundleID: bundleID, defaults: defaults)
         let legacy: Set<String> = ["\(bundleID).standard", "\(bundleID).eten"]
         for source in sources where inputModeID(source).map(legacy.contains) ?? false {
             if TISDisableInputSource(source) != noErr { result.legacyDisableFailed = true }
         }
         return result
-    }
-
-    /// Carry over an ETen-only setup from the two-mode versions: no layout chosen yet, and of the two
-    /// earlier modes only `.eten` is enabled.
-    public static func carriesOverEten(layout: String?, enabledModeIDs: Set<String>, bundleID: String) -> Bool {
-        layout == nil && enabledModeIDs.contains("\(bundleID).eten") && !enabledModeIDs.contains("\(bundleID).standard")
-    }
-
-    /// Writes `layout=eten` when `carriesOverEten`; never rewrites a chosen layout.
-    /// docs/spec/install-and-update.md §5.10: the installer calls this before the files are swapped, with the
-    /// state it read at its start, while the unsandboxed old version is installed and the container
-    /// does not exist yet, so the first sandboxed launch moves the value along with the preferences.
-    /// `synchronize` hands the value to cfprefsd; the installer then waits until the file on disk
-    /// holds it (`InstallerFlow.copy`).
-    /// When the container already exists (upgrading from a sandboxed version), a value written here
-    /// from outside is never read: the input method reads its container's domain. Nothing is done
-    /// about it: by then the input method already has its own `layout`, or the user has used the
-    /// sandboxed version, so there is nothing left to carry over.
-    /// Returns whether it wrote the value.
-    @discardableResult
-    public static func carryOverEten(enabledModeIDs: Set<String>, bundleID: String, defaults: UserDefaults) -> Bool {
-        guard carriesOverEten(layout: defaults.string(forKey: "layout"), enabledModeIDs: enabledModeIDs, bundleID: bundleID) else { return false }
-        defaults.set("eten", forKey: "layout")
-        defaults.synchronize()
-        return true
-    }
-
-    /// The input mode IDs of this bundle ID that are enabled (read only).
-    public static func enabledModeIDs(bundleID: String) -> Set<String> {
-        Set(inputSources(bundleID: bundleID, includeAllInstalled: true).filter(isEnabled).compactMap(inputModeID))
     }
 
     public static func disableAll(bundleID: String) {

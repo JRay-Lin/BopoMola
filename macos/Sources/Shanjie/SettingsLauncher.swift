@@ -6,7 +6,7 @@ import ShanjieKit
 /// 善解設定… (docs/spec/macos-shell.md §9.1, SETTINGS-PROC-1): the window runs in `Contents/Helpers/善解設定.app`, started here with
 /// `posix_spawn` (only fds 0 and 1 handed over, fd 2 to /dev/null, no environment, every other fd closed), so the input method never
 /// loads SwiftUI. One child at a time; a second 善解設定… brings the open window forward. The child's commands reach `SettingsHost`;
-/// the 雙拼 import's file panel is opened here, where the user-selected-file permission is. Nothing here blocks the main thread; the
+/// nothing here blocks the main thread; the
 /// only log lines are two fixed texts (§1.1, §1.2): the program ended abnormally, or it sent something undecodable.
 @MainActor
 final class SettingsLauncher {
@@ -14,11 +14,9 @@ final class SettingsLauncher {
     static let closeGrace: TimeInterval = 1
     /// Then SIGKILL.
     static let killGrace: TimeInterval = 2
-    /// `selectLayout` rebuilds the engine for about a second on the main thread: at most one every this many seconds, newest wins (§1.2).
-    static let layoutInterval: TimeInterval = 2
     /// `refreshExternal` reads secure input and the backup flag, `checkNow` goes to the network: repeats closer than this are dropped.
     static let debounce: TimeInterval = 1
-    /// Commands that do synchronous work on the main thread (read and check a scheme file, export the diagnostics, open the update
+    /// Commands that do synchronous work on the main thread (export the diagnostics, open the update
     /// helper, System Settings or a dialog): repeats closer than this are dropped. A person clicks far slower.
     static let heavyInterval: TimeInterval = 0.5
     /// After the connection closes, how long a child that has not ended gets before SIGKILL (a stopped or stuck child would
@@ -40,23 +38,11 @@ final class SettingsLauncher {
     private var child: pid_t = 0
     private var exitSource: DispatchSourceProcess?
     private var pendingPage: SettingsPage?
-    private var importPanel: NSOpenPanel?
-    /// Throttle times are `systemUptime` (monotonic): setting the clock back must not stall commands or the layout change.
-    private var lastLayout = -TimeInterval.infinity
-    private var pendingLayout: InputMode?
-    /// Bumped by every layout apply: a timer armed before it finds a different value and does nothing.
-    private var layoutGen = 0
-    /// `Shell.layoutSelections` when `pendingLayout` was last set: a selection from the input menu after that is newer and wins.
-    private var pendingSelections = 0
-    private let shell: Shell
+    /// Throttle times are `systemUptime` (monotonic): setting the clock back must not stall commands.
     private var last: [String: TimeInterval] = [:]
     /// `close(then:)` continuations, run once the child is reaped or the grace ran out, whichever comes first.
     private var afterClose: [@MainActor () -> Void] = []
-    /// The app that was in front when the import panel activated this process; activated again when the panel goes.
-    private var previous: NSRunningApplication?
-
     init(shell: Shell) {
-        self.shell = shell
         host = SettingsHost(shell: shell)
         host.models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
         host.location = Bundle.main.bundleURL.deletingLastPathComponent().path == "/Library/Input Methods" ? .system : .user
@@ -65,7 +51,6 @@ final class SettingsLauncher {
         host.displayName = localized ?? plain ?? "善解"
         buildID = (Bundle.main.object(forInfoDictionaryKey: "ShanjieBuildID") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "dev"
         host.onEvent = { [weak self] e in self?.pipe?.send(e) }
-        host.onImportRequest = { [weak self] in self?.openImportPanel() }
     }
 
     func show(page: SettingsPage? = nil) {
@@ -84,7 +69,6 @@ final class SettingsLauncher {
     func close(then: @escaping @MainActor () -> Void = {}) {
         guard child != 0 else { return then() }
         afterClose.append(then)
-        closeImportPanel()
         // Before the handshake the window is not up yet and `close` would be dropped (only `hello` goes out), so a late `hello`
         // would still bring it up: end the child instead.
         if pipe?.handshakeDone == false { pipe?.close() } else { pipe?.send(.close) }
@@ -209,10 +193,7 @@ final class SettingsLauncher {
 
     private func disconnected() {
         if pipe?.rejected == true { Self.log.error("the settings program sent a value that does not decode") }
-        closeImportPanel()
         host.disconnected()
-        // The layout's 2 s spacing and a choice still waiting on it outlive the connection: the choice was accepted, and the
-        // rebuild it guards runs in this process whichever window asked for it.
         last = [:]
         // The pipe sent SIGTERM (or, after a mismatched hello, left the child its line): a child still here after the grace is
         // killed, so the one slot frees. The reap clears `child`, which ends this.
@@ -250,12 +231,10 @@ final class SettingsLauncher {
         for c in commands {
             guard pipe?.isOpen == true else { return }
             switch c {
-            case .set(.layout(let m)): applyLayout(m)
             case .refreshExternal, .checkNow:
                 if throttled(c, Self.debounce) { continue }
                 host.apply(c)
-            case .set(.shuangpinScheme), .diagPreview, .install, .openNotificationSettings, .clearLearning, .importShuangpin,
-                 .resetShuangpinScheme:
+            case .diagPreview, .install, .openNotificationSettings, .clearLearning:
                 if throttled(c, Self.heavyInterval) { continue }
                 host.apply(c)
             default: host.apply(c)
@@ -265,96 +244,10 @@ final class SettingsLauncher {
 
     /// True when the same kind of command came less than `interval` ago (then it is dropped); records the time otherwise.
     private func throttled(_ c: SettingsCommand, _ interval: TimeInterval) -> Bool {
-        let key: String
-        switch c {
-        case .set: key = "shuangpinScheme"
-        default: key = "\(c)"
-        }
+        let key = "\(c)"
         let now = ProcessInfo.processInfo.systemUptime
         if let t = last[key], now - t < interval { return true }
         last[key] = now
         return false
-    }
-
-    private func applyLayout(_ m: InputMode) {
-        let wait = Self.layoutInterval - (ProcessInfo.processInfo.systemUptime - lastLayout)
-        if wait <= 0 {
-            pendingLayout = nil  // an older choice still waiting on the timer must not land after this one
-            commitLayout(m)
-            return
-        }
-        let armed = pendingLayout != nil
-        pendingLayout = m
-        pendingSelections = shell.layoutSelections
-        guard !armed else { return }
-        let gen = layoutGen
-        // Runs whether or not a window is still connected: the choice was accepted (closing the window right after it must not
-        // lose it). An apply since then bumped `layoutGen`, and its timer is void.
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.layoutGen == gen else { return }
-                let waiting = self.pendingLayout
-                self.pendingLayout = nil
-                // The input menu chose a layout after this one was queued: the menu's is newer and stays.
-                guard let m = waiting, self.shell.layoutSelections == self.pendingSelections else { return }
-                self.commitLayout(m)
-            }
-        }
-    }
-
-    private func commitLayout(_ m: InputMode) {
-        layoutGen &+= 1
-        lastLayout = ProcessInfo.processInfo.systemUptime
-        host.apply(.set(.layout(m)))
-    }
-
-    // MARK: 匯入自訂方案…
-
-    /// The input method's own panel (SETTINGS-PROC-1 §1.3): not a sheet (the window is another process's), one level above the window,
-    /// non-modal so other apps keep working; while it is up the window's controls are locked through the snapshot's `importBusy`.
-    private func openImportPanel() {
-        // Not from a drained command: the child that asked has ended, and activating this process for a panel nobody will see
-        // could leave the foreground app behind.
-        guard importPanel == nil, let p = pipe, p.isOpen, !p.draining else { return }
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.canCreateDirectories = false
-        panel.treatsFilePackagesAsDirectories = false
-        panel.resolvesAliases = true
-        panel.prompt = MenuText.shuangpinImportPrompt
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-        importPanel = panel
-        host.setImportPanelOpen(true)
-        // That snapshot may have met the child gone (EPIPE): the cleanup then already took the panel; open nothing.
-        guard importPanel === panel, pipe?.isOpen == true else { return }
-        if let front = NSWorkspace.shared.frontmostApplication, front != NSRunningApplication.current { previous = front }
-        NSApp.activate()
-        panel.begin { [weak self] response in
-            MainActor.assumeIsolated {
-                guard let self, self.importPanel === panel else { return }
-                self.importPanel = nil
-                self.host.setImportPanelOpen(false)
-                self.restorePrevious()
-                // Nothing of a closed connection is applied, and the snapshot above may have closed it.
-                guard response == .OK, let url = panel.url, self.pipe?.isOpen == true else { return }
-                self.host.importShuangpinCustom(from: url)
-            }
-        }
-    }
-
-    private func closeImportPanel() {
-        guard let panel = importPanel else { return }
-        importPanel = nil
-        panel.cancel(nil)
-        host.setImportPanelOpen(false)
-        restorePrevious()
-    }
-
-    /// The panel activated this windowless process: hand the foreground back, or typing would go nowhere after the window closes.
-    private func restorePrevious() {
-        if NSApp.isActive { previous?.activate() }
-        previous = nil
     }
 }
