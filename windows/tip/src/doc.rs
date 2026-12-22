@@ -229,7 +229,8 @@ impl Drop for SelGuard {
 /// Privacy & safety invariants:
 /// - Classifies the active view HWND once (`privacy_gate::classify_context_edit`): rejects Win32 `Edit`/`RichEdit`
 ///   controls with `ES_PASSWORD` immediately (style query only; never `SendMessage`), and only allows initial
-///   `GetValue` `E_FAIL` on confirmed non-password RichEdit controls (`HwndEditKind::RichEditNonPassword`, `style != 0`).
+///   `GetValue` `E_FAIL` when `HwndEditKind::allows_initial_e_fail()` is `true` (`RichEditNonPassword` or
+///   `WordDocCanvas`, `style != 0`).
 /// - Rejects any selection whose `GetAppProperty(&GUID_PROP_INPUTSCOPE)` matches the 10 sensitive `InputScope` values,
 ///   fails property/scope lookup, fails collapsed re-query (unconditionally fail-closed), or reports `n > 256` (fail-closed).
 /// - Clones and collapses to `TF_ANCHOR_START` so highlighted/selected text is NEVER read.
@@ -239,11 +240,11 @@ impl Drop for SelGuard {
 pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool, trim_trailing_spaces: bool) -> Vec<u16> {
     // SAFETY: live TSF context and edit cookie `ec` of the active synchronous edit session.
     unsafe {
-        let allow_e_fail = match privacy_gate::classify_context_edit(ctx) {
-            privacy_gate::HwndEditKind::Password => return Vec::new(),
-            privacy_gate::HwndEditKind::RichEditNonPassword => true,
-            privacy_gate::HwndEditKind::Other => false,
-        };
+        let edit_kind = privacy_gate::classify_context_edit(ctx);
+        if edit_kind == privacy_gate::HwndEditKind::Password {
+            return Vec::new();
+        }
+        let allow_e_fail = edit_kind.allows_initial_e_fail();
         let mut sel = SelGuard([TF_SELECTION::default()]);
         let mut fetched = 0u32;
         if ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel.0, &mut fetched).is_err() || fetched == 0 {

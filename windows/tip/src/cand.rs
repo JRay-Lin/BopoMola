@@ -530,7 +530,8 @@ pub struct HintShow {
 
 /// Captures the composition's screen rectangle for `"空白：英文斷開"`, suppressing `GetTextExt` in password/PIN
 /// fields, Win32 Edit/RichEdit `ES_PASSWORD` controls, and fail-closed `InputScope` errors via `privacy_gate`
-/// (preserving Win11 `RichEditNonPassword` initial `E_FAIL` allowance so Notepad still shows the hint).
+/// (preserving initial `E_FAIL` allowance via `HwndEditKind::allows_initial_e_fail()` for `RichEditNonPassword`
+/// and `WordDocCanvas` so Notepad and Word still show the hint).
 #[cfg(windows)]
 pub fn capture_hint(ec: u32, ctx: &ITfContext, composition: &ITfComposition, t_out: u64, suppress_cand: bool, candidate_size: u8) -> Option<HintShow> {
     if suppress_cand {
@@ -542,7 +543,7 @@ pub fn capture_hint(ec: u32, ctx: &ITfContext, composition: &ITfComposition, t_o
         if edit_kind == crate::privacy_gate::HwndEditKind::Password {
             return None;
         }
-        let allow_e_fail = matches!(edit_kind, crate::privacy_gate::HwndEditKind::RichEditNonPassword);
+        let allow_e_fail = edit_kind.allows_initial_e_fail();
         let range = composition.GetRange().ok()?;
         if crate::privacy_gate::sample_range(ec, ctx, &range, allow_e_fail).blocks_hint() {
             return None;

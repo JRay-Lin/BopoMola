@@ -10002,6 +10002,7 @@ mod tests {
         use crate::privacy_gate::HwndEditKind;
         assert!(simplified_hotkey_eligible(true, true, true, false, HwndEditKind::Other));
         assert!(simplified_hotkey_eligible(true, true, true, false, HwndEditKind::RichEditNonPassword));
+        assert!(simplified_hotkey_eligible(true, true, true, false, HwndEditKind::WordDocCanvas));
         // Each gate fails closed independently.
         assert!(!simplified_hotkey_eligible(false, true, true, false, HwndEditKind::Other), "!may_connect refused");
         assert!(!simplified_hotkey_eligible(true, false, true, false, HwndEditKind::Other), "!may_menu_action refused");
@@ -10267,7 +10268,10 @@ mod tests {
 
         // 3. SEC-01 privacy pre-gate & SYNC_READ Shift+Space gate.
         assert!(idle_english_fw_pre_gate_ok(true, HwndEditKind::Other));
+        assert!(idle_english_fw_pre_gate_ok(true, HwndEditKind::RichEditNonPassword));
+        assert!(idle_english_fw_pre_gate_ok(true, HwndEditKind::WordDocCanvas));
         assert!(!idle_english_fw_pre_gate_ok(false, HwndEditKind::Other), "privacy_blocked process denied");
+        assert!(!idle_english_fw_pre_gate_ok(false, HwndEditKind::WordDocCanvas), "privacy_blocked process denied on WordDocCanvas");
         assert!(!idle_english_fw_pre_gate_ok(true, HwndEditKind::Password), "Win32 ES_PASSWORD denied");
         assert!(idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::NORMAL)));
         assert!(!idle_english_shift_space_privacy_ok(false, Some(ScopeVerdict::NORMAL)), "SYNC_READ refusal fail-closed");
@@ -10346,6 +10350,7 @@ mod tests {
         // 2. Closed-keypad IMM32 eligibility gate checks every condition.
         assert!(keypad_hotkey_eligible(true, false, false, true, false, false, true, HwndEditKind::Other));
         assert!(keypad_hotkey_eligible(true, false, false, true, false, false, true, HwndEditKind::RichEditNonPassword));
+        assert!(keypad_hotkey_eligible(true, false, false, true, false, false, true, HwndEditKind::WordDocCanvas));
         assert!(!keypad_hotkey_eligible(false, false, false, true, false, false, true, HwndEditKind::Other), "!open");
         assert!(!keypad_hotkey_eligible(true, true, false, true, false, false, true, HwndEditKind::Other), "has_pending");
         assert!(!keypad_hotkey_eligible(true, false, true, true, false, false, true, HwndEditKind::Other), "ascii_mode");
