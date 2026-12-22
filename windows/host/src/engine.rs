@@ -4697,8 +4697,13 @@ mod tests {
             let comma: Vec<u16> = "，".encode_utf16().collect();
             let emoji: Vec<u16> = "😀".encode_utf16().collect();
 
+            let mut last_ni = None;
             for c in ['s', 'u', '3'] {
-                let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write);
+                last_ni = Some(key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write));
+            }
+            match last_ni.unwrap() {
+                Answer::Out(o) => check(o.pred_pending, "pre-condition: completed syllable has pred_pending == true before insert_symbol"),
+                _ => panic!("expected Out for su3"),
             }
             let act_before = activity_seq();
             let non_owner_ans = insert_symbol_with_auth(other, &comma, auth_write);
@@ -4718,9 +4723,16 @@ mod tests {
                 }
                 _ => panic!("owner insert_symbol must return Answer::Out"),
             }
+            let p_after = poll(me, 0);
+            check(!p_after.pred_pending && matches!(p_after.what, PollResult::Idle), "PRED job is fully drained after insert_symbol");
 
+            let mut last_drun = None;
             for c in ['2', '0', '2', '6'] {
-                let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write);
+                last_drun = Some(key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_write));
+            }
+            match last_drun.unwrap() {
+                Answer::Out(o) => check(!o.preedit.is_empty(), "drun 2026 active in preedit before insert_symbol"),
+                _ => panic!("expected Out for drun 2026"),
             }
             let ans_drun = insert_symbol_with_auth(me, &comma, auth_write);
             match ans_drun {
@@ -4732,23 +4744,58 @@ mod tests {
                 _ => panic!("drun insert_symbol must return Answer::Out"),
             }
 
-            release(me);
-            for _ in 0..31 {
+            // Falsifying 3-way monotonic LearnAuth narrowing check on MS_MAX_SYLLABLES (32-unit) overflow commit:
+            // teaches a non-top-1 candidate at unit 0 (via `DOWN` + `pick(1)`) so `learn_commit` WILL write
+            // `learning.tsv` whenever `self.learning == true`, proving both narrowed `false` paths truly suppress writes.
+            let down_key = Key { kind: 10, ch: 0, modifiers: 0 };
+            let fill_31_with_taught_pick = |key_auth: LearnAuth| {
+                release(me);
                 for c in ['s', 'u', '3'] {
-                    let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], auth_no_write);
+                    let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], key_auth);
                 }
-            }
-            let ans_ovf = insert_symbol_with_auth(me, &comma, auth_no_write);
-            match ans_ovf {
-                Answer::Out(o) => {
-                    check(o.handled && !o.commit.is_empty(), "32nd unit triggers MS_MAX_SYLLABLES overflow commit");
-                    check(!o.pred_pending, "overflow insert_symbol has pred_pending == false");
+                match key_with_context_and_auth(me, down_key, ClientPolicy::chat_desktop(), &[], key_auth) {
+                    Answer::Out(o) => check(o.candidate_selected >= 0 && o.candidates.len() >= 2, "opens candidate window for taught pick"),
+                    _ => panic!("expected Out for DOWN"),
                 }
-                _ => panic!("overflow insert_symbol must return Answer::Out"),
-            }
+                match pick_with_auth(me, 1, auth_write) {
+                    Answer::Out(o) => check(!o.core_error, "taught pick_with_auth(1) succeeds"),
+                    _ => panic!("expected Out for pick_with_auth"),
+                }
+                for _ in 0..30 {
+                    for c in ['s', 'u', '3'] {
+                        let _ = key_with_context_and_auth(me, chr(c), ClientPolicy::chat_desktop(), &[], key_auth);
+                    }
+                }
+            };
             let learn_file = learn_dir.join("learning.tsv");
-            let learned_bytes = std::fs::read(&learn_file).unwrap_or_default();
-            check(learned_bytes.is_empty(), "allow_learning=false overflow commit writes zero learning data");
+
+            // (a) `ctx_allow_learning == true && auth.write == false` -> MUST NOT write learning.tsv.
+            fill_31_with_taught_pick(auth_write);
+            check(probe::ctx_allow_learning(), "case (a): ctx_allow_learning is true before insert_symbol");
+            match insert_symbol_with_auth(me, &comma, auth_no_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (a): 32nd unit overflow commits"),
+                _ => panic!("case (a): overflow insert_symbol must return Answer::Out"),
+            }
+            check(std::fs::read(&learn_file).unwrap_or_default().is_empty(), "case (a): auth.write=false overflow writes zero learning data");
+
+            // (b) `ctx_allow_learning == false && auth.write == true` -> MUST NOT write learning.tsv.
+            fill_31_with_taught_pick(auth_no_write);
+            check(!probe::ctx_allow_learning(), "case (b): ctx_allow_learning stays false on private composition");
+            match insert_symbol_with_auth(me, &comma, auth_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (b): 32nd unit overflow commits"),
+                _ => panic!("case (b): overflow insert_symbol must return Answer::Out"),
+            }
+            check(std::fs::read(&learn_file).unwrap_or_default().is_empty(), "case (b): ctx_allow_learning=false overflow writes zero learning data");
+
+            // (c) Positive control (`ctx_allow_learning == true && auth.write == true`) -> MUST persist to learning.tsv.
+            fill_31_with_taught_pick(auth_write);
+            check(probe::ctx_allow_learning(), "case (c): ctx_allow_learning is true for authorized composition");
+            match insert_symbol_with_auth(me, &comma, auth_write) {
+                Answer::Out(o) => check(o.handled && !o.commit.is_empty() && !o.pred_pending, "case (c): 32nd unit overflow commits"),
+                _ => panic!("case (c): overflow insert_symbol must return Answer::Out"),
+            }
+            let learned_text = std::fs::read_to_string(&learn_file).unwrap_or_default();
+            check(!learned_text.is_empty() && learned_text.contains('\t'), "case (c) positive control: authorized overflow persists learning.tsv");
 
             {
                 let mut g = lock_wait();
