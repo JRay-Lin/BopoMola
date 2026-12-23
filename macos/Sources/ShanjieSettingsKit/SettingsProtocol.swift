@@ -8,7 +8,7 @@ import Foundation
 
 public enum SettingsWire {
     /// Bumped on any change of a message's shape; both programs compile it in, and `hello` carries it.
-    public static let protocolVersion = 3
+    public static let protocolVersion = 4
     /// The longest line the settings program may send (a command is a few dozen bytes).
     public static let maxLineToInputMethod = 4 * 1024
     /// The longest line the input method may send: the diagnostics preview is at most 1000 log lines.
@@ -72,6 +72,9 @@ public enum SettingsCommand: Equatable, Sendable {
     case resetHalfPunctMask
     case refreshExternal
     case screen(ScreenAction)
+    /// 灰字訓練紀錄 (SPIKE ghost text).
+    case setTypingLog(Bool)
+    case clearTypingLog
 
     /// A bundle ID is at most this long on the wire (the system's are far shorter).
     public static let maxBundleLength = 255
@@ -116,6 +119,8 @@ extension SettingsCommand {
         case .resetHalfPunctMask: o = ["t": "resetHalfPunctMask"]
         case .refreshExternal: o = ["t": "refreshExternal"]
         case .screen(let a): o = ["t": "screen", "v": a.rawValue]
+        case .setTypingLog(let v): o = ["t": "setTypingLog", "v": v]
+        case .clearTypingLog: o = ["t": "clearTypingLog"]
         }
         // Only strings, Bools, Ints and finite Doubles go in, so this never throws (a NaN tint is never encoded: the model clamps).
         return (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])) ?? Data()
@@ -182,6 +187,7 @@ extension SettingsCommand {
             }
         case "setBackupExcluded": try keys(["v"]); return .setBackupExcluded(try bool("v"))
         case "setDiagLog": try keys(["v"]); return .setDiagLog(try bool("v"))
+        case "setTypingLog": try keys(["v"]); return .setTypingLog(try bool("v"))
         case "setAutoCheck": try keys(["v"]); return .setAutoCheck(try bool("v"))
         case "setNotify": try keys(["v"]); return .setNotify(try bool("v"))
         case "removeAppProfile":
@@ -196,7 +202,7 @@ extension SettingsCommand {
                 "clearLearning": .clearLearning, "diagPreview": .diagPreview, "closeDiagPreview": .closeDiagPreview,
                 "checkNow": .checkNow, "install": .install, "openNotificationSettings": .openNotificationSettings,
                 "resetHalfPunctMask": .resetHalfPunctMask,
-                "refreshExternal": .refreshExternal,
+                "refreshExternal": .refreshExternal, "clearTypingLog": .clearTypingLog,
             ]
             guard let c = bare[t] else { throw SettingsWireError.unknownKind }
             try keys([])
@@ -246,6 +252,16 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public mutating func setBool(_ k: BoolSetting, _ v: Bool) { bools[k.rawValue] = v }
 }
 
+/// 灰字訓練紀錄 (docs/spec/privacy.md §12): the switch and the files. No text.
+public struct TypingLogStatus: Codable, Equatable, Sendable {
+    public var on = true
+    public var count = 0
+    public var bytes = 0
+    public var writeFailed = false
+    public var clearFailed = false
+    public init() {}
+}
+
 /// What `refreshExternal` reads (§1.2 `status`): no notification announces these.
 public struct SettingsStatus: Codable, Equatable, Sendable {
     public var backupExcluded = false
@@ -257,6 +273,8 @@ public struct SettingsStatus: Codable, Equatable, Sendable {
     public var unavailable = false
     public var diagLog = true
     public var diagLogEmpty = true
+    /// nil: this build keeps no typing log.
+    public var typingLog: TypingLogStatus?
     public init() {}
 }
 

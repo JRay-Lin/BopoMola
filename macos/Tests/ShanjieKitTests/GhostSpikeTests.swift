@@ -5,7 +5,8 @@ import XCTest
 
 @MainActor
 final class GhostSpikeTests: XCTestCase {
-    override func tearDown() async throws { ["ghostSpike", "ghostStrength"].forEach(UserDefaults.standard.removeObject) }
+    override func setUp() async throws { GhostSpike.defaults = MemoryDefaults() }
+    override func tearDown() async throws { GhostSpike.defaults = .standard }
 
     private var rerank = HeldRerankRunner()
 

@@ -105,6 +105,7 @@ public final class SettingsHost {
         s.unavailable = shell.learningUnavailable
         s.diagLog = shell.diag.enabled
         s.diagLogEmpty = shell.diag.isEmpty
+        s.typingLog = shell.typingLog?.status
         return s
     }
 
@@ -158,6 +159,10 @@ public final class SettingsHost {
             u.install()
         case .openNotificationSettings: shell.updates?.openNotificationSettings()
         case .screen(let a): shell.ghostScreen?.perform(a)
+        case .setTypingLog(let on):
+            shell.typingLog?.setEnabled(on)
+            sendStatus()
+        case .clearTypingLog: shell.typingLog?.clear { [weak self] in self?.sendStatus() }
         case .resetHalfPunctMask: shell.applyHalfPunctMask(CoreEngine.halfPunctDefaultMask)
         case .refreshExternal:
             sendStatus()

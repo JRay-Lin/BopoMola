@@ -78,15 +78,17 @@ public protocol GhostScreen: AnyObject {
 @MainActor
 public enum GhostSpike {
     static let names = ["灰字：關", "灰字：A 浮動圖層", "灰字：B 系統標記"]
+    /// Tests put their own here: those running in parallel are processes that share the standard one.
+    nonisolated(unsafe) static var defaults = UserDefaults.standard
     static var mode: Int {
-        get { min(max(UserDefaults.standard.integer(forKey: "ghostSpike"), 0), 2) }
-        set { UserDefaults.standard.set(newValue, forKey: "ghostSpike") }
+        get { min(max(defaults.integer(forKey: "ghostSpike"), 0), 2) }
+        set { defaults.set(newValue, forKey: "ghostSpike") }
     }
 
     /// The settings window's 灰字深淺, 0...2; 中 until chosen.
     static var strength: Int {
-        get { min(max(UserDefaults.standard.object(forKey: "ghostStrength") as? Int ?? 1, 0), 2) }
-        set { UserDefaults.standard.set(newValue, forKey: "ghostStrength") }
+        get { min(max(defaults.object(forKey: "ghostStrength") as? Int ?? 1, 0), 2) }
+        set { defaults.set(newValue, forKey: "ghostStrength") }
     }
 
     /// The overlay's color: the app's own text color, fainter. Without one, white or black by the client's appearance, or in a
@@ -1375,6 +1377,8 @@ public final class Shell {
     var ghostTail = ""
     var ghostAsk: (context: String, reply: String?)?
     public var ghostScreen: GhostScreen?
+    /// nil in every build but scripts/spike-screen.sh's.
+    public var typingLog: TypingLog?
     /// What the screen said, kept in memory only and only for the app it came from.
     var ghostSeen: (app: String, text: ScreenText?, at: ContinuousClock.Instant)?
     /// Read at most once per composition.
@@ -2805,6 +2809,7 @@ public final class Shell {
         }
         composing = false
         ghostTail = ""
+        typingLog?.drop()
         hideCandidates()
         dropPredJobs()  // the gone owner's jobs hold its text (docs/spec/privacy.md §5.2)
     }
@@ -3088,6 +3093,7 @@ public final class Session {
     /// docs/spec/macos-shell.md §2.2 order: ownership first, then the profile for this client's app.
     public func activate() {
         shell.forgetScreen()
+        shell.typingLog?.newField()
         let claimed = claim()
         let bundle = client.bundleIdentifier
         if claimed { shell.diag.record(.owner(bundle: DiagLog.clean(bundle))) }
@@ -3140,6 +3146,7 @@ public final class Session {
             guard shell.ghostMayAsk else { dropGhost(); return true }
             guard let reply = ask.reply else { return true }  // still being written: eaten
             if !reply.isEmpty {
+                shell.typingLog?.accepted(typed: (lastOutput?.preedit ?? "") + shell.ghostTail)
                 shell.ghostTail += reply
                 redraw()
                 return true
@@ -3189,6 +3196,7 @@ public final class Session {
     /// The gate of docs/spec/privacy.md §5.1 closed during the composition.
     private func dropGhost() {
         shell.forgetScreen()
+        shell.typingLog?.drop()
         (shell.ghostAsk, shell.ghostLeft) = (nil, nil)
         redraw()
     }
@@ -3205,13 +3213,16 @@ public final class Session {
         }
         guard shell.learningPause(bundle: bundle) == nil else {
             shell.forgetScreen()
+            shell.typingLog?.drop()
             shell.ghostAsk = nil
             return nil
         }
         let context = left + o.preedit + shell.ghostTail
         if let ask = shell.ghostAsk, ask.context == context { return ask.reply.map { $0.isEmpty ? nil : $0 } ?? "" }
         shell.ghostAsk = (context, nil)
-        completer.complete(context, screen: shell.ghostSeen?.text?.about(context) ?? "") { [weak self] raw in
+        let screen = shell.ghostSeen?.text?.about(context) ?? ""
+        shell.typingLog?.ask(typed: o.preedit + shell.ghostTail, screen: screen)
+        completer.complete(context, screen: screen) { [weak self] raw in
             guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
             guard self.shell.ghostMayAsk else { return self.dropGhost() }
             self.shell.ghostAsk = (context, GhostSpike.clean(raw ?? "", context: context))
@@ -3277,6 +3288,7 @@ public final class Session {
         spacingPrev = nil
         // The cached level was the previous client's; a prediction row left up keeps the panel (and the cache) past its owner.
         shell.levelCache = nil
+        shell.typingLog?.newField()
         shell.owner = self
         return true
     }
@@ -3565,6 +3577,7 @@ public final class Session {
             && key.ch == 0x60
         if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
+            shell.typingLog?.drop()
             shell.ghostLeft = nil
             shell.ghostSeenAsked = false
             if paused || shell.ghostSeen?.app != bundle || shell.ghostSeen.map({ ContinuousClock.now - $0.at > .seconds(3) }) == true { shell.forgetScreen() }
@@ -3572,6 +3585,7 @@ public final class Session {
             if !opensSymbolMenu && key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 shell.ghostLeft = read.map { $0.text ?? "" }
+                if let left = shell.ghostLeft { shell.typingLog?.begin(left: left) }
                 if read != nil, ghostMode != 0 { shell.ghostCompleter?.prepare() }
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
@@ -3627,8 +3641,12 @@ public final class Session {
         shell.composingCursor = Int(o.cursorUTF16)
         shell.composingLength = o.preedit.utf16.count
         if !o.commit.isEmpty {
+            // Before the text goes in, which may move the focus.
+            if shell.typingLog != nil, learningPause != nil { shell.typingLog?.drop() }
             insertCommit(o.commit, addSpacing: shell.spacingOn)
+            if let log = shell.typingLog { log.sent(o.commit, rest: o.preedit, allowed: learningPause == nil) }
         }
+        if o.preedit.isEmpty { shell.typingLog?.drop() }
         lastOutput = o
         if o.preedit.isEmpty { shell.ghostTail = "" }
         let tail = shell.ghostTail
@@ -3657,6 +3675,7 @@ public final class Session {
         if shell.composing { readScreen() }
         // The row stays the engine's (Down and Shift+Tab open it); only its panel gives way to the ghost text.
         shell.ghostHidesRow = anchor != nil || !inline.isEmpty || model == "" || !tail.isEmpty
+        if let model, !model.isEmpty, anchor != nil || !inline.isEmpty { shell.typingLog?.shown(model, typed: o.preedit + tail) }
         shell.predLog.marked(seq)
         // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
         // decided, because the decision depends on whether one is coming.
@@ -3782,6 +3801,7 @@ public final class Session {
             Log.shell.error("shanjie_engine_reset failed, code \(c)")
         }
         shell.ghostTail = ""
+        shell.typingLog?.drop()
         clearMarkedText()
         shell.composing = false
         shell.hideCandidates()
