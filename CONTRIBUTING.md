@@ -88,6 +88,14 @@ scripts/install-ime.sh "build/善解（開發版）.app"
 - 它的 bundle ID 是 `com.nyanako.inputmethod.shanjie.dev`，輸入模式、偏好設定與學習資料（App 沙盒的 container）都和正式版分開，不會覆蓋或搬走已裝好的「善解輸入法」（正式版或 Homebrew 版），所以不必先移除 Homebrew 版。
 - 正式 bundle ID 的組建（`make bundle BUNDLE_ID=com.nyanako.inputmethod.shanjie`）只給 CI 與發版用；不要在自己的機器上執行或安裝：它第一次啟動就會把正式版的學習資料搬進它的 container（`docs/spec/install-and-update.md` §2.1）。
 
+**灰字模型的開發版**（試做）：把模型的三個檔放進 `data/ghost/ghost-1.7b/`（`docs/spec/models.md` §15），再執行
+
+```sh
+scripts/spike-screen.sh build                # 核對模型，編引擎與 Metal shader，組出並簽章 build/善解（開發版）.app
+swift test --package-path macos/GhostModel   # 引擎的測試；要先 build 過一次（需要 build/mlx.metallib）
+python3 poc/ghost-llm/appcheck.py "build/善解（開發版）.app" poc/ghost-llm/quality.json /tmp/app.jsonl   # 用建好的 App 跑題庫
+```
+
 各項檢查的細節在 `docs/spec/release-and-ci.md` §7。
 
 **主詞庫的預編譯檔**：App 與 Windows 安裝程式裡的 `lexicon-core.sjlx` 不在 repo 裡，`make bundle` 時從 `data/lexicon` 的文字建（格式與驗證見 `docs/spec/lexicon-binary.md`）。要自己建一份（例如量映射的記憶體與延遲）：

@@ -34,6 +34,15 @@ lms unload ghost
 
 輸入格式在 `train/fmt.py`，要用文字補全端點 `/v1/completions`，不是聊天端點。`<續寫>` 不能省，省了模型常輸出空白。
 
+### 用建好的輸入法跑
+
+輸入法裡的引擎、模型檔位置與建置方法見 `docs/spec/models.md` §15。
+
+```bash
+python3 appcheck.py "../../build/善解（開發版）.app" quality.json results/app.jsonl [--typing] [--gap 150]
+python3 score.py results/app.jsonl quality.json --show
+```
+
 ### 重做
 
 以下在 `poc/ghost-llm` 執行。`data/venv` 若因搬動資料夾失效，刪掉後用 Python 3.12 重建並安裝 `mlx-lm`（當時是 0.32.2）。

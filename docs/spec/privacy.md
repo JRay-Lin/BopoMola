@@ -7,7 +7,7 @@
 ## 1. 範圍與總則
 
 - 輸入法程序（`善解輸入法.app/Contents/MacOS/shanjie`）會碰到的使用者資料只有：組字與候選、游標前的文字、前景 App 的 bundle ID、學習檔、偏好設定。
-- 目前的程式裡沒有任何雲端功能、帳號、遙測，也不讀剪貼簿、不發 Apple events、不建 XPC 連線（例外：§12 的試做）、不用鑰匙圈。核心（Rust）沒有網路程式碼。
+- 目前的程式裡沒有任何雲端功能、帳號、遙測，也不讀剪貼簿、不發 Apple events、不建 XPC 連線（例外：§12 的試做，連到自己 App 裡的模型服務與讀畫面的小幫手）、不用鑰匙圈。核心（Rust）沒有網路程式碼。
 - 輸入法只啟動一個子程序：使用者開「善解設定…」時的設定程式 `善解設定.app`（`docs/spec/macos-shell.md` §9）。它繼承輸入法的沙盒（§2），只經兩條 pipe 和輸入法交換資料，不寫檔、不寫日誌；剪貼簿只在使用者於試打框自己拷貝、剪下、貼上時使用，診斷紀錄的複製一律由輸入法寫入（§11）。它收到的使用者資料是設定的快照：偏好設定的值、各 App 設定裡的 bundle ID、模型清單，以及診斷紀錄的全文，後者只在診斷預覽開著時傳送（§11）。視窗關上，設定程式就結束，這些資料也跟著它的記憶體消失。
 - 唯一的對外連線是更新探測（§8）。
 - 殼不需要任何權限，會讀兩個系統層級的數值：距離上一次滑鼠按下的時間（判斷 Shift 是不是單按，`Shell.mouseAgo`），以及修飾鍵事件的累計數（診斷紀錄 §11，只在記憶體裡和輸入法收到的數量比成「全部、部分、沒有」三個值）。兩者都不含按了哪個鍵、打了什麼字。
@@ -28,13 +28,15 @@
 - 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`（沙盒版實際在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外不讀也不寫。沒有其他快取、暫存檔或日誌檔。
 - 讀取：模型、詞庫與詞包都來自 bundle 的 `Resources`；全部隨附二進位資產（主詞庫預編譯檔 `lexicon-core.sjlx`、會意模型 `tinylm.sjtl`、通語 `bigram.sjlm`、索引 `bigram.sjli`、常談 `colloquial.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、三元表 `trigram*.sjt3` 與預測索引主詞庫部分 `predidx-core.sjpi`）在記憶體優先（預設）時皆僅於載入期建立暫時唯讀映射（`TempMapped`，位於內層作用域、保證早於 `File` 釋放）完成驗證，驗證後立即解除映射（0 個持久 `mmap` VMA）並保留同一已開 `File` handle 改由 `BlockFile` 讀取——其中 `tinylm.sjtl` 以直接定位 I/O 繞過 `BlockCache` 串流進可回收匿名 `WeightScratchSlot`（模式 A 已退役 Apple 33 塊逐矩陣 Mach 可清除記憶體 slab，`docs/spec/semantic-rerank.md` §2.4），其餘資產經行程內共用 4 KiB 固定容量 `BlockCache` 隨需讀取；速度優先時這些資產都改為持久唯讀映射、不經 `BlockCache`（`docs/spec/c-abi.md` §5.6）；系統標點表來自 `/System/Library/PrivateFrameworks/CoreChineseEngine.framework`，不寫任何檔。
 - 沙盒版第一次啟動時，系統把舊版（沒有沙盒）的學習資料夾與偏好設定搬進 container；移轉清單 `container-migration.plist`（`Move = [${ApplicationSupport}/shanjie]`）只放在正式 bundle ID 的組建，開發版與拋棄式組建不帶，所以不會搬走真正的學習資料。偏好設定不在清單裡，系統自己搬。
+- 例外：`scripts/spike-screen.sh` 建的開發版另外帶模型服務 `善解灰字.xpc`（§12）。它的 entitlement 只有 `com.apple.security.app-sandbox = true`，沒有網路權限，只讀自己 bundle 裡的模型檔。輸入法本體多一個 `mach-lookup` 例外，只給讀畫面的小幫手。
 - 本機組建預設用開發版 bundle ID（`com.nyanako.inputmethod.shanjie.dev`），不碰正式 ID 的資料；`scripts/check-app.sh` 在 `CI` 未設定時拒絕執行正式 ID 的組建。
 
 ## 3. 日誌
 
 - **白名單**：輸入法的 Swift 程式只能用 `os.Logger`，訊息只能是靜態字串與 C ABI 回傳碼。不得內插任何其他值（keyCode、字元、游標位置、數量、路徑、bundle ID、組字、候選、送出內容都不行）；不得用 `.public`，也不得用 hash 遮罩；不得用 `print`、`NSLog`、`debugPrint`、`dump`。
 - 日誌的 `Logger` 只有幾個：外殼 `Log.shell`（category `shell`）、設定程式的啟動器（`SettingsLauncher.swift`，category `settings`，只有 `docs/spec/macos-shell.md` §6.1 列的兩行固定訊息）、更新（`Updater.swift`，category `update`）、安裝程式、`善解更新`。設定程式本身不寫日誌。
-- 例外兩處：
+- 例外三處：
+  - 灰字試做的 category `ghost` 與 `screen`（§12），只有數字與固定字串；
   - `善解更新` 的 `exitQuietly` 以 `.public` 記一個 `StaticString`（編譯期字面值，不可能帶使用者內容）；
   - Sparkle 自己的日誌（`SULog`）用 `%{public}` 並寫到磁碟，內容是路徑、網址與錯誤，沒有輸入內容；這不是善解的程式碼，無法改。
 - 學習檔讀寫模組（`core/src/learn_store.rs`）不記日誌：路徑與紀錄只以資料的形式離開那個模組。
@@ -139,10 +141,14 @@
 
 這是試做，和前面各節不同的地方都寫在這裡；程式裡標著 `SPIKE`，轉為正式功能前要重新設計。
 
-- **灰字**：macOS 26 以上而且 Apple 的本機模型可用時，殼把 §5.2 的前文、組字與下面的畫面文字交給系統的 `FoundationModels`，在這台 Mac 上算出接下來的字。§5.1 的閘門生效時不問。Ctrl+Command+J 可以切換到關閉。
-- **讀畫面**由另一個程式 `善解讀畫面.app` 做，它不在沙盒裡，需要使用者允許「輔助使用」和「螢幕與系統錄音」。只有 `scripts/spike-screen.sh` 建的開發版會裝它；`make bundle` 與發版的組建沒有它、沒有對應的 entitlement，也不連線。
+- **灰字**：殼把 §5.2 的前文、組字與下面的畫面文字交給 App 裡的模型服務 `善解灰字.xpc`，由自訓的 `ghost-1.7b`（`docs/spec/models.md` §15）在這台 Mac 上算出接下來的字。Ctrl+Command+J 可以切換到關閉。
+- **模型服務**是獨立的行程，由系統在需要時啟動，只接受包著它的那個 App 連線。它有自己的沙盒，沒有網路權限，不寫檔。行程當掉或被系統收掉時，打字不受影響。
+- **服務留著什麼**：最近一次的提示（token）與由它算出的 KV 快取，用來省下一次的計算。提示送到後滿 3 秒，或換 App、停用輸入法、發現閘門生效時丟掉；釋放時不清零。30 分鐘沒有使用，或系統記憶體壓力到「嚴重」時，整個行程結束。
+- **閘門**：§5.1 的閘門在每次送出、重送、改問備援、採用回答與按 Tab 接受之前都檢查；生效時不問也不接受。
+- **備援**：服務不能用時（缺模型、載入失敗、反覆逾時或中斷），改把同樣的文字交給系統的 `FoundationModels`（macOS 26 以上而且 Apple 的本機模型可用時），60 秒後再試自己的模型，連續失敗則間隔加倍，最長一小時。兩者都沒有時不顯示模型的灰字。
+- **讀畫面**由另一個程式 `善解讀畫面.app` 做，它不在沙盒裡，需要使用者允許「輔助使用」和「螢幕與系統錄音」。只有 `scripts/spike-screen.sh` 建的開發版有它和模型服務；`make bundle` 與發版的組建兩者都沒有、沒有對應的 entitlement，也不連線，灰字只用 `FoundationModels`。
 - 範圍：只讀正在打字的那個視窗，游標所在的那一欄，往上 640 點、往下 420 點。先用輔助使用介面，得到的字太少才擷取那個視窗的影像做文字辨識。組字開始時讀一次，3 秒內不重讀。終端機類 App 也讀，不受 §5.2 的 2 個漢字限制。
 - 不讀的情形：§5.1 的閘門生效、安全輸入開著、焦點是密碼欄，或判斷不了焦點是什麼。已知限制：以明文顯示在畫面上的密碼，文字辨識分不出來；只去掉 20 個以上連續的英數字元。
 - 文字只在兩個程式的記憶體裡：最多 2,500 字交給輸入法，挑出約 200 字給模型。換 App、停用輸入法或過 3 秒後開始新的組字時丟棄。不寫檔、不上傳、不進日誌。影像用完就釋放。
 - 兩邊用 XPC 連線，各自核對對方的簽章（同一個開發團隊與固定的識別碼），別的程式不能借它讀畫面。
-- **日誌例外**：category `ghost` 與 `screen` 會記毫秒、字數、游標與範圍的座標、顏色和外觀名稱，不記任何文字、標題或 App 名稱。這違反 §3 的白名單，只供試做期間查問題。
+- **日誌例外**：category `ghost` 與 `screen` 會記毫秒、字數、token 數、錯誤與失敗代碼、游標與範圍的座標、顏色和外觀名稱，不記任何文字、標題或 App 名稱。這違反 §3 的白名單，只供試做期間查問題。
