@@ -55,6 +55,7 @@ build_ghost() {  # build_ghost <signing identity>; before the app is signed
   plutil -create xml1 "$ent"; $PB -c 'Add :com.apple.security.app-sandbox bool true' "$ent"
   codesign --force --options runtime --sign "$1" --entitlements "$ent" "$GHOST"
   plutil -insert ShanjieGhostService -string "$GID" "$APP/Contents/Info.plist"
+  plutil -insert ShanjieGhostModel -string "$(basename "$MODEL")" "$APP/Contents/Info.plist"  # for the 關於 page
 }
 
 build() {
@@ -62,7 +63,7 @@ build() {
   sign="$(security find-identity -v -p codesigning | awk '/"Apple Development: /{print $2; exit}')"
   [ -n "$sign" ] || fail "no Apple Development identity in the keychain"
   check_model
-  make bundle
+  SHANJIE_TYPING_LOG=1 make bundle
   swift build -c release --package-path macos --force-resolved-versions --product ShanjieScreen
   local bin; bin="$(swift build -c release --package-path macos --force-resolved-versions --show-bin-path)"
   rm -rf "$HELPER"; mkdir -p "$HELPER/Contents/MacOS"

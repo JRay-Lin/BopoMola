@@ -43,7 +43,7 @@ final class SettingsLauncher {
     private var afterClose: [@MainActor () -> Void] = []
     init(shell: Shell) {
         host = SettingsHost(shell: shell)
-        host.models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
+        host.models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv")) + ModelList.ghost(Bundle.main.infoDictionary)
         host.location = Bundle.main.bundleURL.deletingLastPathComponent().path == "/Library/Input Methods" ? .system : .user
         let localized = (Bundle.main.localizedInfoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let plain = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -233,7 +233,7 @@ final class SettingsLauncher {
             case .refreshExternal, .checkNow:
                 if throttled(c, Self.debounce) { continue }
                 host.apply(c)
-            case .diagPreview, .install, .openNotificationSettings, .clearLearning, .screen:
+            case .diagPreview, .install, .openNotificationSettings, .clearLearning, .screen, .clearTypingLog:
                 if throttled(c, Self.heavyInterval) { continue }
                 host.apply(c)
             default: host.apply(c)

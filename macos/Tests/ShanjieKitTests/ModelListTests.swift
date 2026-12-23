@@ -33,6 +33,11 @@ final class ModelListTests: XCTestCase {
         XCTAssertEqual(ModelList.load(from: nil), [])
     }
 
+    func testTheGhostModelComesFromTheInfoPlist() {
+        XCTAssertEqual(ModelList.ghost(["ShanjieGhostModel": "ghost-1.7b"]), [ModelRow(file: "ghost-1.7b", name: "灰字", code: "ghost-1.7b")])
+        XCTAssertEqual(ModelList.ghost([:]), []); XCTAssertEqual(ModelList.ghost(nil), [])
+    }
+
     func testShapesTheBuildRefusesAreUnreadable() {
         let row = "a.sjlm\t\(sha)\t通語\tSJ-LM-6-9.1M\n"
         XCTAssertEqual(ModelList.parse(row).count, 1)

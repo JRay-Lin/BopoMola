@@ -466,7 +466,9 @@ struct SettingsPageForm: View {
                     } else {
                         Text("還沒連上「善解讀畫面」。").foregroundStyle(.secondary)
                     }
-                    Text("只讀你正在打字的視窗。文字只留在記憶體，不存檔、不送出；密碼欄位不讀。")
+                    Text(model.status.typingLog?.on == true
+                        ? "只讀你正在打字的視窗，密碼欄位不讀。給灰字模型看的那一段會存進「灰字訓練紀錄」（在「選字記憶」頁），只留在這台 Mac。"
+                        : "只讀你正在打字的視窗。文字只留在記憶體，不存檔、不送出；密碼欄位不讀。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             case .memory:
@@ -476,6 +478,7 @@ struct SettingsPageForm: View {
                     Toggle(MenuText.excludeBackup, isOn: Binding(get: { model.backupExcluded }, set: { model.setBackupExcluded($0) }))
                     Button(MenuText.clear) { model.clear() }
                 }
+                if let log = model.status.typingLog { TypingLogSection(model: model, log: log) }
             case .diagnostics:
                 Section("診斷") {
                     Toggle("記錄偶發問題的診斷資料", isOn: Binding(get: { model.diagLog }, set: { model.setDiagLog($0) }))
@@ -524,6 +527,36 @@ struct SettingsPageForm: View {
     }
     /// The preview's text area: wide enough for a line of the log in the caption monospaced font; not measured against a reference.
     private static let diagPreviewSize = CGSize(width: 460, height: 320)
+}
+
+/// 灰字訓練紀錄 (docs/spec/privacy.md §12), only in a build of scripts/spike-screen.sh.
+private struct TypingLogSection: View {
+    @ObservedObject var model: SettingsModel
+    let log: TypingLogStatus
+    @State private var asking = false
+
+    var body: some View {
+        Section("灰字訓練紀錄") {
+            Toggle("記錄我打的字，用來訓練灰字", isOn: Binding(get: { log.on }, set: { model.setTypingLog($0) }))
+            LabeledContent("已記錄", value: "\(log.count.formatted()) 筆（\(Int64(log.bytes).formatted(.byteCount(style: .file)))）")
+                // The input method does not announce a new record.
+                .task {
+                    while !Task.isCancelled {
+                        model.refreshExternal()
+                        try? await Task.sleep(for: .seconds(5))
+                    }
+                }
+            if log.writeFailed { Text("有紀錄寫不進去，可能是磁碟或 64 MB 的上限滿了。").foregroundStyle(.secondary) }
+            if log.clearFailed { Text("有檔案沒有刪掉，請再試一次。").foregroundStyle(.red) }
+            Button("全部刪除…") { asking = true }
+                .confirmationDialog("要刪除全部的灰字訓練紀錄嗎？", isPresented: $asking) {
+                    Button("全部刪除", role: .destructive) { model.clearTypingLog() }
+                    Button("取消", role: .cancel) {}
+                } message: { Text("會刪掉這台 Mac 上的 \(log.count.formatted()) 筆紀錄，不能復原。已經轉出的訓練資料與練好的模型不受影響。") }
+            Text("會存下你送出的句子、游標前的文字、當時給灰字模型看的畫面文字（可能有別人的訊息），以及灰字有沒有被採用。安全輸入開著時（一般的密碼欄）與在密碼管理器裡不記，也不記直接輸入的英文；以明文顯示、沒有開安全輸入的密碼欄分不出來，會記到。只存在這台 Mac，不備份、不上傳，90 天後自動刪除。關掉後不再記，已有的紀錄會留到過期或你刪除。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
 }
 
 /// The 關於 page (docs/spec/install-and-update.md §3.4–§3.6): version, the update controls, the site and the licence line. The

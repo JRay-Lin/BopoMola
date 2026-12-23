@@ -479,6 +479,15 @@ func runServer() -> Never {
     App.shell?.ghostPanel = GhostAdapter()
     App.shell?.ghostScreen = ScreenAdapter()
     App.shell?.ghostCompleter = makeGhostCompleter()
+#if SHANJIE_TYPING_LOG
+    // Only scripts/spike-screen.sh sets it. On until switched off: the user asked for it.
+    if let folder = TypingLogFiles.defaultURL() {
+        App.shell?.typingLog = TypingLog(
+            sink: TypingLogFiles(directory: folder, log: { what, code in ghostLog.error("GHOST typing log \(what.description, privacy: .public) \(code, privacy: .public)") }),
+            enabled: UserDefaults.standard.object(forKey: "typingLog") as? Bool ?? true,
+            save: { UserDefaults.standard.set($0, forKey: "typingLog") })
+    }
+#endif
     App.shell?.onTrimMemory = {
         panel.trimIfHidden()
         shiftHint.trimIfHidden()

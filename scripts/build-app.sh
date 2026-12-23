@@ -31,6 +31,10 @@
 #   SHANJIE_TIMING   1: the timing build (docs/spec/semantic-rerank.md §8.6), compiled with -DSHANJIE_TIMING. A measuring build only:
 #                    refused together with SHANJIE_RELEASE_BUILD. Unset, the swift build command is the same as without it.
 #
+#   SHANJIE_TYPING_LOG
+#                    1 only from scripts/spike-screen.sh: compiles in the typing log (docs/spec/privacy.md §12). Refused in CI, in a release build
+#                    and with any bundle ID but the development one.
+#
 # The folder name is the user-facing name; the executable (Contents/MacOS/shanjie), the bundle ID and
 # the release asset (bopomola-<version>-macos.zip) keep the ASCII name.
 set -euo pipefail
@@ -162,13 +166,21 @@ case "${SHANJIE_TIMING:-}" in
   *) fail "SHANJIE_TIMING must be 1 or unset" ;;
 esac
 
+LOG_FLAGS=()
+case "${SHANJIE_TYPING_LOG:-}" in
+  "") ;;
+  1) [ -z "${SHANJIE_RELEASE_BUILD:-}${CI:-}" ] && [ "$BUNDLE_ID" = "$SHIPPING_ID.dev" ] || fail "SHANJIE_TYPING_LOG is for the local development build only"
+     LOG_FLAGS=(-Xswiftc -DSHANJIE_TYPING_LOG) ;;
+  *) fail "SHANJIE_TYPING_LOG must be 1 or unset" ;;
+esac
+
 cargo build --release --locked -p core
 # The evaluation CLI builds lexicon-core.sjlx, predidx-core.sjpi and bigram.sjli below (docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5,
 # docs/spec/models.md §2.4); scripts/check-app.sh rebuilds them with the same binary.
 cargo build --release --locked -p cli --bin shanjie-eval
 # --force-resolved-versions: Sparkle exactly as macos/Package.resolved pins it, never re-resolved.
 swift build -c release --package-path macos --force-resolved-versions ${TIMING_FLAGS[@]+"${TIMING_FLAGS[@]}"} \
-  ${RELEASE_FLAGS[@]+"${RELEASE_FLAGS[@]}"}
+  ${RELEASE_FLAGS[@]+"${RELEASE_FLAGS[@]}"} ${LOG_FLAGS[@]+"${LOG_FLAGS[@]}"}
 BIN_DIR="$(swift build -c release --package-path macos --force-resolved-versions --show-bin-path)"
 BIN="$BIN_DIR/Shanjie"
 [ -x "$BIN" ] || fail "the Swift build produced no executable"
@@ -468,6 +480,14 @@ plutil -lint "$SETTINGS_ENTITLEMENTS" >/dev/null
 # group write; a root-owned bundle in /Library must load for the user and must not be changeable by anyone else,
 # docs/spec/install-and-update.md §2.4, §2.5, §7.2); check-app.sh asserts both.
 chmod -R a+rX,go-w "$APP"
+
+# The typing log's code is in the app exactly when it was asked for, whatever an earlier build left behind.
+FOUND="$(LC_ALL=C grep -rlF shanjie-typing-log "$APP" || true)"
+if [ -n "${SHANJIE_TYPING_LOG:-}" ]; then
+  [ "$FOUND" = "$APP/Contents/MacOS/shanjie" ] || fail "SHANJIE_TYPING_LOG=1, but the typing log is not in the input method alone: $FOUND"
+else
+  [ -z "$FOUND" ] || fail "the typing log is in a build that did not ask for it: $FOUND"
+fi
 
 # Ad-hoc, inside out, never --deep (docs/spec/install-and-update.md §2.4, §2.5, §7.2): the helper's Autoupdate, Updater.app and framework, the
 # helper app (no entitlements), then the input method's framework (no Autoupdate or Updater.app left in it), then the input

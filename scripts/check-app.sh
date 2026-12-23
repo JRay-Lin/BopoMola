@@ -405,6 +405,9 @@ BAD=$(find "$APP" ! -type l ! -perm -o+r -print -quit)
 [ -z "$(find "$APP" -type f -perm -u+x ! -perm -o+x)" ] || fail "an executable in the bundle lacks o+x"
 [ -z "$(find "$APP" ! -type l \( -perm -g+w -o -perm -o+w \))" ] || fail "a file in the bundle is writable by group or others"
 [ -z "$(find "$APP" \( -perm -u+s -o -perm -g+s \))" ] || fail "a file in the bundle is setuid or setgid"
+# docs/spec/privacy.md §12: the typing log belongs to scripts/spike-screen.sh's build alone.
+! LC_ALL=C grep -rqF shanjie-typing-log "$APP" || fail "the bundle carries the typing log"
+
 # Contract ITEM-E §3.7 F9(a): the test-only tinylm-force-route-a feature must never ship in the app binary.
 # Capture `nm` first so `set -o pipefail` + `grep -q` SIGPIPE can never fail open, and fail closed if `nm` fails.
 NM_OUT="$(nm "$BIN")" || fail "nm failed on $BIN"
