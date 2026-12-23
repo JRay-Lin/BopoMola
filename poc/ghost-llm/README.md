@@ -59,6 +59,19 @@ python train/evalm.py data/mlx/ghost-1.7b-4bit final.json results/x.jsonl && pyt
 - Qwen3.5 的線性注意力層在 mlx-lm 0.32.2 上訓練極慢，所以改用 Qwen3。
 - 訓練和合成不要在同一台同時跑，GPU 記憶體會不足。
 
+### 用自己的打字
+
+開發版的輸入法會在本機記下打字（`docs/spec/privacy.md` §12.1）。轉成訓練資料：
+
+```bash
+python train/fromlog.py        # 寫到 data/typing/{train,valid}.jsonl，格式和 build.py 相同
+```
+
+- macOS 第一次會問是否允許終端機讀取其他 App 的資料。
+- 每次都依現有的紀錄整份重寫。刪除或過期的紀錄，要重跑一次才會從 `data/typing` 消失；設定裡的「全部刪除」刪不到這裡。轉完再開始訓練，不要同時跑。
+- `kind` 是 `灰字接受`、`灰字沒接受`、`打字`；答案一律是實際打的字。約十分之一的輸入段落只進 `valid.jsonl`，不參加訓練。
+- 內容含你和別人的訊息：只在這台 Mac 上訓練，不要搬到共用的機器，練出來的模型不要散布。
+
 ### 資料出處
 
 | 來源 | 授權（資料卡或 repo 標示） |

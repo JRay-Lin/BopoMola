@@ -96,6 +96,8 @@ swift test --package-path macos/GhostModel   # 引擎的測試；要先 build �
 python3 poc/ghost-llm/appcheck.py "build/善解（開發版）.app" poc/ghost-llm/quality.json /tmp/app.jsonl   # 用建好的 App 跑題庫
 ```
 
+這個組建會在背景記下你的打字與畫面文字，供本機訓練灰字，預設開著；開關與刪除在設定的「選字記憶」頁，記了什麼見 `docs/spec/privacy.md` §12.1。`make bundle` 與發版的組建沒有這個功能。改到紀錄或轉換腳本時，除了 Swift 測試，再跑 `python3 -m unittest test_fromlog.py`（在 `poc/ghost-llm/train`，不需要 jieba）。
+
 各項檢查的細節在 `docs/spec/release-and-ci.md` §7。
 
 **主詞庫的預編譯檔**：App 與 Windows 安裝程式裡的 `lexicon-core.sjlx` 不在 repo 裡，`make bundle` 時從 `data/lexicon` 的文字建（格式與驗證見 `docs/spec/lexicon-binary.md`）。要自己建一份（例如量映射的記憶體與延遲）：
