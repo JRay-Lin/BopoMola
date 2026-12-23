@@ -9,9 +9,9 @@ final class GhostSpikeTests: XCTestCase {
 
     private var rerank = HeldRerankRunner()
 
-    private func make(_ mode: Int, async: Bool, model: Bool = false) throws -> (Shell, Controller, HeldPredRunner) {
+    private func make(_ mode: Int, async: Bool, model: Bool = false, secure: @escaping () -> Bool = { false }) throws -> (Shell, Controller, HeldPredRunner) {
         rerank = HeldRerankRunner(); let runner = HeldPredRunner(), timers = HeldTimers()
-        let shell = Shell(resources: try XCTUnwrap(TestData.resources()), panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
+        let shell = Shell(resources: try XCTUnwrap(TestData.resources()), panel: FakePanel(), isSecureInput: secure, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
                           abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
@@ -109,6 +109,9 @@ final class GhostSpikeTests: XCTestCase {
         var screens: [String] = []
         func complete(_ context: String, screen: String, done: @escaping @MainActor (String?) -> Void) { asked.append(context); screens.append(screen); pending = done }
         func cancel() { pending = nil }
+        var prepared = 0, forgotten = 0
+        func prepare() { prepared += 1 }
+        func forget() { forgotten += 1; pending = nil }
         func answer(_ t: String?) { let p = pending; pending = nil; p?(t) }
     }
 
@@ -193,6 +196,33 @@ final class GhostSpikeTests: XCTestCase {
         _ = c.press(36); let n = screen.reads
         c.client.bundle = "com.apple.Passwords"; c.type("ji3vu;3"); runner.drain()
         XCTAssertEqual(screen.reads, n); XCTAssertNil(shell.ghostSeen)
+    }
+
+    /// The gate of docs/spec/privacy.md §5.1 closing in the middle of a composition: nothing more is asked, nothing late is shown.
+    func testTheModelIsWarmedOncePerCompositionAndNeverBehindTheGate() throws {
+        var secure = false
+        let (shell, c, runner) = try make(1, async: true, secure: { secure })
+        let model = FakeCompleter(); shell.ghostCompleter = model
+        c.client.before = "今天好累，"
+        c.type("ji3vu;3"); runner.drain()
+        XCTAssertEqual(model.prepared, 1); XCTAssertEqual(model.asked.last, "今天好累，我想")
+        let late = model.pending, asked = model.asked.count, forgotten = model.forgotten
+        secure = true
+        late?("早點"); XCTAssertNotEqual(shell.ghost, "早點")
+        XCTAssertGreaterThan(model.forgotten, forgotten, "without another key"); XCTAssertNil(shell.ghostAsk); XCTAssertNil(shell.ghostLeft)
+        c.type("su3"); runner.drain()
+        XCTAssertEqual(model.asked.count, asked); XCTAssertGreaterThan(model.forgotten, forgotten); XCTAssertNil(model.pending)
+        _ = c.press(53); _ = c.press(53)
+        // Offered before the gate closed: Tab does not take it any more, and is eaten.
+        secure = false; c.type("ji3vu;3"); model.answer("早點"); XCTAssertEqual(shell.ghost, "早點")
+        secure = true; let n = model.forgotten
+        XCTAssertTrue(c.press(48)); XCTAssertEqual(c.client.marked, "我想"); XCTAssertNotEqual(shell.ghost, "早點"); XCTAssertGreaterThan(model.forgotten, n)
+        XCTAssertFalse(shell.ghostMayAsk); secure = false; XCTAssertTrue(shell.ghostMayAsk); secure = true
+        _ = c.press(53); _ = c.press(53)
+        let warm = model.prepared
+        c.type("su3"); XCTAssertEqual(model.prepared, warm, "not warmed for a password field")
+        _ = c.press(53); secure = false
+        let before = model.forgotten; c.session.deactivate(); XCTAssertGreaterThan(model.forgotten, before)
     }
 
     func testTheSettingsWindowShowsAndAsksForThePermissions() throws {

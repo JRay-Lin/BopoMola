@@ -478,7 +478,7 @@ func runServer() -> Never {
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
     App.shell?.ghostPanel = GhostAdapter()
     App.shell?.ghostScreen = ScreenAdapter()
-    if #available(macOS 26.0, *) { App.shell?.ghostCompleter = AppleCompleter() }
+    App.shell?.ghostCompleter = makeGhostCompleter()
     App.shell?.onTrimMemory = {
         panel.trimIfHidden()
         shiftHint.trimIfHidden()
@@ -519,7 +519,9 @@ if arguments.count == 1 {
         exit(1)
     }
     exit(MainActor.assumeIsolated { Selftest.run(resources: resources.absoluteURL) })
+} else if arguments.count == 2 && arguments[1] == "--ghost-check" {
+    MainActor.assumeIsolated { GhostCheck.run() }
 } else {
-    say("usage: shanjie [install | --selftest]")
+    say("usage: shanjie [install | --selftest | --ghost-check]")
     exit(64)
 }
