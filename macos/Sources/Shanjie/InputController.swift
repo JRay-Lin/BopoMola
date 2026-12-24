@@ -3,6 +3,7 @@ import os
 import Carbon
 import FoundationModels
 import InputMethodKit
+import GhostWire
 import ShanjieKit
 
 /// Created once in main.swift after the IMK server; every controller shares it.
@@ -244,7 +245,7 @@ private let collapsedPanelFrame = NSRect(origin: .zero, size: NSSize(width: 1, h
 
 let ghostLog = Logger(subsystem: "com.nyanako.inputmethod.shanjie", category: "ghost")
 
-/// SPIKE ghost text (throwaway): Apple's on-device model.
+/// SPIKE ghost text (throwaway): Apple's on-device model, for when the model that ships with the app cannot answer.
 @available(macOS 26.0, *)
 @MainActor
 final class AppleCompleter: GhostCompleter {
@@ -260,10 +261,11 @@ final class AppleCompleter: GhostCompleter {
             ghostLog.notice("GHOST model unavailable")
             return nil
         }
-        prepare()
     }
 
-    private func prepare() {
+    func prepare() { if ready == nil { refill() } }
+
+    private func refill() {
         ready = LanguageModelSession(instructions: Self.instructions)
         ready?.prewarm()
     }
@@ -277,7 +279,7 @@ final class AppleCompleter: GhostCompleter {
             try? await Task.sleep(for: .milliseconds(120))
             guard let self, !Task.isCancelled else { return }
             let session = self.ready ?? LanguageModelSession(instructions: Self.instructions)
-            self.prepare()
+            self.refill()
             let begin = ContinuousClock.now
             do {
                 let reply = try await session.respond(to: (screen.isEmpty ? "" : "<畫面>\n\(screen.filter { !"<>".contains($0) })\n</畫面>\n") + "原文：\(context)\n接下來的字：", options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 12))
@@ -286,12 +288,64 @@ final class AppleCompleter: GhostCompleter {
                 done(reply.content)
             } catch {
                 guard !Task.isCancelled else { return }
-                let kind = String(describing: error).prefix { $0 != "(" }
-                ghostLog.notice("GHOST model error \(String(kind), privacy: .public)")
+                ghostLog.notice("GHOST model error \((error as NSError).code)")
                 done(nil)
             }
         }
     }
+}
+
+/// SPIKE ghost text: 善解灰字.xpc in this bundle. Only a build signed by scripts/spike-screen.sh has it and its Info.plist key.
+@MainActor
+final class GhostService: GhostLink {
+    private let connection: NSXPCConnection
+    var onInterruption: (@MainActor @Sendable () -> Void)?
+
+    init?() {
+        guard let name = Bundle.main.infoDictionary?[GhostWire.serviceKey] as? String else { return nil }
+        connection = NSXPCConnection(serviceName: name)
+        connection.remoteObjectInterface = NSXPCInterface(with: GhostServing.self)
+        connection.interruptionHandler = { [weak self] in Task { @MainActor in self?.onInterruption?() } }
+        connection.resume()
+    }
+
+    private func proxy(_ broken: @escaping @MainActor (GhostAnswer) -> Void = { _ in }) -> GhostServing? {
+        connection.remoteObjectProxyWithErrorHandler { e in
+            ghostLog.notice("GHOST service error \((e as NSError).code)")
+            Task { @MainActor in broken(.broken) }
+        } as? GhostServing
+    }
+
+    func prepare(_ done: @escaping @MainActor (GhostAnswer) -> Void) {
+        proxy(done)?.prepare { code in Task { @MainActor in done(Self.answer("", code, 0, 0)) } }
+    }
+
+    func complete(id: UInt64, prompt: String, done: @escaping @MainActor (GhostAnswer) -> Void) {
+        proxy(done)?.complete(id: id, prompt: prompt) { text, code, ms, reused in Task { @MainActor in done(Self.answer(text, code, ms, reused)) } }
+    }
+
+    func cancel(id: UInt64) { proxy()?.cancel(id: id) }
+    func forget() { proxy()?.forget() }
+    /// nil when the service ended.
+    func status(_ done: @escaping @MainActor ((footprintMB: Int, loadMS: Int, warmMS: Int)?) -> Void) {
+        proxy { _ in done(nil) }?.status { a, b, c in Task { @MainActor in done((a, b, c)) } }
+    }
+
+    nonisolated private static func answer(_ text: String, _ code: Int, _ ms: Int, _ reused: Int) -> GhostAnswer {
+        code == GhostCode.ok.rawValue ? .text(text, ms: ms, reused: reused) : .failed(GhostCode(rawValue: code) ?? .load)
+    }
+}
+
+/// The model that ships with the app when it is there, Apple's behind it.
+@MainActor
+func makeGhostCompleter() -> GhostCompleter? {
+    var apple: GhostCompleter?
+    if #available(macOS 26.0, *) { apple = AppleCompleter() }
+    guard let service = GhostService() else { return apple }
+    let c = EmbeddedCompleter(link: service, fallback: apple)
+    c.mayAsk = { App.shell?.ghostMayAsk ?? false }
+    c.log = { ghostLog.notice("GHOST embedded \($0, privacy: .public)") }
+    return c
 }
 
 /// SPIKE screen context (throwaway): asks 善解讀畫面.app. Only a build signed by scripts/spike-screen.sh has the two Info.plist keys.

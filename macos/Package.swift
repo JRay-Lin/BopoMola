@@ -26,9 +26,12 @@ let package = Package(
         // the fixed strings, the candidate bar's cells and glass, the wire protocol and the settings view model. AppKit only: no
         // libcore, no Sparkle, no SwiftUI (the input method links it and must stay free of SwiftUI, A2).
         .target(name: "ShanjieSettingsKit"),
+        // SPIKE ghost text: the XPC protocol and the prompt, shared by symlink with the model service (macos/GhostModel, a package of its
+        // own so that no build but scripts/spike-screen.sh fetches MLX).
+        .target(name: "GhostWire"),
         .target(
             name: "ShanjieKit",
-            dependencies: ["CShanjie", "ShanjieSettingsKit"],
+            dependencies: ["CShanjie", "ShanjieSettingsKit", "GhostWire"],
             // Accelerate: core/src/tinylm.rs declares its symbols, and Rust's #[link(kind = "framework")] does not travel in the staticlib.
             linkerSettings: [.unsafeFlags([libcore]), .linkedFramework("Accelerate")]
         ),
@@ -41,7 +44,7 @@ let package = Package(
         .executableTarget(
             name: "Shanjie",
             // Sparkle only here: ShanjieKit and the tests stay free of it (the update decisions they test live in ShanjieKit).
-            dependencies: ["ShanjieKit", "ShanjieInstall", "UpdateHost", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["ShanjieKit", "GhostWire", "ShanjieInstall", "UpdateHost", .product(name: "Sparkle", package: "Sparkle")],
             // The IMK glue only: IMKInputController's overrides cannot be main-actor isolated in
             // the Swift 6 mode, so the main-thread requirement is checked at run time instead
             // (MainActor.assumeIsolated). ShanjieKit and the tests stay in the Swift 6 mode.
@@ -82,7 +85,7 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         .testTarget(name: "UpdateHostTests", dependencies: ["UpdateHost"]),
-        .testTarget(name: "ShanjieKitTests", dependencies: ["ShanjieKit", "ShanjieSettingsKit"]),
+        .testTarget(name: "ShanjieKitTests", dependencies: ["ShanjieKit", "ShanjieSettingsKit", "GhostWire"]),
         .testTarget(name: "ShanjieInstallTests", dependencies: ["ShanjieInstall"]),
     ]
 )

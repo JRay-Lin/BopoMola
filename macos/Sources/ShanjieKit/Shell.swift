@@ -54,6 +54,15 @@ public protocol GhostPanel: AnyObject {
 public protocol GhostCompleter: AnyObject {
     func complete(_ context: String, screen: String, done: @escaping @MainActor (String?) -> Void)
     func cancel()
+    /// A composition begins: a question is likely soon.
+    func prepare()
+    /// Cancels, and drops what is kept of earlier questions.
+    func forget()
+}
+
+extension GhostCompleter {
+    public func prepare() {}
+    public func forget() { cancel() }
 }
 
 /// SPIKE screen context (throwaway): the text around the caret in the window being typed into, nil when there is none.
@@ -162,7 +171,7 @@ public enum GhostSpike {
     }
 
     /// The model's reply as text to insert: one line, without the tail of `context` it repeats.
-    static func clean(_ raw: String, context: String) -> String {
+    public static func clean(_ raw: String, context: String) -> String {
         var t = (raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
         t = t.trimmingCharacters(in: CharacterSet(charactersIn: "「」『』\"…"))
         for n in stride(from: min(t.count, context.count), to: 0, by: -1) where context.hasSuffix(t.prefix(n)) {
@@ -1359,6 +1368,8 @@ public final class Shell {
     /// The text before the composition (nil: not to be read, so the model gets nothing), accepted model text shown after the
     /// composition, and the last answered or running request.
     var ghostLeft: String?
+    /// docs/spec/privacy.md §5.1, for the app being typed into.
+    public var ghostMayAsk: Bool { owner.map { learningPause(bundle: $0.bundle) == nil } ?? false }
     /// The composition is in Safari's own address bar, which completes in the same place: the list is shown instead.
     var ghostOff = false
     var ghostTail = ""
@@ -1370,7 +1381,7 @@ public final class Shell {
     var ghostSeenAsked = false
     /// Drops the reply of a read the user has moved on from.
     var ghostSeenID = 0
-    func forgetScreen() { ghostSeen = nil; ghostSeenID += 1 }
+    func forgetScreen() { ghostSeen = nil; ghostSeenID += 1; ghostCompleter?.forget() }
     /// docs/spec/macos-shell.md §14.5: set when an output hid the row while a job was still coming, so that the job's apply that draws it again is counted a flicker.
     var flickerArmed = false
     /// Jobs taken from the core; the tests compare it with the frees.
@@ -2813,7 +2824,7 @@ public final class Session {
     private var spacingPrev: Character?
     /// docs/spec/prediction.md §9.4: this client's bundle ID as last read by `send` or passed to `applyProfile`; never read
     /// for this rule alone.
-    private var bundle: String?
+    fileprivate var bundle: String?
     /// docs/spec/keys-and-composition.md §9.2: the last non-empty bundle ID `activate`, an owner change in `handle` or `toggleAscii` read. Only the key of
     /// the English state falls back to it when a read gives nil; nothing else (profile, learning, menu) uses it.
     private var knownBundle: String?
@@ -3126,6 +3137,7 @@ public final class Session {
     private func modelKey(_ key: ShanjieKey) -> Bool? {
         let plain = key.modifiers == 0
         if key.kind == KeyMap.tab, plain, let ask = shell.ghostAsk {
+            guard shell.ghostMayAsk else { dropGhost(); return true }
             guard let reply = ask.reply else { return true }  // still being written: eaten
             if !reply.isEmpty {
                 shell.ghostTail += reply
@@ -3174,6 +3186,13 @@ public final class Session {
         }
     }
 
+    /// The gate of docs/spec/privacy.md §5.1 closed during the composition.
+    private func dropGhost() {
+        shell.forgetScreen()
+        (shell.ghostAsk, shell.ghostLeft) = (nil, nil)
+        redraw()
+    }
+
     /// What the model says after `context`: its answer, "" while it is asked, nil when it has nothing and the predictor's word is shown.
     private func modelGhost(_ o: CoreOutput, unfinished: Int) -> String? {
         guard ghostMode != 0, let completer = shell.ghostCompleter, let left = shell.ghostLeft, !shell.engineAscii,
@@ -3184,12 +3203,17 @@ public final class Session {
             shell.ghostAsk = nil
             return nil
         }
-        if shell.ghostSeen != nil, shell.learningPause(bundle: bundle) != nil { shell.forgetScreen() }
+        guard shell.learningPause(bundle: bundle) == nil else {
+            shell.forgetScreen()
+            shell.ghostAsk = nil
+            return nil
+        }
         let context = left + o.preedit + shell.ghostTail
         if let ask = shell.ghostAsk, ask.context == context { return ask.reply.map { $0.isEmpty ? nil : $0 } ?? "" }
         shell.ghostAsk = (context, nil)
         completer.complete(context, screen: shell.ghostSeen?.text?.about(context) ?? "") { [weak self] raw in
             guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
+            guard self.shell.ghostMayAsk else { return self.dropGhost() }
             self.shell.ghostAsk = (context, GhostSpike.clean(raw ?? "", context: context))
             self.redraw()
         }
@@ -3548,6 +3572,7 @@ public final class Session {
             if !opensSymbolMenu && key.kind == KeyMap.char && key.modifiers & ~1 == 0 {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 shell.ghostLeft = read.map { $0.text ?? "" }
+                if read != nil, ghostMode != 0 { shell.ghostCompleter?.prepare() }
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
                 if code != 0 { Log.shell.error("shanjie_engine_set_left_context failed, code \(code)") }

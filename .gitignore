@@ -7,8 +7,10 @@ __pycache__/
 .wrangler/
 .deploy.env
 data/lm/
+data/ghost/
 /build/
 /macos/.build/
+/macos/GhostModel/.build/
 
 # Local agent guidance (see AGENTS.md); never tracked. No trailing slash: in linked
 # worktrees .agent-local is a symlink, which a directory-only pattern would not match.

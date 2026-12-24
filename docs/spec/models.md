@@ -629,3 +629,13 @@ shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sh
 ## 14. 授權
 
 `bigram.sjlm`、`classes.sjc`、`tinylm.sjtl` 與 `colloquial.sjlm` 都是 **CC BY-SA 4.0**：前兩個是語料的詞頻計數，`tinylm.sjtl` 是用同一批語料訓練的權重，`colloquial.sjlm` 是口語語料的詞頻計數（另含四個公開口語來源，各自的授權都只要求署名；`colloquial-attribution.tsv` 與 `docs/releases/sj-cl-2-69k.NOTICE.txt` 逐一署名）。署名與來源見 `LICENSES/data.md`。不含任何私人對話資料。
+
+## 15. 灰字模型（試做）
+
+`ghost-1.7b` 只給 `scripts/spike-screen.sh` 建的開發版，不在 `data/models.tsv`，也不在關於頁與發版的組建裡。行為見 `docs/spec/privacy.md` §12，設計見 `docs/superpowers/specs/2026-12-23-embed-ghost-llm-design.md`。
+
+- **檔案**：`data/ghost/ghost-1.7b/` 的 `config.json`、`tokenizer.json`、`model.safetensors`（Qwen3-1.7B-Base 加 LoRA，MLX 4-bit，group 64，0.97 GB），不進版控，也不提供下載；重做的方法見 `poc/ghost-llm/README.md`。
+- **核對**：`data/ghost-model.tsv` 每行是檔名、位元組數、SHA-256。建置時核對雜湊，缺檔或不符就停下並列出需要的檔案；安裝前核對整個 App 的簽章，模型也在範圍內；服務載入前核對檔案在不在、大小對不對。
+- **引擎**：`macos/GhostModel`，以 mlx-swift 0.33.1 執行，斷詞與 Qwen3 的前向運算自己寫。提示格式在 `macos/Sources/GhostWire`，和 `poc/ghost-llm/train/fmt.py` 逐字相同。溫度 0，最多 12 個 token，遇換行、`</` 或結束符停。
+- **Metal shader**：`swift build` 不編 `.metal`，由建置腳本另外編成 `mlx.metallib`，需要 Xcode 的 Metal Toolchain；其餘核心由系統在執行時編譯。
+- **授權**：`LICENSES/ghost-model.md`；引擎的授權檔由建置腳本放進服務的 Resources。
