@@ -73,8 +73,7 @@ final class PackSwitchTests: XCTestCase {
         let builder = HeldPackBuilder()
         let acg = MemoryAcgPackStore(acgOn)
         let shell = Shell(resources: dir, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: learning,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(),
-                          englishStore: english, acgPackStore: acg, quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: english, acgPackStore: acg, quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), packBuilder: builder, spacingStore: MemorySpacingStore())
         XCTAssertNotNil(shell.engine)
@@ -329,15 +328,14 @@ final class PackSwitchTests: XCTestCase {
     // h. the settings of now, not of when the build started.
     func testSettingsAreSentAgainAtTheSwap() throws {
         let r = try rig()
-        r.controller.type("s")
-        XCTAssertTrue(r.controller.panel.visible, "with prediction on, the first key shows the row")
-        r.controller.press(Keys.esc)
+        let run = { r.controller.type("k", flags: .shift); defer { r.controller.press(Keys.esc) }; return r.controller.panel.items }
+        XCTAssertTrue(run().contains("K書"), "with English mixing on, Shift+K shows the run's row")
         r.shell.setAcgPack(false)
-        r.shell.applyPrediction(false)
+        r.shell.applyEnglish(false)
         r.builder.complete()
-        r.controller.type("s")
-        XCTAssertFalse(r.controller.panel.visible, "the new engine has prediction off")
-        XCTAssertFalse(r.shell.predictionOn)
+        XCTAssertFalse(run().contains("K書"), "the new engine has English mixing off")
+        r.controller.type("s"); r.controller.type("u3")
+        XCTAssertFalse(r.controller.panel.visible, "nor does the new engine show a Chinese row")
     }
 
     // j. every handle is freed exactly once.
@@ -390,8 +388,7 @@ final class PackSwitchTests: XCTestCase {
         let dir = try resourcesWithPacks()
         let where_ = OrderLog()
         let shell = Shell(resources: dir, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(),
-                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(true), quotePackStore: MemoryQuotePackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(true), quotePackStore: MemoryQuotePackStore(),
                           glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(),
                           rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(),
                           packBuilder: QueuePackBuilder(), spacingStore: MemorySpacingStore())
@@ -511,8 +508,7 @@ final class PackSwitchTests: XCTestCase {
         let dir = try resourcesWithPacks()
         let learning = TestLearning.directory()
         let shell = Shell(resources: dir, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: learning,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(),
-                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(true), quotePackStore: MemoryQuotePackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(true), quotePackStore: MemoryQuotePackStore(),
                           glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(),
                           rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(),
                           packBuilder: QueuePackBuilder(), spacingStore: MemorySpacingStore())

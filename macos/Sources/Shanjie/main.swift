@@ -57,20 +57,6 @@ final class DefaultsDemoteStore: DemoteStore {
     }
 }
 
-/// The "即時預測" switch (docs/spec/prediction.md §7), key `prediction` in the same domain; absent means on.
-@MainActor
-final class DefaultsPredictionStore: PredictionStore {
-    var prediction: Bool? {
-        get { UserDefaults.standard.object(forKey: "prediction") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "prediction") }
-    }
-    /// docs/spec/prediction.md §9.4, key `browserFirstSyllable`; absent means off.
-    var browserFirstSyllable: Bool? {
-        get { UserDefaults.standard.object(forKey: "browserFirstSyllable") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "browserFirstSyllable") }
-    }
-}
-
 /// The 速度優先 switch (docs/spec/c-abi.md §5.6): UserDefaults `assetMode`, `"memory"` or `"speed"`; unset is memory first.
 @MainActor
 final class DefaultsAssetModeStore: AssetModeStore {
@@ -85,38 +71,6 @@ final class DefaultsSimplifiedOutputStore: SimplifiedOutputStore {
     var simplifiedOutput: Bool? {
         get { UserDefaults.standard.object(forKey: "simplifiedOutput") as? Bool }
         set { UserDefaults.standard.set(newValue, forKey: "simplifiedOutput") }
-    }
-}
-
-/// The diagnostic preferences of the prediction row's background mode (docs/spec/macos-shell.md §14.1, §14.4), not in the settings window; `defaults write` only.
-/// `predictionAsync`: absent means on, read when an engine is built. `predictionModel`: absent means off, read when an engine is built.
-/// `predictionTimingLog`: absent means off. `predictionTimingLogFile`: where the log is appended.
-@MainActor
-final class DefaultsPredictionAsyncStore: PredictionAsyncStore {
-    var predictionAsync: Bool? {
-        get { UserDefaults.standard.object(forKey: "predictionAsync") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "predictionAsync") }
-    }
-    var predictionModel: Bool? {
-        get { UserDefaults.standard.object(forKey: "predictionModel") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "predictionModel") }
-    }
-    var predictionTimingLog: Bool? {
-        get { UserDefaults.standard.object(forKey: "predictionTimingLog") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "predictionTimingLog") }
-    }
-    var predictionTimingLogFile: String? {
-        get { UserDefaults.standard.string(forKey: "predictionTimingLogFile") }
-        set { UserDefaults.standard.set(newValue, forKey: "predictionTimingLogFile") }
-    }
-}
-
-/// The "可省略韻母" switch (docs/spec/prediction.md §6), key `abbreviation` in the same domain; absent means off.
-@MainActor
-final class DefaultsAbbreviationStore: AbbreviationStore {
-    var abbreviation: Bool? {
-        get { UserDefaults.standard.object(forKey: "abbreviation") as? Bool }
-        set { UserDefaults.standard.set(newValue, forKey: "abbreviation") }
     }
 }
 
@@ -454,8 +408,8 @@ func runServer() -> Never {
 #if SHANJIE_TIMING
     Timing.start()
 #endif
-    // SPIKE ghost text: the overlay on and the small model ordering the row, from the first launch.
-    UserDefaults.standard.register(defaults: ["ghostSpike": 1, "predictionModel": true])
+    // SPIKE ghost text: the overlay on from the first launch.
+    UserDefaults.standard.register(defaults: ["ghostSpike": 1])
     // docs/spec/macos-shell.md §2.2: the engine is built after the IMK server exists.
     let panel = CandidatePanelAdapter()
     let shiftHint = ShiftHintAdapter()
@@ -463,18 +417,16 @@ func runServer() -> Never {
     App.shell = Shell(
         resources: resources.absoluteURL, panel: panel,
         isSecureInput: { IsSecureEventInputEnabled() }, layoutStore: DefaultsLayoutStore(),
-        learningDirectory: Shell.learningURL(), dialogs: AlertDialogs(), demoteStore: DefaultsDemoteStore(), predictionStore: DefaultsPredictionStore(), abbreviationStore: DefaultsAbbreviationStore(), englishStore: DefaultsEnglishStore(), acgPackStore: DefaultsAcgPackStore(), quotePackStore: DefaultsQuotePackStore(),
+        learningDirectory: Shell.learningURL(), dialogs: AlertDialogs(), demoteStore: DefaultsDemoteStore(), englishStore: DefaultsEnglishStore(), acgPackStore: DefaultsAcgPackStore(), quotePackStore: DefaultsQuotePackStore(),
         glassTintStore: DefaultsGlassTintStore(), candidateOrientationStore: DefaultsCandidateOrientationStore(),
         rerankStore: DefaultsRerankStore(), rerankRunner: QueueRerankRunner(),
         profileModeStore: DefaultsProfileModeStore(), appProfileStore: DefaultsAppProfileStore(), packBuilder: QueuePackBuilder(), fuzzyStore: DefaultsFuzzyStore(),
-        // 可省略韻母 is offered (default off); the constant is in ShanjieKit so the tests can read the value the app passes.
-        showsAbbreviation: Shell.shipsAbbreviation, spacingStore: DefaultsSpacingStore(), itPackStore: DefaultsItPackStore(), beautyPackStore: DefaultsBeautyPackStore(), memePackStore: DefaultsMemePackStore(), medicalPackStore: DefaultsMedicalPackStore(), legalPackStore: DefaultsLegalPackStore(), astroPackStore: DefaultsAstroPackStore(), acgmemePackStore: DefaultsAcgmemePackStore(),
+        spacingStore: DefaultsSpacingStore(), itPackStore: DefaultsItPackStore(), beautyPackStore: DefaultsBeautyPackStore(), memePackStore: DefaultsMemePackStore(), medicalPackStore: DefaultsMedicalPackStore(), legalPackStore: DefaultsLegalPackStore(), astroPackStore: DefaultsAstroPackStore(), acgmemePackStore: DefaultsAcgmemePackStore(),
         shiftToggleStore: DefaultsShiftToggleStore(), shiftHint: shiftHint,
         englishNoticeStore: DefaultsEnglishNoticeStore(), englishNotice: englishNotice, diagLogStore: DefaultsDiagLogStore(),
         // docs/spec/macos-shell.md §13.1: the only place the real counter is passed; no permission needed.
         flagsCounter: { CGEventSource.counterForEventType(.combinedSessionState, eventType: .flagsChanged) },
         halfPunctStore: DefaultsHalfPunctStore(),
-        predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         simplifiedOutputStore: DefaultsSimplifiedOutputStore(), assetModeStore: DefaultsAssetModeStore())
     App.shell?.ghostPanel = GhostAdapter()
     App.shell?.ghostScreen = ScreenAdapter()

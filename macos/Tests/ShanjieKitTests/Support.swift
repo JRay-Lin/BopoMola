@@ -249,6 +249,9 @@ final class FakeClient: TextClient {
     /// after `before + text`.
     var before = ""
     var isNativeField = false
+    /// Where the ghost text's overlay goes; nil: no place for it.
+    var anchor: NSRect?
+    func ghostAnchor(cursor: Int, preedit: String) -> (rect: NSRect, font: NSFont?)? { anchor.map { ($0, nil) } }
     var onInsert: (() -> Void)?
     /// Overrides for the left-context tests: no insertion point, or marked text left over.
     var selectedOverride: NSRange?
@@ -383,7 +386,7 @@ final class FakePanel: CandidatePanel {
         hint = text
     }
 
-    /// How many times the panel was hidden (the prediction row's wait must not hide it, docs/spec/macos-shell.md §14.3).
+    /// How many times the panel was hidden.
     private(set) var hides = 0
 
     func hide() {
@@ -410,7 +413,7 @@ final class Controller {
     }
 
     /// The session's left-context read with this client's bundle ID, as `send` passes it.
-    func readLeft() -> (text: String?, last: Character?) {
+    func readLeft() -> (text: String?, last: Character?, line: String?) {
         session.leftContext(bundle: client.bundleIdentifier)
     }
 
@@ -565,33 +568,7 @@ final class HeldRerankRunner: RerankRunner {
     }
 }
 
-/// The prediction runner of the tests (docs/spec/macos-shell.md §14.2): jobs are held until the test completes them, on this thread, as the app's queue would
-/// finish them and hand the code back through the main queue.
-@MainActor
-final class HeldPredRunner: PredRunner {
-    private(set) var held: [(job: PredJob, done: @MainActor @Sendable (Int32) -> Void)] = []
-    /// Jobs handed over so far.
-    private(set) var received = 0
-
-    func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void) {
-        received += 1
-        held.append((job, done))
-    }
-
-    /// Runs the oldest held job and hands back its code.
-    func complete(file: StaticString = #filePath, line: UInt = #line) {
-        guard !held.isEmpty else { return XCTFail("no job is with the runner", file: file, line: line) }
-        let (job, done) = held.removeFirst()
-        done(job.run())
-    }
-
-    /// Completes until nothing is held (a completion starts the job that waited).
-    func drain() {
-        while !held.isEmpty { complete() }
-    }
-}
-
-/// The wait timers the shell asked for (`Shell.predSchedule`), fired by hand.
+/// Timers the shell asked for (`Shell.idleTrimSchedule`), fired by hand.
 @MainActor
 final class HeldTimers {
     private(set) var pending: [(ms: Int, fire: @MainActor @Sendable () -> Void)] = []

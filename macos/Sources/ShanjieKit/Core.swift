@@ -85,7 +85,7 @@ final class SharedParts: @unchecked Sendable {
 /// and only the main thread calls it afterwards.
 @MainActor
 final class CoreEngine {
-    /// fileprivate, not private: only `RerankJob.apply(on:)` and `PredJob.apply(on:)` in this file read it.
+    /// fileprivate, not private: only `RerankJob.apply(on:)` in this file reads it.
     fileprivate let handle: OpaquePointer
     private let free: @Sendable (OpaquePointer) -> Void
 
@@ -187,36 +187,6 @@ final class CoreEngine {
         return (job.map { RerankJob($0, free: free) }, 0)
     }
 
-    /// docs/spec/prediction.md §12.2: whether `key`, `pick` and the rerank apply leave the prediction row to a job (the core's default is off, which computes it inside
-    /// the call). Sent to every engine `Shell.setUp` makes, with the value of the preference read when the engine was built. The C code.
-    func setPredAsync(_ on: Bool) -> Int32 { shanjie_engine_set_pred_async(handle, on ? 1 : 0) }
-    /// docs/spec/prediction.md §3.3 step 8: whether the small model orders a row left to a job (the core's default is off). Sent with `setPredAsync(true)` only. The C code.
-    func setPredModel(_ on: Bool) -> Int32 { shanjie_engine_set_pred_model(handle, on ? 1 : 0) }
-
-    /// docs/spec/prediction.md §12.3: whether the prediction row is owed (planned, not applied, caught up or cleared). `nil` on a non-zero code (logged; then
-    /// nothing is owed as far as the shell knows).
-    func predPending() -> Bool? {
-        var pending: UInt32 = 0
-        let code = shanjie_engine_pred_pending(handle, &pending)
-        if code != 0 { Log.shell.error("shanjie_engine_pred_pending failed, code \(code)") }
-        return code == 0 ? pending != 0 : nil
-    }
-
-    /// docs/spec/prediction.md §12.4: how many times the core computed an owed row itself since it was made (the timing log records it). `nil` on a non-zero code.
-    func predCatchUps() -> UInt64? {
-        var count: UInt64 = 0
-        return shanjie_engine_pred_catch_ups(handle, &count) == 0 ? count : nil
-    }
-
-    /// docs/spec/prediction.md §12.2: the job of the last plan, once; `(nil, 0)` when there is none, `(nil, code)` on a non-zero code (`*job` is NULL then). The job is
-    /// wrapped at once, like `rerankTake`.
-    func predTake(free: @escaping @Sendable (OpaquePointer) -> Void) -> (PredJob?, Int32) {
-        var job: OpaquePointer?
-        let code = shanjie_engine_pred_take(handle, &job)
-        guard code == 0 else { return (nil, code) }
-        return (job.map { PredJob($0, free: free) }, 0)
-    }
-
     /// s3e: replace the punctuation alternatives; 0 on success, 2 on an invalid table (kept as before).
     func setPunctuation(_ table: String) -> Int32 { shanjie_engine_set_punctuation(handle, table) }
 
@@ -235,15 +205,15 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_demote(handle, on ? 1 : 0, &out), out)
     }
 
-    /// V3: whether the prediction row is computed (the core's default is on); returns the snapshot, like `setDemote`.
-    func setPrediction(_ on: Bool) -> CoreResult {
+    /// docs/spec/prediction.md §7, mode 2: the row of an open English run only, never the Chinese one; returns the snapshot, like `setDemote`.
+    func setPredictionEnglishOnly() -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
-        return Self.take(shanjie_engine_set_prediction(handle, on ? 1 : 0, &out), out)
+        return Self.take(shanjie_engine_set_prediction(handle, 2, &out), out)
     }
 
     /// docs/spec/macos-shell.md §8.6.2: the orientation of the candidate windows that open from now on (the core's
     /// default is horizontal); an open window keeps its own, while a prediction row on screen is re-rendered in the new
-    /// orientation in the snapshot (docs/spec/macos-shell.md §8.6.4). Sent to every engine `Shell.build()` makes, like `setPrediction`.
+    /// orientation in the snapshot (docs/spec/macos-shell.md §8.6.4). Sent to every engine `Shell.build()` makes, like `setDemote`.
     func setCandidateVertical(_ on: Bool) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return Self.take(shanjie_engine_set_candidate_vertical(handle, on ? 1 : 0, &out), out)
@@ -256,15 +226,8 @@ final class CoreEngine {
         return Self.take(shanjie_engine_set_candidate_forward(handle, on ? 1 : 0, &out), out)
     }
 
-    /// docs/spec/prediction.md §6: whether a symbol whose column is at or before the last filled column of the unit opens a new
-    /// unfinished unit (the core's default is off); returns the snapshot. Sent to every engine `Shell.build()` makes.
-    func setAbbreviation(_ on: Bool) -> CoreResult {
-        var out: UnsafeMutablePointer<ShanjieOutput>?
-        return Self.take(shanjie_engine_set_abbreviation(handle, on ? 1 : 0, &out), out)
-    }
-
     /// zhen-mixed: the English mixing switch (the core's default is off): keys that cannot be a Zhuyin syllable revert
-    /// directly to the raw keys as an English run in the composition. It takes effect only with the standard layout and 可省略韻母 off;
+    /// directly to the raw keys as an English run in the composition. It takes effect only with the standard layout;
     /// returns the snapshot. Sent to every engine `Shell.build()` makes.
     func setEnglish(_ on: Bool) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
@@ -299,6 +262,14 @@ final class CoreEngine {
             return nil
         }
         return (Int(start), Int(length))
+    }
+
+    /// Whether `text` could be what the unfinished syllable is about to become: its symbols begin a reading of the first character.
+    func unfinishedMatches(_ text: String) -> Bool {
+        var matches: UInt32 = 0
+        let code = shanjie_engine_unfinished_matches(handle, text, &matches)
+        if code != 0 { Log.shell.error("shanjie_engine_unfinished_matches failed, code \(code)") }
+        return matches == 1
     }
 
     /// Display unfinished syllables as raw keys without changing arbitration (docs/spec/english-mixed.md §17).
@@ -483,31 +454,5 @@ public final class RerankJob: @unchecked Sendable {
     @MainActor func apply(on engine: CoreEngine) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?
         return CoreEngine.take(shanjie_engine_rerank_apply(engine.handle, job, &out), out)
-    }
-}
-
-/// One job of the prediction row (docs/spec/prediction.md §12.2, docs/spec/c-abi.md §5.5), in the shape of `RerankJob` and under the same three invariants:
-/// one run, on one thread, by the shell's runner; `apply(on:)` only after `run()` returned (the runner hands the code back through
-/// `DispatchQueue.main.async`); freed only in `deinit`, exactly once. It holds the typed text (the keys of the composition), so it is not
-/// `CustomStringConvertible` and is never logged (R2).
-public final class PredJob: @unchecked Sendable {
-    private let job: OpaquePointer
-    private let free: @Sendable (OpaquePointer) -> Void
-
-    fileprivate init(_ job: OpaquePointer, free: @escaping @Sendable (OpaquePointer) -> Void) {
-        self.job = job
-        self.free = free
-    }
-
-    deinit { free(job) }
-
-    /// `shanjie_pred_run`, off the main thread: 0, or 4 (caught panic; nothing touched, no result kept).
-    nonisolated func run() -> Int32 { shanjie_pred_run(job) }
-
-    /// `shanjie_engine_pred_apply` on the main thread: `.ok` with the snapshot that carries the row, `.failed(5)` when the row is not owed for this job any more
-    /// (a key or setting caught it up or cleared it, or it was applied), `.failed(4)` internal (the engine has reset itself).
-    @MainActor func apply(on engine: CoreEngine) -> CoreResult {
-        var out: UnsafeMutablePointer<ShanjieOutput>?
-        return CoreEngine.take(shanjie_engine_pred_apply(engine.handle, job, &out), out)
     }
 }

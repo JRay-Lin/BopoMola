@@ -79,10 +79,8 @@ final class ShanjieInputController: IMKInputController {
         case .clear: #selector(clearLearning(_:))
         case .toggleBackup: #selector(toggleLearningBackup(_:))
         case .toggleDemote: #selector(toggleDemote(_:))
-        case .togglePrediction: #selector(togglePrediction(_:))
         case .toggleSimplifiedOutput: #selector(toggleSimplifiedOutput(_:))
         case .toggleEnglish: #selector(toggleEnglish(_:))
-        case .toggleAbbreviation: #selector(toggleAbbreviation(_:))
         case .toggleRerank: #selector(toggleRerank(_:))
         case .toggleAcgPack: #selector(toggleAcgPack(_:))
         case .toggleItPack: #selector(toggleItPack(_:))
@@ -99,10 +97,8 @@ final class ShanjieInputController: IMKInputController {
     @objc func clearLearning(_ sender: Any?) { perform(.clear) }
     @objc func toggleLearningBackup(_ sender: Any?) { perform(.toggleBackup) }
     @objc func toggleDemote(_ sender: Any?) { perform(.toggleDemote) }
-    @objc func togglePrediction(_ sender: Any?) { perform(.togglePrediction) }
     @objc func toggleSimplifiedOutput(_ sender: Any?) { perform(.toggleSimplifiedOutput) }
     @objc func toggleEnglish(_ sender: Any?) { perform(.toggleEnglish) }
-    @objc func toggleAbbreviation(_ sender: Any?) { perform(.toggleAbbreviation) }
     @objc func toggleRerank(_ sender: Any?) { perform(.toggleRerank) }
     @objc func toggleAcgPack(_ sender: Any?) { perform(.toggleAcgPack) }
     @objc func toggleItPack(_ sender: Any?) { perform(.toggleItPack) }
@@ -372,6 +368,18 @@ final class ScreenAdapter: GhostScreen {
             let text = try? JSONDecoder().decode(ScreenText.self, from: data)
             ghostLog.notice("GHOST screen chars=\(text?.count ?? 0) ms=\(ms) total=\((ContinuousClock.now - begin) / .milliseconds(1))")
             Task { @MainActor in done(text) }
+        }
+    }
+
+    func field(_ done: @escaping @MainActor (FieldKind) -> Void) {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        let begin = ContinuousClock.now
+        let proxy = connection.remoteObjectProxyWithErrorHandler { e in
+            ghostLog.notice("GHOST field error \((e as NSError).code)")
+        } as? ScreenReading
+        proxy?.field(pid: app.processIdentifier) { code in
+            ghostLog.notice("GHOST field kind=\(code) total=\((ContinuousClock.now - begin) / .milliseconds(1))")
+            Task { @MainActor in done(FieldKind(rawValue: code) ?? .unknown) }
         }
     }
 

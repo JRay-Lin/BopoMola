@@ -203,7 +203,7 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   CHECK(810, shanjie_engine_set_prediction(0, 1, &o) == 1 && o == 0);
   CHECK(811, shanjie_engine_set_prediction(e, 1, 0) == 1);
   o = &dummy;
-  CHECK(812, shanjie_engine_set_prediction(e, 2, &o) == 2 && o == 0);
+  CHECK(812, shanjie_engine_set_prediction(e, 3, &o) == 2 && o == 0);
   o = type_last(e, "s");
   CHECK(813, o != 0 && o->candidate_count >= 1);
   shanjie_output_free(o);
@@ -563,6 +563,8 @@ static int run_english(const char *dir) {
     CHECK(1062, shanjie_engine_unfinished_span(e, 0, &len) == 1 && len == 0);
     start = 42;
     CHECK(1063, shanjie_engine_unfinished_span(e, &start, 0) == 1 && start == 0);
+    CHECK(1064, shanjie_engine_unfinished_matches(e, "a", &len) == 0 && len == 0);
+    CHECK(1065, shanjie_engine_unfinished_matches(e, 0, &len) == 1);
   }
   /* A revert through the C ABI: with English mixing on, `o k` (the same column) is the run `ok`, and Space makes the one token. */
   o = 0;

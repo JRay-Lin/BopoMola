@@ -20,7 +20,7 @@ final class LearningTests: XCTestCase {
 
     private func makeShell(gate: Gate = Gate(), learning: URL? = nil, dialogs: FakeDialogs = FakeDialogs()) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { gate.secure },
-                          layoutStore: MemoryLayoutStore(), learningDirectory: learning, dialogs: dialogs, demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+                          layoutStore: MemoryLayoutStore(), learningDirectory: learning, dialogs: dialogs, demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertNotNil(shell.engine)
         return shell
     }
@@ -146,7 +146,14 @@ final class LearningTests: XCTestCase {
         }
         let c = Controller(shell, bundle: "com.apple.TextEdit")
         c.client.before = "$ ls secret.txt 我們今天"
-        XCTAssertEqual(c.readLeft().text, "$ ls secret.txt 我們今天")
+        XCTAssertEqual(c.readLeft().text, "$ ls secret.txt 我們今天"); XCTAssertNil(c.readLeft().line)
+        // The core gets the Han tail in Orca too; the line is only for the ghost text, once the field is known.
+        XCTAssertEqual(LeftContext.mixed, ["com.stablyai.orca"]); XCTAssertTrue(LeftContext.mixed.isSubset(of: LeftContext.terminals))
+        for bundle in LeftContext.terminals {
+            let c = Controller(shell, bundle: bundle)
+            c.client.before = "上一行\n這樣可以，"
+            XCTAssertNil(c.readLeft().text); XCTAssertEqual(c.readLeft().line, LeftContext.mixed.contains(bundle) ? "這樣可以，" : nil, bundle)
+        }
     }
 
     func testNoInsertionPointOrLeftoverMarkedTextMeansNoContext() {
@@ -248,7 +255,7 @@ final class LearningTests: XCTestCase {
         let dir = TestLearning.directory()
         let dialogs = FakeDialogs()
         let c = Controller(makeShell(learning: dir, dialogs: dialogs))
-        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         XCTAssertEqual(c.session.menu.first { $0.title == "清除選字記憶…" }?.action, .clear)
         c.session.activate()
         try repick(c)
@@ -263,7 +270,7 @@ final class LearningTests: XCTestCase {
         XCTAssertEqual(dialogs.asked, 2)
         XCTAssertTrue(TestLearning.records(in: dir).isEmpty, "清除 did not clear")
         XCTAssertEqual(dialogs.failures, 0)
-        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(c.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
     }
 
     /// The clear window's disclosure (docs/spec/learning.md §11.2): the words learned from character re-picks are named
@@ -277,7 +284,7 @@ final class LearningTests: XCTestCase {
         let dialogs = FakeDialogs()
         let shell = Shell(resources: resources.appendingPathComponent("missing"), panel: FakePanel(),
                           isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-                          learningDirectory: TestLearning.directory(), dialogs: dialogs, demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+                          learningDirectory: TestLearning.directory(), dialogs: dialogs, demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertNil(shell.engine)
         let c = Controller(shell)
         c.session.perform(.clear)

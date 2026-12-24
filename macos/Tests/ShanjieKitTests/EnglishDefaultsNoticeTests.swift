@@ -71,8 +71,7 @@ final class EnglishDefaultsNoticeTests: XCTestCase {
     private func makeShell(english: EnglishStore = MemoryEnglishStore(), shift: ShiftToggleStore = MemoryShiftToggleStore(),
                            pending: Bool = false, notice: FakeEnglishNotice? = nil, store: MemoryEnglishNoticeStore? = nil) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
                           glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
                           rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
                           appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),

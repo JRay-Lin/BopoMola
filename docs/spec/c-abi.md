@@ -30,7 +30,7 @@
 
 - **新增函式**：加在標頭與 `ffi.rs`，不改既有函式的簽名與意義。
 - **輸出結構新增欄位**：只加在 `ShanjieOutput` 的尾端（`candidate_vertical`、`english_run_utf16_start`、`english_run_utf16_len` 就是這樣加的）；既有欄位的位置、型別、意義不改。輸出由核心配置、殼只讀，尾端新欄位不會破壞只讀前面欄位的程式，但殼仍要用新標頭重編，不混用。
-- **擴大設定的值域**：舊值的行為不變，新值只在殼明確送出時才有（`set_key_scheme` 從 0–1 擴到 0–2、`set_punct_layout` 從 0–1 擴到 0–3：2／3 回 0 與快照，4 起回 2；按鍵習慣 2 與標點排列 2／3 的規則見 `docs/spec/keys-and-composition.md` §4.1.2、§8.1）。新增的函式 `shanjie_engine_set_full_width`（回快照，0 或 1）與 `shanjie_engine_full_width`（只讀，寫入 0 或 1，回 1 表示指標是 NULL；回 4 不重設任何東西）依「新增函式」辦理。
+- **擴大設定的值域**：舊值的行為不變，新值只在殼明確送出時才有（`set_key_scheme` 從 0–1 擴到 0–2、`set_punct_layout` 從 0–1 擴到 0–3：2／3 回 0 與快照，4 起回 2、`set_prediction` 從 0–1 擴到 0–2：3 起回 2；按鍵習慣 2 與標點排列 2／3 的規則見 `docs/spec/keys-and-composition.md` §4.1.2、§8.1）。新增的函式 `shanjie_engine_set_full_width`（回快照，0 或 1）與 `shanjie_engine_full_width`（只讀，寫入 0 或 1，回 1 表示指標是 NULL；回 4 不重設任何東西）依「新增函式」辦理。
 - **新設定**：預設值要讓引擎和沒有這個功能時逐位元相同（例如 `set_fuzzy` 的 0 什麼都不改）；例外是 `set_tone3`（三聲變調與口語變調共用），預設開（`docs/spec/decoder.md` §6.6），0 才和沒有這兩個功能時相同。殼在每次建引擎後把所有設定重送一遍，因為重建的引擎一律從核心預設值開始（§6）。
 - **位元遮罩**：未定義的位元回 2 且狀態不變（`new_packs` 的 `packs`、`set_fuzzy` 的 `flags`）；新增位元就是延伸可接受的遮罩（`set_fuzzy` 可接受 0–63，位元 0–3 四對模糊音、位元 4 鄰鍵打錯、位元 5 單一注音打錯；64 起回 2）。
 - **移除或改簽名**：核心與殼在同一個改動裡改（舊的 `set_english_inline` 就是被 `set_english_overwrite` 取代後刪除，單字表的載入函式也是）。
@@ -180,7 +180,7 @@
 |---|---|
 | profile | 0（聊天） |
 | `set_demote` | 1 |
-| `set_prediction` | 1 |
+| `set_prediction` | 1（macOS 殼送 2：只有英文段的列，`docs/spec/prediction.md` §7） |
 | `set_candidate_vertical` | 0（橫排） |
 | `set_candidate_forward` | 0（空白鍵與 ↓ 列游標左邊的詞；1 是規則 `15d` 的範圍，`docs/spec/keys-and-composition.md` §6.1） |
 | `set_ctrl_punct` | 0（按鍵習慣 0 的 `Ctrl` 組合鍵照規則 1 直通，`Ctrl+\` 除外；1 是規則 `1m` 的 11 鍵打全形標點，`docs/spec/keys-and-composition.md` §4.1.1） |
@@ -203,8 +203,8 @@
 | `set_ascii` | 0 |
 | `set_rerank` | 0 |
 | `set_rerank_level` | 1（標準） |
-| `set_pred_async` | 0（預測列在呼叫裡算；只有殼打開，`docs/spec/prediction.md` §12.2） |
-| `set_pred_model` | 0（交給工作的列不用小模型排序；只有 macOS 殼在診斷偏好鍵 `predictionModel` 為真時打開，`docs/spec/prediction.md` §3.3 第 8 步） |
+| `set_pred_async` | 0（預測列在呼叫裡算；Windows 與 Linux 的殼打開，`docs/spec/prediction.md` §12.2） |
+| `set_pred_model` | 0（交給工作的列不用小模型排序；目前沒有殼打開，`docs/spec/prediction.md` §3.3 第 8 步） |
 | `set_learning` | 0（失敗時關閉：沒有明確開就不學） |
 | `set_learning_read` | 1（允許解碼、候選窗、預測列與重排讀取記憶體中的學習資料；0 遮蔽所有讀取路徑而不清除記憶體） |
 | 標點候選表 | 核心內建的預設表（`set_punctuation` 成功後才換） |

@@ -69,6 +69,8 @@ extension GhostCompleter {
 @MainActor
 public protocol GhostScreen: AnyObject {
     func read(caret: NSRect, done: @escaping @MainActor (ScreenText?) -> Void)
+    /// What kind of field is typed into. Not called when the helper does not answer.
+    func field(_ done: @escaping @MainActor (FieldKind) -> Void)
     /// Not called when the helper does not answer.
     func permissions(_ done: @escaping @MainActor (_ accessibility: Bool, _ screen: Bool) -> Void)
     func perform(_ action: ScreenAction)
@@ -105,7 +107,6 @@ public enum GhostSpike {
         return NSColor(srgbRed: white, green: white, blue: white, alpha: alpha)
     }
 
-    /// The core does not say where a row item starts, so the part already on screen is guessed from the overlap.
     /// What the overlay learned about a client. `zeroIsEnd`: Chromium apps answer index 0 with the first character's right edge (Orca,
     /// 2026-12-22), others with its left edge; later indexes are the left edge in both. `sizes`: by line height, with the number of
     /// characters the size was measured over.
@@ -193,17 +194,6 @@ public enum GhostSpike {
             if rest.isEmpty || t.hasPrefix(sentence.prefix(2)) { return "" }
         }
         return t.count <= 14 ? t : ""
-    }
-
-    static func text(_ o: CoreOutput, unfinished: Int, chained: Bool) -> String {
-        guard mode != 0, o.selected == -1, let word = o.candidates.first, o.englishRunLength == 0,
-              Int(o.cursorUTF16) == o.preedit.utf16.count else { return "" }
-        let shown = String(decoding: Array(o.preedit.utf16).dropLast(unfinished), as: UTF16.self)
-        if chained && unfinished == 0 { return word }
-        for n in stride(from: min(word.count, shown.count), to: 0, by: -1) where shown.hasSuffix(word.prefix(n)) {
-            return String(word.dropFirst(n))
-        }
-        return unfinished > 0 ? word : "→" + word
     }
 }
 
@@ -353,26 +343,6 @@ public final class MemoryDemoteStore: DemoteStore {
     public init(_ demote: Bool? = nil) { self.demote = demote }
 }
 
-/// Where the "即時預測" switch is kept (docs/spec/prediction.md §7): `nil` means never chosen, which is on.
-/// Same arrangement as `DemoteStore`.
-@MainActor
-public protocol PredictionStore: AnyObject {
-    var prediction: Bool? { get set }
-    /// docs/spec/prediction.md §9.4: whether browsers hide the row for the first syllable; `nil` is off (it was on before Chrome 157 placed it right).
-    var browserFirstSyllable: Bool? { get set }
-}
-
-/// The in-memory PredictionStore.
-@MainActor
-public final class MemoryPredictionStore: PredictionStore {
-    public var prediction: Bool?
-    public var browserFirstSyllable: Bool?
-    public init(_ prediction: Bool? = nil, browserFirstSyllable: Bool? = nil) {
-        self.prediction = prediction
-        self.browserFirstSyllable = browserFirstSyllable
-    }
-}
-
 @MainActor
 public protocol SimplifiedOutputStore: AnyObject {
     var simplifiedOutput: Bool? { get set }
@@ -397,20 +367,6 @@ public final class MemoryAssetModeStore: AssetModeStore {
     public init(_ assetMode: String? = nil) { self.assetMode = assetMode }
 }
 
-/// Where the "可省略韻母" switch is kept (docs/spec/prediction.md §6): `nil` means never chosen, which is off.
-/// Same arrangement as `PredictionStore`.
-@MainActor
-public protocol AbbreviationStore: AnyObject {
-    var abbreviation: Bool? { get set }
-}
-
-/// The in-memory AbbreviationStore.
-@MainActor
-public final class MemoryAbbreviationStore: AbbreviationStore {
-    public var abbreviation: Bool?
-    public init(_ abbreviation: Bool? = nil) { self.abbreviation = abbreviation }
-}
-
 /// Where the "中英文之間自動加空格" switch is kept (docs/spec/english-mixed.md §9, §11): `nil` means never chosen, which is off.
 @MainActor
 public protocol SpacingStore: AnyObject {
@@ -426,7 +382,7 @@ public final class MemorySpacingStore: SpacingStore {
 
 /// Where the "中英混打（實驗）" switch is kept (docs/spec/english-mixed.md §1.1, §11): `nil` means never chosen, which is on (docs/spec/english-mixed.md §1.1, §11;
 /// it was off before). A saved value, either way, wins.
-/// Same arrangement as `AbbreviationStore`.
+/// Same arrangement as `DemoteStore`.
 @MainActor
 public protocol EnglishStore: AnyObject {
     var english: Bool? { get set }
@@ -460,7 +416,7 @@ public final class MemoryEnglishStore: EnglishStore {
 }
 
 /// Where the 模糊輸入 flags are kept (docs/spec/decoder.md §6.1): bits 0-3 the four sound pairs, bit 4 the adjacent-key
-/// slips, as `shanjie_engine_set_fuzzy`; `nil` means never chosen, which is 0 (all off). Same arrangement as `PredictionStore`.
+/// slips, as `shanjie_engine_set_fuzzy`; `nil` means never chosen, which is 0 (all off). Same arrangement as `DemoteStore`.
 /// The same store keeps the 變調與口語讀音 switch of the same settings section (docs/spec/decoder.md §6.6): `nil` means never chosen, which is on.
 @MainActor
 public protocol FuzzyStore: AnyObject {
@@ -520,7 +476,7 @@ extension SpaceBehavior {
     }
 }
 
-/// Where the "動漫與遊戲詞" switch is kept (docs/spec/lexicon-and-packs.md §4.1, §4.2): `nil` means never chosen, which is on. Same arrangement as `PredictionStore`.
+/// Where the "動漫與遊戲詞" switch is kept (docs/spec/lexicon-and-packs.md §4.1, §4.2): `nil` means never chosen, which is on. Same arrangement as `DemoteStore`.
 @MainActor
 public protocol AcgPackStore: AnyObject {
     var acgPack: Bool? { get set }
@@ -674,7 +630,7 @@ public final class MemoryCandidateOrientationStore: CandidateOrientationStore {
 
 /// Where the "語意校正" switch is kept (docs/spec/semantic-rerank.md §8.2): `nil` means never chosen, which is on
 /// (docs/spec/semantic-rerank.md §1.2).
-/// Same arrangement as `PredictionStore`. `rerankLevel` is the strength (docs/spec/semantic-rerank.md §8.2): the raw
+/// Same arrangement as `DemoteStore`. `rerankLevel` is the strength (docs/spec/semantic-rerank.md §8.2): the raw
 /// value of a `RerankLevel`; `nil` or any other string is standard, like `ProfileModeStore`.
 @MainActor
 public protocol RerankStore: AnyObject {
@@ -781,29 +737,6 @@ public final class QueueRerankRunner: RerankRunner {
     }
 }
 
-/// Runs a prediction row job off the main thread (docs/spec/macos-shell.md §14.2): `job.run()` on another thread, then `done` with its code on the main thread.
-/// The app passes `QueuePredRunner`; the tests pass a runner they complete by hand. One job at a time is the shell's rule (`Shell.enqueuePred`), not the runner's.
-@MainActor
-public protocol PredRunner: AnyObject {
-    func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void)
-}
-
-/// The app's prediction runner: its own serial queue (never behind a rerank job, which takes about 50 ms), `.userInteractive` because the person is looking at
-/// the row they typed for. The closure holds the job wrapper, never its pointer, until run returns; the code comes back through `DispatchQueue.main.async`, which orders the
-/// background run before the main-thread apply (`PredJob` invariant 2).
-public final class QueuePredRunner: PredRunner {
-    private let queue = DispatchQueue(label: "com.nyanako.inputmethod.shanjie.prediction", qos: .userInteractive)
-
-    public init() {}
-
-    public func run(_ job: PredJob, done: @escaping @MainActor @Sendable (Int32) -> Void) {
-        queue.async {
-            let code = job.run()
-            DispatchQueue.main.async { done(code) }
-        }
-    }
-}
-
 /// Where the profile mode is kept (docs/spec/macos-shell.md §5.2): the raw value of a `ProfileMode`; `nil` or any other string is
 /// `auto`. Same arrangement as `LayoutStore`.
 @MainActor
@@ -876,9 +809,7 @@ public final class Shell {
     ]
     static let chat: UInt32 = 0, formal: UInt32 = 1
 
-    /// Chromium browsers (docs/spec/prediction.md §9.3): on Chrome 156 and earlier Google Docs answers an input method's first
-    /// rectangle query with the view's origin, so with `browserFirstSyllableOn` (off by default since Chrome 157 places it right)
-    /// the prediction row is not shown for the first syllable there. Crest and Aside were added with bundle IDs read off a machine.
+    /// Chromium browsers, whose pages keep their own background in dark mode (`GhostSpike.color`). Crest and Aside were added with bundle IDs read off a machine.
     static let browserApps: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
         "org.chromium.Chromium",
@@ -888,28 +819,6 @@ public final class Shell {
         "com.pauldavis.crest", "at.studio.AsideBrowser",
     ]
 
-    /// docs/spec/prediction.md §9.2: at most one syllable on screen, a run of zhuyin symbols and tones counting as one and
-    /// every other character as one ("ㄘㄜ", "測" and "" are; "測ㄕ" is not).
-    static func singleSyllable(_ preedit: String, unfinished: NSRange? = nil) -> Bool {
-        var text = preedit
-        if let unfinished, unfinished.length > 0, let range = Range(unfinished, in: text) {
-            // A core-reported unfinished unit counts once, even when raw-key display shows several letters.
-            text.replaceSubrange(range, with: "字")
-        }
-        var count = 0
-        var inZhuyin = false
-        for u in text.unicodeScalars {
-            let zhuyin: Bool
-            switch u.value {
-            case 0x3105...0x3129, 0x02CA, 0x02C7, 0x02CB, 0x02D9: zhuyin = true
-            default: zhuyin = false
-            }
-            if !zhuyin || !inZhuyin { count += 1 }
-            if count > 1 { return false }
-            inZhuyin = zhuyin
-        }
-        return true
-    }
 
     /// The one place the profile is decided (docs/spec/macos-shell.md §5.1). `auto`: no bundle ID is formal, as before; then the
     /// user's choice for the app; then `chatApps`.
@@ -978,20 +887,6 @@ public final class Shell {
     private let demoteStore: DemoteStore
     /// sw: whether the core's demotion table applies (default on); sent to every engine `build()` makes.
     private(set) var demoteOn = true
-    private let predictionStore: PredictionStore
-    /// V3: whether the prediction row is computed (default on); sent to every engine `build()` makes.
-    private(set) var predictionOn = true
-    /// docs/spec/prediction.md §9.4: hide the passive prediction row for the first syllable in `browserApps` (default off; for Chrome 156 and earlier).
-    private(set) var browserFirstSyllableOn = false
-    private let abbreviationStore: AbbreviationStore
-    /// docs/spec/prediction.md §6: the abbreviation composer (default off); sent to every engine `build()` makes, next to the prediction switch.
-    private(set) var abbreviationOn = false
-    /// Whether the abbreviation switch is offered at all (menu item, settings toggle). The app passes `shipsAbbreviation`. Hidden
-    /// means always off; the stored value is neither read nor written.
-    public let showsAbbreviation: Bool
-    /// What the app passes as `showsAbbreviation`: the switch is offered (default off), with the key-order composer, the fixed R3
-    /// cuts and the mixed row of docs/spec/prediction.md §6. The macOS shell never turns the candidate length cap on (§7: iOS only).
-    public static let shipsAbbreviation = true
     private let spacingStore: SpacingStore
     /// cjk-spacing: space between Han and ASCII letters or digits in the text the shell commits (default off).
     private(set) var spacingOn = false
@@ -1221,55 +1116,6 @@ public final class Shell {
     /// The latest job taken while another ran. A newer one replaces it, and the replaced job is freed as it is dropped here.
     private var rerankPending: PendingRerank?
 
-    // MARK: the prediction row in the background (docs/spec/macos-shell.md §14)
-
-    private let predictionAsyncStore: PredictionAsyncStore
-    private let predRunner: PredRunner
-    /// Whether the current engine was told `set_pred_async(true)`: the preference as read when it was built (absent means on).
-    private(set) var predictionAsyncOn = false
-    /// The timing log (off unless the diagnostic preference is set) and its counters.
-    public let predLog = PredTimingLog()
-    /// A job taken for `session` from `engine`, with the key it belongs to. Weak, like `PendingRerank`.
-    private struct PendingPred {
-        let job: PredJob
-        weak var session: Session?
-        weak var engine: CoreEngine?
-        let seq: Int
-    }
-    /// The job with the runner (compared with ===), and the one job that waits: only the latest waits.
-    @MainActor
-    private final class RunningPred {
-        let job: PredJob
-        weak var session: Session?
-        weak var engine: CoreEngine?
-        let seq: Int
-        init(_ p: PendingPred) {
-            job = p.job
-            session = p.session
-            engine = p.engine
-            seq = p.seq
-        }
-    }
-    private var predRunning: RunningPred?
-    private var predQueued: PendingPred?
-    /// docs/spec/macos-shell.md §14.2 (PROP-3AB-RERANK-PRED): the latest job taken while a rerank job of the same session and engine runs or waits, held
-    /// back so the row is ordered by the small model once (the row's model step skips while a rerank job is pending). Started when the rerank finishes;
-    /// replaced (freed unrun) by a newer job, dropped with the composition, the engine, the owner or the rerank switch.
-    private var predDeferred: PendingPred?
-    /// Whether the current engine accepted `set_pred_model(true)` (only with the background mode): only then is a job held back for a rerank.
-    private(set) var predictionModelOn = false
-    /// Jobs handed to the runner so far (test hook, like `rerankTaken`).
-    private(set) var predTaken = 0
-    /// `CoreEngine.predTake`, `PredJob.apply(on:)` and the free: the tests replace them like `rerankTake`, `rerankApply` and `rerankFree`.
-    var predFree: @Sendable (OpaquePointer) -> Void = { shanjie_pred_free($0) }
-    var predTake: (CoreEngine, @escaping @Sendable (OpaquePointer) -> Void) -> (PredJob?, Int32) = { $0.predTake(free: $1) }
-    var predApply: (PredJob, CoreEngine) -> CoreResult = { $0.apply(on: $1) }
-    /// docs/spec/macos-shell.md §14.3: how long a row waits for its job (ms) before it is hidden, and how the timer is made. The tests replace the second one
-    /// to fire it by hand; a timer that fires after the wait ended (or after another one began) finds `predWaitGen` changed and does nothing.
-    var predWaitMS = 100
-    var predSchedule: (Int, @escaping @MainActor @Sendable () -> Void) -> Void = { ms, fire in
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { MainActor.assumeIsolated { fire() } }
-    }
     /// Idle trim delay (ms) after composition ends or a session deactivates (`SEC-3B-08`), and its injectable timer.
     var idleTrimMS = 60_000
     var idleTrimSchedule: (Int, @escaping @MainActor @Sendable () -> Void) -> Void = { ms, fire in
@@ -1277,9 +1123,9 @@ public final class Shell {
     }
     private var idleTrimGen: Int = 0
     private var idleTrimArmed = false
-    /// Whether any background rerank, async prediction, or pack-switch build is active or awaiting install (`SEC-3B-08`).
+    /// Whether any background rerank or pack-switch build is active or awaiting install (`SEC-3B-08`).
     private var hasActiveBackgroundWork: Bool {
-        rerankRunning != nil || rerankPending != nil || predJobComing || predWaiting || buildInFlight || ready != nil
+        rerankRunning != nil || rerankPending != nil || buildInFlight || ready != nil
     }
 
     func armIdleTrim() {
@@ -1290,7 +1136,7 @@ public final class Shell {
             guard let self, self.idleTrimGen == gen else { return }
             self.idleTrimArmed = false
             guard !self.composing else { return }  // the composition's end arms it again
-            // Background work that blocks the trim ends with no arming of its own (a pack build's install, a rerank or prediction apply):
+            // Background work that blocks the trim ends with no arming of its own (a pack build's install, a rerank apply):
             // wait another delay instead of dropping this trim.
             guard !self.hasActiveBackgroundWork else { return self.armIdleTrim() }
             self.trimMemory()
@@ -1354,28 +1200,26 @@ public final class Shell {
         #endif
         trimMemory()
     }
-    /// The waiting state: set when an output took a new job, ended by a row (or window, or hint) in an output, by an output that took none while nothing is owed
-    /// any more, by the timer, and by anything that draws or hides the panel. While it is set the row on screen is the previous one and clicks on it send nothing.
-    private(set) var predWaitGen = 0
-    private(set) var predWaiting = false
-    private var predWaitSeq = 0
-    /// Whether the panel shows a passive prediction row now (no window, no entered row, no hint).
-    private(set) var rowShown = false
     /// SPIKE ghost text.
     public var ghostPanel: GhostPanel?
+    /// What is drawn now, "" when nothing is: Tab takes this and nothing else.
     var ghost = ""
-    var ghostChained = false
-    var ghostHidesRow = false
     public var ghostCompleter: GhostCompleter?
     /// The text before the composition (nil: not to be read, so the model gets nothing), accepted model text shown after the
     /// composition, and the last answered or running request.
     var ghostLeft: String?
+    /// The whole line before the composition, while it is not known whether the field is a terminal (`LeftContext.mixed`).
+    var ghostLine: String?
+    /// Drops the answer about the field of an earlier composition.
+    var ghostFieldID = 0
     /// docs/spec/privacy.md §5.1, for the app being typed into.
     public var ghostMayAsk: Bool { owner.map { learningPause(bundle: $0.bundle) == nil } ?? false }
     /// The composition is in Safari's own address bar, which completes in the same place: the list is shown instead.
     var ghostOff = false
     var ghostTail = ""
     var ghostAsk: (context: String, reply: String?)?
+    /// The last answer that said something. What is left of it stays on screen while the typing goes along with it.
+    var ghostSaid: (context: String, reply: String)?
     public var ghostScreen: GhostScreen?
     /// nil in every build but scripts/spike-screen.sh's.
     public var typingLog: TypingLog?
@@ -1386,8 +1230,6 @@ public final class Shell {
     /// Drops the reply of a read the user has moved on from.
     var ghostSeenID = 0
     func forgetScreen() { ghostSeen = nil; ghostSeenID += 1; ghostCompleter?.forget() }
-    /// docs/spec/macos-shell.md §14.5: set when an output hid the row while a job was still coming, so that the job's apply that draws it again is counted a flicker.
-    var flickerArmed = false
     /// Jobs taken from the core; the tests compare it with the frees.
     fileprivate(set) var rerankTaken = 0
     /// Frees a job; every wrapper calls it once from its deinit. The tests count here.
@@ -1439,12 +1281,8 @@ public final class Shell {
     /// The settings window's 強度 control (docs/spec/semantic-rerank.md §8.2) is enabled only when the switch is on and can do something, and the loaded
     /// model offers the conservative and the aggressive set (a version 3 file); otherwise it shows greyed with the stored choice.
     var rerankLevelEnabled: Bool { rerankOn && rerankEnabled && rerankLevels & 0b101 == 0b101 }
-    /// docs/spec/english-mixed.md §17: raw-key display needs English mixing on and abbreviation off.
-    var englishRawPreeditEnabled: Bool { englishOn && !abbreviationOn }
-    /// The abbreviation composer makes prediction rows: greyed while they are off (the value is kept).
-    var abbreviationEnabled: Bool { predictionOn }
-    /// The browser first-syllable switch hides a prediction row: greyed while they are off (the value is kept).
-    var browserFirstSyllableEnabled: Bool { predictionOn }
+    /// docs/spec/english-mixed.md §17: raw-key display needs English mixing on.
+    var englishRawPreeditEnabled: Bool { englishOn }
     /// The 重複打同一個位置算英文 choice: enabled while 中英混打 is on.
     var englishOverwriteEnabled: Bool { englishOn }
     /// The 依按鍵順序判斷英文 choice is greyed on the same condition as the overwrite choice.
@@ -1566,9 +1404,7 @@ public final class Shell {
     /// so a build cannot ship a clear that silently does nothing.
     /// `demoteStore`: the demotion switch (sw). Required, with no default, like `layoutStore`: the app passes
     /// its UserDefaults-backed store, tests the in-memory one.
-    /// `predictionStore`: the prediction switch (docs/spec/prediction.md §7). Required, like `demoteStore`.
-    /// `abbreviationStore`: the abbreviation switch (docs/spec/prediction.md §6). Required, like `predictionStore`.
-    /// `englishStore`: the 中英混打 switch (docs/spec/english-mixed.md §1.1, §11). Required, like `abbreviationStore`.
+    /// `englishStore`: the 中英混打 switch (docs/spec/english-mixed.md §1.1, §11). Required, like `demoteStore`.
     /// `acgPackStore`: the ACG word pack switch (docs/spec/lexicon-and-packs.md §4.1). Required, like `demoteStore`.
     /// `quotePackStore`: the classic quote pack switch (docs/spec/lexicon-and-packs.md §7.2, §4.1, §4.2). Required, like `acgPackStore`.
     /// `itPackStore`: the IT+AI word pack switch (docs/spec/lexicon-and-packs.md §4.2, §4.3). Defaults to an in-memory store so the many test rigs need not name it; the app passes its own.
@@ -1580,7 +1416,7 @@ public final class Shell {
     /// `acgmemePackStore`: the anime meme quote pack switch (docs/spec/lexicon-and-packs.md §4.2, §13). Defaults to an in-memory store like `astroPackStore`; the app passes its own.
     /// `glassTintStore`: the candidate glass tint (docs/spec/macos-shell.md §8.7). Required, like `demoteStore`.
     /// `candidateOrientationStore`: the candidate window's orientation (docs/spec/macos-shell.md §8.6.1). Required, like `glassTintStore`.
-    /// `rerankStore`: the 語意校正 switch (docs/spec/semantic-rerank.md §8.2). Required, like `predictionStore`.
+    /// `rerankStore`: the 語意校正 switch (docs/spec/semantic-rerank.md §8.2). Required, like `demoteStore`.
     /// `rerankRunner`: runs rerank jobs off the main thread (docs/spec/semantic-rerank.md §8.1). Required, with no default: the app passes
     /// `QueueRerankRunner`, the tests a runner they complete by hand.
     /// `profileModeStore`, `appProfileStore`: how chat or formal is chosen and the per-app choices (docs/spec/macos-shell.md §5.2).
@@ -1598,16 +1434,11 @@ public final class Shell {
     /// `flagsCounter`: the system's count of `flagsChanged` events (docs/spec/macos-shell.md §13.1); the default (always 0) is for the tests.
     /// `englishNoticeStore`, `englishNotice`: the one-time explanation window of the English defaults change and whether it is still owed
     /// (docs/spec/english-mixed.md §10.3). The defaults (in memory, not owed, no window) are for the tests; the app passes its own.
-    /// `showsAbbreviation`: whether the abbreviation switch is offered. The default `true` is for the tests; the app passes
-    /// `Shell.shipsAbbreviation`, which the tests read.
     /// `halfPunctStore`: the 部分符號使用半形 switch and its 27-bit symbol mask (docs/spec/keys-and-composition.md §8.1). The default (in
     /// memory, off) is for the tests; the app passes its own.
-    /// `predictionAsyncStore`, `predRunner`: the diagnostic preferences of the prediction row's background mode and the timing log, and the runner of its jobs
-    /// (docs/spec/macos-shell.md §14). The defaults (in memory with the background mode off, so the synchronous behaviour every other test rig expects; the
-    /// app's queue runner) are for the tests; the app passes the `defaults`-backed store (absent means on) and `QueuePredRunner`.
     public init(resources: URL, panel: CandidatePanel, isSecureInput: @escaping () -> Bool,
                 layoutStore: LayoutStore, learningDirectory: URL?, dialogs: LearningDialogs,
-                demoteStore: DemoteStore, predictionStore: PredictionStore, abbreviationStore: AbbreviationStore, englishStore: EnglishStore, acgPackStore: AcgPackStore, quotePackStore: QuotePackStore,
+                demoteStore: DemoteStore, englishStore: EnglishStore, acgPackStore: AcgPackStore, quotePackStore: QuotePackStore,
                 glassTintStore: GlassTintStore, candidateOrientationStore: CandidateOrientationStore,
                 rerankStore: RerankStore, rerankRunner: RerankRunner,
                 profileModeStore: ProfileModeStore, appProfileStore: AppProfileStore,
@@ -1615,7 +1446,6 @@ public final class Shell {
                 fuzzyStore: FuzzyStore = MemoryFuzzyStore(),
                 punctuationTable: URL = PunctuationTable.systemURL,
                 punctuationNames: URL = PunctuationNames.systemURL,
-                showsAbbreviation: Bool = true,
                 spacingStore: SpacingStore,
                 itPackStore: ItPackStore = MemoryItPackStore(),
                 beautyPackStore: BeautyPackStore = MemoryBeautyPackStore(),
@@ -1631,8 +1461,6 @@ public final class Shell {
                 diagLogStore: DiagLogStore = MemoryDiagLogStore(),
                 flagsCounter: @escaping () -> UInt32 = { 0 },
                 halfPunctStore: HalfPunctStore = MemoryHalfPunctStore(),
-                predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
-                predRunner: PredRunner = QueuePredRunner(),
                 simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore(),
                 assetModeStore: AssetModeStore = MemoryAssetModeStore()) {
         self.resources = resources
@@ -1640,8 +1468,6 @@ public final class Shell {
         simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
         self.assetModeStore = assetModeStore
         speedFirstOn = assetModeStore.assetMode == "speed"
-        self.predictionAsyncStore = predictionAsyncStore
-        self.predRunner = predRunner
         diag = DiagLog(store: diagLogStore)
         self.flagsCounter = flagsCounter
         self.shiftToggleStore = shiftToggleStore
@@ -1674,12 +1500,6 @@ public final class Shell {
         self.layoutStore = layoutStore
         self.demoteStore = demoteStore
         demoteOn = demoteStore.demote ?? true
-        self.predictionStore = predictionStore
-        predictionOn = predictionStore.prediction ?? true
-        browserFirstSyllableOn = predictionStore.browserFirstSyllable ?? false
-        self.abbreviationStore = abbreviationStore
-        self.showsAbbreviation = showsAbbreviation
-        abbreviationOn = showsAbbreviation && abbreviationStore.abbreviation == true
         self.spacingStore = spacingStore
         spacingOn = spacingStore.spacing == true
         self.englishStore = englishStore
@@ -1763,14 +1583,6 @@ public final class Shell {
     /// composition, if any, shows the re-ranked snapshot exactly as for the menu; otherwise just the setter.
     func applyDemote(_ on: Bool) {
         if let o = owner { o.applyDemote(on) } else { dropOnFailure(setDemote(on)) }
-    }
-
-    func applyPrediction(_ on: Bool) {
-        if let o = owner { o.applyPrediction(on) } else { dropOnFailure(setPrediction(on)) }
-    }
-
-    func applyAbbreviation(_ on: Bool) {
-        if let o = owner { o.applyAbbreviation(on) } else { dropOnFailure(setAbbreviation(on)) }
     }
 
     func applyEnglishRawPreedit(_ on: Bool) {
@@ -1953,21 +1765,6 @@ public final class Shell {
         return engine?.setDemote(on)
     }
 
-    /// The menu's choice (docs/spec/prediction.md §7): stored, and sent to the engine; the snapshot is for the caller to show.
-    func setPrediction(_ on: Bool) -> CoreResult? {
-        predictionOn = on
-        predictionStore.prediction = on
-        defer { changed() }
-        return engine?.setPrediction(on)
-    }
-
-    /// The settings window's browser switch (docs/spec/prediction.md §9.4): the shell's own switch, nothing goes to the core.
-    func setBrowserFirstSyllable(_ on: Bool) {
-        browserFirstSyllableOn = on
-        predictionStore.browserFirstSyllable = on
-        changed()
-    }
-
     /// The settings window's 中英文之間自動加空格 (docs/spec/english-mixed.md §9, §11): the shell's own switch, nothing goes to the core.
     func setSpacing(_ on: Bool) {
         spacingOn = on
@@ -2000,15 +1797,6 @@ public final class Shell {
     func convertCommit(_ text: String) -> String {
         guard simplifiedOutputOn else { return text }
         return loadSimplifiedConverter()?.convert(text) ?? text
-    }
-
-    /// The menu's choice (docs/spec/prediction.md §6): stored, and sent to the engine; the snapshot is for the caller to show.
-    func setAbbreviation(_ on: Bool) -> CoreResult? {
-        guard showsAbbreviation else { return nil }
-        abbreviationOn = on
-        abbreviationStore.abbreviation = on
-        defer { changed() }
-        return engine?.setAbbreviation(on)
     }
 
     /// Display-only preference; update the current owner without settling the composition.
@@ -2156,10 +1944,7 @@ public final class Shell {
 #if SHANJIE_TIMING
         if !on, let dropped = rerankPending { Timing.end(dropped.job.timingSeq, 5) }
 #endif
-        if !on {
-            rerankPending = nil
-            predDeferred = nil  // stale: the core clears the row and computes it again for the switch
-        }
+        if !on { rerankPending = nil }
         defer { changed() }
         return engine?.setRerank(on)
     }
@@ -2206,7 +1991,6 @@ public final class Shell {
                 rerankPending = nil
                 startRerank(next)
             }
-            flushDeferredPredIfReady()
         }
         guard code == 0 else {
 #if SHANJIE_TIMING
@@ -2252,114 +2036,6 @@ public final class Shell {
 #endif
             rerankFinished(slot, code: code)
         }
-    }
-
-    // MARK: the prediction row's jobs (docs/spec/macos-shell.md §14)
-
-    /// A job taken for `session` from `engine` runs now, or waits if another is running (only the latest waits), like `enqueueRerank`. With the model ordering
-    /// the row, a job taken while a rerank job of this session and engine is coming (`deferForRerank`: just taken, not yet enqueued) or running is held back
-    /// (`predDeferred`) until the rerank finishes; an older queued job is superseded.
-    func enqueuePred(_ job: PredJob, session: Session, engine: CoreEngine, seq: Int, deferForRerank: Bool = false) {
-        predTaken += 1
-        let pending = PendingPred(job: job, session: session, engine: engine, seq: seq)
-        if rerankOn && predictionModelOn && (deferForRerank || hasActiveRerank(session: session, engine: engine)) {
-            predDeferred = pending
-            predQueued = nil
-        } else {
-            predDeferred = nil
-            dispatchPred(pending)
-        }
-    }
-
-    /// Whether a rerank job of `session` for `engine` runs or waits for the runner.
-    func hasActiveRerank(session: Session, engine: CoreEngine) -> Bool {
-        func mine(_ s: Session?, _ e: CoreEngine?) -> Bool { s === session && e === engine }
-        return rerankRunning.map { mine($0.session, $0.engine) } ?? false || rerankPending.map { mine($0.session, $0.engine) } ?? false
-    }
-
-    private func dispatchPred(_ pending: PendingPred) {
-        if predRunning != nil { predQueued = pending } else { startPred(pending) }
-    }
-
-    func clearDeferredPred() { predDeferred = nil }
-
-    /// The held-back job goes to the runner once no rerank of its session and engine is coming; dropped when its session no longer owns the composition or its
-    /// engine is not the current one.
-    private func flushDeferredPredIfReady() {
-        guard let deferred = predDeferred else { return }
-        guard let session = deferred.session, session === owner, let engine = deferred.engine, engine === self.engine else {
-            predDeferred = nil
-            return
-        }
-        guard !(rerankOn && predictionModelOn && hasActiveRerank(session: session, engine: engine)) else { return }
-        predDeferred = nil
-        dispatchPred(deferred)
-    }
-
-    private func startPred(_ p: PendingPred) {
-        let slot = RunningPred(p)
-        predRunning = slot
-        predRunner.run(slot.job) { [weak self, slot] code in
-            self?.predFinished(slot, code: code)
-        }
-    }
-
-    /// On the main thread once run returned. Applied only while the session still owns the composition and the engine is still the current one (weak references compared
-    /// with ===); the core's generation and owed flag are the second line (code 5).
-    private func predFinished(_ slot: RunningPred, code: Int32) {
-        guard predRunning === slot else { return }
-        defer {
-            predRunning = nil
-            if let next = predQueued {
-                predQueued = nil
-                startPred(next)
-            }
-        }
-        guard code == 0 else {
-            Log.shell.error("shanjie_pred_run failed, code \(code)")
-            return
-        }
-        guard let session = slot.session, session === owner, let engine = slot.engine, engine === self.engine else { return }
-        session.applyPredJob(slot.job, seq: slot.seq, on: engine)
-    }
-
-    /// A rebuilt or swapped engine: the one waiting job is the old engine's and goes; one running is not applied (`predFinished` finds another engine).
-    private func dropPredJobs() {
-        predQueued = nil
-        predDeferred = nil
-        predWaiting = false
-        predWaitGen += 1
-    }
-
-    /// Whether any job of the prediction row is with the runner, waiting for it or held back for a rerank (`flicker` is defined on it).
-    var predJobComing: Bool { predRunning != nil || predQueued != nil || predDeferred != nil }
-
-    /// An output took a new job: the wait (re)starts for `seq`, with a timer of `predWaitMS`. The previous row stays drawn meanwhile (`Session.apply`).
-    func beginPredWait(seq: Int) {
-        predWaitGen += 1
-        predWaiting = true
-        predWaitSeq = seq
-        let gen = predWaitGen
-        predSchedule(predWaitMS) { [weak self] in self?.predWaitFired(gen) }
-    }
-
-    func endPredWait() {
-        guard predWaiting else { return }
-        predWaiting = false
-        predWaitGen += 1
-    }
-
-    /// The timer: still the wait it was made for (nothing ended it, no newer job restarted it), so the row is hidden. A later apply that draws it is not a flicker.
-    private func predWaitFired(_ gen: Int) {
-        guard predWaiting, predWaitGen == gen else { return }
-        let hid = rowShown
-        let seq = predWaitSeq
-        predWaiting = false
-        predWaitGen += 1
-        guard hid else { return }
-        hideCandidates()
-        predLog.timeoutHide(seq)
-        predLog.row(seq, drawn: false)
     }
 
     /// The settings switch (docs/spec/lexicon-and-packs.md §4.2; it is not in the menu): the pack is part of the lexicon, so the engine is built again, in the
@@ -2454,11 +2130,6 @@ public final class Shell {
         Log.shell.debug("acgmeme pack switched")
     }
 
-    /// Whether the core's ASCII state is available, so that it keeps a composition through a switch to English (its `ascii_on()`): the
-    /// abbreviation composer is off, whatever the English mixing switch says. Without it a switch to English first sends the
-    /// composition (docs/spec/keys-and-composition.md §9.2).
-    var asciiOn: Bool { !abbreviationOn }
-
     /// The settings window's 單按 Shift 切換中英: stored; off clears every app's state and the core's (docs/spec/keys-and-composition.md §9.1). The snapshot is shown by the owner.
     func applyShiftToggle(_ on: Bool) {
         shiftToggleOn = on
@@ -2527,34 +2198,9 @@ public final class Shell {
         if case .failed(let c) = e.setDemote(demoteOn) {
             Log.shell.error("shanjie_engine_set_demote failed, code \(c)")
         }
-        if case .failed(let c) = e.setPrediction(predictionOn) {
+        // docs/spec/prediction.md §7: every engine, whose default also computes the Chinese row.
+        if case .failed(let c) = e.setPredictionEnglishOnly() {
             Log.shell.error("shanjie_engine_set_prediction failed, code \(c)")
-        }
-        // docs/spec/macos-shell.md §14.1: the row in the background, from the diagnostic preference as it reads now (absent means on), every engine: the core starts
-        // synchronous. The timing log's switch is read here too, and its first line says which of the three ways this engine computes the row.
-        let asyncOn = predictionAsyncStore.predictionAsync ?? true
-        predictionModelOn = false
-        predictionAsyncOn = asyncOn
-        let asyncCode = e.setPredAsync(asyncOn)
-        if asyncCode != 0 {
-            predictionAsyncOn = false
-            Log.shell.error("shanjie_engine_set_pred_async failed, code \(asyncCode)")
-        }
-        // docs/spec/prediction.md §3.3 step 8: the small model orders the background row only when the diagnostic preference `predictionModel` is true
-        // (absent means off, docs/spec/macos-shell.md §14.1); never without the background mode.
-        let modelWanted = predictionAsyncOn && predictionAsyncStore.predictionModel == true
-        if modelWanted {
-            let modelCode = e.setPredModel(modelWanted)
-            predictionModelOn = modelCode == 0
-            if modelCode != 0 {
-                Log.shell.error("shanjie_engine_set_pred_model failed, code \(modelCode)")
-            }
-        }
-        predLog.configure(enabled: predictionAsyncStore.predictionTimingLog == true, file: predictionAsyncStore.predictionTimingLogFile)
-        predLog.mode(!predictionOn ? "off" : predictionAsyncOn ? "background" : "sync")
-        // A rebuilt engine (word pack) starts with the core's default, so this is sent every time (docs/spec/prediction.md §6).
-        if case .failed(let c) = e.setAbbreviation(abbreviationOn) {
-            Log.shell.error("shanjie_engine_set_abbreviation failed, code \(c)")
         }
         // And the English mixing switch, every time: a rebuilt engine (word pack) starts with the core's default, off.
         if case .failed(let c) = e.setEnglish(englishOn) {
@@ -2664,10 +2310,8 @@ public final class Shell {
         engine = e
     }
 
-    /// Test hooks: whether a rerank job waits for the runner, and whether a prediction job is queued behind the running one.
+    /// Test hook: whether a rerank job waits for the runner.
     var hasPendingRerank: Bool { rerankPending != nil }
-    var hasQueuedPred: Bool { predQueued != nil }
-    var hasDeferredPred: Bool { predDeferred != nil }
 
     // MARK: pack switches (docs/spec/macos-shell.md §2.1, docs/spec/lexicon-and-packs.md §4.1–§4.3)
 
@@ -2740,8 +2384,6 @@ public final class Shell {
 #endif
         rerankLevels = 0
         rerankPending = nil
-        dropPredJobs()
-        predictionModelOn = false
         guard let e = CoreEngine.adopt(result.takeEngine()) else { return }
         setUp(e, result)
         installNanos.append(DispatchTime.now().uptimeNanoseconds - start)
@@ -2762,9 +2404,6 @@ public final class Shell {
         candidateFirst = first
         candidateColumns = columns
         hintShown = false
-        rowShown = selected < 0 && !list.isEmpty
-        endPredWait()
-        if ghostHidesRow && rowShown { return panel.hide() }
         panel.show(list, notes: notes, selected: selected, columns: columns, first: first, total: total, vertical: vertical,
                    lineRect: lineRect, appearance: appearance, glassTint: glassTint, level: level)
     }
@@ -2780,8 +2419,6 @@ public final class Shell {
         candidateFirst = 0
         candidateColumns = 0
         hintShown = true
-        rowShown = false
-        endPredWait()
         panel.showHint(Self.englishRunHint, vertical: shownVertical, lineRect: lineRect, appearance: appearance, glassTint: glassTint,
                         level: level)
     }
@@ -2795,10 +2432,8 @@ public final class Shell {
         candidateSelected = -1
         candidateFirst = 0
         candidateColumns = 0
-        rowShown = false
         ghostPanel?.hide()
         ghost = ""
-        endPredWait()
         panel.hide()
     }
 
@@ -2809,9 +2444,10 @@ public final class Shell {
         }
         composing = false
         ghostTail = ""
+        ghostCompleter?.cancel()
+        (ghostAsk, ghostSaid) = (nil, nil)
         typingLog?.drop()
         hideCandidates()
-        dropPredJobs()  // the gone owner's jobs hold its text (docs/spec/privacy.md §5.2)
     }
 }
 
@@ -2827,8 +2463,7 @@ public final class Session {
     /// cleared by a pass-through key, a deactivation and an owner change. In the English state with nothing composed (`asciiSpacing`) a
     /// printable key sets it to its character and any other key clears it. Never logged.
     private var spacingPrev: Character?
-    /// docs/spec/prediction.md §9.4: this client's bundle ID as last read by `send` or passed to `applyProfile`; never read
-    /// for this rule alone.
+    /// This client's bundle ID as last read by `send` or passed to `applyProfile`.
     fileprivate var bundle: String?
     /// docs/spec/keys-and-composition.md §9.2: the last non-empty bundle ID `activate`, an owner change in `handle` or `toggleAscii` read. Only the key of
     /// the English state falls back to it when a read gives nil; nothing else (profile, learning, menu) uses it.
@@ -2910,9 +2545,6 @@ public final class Session {
             insertCommit(String(c))
             return true
         }
-        // The same key with a composition where the core's ASCII state is not available (`asciiOn` false; reached only when the setting or the app changed under an
-        // open composition): eaten, nothing typed, the composition stays. Not measured: Apple Zhuyin has no such state.
-        if let event, shell.engineAscii, !shell.asciiOn, event.modifierFlags.contains(.option), Self.asciiKey(event) != nil { return true }
         // docs/spec/macos-shell.md §8.6.2: Page Up / Down reach the core only while the vertical window is on screen
         // and no modifier (Shift, Control, Option, Command, Caps Lock) is held; otherwise they are keys outside the tables.
         if let event, shell.verticalOpen, KeyMap.modifiers(event.modifierFlags) == 0, let kind = KeyMap.pageKeys[event.keyCode] {
@@ -2921,7 +2553,7 @@ public final class Session {
         guard let event,
               let key = (KeyMap.keypadChars[event.keyCode] != nil
                   ? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags)
-                  : (shell.engineAscii && shell.asciiOn ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
+                  : (shell.engineAscii ? Self.asciiKey(event) : nil) ?? KeyMap.translate(keyCode: event.keyCode, flags: event.modifierFlags))
         else {
             // nil, or a key outside the tables: never sent to the core.
             if shell.composing {
@@ -2938,13 +2570,10 @@ public final class Session {
             shell.waitForRerank(session: self)
         }
         if ghostMode != 0, shell.composing, let handled = modelKey(key) { return handled }
-        if ghostMode != 0, shell.composing, key.kind == KeyMap.tab, shell.candidateSelected < 0, shell.verticalOpen == false {
-            if key.modifiers == KeyMap.modifiers(.shift), !shell.ghost.isEmpty {
-                return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
-            }
-            if key.modifiers == 0 { return acceptGhost() }
-        }
-        shell.ghostChained = false
+        // docs/spec/macos-shell.md §14: with no window open and no English row to enter, Tab would send the composition and move the focus.
+        if shell.composing, shell.candidateSelected < 0,
+           Self.eatsTab(key),
+           key.modifiers != 0 || lastOutput?.candidates.isEmpty != false { return true }
         return send(key)
     }
 
@@ -3008,8 +2637,7 @@ public final class Session {
         return false
     }
 
-    /// docs/spec/keys-and-composition.md §9.2: this app goes to English or back to Chinese. Where the core's ASCII state is not available (`asciiOn` false:
-    /// the abbreviation composer) the composition is sent first, without its unfinished syllable (reset mode 2). The hint shows which one
+    /// docs/spec/keys-and-composition.md §9.2: this app goes to English or back to Chinese. The hint shows which one
     /// (docs/spec/keys-and-composition.md §9.4).
     private func toggleAscii() {
         let bundle = client.bundleIdentifier  // a synchronous IPC: read once
@@ -3019,9 +2647,7 @@ public final class Session {
         }
         let app = asciiApp(bundle)
         let on = !shell.asciiApps.contains(app)
-        if on && shell.composing && !shell.asciiOn {
-            finish(mode: 2)
-        } else if on && !shell.composing && shell.candidateSelected >= 0 {
+        if on && !shell.composing && shell.candidateSelected >= 0 {
             finish(mode: 1)
         }
         if on { shell.asciiApps.insert(app) } else { shell.asciiApps.remove(app) }
@@ -3139,25 +2765,25 @@ public final class Session {
         shell.hideCandidates()
     }
 
+    /// Tab with no modifier but Shift or Caps Lock (docs/spec/macos-shell.md §14.2).
+    private static func eatsTab(_ key: ShanjieKey) -> Bool {
+        key.kind == KeyMap.tab && key.modifiers & ~KeyMap.modifiers([.shift, .capsLock]) == 0
+    }
+
     /// SPIKE ghost text: the keys while the model's text is offered or already accepted; nil leaves the key to the usual path.
     private func modelKey(_ key: ShanjieKey) -> Bool? {
         let plain = key.modifiers == 0
-        if key.kind == KeyMap.tab, plain, let ask = shell.ghostAsk {
+        if key.kind == KeyMap.tab, plain, shell.ghostAsk != nil {
             guard shell.ghostMayAsk else { dropGhost(); return true }
-            guard let reply = ask.reply else { return true }  // still being written: eaten
-            if !reply.isEmpty {
-                shell.typingLog?.accepted(typed: (lastOutput?.preedit ?? "") + shell.ghostTail)
-                shell.ghostTail += reply
-                redraw()
-                return true
-            }
+            if !shell.ghost.isEmpty { return acceptGhost() }
         }
         guard !shell.ghostTail.isEmpty else { return nil }
         switch key.kind {
-        case KeyMap.tab: return true
+        case _ where Self.eatsTab(key): return true
         case KeyMap.enter where plain: finish(mode: 0); return true
-        case KeyMap.esc where plain: shell.ghostTail = ""; redraw(); return true
-        case KeyMap.backspace where plain: shell.ghostTail.removeLast(); redraw(); return true
+        // What was just taken back is not offered again as the rest of the last answer.
+        case KeyMap.esc where plain: (shell.ghostTail, shell.ghostSaid) = ("", nil); redraw(); return true
+        case KeyMap.backspace where plain: shell.ghostTail.removeLast(); shell.ghostSaid = nil; redraw(); return true
         default: finish(mode: 0); return nil
         }
     }
@@ -3193,56 +2819,97 @@ public final class Session {
         }
     }
 
+    /// Whether this is an ordinary field of an app that also has terminals: then the model gets the whole line, as in any other app. No key
+    /// waits for the answer. Once the model was asked the text before the composition stays what it was, so the answers, the accepted text and
+    /// the typing log all belong to one. The core's left context does not change.
+    private func askField() {
+        guard ghostMode != 0, let screen = shell.ghostScreen, shell.ghostLine != nil else { shell.ghostLine = nil; return }
+        let id = shell.ghostFieldID
+        screen.field { [weak self] kind in
+            guard let self, self.shell.ghostFieldID == id, let line = self.shell.ghostLine else { return }
+            self.shell.ghostLine = nil
+            guard kind == .text, self.shell.owner === self, self.shell.composing else { return }
+            guard self.shell.ghostMayAsk else { return self.dropGhost() }
+            self.shell.ghostLeft = line
+            self.shell.typingLog?.replace(left: line)
+        }
+    }
+
     /// The gate of docs/spec/privacy.md §5.1 closed during the composition.
     private func dropGhost() {
         shell.forgetScreen()
         shell.typingLog?.drop()
-        (shell.ghostAsk, shell.ghostLeft) = (nil, nil)
+        (shell.ghostAsk, shell.ghostSaid, shell.ghostLeft, shell.ghostLine) = (nil, nil, nil, nil)
         redraw()
     }
 
-    /// What the model says after `context`: its answer, "" while it is asked, nil when it has nothing and the predictor's word is shown.
-    private func modelGhost(_ o: CoreOutput, unfinished: Int) -> String? {
+    /// The composition without the unfinished syllable at its end, nil when that syllable or the cursor is elsewhere.
+    private func finished(_ o: CoreOutput) -> (text: String, unfinished: Bool)? {
+        let units = o.preedit.utf16.count
+        guard let span = shell.engine?.unfinishedSpan(), Int(o.cursorUTF16) == units else { return nil }
+        guard span.length > 0 else { return (o.preedit, false) }
+        guard span.start + span.length == units else { return nil }
+        return (String(decoding: Array(o.preedit.utf16.prefix(span.start)), as: UTF16.self), true)
+    }
+
+    /// What the model says after the text typed so far, "" when it says nothing that fits. The question is about the finished
+    /// characters only, so the symbols of the next one neither repeat it nor take it back.
+    private func modelGhost(_ o: CoreOutput, typed: (text: String, unfinished: Bool)?) -> String {
         guard ghostMode != 0, let completer = shell.ghostCompleter, let left = shell.ghostLeft, !shell.engineAscii,
-              !o.preedit.isEmpty, o.selected < 0, o.englishRunLength == 0, unfinished == 0, Int(o.cursorUTF16) == o.preedit.utf16.count,
+              let typed, !typed.text.isEmpty, o.selected < 0, o.englishRunLength == 0,
               // Measured with 26 openings: up to 3 characters the model often rewrites them, from 4 rarely.
-              (left + o.preedit).count >= 4 else {
+              (left + typed.text).count >= 4 else {
             shell.ghostCompleter?.cancel()
-            shell.ghostAsk = nil
-            return nil
+            (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
+            return ""
         }
         guard shell.learningPause(bundle: bundle) == nil else {
             shell.forgetScreen()
             shell.typingLog?.drop()
-            shell.ghostAsk = nil
-            return nil
+            (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
+            return ""
         }
-        let context = left + o.preedit + shell.ghostTail
-        if let ask = shell.ghostAsk, ask.context == context { return ask.reply.map { $0.isEmpty ? nil : $0 } ?? "" }
-        shell.ghostAsk = (context, nil)
-        let screen = shell.ghostSeen?.text?.about(context) ?? ""
-        shell.typingLog?.ask(typed: o.preedit + shell.ghostTail, screen: screen)
-        completer.complete(context, screen: screen) { [weak self] raw in
-            guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
-            guard self.shell.ghostMayAsk else { return self.dropGhost() }
-            self.shell.ghostAsk = (context, GhostSpike.clean(raw ?? "", context: context))
-            self.redraw()
+        let context = left + typed.text + shell.ghostTail
+        if shell.ghostAsk?.context != context {
+            shell.ghostAsk = (context, nil)
+            shell.ghostLine = nil  // too late for it: `askField`
+            let screen = shell.ghostSeen?.text?.about(context) ?? ""
+            shell.typingLog?.ask(typed: typed.text + shell.ghostTail, screen: screen)
+            completer.complete(context, screen: screen) { [weak self] raw in
+                guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
+                guard self.shell.ghostMayAsk else { return self.dropGhost() }
+                let reply = GhostSpike.clean(raw ?? "", context: context)
+                self.shell.ghostAsk = (context, reply)
+                self.shell.ghostSaid = reply.isEmpty ? nil : (context, reply)
+                self.redraw()
+            }
         }
-        return ""
+        var rest = ""
+        if let said = shell.ghostSaid, context.hasPrefix(said.context), (said.context + said.reply).hasPrefix(context) {
+            rest = String((said.context + said.reply).dropFirst(context.count))
+        }
+        if typed.unfinished, !rest.isEmpty, shell.engine?.unfinishedMatches(rest) != true { rest = "" }
+        return rest
     }
 
-    /// SPIKE ghost text: Tab takes the first item. While the row is still being computed, entering it makes the core catch up.
+    /// SPIKE ghost text: Tab takes what is drawn. The symbols of an unfinished syllable go first (Esc, rule 12 of
+    /// docs/spec/keys-and-composition.md §4.1): the text begins with the character they were for.
     private func acceptGhost() -> Bool {
-        // A Tab faster than the next row in a chain is eaten too: sent on, it commits when that row turns out empty.
-        if shell.ghost.isEmpty && shell.ghostChained { return true }
-        if shell.ghost.isEmpty {
-            // Nothing to accept at the end of a Tab chain: eaten, so a repeated Tab does not commit and jump to the next field.
-            guard shell.engine?.predPending() == true else { return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0)) }
-            _ = send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
-            guard shell.candidateSelected == 0 else { return true }
+        guard let engine = shell.engine, var o = lastOutput, let typed = finished(o) else { return true }
+        let text = shell.ghost
+        if typed.unfinished {
+            applyLearningGate(engine)
+            switch engine.key(ShanjieKey(kind: KeyMap.esc, ch: 0, modifiers: 0)) {
+            case .ok(let after): o = after
+            case .failed(let c): return fail(c)
+            }
+            guard o.preedit == typed.text, o.commit.isEmpty, engine.unfinishedSpan()?.length == 0 else { apply(o); return true }
         }
-        shell.ghostChained = true
-        return candidateSelected(at: 0)
+        o.commit = ""
+        shell.typingLog?.accepted(typed: typed.text + shell.ghostTail)
+        shell.ghostTail += text
+        apply(o)
+        return true
     }
 
     /// A mouse click on a candidate (docs/spec/macos-shell.md §8.1): `i` is its position in the output the panel
@@ -3258,8 +2925,6 @@ public final class Session {
             finish(mode: 1)
             return false
         }
-        // docs/spec/macos-shell.md §14.3: while the row on screen is the previous one, waiting for its job, a click on it picks nothing (the row it shows is not the engine's).
-        if shell.predWaiting && shell.rowShown { return true }
         applyLearningGate(engine)
         switch engine.pick(UInt32(truncatingIfNeeded: i)) {
         case .ok(let o): apply(o)
@@ -3297,15 +2962,6 @@ public final class Session {
     /// session owns the composition (a toggle mid-composition visibly re-ranks).
     func applyDemote(_ on: Bool) {
         switch shell.setDemote(on) {
-        case .ok(let o)? where shell.owner === self: apply(o)
-        case .failed(let c)?: _ = fail(c)
-        default: break
-        }
-    }
-
-    /// The menu's prediction switch: the snapshot is shown, if this session owns the composition.
-    func applyPrediction(_ on: Bool) {
-        switch shell.setPrediction(on) {
         case .ok(let o)? where shell.owner === self: apply(o)
         case .failed(let c)?: _ = fail(c)
         default: break
@@ -3350,15 +3006,6 @@ public final class Session {
     /// The settings window's 快打時鍵序顛倒不當英文 choice: the snapshot is shown, if this session owns the composition.
     func applyEnglishReversalGuard(_ on: Bool) {
         switch shell.setEnglishReversalGuard(on) {
-        case .ok(let o)? where shell.owner === self: apply(o)
-        case .failed(let c)?: _ = fail(c)
-        default: break
-        }
-    }
-
-    /// The menu's abbreviation switch: the snapshot is shown, if this session owns the composition.
-    func applyAbbreviation(_ on: Bool) {
-        switch shell.setAbbreviation(on) {
         case .ok(let o)? where shell.owner === self: apply(o)
         case .failed(let c)?: _ = fail(c)
         default: break
@@ -3467,39 +3114,6 @@ public final class Session {
         }
     }
 
-    /// docs/spec/macos-shell.md §14.2: a finished job of the prediction row, for the engine it was taken from (the shell checked that it is current). 0 shows the
-    /// snapshot (the row) like any output, for the key `seq` the job belongs to; 5 changes nothing and does not end the wait (what is on screen is decided by the call
-    /// that made the job stale); anything else (4: the engine has reset itself) is handled like a failed key.
-    func applyPredJob(_ job: PredJob, seq: Int, on engine: CoreEngine) {
-        switch shell.predApply(job, engine) {
-        case .ok(let o):
-            apply(o, seq: seq)
-            // The output hid the row while this job was still coming, and the job brings it back: the flicker of docs/spec/macos-shell.md §14.5.
-            if shell.flickerArmed, shell.rowShown {
-                shell.predLog.flicker(seq)
-                shell.flickerArmed = false
-            }
-        case .failed(let c) where c == SHANJIE_NO_CHANGE: break
-        case .failed(let c): _ = fail(c)
-        }
-    }
-
-    private enum PredTake { case none, took, failed }
-
-    /// docs/spec/macos-shell.md §14.2: the job the output just applied left, if any (only with the background mode on), goes to the prediction runner. A non-zero take
-    /// is handled like apply's 4.
-    private func takePred(seq: Int, deferForRerank: Bool) -> PredTake {
-        guard shell.predictionAsyncOn, let engine = shell.engine else { return .none }
-        let (job, code) = shell.predTake(engine, shell.predFree)
-        if code != 0 {
-            _ = fail(code)
-            return .failed
-        }
-        guard let job else { return .none }
-        shell.enqueuePred(job, session: self, engine: engine, seq: seq, deferForRerank: deferForRerank)
-        return .took
-    }
-
     private enum RerankTake { case none, took(RerankJob), failed }
 
     /// docs/spec/semantic-rerank.md §8.1: the job the output just applied left, if any, taken (counted at once, so every free has its take); `apply` hands it to
@@ -3559,8 +3173,6 @@ public final class Session {
         defer { Timing.keyEnd(timingKey) }
 #endif
         guard let engine = shell.engine else { return false }
-        let predSeq = shell.predLog.key()  // docs/spec/macos-shell.md §14.5: the key's number and the moment it reached the core
-        shell.flickerArmed = false
         let bundle = client.bundleIdentifier  // a synchronous IPC: read once, for the gate and the left context's terminal check
         self.bundle = bundle
         let paused = applyLearningGate(engine, bundle: bundle)
@@ -3578,7 +3190,8 @@ public final class Session {
         if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
             shell.typingLog?.drop()
-            shell.ghostLeft = nil
+            (shell.ghostLeft, shell.ghostLine) = (nil, nil)
+            shell.ghostFieldID += 1
             shell.ghostSeenAsked = false
             if paused || shell.ghostSeen?.app != bundle || shell.ghostSeen.map({ ContinuousClock.now - $0.at > .seconds(3) }) == true { shell.forgetScreen() }
             shell.ghostOff = GhostSpike.mode != 0 && bundle?.hasPrefix("com.apple.Safari") == true && client.isNativeField
@@ -3586,6 +3199,8 @@ public final class Session {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 shell.ghostLeft = read.map { $0.text ?? "" }
                 if let left = shell.ghostLeft { shell.typingLog?.begin(left: left) }
+                shell.ghostLine = read?.line
+                askField()
                 if read != nil, ghostMode != 0 { shell.ghostCompleter?.prepare() }
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
@@ -3599,8 +3214,7 @@ public final class Session {
             // handled 0 with nothing to commit is a pure pass-through (docs/spec/keys-and-composition.md §4.1 rules 1 and 22): the
             // core's state is unchanged, so the client is not touched either. The app inserts or moves
             // the cursor by itself then, so p is unknown (docs/spec/english-mixed.md §9).
-            if o.handled || !o.commit.isEmpty { apply(o, seq: predSeq) }
-            if shell.predLog.enabled, let n = engine.predCatchUps() { shell.predLog.catchUps(predSeq, n) }
+            if o.handled || !o.commit.isEmpty { apply(o) }
             // Preserve candidate selection and suppress pass-through only when text was committed.
             let handled = o.handled || (commitOnly && !o.commit.isEmpty)
             if !handled { spacingPrev = nil }
@@ -3633,11 +3247,10 @@ public final class Session {
 
     /// docs/spec/macos-shell.md §4: commit first, then the preedit (single underline with a thick one over the open English run, caret at
     /// cursor_utf16), then the candidates.
-    private func apply(_ o: CoreOutput, seq: Int? = nil) {
+    private func apply(_ o: CoreOutput) {
 #if SHANJIE_TIMING
         Timing.applyHit(0)
 #endif
-        let seq = seq ?? shell.predLog.seq
         shell.composingCursor = Int(o.cursorUTF16)
         shell.composingLength = o.preedit.utf16.count
         if !o.commit.isEmpty {
@@ -3648,16 +3261,15 @@ public final class Session {
         }
         if o.preedit.isEmpty { shell.typingLog?.drop() }
         lastOutput = o
-        if o.preedit.isEmpty { shell.ghostTail = "" }
+        if o.preedit.isEmpty { (shell.ghostTail, shell.ghostLine) = ("", nil) }
         let tail = shell.ghostTail
-        let unfinished = shell.engine?.unfinishedSpan()?.length ?? 0
-        let model = modelGhost(o, unfinished: unfinished)
-        let ghost = model ?? (tail.isEmpty && ghostMode != 0 ? GhostSpike.text(o, unfinished: unfinished, chained: shell.ghostChained) : "")
+        let typed = ghostMode == 0 ? nil : finished(o)
+        var ghost = modelGhost(o, typed: typed)
         var anchor: (rect: NSRect, font: NSFont?)?
         defer { showGhost(ghost, o, anchor) }
         let inline = ghostMode == 2 ? ghost : ""
         if !o.preedit.isEmpty {
-            // docs/spec/macos-shell.md §4: an unchanged composition (Tab into the prediction row) is not sent again. Chromium hands the key
+            // docs/spec/macos-shell.md §4: an unchanged composition (Tab into the English row) is not sent again. Chromium hands the key
             // to the page before the composition, so a page that moves focus on the key would get the text a second time.
             let marked = Marked(text: o.preedit, cursor: o.cursorUTF16, runStart: o.englishRunStart, runLength: o.englishRunLength, ghost: inline, tail: tail)
             if marked != sentMarked || !o.commit.isEmpty {
@@ -3671,15 +3283,12 @@ public final class Session {
             clearMarkedText()
         }
         shell.composing = !o.preedit.isEmpty
-        if ghostMode == 1 && !ghost.isEmpty { anchor = client.ghostAnchor(cursor: Int(o.cursorUTF16) + tail.utf16.count, preedit: o.preedit + tail) }
+        if ghostMode == 1 && !ghost.isEmpty {
+            anchor = client.ghostAnchor(cursor: Int(o.cursorUTF16) + tail.utf16.count, preedit: o.preedit + tail)
+            if anchor == nil { ghost = "" }  // no place to draw it: not offered
+        }
         if shell.composing { readScreen() }
-        // The row stays the engine's (Down and Shift+Tab open it); only its panel gives way to the ghost text.
-        shell.ghostHidesRow = anchor != nil || !inline.isEmpty || model == "" || !tail.isEmpty
-        if let model, !model.isEmpty, anchor != nil || !inline.isEmpty { shell.typingLog?.shown(model, typed: o.preedit + tail) }
-        shell.predLog.marked(seq)
-        // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
-        // decided, because the decision depends on whether one is coming.
-        // PROP-3AB-RERANK-PRED: the rerank job is taken first, so a row job taken with it is held back until it has run (`Shell.enqueuePred`).
+        if let typed, !ghost.isEmpty { shell.typingLog?.shown(ghost, typed: typed.text + tail) }
         let rerank = takeRerank()
         var rerankJob: RerankJob?
         switch rerank {
@@ -3687,27 +3296,10 @@ public final class Session {
         case .took(let job): rerankJob = job
         case .none: break
         }
-        let deferForRerank = rerankJob != nil || shell.engine.map { shell.hasActiveRerank(session: self, engine: $0) } == true
-        let took = takePred(seq: seq, deferForRerank: deferForRerank)
-        if took == .failed { return }
-        // Nothing owed any more (a clearing key, a window, a hint, a synchronous row): a held-back job is stale.
-        if took == .none && shell.engine?.predPending() != true { shell.clearDeferredPred() }
         // docs/spec/english-mixed.md §4.6: an open English run in Chinese mode has no candidates, so the hint takes the window's place.
         let hint = o.candidates.isEmpty && o.englishRunLength > 0 && !shell.engineAscii
-        // docs/spec/macos-shell.md §14.3: waiting for a row, an output without one leaves the previous row drawn (inert) when it took a new job, and when it took none
-        // but the core still owes the row (a key it ate, a setting that changes the look): the job in hand applies later and draws the row. Anything else decides
-        // the panel as ever (an output with a row, a window or a hint; nothing owed any more).
-        let rowless = o.candidates.isEmpty && !hint
-        let keeps = rowless && (took == .took ? shell.rowShown : shell.predWaiting && shell.engine?.predPending() == true)
-        if keeps {
-            // the row on screen stays
-        } else if rowless || hidesFirstSyllableRow(o) {
-            let hadRow = shell.rowShown, waiting = shell.predWaiting
+        if o.candidates.isEmpty && !hint {
             shell.hideCandidates()
-            if hadRow {
-                shell.predLog.row(seq, drawn: false)
-                if waiting && shell.predJobComing { shell.flickerArmed = true }
-            }
         } else {
             let cursor = Int(o.cursorUTF16)
             if hint {
@@ -3737,24 +3329,14 @@ public final class Session {
                 }
                 shell.showCandidates(o.candidates, selected: o.selected, columns: o.columns, first: o.first, total: o.total,
                                      vertical: o.vertical, lineRect: rect, appearance: client.appearance, level: panelLevel())
-                if shell.rowShown { shell.predLog.row(seq, drawn: true) }
             }
         }
-        if took == .took { shell.beginPredWait(seq: seq) }
         if let rerankJob, let engine = shell.engine {
 #if SHANJIE_TIMING
             rerankJob.timingSeq = Timing.took()
 #endif
             shell.enqueueRerank(rerankJob, session: self, engine: engine)
         }
-    }
-
-    /// docs/spec/prediction.md §9.2, §9.4: a passive prediction row for the first syllable, in a browser, is not shown.
-    func hidesFirstSyllableRow(_ o: CoreOutput) -> Bool {
-        guard o.selected == -1 && !o.candidates.isEmpty && shell.browserFirstSyllableOn && !shell.abbreviationOn
-            && bundle.map(Shell.browserApps.contains) == true else { return false }
-        let unfinished = shell.engine?.unfinishedSpan().map { NSRange(location: $0.start, length: $0.length) }
-        return Shell.singleSyllable(o.preedit, unfinished: unfinished)
     }
 
     /// docs/spec/macos-shell.md §4 and docs/spec/english-mixed.md §4.6: the preedit with a single underline, and a thick one over the open English run
@@ -3801,11 +3383,12 @@ public final class Session {
             Log.shell.error("shanjie_engine_reset failed, code \(c)")
         }
         shell.ghostTail = ""
+        shell.ghostCompleter?.cancel()
+        (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
         shell.typingLog?.drop()
         clearMarkedText()
         shell.composing = false
         shell.hideCandidates()
-        shell.clearDeferredPred()
         return false
     }
 

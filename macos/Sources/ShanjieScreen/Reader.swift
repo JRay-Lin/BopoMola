@@ -150,6 +150,10 @@ enum OCR {
 }
 
 
+enum FieldApp {
+    static func has(_ pid: pid_t) -> Bool { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map(FieldKind.apps.contains) ?? false }
+}
+
 actor Reader {
     private var busy = false
     private var warm = false
@@ -174,7 +178,8 @@ actor Reader {
         let box = focus.element.flatMap(AX.frame).flatMap { $0.width > 100 && $0.insetBy(dx: -4, dy: -4).intersects(caret) ? $0 : nil }
         let left = min(box?.minX ?? .infinity, caret.minX - 500), right = max(box?.maxX ?? 0, caret.minX + 500)
         var area = CGRect(x: left, y: caret.minY - 640, width: right - left, height: 640 + caret.height + 420), way = "ax"
-        var text = ScreenText(AX.pieces(focus, area: area), caret: caret)
+        // An app whose accessibility tree `field` turned on keeps to recognition: walking the tree would keep its main thread busy.
+        var text = ScreenText(FieldApp.has(pid) ? [] : AX.pieces(focus, area: area), caret: caret)
         if text.count < 20, warm, CGPreflightScreenCaptureAccess(), front(pid) {
             let seen = (try? await OCR.pieces(pid, window: focus.frame, caret: caret)) ?? ([], .zero)
             text = ScreenText(seen.pieces, caret: caret); area = seen.area; way = "ocr"
@@ -184,6 +189,41 @@ actor Reader {
         log.notice("SCREEN way=\(way, privacy: .public) window=\(focus.frame.width)x\(focus.frame.height) caret=\(caret.minX - focus.frame.minX),\(caret.minY - focus.frame.minY) area=\(area.minX - focus.frame.minX)+\(area.width) y=\(area.minY - focus.frame.minY)+\(area.height)")
         return (text, ms(since: begin))
     }
+
+    /// What is typed into in an app that has text fields and terminals. An Electron app builds its accessibility tree only when asked, about two
+    /// seconds later: until then the answer is `unknown`. Kinds and times are logged, never a class or a text.
+    func field(pid: pid_t) async -> FieldKind {
+        let begin = ContinuousClock.now
+        guard FieldApp.has(pid), AXIsProcessTrusted() else { return .unknown }
+        var (kind, error) = focused(pid)
+        // The tree follows a change of focus some milliseconds later (4 to 9 measured): just after one it may still name the chat box.
+        if kind == .text {
+            try? await Task.sleep(for: .milliseconds(40))
+            (kind, error) = focused(pid)
+        }
+        log.notice("SCREEN field=\(kind.rawValue) err=\(error.rawValue) ms=\(ms(since: begin))")
+        return kind
+    }
+
+    private func focused(_ pid: pid_t) -> (FieldKind, AXError) {
+        guard front(pid) else { return (.unknown, .success) }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        let focused = AX.attribute(app, kAXFocusedUIElementAttribute)
+        guard let e = AX.element(focused.value) else {
+            // Once per process of the app. It lasts until that app quits.
+            if focused.error == .noValue, !asked.contains(pid),
+               AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success { asked.insert(pid) }
+            return (.unknown, focused.error)
+        }
+        AXUIElementSetMessagingTimeout(e, 0.05)
+        let sub = AX.attribute(e, kAXSubroleAttribute), classes = AX.attribute(e, "AXDOMClassList")
+        guard [.success, .noValue, .attributeUnsupported].contains(sub.error) else { return (.unknown, sub.error) }
+        let kind = FieldKind.of(role: AX.attribute(e, kAXRoleAttribute).value as? String, subrole: sub.value as? String, classes: classes.value as? [String])
+        // The user may have moved on meanwhile.
+        return (front(pid) ? kind : .unknown, classes.error)
+    }
+    private var asked: Set<pid_t> = []
 
     /// Password fields turn secure input on, in web pages too.
     private func front(_ pid: pid_t) -> Bool {

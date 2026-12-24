@@ -17,7 +17,7 @@
 
 ### 1.2 預設值與開關
 
-- 預測列也用會意：背景模式下語意校正生效、而且殼打開了 `set_pred_model` 時，預測列裡未學過的項目依會意的每字對數機率排序，分數在預測列的背景工作裡算（`docs/spec/prediction.md` §3.3 第 8 步）。macOS 殼預設不打開 `set_pred_model`：只有診斷偏好鍵 `predictionModel` 為真（設定視窗不顯示，`docs/spec/macos-shell.md` §14.1）而且在背景模式時才打開，打開之後使用者看到的開關就是這一節的語意校正開關。核心的 `set_pred_model`（`Engine::set_pred_model`，C ABI `shanjie_engine_set_pred_model`）預設關，沒有呼叫它的整合（Windows、Linux 的殼）預測列維持第 7 步的順序。重排優先：每個重排工作從規劃起到跑完（或沒跑就被丟棄）都計入模型的 `rerank_pending`，同一個工作再跑一次時那次執行期間也計入，這段期間預測列不用模型；預測列用自己的暫存（`pred_scratch`），從不和重排工作搶 `scratch`，所以重排工作不會因為預測列拿到 `WouldBlock` 而臨時配置；預測列的打分也不進重排的執行緒池（`docs/spec/prediction.md` §3.3 第 8 步）。兩者仍可能短暫同時跑：預測列開始打一個起點之後才規劃的重排工作，要等那個起點打完，預測列才在下一個起點前停手。
+- 預測列也用會意：背景模式下語意校正生效、而且殼打開了 `set_pred_model` 時，預測列裡未學過的項目依會意的每字對數機率排序，分數在預測列的背景工作裡算（`docs/spec/prediction.md` §3.3 第 8 步）。目前沒有殼打開 `set_pred_model`（macOS 殼沒有中文預測列，`docs/spec/macos-shell.md` §14）。核心的 `set_pred_model`（`Engine::set_pred_model`，C ABI `shanjie_engine_set_pred_model`）預設關，沒有呼叫它的整合，預測列維持第 7 步的順序。重排優先：每個重排工作從規劃起到跑完（或沒跑就被丟棄）都計入模型的 `rerank_pending`，同一個工作再跑一次時那次執行期間也計入，這段期間預測列不用模型；預測列用自己的暫存（`pred_scratch`），從不和重排工作搶 `scratch`，所以重排工作不會因為預測列拿到 `WouldBlock` 而臨時配置；預測列的打分也不進重排的執行緒池（`docs/spec/prediction.md` §3.3 第 8 步）。兩者仍可能短暫同時跑：預測列開始打一個起點之後才規劃的重排工作，要等那個起點打完，預測列才在下一個起點前停手。
 
 - 核心：重排預設關（`set_rerank` 才開）；強度預設標準；載入模型（`load_tinylm`）不改這兩個值。`set_demote(false)`（降權表關）時不產生工作（會意的 α、τ 只對降權表開著的分數成立）。
 - App：「語意校正」預設開，強度預設標準；存下的選擇照用。每次建引擎後殼把自己的開關與強度送給引擎，所以重建引擎（換詞包）不會把關掉的重新打開。
@@ -249,7 +249,7 @@ k（前文鍵）怎麼來見 5.2。k 對版本 1 到 4 的模型：`SENTINEL`（
 - 條件：該次按鍵是沒有（Shift 以外）修飾鍵的字元鍵且目前不在組字；學習閘門（安全輸入、黑名單 App、取不到 bundle ID）擋住時不讀、傳 NULL；有標記文字（組字中）時不讀；選取範圍不可讀時不讀。
 - 範圍：插入點之前最多 `LeftContext.maxUTF16`（256）個 UTF-16 單位。App 回傳比要求長時只取最後 256 個單位並當作被截過。
 - 處理（`LeftContext.raw`）：被截過時先去掉開頭可能被切斷的第一個 grapheme；從最後一個換行（Swift `Character.isNewline`：`\n`、`\r\n`、U+2028、U+2029、VT、FF、NEL）或 NUL 之後開始（NUL 當換行，不刪除，刪除會把 `中\0文` 接成「中文」）；以 grapheme 計數，留最後 `maxGraphemes`（64）個；不濾標點、空白、英文、emoji（例外：空白鍵設成「句尾送出並加空格」時先去掉結尾空白，`docs/spec/learning.md` §2.2）。
-- **終端機類 App**（bundle ID 在 `LeftContext.terminals`：Terminal、iTerm2、Warp、kitty、WezTerm、Alacritty、Hyper、Ghostty、Orca）只傳結尾 ≤ 2 個漢字（`LeftContext.han`），因為終端機的一行裝著指令與輸出。Orca（Electron＋xterm.js，`com.stablyai.orca`）交給輸入法的是 xterm.js 隱藏輸入框累積的舊字、不是終端機那一行（虛擬機實測），照終端機處理後只剩結尾的漢字：殘留的漢字仍可能被當成前文，英文字母不會。編輯器內建的終端機面板與編輯區是同一個 bundle ID，分不出來，不在其內。
+- **終端機類 App**（bundle ID 在 `LeftContext.terminals`：Terminal、iTerm2、Warp、kitty、WezTerm、Alacritty、Hyper、Ghostty、Orca）只傳結尾 ≤ 2 個漢字（`LeftContext.han`），因為終端機的一行裝著指令與輸出。Orca（Electron＋xterm.js，`com.stablyai.orca`）交給輸入法的是 xterm.js 隱藏輸入框累積的舊字、不是終端機那一行（虛擬機實測），照終端機處理後只剩結尾的漢字：殘留的漢字仍可能被當成前文，英文字母不會。Orca 的對話框和它的終端機是同一個 bundle ID，核心在兩處都只拿到這 2 個漢字；灰字會再分辨欄位（`docs/spec/privacy.md` §12.2）。編輯器內建的終端機面板與編輯區是同一個 bundle ID，分不出來，不在其內。
 - 只在記憶體：不寫檔、不寫偏好、不記 log。`cjk-spacing` 用的前一個字元從同一次讀取取。
 
 ### 5.2 核心保存與會意的前文鍵

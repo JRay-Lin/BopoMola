@@ -790,7 +790,7 @@ pub unsafe extern "C" fn shanjie_engine_set_demote(
     rc
 }
 
-/// docs/spec/prediction.md §7. `enabled` 0 or 1 (default 1): whether the prediction row is computed. Returns the
+/// docs/spec/prediction.md §7. `enabled` 0, 1 or 2 (default 1): whether the prediction row is computed, 2 only for an open English run. Returns the
 /// snapshot like `set_demote`; any other value changes nothing and returns 2.
 ///
 /// # Safety
@@ -806,12 +806,12 @@ pub unsafe extern "C" fn shanjie_engine_set_prediction(
         if !unsafe { clear_out(out) } || engine.is_null() {
             return SHANJIE_ERR_NULL;
         }
-        if enabled > 1 {
+        if enabled > 2 {
             return SHANJIE_ERR_INVALID;
         }
         // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
         let e = unsafe { &mut (*engine).0 };
-        match e.set_prediction(enabled == 1) {
+        match if enabled == 2 { e.set_prediction_english_only() } else { e.set_prediction(enabled == 1) } {
             Ok(o) => {
                 #[cfg(test)]
                 tests::inject(&o);
@@ -1413,6 +1413,26 @@ pub unsafe extern "C" fn shanjie_engine_unfinished_span(engine: *const ShanjieEn
         let span = unsafe { &(*engine).0 }.unfinished_span();
         // SAFETY: output pointers checked above.
         unsafe { start.write(span.0); len.write(span.1); }
+        SHANJIE_OK
+    })
+}
+
+/// Whether `utf8` could be what the unfinished syllable is about to become (`Engine::unfinished_matches`); no change to the engine state.
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `utf8` is NULL or NUL-terminated; `matches` is NULL or writable for one u32.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_unfinished_matches(engine: *const ShanjieEngine, utf8: *const c_char, matches: *mut u32) -> i32 {
+    guard(|| {
+        // SAFETY: a non-NULL output pointer is writable under the caller contract, including on error.
+        unsafe {
+            if !matches.is_null() { matches.write(0); }
+        }
+        if engine.is_null() || utf8.is_null() || matches.is_null() { return SHANJIE_ERR_NULL; }
+        // SAFETY: NUL-terminated under the caller contract.
+        let Ok(text) = unsafe { CStr::from_ptr(utf8) }.to_str() else { return SHANJIE_ERR_INVALID };
+        // SAFETY: live handle on its owning thread; the query only reads state. `matches` checked above.
+        unsafe { matches.write((*engine).0.unfinished_matches(text) as u32) };
         SHANJIE_OK
     })
 }
@@ -2844,13 +2864,13 @@ mod tests {
         o = sentinel();
         assert!(unsafe { shanjie_engine_set_prediction(e, 1, ptr::null_mut()) } == 1, "set_prediction out NULL");
         assert!(unsafe { shanjie_engine_set_prediction(ptr::null_mut(), 1, &mut o) } == 1 && o.is_null(), "set_prediction engine NULL");
-        for v in [2, u32::MAX] {
+        for v in [3, u32::MAX] {
             o = sentinel();
             assert!(unsafe { shanjie_engine_set_prediction(e, v, &mut o) } == 2 && o.is_null(), "set_prediction out of range");
         }
-        for v in [0, 1] {
+        for v in [0, 2, 1] {
             o = sentinel();
-            assert!(unsafe { shanjie_engine_set_prediction(e, v, &mut o) } == 0 && !o.is_null(), "set_prediction 0/1");
+            assert!(unsafe { shanjie_engine_set_prediction(e, v, &mut o) } == 0 && !o.is_null(), "set_prediction 0/1/2");
             unsafe { shanjie_output_free(o) };
         }
 
@@ -3794,6 +3814,15 @@ mod tests {
         assert!(unsafe { shanjie_engine_unfinished_span(e, ptr::null_mut(), &mut len) } == 1 && len == 0);
         start = 42;
         assert!(unsafe { shanjie_engine_unfinished_span(e, &mut start, ptr::null_mut()) } == 1 && start == 0);
+        for (text, want) in [(c"鑫", 1), (c"鬧", 0)] {
+            let mut m = 42;
+            assert!(unsafe { shanjie_engine_unfinished_matches(e, text.as_ptr(), &mut m) } == 0 && m == want);
+        }
+        let mut m = 42;
+        assert!(unsafe { shanjie_engine_unfinished_matches(ptr::null(), c"鑫".as_ptr(), &mut m) } == 1 && m == 0);
+        assert!(unsafe { shanjie_engine_unfinished_matches(e, ptr::null(), &mut m) } == 1);
+        assert!(unsafe { shanjie_engine_unfinished_matches(e, c"鑫".as_ptr(), ptr::null_mut()) } == 1);
+        assert!(unsafe { shanjie_engine_unfinished_matches(e, c"\xff".as_ptr(), &mut m) } == 2 && m == 0);
         for v in [2, u32::MAX] {
             o = sentinel();
             assert!(unsafe { shanjie_engine_set_english_raw_preedit(e, v, &mut o) } == 2 && o.is_null());

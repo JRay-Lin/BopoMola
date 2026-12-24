@@ -5,9 +5,28 @@ import Foundation
 @objc public protocol ScreenReading {
     /// The text around `caret` (Cocoa screen coordinates) in the focused window of `pid`: a `ScreenText` as JSON, empty when there is none.
     func read(pid: Int32, caret: CGRect, reply: @escaping @Sendable (_ text: Data, _ ms: Int) -> Void)
+    /// A `FieldKind`: the focused element of `pid`.
+    func field(pid: Int32, reply: @escaping @Sendable (_ kind: Int) -> Void)
     func permissions(reply: @escaping @Sendable (_ accessibility: Bool, _ screen: Bool) -> Void)
     /// `action`: a `ScreenAction`.
     func perform(_ action: String)
+}
+
+/// The field typed into, in an app that has ordinary ones and terminals under one bundle ID. Only `text` is treated as an ordinary field.
+public enum FieldKind: Int, Sendable {
+    case unknown, text, terminal
+
+    /// Orca, an Electron app: chat boxes and xterm.js.
+    public static let apps: Set<String> = ["com.stablyai.orca"]
+
+    /// From the accessibility attributes of the focused element. `classes`: its DOM classes, nil when they could not be read. The chat box is a
+    /// ProseMirror editor. xterm.js types into a hidden `xterm-helper-textarea`, and Orca has other hidden fields that pass keys on (remote
+    /// browser, emulator), so what is not known to be an editor stays unknown.
+    public static func of(role: String?, subrole: String?, classes: [String]?) -> FieldKind {
+        guard role == "AXTextArea" || role == "AXTextField", subrole != "AXSecureTextField", let classes else { return .unknown }
+        if classes.contains(where: { $0.hasPrefix("xterm") }) { return .terminal }
+        return classes.contains("ProseMirror") ? .text : .unknown
+    }
 }
 
 /// The settings window's buttons for 善解讀畫面.app. The first two make the system ask and open its page of System Settings.

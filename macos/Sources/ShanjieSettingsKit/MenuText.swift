@@ -5,11 +5,7 @@ public enum MenuText {
     public static let pausedSecure = "學習已暫停（安全輸入）"
     public static let pausedApp = "學習已暫停（此 App）"
     public static let demote = "避免把敏感字詞排在前面"
-    public static let prediction = "即時預測"
     public static let simplifiedOutput = "簡體中文輸出"
-    /// The browser toggle under 即時預測 in the settings window and the line under it (docs/spec/prediction.md §9.4).
-    public static let browserFirstSyllable = "在瀏覽器裡，第一個字不顯示預測"
-    public static let browserFirstSyllableNote = "給 Chrome 156 以前（或同代的 Edge、Brave 等 Chromium 瀏覽器）的 Google 文件用：那些版本會把第一個字的預測列擺到視窗左上角。打開後，在這些瀏覽器裡第一個字一律不顯示預測列。Chrome 157 起不需要。"
     public static let english = "中英混打（實驗）"
     /// The line under that toggle in the settings window (docs/spec/english-mixed.md §1.1, §11).
     public static let englishDigitsNote = "打英文不用切換輸入法：打的字不可能是注音時直接變成英文，留在組字區；按空白才發現音節不存在（例如 so）也一樣，那一種要用 Backspace 修，不能按 Esc 變回注音；數字列的鍵也會打出數字（例如 2026年、3.14）。"
@@ -24,7 +20,7 @@ public enum MenuText {
     public static let englishOverwriteNote = "ok、rust、gta6 這類字要靠它。開了之後，用重打同一個位置來改錯的注音也會變成英文（馬上按 Esc 變回注音）。"
     /// The Shift-toggle switch in the settings window and the line under it (docs/spec/keys-and-composition.md §9.1).
     public static let shiftToggle = "單按 Shift 切換中英"
-    public static let shiftToggleNote = "單按一下 Shift 在中文和英文之間切換（用哪一側可以在下面選），游標旁會短暫顯示「英」或「中」，換 App 或停打一陣子後開始打字時也會顯示。每個 App 各自記住；組字區有字時，之後打的字母接在後面當英文；開著可省略韻母時，會先送出組字區。中英混打關著，或開著可省略韻母時，還沒打完的注音會丟掉。"
+    public static let shiftToggleNote = "單按一下 Shift 在中文和英文之間切換（用哪一側可以在下面選），游標旁會短暫顯示「英」或「中」，換 App 或停打一陣子後開始打字時也會顯示。每個 App 各自記住；組字區有字時，之後打的字母接在後面當英文。中英混打關著時，還沒打完的注音會丟掉。"
     /// The picker under the switch (docs/spec/keys-and-composition.md §9.1) and its three choices.
     public static let shiftSide = "用哪一側的 Shift"
     public static let shiftSideBoth = "左右都可"
@@ -42,16 +38,6 @@ public enum MenuText {
     /// The spacing toggle in the settings window and the line under it (docs/spec/english-mixed.md §9, §11).
     public static let spacing = "中英文之間自動加空格"
     public static let spacingNote = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字。"
-    public static let abbreviation = "可省略韻母"
-    /// The line under the settings toggle (docs/spec/prediction.md §6; English mixing does not act while it is on: no shadow, ASCII
-    /// is not sent to the core).
-    public static let abbreviationNote = "只打聲母、不打聲調也能從預測列選詞，例如下面幾行。開著時中英混打不作用。"
-    /// Fixed example lines under that note: the keys typed and the word the prediction row shows first. Each word ranks first at
-    /// the start of a sentence with the macOS settings (length cap off), as the eval tool's `--abbr-mix-dump` of the public dev
-    /// rows measured it (`--abbr A` for the first two, `--abbr C` for the third; ABBR-P CORE, public PR #126).
-    public static let abbreviationExamples = ["ㄇ ㄊ → 明天", "ㄇ ㄅ ㄈ → 沒辦法", "ㄗㄨㄟ ㄐㄧㄣ → 最近"]
-    /// The placeholder of the try field under the examples (docs/spec/prediction.md §6): a text field of the settings window itself.
-    public static let abbreviationTry = "在這裡試打"
     public static let rerank = "語意校正"
     public static let acgPack = "動漫與遊戲詞"
     public static let quotePack = "經典台詞"

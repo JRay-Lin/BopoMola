@@ -79,8 +79,9 @@ final class SettingsProtocolTests: XCTestCase {
         refuse(#"{"t":"set","k":"shiftSide"}"#)                        // missing value
         refuse(#"{"t":"set","k":"shiftSide","v":"left","x":1}"#)       // extra key
         refuse(#"{"t":"set","k":"nosuch","v":true}"#)                  // unknown setting
-        refuse(#"{"t":"set","k":"prediction","v":1}"#)                 // a number is not a Bool
-        refuse(#"{"t":"set","k":"prediction","v":"true"}"#)
+        refuse(#"{"t":"set","k":"english","v":1}"#)                 // a number is not a Bool
+        refuse(#"{"t":"set","k":"english","v":"true"}"#)
+        for gone in ["prediction", "abbreviation", "browserFirstSyllable"] { refuse(#"{"t":"set","k":"\#(gone)","v":true}"#) }
         refuse(#"{"t":"set","k":"fuzzy","bit":6,"v":true}"#)           // out of 0..<6
         refuse(#"{"t":"set","k":"fuzzy","bit":-1,"v":true}"#)
         refuse(#"{"t":"set","k":"fuzzy","bit":1.5,"v":true}"#)         // not an integer
@@ -120,8 +121,8 @@ final class SettingsProtocolTests: XCTestCase {
         }
         let r = Recorder()
         let m = SettingsModel(backend: r)
-        m.setPrediction(true); m.setSpeedFirst(true); m.setAbbreviation(true); m.setSpacing(true); m.setSimplifiedOutput(true)
-        m.setBrowserFirstSyllable(true); m.setEnglish(true); m.setEnglishRawPreedit(true); m.setFuzzy(bit: 1, true); m.setTone3(true)
+        m.setSpeedFirst(true); m.setSpacing(true); m.setSimplifiedOutput(true)
+        m.setEnglish(true); m.setEnglishRawPreedit(true); m.setFuzzy(bit: 1, true); m.setTone3(true)
         m.setEnglishOverwrite(true); m.setEnglishKeyOrder(true); m.setEnglishReversalGuard(true); m.setDemote(true); m.setRerank(true)
         m.setRerankLevel(.aggressive); m.setAcgPack(true); m.setQuotePack(true); m.setItPack(true); m.setBeautyPack(true)
         m.setMemePack(true); m.setMedicalPack(true); m.setLegalPack(true); m.setAstroPack(true); m.setAcgmemePack(true)
