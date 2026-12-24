@@ -47,6 +47,7 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 
 - 設定視窗「關於」頁（`AboutSections`）在「善解輸入法」一節之後多一節「模型」，每個模型一列 `LabeledContent(中文名, value: 對外名稱)`，順序照 `models.tsv`；不加說明文字。
 - 輸入法讀自己 bundle（`Bundle.main`）的 `models.tsv`，建立設定程式的啟動器時讀一次，放進快照的模型列表送給設定程式（`docs/spec/macos-shell.md` §9.4）；設定程式不讀檔。檔案不在或讀不了（開發環境、測試）時列表是空的，整節不顯示。
+- `scripts/spike-screen.sh` 建的開發版在最後多一列「灰字」（`ghost-1.7b`）：名稱來自 Info.plist 的 `ShanjieGhostModel`（`ModelList.ghost`），不在 `models.tsv`，不影響發版的檢查。
 - 解析是純函式 `ModelList.parse`，載入是 `ModelList.load(from:)`，位於 `macos/Sources/ShanjieSettingsKit/ModelList.swift`；讀檔的呼叫在 `SettingsLauncher` 的建構子。
 
 ### 1.5 命名
@@ -632,10 +633,11 @@ shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sh
 
 ## 15. 灰字模型（試做）
 
-`ghost-1.7b` 只給 `scripts/spike-screen.sh` 建的開發版，不在 `data/models.tsv`，也不在關於頁與發版的組建裡。行為見 `docs/spec/privacy.md` §12，設計見 `docs/superpowers/specs/2026-12-23-embed-ghost-llm-design.md`。
+`ghost-1.7b` 只給 `scripts/spike-screen.sh` 建的開發版，不在 `data/models.tsv` 與發版的組建裡；開發版的關於頁會列出它（§1.4）。行為見 `docs/spec/privacy.md` §12，設計見 `docs/superpowers/specs/2026-12-23-embed-ghost-llm-design.md`。
 
 - **檔案**：`data/ghost/ghost-1.7b/` 的 `config.json`、`tokenizer.json`、`model.safetensors`（Qwen3-1.7B-Base 加 LoRA，MLX 4-bit，group 64，0.97 GB），不進版控，也不提供下載；重做的方法見 `poc/ghost-llm/README.md`。
 - **核對**：`data/ghost-model.tsv` 每行是檔名、位元組數、SHA-256。建置時核對雜湊，缺檔或不符就停下並列出需要的檔案；安裝前核對整個 App 的簽章，模型也在範圍內；服務載入前核對檔案在不在、大小對不對。
 - **引擎**：`macos/GhostModel`，以 mlx-swift 0.33.1 執行，斷詞與 Qwen3 的前向運算自己寫。提示格式在 `macos/Sources/GhostWire`，和 `poc/ghost-llm/train/fmt.py` 逐字相同。溫度 0，最多 12 個 token，遇換行、`</` 或結束符停。
 - **Metal shader**：`swift build` 不編 `.metal`，由建置腳本另外編成 `mlx.metallib`，需要 Xcode 的 Metal Toolchain；其餘核心由系統在執行時編譯。
 - **授權**：`LICENSES/ghost-model.md`；引擎的授權檔由建置腳本放進服務的 Resources。
+- **用自己的打字微調**：開發版會在本機記下打字（`docs/spec/privacy.md` §12.1），`poc/ghost-llm/train/fromlog.py` 把它轉成和 `build.py` 相同格式的資料。這樣練出的模型不散布。

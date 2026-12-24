@@ -11,7 +11,7 @@ final class SettingsProtocolTests: XCTestCase {
             .clearLearning, .setBackupExcluded(true), .setBackupExcluded(false), .removeAppProfile("com.apple.TextEdit"),
             .setDiagLog(true), .diagPreview, .copyDiag(id: 7), .closeDiagPreview, .checkNow, .setAutoCheck(false), .setNotify(true),
             .install, .openNotificationSettings, .resetHalfPunctMask,
-            .refreshExternal,
+            .refreshExternal, .setTypingLog(true), .setTypingLog(false), .clearTypingLog,
         ]
         for k in BoolSetting.allCases { c += [.set(.bool(k, true)), .set(.bool(k, false))] }
         c += RerankLevel.allCases.map { .set(.rerankLevel($0)) }
@@ -44,12 +44,16 @@ final class SettingsProtocolTests: XCTestCase {
         s.location = .system
         var st = SettingsStatus()
         st.pausedSecure = true
+        var kept = TypingLogStatus()
+        (kept.on, kept.count, kept.bytes, kept.clearFailed) = (false, 1234, 5_000_000, true)
+        var st2 = st
+        st2.typingLog = kept
         var u = UpdatesState()
         u.lastCheck = Date(timeIntervalSince1970: 1_797_000_000)
         u.result = .available
         u.available = "1.3.0"
         let events: [SettingsEvent] = [
-            .hello(protocolVersion: 1, build: "x"), .snapshot(s), .status(st), .updates(u), .updates(nil),
+            .hello(protocolVersion: 1, build: "x"), .snapshot(s), .status(st), .status(st2), .updates(u), .updates(nil),
             .show(.candidates), .show(nil), .close, .diagPreview(id: 3, text: "一行\n兩行"),
         ] + SettingsPage.allCases.map { .show($0) }
         for e in events {
@@ -91,6 +95,8 @@ final class SettingsProtocolTests: XCTestCase {
         refuse("{\"t\":\"removeAppProfile\",\"bundle\":\"" + String(repeating: "a", count: 256) + "\"}")
         refuse(#"{"t":"copyDiag","id":"1"}"#)
         refuse(#"{"t":"setDiagLog","v":null}"#)
+        refuse(#"{"t":"setTypingLog","v":1}"#)
+        refuse(#"{"t":"clearTypingLog","v":true}"#)
         refuse(#"{"t":"hello","proto":1}"#)
         refuse("{\"t\":\"hello\",\"proto\":1,\"build\":\"" + String(repeating: "b", count: 129) + "\"}")
         // Overlong: one byte over the cap, though otherwise valid.
@@ -126,6 +132,7 @@ final class SettingsProtocolTests: XCTestCase {
         m.removeAppProfile("com.apple.TextEdit"); m.clear(); m.refreshExternal(); m.setDiagLog(false); m.openDiagPreview()
         m.apply(.diagPreview(id: 9, text: "x")); m.copyDiagPreview(); m.openDiagPreview(); m.apply(.diagPreview(id: 10, text: "y"))
         m.closeDiagPreview(); m.checkNow(); m.setAutoCheck(true); m.setNotify(true); m.installUpdate(); m.openNotificationSettings(); m.performScreen(.screen)
+        m.setTypingLog(false); m.clearTypingLog()
 
         func kind(_ c: SettingsCommand) -> String {
             if case .set(let s) = c {

@@ -13,7 +13,7 @@
 - 殼不需要任何權限，會讀兩個系統層級的數值：距離上一次滑鼠按下的時間（判斷 Shift 是不是單按，`Shell.mouseAgo`），以及修飾鍵事件的累計數（診斷紀錄 §11，只在記憶體裡和輸入法收到的數量比成「全部、部分、沒有」三個值）。兩者都不含按了哪個鍵、打了什麼字。
 - 診斷紀錄（§11）存在輸入法程序的記憶體裡；預覽開著時，全文另有一份在設定程式的記憶體裡供顯示。只有使用者按「複製診斷紀錄…」、看過全文、按「複製」時，輸入法才把它寫進剪貼簿。
 - 組字、候選、前文、送出的文字、路徑、bundle ID 不進任何日誌、錯誤訊息、當機報告（§3、§4）。診斷紀錄（§11）不是日誌：它在記憶體裡記 bundle ID，只經使用者的複製離開程序。
-- 寫到磁碟的使用者內容只有學習檔（§6）與偏好設定（§7）；都只在使用者本機，不上傳。
+- 寫到磁碟的使用者內容只有學習檔（§6）與偏好設定（§7）；都只在使用者本機，不上傳。例外：`scripts/spike-screen.sh` 建的開發版另外寫灰字訓練紀錄（§12.1），同樣只在本機。
 - 輸入法在 App 沙盒裡執行，entitlements 只有四個鍵（§2）。對外不說「輸入內容無法外流」，因為沙盒擋不住把輸入內容送出去；對外的說法是：輸入法在 App 沙盒裡執行；更新由另一個不在沙盒裡、只會更新已安裝那一份善解的小程式完成。
 
 ## 2. 程序的權限
@@ -25,7 +25,7 @@
   - `com.apple.security.temporary-exception.mach-register.global-name = [<bundle ID>_Connection]`，必須逐字等於 Info.plist 的 `InputMethodConnectionName`，由 `BUNDLE_ID` 產生，不寫死。
 - 設定程式 `善解設定.app` 的 entitlements 恰好兩個鍵，同樣逐鍵比對：`com.apple.security.app-sandbox = true` 與 `com.apple.security.inherit = true`。它因此繼承輸入法程序的沙盒與上面四項權限，自己不另外加任何權限。
 - Sparkle 的程式碼位置與 `善解更新.app` 沒有 entitlements；安裝程式（`com.nyanako.shanjie.installer`）沒有 entitlements。
-- 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`（沙盒版實際在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外不讀也不寫。沒有其他快取、暫存檔或日誌檔。
+- 輸入法程序寫入的檔案只有學習資料夾 `~/Library/Application Support/shanjie`（沙盒版實際在 container 裡）與 `UserDefaults.standard` 的偏好設定。container 外不讀也不寫。沒有其他快取、暫存檔或日誌檔（例外：§12.1 的灰字訓練紀錄，也在 container 裡）。
 - 讀取：模型、詞庫與詞包都來自 bundle 的 `Resources`；全部隨附二進位資產（主詞庫預編譯檔 `lexicon-core.sjlx`、會意模型 `tinylm.sjtl`、通語 `bigram.sjlm`、索引 `bigram.sjli`、常談 `colloquial.sjlm`、辨類 `classes.sjc`、承接 `kn.sjkn`、三元表 `trigram*.sjt3` 與預測索引主詞庫部分 `predidx-core.sjpi`）在記憶體優先（預設）時皆僅於載入期建立暫時唯讀映射（`TempMapped`，位於內層作用域、保證早於 `File` 釋放）完成驗證，驗證後立即解除映射（0 個持久 `mmap` VMA）並保留同一已開 `File` handle 改由 `BlockFile` 讀取——其中 `tinylm.sjtl` 以直接定位 I/O 繞過 `BlockCache` 串流進可回收匿名 `WeightScratchSlot`（模式 A 已退役 Apple 33 塊逐矩陣 Mach 可清除記憶體 slab，`docs/spec/semantic-rerank.md` §2.4），其餘資產經行程內共用 4 KiB 固定容量 `BlockCache` 隨需讀取；速度優先時這些資產都改為持久唯讀映射、不經 `BlockCache`（`docs/spec/c-abi.md` §5.6）；系統標點表來自 `/System/Library/PrivateFrameworks/CoreChineseEngine.framework`，不寫任何檔。
 - 沙盒版第一次啟動時，系統把舊版（沒有沙盒）的學習資料夾與偏好設定搬進 container；移轉清單 `container-migration.plist`（`Move = [${ApplicationSupport}/shanjie]`）只放在正式 bundle ID 的組建，開發版與拋棄式組建不帶，所以不會搬走真正的學習資料。偏好設定不在清單裡，系統自己搬。
 - 例外：`scripts/spike-screen.sh` 建的開發版另外帶模型服務 `善解灰字.xpc`（§12）。它的 entitlement 只有 `com.apple.security.app-sandbox = true`，沒有網路權限，只讀自己 bundle 裡的模型檔。輸入法本體多一個 `mach-lookup` 例外，只給讀畫面的小幫手。
@@ -36,7 +36,7 @@
 - **白名單**：輸入法的 Swift 程式只能用 `os.Logger`，訊息只能是靜態字串與 C ABI 回傳碼。不得內插任何其他值（keyCode、字元、游標位置、數量、路徑、bundle ID、組字、候選、送出內容都不行）；不得用 `.public`，也不得用 hash 遮罩；不得用 `print`、`NSLog`、`debugPrint`、`dump`。
 - 日誌的 `Logger` 只有幾個：外殼 `Log.shell`（category `shell`）、設定程式的啟動器（`SettingsLauncher.swift`，category `settings`，只有 `docs/spec/macos-shell.md` §6.1 列的兩行固定訊息）、更新（`Updater.swift`，category `update`）、安裝程式、`善解更新`。設定程式本身不寫日誌。
 - 例外三處：
-  - 灰字試做的 category `ghost` 與 `screen`（§12），只有數字與固定字串；
+  - 灰字試做的 category `ghost` 與 `screen`（§12），只有數字與固定字串；灰字訓練紀錄的失敗也記在 `ghost`，只有「write」「clear」「expire」與錯誤碼；
   - `善解更新` 的 `exitQuietly` 以 `.public` 記一個 `StaticString`（編譯期字面值，不可能帶使用者內容）；
   - Sparkle 自己的日誌（`SULog`）用 `%{public}` 並寫到磁碟，內容是路徑、網址與錯誤，沒有輸入內容；這不是善解的程式碼，無法改。
 - 學習檔讀寫模組（`core/src/learn_store.rs`）不記日誌：路徑與紀錄只以資料的形式離開那個模組。
@@ -65,7 +65,7 @@
 
 ### 5.2 前文（游標前的文字）
 
-- 殼在組字開始時讀一次，只在記憶體：不寫檔、不寫偏好、不記日誌、不經 C ABI 回傳。
+- 殼在組字開始時讀一次，只在記憶體：不寫檔、不寫偏好、不記日誌、不經 C ABI 回傳（例外：§12.1 的灰字訓練紀錄會存交給核心的那一份）。
 - 不讀的情形：閘門生效；沒有插入點；組字區有 marked text（marked range 長度為 0 或 `NSNotFound` 才算沒有）。
 - 一般 App：向 App 要最多 256 個 UTF-16 單位，回傳的字串更長時只取最後 256 個並視為被截過；被截過時先去掉開頭可能被切斷的第一個 grapheme；從最後一個換行（Swift `Character.isNewline`）或 NUL 之後開始（NUL 當換行，不刪除）；留最後 64 個 grapheme，標點、空白、英文、emoji 都保留（同一行、跨標點）。
 - 終端機類 App（`com.apple.Terminal`、`com.googlecode.iterm2`、`dev.warp.Warp-Stable`、`net.kovidgoyal.kitty`、`com.github.wez.wezterm`、`org.alacritty`、`co.zeit.hyper`、`com.mitchellh.ghostty`、`com.stablyai.orca`）只傳結尾 ≤ 2 個漢字，因為終端機的一行裡有指令與輸出。內建終端機面板的編輯器與編輯區是同一個 bundle ID，不在清單內（已知限制）。核對過 Info.plist 的 `CFBundleIdentifier` 的有 `com.apple.Terminal`、`com.googlecode.iterm2` 與 `com.stablyai.orca`，其餘依公開資料整理。
@@ -149,6 +149,22 @@
 - **讀畫面**由另一個程式 `善解讀畫面.app` 做，它不在沙盒裡，需要使用者允許「輔助使用」和「螢幕與系統錄音」。只有 `scripts/spike-screen.sh` 建的開發版有它和模型服務；`make bundle` 與發版的組建兩者都沒有、沒有對應的 entitlement，也不連線，灰字只用 `FoundationModels`。
 - 範圍：只讀正在打字的那個視窗，游標所在的那一欄，往上 640 點、往下 420 點。先用輔助使用介面，得到的字太少才擷取那個視窗的影像做文字辨識。組字開始時讀一次，3 秒內不重讀。終端機類 App 也讀，不受 §5.2 的 2 個漢字限制。
 - 不讀的情形：§5.1 的閘門生效、安全輸入開著、焦點是密碼欄，或判斷不了焦點是什麼。已知限制：以明文顯示在畫面上的密碼，文字辨識分不出來；只去掉 20 個以上連續的英數字元。
-- 文字只在兩個程式的記憶體裡：最多 2,500 字交給輸入法，挑出約 200 字給模型。換 App、停用輸入法或過 3 秒後開始新的組字時丟棄。不寫檔、不上傳、不進日誌。影像用完就釋放。
+- 文字只在兩個程式的記憶體裡：最多 2,500 字交給輸入法，挑出約 200 字給模型。換 App、停用輸入法或過 3 秒後開始新的組字時丟棄。不上傳、不進日誌；寫檔的只有 §12.1，存的是給模型的那約 200 字。影像用完就釋放。
 - 兩邊用 XPC 連線，各自核對對方的簽章（同一個開發團隊與固定的識別碼），別的程式不能借它讀畫面。
 - **日誌例外**：category `ghost` 與 `screen` 會記毫秒、字數、token 數、錯誤與失敗代碼、游標與範圍的座標、顏色和外觀名稱，不記任何文字、標題或 App 名稱。這違反 §3 的白名單，只供試做期間查問題。
+
+### 12.1 灰字訓練紀錄
+
+在背景記下使用者自己的打字，之後在這台 Mac 上微調灰字模型。設計見 `docs/superpowers/specs/2026-12-24-ghost-typing-log-design.md`。
+
+- **只在 `scripts/spike-screen.sh` 建的開發版。** 寫檔的程式碼（`TypingLogFiles.swift`）由編譯旗標 `SHANJIE_TYPING_LOG` 決定編不編進去；`build-app.sh` 在 CI、發版組建與其他 bundle ID 拒絕這個旗標，每次組建都查 App 裡有沒有這段程式碼，和有沒有給旗標不一致就失敗。`check-app.sh` 對發版的 App 再查一次。`swift test` 的 debug 組建會編進去，但測試只寫暫存資料夾。
+- **記什麼**：一次送出一筆：送出的字、組字開始時的前文（§5.2 交給核心的那一份）、給過模型的畫面文字、每次問模型時打到第幾個字、畫出來的灰字、有沒有按 Tab、時間、這次執行與輸入欄位的代號。畫面文字可能有別人的訊息。不記 App、視窗標題與按鍵。
+- **不記**：§5.1 的閘門在組字期間任何一次取樣生效，整份就丟掉；送出的字插入 App 之前、交給背景佇列之前各再查一次當下的 App。直接輸入的英文、沒有漢字的送出、含 20 個以上連續 ASCII 字元（金鑰、網址）的送出都不記；前文裡有這種長字串時，只留它後面的部分。取消的組字不記。
+- **位置**：輸入法 container 的 `Library/Application Support/shanjie-typing-log/`，每個 UTC 日期一個 `.jsonl`。資料夾 0700、檔案 0600、`O_NOFOLLOW`；資料夾設「不備份」，設不成就不寫。沒有暫存檔。不加密，靠 FileVault。
+- **保留**：滿 90 天的檔案刪除，在啟動、換日後的第一次寫入與每小時各檢查一次，開關關著也一樣。日期比今天晚的檔案一併刪除。總量上限 64 MB，滿了從最舊的一天刪起；只剩今天時不再寫。
+- **開關與刪除**：設定的「選字記憶」頁有開關（偏好鍵 `typingLog`，預設開）、筆數與大小、「全部刪除…」。刪除時先把內容截掉再刪檔，連同排隊中的寫入與進行中的組字；有檔案刪不掉就顯示失敗。關掉只是不再記。
+- 寫檔在背景佇列，排隊最多 256 筆；寫不進去時打字照常，設定會顯示。
+- **轉成訓練資料**：`poc/ghost-llm/train/fromlog.py` 寫到 `poc/ghost-llm/data/typing/`（不進版控、不備份、0700／0600）。那裡的檔案不受 90 天與「全部刪除」管：重跑會照現有的紀錄整份覆寫。訓練只在這台 Mac 上跑，練出來的模型不散布，也可能記住紀錄裡的內容。
+- **已知限制**：以明文顯示、沒有開安全輸入的密碼欄和瀏覽器的私密視窗分不出來。換回沒有這個功能的組建時，檔案留在原處也不會過期，要先按「全部刪除」。APFS 本機快照可能暫時留著已刪除的檔案。
+
+驗證：`TypingLogTests`（內容、閘門、開關）、`TypingLogFilesTests`（權限、過期、上限、刪除、失敗）、`poc/ghost-llm/train/test_fromlog.py`。

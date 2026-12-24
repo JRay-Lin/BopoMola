@@ -249,6 +249,7 @@ final class FakeClient: TextClient {
     /// after `before + text`.
     var before = ""
     var isNativeField = false
+    var onInsert: (() -> Void)?
     /// Overrides for the left-context tests: no insertion point, or marked text left over.
     var selectedOverride: NSRange?
     var markedOverride: NSRange?
@@ -301,6 +302,7 @@ final class FakeClient: TextClient {
 
     func insertText(_ text: String, replacementRange: NSRange) {
         XCTAssertEqual(replacementRange.location, NSNotFound)
+        defer { onInsert?() }
         calls.append(.insert(text))
         self.text += text
         marked = ""
@@ -765,4 +767,13 @@ final class TestDataMtimeTests: XCTestCase {
         XCTAssertNotEqual(linkLstatMtime, t1)
         XCTAssertEqual(TestData.mtime(link.path), t1)
     }
+}
+
+/// Defaults of this process only, never written to disk.
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func integer(forKey key: String) -> Int { values[key] as? Int ?? 0 }
+    override func set(_ value: Int, forKey key: String) { values[key] = value }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
 }

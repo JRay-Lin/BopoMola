@@ -9,7 +9,6 @@ from collections import Counter
 from pathlib import Path
 
 import jieba
-import pyarrow.parquet as pq
 
 jieba.setLogLevel(60)
 R = random.Random(11)
@@ -78,22 +77,28 @@ def cuts(msg):
         p = words[k][0]
         if p < 2 or msg[p - 1] in " 　" or words[k][1][0] in PUNC:
             continue
-        got, full, goal = [], False, R.choice((5, 8, 8))
-        for _, w in words[k:]:
-            if w[0] in PUNC and w not in (" ", "/", "-", "_", ".", ":"):
-                full = True
-                break
-            if len("".join(got)) + len(w) > (goal if got else 14):
-                break
-            got.append(w)
-        else:
-            full = True
-        while not full and got and got[-1] in DANGLE:
-            got.pop()
-        cont = "".join(got).rstrip(" /-_.:")
-        if len(cont) >= 2:
+        cont = take([w for _, w in words[k:]], R.choice((5, 8, 8)))
+        if cont:
             out.append((msg[:p], cont))
     return out
+
+
+def take(words, goal):
+    """開頭的 2–goal 個字，停在標點或詞界；湊不成就是空字串。"""
+    got, full = [], False
+    for w in words:
+        if w[0] in PUNC and w not in (" ", "/", "-", "_", ".", ":"):
+            full = True
+            break
+        if len("".join(got)) + len(w) > (goal if got else 14):
+            break
+        got.append(w)
+    else:
+        full = True
+    while not full and got and got[-1] in DANGLE:
+        got.pop()
+    cont = "".join(got).rstrip(" /-_.:")
+    return cont if len(cont) >= 2 else ""
 
 
 def grams(s, n=2):
@@ -120,6 +125,8 @@ def noise(s):
 
 
 def corpora(raw):
+    import pyarrow.parquet as pq
+
     raw = Path(raw)
     cv = []
     for f in raw.glob("cv_*.txt"):
@@ -145,13 +152,19 @@ def corpora(raw):
     return [x for x in cv if ok(x)][:11000], say[:4000], cc[:2500]
 
 
-def main():
-    synth, raw, out, *evals = sys.argv[1:]
-    ban_ctx, ban_line = set(), set()
+def banned(evals):
+    """題庫的前文與較長的畫面行，不能進訓練資料。"""
+    ctx, line = set(), set()
     for f in evals:
         for c in json.load(open(f, encoding="utf-8")):
-            ban_ctx.add(c["ctx"])
-            ban_line |= {l for l in c["screen"].splitlines() if len(l) >= 8}
+            ctx.add(c["ctx"])
+            line |= {l for l in c["screen"].splitlines() if len(l) >= 8}
+    return ctx, line
+
+
+def main():
+    synth, raw, out, *evals = sys.argv[1:]
+    ban_ctx, ban_line = banned(evals)
     jieba.set_dictionary(f"{raw}/dict.txt.big")
     src = (Path(__file__).parent / "synth.py").read_text(encoding="utf-8")
     sur, giv = (re.search(rf'{n} = "(.*?)"', src)[1] for n in ("SUR", "GIV"))
@@ -268,4 +281,5 @@ def main():
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

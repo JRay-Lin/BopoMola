@@ -222,6 +222,7 @@ extension Session {
     @discardableResult
     func applyLearningGate(_ engine: CoreEngine, bundle: String?) -> Bool {
         let paused = shell.learningPause(bundle: bundle) != nil
+        if paused { shell.typingLog?.drop() }
         let code = engine.setLearning(!paused)
         if code != 0 { Log.shell.error("shanjie_engine_set_learning failed, code \(code)") }
         return paused

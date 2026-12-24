@@ -145,6 +145,8 @@ public final class SettingsModel: ObservableObject {
 
     /// The secure-input, backup and cannot-save rows have no notification: re-read when the window becomes key.
     public func performScreen(_ a: ScreenAction) { backend.send(.screen(a)) }
+    public func setTypingLog(_ on: Bool) { backend.send(.setTypingLog(on)) }
+    public func clearTypingLog() { backend.send(.clearTypingLog) }
     public func refreshExternal() { backend.send(.refreshExternal) }
     public func setDiagLog(_ on: Bool) { backend.send(.setDiagLog(on)) }
     /// 複製診斷紀錄…: the input method exports now and keeps that text; the sheet shows it.

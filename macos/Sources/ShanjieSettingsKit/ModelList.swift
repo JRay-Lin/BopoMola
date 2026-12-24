@@ -29,6 +29,14 @@ public enum ModelList {
         return rows
     }
 
+    /// SPIKE ghost text: Info.plist of the input method, the folder name of the model in 善解灰字.xpc, written by scripts/spike-screen.sh. Not in
+    /// models.tsv, whose rows every build checks and ships.
+    public static let ghostKey = "ShanjieGhostModel"
+    public static func ghost(_ info: [String: Any]?) -> [ModelRow] {
+        guard let name = info?[ghostKey] as? String, !name.isEmpty else { return [] }
+        return [ModelRow(file: name, name: "灰字", code: name)]
+    }
+
     /// `[]` when the file is missing or unreadable (development runs, tests).
     public static func load(from url: URL?) -> [ModelRow] {
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }

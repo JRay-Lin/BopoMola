@@ -114,8 +114,8 @@ final class SettingsPipeTests: XCTestCase {
         write(m, .hello(protocolVersion: SettingsWire.protocolVersion, build: "other"))
         await_(closed2)
 
-        // Version 1 still carried the keyboard layout and the double pinyin scheme, version 2 had no ghost text settings.
-        XCTAssertEqual(SettingsWire.protocolVersion, 3)
+        // Version 1 still carried the keyboard layout and the double pinyin scheme, version 2 had no ghost text settings, version 3 no typing log.
+        XCTAssertEqual(SettingsWire.protocolVersion, 4)
         let old = try make(stall: 2, hello: false)
         let closed3 = expectation(description: "closed on an older protocol")
         old.pipe.onClosed = { closed3.fulfill() }
