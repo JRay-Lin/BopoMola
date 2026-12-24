@@ -59,6 +59,27 @@ python train/evalm.py data/mlx/ghost-1.7b-4bit final.json results/x.jsonl && pyt
 - Qwen3.5 的線性注意力層在 mlx-lm 0.32.2 上訓練極慢，所以改用 Qwen3。
 - 訓練和合成不要在同一台同時跑，GPU 記憶體會不足。
 
+### 第二版（2026-12-24，還沒換上）
+
+結果在 RESULTS.md 第五節。後文與長畫面的提示格式、評測與訓練：
+
+```bash
+python3 cases2.py && python3 test_screen.py                    # 由 bank/*.txt 組題；挑畫面的程式和 Swift 核對
+python train/synth2.py <gemma-4-26B 目錄> a.jsonl 100 50        # 合成 50 分鐘
+python train/verify.py <gemma-4-26B 目錄> a.jsonl a.ok.jsonl
+python train/build2.py data/full2 72000 --old data/full/train.jsonl --synth a.jsonl --checked a.ok.jsonl \
+  --messages data/synth.jsonl,data/synth2.jsonl --dict data/raw/dict.txt.big --evals dev2.json sealed2.json quality.json cases.json final.json
+python train/test_build2.py data/full2 dev2.json sealed2.json
+python train/train.py <Qwen3-1.7B-Base 目錄> data/full2 out/v2 --epochs 1 --lr 1e-4 --resume <第一版的 adapters.safetensors>
+mlx_lm.fuse … && mlx_lm.convert … -q --q-bits 4                # 同 train/pack.sh
+python train/dwq.py <合併後的模型> <4-bit 模型> data/full2 <輸出>   # 補回壓縮掉的品質
+python eval2.py <模型> dev2.json results/x.jsonl --limit 800 && python3 score2.py dev2.json results/x.jsonl --show clash
+swift build -c release --package-path ../../macos/GhostModel --product GhostBench
+python3 lat2.py <模型目錄> <檔名、大小、雜湊的 tsv> bank/dev2.txt  # 需要 build/mlx.metallib（scripts/spike-screen.sh 會做）
+```
+
+`sealed2.json` 已經看過一次結果，下次調整後要另編新題。`train/share.py` 讓合成與訓練在共用的機器上讓路，並一次只跑一個。
+
 ### 用自己的打字
 
 開發版的輸入法會在本機記下打字（`docs/spec/privacy.md` §12.1）。轉成訓練資料：
