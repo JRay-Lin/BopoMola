@@ -12,6 +12,7 @@ let package = Package(
         .target(name: "GhostWire"),
         .target(name: "GhostEngine", dependencies: ["GhostWire", .product(name: "MLX", package: "mlx-swift")]),
         .executableTarget(name: "GhostService", dependencies: ["GhostWire", "GhostEngine"]),
+        .executableTarget(name: "GhostBench", dependencies: ["GhostEngine"]),
         .testTarget(name: "GhostEngineTests", dependencies: ["GhostEngine"], exclude: ["reference.json"]),
     ]
 )
