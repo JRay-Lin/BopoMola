@@ -59,7 +59,7 @@ python train/evalm.py data/mlx/ghost-1.7b-4bit final.json results/x.jsonl && pyt
 - Qwen3.5 的線性注意力層在 mlx-lm 0.32.2 上訓練極慢，所以改用 Qwen3。
 - 訓練和合成不要在同一台同時跑，GPU 記憶體會不足。
 
-### 第二版（2026-12-24，還沒換上）
+### 第二、三版（2026-12-24，還沒換上）
 
 結果在 RESULTS.md 第五節。後文與長畫面的提示格式、評測與訓練：
 
@@ -78,7 +78,9 @@ swift build -c release --package-path ../../macos/GhostModel --product GhostBenc
 python3 lat2.py <模型目錄> <檔名、大小、雜湊的 tsv> bank/dev2.txt  # 需要 build/mlx.metallib（scripts/spike-screen.sh 會做）
 ```
 
-`sealed2.json` 已經看過一次結果，下次調整後要另編新題。`train/share.py` 讓合成與訓練在共用的機器上讓路，並一次只跑一個。
+第三版（結果在 RESULTS.md 第六節）多三步：`synth2.py` 的種類給 `hole,open,hole,draft,hole,open,long`；`build2.py --dump` 列出挖掉一塊的句子，交給 `train/need.py` 判斷拿掉後是否仍通順，再用 `build2.py --whole` 組資料；最後 `train.py … --lr 7e-5 --resume <第二版的 adapters.safetensors>`。
+
+`sealed2.json` 與 `sealed3.json` 都已經看過結果，下次調整後要另編新題。`train/share.py` 讓合成與訓練在共用的機器上讓路，並一次只跑一個。
 
 ### 用自己的打字
 
