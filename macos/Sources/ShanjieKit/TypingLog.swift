@@ -8,7 +8,7 @@ public struct TypingRecord: Codable, Equatable, Sendable {
         public var at: Int
         /// Index into `screens`.
         public var scr: Int?
-        /// The model's text as it was drawn.
+        /// The model's text as it was last drawn at this point: its answer, or what was left of the one before.
         public var ghost: String?
         public var tab: Bool?
     }
@@ -82,15 +82,16 @@ public final class TypingLog {
     /// The model is asked with `typed` in the composition.
     func ask(typed: String, screen: String) {
         guard var d = draft else { return }
-        // The same question again because the screen's text came.
-        if let last = d.asks.last, last.typed == typed, last.ask.ghost == nil { d.asks.removeLast() }
+        // The same question again because the screen's text came: one entry, which keeps what was drawn.
+        var drawn: String?
+        if let last = d.asks.last, last.typed == typed, last.ask.tab == nil { drawn = d.asks.removeLast().ask.ghost }
         guard d.asks.count < Self.maxAsks else { return }
         var scr: Int?
         if !screen.isEmpty {
             scr = d.screens.firstIndex(of: screen)
             if scr == nil, d.screens.count < Self.maxScreens { d.screens.append(screen); scr = d.screens.count - 1 }
         }
-        d.asks.append((typed, .init(at: typed.unicodeScalars.count, scr: scr)))
+        d.asks.append((typed, .init(at: typed.unicodeScalars.count, scr: scr, ghost: drawn)))
         draft = d
     }
 

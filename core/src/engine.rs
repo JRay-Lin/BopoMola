@@ -6726,6 +6726,20 @@ impl Engine {
         self.pend_prev.iter().chain([&self.pend]).map(|u| u.iter().flatten().collect::<String>()).filter(|u| !u.is_empty()).collect()
     }
 
+    /// Whether `text` could be what the unfinished units are about to become: each one's symbols begin a one-syllable reading (any the
+    /// lexicon has) of the character in its place. Exact sounds only, whatever `set_fuzzy` says. False with nothing unfinished. Reads only.
+    pub fn unfinished_matches(&self, text: &str) -> bool {
+        let units = self.pending_units();
+        let mut chars = text.chars();
+        !units.is_empty()
+            && units.iter().all(|unit| {
+                let Some(c) = chars.next() else { return false };
+                let mut buf = [0; 4];
+                let word: &str = c.encode_utf8(&mut buf);
+                self.lex.syllables().iter().any(|s| s.trim_start_matches('˙').starts_with(unit.as_str()) && self.lex.syllable_score(s, word).is_some())
+            })
+    }
+
     /// Measurement hook (not in the C ABI): hands `f` what `recompute_pred` queries with: the prediction index, the model and the
     /// profile's scoring. `None` without a model. Reads only; no second index is built.
     #[doc(hidden)]
@@ -10295,6 +10309,17 @@ mod measure_hook_tests {
         }
         e.reset(ResetMode::Discard);
         assert!(e.pending_units().is_empty(), "after a reset");
+    }
+
+    /// With the abbreviation composer each unit is about its own character.
+    #[test]
+    fn unfinished_units_match_character_by_character() {
+        let mut e = engine();
+        typ(&mut e, "ㄋㄔ");
+        assert_eq!(e.pending_units(), ["ㄋ", "ㄔ"]);
+        for (text, want) in [("牛茶", true), ("牛茶好喝", true), ("牛奶", false), ("茶牛", false), ("牛", false)] {
+            assert_eq!(e.unfinished_matches(text), want, "{text}");
+        }
     }
 
     /// After `reset` and `set_left_context` only the cursor start is queried, so for a single-cut input the row is one `predict` call of the hook's parts.

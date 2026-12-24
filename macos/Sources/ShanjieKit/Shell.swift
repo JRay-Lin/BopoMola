@@ -105,7 +105,6 @@ public enum GhostSpike {
         return NSColor(srgbRed: white, green: white, blue: white, alpha: alpha)
     }
 
-    /// The core does not say where a row item starts, so the part already on screen is guessed from the overlap.
     /// What the overlay learned about a client. `zeroIsEnd`: Chromium apps answer index 0 with the first character's right edge (Orca,
     /// 2026-12-22), others with its left edge; later indexes are the left edge in both. `sizes`: by line height, with the number of
     /// characters the size was measured over.
@@ -193,17 +192,6 @@ public enum GhostSpike {
             if rest.isEmpty || t.hasPrefix(sentence.prefix(2)) { return "" }
         }
         return t.count <= 14 ? t : ""
-    }
-
-    static func text(_ o: CoreOutput, unfinished: Int, chained: Bool) -> String {
-        guard mode != 0, o.selected == -1, let word = o.candidates.first, o.englishRunLength == 0,
-              Int(o.cursorUTF16) == o.preedit.utf16.count else { return "" }
-        let shown = String(decoding: Array(o.preedit.utf16).dropLast(unfinished), as: UTF16.self)
-        if chained && unfinished == 0 { return word }
-        for n in stride(from: min(word.count, shown.count), to: 0, by: -1) where shown.hasSuffix(word.prefix(n)) {
-            return String(word.dropFirst(n))
-        }
-        return unfinished > 0 ? word : "→" + word
     }
 }
 
@@ -1363,8 +1351,8 @@ public final class Shell {
     private(set) var rowShown = false
     /// SPIKE ghost text.
     public var ghostPanel: GhostPanel?
+    /// What is drawn now, "" when nothing is: Tab takes this and nothing else.
     var ghost = ""
-    var ghostChained = false
     var ghostHidesRow = false
     public var ghostCompleter: GhostCompleter?
     /// The text before the composition (nil: not to be read, so the model gets nothing), accepted model text shown after the
@@ -1376,6 +1364,8 @@ public final class Shell {
     var ghostOff = false
     var ghostTail = ""
     var ghostAsk: (context: String, reply: String?)?
+    /// The last answer that said something. What is left of it stays on screen while the typing goes along with it.
+    var ghostSaid: (context: String, reply: String)?
     public var ghostScreen: GhostScreen?
     /// nil in every build but scripts/spike-screen.sh's.
     public var typingLog: TypingLog?
@@ -2809,6 +2799,8 @@ public final class Shell {
         }
         composing = false
         ghostTail = ""
+        ghostCompleter?.cancel()
+        (ghostAsk, ghostSaid) = (nil, nil)
         typingLog?.drop()
         hideCandidates()
         dropPredJobs()  // the gone owner's jobs hold its text (docs/spec/privacy.md §5.2)
@@ -2938,13 +2930,11 @@ public final class Session {
             shell.waitForRerank(session: self)
         }
         if ghostMode != 0, shell.composing, let handled = modelKey(key) { return handled }
-        if ghostMode != 0, shell.composing, key.kind == KeyMap.tab, shell.candidateSelected < 0, shell.verticalOpen == false {
-            if key.modifiers == KeyMap.modifiers(.shift), !shell.ghost.isEmpty {
-                return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
-            }
-            if key.modifiers == 0 { return acceptGhost() }
+        if ghostMode != 0, shell.composing, shell.ghostHidesRow, shell.candidateSelected < 0, key.kind == KeyMap.tab, key.modifiers == KeyMap.modifiers(.shift) {
+            // With no row to enter, or one still being computed that turns out empty, the core's Tab would commit.
+            guard lastOutput?.candidates.isEmpty == false else { return true }
+            return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
         }
-        shell.ghostChained = false
         return send(key)
     }
 
@@ -3139,25 +3129,22 @@ public final class Session {
         shell.hideCandidates()
     }
 
-    /// SPIKE ghost text: the keys while the model's text is offered or already accepted; nil leaves the key to the usual path.
+    /// SPIKE ghost text: the keys while the model's text is offered or already accepted; nil leaves the key to the usual path. Tab with
+    /// nothing offered and nothing on its way is the usual Tab: it enters the list on screen.
     private func modelKey(_ key: ShanjieKey) -> Bool? {
         let plain = key.modifiers == 0
         if key.kind == KeyMap.tab, plain, let ask = shell.ghostAsk {
             guard shell.ghostMayAsk else { dropGhost(); return true }
-            guard let reply = ask.reply else { return true }  // still being written: eaten
-            if !reply.isEmpty {
-                shell.typingLog?.accepted(typed: (lastOutput?.preedit ?? "") + shell.ghostTail)
-                shell.ghostTail += reply
-                redraw()
-                return true
-            }
+            if !shell.ghost.isEmpty { return acceptGhost() }
+            if ask.reply == nil { return true }  // still being written: eaten
         }
         guard !shell.ghostTail.isEmpty else { return nil }
         switch key.kind {
         case KeyMap.tab: return true
         case KeyMap.enter where plain: finish(mode: 0); return true
-        case KeyMap.esc where plain: shell.ghostTail = ""; redraw(); return true
-        case KeyMap.backspace where plain: shell.ghostTail.removeLast(); redraw(); return true
+        // What was just taken back is not offered again as the rest of the last answer.
+        case KeyMap.esc where plain: (shell.ghostTail, shell.ghostSaid) = ("", nil); redraw(); return true
+        case KeyMap.backspace where plain: shell.ghostTail.removeLast(); shell.ghostSaid = nil; redraw(); return true
         default: finish(mode: 0); return nil
         }
     }
@@ -3197,52 +3184,76 @@ public final class Session {
     private func dropGhost() {
         shell.forgetScreen()
         shell.typingLog?.drop()
-        (shell.ghostAsk, shell.ghostLeft) = (nil, nil)
+        (shell.ghostAsk, shell.ghostSaid, shell.ghostLeft) = (nil, nil, nil)
         redraw()
     }
 
-    /// What the model says after `context`: its answer, "" while it is asked, nil when it has nothing and the predictor's word is shown.
-    private func modelGhost(_ o: CoreOutput, unfinished: Int) -> String? {
+    /// The composition without the unfinished syllable at its end, nil when that syllable or the cursor is elsewhere.
+    private func finished(_ o: CoreOutput) -> (text: String, unfinished: Bool)? {
+        let units = o.preedit.utf16.count
+        guard let span = shell.engine?.unfinishedSpan(), Int(o.cursorUTF16) == units else { return nil }
+        guard span.length > 0 else { return (o.preedit, false) }
+        guard span.start + span.length == units else { return nil }
+        return (String(decoding: Array(o.preedit.utf16.prefix(span.start)), as: UTF16.self), true)
+    }
+
+    /// What the model says after the text typed so far, "" when it says nothing that fits, and whether it is still being asked. The
+    /// question is about the finished characters only, so the symbols of the next one neither repeat it nor take it back.
+    private func modelGhost(_ o: CoreOutput, typed: (text: String, unfinished: Bool)?) -> (text: String, waiting: Bool) {
         guard ghostMode != 0, let completer = shell.ghostCompleter, let left = shell.ghostLeft, !shell.engineAscii,
-              !o.preedit.isEmpty, o.selected < 0, o.englishRunLength == 0, unfinished == 0, Int(o.cursorUTF16) == o.preedit.utf16.count,
+              let typed, !typed.text.isEmpty, o.selected < 0, o.englishRunLength == 0,
               // Measured with 26 openings: up to 3 characters the model often rewrites them, from 4 rarely.
-              (left + o.preedit).count >= 4 else {
+              (left + typed.text).count >= 4 else {
             shell.ghostCompleter?.cancel()
-            shell.ghostAsk = nil
-            return nil
+            (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
+            return ("", false)
         }
         guard shell.learningPause(bundle: bundle) == nil else {
             shell.forgetScreen()
             shell.typingLog?.drop()
-            shell.ghostAsk = nil
-            return nil
+            (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
+            return ("", false)
         }
-        let context = left + o.preedit + shell.ghostTail
-        if let ask = shell.ghostAsk, ask.context == context { return ask.reply.map { $0.isEmpty ? nil : $0 } ?? "" }
-        shell.ghostAsk = (context, nil)
-        let screen = shell.ghostSeen?.text?.about(context) ?? ""
-        shell.typingLog?.ask(typed: o.preedit + shell.ghostTail, screen: screen)
-        completer.complete(context, screen: screen) { [weak self] raw in
-            guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
-            guard self.shell.ghostMayAsk else { return self.dropGhost() }
-            self.shell.ghostAsk = (context, GhostSpike.clean(raw ?? "", context: context))
-            self.redraw()
+        let context = left + typed.text + shell.ghostTail
+        if shell.ghostAsk?.context != context {
+            shell.ghostAsk = (context, nil)
+            let screen = shell.ghostSeen?.text?.about(context) ?? ""
+            shell.typingLog?.ask(typed: typed.text + shell.ghostTail, screen: screen)
+            completer.complete(context, screen: screen) { [weak self] raw in
+                guard let self, self.shell.owner === self, self.shell.composing, self.shell.ghostAsk?.context == context else { return }
+                guard self.shell.ghostMayAsk else { return self.dropGhost() }
+                let reply = GhostSpike.clean(raw ?? "", context: context)
+                self.shell.ghostAsk = (context, reply)
+                self.shell.ghostSaid = reply.isEmpty ? nil : (context, reply)
+                self.redraw()
+            }
         }
-        return ""
+        var rest = ""
+        if let said = shell.ghostSaid, context.hasPrefix(said.context), (said.context + said.reply).hasPrefix(context) {
+            rest = String((said.context + said.reply).dropFirst(context.count))
+        }
+        if typed.unfinished, !rest.isEmpty, shell.engine?.unfinishedMatches(rest) != true { rest = "" }
+        return (rest, shell.ghostAsk?.reply == nil)
     }
 
-    /// SPIKE ghost text: Tab takes the first item. While the row is still being computed, entering it makes the core catch up.
+    /// SPIKE ghost text: Tab takes what is drawn. The symbols of an unfinished syllable go first (Esc, rule 12 of
+    /// docs/spec/keys-and-composition.md §4.1): the text begins with the character they were for.
     private func acceptGhost() -> Bool {
-        // A Tab faster than the next row in a chain is eaten too: sent on, it commits when that row turns out empty.
-        if shell.ghost.isEmpty && shell.ghostChained { return true }
-        if shell.ghost.isEmpty {
-            // Nothing to accept at the end of a Tab chain: eaten, so a repeated Tab does not commit and jump to the next field.
-            guard shell.engine?.predPending() == true else { return send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0)) }
-            _ = send(ShanjieKey(kind: KeyMap.tab, ch: 0, modifiers: 0))
-            guard shell.candidateSelected == 0 else { return true }
+        guard let engine = shell.engine, var o = lastOutput, let typed = finished(o) else { return true }
+        let text = shell.ghost
+        if typed.unfinished {
+            applyLearningGate(engine)
+            switch engine.key(ShanjieKey(kind: KeyMap.esc, ch: 0, modifiers: 0)) {
+            case .ok(let after): o = after
+            case .failed(let c): return fail(c)
+            }
+            guard o.preedit == typed.text, o.commit.isEmpty, engine.unfinishedSpan()?.length == 0 else { apply(o); return true }
         }
-        shell.ghostChained = true
-        return candidateSelected(at: 0)
+        o.commit = ""
+        shell.typingLog?.accepted(typed: typed.text + shell.ghostTail)
+        shell.ghostTail += text
+        apply(o)
+        return true
     }
 
     /// A mouse click on a candidate (docs/spec/macos-shell.md §8.1): `i` is its position in the output the panel
@@ -3650,9 +3661,9 @@ public final class Session {
         lastOutput = o
         if o.preedit.isEmpty { shell.ghostTail = "" }
         let tail = shell.ghostTail
-        let unfinished = shell.engine?.unfinishedSpan()?.length ?? 0
-        let model = modelGhost(o, unfinished: unfinished)
-        let ghost = model ?? (tail.isEmpty && ghostMode != 0 ? GhostSpike.text(o, unfinished: unfinished, chained: shell.ghostChained) : "")
+        let typed = ghostMode == 0 ? nil : finished(o)
+        let model = modelGhost(o, typed: typed)
+        var ghost = model.text
         var anchor: (rect: NSRect, font: NSFont?)?
         defer { showGhost(ghost, o, anchor) }
         let inline = ghostMode == 2 ? ghost : ""
@@ -3671,11 +3682,16 @@ public final class Session {
             clearMarkedText()
         }
         shell.composing = !o.preedit.isEmpty
-        if ghostMode == 1 && !ghost.isEmpty { anchor = client.ghostAnchor(cursor: Int(o.cursorUTF16) + tail.utf16.count, preedit: o.preedit + tail) }
+        if ghostMode == 1 && !ghost.isEmpty {
+            anchor = client.ghostAnchor(cursor: Int(o.cursorUTF16) + tail.utf16.count, preedit: o.preedit + tail)
+            if anchor == nil { ghost = "" }  // no place to draw it: not offered
+        }
         if shell.composing { readScreen() }
-        // The row stays the engine's (Down and Shift+Tab open it); only its panel gives way to the ghost text.
-        shell.ghostHidesRow = anchor != nil || !inline.isEmpty || model == "" || !tail.isEmpty
-        if let model, !model.isEmpty, anchor != nil || !inline.isEmpty { shell.typingLog?.shown(model, typed: o.preedit + tail) }
+        // The row stays the engine's (Down and Shift+Tab open it); only its panel gives way to the ghost text. While the model is asked the
+        // panel stays as it is, on screen or not: only the answer changes it, so it does not flash at every syllable.
+        let listed = shell.rowShown && !shell.ghostHidesRow
+        shell.ghostHidesRow = !ghost.isEmpty || !tail.isEmpty || (model.waiting && !listed)
+        if let typed, !ghost.isEmpty { shell.typingLog?.shown(ghost, typed: typed.text + tail) }
         shell.predLog.marked(seq)
         // docs/spec/macos-shell.md §14.2: the job this output left (the row is owed: the output carries none) goes to the prediction runner before the panel is
         // decided, because the decision depends on whether one is coming.
@@ -3700,7 +3716,8 @@ public final class Session {
         let rowless = o.candidates.isEmpty && !hint
         let keeps = rowless && (took == .took ? shell.rowShown : shell.predWaiting && shell.engine?.predPending() == true)
         if keeps {
-            // the row on screen stays
+            // the row on screen stays, unless the ghost text takes its place
+            if shell.ghostHidesRow { shell.panel.hide() }
         } else if rowless || hidesFirstSyllableRow(o) {
             let hadRow = shell.rowShown, waiting = shell.predWaiting
             shell.hideCandidates()
@@ -3801,6 +3818,8 @@ public final class Session {
             Log.shell.error("shanjie_engine_reset failed, code \(c)")
         }
         shell.ghostTail = ""
+        shell.ghostCompleter?.cancel()
+        (shell.ghostAsk, shell.ghostSaid) = (nil, nil)
         shell.typingLog?.drop()
         clearMarkedText()
         shell.composing = false

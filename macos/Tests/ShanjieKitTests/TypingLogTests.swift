@@ -89,6 +89,32 @@ final class TypingLogTests: XCTestCase {
         XCTAssertEqual(two.text, "我想你"); XCTAssertEqual(two.asks.first { $0.at == 2 }, .init(at: 2, ghost: "早點"))
     }
 
+    func testAcceptedInTheMiddleOfASyllable() throws {
+        let r = try make()
+        r.c.type(woxiang); r.model.answer("早點回家"); r.c.type("y"); r.c.press(48); r.c.press(36)
+        XCTAssertEqual(r.sink.records[0].text, "我想早點回家")
+        XCTAssertEqual(r.sink.records[0].asks.filter { $0.at == 2 }, [.init(at: 2, ghost: "早點回家", tab: true)])
+        // What was left of the answer before was drawn, and is what Tab took.
+        r.c.type(woxiang); r.model.answer("早點回家"); r.c.type("yl3"); r.c.press(48); r.c.press(36)
+        XCTAssertEqual(r.sink.records[1].text, "我想早點回家")
+        XCTAssertEqual(r.sink.records[1].asks.filter { $0.at < 6 && $0.at > 1 }, [.init(at: 2, ghost: "早點回家"), .init(at: 3, ghost: "點回家", tab: true)])
+    }
+
+    /// The screen's text comes while the rest of the answer before is shown: one entry, and it says so even when no new answer comes.
+    func testAskedAgainWhileTheRestIsShown() throws {
+        let r = try make()
+        r.c.type(woxiang); r.model.answer("早點回家"); r.c.type("yl3")
+        r.screen.pending?(seen("會議改到四點")); r.model.answer(nil); r.c.press(36)
+        XCTAssertEqual(r.sink.records[0].asks.filter { $0.at == 3 }, [.init(at: 3, scr: 0, ghost: "點回家")])
+    }
+
+    /// Answered, but what was typed by then did not fit: never drawn.
+    func testAnAnswerThatDidNotFitWasNotShown() throws {
+        let r = try make()
+        r.c.type(woxiang + "d"); r.model.answer("早點"); r.c.type("k3"); r.c.press(36)
+        XCTAssertEqual(r.sink.records[0].asks.filter { $0.at == 2 }, [.init(at: 2)])
+    }
+
     func testGhostTextThatWasNotDrawnIsNotShown() throws {
         let r = try make(1)  // the fake client gives no place for the overlay
         r.c.type(woxiang); r.model.answer("早點"); r.c.press(36)

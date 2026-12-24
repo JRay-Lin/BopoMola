@@ -301,6 +301,14 @@ final class CoreEngine {
         return (Int(start), Int(length))
     }
 
+    /// Whether `text` could be what the unfinished syllable is about to become: its symbols begin a reading of the first character.
+    func unfinishedMatches(_ text: String) -> Bool {
+        var matches: UInt32 = 0
+        let code = shanjie_engine_unfinished_matches(handle, text, &matches)
+        if code != 0 { Log.shell.error("shanjie_engine_unfinished_matches failed, code \(code)") }
+        return matches == 1
+    }
+
     /// Display unfinished syllables as raw keys without changing arbitration (docs/spec/english-mixed.md §17).
     func setEnglishRawPreedit(_ on: Bool) -> CoreResult {
         var out: UnsafeMutablePointer<ShanjieOutput>?

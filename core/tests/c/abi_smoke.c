@@ -563,6 +563,8 @@ static int run_english(const char *dir) {
     CHECK(1062, shanjie_engine_unfinished_span(e, 0, &len) == 1 && len == 0);
     start = 42;
     CHECK(1063, shanjie_engine_unfinished_span(e, &start, 0) == 1 && start == 0);
+    CHECK(1064, shanjie_engine_unfinished_matches(e, "a", &len) == 0 && len == 0);
+    CHECK(1065, shanjie_engine_unfinished_matches(e, 0, &len) == 1);
   }
   /* A revert through the C ABI: with English mixing on, `o k` (the same column) is the run `ok`, and Space makes the one token. */
   o = 0;

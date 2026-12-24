@@ -484,6 +484,11 @@ int32_t shanjie_engine_set_english_raw_preedit(ShanjieEngine *engine, uint32_t e
 // first-syllable rule, docs/spec/prediction.md §9.2). Both outputs are 0 without unfinished Zhuyin (an open English run is excluded).
 // Returns 1 for any NULL argument; non-NULL outputs are zeroed on error. No ownership transfer, decode or job invalidation.
 int32_t shanjie_engine_unfinished_span(const ShanjieEngine *engine, uint32_t *start, uint32_t *len);
+// Whether `utf8` (NUL-terminated) could be what the unfinished syllable is about to become: *matches is 1 when its symbols begin a
+// one-syllable reading, any the lexicon has, of the text's first character (with several unfinished units of set_abbreviation: each unit and
+// the character in its place). Exact sounds only, whatever set_fuzzy says. 0 without unfinished Zhuyin. The macOS shell keeps the ghost text
+// by it. Returns 1 for any NULL argument, 2 for text that is not UTF-8; a non-NULL output is zeroed on error. Read-only, like unfinished_span.
+int32_t shanjie_engine_unfinished_matches(const ShanjieEngine *engine, const char *utf8, uint32_t *matches);
 
 // fuzzy input (docs/spec/decoder.md §6): set_fuzzy flags are bits 0-3 the four sound pairs (ㄣ/ㄥ, ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ, in that order)
 //   bit 4 the adjacent-key slips and bit 5 the one-symbol slips (docs/spec/decoder.md §6); any other bit returns 2 with the state unchanged. Default 0 at engine creation, and 0 changes

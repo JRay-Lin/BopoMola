@@ -249,6 +249,9 @@ final class FakeClient: TextClient {
     /// after `before + text`.
     var before = ""
     var isNativeField = false
+    /// Where the ghost text's overlay goes; nil: no place for it.
+    var anchor: NSRect?
+    func ghostAnchor(cursor: Int, preedit: String) -> (rect: NSRect, font: NSFont?)? { anchor.map { ($0, nil) } }
     var onInsert: (() -> Void)?
     /// Overrides for the left-context tests: no insertion point, or marked text left over.
     var selectedOverride: NSRange?
