@@ -146,7 +146,14 @@ final class LearningTests: XCTestCase {
         }
         let c = Controller(shell, bundle: "com.apple.TextEdit")
         c.client.before = "$ ls secret.txt 我們今天"
-        XCTAssertEqual(c.readLeft().text, "$ ls secret.txt 我們今天")
+        XCTAssertEqual(c.readLeft().text, "$ ls secret.txt 我們今天"); XCTAssertNil(c.readLeft().line)
+        // The core gets the Han tail in Orca too; the line is only for the ghost text, once the field is known.
+        XCTAssertEqual(LeftContext.mixed, ["com.stablyai.orca"]); XCTAssertTrue(LeftContext.mixed.isSubset(of: LeftContext.terminals))
+        for bundle in LeftContext.terminals {
+            let c = Controller(shell, bundle: bundle)
+            c.client.before = "上一行\n這樣可以，"
+            XCTAssertNil(c.readLeft().text); XCTAssertEqual(c.readLeft().line, LeftContext.mixed.contains(bundle) ? "這樣可以，" : nil, bundle)
+        }
     }
 
     func testNoInsertionPointOrLeftoverMarkedTextMeansNoContext() {

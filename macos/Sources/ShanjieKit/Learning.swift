@@ -1,4 +1,5 @@
 import AppKit
+import ShanjieSettingsKit
 
 // S4 in the shell (docs/spec/learning.md §2, §10): the left context, privacyGate, the
 // learning directory and the menu. R2 holds as in docs/spec/macos-shell.md §6: the context,
@@ -35,6 +36,10 @@ enum LeftContext {
         "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "com.github.wez.wezterm",
         "org.alacritty", "co.zeit.hyper", "com.mitchellh.ghostty", "com.stablyai.orca",
     ]
+
+    /// The terminals that also have ordinary text fields. Their bundle ID does not tell which one is typed into, so the ghost text asks
+    /// (`GhostScreen.field`); until the answer, and for the core always, they are terminals.
+    static let mixed = FieldKind.apps
 
     /// The range to request: at most `maxUTF16` units ending at `insertion`.
     static func range(insertion: Int) -> NSRange {
@@ -234,17 +239,19 @@ extension Session {
     ///
     /// Returns what goes to the core (docs/spec/semantic-rerank.md §5.1: `LeftContext.raw`, or `LeftContext.han` for a terminal app; `bundle` is
     /// this client's bundle ID as the gate read it, no second IPC) and, from the same read, the raw last character for cjk-spacing
-    /// (docs/spec/english-mixed.md §9). Only in memory: never stored or logged. Changes no state.
-    func leftContext(bundle: String?) -> (text: String?, last: Character?) {
+    /// (docs/spec/english-mixed.md §9). `line`: in a `LeftContext.mixed` app, what `text` would be if this is no terminal. Only in memory:
+    /// never stored or logged. Changes no state.
+    func leftContext(bundle: String?) -> (text: String?, last: Character?, line: String?) {
         let selected = client.selectedRange(), marked = client.markedRange()
-        guard selected.location != NSNotFound, marked.location == NSNotFound || marked.length == 0 else { return (nil, nil) }
+        guard selected.location != NSNotFound, marked.location == NSNotFound || marked.length == 0 else { return (nil, nil, nil) }
         let range = LeftContext.range(insertion: selected.location)
-        guard range.length > 0, let reply = client.attributedSubstring(from: range)?.string else { return (nil, nil) }
+        guard range.length > 0, let reply = client.attributedSubstring(from: range)?.string else { return (nil, nil, nil) }
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
         let trim = shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2
-        return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
+        let line = !terminal || bundle.map(LeftContext.mixed.contains) == true ? LeftContext.raw(text, truncated: truncated, trimSpaces: trim) : nil
+        return terminal ? (LeftContext.han(text, truncated: truncated, trimSpaces: trim), text.last, line) : (line, text.last, nil)
     }
 
     /// The menu (docs/spec/macos-shell.md §7 and docs/spec/learning.md §3, §10), in order.

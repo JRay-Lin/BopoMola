@@ -24,6 +24,8 @@ final class TypingLogTests: XCTestCase {
     private final class Screen: GhostScreen {
         var pending: (@MainActor (ScreenText?) -> Void)?
         func read(caret: NSRect, done: @escaping @MainActor (ScreenText?) -> Void) { pending = done }
+        var answer: (@MainActor (FieldKind) -> Void)?
+        func field(_ done: @escaping @MainActor (FieldKind) -> Void) { answer = done }
         func permissions(_ done: @escaping @MainActor (Bool, Bool) -> Void) {}
         func perform(_ action: ScreenAction) {}
     }
@@ -70,6 +72,15 @@ final class TypingLogTests: XCTestCase {
         // Another field.
         r.c.session.activate(); r.c.type(woxiang); r.c.press(36)
         XCTAssertNotEqual(r.sink.records[2].s, one.s)
+    }
+
+    /// The record says what the model was given: the line in Orca's chat box, the Han tail in its terminal.
+    func testTheLeftTextInOrcaIsTheOneTheModelGot() throws {
+        for (kind, left) in [(FieldKind.text, "這個功能不確定"), (.terminal, "確定")] {
+            let r = try make(); r.c.client.bundle = "com.stablyai.orca"; r.c.client.before = "這個功能不確定"
+            r.c.type("j"); r.screen.answer?(kind); r.c.type("i3vu;3"); r.c.press(36)
+            XCTAssertEqual(r.sink.records.map(\.left), [left]); XCTAssertEqual(r.sink.records.first?.asks.last?.at, 2)
+        }
     }
 
     func testAcceptedAndTypedPast() throws {

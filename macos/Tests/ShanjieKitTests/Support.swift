@@ -413,7 +413,7 @@ final class Controller {
     }
 
     /// The session's left-context read with this client's bundle ID, as `send` passes it.
-    func readLeft() -> (text: String?, last: Character?) {
+    func readLeft() -> (text: String?, last: Character?, line: String?) {
         session.leftContext(bundle: client.bundleIdentifier)
     }
 

@@ -162,6 +162,8 @@ final class GhostSpikeTests: XCTestCase {
     private final class FakeScreen: GhostScreen {
         var reads = 0, pending: (@MainActor (ScreenText?) -> Void)?
         func read(caret: NSRect, done: @escaping @MainActor (ScreenText?) -> Void) { reads += 1; pending = done }
+        var fields = 0, answer: (@MainActor (FieldKind) -> Void)?
+        func field(_ done: @escaping @MainActor (FieldKind) -> Void) { fields += 1; answer = done }
         var actions: [ScreenAction] = []
         func permissions(_ done: @escaping @MainActor (Bool, Bool) -> Void) { done(true, false) }
         func perform(_ action: ScreenAction) { actions.append(action) }
@@ -218,6 +220,73 @@ final class GhostSpikeTests: XCTestCase {
         c.type("su3"); XCTAssertEqual(model.prepared, warm, "not warmed for a password field")
         _ = c.press(53); secure = false
         let before = model.forgotten; c.session.deactivate(); XCTAssertGreaterThan(model.forgotten, before)
+    }
+
+    private func orca(_ before: String, secure: @escaping () -> Bool = { false }) throws -> (Shell, Controller, FakeCompleter, FakeScreen) {
+        let (shell, c) = try make(2, secure: secure)
+        let model = FakeCompleter(), screen = FakeScreen(); (shell.ghostCompleter, shell.ghostScreen) = (model, screen)
+        c.client.bundle = "com.stablyai.orca"; c.client.before = before
+        return (shell, c, model, screen)
+    }
+
+    /// Orca holds chat boxes and terminals under one bundle ID: the whole line goes to the model only once the focused element is known.
+    func testOrcasChatBoxGivesTheModelTheWholeLine() throws {
+        let (shell, c, model, screen) = try orca("第一行\n今天好累，")
+        c.type("j"); XCTAssertEqual(screen.fields, 1); XCTAssertEqual(shell.ghostLeft, "", "a terminal until told otherwise")
+        screen.answer?(.text); XCTAssertEqual(shell.ghostLeft, "今天好累，")
+        c.type("i3vu;3"); XCTAssertEqual(model.asked.last, "今天好累，我想"); XCTAssertEqual(screen.fields, 1, "once per composition")
+    }
+
+    func testAnAnswerAfterTheFirstQuestionChangesNothing() throws {
+        let (shell, c, model, screen) = try orca("這個功能不確定")
+        c.type("ji3vu;3"); XCTAssertEqual(model.asked.last, "確定我想"); model.answer("早點"); XCTAssertEqual(shell.ghost, "早點")
+        let asked = model.asked.count
+        screen.answer?(.text); XCTAssertEqual(shell.ghost, "早點"); XCTAssertEqual(shell.ghostLeft, "確定"); XCTAssertNil(shell.ghostLine)
+        _ = c.press(48); XCTAssertEqual(model.asked.count, asked + 1); XCTAssertEqual(model.asked.last, "確定我想早點")
+        // Asked, then too short to ask again.
+        let (s2, c2, m2, screen2) = try orca("這個功能不確定")
+        c2.type("ji3vu;3"); XCTAssertEqual(m2.asked, ["確定我想"]); _ = c2.press(51); XCTAssertNil(s2.ghostAsk)
+        screen2.answer?(.text); XCTAssertEqual(s2.ghostLeft, "確定")
+    }
+
+    func testOrcasTerminalAndAnUnknownFieldKeepTheHanTail() throws {
+        for kind in [FieldKind.terminal, .unknown] {
+            let (shell, c, model, screen) = try orca("舊的指令 ls 不確定")
+            c.type("j"); screen.answer?(kind); screen.answer?(.text); c.type("i3vu;3")
+            XCTAssertEqual(shell.ghostLeft, "確定"); XCTAssertEqual(model.asked, ["確定我想"])
+        }
+        // No helper: the same.
+        let (shell, c, model, _) = try orca("這個功能不確定"); shell.ghostScreen = nil
+        c.type("ji3vu;3"); XCTAssertEqual(model.asked.last, "確定我想")
+        // Only Orca is asked about.
+        for bundle in LeftContext.terminals.subtracting(LeftContext.mixed).union(["com.apple.TextEdit"]) {
+            let (_, c, _, screen) = try orca("這個功能不確定"); c.client.bundle = bundle
+            c.type("ji3vu;3"); XCTAssertEqual(screen.fields, 0, bundle)
+        }
+    }
+
+    /// Neither a later composition nor a field behind the gate gets the line.
+    func testALateAnswerAboutTheFieldIsDropped() throws {
+        var secure = false
+        let (shell, c, model, screen) = try orca("這個功能不確定", secure: { secure })
+        c.type("j"); let late = screen.answer
+        c.type("i3"); _ = c.press(36); c.client.before = "另外一行不清楚"
+        late?(.text); XCTAssertNil(shell.ghostLine, "the composition ended")
+        c.type("j"); late?(.text); XCTAssertEqual(shell.ghostLeft, "楚我")
+        let asked = model.asked.count; secure = true
+        screen.answer?(.text); XCTAssertNotEqual(shell.ghostLeft, "另外一行不清楚我"); XCTAssertNil(shell.ghostLine); XCTAssertEqual(model.asked.count, asked)
+        _ = c.press(53); _ = c.press(53); c.type("su3"); XCTAssertEqual(screen.fields, 2, "not asked in a password field")
+    }
+
+    func testTheFieldIsToldFromItsRoleAndClasses() {
+        XCTAssertEqual(FieldKind.of(role: "AXTextField", subrole: nil, classes: ["xterm-helper-textarea"]), .terminal)
+        XCTAssertEqual(FieldKind.of(role: "AXTextArea", subrole: nil, classes: ["ProseMirror"]), .text)
+        XCTAssertEqual(FieldKind.of(role: "AXTextArea", subrole: nil, classes: ["tiptap", "ProseMirror", "ProseMirror-focused"]), .text)
+        XCTAssertEqual(FieldKind.of(role: "AXTextArea", subrole: nil, classes: ["sr-only"]), .unknown, "Orca's other hidden fields")
+        XCTAssertEqual(FieldKind.of(role: "AXTextArea", subrole: nil, classes: []), .unknown)
+        XCTAssertEqual(FieldKind.of(role: "AXTextArea", subrole: nil, classes: nil), .unknown, "the classes could not be read")
+        XCTAssertEqual(FieldKind.of(role: "AXTextField", subrole: "AXSecureTextField", classes: ["ProseMirror"]), .unknown)
+        for role in ["AXWebArea", "AXGroup", nil] { XCTAssertEqual(FieldKind.of(role: role, subrole: nil, classes: ["ProseMirror"]), .unknown) }
     }
 
     func testTheSettingsWindowShowsAndAsksForThePermissions() throws {

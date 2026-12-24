@@ -77,6 +77,8 @@ public final class TypingLog {
     func newField() { field += 1; draft = nil }
 
     func begin(left: String) { if enabled { draft = Draft(left: left) } }
+    /// The model will be given `left` instead; it was not asked yet.
+    func replace(left: String) { draft?.left = left }
     func drop() { draft = nil }
 
     /// The model is asked with `typed` in the composition.

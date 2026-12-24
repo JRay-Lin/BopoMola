@@ -371,6 +371,18 @@ final class ScreenAdapter: GhostScreen {
         }
     }
 
+    func field(_ done: @escaping @MainActor (FieldKind) -> Void) {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        let begin = ContinuousClock.now
+        let proxy = connection.remoteObjectProxyWithErrorHandler { e in
+            ghostLog.notice("GHOST field error \((e as NSError).code)")
+        } as? ScreenReading
+        proxy?.field(pid: app.processIdentifier) { code in
+            ghostLog.notice("GHOST field kind=\(code) total=\((ContinuousClock.now - begin) / .milliseconds(1))")
+            Task { @MainActor in done(FieldKind(rawValue: code) ?? .unknown) }
+        }
+    }
+
     func permissions(_ done: @escaping @MainActor (Bool, Bool) -> Void) {
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in } as? ScreenReading
         proxy?.permissions { a, s in Task { @MainActor in done(a, s) } }

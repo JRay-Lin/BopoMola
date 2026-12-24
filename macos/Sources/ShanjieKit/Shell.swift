@@ -69,6 +69,8 @@ extension GhostCompleter {
 @MainActor
 public protocol GhostScreen: AnyObject {
     func read(caret: NSRect, done: @escaping @MainActor (ScreenText?) -> Void)
+    /// What kind of field is typed into. Not called when the helper does not answer.
+    func field(_ done: @escaping @MainActor (FieldKind) -> Void)
     /// Not called when the helper does not answer.
     func permissions(_ done: @escaping @MainActor (_ accessibility: Bool, _ screen: Bool) -> Void)
     func perform(_ action: ScreenAction)
@@ -1206,6 +1208,10 @@ public final class Shell {
     /// The text before the composition (nil: not to be read, so the model gets nothing), accepted model text shown after the
     /// composition, and the last answered or running request.
     var ghostLeft: String?
+    /// The whole line before the composition, while it is not known whether the field is a terminal (`LeftContext.mixed`).
+    var ghostLine: String?
+    /// Drops the answer about the field of an earlier composition.
+    var ghostFieldID = 0
     /// docs/spec/privacy.md §5.1, for the app being typed into.
     public var ghostMayAsk: Bool { owner.map { learningPause(bundle: $0.bundle) == nil } ?? false }
     /// The composition is in Safari's own address bar, which completes in the same place: the list is shown instead.
@@ -2813,11 +2819,27 @@ public final class Session {
         }
     }
 
+    /// Whether this is an ordinary field of an app that also has terminals: then the model gets the whole line, as in any other app. No key
+    /// waits for the answer. Once the model was asked the text before the composition stays what it was, so the answers, the accepted text and
+    /// the typing log all belong to one. The core's left context does not change.
+    private func askField() {
+        guard ghostMode != 0, let screen = shell.ghostScreen, shell.ghostLine != nil else { shell.ghostLine = nil; return }
+        let id = shell.ghostFieldID
+        screen.field { [weak self] kind in
+            guard let self, self.shell.ghostFieldID == id, let line = self.shell.ghostLine else { return }
+            self.shell.ghostLine = nil
+            guard kind == .text, self.shell.owner === self, self.shell.composing else { return }
+            guard self.shell.ghostMayAsk else { return self.dropGhost() }
+            self.shell.ghostLeft = line
+            self.shell.typingLog?.replace(left: line)
+        }
+    }
+
     /// The gate of docs/spec/privacy.md §5.1 closed during the composition.
     private func dropGhost() {
         shell.forgetScreen()
         shell.typingLog?.drop()
-        (shell.ghostAsk, shell.ghostSaid, shell.ghostLeft) = (nil, nil, nil)
+        (shell.ghostAsk, shell.ghostSaid, shell.ghostLeft, shell.ghostLine) = (nil, nil, nil, nil)
         redraw()
     }
 
@@ -2850,6 +2872,7 @@ public final class Session {
         let context = left + typed.text + shell.ghostTail
         if shell.ghostAsk?.context != context {
             shell.ghostAsk = (context, nil)
+            shell.ghostLine = nil  // too late for it: `askField`
             let screen = shell.ghostSeen?.text?.about(context) ?? ""
             shell.typingLog?.ask(typed: typed.text + shell.ghostTail, screen: screen)
             completer.complete(context, screen: screen) { [weak self] raw in
@@ -3167,7 +3190,8 @@ public final class Session {
         if !shell.composing && shell.candidateSelected < 0 {
             spacingPrev = nil
             shell.typingLog?.drop()
-            shell.ghostLeft = nil
+            (shell.ghostLeft, shell.ghostLine) = (nil, nil)
+            shell.ghostFieldID += 1
             shell.ghostSeenAsked = false
             if paused || shell.ghostSeen?.app != bundle || shell.ghostSeen.map({ ContinuousClock.now - $0.at > .seconds(3) }) == true { shell.forgetScreen() }
             shell.ghostOff = GhostSpike.mode != 0 && bundle?.hasPrefix("com.apple.Safari") == true && client.isNativeField
@@ -3175,6 +3199,8 @@ public final class Session {
                 let read = paused ? nil : leftContext(bundle: bundle)
                 shell.ghostLeft = read.map { $0.text ?? "" }
                 if let left = shell.ghostLeft { shell.typingLog?.begin(left: left) }
+                shell.ghostLine = read?.line
+                askField()
                 if read != nil, ghostMode != 0 { shell.ghostCompleter?.prepare() }
                 spacingPrev = read?.last
                 let code = engine.setLeftContext(read?.text)
@@ -3235,7 +3261,7 @@ public final class Session {
         }
         if o.preedit.isEmpty { shell.typingLog?.drop() }
         lastOutput = o
-        if o.preedit.isEmpty { shell.ghostTail = "" }
+        if o.preedit.isEmpty { (shell.ghostTail, shell.ghostLine) = ("", nil) }
         let tail = shell.ghostTail
         let typed = ghostMode == 0 ? nil : finished(o)
         var ghost = modelGhost(o, typed: typed)
