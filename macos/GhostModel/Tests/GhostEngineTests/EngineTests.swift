@@ -3,7 +3,7 @@ import GhostWire
 import XCTest
 @testable import GhostEngine
 
-/// Needs data/ghost/ghost-1.7b and build/mlx.metallib (scripts/spike-screen.sh makes it). reference.json: tokens from Hugging Face
+/// Needs data/ghost/ghost-1.7b-v3 and build/mlx.metallib (scripts/spike-screen.sh makes it). reference.json: tokens from Hugging Face
 /// `tokenizers`, answers from mlx-lm with the same model file; the texts are invented.
 final class EngineTests: XCTestCase {
     struct Reference: Decodable {
@@ -13,7 +13,7 @@ final class EngineTests: XCTestCase {
     }
     static let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     static let root = here.appendingPathComponent("../../../..").standardizedFileURL
-    static let folder = root.appendingPathComponent("data/ghost/ghost-1.7b"), files = root.appendingPathComponent("data/ghost-model.tsv")
+    static let folder = root.appendingPathComponent("data/ghost/ghost-1.7b-v3"), files = root.appendingPathComponent("data/ghost-model.tsv")
     static let reference = Result { try JSONDecoder().decode(Reference.self, from: Data(contentsOf: here.appendingPathComponent("reference.json"))) }
     nonisolated(unsafe) static let engine = Result {
         GhostEngine.useKernels(root.appendingPathComponent("build/mlx.metallib"))
