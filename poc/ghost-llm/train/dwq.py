@@ -24,10 +24,8 @@ random.Random(9).shuffle(rows)
 
 
 def item(r):
-    p = tok.encode(prompt(r["ctx"], r["screen"], r["after"]), add_special_tokens=False)
-    tail = len(tok.encode(prompt(r["ctx"]), add_special_tokens=False))
-    ids = p + tok.encode(r["cont"], add_special_tokens=False) + [eos]
-    return ids, max(1, len(p) - tail)  # 只比前文與續寫那一段
+    """dwq_quantize 比對整段文字，沒有「只比續寫」的選項。"""
+    return tok.encode(prompt(r["ctx"], r["screen"], r["after"]) + r["cont"], add_special_tokens=False) + [eos], 0
 
 
 items = [item(r) for r in rows[:n + 32]]
