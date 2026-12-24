@@ -5,18 +5,19 @@ import sys
 import build2
 from build2 import AFTER, BEFORE, MOST, gaps, window
 
-text = "明天的會議改到下午三點，請大家準時參加。\n結束以後我們一起去吃火鍋，我來訂位。\n有問題再跟我說"
 seen = set()
-for _ in range(60):
+for i in range(60):
+    text = f"明天的會議改到下午{i}點，請大家準時參加。\n結束以後我們一起去吃火鍋，我來訂位。\n有問題再跟我說"
+    assert gaps(text, 9) == gaps(text, 9)
     for kind, ctx, cont, after in gaps(text, 9):
         seen.add(kind)
-        if kind in ("句中", "不必補"):
+        if kind == "句中":
             assert ctx + cont + after == text, (ctx, cont, after)
-        assert (cont == "") == (kind == "不必補")
+        assert cont
         assert "\n" not in cont and text.startswith(ctx + cont)
         if kind == "行尾":
             assert after == "" or after[0] == "\n"
-assert seen == {"句中", "不必補", "行尾"}
+assert seen == {"句中", "行尾"}
 lines = [f"第{i}行的內容" for i in range(200)]
 for goal in (50, 400, 1000):
     w = window(lines, "第77行", goal)

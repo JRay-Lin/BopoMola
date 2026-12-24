@@ -12,12 +12,12 @@ from pathlib import Path
 import jieba
 
 import build
-from build import CN, DANGLE, HAN, PUNC, grams, noise, norm, ok, take
+from build import CN, DANGLE, HAN, PUNC, grams, half, noise, norm, take
 
 R = random.Random(23)
 MOST, BEFORE, AFTER = 1000, 160, 80
 # 各類占比；帶後文又要看畫面的（pick、swap、有下一行的填空）要夠多，否則會學成「有後文就不看畫面」
-SHARE = {"舊短": .15, "舊長": .17, "長填空": .17, "草稿": .15, "句中": .10, "不必補": .05, "衝突": .09, "換事實": .05, "二選一": .07}
+SHARE = {"舊短": .12, "舊長": .10, "長填空": .13, "草稿": .10, "句中": .08, "缺字": .12, "常識": .10, "不必補": .08, "不必補缺字": .05, "衝突": .05, "換事實": .03, "二選一": .04}
 
 
 def size():
@@ -79,16 +79,15 @@ def words(s):
 
 
 def gaps(text, n):
-    """從一段完整的文字切出 (種類, 前文, 續寫, 後文)。"""
+    """從一段完整的文字切出 (種類, 前文, 續寫, 後文)。同一段文字每次切的位置都一樣，need.py 才對得上。"""
+    r = random.Random(hashlib.md5(text.encode()).hexdigest())
     ws, out = words(text), []
     spots = [k for k in range(1, len(ws)) if ws[k][0] >= 2 and ws[k][1][0] not in PUNC + "\n" and text[ws[k][0] - 1] not in " 　\n"]
-    for k in R.sample(spots, min(n, len(spots))):
-        p, x = ws[k][0], R.random()
+    for k in r.sample(spots, min(n, len(spots))):
+        p = ws[k][0]
         line_end = text.find("\n", p)
-        if x < .22:  # 前後已經接得起來
-            out.append(("不必補", text[:p], "", text[p:]))
-        elif x < .75:  # 同一行後面還有字：剛好補滿缺的那一塊
-            got, goal = "", R.choice((2, 4, 6, 8))
+        if r.random() < .72:  # 同一行後面還有字：剛好補滿缺的那一塊
+            got, goal = "", r.choice((2, 4, 6, 8))
             for _, w in ws[k:]:
                 if w[0] in PUNC + "\n" or (got and len(got) + len(w) > goal):
                     break
@@ -97,10 +96,19 @@ def gaps(text, n):
             if got and rest and len(got) <= 10 and (len(got) >= 2 or HAN.match(got)):
                 out.append(("句中", text[:p], got, rest))
         else:
-            cont = take([w for _, w in ws[k:]] if line_end < 0 else [w for q, w in ws[k:] if q < line_end], R.choice((5, 8, 8)))
+            cont = take([w for _, w in ws[k:]] if line_end < 0 else [w for q, w in ws[k:] if q < line_end], r.choice((5, 8, 8)))
             if cont:
-                out.append(("行尾", text[:p], cont, text[line_end:] if line_end > 0 and R.random() < .8 else ""))
+                out.append(("行尾", text[:p], cont, text[line_end:] if line_end > 0 and r.random() < .8 else ""))
     return out
+
+
+def holes(docs):
+    """「前半｜挖掉的字｜後半」"""
+    for d in docs:
+        for l in d["text"].splitlines() if d["kind"] == "hole" else ():
+            p = [half(norm(y)) for y in l.split("｜")]
+            if len(p) == 3 and 2 <= len(p[0]) <= 45 and 1 <= len(p[1]) <= 8 and 2 <= len(p[2]) <= 45 and not CN.search(l) and p[1] not in p[2] and p[1] not in DANGLE:
+                yield p
 
 
 def split_screen(text, tag):
@@ -114,6 +122,8 @@ def main():
     for n in ("old", "synth", "checked", "messages", "dict"):
         a.add_argument("--" + n, required=True)
     a.add_argument("--evals", nargs="+", required=True)
+    a.add_argument("--dump", help="只寫出挖掉一塊之後的文字，給 need.py")
+    a.add_argument("--whole", help="need.py 的輸出：挖掉也通順的")
     o = a.parse_args()
     jieba.set_dictionary(o.dict)
     src = (Path(__file__).parent / "synth.py").read_text(encoding="utf-8")
@@ -125,12 +135,21 @@ def main():
     docs = [json.loads(l) for p in o.synth.split(",") for l in open(p, encoding="utf-8")]
     checked = [json.loads(l) for p in o.checked.split(",") for l in open(p, encoding="utf-8")]
     old = [json.loads(l) for l in open(o.old, encoding="utf-8")]
-    scen, daily, slot, _ = build.parse(o.messages)
+    scen, daily, slot, opened = build.parse(o.messages + "," + o.synth)
+    blanks = list(holes(docs))
     longs = [(d, *split_screen(d["text"], "訊息")) for d in docs if d["kind"] == "long" and not CN.search(d["text"])]
     drafts = [(d, *split_screen(d["text"], "草稿")) for d in docs if d["kind"] == "draft" and not CN.search(d["text"])]
     longs, drafts = ([x for x in v if x[1] and x[2]] for v in (longs, drafts))
     pool = Pool([x["lines"] for x in scen + slot] + [s[i:i + 9] for _, s, _ in longs + drafts for i in range(0, len(s), 9)])
     rows, drop = {k: [] for k in SHARE}, Counter()
+    bodies = [("\n".join(norm(l) for l in b.splitlines()).strip(), lines) for _, lines, b in drafts]
+    bodies = [(b, lines) for b, lines in bodies if len(b) >= 30 and "[" not in b]
+    say = [(m, x["lines"]) for x in scen for m in x["msgs"]] + [(m, None) for m, _ in daily]
+    if o.dump:
+        t = {c + a for v, n in ((bodies, 9), (say, 2)) for b, _ in v for k, c, _, a in gaps(b, n) if k == "句中"} | {a + b for a, _, b in blanks}
+        json.dump([x[-BEFORE - AFTER:] for x in sorted(t)], open(o.dump, "w", encoding="utf-8"), ensure_ascii=False)
+        return print(len(t), "段")
+    whole = set(json.load(open(o.whole, encoding="utf-8")))
 
     def add(bucket, kind, ctx, cont, after, screen, group):
         if any(cont.endswith(after[:n]) for n in range(1, min(len(cont), len(after)) + 1)):
@@ -179,21 +198,39 @@ def main():
         x = R.random()
         return out if x < .3 else [""] if x < .4 else [other()] if x < .65 else [out[0], other()] if x < .9 else [other(), ""]
 
-    for d, lines, body in drafts:
-        body = "\n".join(norm(l) for l in body.splitlines()).strip()
-        if len(body) < 30 or "[" in body:
-            continue
-        for kind, ctx, cont, after in gaps(body, 9):
-            for s in screens(lines, ctx, cont, after, body):
-                add("不必補" if kind == "不必補" else "草稿", "草稿" + kind, ctx, cont, after, s, body[:40])
-    say = [(m, x["lines"]) for x in scen for m in x["msgs"]] + [(m, None) for m, _ in daily]
-    R.shuffle(say)
-    for m, own in say:
-        for kind, ctx, cont, after in gaps(m, 2):
-            if kind == "行尾":
-                continue
-            for s in screens(own or R.choice(pool.blocks), ctx, cont, after, m):
-                add("不必補" if kind == "不必補" else "句中", "單句" + kind, ctx, cont, after, s, m)
+    def both(bucket, name, ctx, cont, after, shows, group):
+        """缺字的一筆，配上同一個位置、同樣畫面、不缺字的一筆。挖掉也通順的，只教它停。"""
+        stop = "不必補缺字" if bucket == "缺字" else "不必補"
+        if (ctx + after)[-BEFORE - AFTER:] in whole:
+            drop["挖掉也通順"] += 1
+            for s in shows[:1]:
+                add(stop, name + "本來就通", ctx, "", after, s, group)
+            return
+        for s in shows:
+            add(bucket, name, ctx, cont, after, s, group)
+            add(stop, name + "不必補", ctx, "", cont + after, s, group)
+            if R.random() < .4:  # 停在缺字的後面也一樣
+                add(stop, name + "補完", ctx + cont, "", after, s, group)
+
+    for v, n, bucket in ((bodies, 9, "草稿"), (say, 2, "句中")):
+        for body, own in v:
+            for kind, ctx, cont, after in gaps(body, n):
+                shows = screens(own or R.choice(pool.blocks), ctx, cont, after, body)
+                if kind == "句中":
+                    both(bucket, bucket, ctx, cont, after, shows, body[:40])
+                elif bucket == "草稿":
+                    for s in shows:
+                        add("草稿", "草稿行尾", ctx, cont, after, s, body[:40])
+
+    def far(ans):
+        return noise(pool.grow(R.choice(pool.blocks), R.randint(400, MOST), ans, strict=True))
+
+    for a_, b_, c_ in blanks:
+        if (a_ + c_)[-BEFORE - AFTER:] not in whole:
+            both("缺字", "缺字", a_, b_, c_, ["", far(b_)] if R.random() < .5 else [far(b_)], a_)
+    for a_, b_, _ in opened:
+        for s in ["", far(b_)] if R.random() < .5 else [far(b_)]:
+            add("常識", "常識", a_, b_, next_line(.15), s, a_)
 
     for x in checked:
         own = [norm(l) for l in x["screen"].split("/") if l.strip()]
@@ -253,16 +290,13 @@ def main():
                 drop["和題庫重疊"] += 1
                 continue
             good.append(r)
-        # 同組的樣本留在一起，整組抽
-        order = list(dict.fromkeys(r["group"] for r in good))
-        R.shuffle(order)
-        rank = {g: i for i, g in enumerate(order)}
-        good.sort(key=lambda r: rank[r["group"]])
+        # 依同一個順序取：同組的樣本，以及分在不同類的成對樣本，會一起進來
+        good.sort(key=lambda r: r["group"])
         want = int(o.total * SHARE[k])
         print(f"{k}\t有 {len(good)}\t要 {want}\t取 {min(want, len(good))}")
         out += good[:want]
     R.shuffle(out)
-    valid = {g for g in {r["group"] for r in out} if int(g, 16) % 100 < 2}
+    valid = {g for g in {r["group"] for r in out} if int(g[-4:], 16) % 100 < 2}
     Path(o.out).mkdir(parents=True, exist_ok=True)
     parts = {"valid": [r for r in out if r["group"] in valid][:800], "train": [r for r in out if r["group"] not in valid]}
     for n, p in parts.items():

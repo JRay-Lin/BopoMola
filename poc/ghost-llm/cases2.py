@@ -1,4 +1,4 @@
-"""把 bank/*.txt 組成題目。python3 cases2.py → dev2.json、sealed2.json。畫面是一行行帶座標的文字，由 eval2.py 依各模型的挑法取用。"""
+"""把 bank/*.txt 組成題目。python3 cases2.py → dev2.json、sealed2.json、sealed3.json。畫面是一行行帶座標的文字，由 eval2.py 依各模型的挑法取用。"""
 import json
 import random
 import re
@@ -92,9 +92,9 @@ def check(cases):
 
 
 if __name__ == "__main__":
-    made = {n: build(n, s) for n, s in (("dev2", 21), ("sealed2", 22))}
+    made = {n: build(n, s) for n, s in (("dev2", 21), ("sealed2", 22), ("sealed3", 23))}
     grams = lambda cs: {x[i:i + 8] for c in cs for x in re.split("\n", c["ctx"] + "\n" + c["after"]) for i in range(len(x) - 7)}
-    print("兩份重疊的 8 字片段", grams(made["dev2"]) & grams(made["sealed2"]))
+    print("封存題庫和前面重疊的 8 字片段", grams(made["sealed3"]) & (grams(made["dev2"]) | grams(made["sealed2"])), grams(made["dev2"]) & grams(made["sealed2"]))
     for n, cs in made.items():
         if wrong := check(cs):
             print(n, *wrong, sep="\n")
