@@ -22,7 +22,13 @@ def ask(c, o):
         ctx = c["ctx"].split("\n")[-1][-64:]
         s = (screen.about(parts, ctx, c["caret"]) if o.mode == "old" else screen.fixed(parts, c["caret"], o.limit)) if parts else ""
         return prompt(ctx, s.replace("<", "").replace(">", "")), s
-    s = screen.fixed(parts, c["caret"], o.limit) if parts else ""
+    if not parts:
+        s = ""
+    elif o.pick == "near":
+        s = screen.fixed(parts, c["caret"], o.limit)
+    else:  # 依相關度挑一次；half：句子打到一半時挑好，之後就不再換
+        known = c["ctx"][:len(c["ctx"]) // 2] if o.pick == "half" else c["ctx"]
+        s = screen.about(parts, known, c["caret"], o.limit).replace("<", "").replace(">", "")
     return prompt(c["ctx"][-o.before:], s, "" if o.no_after else c["after"][:o.after]), s
 
 
@@ -31,6 +37,7 @@ if __name__ == "__main__":
     a.add_argument("model"), a.add_argument("cases"), a.add_argument("out"), a.add_argument("--adapter")
     a.add_argument("--mode", default="new", choices=("old", "oldlong", "new")), a.add_argument("--only")
     a.add_argument("--limit", type=int, default=800), a.add_argument("--before", type=int, default=160), a.add_argument("--after", type=int, default=80)
+    a.add_argument("--pick", default="near", choices=("near", "about", "half"))
     a.add_argument("--no-after", action="store_true")
     o = a.parse_args()
     model, tok = load(o.model, adapter_path=o.adapter)
