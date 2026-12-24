@@ -2,7 +2,9 @@
 
 這份寫的是現在的行為。
 
-預測列是候選窗位置上的一排候選：還沒選完字的時候，從已打的按鍵猜使用者要打的詞，讓使用者用 Tab 或滑鼠直接選。它只在載入語言模型時存在，由核心（`core/src/predict.rs` 與 `core/src/engine.rs` 的 `recompute_pred`）算出，殼只負責畫。數字與英文脈絡下的預測列（數字後面、英文單字後面）用同一個機制，規則見 `docs/spec/english-mixed.md`；候選窗的一般規則見 `docs/spec/keys-and-composition.md`；選字記憶的資料格式與衰減見 `docs/spec/learning.md`。
+預測列是候選窗位置上的一排候選：還沒選完字的時候，從已打的按鍵猜使用者要打的詞，讓使用者用 Tab 或滑鼠直接選。它只在載入語言模型時存在，由核心（`core/src/predict.rs` 與 `core/src/engine.rs` 的 `recompute_pred`）算出，殼只負責畫。**macOS 殼只用英文段的列（§3.5），不用中文的**：它送 §7 的模式 2，沒有可省略韻母，也不用背景計算；↓ 與空白開的同音候選窗不帶預測項（`docs/spec/macos-shell.md` §14）。下面寫中文預測列的地方指核心與其他平台的殼。
+
+數字與英文脈絡下的預測列（數字後面、英文單字後面）用同一個機制，規則見 `docs/spec/english-mixed.md`；候選窗的一般規則見 `docs/spec/keys-and-composition.md`；選字記憶的資料格式與衰減見 `docs/spec/learning.md`。
 
 ## 1. 輸出與顯示條件
 
@@ -127,7 +129,7 @@
 5. 組合：head = L 裡權重 > 0 的項目（照 L 的順序）加 L 前 3 個位置（`PREDICT_LONG_CAP = 3`）裡權重 0 的項目；tail = L 其餘權重 0 的項目；整串 = head、游標起點的項目、tail、詞中間起點的項目（由遠到近）。
 6. 排序：依權重由大到小做穩定排序，學過的項目排到最前面。
 7. 去重（同一個詞留第一個）並取前 9 個。
-8. 小模型排序：只在背景模式（§12，`set_pred_async` 開）、殼打開了 `set_pred_model`（`Engine::set_pred_model`，C ABI `shanjie_engine_set_pred_model`，預設關；macOS 殼只在背景模式而且診斷偏好鍵 `predictionModel` 為真時打開（沒有這個鍵算關，`docs/spec/macos-shell.md` §14.1），Windows 與 Linux 的殼不開，§12.2），而且語意校正生效時（`Engine::jobs_on`：載入了會意 `tinylm.sjtl`、語意校正開、降權表開；`docs/spec/semantic-rerank.md` §1.2）。學過的項目（權重 > 0）留在前面、順序不變，其餘項目依會意給的每字對數機率（`log10 P(詞 | 前文) ÷ 字數`）由大到小做穩定排序（相同的值保留第 7 步的順序）。「前文」是左前文接上組字區在該項目起點之前顯示的字（`PQuery::before`，規劃時算好）；左前文取語意校正工作讀的那份（模型宣告左前文長度時是 `left_full`，否則是 `left`；`docs/spec/semantic-rerank.md` §5.2）。分數在工作裡算（`PredJob::run` 的 `score_hits`，背景執行緒）：每個起點最多提出 `PREDICT_MAX` 個詞（決定該起點的鍵長，`key_for_pred`）：它查詢的前 `PREDICT_MAX` 個結果去掉該起點目前顯示的字（第 3 步本來就會濾掉）後去重；縮寫的各切法共用游標起點，先照第 3 步的規則合併（同一個詞留後繼類、分數高的那個，再依後繼類、分數、字數、讀音、詞排序）再取前 `PREDICT_MAX` 個（第 2 步只為了權重才留更後面的結果，而學過的項目不重排，所以它們不需要分數），規劃時每個起點的學習權重若已知（`PQuery::weights`：門檻掃描學習紀錄時順便記下每個相符讀音的 `lookup` 結果；`scan_gate` 關時沒有掃描，為 `None`），工作先自己跑第 2 到 7 步（`assemble_row`，與 `finish_pred` 共用同一個函式），只對最後列上未學過的項目打分，未學過的少於 2 個或列裡有英文項目時整列不跑模型；權重未知時照舊對提出的詞全部打分。每個有詞要打的起點各呼叫一次 `TinyLm::ll_pred_at`（語意校正工作用的共用前綴路徑；用預測列自己的暫存 `pred_scratch`，第一次用到才配置，從不借給重排工作；被另一個共用同一模型的預測列工作占著時，或規劃之後有引擎清過前文時回 `None`），鍵用 `key_for_pred`、長度取該起點最長的詞，只在這個執行緒上算（`rowpool::scope(None, …)`，不進重排的執行緒池）。`key_for_pred` 是起點前文的 `key_for_len`，但前文超過 `PRED_KEY_MAX`（55）個字時先從開頭切掉最少幾個整段 `PRED_KEY_STEP`（16）個字，讓剩下的不超過 55 個字；所以前文變長時，鍵的開頭每 16 個字才移動一次，而不是每個字都移動（重排工作照舊用整段前文的 `key_for_len`）。跨鍵前綴快取：`pred_scratch` 留著上一次呼叫算過的最長那個前綴（它的 token、每層的 K／V 列、最後一層之後每列的殘差；`PredCache` 的 `toks`／`kv`／`x`，固定一份，只配給 `pred_scratch`；那次呼叫最長的前綴整段都是留著的列時，留著的不換），下一次呼叫的每個前綴與它相同的開頭幾列直接從它讀（不複製），只算後面的列，`kv` 只放算出來的列；留著的前綴在 Pass 2 讀完之後才換成這次的（換之前先把長度設為 0，中途停下或鎖中毒都不會留下寫一半的快取，中毒時也不沿用）；位置編碼是絕對位置，前綴相同的列算出的值本來就相同，所以分數與從空的暫存算逐位元相同（Apple Accelerate 上這只對 `d >= APPLE_PREFIX_KV_MIN_D` 的模型成立，較小的模型照舊走 `ll_batch`、不用快取；`docs/spec/semantic-rerank.md` §3.2）。用快取時不看 `MIN_SAVED_PREFIX_ROWS`，一律走拆開的三趟。快取隨 `pred_scratch` 由 `trim_memory()` 回收或隨模型釋放；引擎清前文（送出、Esc、重置等，`clear_left`）或把前文設為空（`set_left_context("")`）時一併忘掉（`TinyLm::forget_pred_prefix`：快取的世代 `pred_epoch` 加一、長度設為 0、每個寫過的 token 格填 0；預測列工作正占著 `pred_scratch` 時，由它的借用在歸還前忘掉、解鎖後再檢查一次）。工作規劃時記下 `pred_epoch`（`PredPlan::epoch`），呼叫時（一開始與拿到鎖之後各一次）世代已經變了就不打分、也不留它的前文，不論候選是什麼（空的、太長的也是）。一次呼叫的候選超過 `PREDICT_MAX` 個時（只有直接呼叫的程式會；引擎的起點不超過）每 `PREDICT_MAX` 個一批算，照原順序接起來。語意校正優先：每個重排工作從規劃（`Engine::key` 等）起就計入模型的 `rerank_pending`（`RerankPending`，跨所有共用這個 `Arc<TinyLm>` 的引擎），跑完、沒跑就被替換或丟棄、或 panic 時歸還；同一個工作可以再跑（`shanjie_rerank_run`），每次執行期間另外計入一筆，那次跑完（含 panic）就歸還；所以和它同一鍵規劃的預測列工作，不論殼先取哪個工作，都讓重排先用模型。每一段都是確定的空工作時核心不產生重排工作（`docs/spec/semantic-rerank.md` §6.1），那一鍵的預測列工作就直接用模型；macOS 殼在同一個 session 與引擎有重排工作時先把預測列工作留著，重排做完才交給佇列（`docs/spec/macos-shell.md` §14.2），所以那份工作打分時不會撞上重排。每個起點呼叫模型前都檢查：引擎若已經規劃了更新的列（共享的 `pred_live` 不等於工作的世代）、有重排工作待跑或在跑（`TinyLm::rerank_pending`），或 `pred_scratch` 被占用，就整列放棄模型、維持第 7 步的順序（這份結果反正會過期，或重排比較要緊）；重排改了顯示時，套用後重新規劃的列（§12.5）在重排跑完之後才打分。套用時（`finish_pred`）只查分數排序，主執行緒不跑模型；只有交給背景執行緒的工作（`refresh_pred`）會用模型（`plan_pred` 的 `background`）；在主執行緒上算的列（`recompute_pred`，包括讀列的鍵當場補算欠著的列，§12.4）不跑模型，是第 7 步的順序。規劃時就不用模型的情況：同步模式、`set_pred_model` 關、有任何起點是依英文詞前文或數字前文查的（`PCall::English`，`docs/spec/english-mixed.md` 的英文後接詞表；`PCall::Digits`，同一份文件 §7.6 的數字後接詞；那種列有自己的順序）、有任何起點前面的文字不是空的而且最後一個字不是漢字（例如英文 token 或數字之後；判斷同 `is_han`）。套用時列裡有英文項目（§3.5）、不到 2 個未學過的項目、或有未學過的項目沒有分數（模型回錯或工作過期）時，列維持第 7 步的結果。程式在 `core/src/engine.rs` 的 `PredJob::score_hits` 與 `order_pred_by_model`。
+8. 小模型排序：只在背景模式（§12，`set_pred_async` 開）、殼打開了 `set_pred_model`（`Engine::set_pred_model`，C ABI `shanjie_engine_set_pred_model`，預設關；目前沒有殼打開它，§12.2），而且語意校正生效時（`Engine::jobs_on`：載入了會意 `tinylm.sjtl`、語意校正開、降權表開；`docs/spec/semantic-rerank.md` §1.2）。學過的項目（權重 > 0）留在前面、順序不變，其餘項目依會意給的每字對數機率（`log10 P(詞 | 前文) ÷ 字數`）由大到小做穩定排序（相同的值保留第 7 步的順序）。「前文」是左前文接上組字區在該項目起點之前顯示的字（`PQuery::before`，規劃時算好）；左前文取語意校正工作讀的那份（模型宣告左前文長度時是 `left_full`，否則是 `left`；`docs/spec/semantic-rerank.md` §5.2）。分數在工作裡算（`PredJob::run` 的 `score_hits`，背景執行緒）：每個起點最多提出 `PREDICT_MAX` 個詞（決定該起點的鍵長，`key_for_pred`）：它查詢的前 `PREDICT_MAX` 個結果去掉該起點目前顯示的字（第 3 步本來就會濾掉）後去重；縮寫的各切法共用游標起點，先照第 3 步的規則合併（同一個詞留後繼類、分數高的那個，再依後繼類、分數、字數、讀音、詞排序）再取前 `PREDICT_MAX` 個（第 2 步只為了權重才留更後面的結果，而學過的項目不重排，所以它們不需要分數），規劃時每個起點的學習權重若已知（`PQuery::weights`：門檻掃描學習紀錄時順便記下每個相符讀音的 `lookup` 結果；`scan_gate` 關時沒有掃描，為 `None`），工作先自己跑第 2 到 7 步（`assemble_row`，與 `finish_pred` 共用同一個函式），只對最後列上未學過的項目打分，未學過的少於 2 個或列裡有英文項目時整列不跑模型；權重未知時照舊對提出的詞全部打分。每個有詞要打的起點各呼叫一次 `TinyLm::ll_pred_at`（語意校正工作用的共用前綴路徑；用預測列自己的暫存 `pred_scratch`，第一次用到才配置，從不借給重排工作；被另一個共用同一模型的預測列工作占著時，或規劃之後有引擎清過前文時回 `None`），鍵用 `key_for_pred`、長度取該起點最長的詞，只在這個執行緒上算（`rowpool::scope(None, …)`，不進重排的執行緒池）。`key_for_pred` 是起點前文的 `key_for_len`，但前文超過 `PRED_KEY_MAX`（55）個字時先從開頭切掉最少幾個整段 `PRED_KEY_STEP`（16）個字，讓剩下的不超過 55 個字；所以前文變長時，鍵的開頭每 16 個字才移動一次，而不是每個字都移動（重排工作照舊用整段前文的 `key_for_len`）。跨鍵前綴快取：`pred_scratch` 留著上一次呼叫算過的最長那個前綴（它的 token、每層的 K／V 列、最後一層之後每列的殘差；`PredCache` 的 `toks`／`kv`／`x`，固定一份，只配給 `pred_scratch`；那次呼叫最長的前綴整段都是留著的列時，留著的不換），下一次呼叫的每個前綴與它相同的開頭幾列直接從它讀（不複製），只算後面的列，`kv` 只放算出來的列；留著的前綴在 Pass 2 讀完之後才換成這次的（換之前先把長度設為 0，中途停下或鎖中毒都不會留下寫一半的快取，中毒時也不沿用）；位置編碼是絕對位置，前綴相同的列算出的值本來就相同，所以分數與從空的暫存算逐位元相同（Apple Accelerate 上這只對 `d >= APPLE_PREFIX_KV_MIN_D` 的模型成立，較小的模型照舊走 `ll_batch`、不用快取；`docs/spec/semantic-rerank.md` §3.2）。用快取時不看 `MIN_SAVED_PREFIX_ROWS`，一律走拆開的三趟。快取隨 `pred_scratch` 由 `trim_memory()` 回收或隨模型釋放；引擎清前文（送出、Esc、重置等，`clear_left`）或把前文設為空（`set_left_context("")`）時一併忘掉（`TinyLm::forget_pred_prefix`：快取的世代 `pred_epoch` 加一、長度設為 0、每個寫過的 token 格填 0；預測列工作正占著 `pred_scratch` 時，由它的借用在歸還前忘掉、解鎖後再檢查一次）。工作規劃時記下 `pred_epoch`（`PredPlan::epoch`），呼叫時（一開始與拿到鎖之後各一次）世代已經變了就不打分、也不留它的前文，不論候選是什麼（空的、太長的也是）。一次呼叫的候選超過 `PREDICT_MAX` 個時（只有直接呼叫的程式會；引擎的起點不超過）每 `PREDICT_MAX` 個一批算，照原順序接起來。語意校正優先：每個重排工作從規劃（`Engine::key` 等）起就計入模型的 `rerank_pending`（`RerankPending`，跨所有共用這個 `Arc<TinyLm>` 的引擎），跑完、沒跑就被替換或丟棄、或 panic 時歸還；同一個工作可以再跑（`shanjie_rerank_run`），每次執行期間另外計入一筆，那次跑完（含 panic）就歸還；所以和它同一鍵規劃的預測列工作，不論殼先取哪個工作，都讓重排先用模型。每一段都是確定的空工作時核心不產生重排工作（`docs/spec/semantic-rerank.md` §6.1），那一鍵的預測列工作就直接用模型；每個起點呼叫模型前都檢查：引擎若已經規劃了更新的列（共享的 `pred_live` 不等於工作的世代）、有重排工作待跑或在跑（`TinyLm::rerank_pending`），或 `pred_scratch` 被占用，就整列放棄模型、維持第 7 步的順序（這份結果反正會過期，或重排比較要緊）；重排改了顯示時，套用後重新規劃的列（§12.5）在重排跑完之後才打分。套用時（`finish_pred`）只查分數排序，主執行緒不跑模型；只有交給背景執行緒的工作（`refresh_pred`）會用模型（`plan_pred` 的 `background`）；在主執行緒上算的列（`recompute_pred`，包括讀列的鍵當場補算欠著的列，§12.4）不跑模型，是第 7 步的順序。規劃時就不用模型的情況：同步模式、`set_pred_model` 關、有任何起點是依英文詞前文或數字前文查的（`PCall::English`，`docs/spec/english-mixed.md` 的英文後接詞表；`PCall::Digits`，同一份文件 §7.6 的數字後接詞；那種列有自己的順序）、有任何起點前面的文字不是空的而且最後一個字不是漢字（例如英文 token 或數字之後；判斷同 `is_han`）。套用時列裡有英文項目（§3.5）、不到 2 個未學過的項目、或有未學過的項目沒有分數（模型回錯或工作過期）時，列維持第 7 步的結果。程式在 `core/src/engine.rs` 的 `PredJob::score_hits` 與 `order_pred_by_model`。
 
 - **連續接詞模式（`PGroup::Next`）的小模型融合**：由 `apply_pred_at` 進入接續預測列時，`plan_pred` 僅對 `PGroup::Next` 的前文檢查漢字結尾（故 `，明天`、`API明天`、`2026明天` 後選取漢字詞仍可使用會意模型）。`PredJob::score_hits` 先依與 `assemble_chain_row` 相同的規則推導去重後已學詞集合（`next_q.weights` 直接注入者與實際出現於 `long_hits`、非 `long_q.shown` 且在 `long_q.weights` 有權重者；`scan_gate` 關時只算前者），再從 `next_hits` 排除已學詞取至多 `PREDICT_CHAIN_MODEL_K`（16）筆未學後繼詞；若已學詞數已達 `PREDICT_MAX`（9）或未學後繼詞少於 2 筆則早退回 `None` 不呼模型；通過後在同一個背景執行緒且於 `live == generation && !rerank_pending()` 時**至多呼叫 1 次** `TinyLm::ll_pred`，以融合分數 `ll_per_char + 0.4 * stat_score`（`CHAIN_BI_BLEND = 0.4`）排序未學後繼詞，不對尾段 `PGroup::Long` 延伸詞進行第二輪 `ll_pred`。
 
@@ -233,7 +235,7 @@
 
 ## 6. 可省略韻母（縮寫組字器）
 
-App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation)`（`macos/Sources/Shanjie/main.swift`，常數在 ShanjieKit，測試讀得到）。選單項目與設定頁「選字」區的開關都在；設定頁的開關下方有一行說明（只打聲母、不打聲調也能從預測列選詞；開著時中英混打不作用）、三行固定的示範（ㄇ ㄊ → 明天、ㄇ ㄅ ㄈ → 沒辦法、ㄗㄨㄟ ㄐㄧㄣ → 最近，都是公開開發集裡句首、字數上限關時排第一名的詞），以及一個試打框（設定頁自己的 `TextField`，輸入法照常替它組字）。macOS 的殼不呼叫字數上限的介面（§7），上限一律關。
+macOS 的 App 不提供這個開關，也不送 `set_abbreviation`（它靠中文預測列選字，`docs/spec/macos-shell.md` §14）；其他平台的開關見各自的規格。
 
 - 核心設定：`shanjie_engine_set_abbreviation(engine, 0|1, out)`，預設 0；其他值回 2，狀態不變；`engine` 或 `out` 為 NULL 回 1。切法使用固定規則 R3，沒有拆法設定項（候選字數上限 `shanjie_engine_set_candidate_length_cap` 是獨立開關，見 §3.3、§7）。
 - 生效條件（組字器單位規則）：縮寫設定開、預測列開、已載入模型、游標在組字區尾端。其他時候照一般規則「同一欄再按一次是取代」。`ABBR_MAX_UNITS` = 10 是 ACG 詞包最長的名字的字數，縮寫只有在最長的詞以內才有用。
@@ -293,19 +295,20 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
   - `AT`：每個字打聲母（沒有聲母的字打第一個符號）再按聲調鍵，用引擎自己的索引、模型、計分設定與歷史詞呼叫不設上限的 `predict`，模式 `PT`（只給評測用，引擎不呼叫）：每個單位對一個音節，單位的符號是音節的前綴，按過聲調鍵的單位聲調要相同；不收更長的詞。`AT0`：同上，但一聲不按鍵，那個單位不過濾聲調。
   - `BT`：B 的符號接聲調鍵（輕聲也算一個鍵），名次照 B 的離線集合（`abbr_b_sets`）的排法，不看前文。
   - 自己檢查：正解不在自己的清單或集合裡就不印數字並以非 0 結束。`--abbr-tone-dump <檔>` 每個詞寫一列：詞、`-` 相接的讀音、各打法的名次（不在清單寫 `-`）。
-- `--pred-row-dump <檔>`（無省略打法、字數上限關的逐鍵預測列傾印；搭配 `--rows <列檔> … --lm <模型> [--profile chat|formal] [--tinylm <會意檔>]`）：標準排列、預設四詞包、預測列開、可省略韻母關、字數上限關，對每列從 `reset` 開始設左前文後照 `keys_of` 逐鍵打完，每一鍵寫出一列 tab 分隔 TSV（`列序\t鍵序\t候選1\t…`，不按 Enter），供跨分支比對上限關時的組字中預測列逐項不變。`--tinylm` 載入會意、照重播的建引擎流程開語意校正（標準強度），並開背景模式與 `set_pred_model`：每一鍵的重排工作直接丟棄（不套用，項目和不給 `--tinylm` 時相同；丟棄後就不算待跑），預測列工作立刻取走、執行、套用，寫出的是套用後的列（重排做完時列會有的順序），所以列經過 §3.3 第 8 步的小模型排序，和開了診斷偏好鍵 `predictionModel` 的 App 相同（預設的 App 不排序，是第 7 步的列）；不給時沒有會意、維持同步模式，輸出與加這個選項之前逐位元組相同。
+- `--pred-row-dump <檔>`（無省略打法、字數上限關的逐鍵預測列傾印；搭配 `--rows <列檔> … --lm <模型> [--profile chat|formal] [--tinylm <會意檔>]`）：標準排列、預設四詞包、預測列開、可省略韻母關、字數上限關，對每列從 `reset` 開始設左前文後照 `keys_of` 逐鍵打完，每一鍵寫出一列 tab 分隔 TSV（`列序\t鍵序\t候選1\t…`，不按 Enter），供跨分支比對上限關時的組字中預測列逐項不變。`--tinylm` 載入會意、照重播的建引擎流程開語意校正（標準強度），並開背景模式與 `set_pred_model`：每一鍵的重排工作直接丟棄（不套用，項目和不給 `--tinylm` 時相同；丟棄後就不算待跑），預測列工作立刻取走、執行、套用，寫出的是套用後的列（重排做完時列會有的順序），所以列經過 §3.3 第 8 步的小模型排序，目前沒有 App 這樣用（App 不排序，是第 7 步的列）；不給時沒有會意、維持同步模式，輸出與加這個選項之前逐位元組相同。
 - `--abbr-half select|read`（只量一半的列）：不開時所有輸出不變。讀進、去重後的列照順序編號，第 1、3、5…列是 `select`，第 2、4、6…列是 `read`；一列切出的所有詞都跟著那一列。開著時只量那一半，上面各行、`--abbr-dump` 與 `## mix:…` 都只含那一半的詞。`## rows` 行照舊印讀進與去重後的全部列數，緊接著多一行 `## half  <標記>  {'half': 'select', 'rows': <這一半的列數>}`。
 - 為此核心有兩支不進 C 介面的唯讀函式（`#[doc(hidden)]`）：`Engine::pending_units`（目前的未完成單位，照打字順序）與 `Engine::with_predict_parts`（交出預測列用的那一份索引、模型與計分設定；沒有模型時是 `None`）。兩者都不改引擎狀態；加上它們之前與之後，dev302、打字測驗、錯字回報的聊天與書面 rowstats 和 dev302 的重播 rowstats 逐位元組相同。
 
 ## 7. 設定與 C ABI
 
-- `shanjie_engine_set_prediction(engine, 0|1, out)`：預設 1；0 或 1 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。沒有載入模型時沒有效果。
+- `shanjie_engine_set_prediction(engine, 0|1|2, out)`：預設 1；0、1、2 回 0，其他值回 2（狀態不變），NULL 回 1。關閉時清掉預測列、已進入的列退出（之後 Tab 照被動規則）、有兩個以上未完成單位時一併清掉、帶預測項目的窗關閉；開啟時重算並回傳快照，符合 §1.2 就馬上出現。關閉時 `recompute_pred` 直接返回。沒有載入模型時沒有效果。
+- **模式 2（只有英文段的列）**：英文段開著時的列（§3.5）和模式 1 相同，在呼叫裡算好。中文的一律不算：未完成音節、打完的字、數字後與英文 token 後的列、選字後接著的列、窗裡的預測項、縮寫組字器都沒有，也不產生背景工作。切進模式 2 時照關閉的規則清理：開著的窗只要帶預測項目就關閉，包括英文段的窗，之後英文段的列馬上重算。注音的組字、送出與同音候選的順序和模式 1 相同。macOS 殼用它。
 - `shanjie_engine_set_candidate_length_cap(engine, 0|1, out)`：預設 0（關）；0 或 1 回 0，其他值回 2（狀態不變），`engine` 或 `out` 為 NULL 回 1，內部錯誤回 4 並重置組字。組字區不空且預測列開著時依新設定重算預測列並回傳快照；其他時候只記住設定。與 `set_abbreviation` 開關獨立（見 §3.3）。iOS 鍵盤打開它，macOS 殼不呼叫。
 - `set_profile` 的快照同時清掉預測列再重算。
 - `shanjie_engine_pick` 的規則見 §4.3，回傳碼：1（engine 或 out 為 NULL）、2（沒有候選窗也沒有預測列，或 index 超出）、4（內部錯誤，引擎重置）；錯誤時 `*out` 是 NULL。
-- `core/include/shanjie.h` 的註解與 `core/tests/c/abi_smoke.c`（第一鍵就有預測列、`set_prediction` 的 0、1、2 回傳碼）一致。ABI 的整體說明見 `docs/spec/c-abi.md`。
+- `core/include/shanjie.h` 的註解與 `core/tests/c/abi_smoke.c`（第一鍵就有預測列、`set_prediction` 的回傳碼）一致。ABI 的整體說明見 `docs/spec/c-abi.md`。
 - `shanjie_engine_set_pred_async`、`pred_take`、`pred_run`、`pred_apply`、`pred_free`、`pred_pending`、`pred_catch_ups`：預測列在背景算，見 §12 與 `docs/spec/c-abi.md` §5.5。
-- 殼：`PredictionStore`，`DefaultsPredictionStore` 的 UserDefaults 鍵是 `prediction`，沒存過算開；選單項目「即時預測」（勾選表示開）與設定視窗「選字」區的同名開關同步；啟動與每次 `build()` 都送一次。
+- macOS 殼沒有開關：每次建引擎都送 2。Windows 與 Linux 的開關見各自的規格。
 
 ## 8. 殼：預測列的外觀
 
@@ -318,6 +321,8 @@ App 提供開關，預設關：`Shell(showsAbbreviation: Shell.shipsAbbreviation
 
 ## 9. 瀏覽器裡第一個音節不顯示預測列
 
+這一節只用在 Linux 的 fcitx5 入口。macOS 殼沒有中文預測列，也就沒有這個開關；下面的量測是在 macOS 上做的。
+
 ### 9.1 原因
 
 Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（組字前面多放一格）。殼用 `attributes(forCharacterIndex:)` 問第 0 個字的位置時，Chrome 收到 `{0,1}`，起點在組字範圍之前，回傳過時的 `first_selection_rect`，也就是視窗左上角；第一個音節時索引 1 以上沒有轉給 Chrome，殼拿到 (0, 0)；`firstRect(forCharacterRange:)` 與不顯示的 `IMKCandidates` 的 `candidateFrame()` 也拿不到位置。第二個音節起問到的是組字範圍內的字，位置是對的。第三方輸入法經過 IMK 能用的幾條路，量到都拿不到 Docs 第一個音節時的正確位置，所以改為這個時期不顯示預測列。
@@ -326,48 +331,18 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 9.2 規則
 
-預測列這個輸出（`candidate_selected == -1`、有候選、沒有英文段提示）在同時滿足下列條件時，殼不顯示（`hideCandidates()`）：
+預測列這個輸出（`candidate_selected == -1`、有候選、沒有英文段提示）在同時滿足下列條件時，殼不顯示：
 
-- 開關 `browserFirstSyllable` 開著（預設關，給 Chrome 156 以前用；「即時預測」關掉時這個開關反灰，設定保留）。
+- 開關開著（預設關，給 Chrome 156 以前用；「即時預測」關掉時這個開關反灰，設定保留）。
 - 「可省略韻母」關著。
-- 組字區只有一個音節（`Shell.singleSyllable`）：核心以唯讀的 `shanjie_engine_unfinished_span` 提供未完成音節在畫面上的 UTF-16 範圍；這段合算一個，即使原始按鍵顯示為 `su`。其餘連續的注音符號（ㄅ 至 ㄩ，U+3105 至 U+3129）與聲調（ˊ ˇ ˋ ˙）合算一個，其他每個字元各算一個，總數 ≤ 1 就算。「ㄘㄜ」「測」「1」、空字串與未完成的 `su` 都符合；「測ㄕ」及「你cl」不符合。英文段不當成未完成注音。（灰字另用唯讀的 `shanjie_engine_unfinished_matches` 比對讀音，見 `docs/spec/privacy.md` §12。）
-- 目前 App 的 bundle ID 在 `Shell.browserApps`。
+- 組字區只有一個音節：未完成音節在畫面上的那一段合算一個，即使原始按鍵顯示為 `su`；其餘連續的注音符號（ㄅ 至 ㄩ，U+3105 至 U+3129）與聲調（ˊ ˇ ˋ ˙）合算一個，其他每個字元各算一個，總數 ≤ 1 就算。「ㄘㄜ」「測」「1」、空字串與未完成的 `su` 都符合；「測ㄕ」及「你cl」不符合。
+- 目前的 App 是瀏覽器。
 
 只有殼不顯示，核心照常計算預測列：Tab 進入後 `candidate_selected ≥ 0`，照常顯示；↓、空白開的候選窗也照常顯示。第二個音節的第一個注音鍵起預測列照常顯示。
 
-### 9.3 瀏覽器清單
-
-`Shell.browserApps`（與 `chatApps` 並排，用 bundle ID 比對）：`com.google.Chrome`（含 `.beta`、`.dev`、`.canary`）、`org.chromium.Chromium`、`com.microsoft.edgemac`（含 `.Beta`、`.Dev`、`.Canary`）、`com.brave.Browser`（含 `.beta`、`.nightly`）、`company.thebrowser.Browser`（Arc）、`com.vivaldi.Vivaldi`、`com.operasoftware.Opera`、`com.operasoftware.OperaGX`、Crest（`com.pauldavis.crest`）、Aside（`at.studio.AsideBrowser`）。Electron App 不列：沒有量到它們有這個問題。
-
-### 9.4 開關與判斷位置
-
-- 設定視窗「選字」區，「即時預測」下面：開關「在瀏覽器裡，第一個字不顯示預測」，下面一行說明（給 Chrome 156 以前或同代 Chromium 瀏覽器的 Google 文件用、打開會擋掉第一個字的預測列、Chrome 157 起不需要）；「即時預測」關閉時反灰，設定值保留（見 §9.2）；選單不加。
-- 存在 `PredictionStore` 的 `browserFirstSyllable`（UserDefaults 鍵 `browserFirstSyllable`），沒存過算關；存過的（在設定裡改過，不論開或關）照存的值。
-- 判斷放在 `Session.apply(_:)`（`hidesFirstSyllableRow`），所以每一種輸出都照同一條：按鍵、點選、重排工作、各個設定的快照、activate。bundle 不另外讀：Session 記住最近一次既有讀取的值（`send` 每鍵讀的那一次，以及 `applyProfile(bundle:)` 收到的那一次），不新增 `bundleIdentifier` 讀取。
+### 9.3 開關與判斷位置
 
 - **Linux 支援**：`bopomola-settings` 於「選字 → 選字」提供同一個開關（`BrowserFirstSyllable`，存進 `settings.conf`）；執行期僅在 fcitx5 入口（`linux/fcitx5-client/src/addon.rs`）透過 `is_browser_program`（比對 Linux 瀏覽器執行檔名與 Flatpak／Wayland 反向網域 ID，歸納為 1-bit `is_browser`）搭配共用的 `poll::hides_first_syllable_row` 生效。IBus 入口因不辨識 App（`FOCUS_ID = false`），不套用此隱藏規則（設定頁 `ⓘ` 與 `docs/spec/linux.md` §7.7、§10.2 均明示）。
-
-### 9.5 驗證
-
-`macos/Tests/ShanjieKitTests/BrowserFirstSyllableTests.swift`（`make test-swift`，用假的 client 與面板，經過真的核心）：
-
-- `testABrowserHidesTheRowForTheFirstSyllableOnly`、`testCrestAndAsideHideTheRowForTheFirstSyllable`：清單內的 App，第一個音節的每一鍵不顯示，第二個音節的第一鍵顯示。
-- 測試的 Shell 預設把開關打開（規則的案例都在開著時跑），沒存過的預設另外測。
-- `testOtherAppsAndTheSwitchOffKeepTheRow`：不在清單或開關關閉時與一般相同。
-- `testNeverChosenShowsTheRowInABrowser`：沒存過時，清單內的瀏覽器每一鍵都顯示預測列。
-- `testTabAndDownStillShow`：Tab 與 ↓ 照常顯示。
-- `testSingleSyllable`：判斷函式。
-- `testOneBundleReadPerKey`：清單內外每鍵 `bundleReads` 增量都是 1。
-- `testTheSwitchIsStored`：預設關；打開後存成 true、重建 Shell 仍是開；再關掉存成 false。
-- `testANonKeyOutputFollowsTheRule`：非按鍵的輸出（設定快照）也套用同一條。
-- `testAbbreviationOnKeepsTheRow`：縮寫開時預測列不隱藏。
-
-### 9.6 已知限制
-
-- Chrome 156 以前：第一個音節時按 Tab 進入的預測列、游標移到組字區開頭（←）之後的預測列，殼問的仍是起點 0 的範圍，在 Docs 裡位置應該同樣錯（推論，沒有量過）；第一個音節時的候選窗（↓、空白）跑到左上角（156.0.8078.80 量到）。
-- Chrome 157：第一個音節按 ↓ 的候選窗位置正確（157.0.8103.51 量到）；Tab 與 ← 之後的預測列沒有量。
-- 「不用組字區前面那一格方框」的做法（對瀏覽器改問索引 1 以上）試過：Chrome 的一般 `<textarea>` 對索引 0 會回組字的第一個字、位置本來就對，用「瀏覽器且組字起點 > 0」的判斷會讓這類欄位變差，要另找能分辨 Docs 的訊號；所以沒有做。
-- 不在清單的 Chromium 瀏覽器與 Electron App 不套用。
 
 ## 10. 驗證方式
 
@@ -383,16 +358,16 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
   - ↓ 開窗：`down_opens_the_window_with_the_row_in_front`、`space_opens_the_same_window_as_down`、`down_with_a_pending_syllable_lists_only_the_row`、`down_with_a_pending_syllable_and_no_row_is_ignored`、`a_row_item_chosen_with_a_pending_syllable_equals_tab_then_the_digit`、`a_row_item_chosen_from_the_window_equals_tab_then_the_digit`（兩支驗證與預測列同字、同固定與同學習，且候選窗選取關窗不接續）、`a_lexicon_item_chosen_from_the_window_is_a_repick`、`an_exact_row_item_chosen_from_the_window_is_a_repick`、`pick_on_a_row_item_in_the_window_equals_the_digit`、`the_window_after_punctuation_has_no_row_items`、`esc_closes_the_window_and_the_row_stays_gone`、`cmd_backspace_on_a_row_item_in_the_window_forgets_it`、`cmd_backspace_on_the_only_row_item_closes_the_window`、`prediction_off_or_a_profile_change_closes_a_window_with_row_items`；異體表：`variant_order_in_the_window_with_the_prediction_row` 等。直排窗：`core/tests/engine_vertical.rs` 的 `vertical_window_lists_the_row_first`。
 - 英文段開著時的預測列（§3.5，`core/tests/engine_mixed.rs`）：混合詞 `the_run_row_lists_the_rows_by_count`、`one_writing_is_listed_once`、`a_nopredict_row_is_not_in_the_run_row`、`choosing_from_the_run_row`、`no_run_row_without_its_conditions`、`a_chosen_item_is_learned_under_the_en_key`、`forgetting_an_item_of_the_run_row`（這幾個用測試鉤子關掉英文補完，只看混合詞）；英文補完 `the_run_row_completes_english_words`、`the_run_row_keeps_three_places_for_english`、`timing_english_completions`；殼 `ShellTests.testRunRowTakesTheHintsPlace`。
 - C ABI：`core/tests/c/abi_smoke.c`、`core/src/ffi.rs` 內的 `set_prediction`、`set_abbreviation` 與 `set_candidate_length_cap` 回傳碼及重算測試。
-- 殼：`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testPredictionRowShowsNoNumbersUntilTabEnters`（第一鍵就有預測列、沒有選取與數字、Tab 後有數字與圖示）、`testPredictionMenuItemTogglesStoresAndSurvivesRestart`、`testAbbreviationMenuItemTogglesStoresRebuildsAndSurvivesRestart`；`CandidateCellTests.swift` 的 `testPassiveRowShowsTheTabGlyphOnTheFirstCell`、`testNumberSlotCoversTheTabGlyph`、`testEnteringTheRowReusesTheFirstCell`。
+- 殼：`macos/Tests/ShanjieKitTests/ShellTests.swift` 的 `testPredictionRowShowsNoNumbersUntilTabEnters`（英文段的列沒有選取與數字，Tab 後有）；`CandidateCellTests.swift` 的 `testPassiveRowShowsTheTabGlyphOnTheFirstCell`、`testNumberSlotCoversTheTabGlyph`、`testEnteringTheRowReusesTheFirstCell`。
 - 不變的檢查：預測不影響解碼，選字結果與既有 golden 一個位元組都不改；重播測試的解碼結果不變。
 - 小模型排序（§3.3 第 8 步，`core/tests/engine_predict.rs`）：`the_small_model_orders_the_row_in_the_background_mode_with_the_correction_on`（同步模式與語意校正關時與沒有會意的列逐項相同；背景模式開時項目相同、只換順序，「我想喝一杯」打 ㄋ 時牛奶、奶茶排在你、那、拿前面；降權表關時也是第 7 步的列；工作沒套用就按 Tab 補算的列是第 7 步的列）、`a_learned_item_stays_in_front_of_the_model_order`（學過的項目在最前面，其餘照模型順序）、`the_small_model_reads_the_whole_left_text`（排序等於用整段左前文的 `key_for_pred` 直接算的每字對數機率順序）、`the_small_model_leaves_the_row_behind_a_digit_alone`（數字後的列不跑模型）、`a_stale_job_skips_the_small_model`（過期的工作不跑模型，`PredResult::model_scored`）；`core/src/tinylm.rs` 的 `rerank_is_the_measured_rule` 檢查 `ll_pred` 對版本 1 到 4 的 `SENTINEL` 與空前文相同，`key_for_pred_cuts_the_front_by_whole_steps`（55 字以內不切、超過時以 16 字為單位切、前文從 56 字長到 71 字時鍵的第一個字不變），`ll_pred_reuses_the_kept_prefix_bit_for_bit`（鍵變長、重複、變短、往後跳、換成別的前文時，分數都與從空的暫存算逐位元相同，只算新增的列；`trim_memory` 連快取一起回收）、`the_kept_prefix_is_forgotten_and_not_reused_after_a_poison`（`forget_pred_prefix` 在暫存空著時立刻忘掉、每個 token 格填 0（較短前綴留下的尾段也是），被借用占著時借用歸還就忘掉，拿到暫存後才發現世代變了而放棄的呼叫也是；清除時只要拿到鎖就忘掉，不看快取的世代；規劃在舊世代的呼叫不打分也不留前文；鎖中毒後不沿用；重排的暫存沒有快取）；`core/src/engine.rs` 的 `an_emptied_or_cleared_left_text_forgets_the_rows_cache`（`set_left_context("")`、`clear_left` 與引擎釋放忘掉快取，非空的前文留著）；`core/src/tinylm.rs` 的 `releasing_the_rows_cache_zeroes_its_tokens_and_a_clear_does_not_lose_a_trim`（每條釋放路徑都先把 token 填 0；清除握著鎖時來的 `trim_memory` 仍會回收）與 `ll_pred_at_checks_the_epoch_first_and_scores_a_large_set_in_chunks`（過期的呼叫一律回 `None`；超過 `PREDICT_MAX` 個候選分批算，分數與單獨算相同，工作記憶體是一批的量）；`cli/tests/english_next.rs` 的釘值不變（英文詞前文的列不重排）；`core/tests/engine_pred_async.rs` 的 `rerank_case`（語意校正與預測列各種先後的一致性，引擎沒開 `set_pred_model`，與同步模式逐項相同）；同一檔的語意校正優先（共用一個 `Arc<TinyLm>` 的引擎，一次只跑一個測試）：`a_row_job_run_before_the_keys_rerank_job_leaves_the_model_alone`（殼先取預測列工作也讓重排先）、`a_rerank_job_is_pending_from_its_plan_until_it_has_run_or_is_dropped`（取走未開始仍算待跑；跑完不換字後同一個預測列工作用模型；沒跑就丟棄也歸還）、`after_a_rerank_that_changes_the_display_the_new_row_uses_the_model`（換字後舊工作過期、套用後的新工作用模型）、`a_row_job_gives_up_between_starts_when_a_rerank_job_is_planned`（`PredJob::run_hooked` 在兩個起點之間讓另一個引擎規劃重排：打完第一個起點就停，列是第 7 步的）、`two_engines_sharing_the_model`（另一個引擎的待跑重排擋住這個引擎的預測列；兩個預測列工作同時跑，項目相同）。
 - 小模型排序的離線量測（`shanjie-eval --pred-row-dump` 加與不加 `--tinylm`（加了是背景模式、工作立刻套用），聊天設定；每鍵一個狀態，「有用」＝項目和正解從起點 s ∈ [游標音節 − 5, 游標音節] 起的字相同、而且選它（Tab 加選取共 2 鍵）之後省下的鍵數 > 0）：第一項有用的狀態比例 dev302 0.113 → 0.155（8,034 個狀態）、打字測驗 0.128 → 0.172（2,405）、錯字回報 0.082 → 0.096（4,725）；每次都選第一項時省下的鍵數 1,553 → 2,774、527 → 934、619 → 904；前 9 項裡有沒有有用的項目不變（0.288、0.316、0.230）。只用字數與原名次重排（不用模型）的對照組在 dev302 上選到的最佳參數就是不重排，所以增益來自模型。
-- 計時（`#[ignore]`，release、低負載時跑）：`cargo test --release -p core --test engine_predict timing_typing76_keys -- --ignored --nocapture --exact`，另有學習 5 萬筆記錄與縮寫變體（`timing_typing76_keys_with_taught_picks_and_50k`、`timing_typing76_keys_abbreviation`、`timing_typing76_keys_with_taught_picks_and_50k_abbreviation`），以及 macOS 殼開了診斷偏好鍵 `predictionModel` 時的背景模式加小模型排序的 5 萬筆變體（`timing_typing76_keys_with_taught_picks_and_50k_model_order`、`timing_typing76_keys_with_taught_picks_and_50k_model_order_abbreviation`：`set_pred_async`、`set_pred_model`、語意校正開，每鍵的工作取走丟掉不計時，只量按鍵路徑，含規劃時複製學習權重）。每鍵 p95 必須小於 16 ms。往回 5 個音節的起點在 5 萬筆學習記錄下 p95 約 3 ms（10 核機器、負載高於核心數時量到 2.9 至 3.2 ms），沒有學習記錄時與往回 0 的差別在雜訊範圍內。
+- 計時（`#[ignore]`，release、低負載時跑）：`cargo test --release -p core --test engine_predict timing_typing76_keys -- --ignored --nocapture --exact`，另有學習 5 萬筆記錄與縮寫變體（`timing_typing76_keys_with_taught_picks_and_50k`、`timing_typing76_keys_abbreviation`、`timing_typing76_keys_with_taught_picks_and_50k_abbreviation`），以及背景模式加小模型排序的 5 萬筆變體（`timing_typing76_keys_with_taught_picks_and_50k_model_order`、`timing_typing76_keys_with_taught_picks_and_50k_model_order_abbreviation`：`set_pred_async`、`set_pred_model`、語意校正開，每鍵的工作取走丟掉不計時，只量按鍵路徑，含規劃時複製學習權重）。每鍵 p95 必須小於 16 ms。往回 5 個音節的起點在 5 萬筆學習記錄下 p95 約 3 ms（10 核機器、負載高於核心數時量到 2.9 至 3.2 ms），沒有學習記錄時與往回 0 的差別在雜訊範圍內。
 - 起點範圍的量測：`measure_start_range` 與 `measure_start_range_acg`（`#[ignore]`）。每個量測狀態平均的 `predict` 次數：typing76 約 4.2，詞包名字單獨打約 3.1。
 
 ## 11. 已知限制
 
-- §3.3 第 8 步只在背景模式而且 `set_pred_model` 開：只有 macOS 殼在診斷偏好鍵 `predictionModel` 為真時打開（預設關）；Windows 與 Linux 的殼（背景模式開，`windows/host/src/engine.rs`）、評測 CLI 的解碼路與重播預設都不重排。主執行緒（`--pred-async-drop`，背景工作永遠來不及、只剩讀列的鍵補算；補算不跑模型）：`Engine::key` p95 沒有會意 2.26 ms、有會意不排序 2.37 ms、加 `--pred-model` 2.37 ms（各 3 輪交錯的平均）。延遲（`shanjie-replay --rows eval/dev/user-typing.txt --pred --key-times`，同一個 binary，加 `--no-tinylm` 的是對照；Apple Silicon、未控負載）：背景模式（`--pred-async-now`）`Engine::key` p95 0.18 → 0.29 ms、同步模式 2.27 → 2.38 ms（不重排）。背景的計算：每個按鍵的工作都立刻跑完時（`--pred-async-now`，上限）整趟多約 31 秒、約每鍵 13 ms；App 的殼同時只跑一個預測列工作、排隊只留最新的一個，加上過期的工作不打分，連打時實際的量比這個少。只在停頓後才排序（去抖）還沒有做。跨鍵前綴快取（§3.3 第 8 步）：長前文（一份真實打字紀錄 1,316 列，前文接回前面各列，22,105 個預測列工作、19,673 個有打分；Apple M5 Pro，逐鍵連跑、機器靜止、2 輪）有打分的工作 p50 19.04 → 5.76 ms、p95 22.35 → 9.53 ms、整趟 328.3 → 119.1 秒（−64%）；短前文 typing76 p50 9.55 → 5.53 ms、dev302 7.80 → 5.33 ms；預測列第一項有用的比例 0.1416 → 0.1454（前文超過 55 字時分段截斷），重排的結果不變；peak memory footprint 與之前相同（156.7 MB；快取本身約 2.1 MiB，在之前的高水位之內），`trim_memory()` 一起回收。typing76、dev302、錯字回報這三組前文都短，列與之前逐位元組相同。英文項目的列、起點前是非漢字的列與依英文詞前文查的列不重排；學過的項目不參與重排。
+- §3.3 第 8 步只在背景模式而且 `set_pred_model` 開：目前沒有殼打開它；Windows 與 Linux 的殼（背景模式開，`windows/host/src/engine.rs`）、評測 CLI 的解碼路與重播預設都不重排。主執行緒（`--pred-async-drop`，背景工作永遠來不及、只剩讀列的鍵補算；補算不跑模型）：`Engine::key` p95 沒有會意 2.26 ms、有會意不排序 2.37 ms、加 `--pred-model` 2.37 ms（各 3 輪交錯的平均）。延遲（`shanjie-replay --rows eval/dev/user-typing.txt --pred --key-times`，同一個 binary，加 `--no-tinylm` 的是對照；Apple Silicon、未控負載）：背景模式（`--pred-async-now`）`Engine::key` p95 0.18 → 0.29 ms、同步模式 2.27 → 2.38 ms（不重排）。背景的計算：每個按鍵的工作都立刻跑完時（`--pred-async-now`，上限）整趟多約 31 秒、約每鍵 13 ms；App 的殼同時只跑一個預測列工作、排隊只留最新的一個，加上過期的工作不打分，連打時實際的量比這個少。只在停頓後才排序（去抖）還沒有做。跨鍵前綴快取（§3.3 第 8 步）：長前文（一份真實打字紀錄 1,316 列，前文接回前面各列，22,105 個預測列工作、19,673 個有打分；Apple M5 Pro，逐鍵連跑、機器靜止、2 輪）有打分的工作 p50 19.04 → 5.76 ms、p95 22.35 → 9.53 ms、整趟 328.3 → 119.1 秒（−64%）；短前文 typing76 p50 9.55 → 5.53 ms、dev302 7.80 → 5.33 ms；預測列第一項有用的比例 0.1416 → 0.1454（前文超過 55 字時分段截斷），重排的結果不變；peak memory footprint 與之前相同（156.7 MB；快取本身約 2.1 MiB，在之前的高水位之內），`trim_memory()` 一起回收。typing76、dev302、錯字回報這三組前文都短，列與之前逐位元組相同。英文項目的列、起點前是非漢字的列與依英文詞前文查的列不重排；學過的項目不參與重排。
 
 - 縮寫：每次查詢最多 `ABBR_MAX_CUTS`（64）種切法、最多 `ABBR_MAX_UNITS`（10）個單位，省略聲母（B 打法）的相容規則與超過 10 字的整句縮寫沒有做。
 - 往回 6 個音節對長名字更好（第五音節以後的第一鍵 85% 對 92%），代價是每個量測狀態多 0.02 至 0.77 次 `predict`；目前維持 5。
@@ -419,7 +394,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 12.2 開關
 
-`Engine::set_pred_async(bool)`，C ABI 的 `shanjie_engine_set_pred_async`，預設關。打開時 `key`、`pick`、`apply_rerank` 規劃之後不在呼叫裡算，輸出的預測列是空的（`candidate_count` 0）；`take_pred_job` 取走工作、`PredJob::run` 算、`apply_pred_job` 套用（C ABI：`pred_take`、`pred_run`、`pred_apply`、`pred_free`，見 `docs/spec/c-abi.md` §5.5）。開關本身不改列的任何狀態：欠著的列仍欠著，已取走的工作仍有效。macOS 殼打開它（診斷偏好鍵 `predictionAsync`，沒有鍵算開，見 `docs/spec/macos-shell.md` §14.1）；Windows 與 Linux 的殼（共用 `windows/host/src/engine.rs`）一律打開；評測 CLI 與重播預設不開。`Engine::set_pred_model(bool)`（C ABI `shanjie_engine_set_pred_model`，預設關）另外決定背景工作能不能用小模型排序（§3.3 第 8 步）：只有 macOS 殼在背景模式而且診斷偏好鍵 `predictionModel` 為真時打開（預設關），所以 Windows、Linux 與預設設定的 macOS 的列與同步模式逐項相同。
+`Engine::set_pred_async(bool)`，C ABI 的 `shanjie_engine_set_pred_async`，預設關。打開時 `key`、`pick`、`apply_rerank` 規劃之後不在呼叫裡算，輸出的預測列是空的（`candidate_count` 0）；`take_pred_job` 取走工作、`PredJob::run` 算、`apply_pred_job` 套用（C ABI：`pred_take`、`pred_run`、`pred_apply`、`pred_free`，見 `docs/spec/c-abi.md` §5.5）。開關本身不改列的任何狀態：欠著的列仍欠著，已取走的工作仍有效。macOS 殼不開（它只用英文段的列）；Windows 與 Linux 的殼（共用 `windows/host/src/engine.rs`）一律打開；評測 CLI 與重播預設不開。`Engine::set_pred_model(bool)`（C ABI `shanjie_engine_set_pred_model`，預設關）另外決定背景工作能不能用小模型排序（§3.3 第 8 步）：目前沒有殼打開它，所以 Windows 與 Linux 的列與同步模式逐項相同。
 
 ### 12.3 還欠著與過期
 
@@ -452,7 +427,7 @@ Google 文件使用 EditContext，回給輸入法的組字範圍是 `{1, n}`（�
 
 ### 12.6 殼
 
-殼在等待預測列的期間（取到工作之後、套用之前）不把上一份列收起來，照舊畫著，但不接受點選，這樣快速打字時列不會在每一鍵之間閃一下消失。規則與計時紀錄見 `docs/spec/macos-shell.md` §14。
+殼在等待預測列的期間（取到工作之後、套用之前）不把上一份列收起來，照舊畫著，但不接受點選，這樣快速打字時列不會在每一鍵之間閃一下消失。這一條用在 Windows 與 Linux 的殼；macOS 殼沒有背景的列。
 
 ### 12.7 驗證
 

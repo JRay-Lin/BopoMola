@@ -12,8 +12,7 @@ final class RawPreeditShellTests: XCTestCase {
 
     private func makeShell(_ store: MemoryEnglishStore) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-              abbreviationStore: MemoryAbbreviationStore(), englishStore: store, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: store, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
               glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
               rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
               appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
@@ -57,12 +56,6 @@ final class RawPreeditShellTests: XCTestCase {
         c.type("su")
         XCTAssertEqual(c.client.marked, "su")
         c.press(Keys.esc)
-        model.setAbbreviation(true)
-        XCTAssertFalse(model.englishRawPreeditEnabled)
-        c.type("su")
-        XCTAssertEqual(c.client.marked, "ㄋㄧ")
-        c.press(Keys.esc)
-        model.setAbbreviation(false)
         model.setEnglish(false)
         XCTAssertFalse(model.englishRawPreeditEnabled)
         model.setEnglish(true)

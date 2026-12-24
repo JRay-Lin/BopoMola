@@ -16,8 +16,7 @@ final class DiagLogTests: XCTestCase {
 
     private func makeShell(shiftToggle: Bool = true, hint: FakeShiftHint = FakeShiftHint()) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -88,18 +87,20 @@ final class DiagLogTests: XCTestCase {
     func testRecordingAddsNoClientRead() {
         // [bundleReads, reads, caretAsks, lineAsks]
         // Measured on the shell before the diagnostic log (origin/main 12a85fb4), 2026-11-10. Never edit these to make a test pass.
+        // The macOS shell lost its Chinese prediction row (docs/spec/macos-shell.md §14): a key that shows no list asks for no line rectangle, so
+        // lineAsks is one less on those keys. Nothing else changed.
         let on: [String: [Int]] = [
-            "activate": [1, 0, 0, 0], "key s": [1, 2, 0, 2], "key u": [1, 0, 0, 1], "key 3": [1, 0, 0, 1], "commitComposition": [1, 0, 0, 0],
-            "tap 1": [1, 0, 1, 0], "key h (English)": [0, 0, 0, 0], "tap 2": [1, 0, 1, 0], "key s again": [1, 3, 0, 1],
+            "activate": [1, 0, 0, 0], "key s": [1, 2, 0, 1], "key u": [1, 0, 0, 0], "key 3": [1, 0, 0, 0], "commitComposition": [1, 0, 0, 0],
+            "tap 1": [1, 0, 1, 0], "key h (English)": [0, 0, 0, 0], "tap 2": [1, 0, 1, 0], "key s again": [1, 3, 0, 0],
             // ASCII-SPACE-367-1: set_ascii(1) suppresses the "空白：英文斷開" hint, reducing tap 3 (composing) lineAsks from 2 to 1.
-            "tap 3 (composing)": [1, 0, 0, 1], "tap 4 (composing)": [1, 0, 0, 1], "toggleAppChat": [1, 0, 0, 0], "key b claims": [3, 2, 0, 2],
+            "tap 3 (composing)": [1, 0, 0, 1], "tap 4 (composing)": [1, 0, 0, 1], "toggleAppChat": [1, 0, 0, 0], "key b claims": [3, 2, 0, 1],
             "deactivate a (not owner)": [0, 0, 0, 0], "deactivate b (owner)": [1, 0, 0, 0], "activate a": [1, 0, 0, 0],
         ]
         let off: [String: [Int]] = [
-            "activate": [1, 0, 0, 0], "key s": [1, 2, 0, 1], "key u": [1, 0, 0, 1], "key 3": [1, 0, 0, 1], "commitComposition": [1, 0, 0, 0],
-            "tap 1": [0, 0, 0, 0], "key h (English)": [1, 3, 0, 1], "tap 2": [0, 0, 0, 0], "key s again": [1, 0, 0, 1],
+            "activate": [1, 0, 0, 0], "key s": [1, 2, 0, 0], "key u": [1, 0, 0, 0], "key 3": [1, 0, 0, 0], "commitComposition": [1, 0, 0, 0],
+            "tap 1": [0, 0, 0, 0], "key h (English)": [1, 3, 0, 0], "tap 2": [0, 0, 0, 0], "key s again": [1, 0, 0, 1],
             // Reverted English run `"hs"` now shows passive completions on `key s again` (so `hintAnchor` stays nil); `toggleAppChat` clears `pred` and falls back to the hint, asking `lineRect` once.
-            "tap 3 (composing)": [0, 0, 0, 0], "tap 4 (composing)": [0, 0, 0, 0], "toggleAppChat": [1, 0, 0, 1], "key b claims": [3, 2, 0, 1],
+            "tap 3 (composing)": [0, 0, 0, 0], "tap 4 (composing)": [0, 0, 0, 0], "toggleAppChat": [1, 0, 0, 1], "key b claims": [3, 2, 0, 0],
             "deactivate a (not owner)": [0, 0, 0, 0], "deactivate b (owner)": [1, 0, 0, 0], "activate a": [1, 0, 0, 0],
         ]
         XCTAssertEqual(readSteps(shiftToggle: true), on, "toggle on")
@@ -216,8 +217,7 @@ final class DiagLogTests: XCTestCase {
     func testTheSwitchIsOnUntilTurnedOffAndOffEmptiesTheLog() {
         let store = MemoryDiagLogStore()
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -234,8 +234,7 @@ final class DiagLogTests: XCTestCase {
         shell.diag.record(.shift(right: false, outcome: .toggled))
         XCTAssertTrue(shell.diag.isEmpty, "nothing is recorded while off")
         let rebuilt = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                            dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                            abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                            dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                             quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                             candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                             profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -338,8 +337,7 @@ final class DiagLogTests: XCTestCase {
     func testNoShiftDuringSecureInputButTheToggleIsKept() {
         var secure = true
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -409,8 +407,7 @@ final class DiagLogTests: XCTestCase {
     func testOffInTheStoreAloneEmptiesTheLog() {
         let store = MemoryDiagLogStore()
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -427,8 +424,7 @@ final class DiagLogTests: XCTestCase {
 
     private func makeShell(store: DiagLogStore) -> Shell {
         Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-              dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-              abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+              dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
               quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
               candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
               profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -556,8 +552,7 @@ final class DiagLogTests: XCTestCase {
     private func flagsShell(shiftToggle: Bool = true, store: DiagLogStore = MemoryDiagLogStore(), resources: URL? = nil) -> Shell {
         let shell = Shell(resources: resources ?? self.resources, panel: FakePanel(), isSecureInput: { [unowned self] in self.secure },
                           layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(),
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),

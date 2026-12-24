@@ -52,8 +52,7 @@ public final class SettingsHost {
     public func snapshot() -> SettingsSnapshot {
         var s = SettingsSnapshot()
         let bools: [(BoolSetting, Bool)] = [
-            (.prediction, shell.predictionOn), (.simplifiedOutput, shell.simplifiedOutputOn), (.speedFirst, shell.speedFirstOn),
-            (.browserFirstSyllable, shell.browserFirstSyllableOn), (.abbreviation, shell.abbreviationOn),
+            (.simplifiedOutput, shell.simplifiedOutputOn), (.speedFirst, shell.speedFirstOn),
             (.english, shell.englishOn), (.englishRawPreedit, shell.englishRawPreeditOn), (.tone3, shell.tone3On),
             (.englishOverwrite, shell.englishOverwriteOn), (.englishKeyOrder, shell.englishKeyOrderOn),
             (.englishReversalGuard, shell.englishReversalGuardOn), (.demote, shell.demoteOn), (.rerank, shell.rerankOn),
@@ -64,10 +63,8 @@ public final class SettingsHost {
             (.spacing, shell.spacingOn), (.candidateVertical, shell.candidateVertical), (.candidateForward, shell.candidateForward),
         ]
         for (k, v) in bools { s.setBool(k, v) }
-        s.browserFirstSyllableEnabled = shell.browserFirstSyllableEnabled
         s.englishRawPreeditEnabled = shell.englishRawPreeditEnabled
         s.fuzzyFlags = shell.fuzzyFlags
-        s.abbreviationEnabled = shell.abbreviationEnabled
         s.englishOverwriteEnabled = shell.englishOverwriteEnabled
         s.englishKeyOrderEnabled = shell.englishKeyOrderEnabled
         s.englishReversalGuardEnabled = shell.englishReversalGuardEnabled
@@ -82,7 +79,6 @@ public final class SettingsHost {
         s.ghostStrength = shell.ghostStrength
         s.profileMode = shell.profileMode
         s.appProfiles = shell.appProfiles.keys.sorted().map { AppProfileRow(bundle: $0, chat: shell.appProfiles[$0] == Shell.chat) }
-        s.showsAbbreviation = shell.showsAbbreviation
         s.acgDataDate = shell.acgDataDate
         s.models = models
         s.location = location
@@ -196,11 +192,8 @@ public final class SettingsHost {
 
     private func applyBool(_ k: BoolSetting, _ on: Bool) {
         switch k {
-        case .prediction: shell.applyPrediction(on)
         case .simplifiedOutput: shell.setSimplifiedOutput(on)
         case .speedFirst: shell.setSpeedFirst(on)
-        case .browserFirstSyllable: shell.setBrowserFirstSyllable(on)
-        case .abbreviation: shell.applyAbbreviation(on)
         case .english: shell.applyEnglish(on)
         case .englishRawPreedit: shell.applyEnglishRawPreedit(on)
         case .tone3: shell.applyTone3(on)

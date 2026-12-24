@@ -203,7 +203,7 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   CHECK(810, shanjie_engine_set_prediction(0, 1, &o) == 1 && o == 0);
   CHECK(811, shanjie_engine_set_prediction(e, 1, 0) == 1);
   o = &dummy;
-  CHECK(812, shanjie_engine_set_prediction(e, 2, &o) == 2 && o == 0);
+  CHECK(812, shanjie_engine_set_prediction(e, 3, &o) == 2 && o == 0);
   o = type_last(e, "s");
   CHECK(813, o != 0 && o->candidate_count >= 1);
   shanjie_output_free(o);

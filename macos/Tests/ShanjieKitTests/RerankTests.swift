@@ -43,8 +43,7 @@ final class RerankTests: XCTestCase {
     private func makeShell(store: RerankStore = MemoryRerankStore(true), runner: RerankRunner, demote: DemoteStore = MemoryDemoteStore(),
                            frees: FreeCounter, resources: URL? = nil) -> Shell {
         let shell = Shell(resources: resources ?? self.resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: demote, predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: demote, englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
                           candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: store, rerankRunner: runner,
                           profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertNotNil(shell.engine)
@@ -382,7 +381,7 @@ final class RerankTests: XCTestCase {
         XCTAssertEqual(on.shell.rerankSent, [true], "a stored true is what the build sends")
     }
 
-    /// docs/spec/semantic-rerank.md §8.2: 語意校正 follows 即時預測, 可省略韻母 and 中英混打（實驗）; a stored on makes jobs, off shows the n-gram result at once and
+    /// docs/spec/semantic-rerank.md §8.2: 語意校正 follows 中英混打（實驗）; a stored on makes jobs, off shows the n-gram result at once and
     /// makes no job, also after the two rebuilds (layout, word pack); a new shell with the stored off makes none either.
     func testSwitchStoresAndSurvivesRebuildsAndRestart() {
         let store = MemoryRerankStore(true)

@@ -238,11 +238,13 @@ int32_t shanjie_engine_set_profile(ShanjieEngine *engine, uint32_t profile, Shan
 //   0 treats every delta as 0, bit-identical to a lexicon without the file. No effect without a loaded
 //   model. The shell wires it to the "avoid ranking sensitive words first" menu item.
 int32_t shanjie_engine_set_demote(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; recomputes and returns a snapshot (handled 1, commit "")
-// V3 (docs/spec/prediction.md §7): set_prediction 0 or 1 (2 otherwise, state unchanged), like
+// V3 (docs/spec/prediction.md §7): set_prediction 0, 1 or 2 (returns 2 otherwise, state unchanged), like
 //   set_demote in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is NULL. Default 1.
 //   0 clears the prediction row (an entered row is left) and computes none; 1 recomputes it, so a row that
 //   fits the display conditions shows in the returned snapshot. No effect without a loaded model.
-int32_t shanjie_engine_set_prediction(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0 or 1; returns a snapshot
+//   2 computes it only for an open English run (the mixed words and the completions, docs/spec/prediction.md §3.5; these need no model)
+//   and clears like 0 (an open window with row items closes, an English run's too); set_abbreviation then opens no second unit but keeps its other effects. The macOS shell sends 2.
+int32_t shanjie_engine_set_prediction(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
 // candidate-vertical (docs/spec/macos-shell.md §8.6.2): set_candidate_vertical 0 or 1 (2 otherwise, state
 //   unchanged), default 0, like set_prediction in its codes and its snapshot (handled 1, commit ""); 1 when engine or out is
 //   NULL. It sets the orientation of the candidate windows that open from now on (the Space/Down that opens the window,
@@ -480,7 +482,7 @@ int32_t shanjie_engine_set_english_overwrite(ShanjieEngine *engine, uint32_t ena
 // Returns a snapshot without committing or resetting composition. Codes as set_english_overwrite; invalid values leave state unchanged.
 int32_t shanjie_engine_set_english_raw_preedit(ShanjieEngine *engine, uint32_t enabled, ShanjieOutput **out);
 // Read-only UTF-16 range, in the current preedit, of the unfinished Zhuyin syllable(s) as displayed: their symbols, or their
-// raw keys with set_english_raw_preedit. A shell can count the range as one syllable however it is shown (the macOS browser
+// raw keys with set_english_raw_preedit. A shell can count the range as one syllable however it is shown (the browser
 // first-syllable rule, docs/spec/prediction.md §9.2). Both outputs are 0 without unfinished Zhuyin (an open English run is excluded).
 // Returns 1 for any NULL argument; non-NULL outputs are zeroed on error. No ownership transfer, decode or job invalidation.
 int32_t shanjie_engine_unfinished_span(const ShanjieEngine *engine, uint32_t *start, uint32_t *len);

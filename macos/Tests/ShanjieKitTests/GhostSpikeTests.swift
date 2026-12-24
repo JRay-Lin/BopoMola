@@ -8,22 +8,16 @@ final class GhostSpikeTests: XCTestCase {
     override func setUp() async throws { GhostSpike.defaults = MemoryDefaults() }
     override func tearDown() async throws { GhostSpike.defaults = .standard }
 
-    private var rerank = HeldRerankRunner()
-
-    private func make(_ mode: Int, async: Bool, model: Bool = false, secure: @escaping () -> Bool = { false }) throws -> (Shell, Controller, HeldPredRunner) {
-        rerank = HeldRerankRunner(); let runner = HeldPredRunner(), timers = HeldTimers()
+    private func make(_ mode: Int, secure: @escaping () -> Bool = { false }) throws -> (Shell, Controller) {
         let shell = Shell(resources: try XCTUnwrap(TestData.resources()), panel: FakePanel(), isSecureInput: secure, layoutStore: MemoryLayoutStore(),
-                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
-                          quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
-                          candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(model), rerankRunner: rerank,
-                          profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
-                          predictionAsyncStore: MemoryPredictionAsyncStore(async, model: model, timingLog: false), predRunner: runner)
-        shell.predSchedule = { ms, fire in timers.schedule(ms, fire) }
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true),
+                          acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
+                          candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(false), rerankRunner: HeldRerankRunner(),
+                          profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         GhostSpike.mode = mode
         let c = Controller(shell, bundle: "com.apple.MobileSMS")
         c.session.activate()
-        return (shell, c, runner)
+        return (shell, c)
     }
 
     /// The numbers logged on 2026-12-22. Orca (Chromium) answers index 0 with the first character's right edge, later indexes with the left edge.
@@ -117,10 +111,10 @@ final class GhostSpikeTests: XCTestCase {
     }
 
     func testModelTextIsAcceptedWithTabAndCommittedWithEnter() throws {
-        let (shell, c, runner) = try make(2, async: true)
+        let (shell, c) = try make(2)
         let model = FakeCompleter(); shell.ghostCompleter = model
         c.client.before = "今天好累，"
-        c.type("ji3vu;3"); runner.drain()
+        c.type("ji3vu;3")
         XCTAssertEqual(model.asked.last, "今天好累，我想")
         XCTAssertEqual(shell.ghost, ""); XCTAssertFalse(c.panel.visible)
         XCTAssertTrue(c.press(48), "Tab before the answer is eaten"); XCTAssertEqual(c.client.marked, "我想")
@@ -136,30 +130,30 @@ final class GhostSpikeTests: XCTestCase {
         c.type("s")
         XCTAssertEqual(c.client.text, "我想早點回我想睡覺"); XCTAssertEqual(c.client.marked.prefix(1), "ㄋ")
         _ = c.press(53)
-        // No answer: no ghost text, the list.
-        c.type("ji3vu;3"); runner.drain(); model.answer(nil)
-        XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想"); XCTAssertTrue(c.panel.visible)
+        // No answer: nothing is shown.
+        c.type("ji3vu;3"); model.answer(nil)
+        XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想"); XCTAssertFalse(c.panel.visible)
         // Too little to go on: the model is not asked.
-        let (s3, c3, r3) = try make(1, async: true); let idle = FakeCompleter(); s3.ghostCompleter = idle
-        c3.type("ji3vu;3"); r3.drain()
+        let (s3, c3) = try make(1); let idle = FakeCompleter(); s3.ghostCompleter = idle
+        c3.type("ji3vu;3")
         XCTAssertEqual(c3.client.marked, "我想"); XCTAssertEqual(idle.asked, [])
         // Not the model's to read: a paused app.
         _ = c.press(36); let n = model.asked.count
-        let (s2, c2, _) = try make(1, async: true); s2.ghostCompleter = model
+        let (s2, c2) = try make(1); s2.ghostCompleter = model
         c2.client.bundle = "com.apple.Passwords"; c2.type("ji3vu;3")
         print("GHOST paused app asked:", model.asked.count - n, "pause:", String(describing: s2.learningPause(bundle: "com.apple.Passwords")))
     }
 
     /// Safari's address bar completes in the same place; a page in Safari and native fields elsewhere keep the ghost text.
-    func testSafarisAddressBarShowsTheList() throws {
+    func testSafarisAddressBarHasNoGhostText() throws {
         for (bundle, native, ghost) in [("com.apple.Safari", true, false), ("com.apple.Safari", false, true), ("com.apple.Notes", true, true)] {
-            let (shell, c, runner) = try make(2, async: true)
+            let (shell, c) = try make(2)
             let model = FakeCompleter(); shell.ghostCompleter = model
             c.client.bundle = bundle; c.client.isNativeField = native; c.client.before = "今天好累，"
-            c.type("su3"); runner.drain(); model.answer("早點")
+            c.type("su3"); model.answer("早點")
             XCTAssertEqual(!shell.ghost.isEmpty, ghost, "\(bundle) \(native)")
             XCTAssertEqual(!model.asked.isEmpty, ghost)
-            XCTAssertEqual(c.panel.visible, !ghost)
+            XCTAssertFalse(c.panel.visible)
             if !ghost { XCTAssertEqual(c.client.marked, "你") }
         }
     }
@@ -174,44 +168,44 @@ final class GhostSpikeTests: XCTestCase {
     }
 
     func testTheScreenIsReadOncePerCompositionAndReachesTheModel() throws {
-        let (shell, c, runner) = try make(2, async: true)
+        let (shell, c) = try make(2)
         let model = FakeCompleter(), screen = FakeScreen(); shell.ghostCompleter = model; shell.ghostScreen = screen
         c.client.before = "今天好累，"
-        c.type("ji3vu;3"); runner.drain()
+        c.type("ji3vu;3")
         XCTAssertEqual(screen.reads, 1)
         XCTAssertEqual(model.screens.last, "", "the first question does not wait for the screen")
         screen.pending?(seen("會議改到四點"))
         XCTAssertEqual(model.screens.last, "會議改到四點", "asked again: the model had not answered")
         model.answer("早點"); XCTAssertEqual(shell.ghost, "早點")
         _ = c.press(36)
-        c.type("ji3vu;3"); runner.drain()
+        c.type("ji3vu;3")
         XCTAssertEqual(screen.reads, 1, "fresh enough"); XCTAssertEqual(model.screens.last, "會議改到四點")
         // Another app: nothing of the first one, and its late reply is dropped.
         _ = c.press(36); shell.ghostSeen?.at -= .seconds(9)
         c.type("ji3vu;3"); XCTAssertEqual(screen.reads, 2); let late = screen.pending; _ = c.press(36)
-        c.client.bundle = "com.apple.Notes"; c.type("ji3vu;3"); runner.drain()
+        c.client.bundle = "com.apple.Notes"; c.type("ji3vu;3")
         late?(seen("上一個 App 的字"))
         XCTAssertEqual(model.screens.last, "")
         XCTAssertNotEqual(shell.ghostSeen?.app, "com.apple.MobileSMS")
         // A paused app is never read.
         _ = c.press(36); let n = screen.reads
-        c.client.bundle = "com.apple.Passwords"; c.type("ji3vu;3"); runner.drain()
+        c.client.bundle = "com.apple.Passwords"; c.type("ji3vu;3")
         XCTAssertEqual(screen.reads, n); XCTAssertNil(shell.ghostSeen)
     }
 
     /// The gate of docs/spec/privacy.md §5.1 closing in the middle of a composition: nothing more is asked, nothing late is shown.
     func testTheModelIsWarmedOncePerCompositionAndNeverBehindTheGate() throws {
         var secure = false
-        let (shell, c, runner) = try make(2, async: true, secure: { secure })
+        let (shell, c) = try make(2, secure: { secure })
         let model = FakeCompleter(); shell.ghostCompleter = model
         c.client.before = "今天好累，"
-        c.type("ji3vu;3"); runner.drain()
+        c.type("ji3vu;3")
         XCTAssertEqual(model.prepared, 1); XCTAssertEqual(model.asked.last, "今天好累，我想")
         let late = model.pending, asked = model.asked.count, forgotten = model.forgotten
         secure = true
         late?("早點"); XCTAssertNotEqual(shell.ghost, "早點")
         XCTAssertGreaterThan(model.forgotten, forgotten, "without another key"); XCTAssertNil(shell.ghostAsk); XCTAssertNil(shell.ghostLeft)
-        c.type("su3"); runner.drain()
+        c.type("su3")
         XCTAssertEqual(model.asked.count, asked); XCTAssertGreaterThan(model.forgotten, forgotten); XCTAssertNil(model.pending)
         _ = c.press(53); _ = c.press(53)
         // Offered before the gate closed: Tab does not take it any more, and is eaten.
@@ -227,7 +221,7 @@ final class GhostSpikeTests: XCTestCase {
     }
 
     func testTheSettingsWindowShowsAndAsksForThePermissions() throws {
-        let (shell, _, _) = try make(1, async: true)
+        let (shell, _) = try make(1)
         let host = SettingsHost(shell: shell)
         XCTAssertFalse(host.status().screenHelper)
         let screen = FakeScreen(); shell.ghostScreen = screen
@@ -262,41 +256,35 @@ final class GhostSpikeTests: XCTestCase {
     }
 
     func testStrengthIsStoredAndAnnounced() throws {
-        let (shell, _, _) = try make(1, async: true)
+        let (shell, _) = try make(1)
         XCTAssertEqual(shell.ghostStrength, 1)
         shell.setGhostStrength(2)
         XCTAssertEqual(shell.ghostStrength, 2)
     }
 
     /// `我想` after `今天好累，`, answered with `reply`.
-    private func answered(_ reply: String?, _ mode: Int = 2) throws -> (Shell, Controller, HeldPredRunner, FakeCompleter) {
-        let (shell, c, runner) = try make(mode, async: true)
+    private func answered(_ reply: String?, _ mode: Int = 2) throws -> (Shell, Controller, FakeCompleter) {
+        let (shell, c) = try make(mode)
         let model = FakeCompleter(); shell.ghostCompleter = model
         c.client.before = "今天好累，"
-        c.type("ji3vu;3"); runner.drain(); model.answer(reply)
-        return (shell, c, runner, model)
+        c.type("ji3vu;3"); model.answer(reply)
+        return (shell, c, model)
     }
 
-    func testTheRowIsHiddenUntilAsked() throws {
-        for (code, flags) in [(UInt16(125), NSEvent.ModifierFlags()), (UInt16(48), .shift)] {
-            for more in ["", "y"] {
-                let (shell, c, runner, _) = try answered("早點回家")
-                c.type(more); runner.drain()
-                XCTAssertEqual(shell.ghost, "早點回家")
-                XCTAssertFalse(c.panel.visible, "ghost text shown, no list")
-                XCTAssertTrue(c.press(code, flags: flags)); runner.drain()
-                XCTAssertTrue(c.panel.visible, "the key opens the list")
-                XCTAssertEqual(c.panel.selected, 0)
-                XCTAssertEqual(shell.ghost, "")
-            }
-        }
+    /// On an unfinished syllable ↓ has nothing to open and the ghost text stays.
+    func testDownOpensTheCandidatesOverTheGhostText() throws {
+        let (shell, c, _) = try answered("早點回家")
+        XCTAssertTrue(c.press(125)); XCTAssertTrue(c.panel.visible); XCTAssertEqual(c.panel.selected, 0); XCTAssertEqual(shell.ghost, "")
+        let (s2, c2, _) = try answered("早點回家")
+        c2.type("y"); XCTAssertTrue(c2.press(125)); XCTAssertFalse(c2.panel.visible)
+        XCTAssertEqual(s2.ghost, "早點回家"); XCTAssertEqual(c2.client.marked, "我想ㄗ早點回家"); XCTAssertEqual(c2.client.text, "")
     }
 
     /// The fake client gives no place for the overlay: text nobody sees is not offered.
     func testGhostTextWithoutAPlaceIsNotOffered() throws {
-        let (shell, c, _, _) = try answered("早點回家", 1)
-        XCTAssertEqual(shell.ghost, ""); XCTAssertTrue(c.panel.visible)
-        XCTAssertTrue(c.press(48)); XCTAssertEqual(c.client.marked, "我想"); XCTAssertEqual(shell.candidateSelected, 0, "Tab is the list's")
+        let (shell, c, _) = try answered("早點回家", 1)
+        XCTAssertEqual(shell.ghost, "")
+        XCTAssertTrue(c.press(48)); XCTAssertEqual(c.client.marked, "我想"); XCTAssertEqual(c.client.text, "")
     }
 
     private final class FakeGhostPanel: GhostPanel {
@@ -306,25 +294,25 @@ final class GhostSpikeTests: XCTestCase {
     }
 
     func testTheOverlayShowsWhatTabTakes() throws {
-        let (shell, c, runner) = try make(1, async: true)
+        let (shell, c) = try make(1)
         let model = FakeCompleter(), overlay = FakeGhostPanel(); (shell.ghostCompleter, shell.ghostPanel) = (model, overlay)
         c.client.before = "今天好累，"; c.client.anchor = NSRect(x: 100, y: 200, width: 0, height: 18)
-        c.type("ji3vu;3"); runner.drain(); XCTAssertNil(overlay.text)
+        c.type("ji3vu;3"); XCTAssertNil(overlay.text)
         model.answer("早點回家"); XCTAssertEqual(overlay.text, "早點回家"); XCTAssertFalse(c.panel.visible)
-        c.type("d"); runner.drain(); XCTAssertNil(overlay.text); XCTAssertTrue(c.panel.visible)
-        c.press(51); c.type("y"); runner.drain(); XCTAssertEqual(overlay.text, "早點回家"); XCTAssertEqual(c.client.marked, "我想ㄗ")
+        c.type("d"); XCTAssertNil(overlay.text); XCTAssertFalse(c.panel.visible)
+        c.press(51); c.type("y"); XCTAssertEqual(overlay.text, "早點回家"); XCTAssertEqual(c.client.marked, "我想ㄗ")
         c.press(48); XCTAssertNil(overlay.text); XCTAssertEqual(c.client.marked, "我想早點回家"); XCTAssertFalse(c.panel.visible)
     }
 
     /// Without the model's text every key does what it does with the ghost text off.
-    func testThePredictorsWordIsNeverGhostText() throws {
+    func testWithoutAnAnswerTheKeysAreAsWithTheGhostTextOff() throws {
         func run(_ mode: Int, _ reply: String??) throws -> [String] {
-            let (shell, c, runner) = try make(mode, async: true)
+            let (shell, c) = try make(mode)
             let model = FakeCompleter(); if reply != nil { shell.ghostCompleter = model }
             c.client.before = "今天好累，"
             var log: [String] = []
             func note(_ key: String, _ eaten: Bool) {
-                runner.drain(); model.answer(reply ?? nil); runner.drain()
+                 model.answer(reply ?? nil)
                 XCTAssertEqual(shell.ghost, "")
                 log.append("\(key) \(eaten) \(c.client.marked)|\(c.client.text)|\(c.panel.visible) \(c.panel.items) \(shell.candidateSelected)")
             }
@@ -333,44 +321,44 @@ final class GhostSpikeTests: XCTestCase {
             return log
         }
         let off = try run(0, nil)
-        XCTAssertTrue(off.contains { $0.contains("true [\"") }, "there was a list to hide")
+        XCTAssertFalse(off.contains { $0.contains("|true ") }, "nothing is shown")
         XCTAssertEqual(try run(2, nil), off, "no model")
         XCTAssertEqual(try run(2, .some(nil)), off, "no answer")
         XCTAssertEqual(try run(1, .some("")), off, "an empty answer")
     }
 
     func testTheAnswerStaysWhileTheTypingFits() throws {
-        let (shell, c, runner, model) = try answered("早點回家")
+        let (shell, c, model) = try answered("早點回家")
         let asked = model.asked.count
         for k in ["y", "l"] {
-            c.type(k); runner.drain()
+            c.type(k)
             XCTAssertEqual(shell.ghost, "早點回家", k); XCTAssertFalse(c.panel.visible)
         }
         XCTAssertEqual(c.client.marked, "我想ㄗㄠ早點回家"); XCTAssertEqual(model.asked.count, asked, "nothing new to ask about")
-        c.type("3"); runner.drain()
+        c.type("3")
         XCTAssertEqual(c.client.marked, "我想早點回家"); XCTAssertEqual(shell.ghost, "點回家", "what is left of the last answer")
         XCTAssertEqual(model.asked.last, "今天好累，我想早"); XCTAssertFalse(c.panel.visible)
-        c.type("2"); runner.drain()
+        c.type("2")
         XCTAssertEqual(shell.ghost, "點回家"); XCTAssertNotNil(model.pending, "still being asked")
-        model.answer("起"); XCTAssertEqual(shell.ghost, "", "the new answer does not fit ㄉ"); XCTAssertTrue(c.panel.visible)
-        c.press(51); runner.drain()
+        model.answer("起"); XCTAssertEqual(shell.ghost, "", "the new answer does not fit ㄉ"); XCTAssertFalse(c.panel.visible)
+        c.press(51)
         XCTAssertEqual(shell.ghost, "起")
     }
 
     func testTheAnswerGoesWhenTheTypingDoesNotFit() throws {
-        let (shell, c, runner, model) = try answered("早點回家")
+        let (shell, c, model) = try answered("早點回家")
         let asked = model.asked.count
-        c.type("d"); runner.drain()  // ㄎ
-        XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想ㄎ"); XCTAssertTrue(c.panel.visible)
-        c.press(51); runner.drain()
+        c.type("d")  // ㄎ
+        XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想ㄎ"); XCTAssertFalse(c.panel.visible)
+        c.press(51)
         XCTAssertEqual(shell.ghost, "早點回家"); XCTAssertFalse(c.panel.visible); XCTAssertEqual(model.asked.count, asked)
     }
 
     func testTabInTheMiddleOfASyllable() throws {
         for (keys, asks) in [("y", "今天好累，我想早點回家"), ("yl", "今天好累，我想早點回家"), ("yl3", "今天好累，我想早點回家"), ("yl32", "今天好累，我想早點回家")] {
-            let (shell, c, runner, model) = try answered("早點回家")
-            c.type(keys); runner.drain()
-            XCTAssertTrue(c.press(48)); runner.drain()
+            let (shell, c, model) = try answered("早點回家")
+            c.type(keys)
+            XCTAssertTrue(c.press(48))
             XCTAssertEqual(c.client.marked, "我想早點回家", keys); XCTAssertEqual(shell.ghost, "")
             XCTAssertEqual(model.asked.last, asks); XCTAssertFalse(c.panel.visible)
             model.answer("吃飯"); XCTAssertEqual(shell.ghost, "吃飯")
@@ -381,61 +369,18 @@ final class GhostSpikeTests: XCTestCase {
 
     /// Typing on does not take the question back, and until it is answered Tab is eaten.
     func testTheQuestionOutlivesTheNextSymbol() throws {
-        let (shell, c, runner) = try make(2, async: true)
+        let (shell, c) = try make(2)
         let model = FakeCompleter(); shell.ghostCompleter = model
         c.client.before = "今天好累，"
-        c.type("ji3vu;3y"); runner.drain()
+        c.type("ji3vu;3y")
         XCTAssertNotNil(model.pending); XCTAssertEqual(shell.ghost, "")
         XCTAssertTrue(c.press(48)); XCTAssertEqual(c.client.marked, "我想ㄗ"); XCTAssertLessThan(shell.candidateSelected, 0)
         model.answer("早點"); XCTAssertEqual(shell.ghost, "早點")
     }
 
-    /// Only an answer opens or closes the list; waiting for one leaves it as it is.
-    func testWaitingDoesNotFlashTheList() throws {
-        let (shell, c, runner, model) = try answered("早點回家")
-        c.type("d"); runner.drain(); XCTAssertTrue(c.panel.visible)
-        c.type("k3"); runner.drain()  // 可
-        XCTAssertNotNil(model.pending); XCTAssertTrue(c.panel.visible, "it was there")
-        model.answer("以"); XCTAssertEqual(shell.ghost, "以"); XCTAssertFalse(c.panel.visible)
-        c.type("u3"); runner.drain()  // 以
-        model.answer("了"); c.type("xk7"); runner.drain()  // 了
-        XCTAssertNotNil(model.pending); XCTAssertEqual(shell.ghost, ""); XCTAssertFalse(c.panel.visible, "it was not there")
-        model.answer(nil); XCTAssertTrue(c.panel.visible)
-    }
-
-    func testShiftTabOpensTheListWhileWaiting() throws {
-        let (shell, c, runner) = try make(2, async: true)
-        let model = FakeCompleter(); shell.ghostCompleter = model
-        c.client.before = "今天好累，"
-        c.type("ji3vu;3")
-        XCTAssertTrue(c.press(48, flags: .shift)); XCTAssertLessThan(shell.candidateSelected, 0, "no row yet: the core's Tab could commit")
-        XCTAssertEqual(c.client.marked, "我想"); runner.drain()
-        XCTAssertNotNil(model.pending); XCTAssertFalse(c.panel.visible)
-        XCTAssertTrue(c.press(48, flags: .shift)); XCTAssertTrue(c.panel.visible); XCTAssertEqual(c.panel.selected, 0)
-        XCTAssertEqual(c.client.marked, "我想"); XCTAssertEqual(c.client.text, "")
-    }
-
-    /// The row of the key before is still on screen, its own job not back yet.
-    func testGhostTextTakesTheOldRowAway() throws {
-        let (shell, c, runner) = try make(2, async: true)
-        let model = FakeCompleter(); shell.ghostCompleter = model
-        c.client.before = "今天好累，"
-        c.type("j"); runner.drain(); XCTAssertTrue(c.panel.visible)
-        c.type("i3"); XCTAssertTrue(shell.predWaiting)
-        model.answer("想睡"); XCTAssertEqual(shell.ghost, "想睡"); XCTAssertFalse(c.panel.visible)
-        runner.drain(); XCTAssertFalse(c.panel.visible)
-    }
-
-    func testTabWithoutAnAnswerEntersTheListOnScreen() throws {
-        let (shell, c, _, _) = try answered(nil)
-        XCTAssertTrue(c.panel.visible); let first = c.panel.items.first
-        XCTAssertTrue(c.press(48))
-        XCTAssertEqual(c.client.marked, "我想", "nothing taken"); XCTAssertEqual(shell.candidateSelected, 0); XCTAssertEqual(c.panel.items.first, first)
-    }
-
     /// What was just taken back is not offered again.
     func testTakenBack() throws {
-        let (shell, c, _, model) = try answered("早點回家")
+        let (shell, c, model) = try answered("早點回家")
         c.press(48); model.answer("吧")
         c.press(51); XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想早點回")
         c.press(53); XCTAssertEqual(shell.ghost, ""); XCTAssertEqual(c.client.marked, "我想")

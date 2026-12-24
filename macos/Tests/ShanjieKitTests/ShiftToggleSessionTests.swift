@@ -31,8 +31,7 @@ final class ShiftToggleSessionTests: XCTestCase {
     private func makeShell(shift: ShiftToggleStore = MemoryShiftToggleStore(true), english: EnglishStore = MemoryEnglishStore(overwrite: true),
                            layout: LayoutStore = MemoryLayoutStore(), hint: FakeShiftHint) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: layout, learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: english, acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
                           glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
                           rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
                           appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(),
@@ -365,20 +364,6 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertTrue(shell.asciiApps.isEmpty)
     }
 
-    /// Where the core's ASCII state is not available (the abbreviation composer) the composition is sent first.
-    func testWithoutAShadowTheCompositionIsSentFirst() {
-        let shell = makeShell(hint: FakeShiftHint())
-        shell.applyAbbreviation(true)
-        let c = Controller(shell)
-        c.session.activate()
-        c.type("su3cl3")
-        XCTAssertEqual(c.client.marked, "你好")
-        tap(c)
-        XCTAssertEqual(c.client.text, "你好")
-        XCTAssertEqual(c.client.marked, "")
-        XCTAssertFalse(c.press(Keys.code(for: "h")))
-    }
-
     /// English mixing off, standard layout: the composition is kept (nothing is sent) and the next letter goes on it.
     func testWithMixingOffTheCompositionIsKept() {
         let c = Controller(makeShell(english: MemoryEnglishStore(false), hint: FakeShiftHint()))
@@ -402,19 +387,6 @@ final class ShiftToggleSessionTests: XCTestCase {
         tap(c)
         XCTAssertEqual(c.client.marked, "打")
         XCTAssertEqual(c.client.text, "")
-    }
-
-    /// The abbreviation composer: the composition is sent first, without its unfinished syllable (reset mode 2).
-    func testTheCompositionSentFirstLeavesOutTheUnfinishedSyllable() {
-        let shell = makeShell(english: MemoryEnglishStore(false), hint: FakeShiftHint())
-        shell.applyAbbreviation(true)
-        let c = Controller(shell)
-        c.session.activate()
-        c.type("283" + "28")
-        XCTAssertEqual(c.client.marked, "打ㄉㄚ")
-        tap(c)
-        XCTAssertEqual(c.client.text, "打", "no Zhuyin symbol is sent")
-        XCTAssertEqual(c.client.marked, "")
     }
 
     /// English mixing off: an Option key in the English state with a composition reaches the core as its character, as with mixing on.
@@ -553,19 +525,6 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertEqual(shell.lastBuiltAscii, true)
     }
 
-    /// The abbreviation composer takes the English run away (the core's `shadow_on()`); the shell then stops sending ASCII keys too, so
-    /// Shift+1 is the keycap path's full-width mark as it was before the toggle.
-    func testAsciiKeysAreNotSentWithoutAShadow() {
-        let shell = makeShell(hint: FakeShiftHint())
-        let c = Controller(shell)
-        c.session.activate()
-        c.type("su3cl3")
-        tap(c)
-        shell.applyAbbreviation(true)
-        XCTAssertTrue(c.session.handle(Keys.event(Keys.code(for: "1"), flags: .shift, characters: "!")))
-        XCTAssertEqual(c.client.marked, "你好！")
-    }
-
     // MARK: Option in the English state (docs/spec/keys-and-composition.md §9.2, rule 1o)
 
     /// Option (and Shift) with a key of the main block, as the system sends it on the US layout (measured in a VM with HID-level events): `characters` is
@@ -617,24 +576,6 @@ final class ShiftToggleSessionTests: XCTestCase {
         XCTAssertTrue(c.session.handle(option("a", characters: "å")))
         XCTAssertEqual(c.client.marked, "你好:a")
         XCTAssertEqual(c.client.text, "")
-    }
-
-    func testOptionInEnglishWithoutAShadowIsEatenAndChangesNothing() {
-        let shell = makeShell(hint: FakeShiftHint())
-        let c = Controller(shell)
-        c.session.activate()
-        c.type("su3")
-        tap(c)
-        shell.applyAbbreviation(true)
-        XCTAssertTrue(shell.engineAscii && !shell.asciiOn && shell.composing, "the state the rule is about")
-        let before = c.client.calls
-        XCTAssertTrue(c.session.handle(option(";", characters: "…")))
-        XCTAssertTrue(c.session.handle(option(";", shift: true, characters: "Ú")))
-        XCTAssertEqual(c.client.calls, before, "nothing sent, nothing marked")
-        XCTAssertEqual(c.client.marked, "你")
-        XCTAssertEqual(c.client.text, "")
-        XCTAssertTrue(c.press(Keys.enter))
-        XCTAssertEqual(c.client.text, "你")
     }
 
     /// Chinese state: the key goes to the core as its keycap with the Option bit (rule 1o), and the full-width character is composed.
@@ -705,14 +646,13 @@ final class ShiftToggleSessionTests: XCTestCase {
         let shell = makeShell(hint: FakeShiftHint())
         let c = Controller(shell)
         c.session.activate()
-        c.session.perform(.togglePrediction)
         XCTAssertFalse(shell.engineAscii)
         XCTAssertTrue(c.session.handle(Keys.event(Keys.code(for: "e"), flags: .shift, characters: "E")))
-        c.type("nglish")
-        XCTAssertEqual(c.client.marked, "English")
+        c.type("zqxjkv")  // nothing completes it, so no row
+        XCTAssertEqual(c.client.marked, "Ezqxjkv")
         XCTAssertEqual(c.panel.hint, Shell.englishRunHint)
         XCTAssertTrue(c.press(Keys.space))
-        XCTAssertEqual(c.client.marked, "English")
+        XCTAssertEqual(c.client.marked, "Ezqxjkv")
         XCTAssertNil(c.panel.hint)
     }
 }

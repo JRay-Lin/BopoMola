@@ -93,7 +93,7 @@ Swift 程式放在 `macos/`（`Package.swift`，swift-tools 6.0，平台 macOS 1
 
 - `main.swift` 的 `runServer()` 先跑英文預設值的一次性重設（`docs/spec/english-mixed.md`），建 `NSApplication`、`IMKServer`（名稱取 `InputMethodConnectionName`），之後才建 `Shell`；`Shell` 持有行程唯一的引擎、候選窗與組字擁有者。接著建 `Updates`／`Updater`（`docs/spec/install-and-update.md`）與設定程式的啟動器（`SettingsLauncher`，§9.1；這時不啟動設定程式，點「善解設定…」才 spawn），設好 `onOpenSettings`、`onOpenCandidateSettings` 與 `Updates.closeSettings`。
 - **平常只有一個引擎**；切換詞包期間最多兩個：現行的，加上建置中或建好了還沒換上的。每個引擎的 footprint 量到 396 MiB，其中模型 256 MiB（2026-11-13，release 核心）；兩個引擎各載一份模型並存時 654–672 MiB，共用路徑不再有第二份模型（共用與各載一份兩條路徑並存時的數字由 `core/examples/pack_switch_bench.rs` 的 `memory` 模式量）。`Shell.init` 呼叫唯一一次同步的 `build()`。
-- **同步的 `build()`**（第一次建置，從檔案建）依序：釋放舊引擎；用目前的詞包遮罩建引擎（`shanjie_engine_new_packs`，沒有詞包用 `shanjie_engine_new`）；`load_lm(bigram.sjlm)`；成功才 `load_tinylm`，再成功才 `load_colloquial`（小模型與常談表載入失敗只記回傳碼，引擎照常，語意校正不啟用或不帶常談項）；然後把殼持有的每一個設定**每次重送一遍**（重建的引擎一律從核心預設值開始，背景詞包重建換上新引擎時亦同）：避免敏感字詞、即時預測、可省略韻母、中英混打與它的顯示、判定選項、ASCII 狀態、模糊輸入旗標、候選窗方向、標點排列（`set_punct_layout`，`docs/spec/keys-and-composition.md` §8.1）、部分符號使用半形（`set_half_punct(halfPunct ? halfPunctMask : 0)`，`docs/spec/keys-and-composition.md` §8.1）、從游標右側選字（`set_candidate_forward`）、用 Ctrl 打全形標點（`set_ctrl_punct`，`docs/spec/keys-and-composition.md` §4.1.1）、按 `` ` `` 開啟特殊符號表（`set_symbol_menu`，`docs/spec/keys-and-composition.md` §4.1.2）、空白鍵（`set_space_behavior`，`docs/spec/keys-and-composition.md` §4.1.4）、語意校正與強度、聊天／書面、標點表、選字記憶資料夾。
+- **同步的 `build()`**（第一次建置，從檔案建）依序：釋放舊引擎；用目前的詞包遮罩建引擎（`shanjie_engine_new_packs`，沒有詞包用 `shanjie_engine_new`）；`load_lm(bigram.sjlm)`；成功才 `load_tinylm`，再成功才 `load_colloquial`（小模型與常談表載入失敗只記回傳碼，引擎照常，語意校正不啟用或不帶常談項）；然後把殼持有的每一個設定**每次重送一遍**（重建的引擎一律從核心預設值開始，背景詞包重建換上新引擎時亦同）：避免敏感字詞、預測列的模式（固定送 2，§14）、中英混打與它的顯示、判定選項、ASCII 狀態、模糊輸入旗標、候選窗方向、標點排列（`set_punct_layout`，`docs/spec/keys-and-composition.md` §8.1）、部分符號使用半形（`set_half_punct(halfPunct ? halfPunctMask : 0)`，`docs/spec/keys-and-composition.md` §8.1）、從游標右側選字（`set_candidate_forward`）、用 Ctrl 打全形標點（`set_ctrl_punct`，`docs/spec/keys-and-composition.md` §4.1.1）、按 `` ` `` 開啟特殊符號表（`set_symbol_menu`，`docs/spec/keys-and-composition.md` §4.1.2）、空白鍵（`set_space_behavior`，`docs/spec/keys-and-composition.md` §4.1.4）、語意校正與強度、聊天／書面、標點表、選字記憶資料夾。
 - 詞包載入失敗的退讓：合併建置失敗時，先建一個不帶詞包的引擎判斷是不是詞包的錯（只有一個啟用的詞包檔案在時沒有「少一個」可試，這個引擎成功就直接留下，`docs/spec/lexicon-and-packs.md` §4.3）；是，就對每個啟用中、檔案也在的詞包依設定順序各試「少這一個」，第一個成功的留下，其餘詞包照開；都不行就建不帶詞包的引擎。偏好值不動，也不顯示錯誤，下一次重建會再試。連不帶詞包的引擎都建不出來時記兩個回傳碼，結束。同步與背景兩條路徑用同一份退讓程式（`PackBuild.run`）。
 - 引擎建不出來：同步建置之後沒有引擎，所有按鍵直通（`Session.handle` 回傳 `false`）；詞包切換的背景建置建不出來則留在現行引擎（見下）。載入 LM 失敗：沒有 LM 的引擎仍可打字，只記回傳碼。
 - **切換詞包不卡**（`Shell.setAcgPack`、`setQuotePack`、`setItPack`、`setBeautyPack`、`setMemePack`）：值沒變什麼都不做；值變了就立刻改開關、寫入偏好、發 `didChangeSettings`，交給背景建置，馬上返回；不送出組字，現行引擎繼續處理按鍵。
@@ -140,7 +140,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 - `modifiers`：bit0 Shift、bit1 Control、bit2 Option、bit3 Command、bit4 Caps Lock。
 - **表外的鍵**（功能鍵等，如 `kVK_F1`；不含 `KeyMap.keypadChars` 的右方數字鍵盤字元鍵）與 IMK 傳入的 `nil` 事件不送進核心：組字區有字時先 `finish(mode: 0)` 送出，再回傳「不處理」；組字區空時直接回傳「不處理」。
 - **例外：Page Up／Down**。`KeyMap.pageKeys` 把 `kVK_PageUp`（116）、`kVK_PageDown`（121）對到 14／15，但 `KeyMap.translate` 不含它們；`Session.handle` 只在直排候選窗開著（最後套用的輸出 `candidate_vertical` 為 1）而且沒有任何修飾鍵（Shift、Control、Option、Command、Caps Lock）時才轉送，其餘情況（橫排候選、網格、組字中、未完成音節、預測列、組字區空、帶修飾鍵）都走上一條的表外鍵路徑，行為和沒有這個功能時完全相同。核心收到 14／15 而當下不是直排候選窗時不處理、不改狀態、不送出（`handled` 0）。
-- 英文狀態（單按 Shift 切換）下組字區空時，按鍵直接交給 App，不經過核心（例外：「中英文之間自動加空格」開著時，漢字後面的第一個英數字由殼以 `insertText` 補空白送出，`docs/spec/english-mixed.md` §9「英數狀態」）；組字中且核心的 ASCII 狀態可用時（可省略韻母關，不看中英混打；殼的 `asciiOn`），`Shell.swift` 先檢查 `KeyMap.keypadChars[event.keyCode] != nil` 並優先交給 `KeyMap.translate(keyCode:flags:)`，再對其餘按鍵走 `Self.asciiKey(event)`，讓右方數字鍵盤在中文與英文組字狀態下都一致以 `kind = 16` 送進核心並保留 `MOD_SHIFT`（`Self.asciiKey(event)` 本身維持不變，使 `asciiSpacing` 與 `isTypingKey` 仍能處理數字鍵盤事件）。其餘可印按鍵由 `Self.asciiKey(event)` 以 `event.characters` 產生字元鍵。例外是帶 Option 的字元鍵（規則 1o 的那些鍵）：字元用 `event.characters(byApplyingModifiers:)` 只套事件的 Shift 取（不用 `charactersIgnoringModifiers`，它在 Option 與 Shift 同時按著時不帶 Shift），組字區空時殼自己送出並吃掉這一鍵，組字中且 ASCII 狀態可用時當字元鍵送進核心，組字中而 ASCII 狀態不可用時吃掉。見 `docs/spec/keys-and-composition.md` §9.2 與 `docs/spec/english-mixed.md`。
+- 英文狀態（單按 Shift 切換）下組字區空時，按鍵直接交給 App，不經過核心（例外：「中英文之間自動加空格」開著時，漢字後面的第一個英數字由殼以 `insertText` 補空白送出，`docs/spec/english-mixed.md` §9「英數狀態」）；組字中且核心的 ASCII 狀態可用時（macOS 殼不開可省略韻母，所以一直可用；不看中英混打），`Shell.swift` 先檢查 `KeyMap.keypadChars[event.keyCode] != nil` 並優先交給 `KeyMap.translate(keyCode:flags:)`，再對其餘按鍵走 `Self.asciiKey(event)`，讓右方數字鍵盤在中文與英文組字狀態下都一致以 `kind = 16` 送進核心並保留 `MOD_SHIFT`（`Self.asciiKey(event)` 本身維持不變，使 `asciiSpacing` 與 `isTypingKey` 仍能處理數字鍵盤事件）。其餘可印按鍵由 `Self.asciiKey(event)` 以 `event.characters` 產生字元鍵。例外是帶 Option 的字元鍵（規則 1o 的那些鍵）：字元用 `event.characters(byApplyingModifiers:)` 只套事件的 Shift 取（不用 `charactersIgnoringModifiers`，它在 Option 與 Shift 同時按著時不帶 Shift），組字區空時殼自己送出並吃掉這一鍵，組字中且 ASCII 狀態可用時當字元鍵送進核心，組字中而 ASCII 狀態不可用時吃掉。見 `docs/spec/keys-and-composition.md` §9.2 與 `docs/spec/english-mixed.md`。
 - 中文狀態下帶 Option 的字元鍵照上面的表送進核心（`ch` 是鍵位不按 Shift 的字元，`modifiers` 帶 bit2，有 Shift 再帶 bit0），由核心的規則 1o 處理（`docs/spec/keys-and-composition.md` §4.1、§8.1）。
 - 按 Enter（且候選窗沒開）時等候語意校正。送進核心前先讓畫面上的組字追上正在跑的語意校正（最多等 `ENTER_RERANK_WAIT_MS`），見 `docs/spec/semantic-rerank.md`。
 
@@ -153,7 +153,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 `Session.apply` 的順序：
 
 1. `commit` 非空：開啟「簡體中文輸出」時先轉換，再依「中英文之間自動加空格」設定套用 `CJKSpacing.apply`，最後以 `insertText` 送出（`replacementRange: NSRange(location: NSNotFound, length: 0)`）。英文狀態、組字區空時的補空白與 Option 字元也走同一個送出函式。這兩條路徑只送 ASCII 字元與空格，轉換表沒有這些鍵，所以補空白與轉換的順序對結果相同（`docs/spec/english-mixed.md` §9「英數狀態」）。
-2. `preedit` 非空：`setMarkedText`，整段單線底線，中英混打的英文段改粗底線（範圍夾在文字長度內，核心給錯範圍也不會丟例外）；選取範圍 `NSRange(location: cursor_utf16, length: 0)`。`preedit` 變成空而原本有組字時，用空字串清掉。組字字串、游標、英文段的起點與長度都和這個 session 上一次送出的相同、而且這次沒有 `commit` 時，不重送 `setMarkedText`（例如 Tab 進入或移動預測列）：Chromium 先把輸入法吃下的鍵交給網頁（keyCode 229、`key` 保留原鍵），再套用這次的組字；網頁在 Tab 上移走焦點時（對話框的焦點陷阱），遲到的組字會讓欄位拿回焦點、多出一份文字。用空字串清掉組字時一併忘記上一次送出的值，所以之後打出相同的組字照樣會送；有 `commit` 時一定重送，因為 `insertText` 已經換掉 client 的 marked text。
+2. `preedit` 非空：`setMarkedText`，整段單線底線，中英混打的英文段改粗底線（範圍夾在文字長度內，核心給錯範圍也不會丟例外）；選取範圍 `NSRange(location: cursor_utf16, length: 0)`。`preedit` 變成空而原本有組字時，用空字串清掉。組字字串、游標、英文段的起點與長度都和這個 session 上一次送出的相同、而且這次沒有 `commit` 時，不重送 `setMarkedText`（例如 Tab 進入或移動英文段的列）：Chromium 先把輸入法吃下的鍵交給網頁（keyCode 229、`key` 保留原鍵），再套用這次的組字；網頁在 Tab 上移走焦點時（對話框的焦點陷阱），遲到的組字會讓欄位拿回焦點、多出一份文字。用空字串清掉組字時一併忘記上一次送出的值，所以之後打出相同的組字照樣會送；有 `commit` 時一定重送，因為 `insertText` 已經換掉 client 的 marked text。
 3. `handled = 0` 且 `commit` 為空是純直通（核心狀態沒變）：殼完全不碰 client，App 看到的和沒按過一樣。`handled = 0` 但有 `commit`：先套用再回傳 `false` 讓 App 處理這個鍵。例外是開啟「Shift + Enter 只確認組字」後，單獨以 Shift 修飾的 Enter 有送出文字時，殼改回傳 `true`（見 `keys-and-composition.md` §7.1）。
 4. 候選：`candidates` 為空且沒有英文段提示，或被「瀏覽器第一個字不顯示預測」隱藏（`docs/spec/prediction.md`）時，隱藏候選窗並清掉游標行快取；否則取游標所在行矩形（同一個 `preedit` 與游標的重複輸出重用上一次的答案，因為問 client 是同步 IPC）交給候選窗。英文段開著時，候選窗的位置改以那一段的起點為準，並顯示一行提示（`docs/spec/english-mixed.md`）。
 5. 最後取出核心留下的語意校正工作交給執行器（`docs/spec/semantic-rerank.md`）。
@@ -253,8 +253,6 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 | 學習已暫停（安全輸入）或（此 App） | 無 | 學習被暫停時才有，見 `docs/spec/learning.md` |
 | 簡體中文輸出 | `toggleSimplifiedOutput` | 預設關，鍵 `simplifiedOutput`；選單、善解設定「選字」頁與 ⌃⌘G 共用同一偏好，各排列都可切換 |
 | 避免把敏感字詞排在前面 | `toggleDemote` | 預設開，鍵 `demoteSensitive` |
-| 即時預測 | `togglePrediction` | 預設開，鍵 `prediction` |
-| 可省略韻母 | `toggleAbbreviation` | App 傳 `Shell.shipsAbbreviation`（true），顯示、預設關；預測關閉時反灰（仍顯示勾選狀態） |
 | 中英混打（實驗） | `toggleEnglish` | 預設開，鍵 `english` |
 | 語意校正 | `toggleRerank` | 預設開，鍵 `rerank`；敏感字詞降權關閉或小模型沒載入時反灰 |
 | 分隔線、小標題「已開啟的詞包」、每個詞包一行、分隔線 | 無 | 引擎實際載入的詞包，每個一行、不能點；小標題把它下面到分隔線為止的項目歸成一組，所以前後各一條分隔線（選單其他地方沒有分隔線）；都沒載入就整段（含分隔線）不出現；詞包的開關只在設定視窗 |
@@ -349,7 +347,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 ### 8.6 直排
 
-設定「候選窗方向」選直排時，候選窗與即時預測列都畫成一欄的直排；預設橫排。
+設定「候選窗方向」選直排時，候選窗與英文段的列都畫成一欄的直排；預設橫排。
 
 #### 8.6.1 設定與方向的決定
 
@@ -432,7 +430,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 - **背景**：`NSVisualEffectView`（材質 `.popover`、`.behindWindow`、`state .active`）放在內容**後面**，填滿整個視窗並延伸到標題列底下；SwiftUI 的內容從標題列下面開始（上緣約束取 `NSWindow.frameRect(forContentRect:styleMask:)` 算出的標題列高，一般 32 pt；`host.safeAreaRegions = []`），`Form` 與左欄的 `List` 都 `.scrollContentBackground(.hidden)` 讓玻璃透出，兩欄質感相同。玻璃不包住內容，否則內容會套 vibrancy、文字變淡。材質 `.popover` 是看系統清單挑的，沒有量測；不用 Liquid Glass 是因為在設定視窗太透。
 - **帶到前面**：`makeKeyAndOrderFront`、`orderFrontRegardless()`、`makeKey()`，不呼叫 `NSApp.activate()`。non-activating 面板不經使用者點擊就是 key window：點「善解設定…」之後直接可以打字，前景 App 與選單列不變，設定程式沒有自己的選單列。（舊做法是輸入法程序裡的一般 `NSWindow`：點輸入選單時前景 App 不變、輸入法本身不是 active，沒有 activation 可以讓出，視窗在最上層但要再點一下才是 key；VM 實測。）關窗後按鍵回到原本的 App，不必還焦點。
 - **結束**：設定程式只在三種情況結束：視窗關閉（`windowWillClose`；`applicationShouldTerminateAfterLastWindowClosed` 回 false，免得視窗出現前就結束）、fd 0 讀到 EOF 或讀取錯誤（輸入法已離開）、寫 fd 1 得到 `EPIPE`。
-- 視窗裡只有一個文字欄位：「選字」頁可省略韻母開關下方的試打框（`docs/spec/prediction.md` §6），輸入法照常替它組字，用來在設定頁直接試打；其餘都是選擇器、開關、滑桿與按鈕。試打框屬於 bundle ID `<ID>.settings` 的 App：學習照一般 App 的規則（不在 `Shell.learningDenylist`，非安全輸入時照常學，`docs/spec/learning.md` §3.1）；聊天／書面在「依 App 自動」下照沒設定過的 App 處理，也能從選單把這個 App 設成聊天或書面（會列進「個別設定的 App」）；診斷紀錄記這個 bundle ID。以前它是輸入法自己的 bundle ID，規則相同、只是 ID 不同。
+- 視窗裡沒有文字欄位，都是選擇器、開關、滑桿與按鈕。
 - **鍵盤**：設定程式沒有主選單，key equivalent 由面板的 `performKeyEquivalent(with:)` 接：⌘W（`isCloseWindowShortcut`：只認只有 Command 的 ⌘W，⌘⇧W、⌘⌥W、⌃⌘W 不算；照字元比對）與 ⌘Q 都關窗，等同按關閉鈕，結束的是設定程式，不是輸入法（照一般 App 的慣例，⌘Q 結束眼前這個程式）。文字框要用的編輯鍵 ⌘A、⌘C、⌘V、⌘X、⌘Z、⇧⌘Z 以 `NSApp.sendAction` 送給第一回應者（全選、複製、貼上、剪下、還原、重做）。驗證：`SettingsTests.testOnlyCommandWClosesTheSettingsWindow`（判斷函式）；每個鍵在 VM 實按。
 - 安全輸入期間輸入選單反灰（系統行為），開不了設定視窗。
 
@@ -457,7 +455,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 | 頁 | 區塊與項目 |
 |---|---|
 | 一般 | 「鍵盤」：標點排列（「macOS 注音」／「小麥注音」，原生 `Picker`，偏好鍵 `punctLayout`：`apple` 0／`mcbopomofo` 1，不認得的值當 `apple`，`docs/spec/keys-and-composition.md` §8.1；改了下一個鍵就生效）、部分符號使用半形（`Toggle("部分符號使用半形")`，偏好鍵 `halfPunct` Bool 預設 `false`；下方灰色說明；預設收合的 `DisclosureGroup("自訂半形符號")`，`halfPunct` 關著時反灰但保留勾選狀態，內含「程式與指令」「括號與引號」「中文句讀鍵位」三組原生 `.checkbox` 勾選框與 `Button("回復預設勾選")`；偏好鍵 `halfPunctMask` `Int`/`UInt32` 預設 `0x006099FF`，讀取時與 `0x07FFFFFF` 做位元 AND 過濾；總開關或任一勾選框改變時立即寫入偏好並呼叫 `set_half_punct(halfPunct ? halfPunctMask : 0)`，下一個鍵生效且重啟後保留；`docs/spec/keys-and-composition.md` §8.1）、用 Ctrl 打全形標點（`Toggle`，下方灰色說明寫明開著時中文狀態下這些組合鍵不再交給 App；偏好鍵 `ctrlPunct` Bool，預設關，未存值不寫偏好；改了下一個鍵就生效，同步與背景重建引擎都重送；`docs/spec/keys-and-composition.md` §4.1.1）、按 `` ` `` 開啟特殊符號表（`Toggle`，偏好鍵 `symbolMenu` Bool，預設關，未存值不寫偏好；改了立即生效，開啟中關閉會立刻關閉視窗；空組字區開啟時以 `client.caretRect()` 定位且不讀左文 `attributedSubstring`、不彈「中」模式提示，於失焦／`commitComposition`／`claim`／未對映鍵／`deinit`／切換英數含可省略韻母皆重置收窗，滑鼠點擊若 `isSecureInput()` 為真立即 `finish(mode: 1)` 攔截；`docs/spec/keys-and-composition.md` §4.1.2）、空白鍵（原生 `Picker`：選字（原有規則）／句尾送出並加空格／插入空格，下方灰色說明；偏好鍵 `spaceBehavior` 字串 `original`／`commit`／`compose`，未存值或不認得的值是 `original`，未存值不寫偏好；改了下一個鍵就生效，同步與背景重建引擎都重送；`docs/spec/keys-and-composition.md` §4.1.4）、Shift + Enter 只確認組字（`Toggle`，下方灰色說明；`UserDefaults` 鍵 `shiftEnterCommitOnly`，預設關閉，未修改前不寫入；`docs/spec/keys-and-composition.md` §7.1）。「聊天／書面」：切換方式（依 App 自動／一律聊天／一律書面）、灰色說明、「個別設定的 App」清單 |
-| 選字 | 「選字」：從游標右側選字（附說明；偏好鍵 `candidateForward`，預設關，未存值不寫偏好，同步與背景重建引擎都重送；開著的候選窗不受切換影響，`docs/spec/keys-and-composition.md` §6.1）、即時預測、在瀏覽器裡第一個字不顯示預測（預測關時反灰）、可省略韻母（預測關閉時反灰；下方一行說明、三行固定示範與一個試打框，`docs/spec/prediction.md` §6）、中英混打（實驗）與其說明、未完成音節顯示原始按鍵、快打時鍵序顛倒不當英文、依按鍵順序判斷英文、重複打同一個位置算英文（各附說明；此四項隨母開關反灰，「未完成音節顯示原始按鍵」另在可省略韻母開著時反灰（偏好鍵 `englishRawPreedit`，預設關；未存值不寫偏好，同步與背景重建引擎都重送，`docs/spec/english-mixed.md` §17），「快打時鍵序顛倒不當英文」另在「依按鍵順序判斷英文」關閉時反灰，設定值仍顯示）、單按 Shift 切換中英、用哪一側的 Shift（左右都可／只有右邊／只有左邊，原生 `Picker`，偏好鍵 `shiftSide`，總開關關著時反灰，`docs/spec/keys-and-composition.md` §9.1）、中英文之間自動加空格、避免把敏感字詞排在前面、語意校正與「強度」（保守／標準／積極的分段控制，隨語意校正與載入的模型反灰）。「詞包」：動漫與遊戲詞（下一行灰字「資料更新至 YYYY-MM-DD（維基百科）」）、經典台詞、資訊與 AI 詞、美妝與保養詞、迷因與實況用語、醫學與藥品詞、法律與法規詞、命理與占星詞、動畫迷因台詞（預設關，同經典台詞）；所有詞包的開關只在這裡。「模糊輸入」：四個音對（ㄣ／ㄥ、ㄓ／ㄗ、ㄔ／ㄘ、ㄕ／ㄙ）、「鄰鍵打錯」與「單一注音打錯」（預設關；原生 `Toggle`，綁 `fuzzyFlags` 的位元 5），以及一段說明（說明寫：詞庫沒有的讀音時，把聲母、介音或韻母換一個符號來猜；單獨開著時多鍵小寫英文如 line、steam 維持英文，簡短小寫英文如 go、cp、cpu 會收成中文；同時開著鄰鍵打錯時由鄰鍵規則優先；要英文可按住 Shift 打或關閉此項） |
+| 選字 | 「選字」：從游標右側選字（附說明；偏好鍵 `candidateForward`，預設關，未存值不寫偏好，同步與背景重建引擎都重送；開著的候選窗不受切換影響，`docs/spec/keys-and-composition.md` §6.1）、中英混打（實驗）與其說明、未完成音節顯示原始按鍵、快打時鍵序顛倒不當英文、依按鍵順序判斷英文、重複打同一個位置算英文（各附說明；此四項隨母開關反灰，「未完成音節顯示原始按鍵」（偏好鍵 `englishRawPreedit`，預設關；未存值不寫偏好，同步與背景重建引擎都重送，`docs/spec/english-mixed.md` §17），「快打時鍵序顛倒不當英文」另在「依按鍵順序判斷英文」關閉時反灰，設定值仍顯示）、單按 Shift 切換中英、用哪一側的 Shift（左右都可／只有右邊／只有左邊，原生 `Picker`，偏好鍵 `shiftSide`，總開關關著時反灰，`docs/spec/keys-and-composition.md` §9.1）、中英文之間自動加空格、避免把敏感字詞排在前面、語意校正與「強度」（保守／標準／積極的分段控制，隨語意校正與載入的模型反灰）。「詞包」：動漫與遊戲詞（下一行灰字「資料更新至 YYYY-MM-DD（維基百科）」）、經典台詞、資訊與 AI 詞、美妝與保養詞、迷因與實況用語、醫學與藥品詞、法律與法規詞、命理與占星詞、動畫迷因台詞（預設關，同經典台詞）；所有詞包的開關只在這裡。「模糊輸入」：四個音對（ㄣ／ㄥ、ㄓ／ㄗ、ㄔ／ㄘ、ㄕ／ㄙ）、「鄰鍵打錯」與「單一注音打錯」（預設關；原生 `Toggle`，綁 `fuzzyFlags` 的位元 5），以及一段說明（說明寫：詞庫沒有的讀音時，把聲母、介音或韻母換一個符號來猜；單獨開著時多鍵小寫英文如 line、steam 維持英文，簡短小寫英文如 go、cp、cpu 會收成中文；同時開著鄰鍵打錯時由鄰鍵規則優先；要英文可按住 Shift 打或關閉此項） |
 | 外觀 | 候選窗方向（橫排／直排的分段控制）、候選窗玻璃深淺（滑桿，兩端是裝飾用的圖示 `rectangle.on.rectangle`（中空）與 `rectangle.fill.on.rectangle.fill`（實心），放在滑桿兩旁的 `HStack`，VoiceOver 不讀，滑桿本身帶標籤；放在 `Slider` 自己的兩端標籤時兩個在分組的 `Form` 裡都變實心）、範例候選列預覽 |
 | 選字記憶 | 狀態列（學習已暫停（安全輸入）、選字記憶無法存檔）、不要備份選字記憶、清除選字記憶…（走和選單相同的確認視窗）。`scripts/spike-screen.sh` 建的開發版另有「灰字訓練紀錄」一節：開關、筆數與大小、「全部刪除…」（確認框由設定程式自己顯示），`docs/spec/privacy.md` §12.1 |
 | 診斷 | 「記錄偶發問題的診斷資料」開關與說明、「複製診斷紀錄…」（見 §13.3） |
@@ -469,7 +467,7 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 **view model 與同步**：`SettingsModel`（`ShanjieSettingsKit/SettingsModel.swift`，`ObservableObject`）是 view model，SwiftUI 畫面只綁定它；它依賴協定 `SettingsBackend`，自己不碰 `Shell`。它顯示的值全部來自最後一份快照，每個 setter 送一個指令。兩個實作：設定程式的 `RemoteBackend` 走 §9.4 的 pipe；`LocalSettingsBackend`（`ShanjieKit/Settings.swift`）在同一個程序裡直接呼叫 `SettingsHost`，只給 `ShanjieKitTests` 經由真正的 C 核心測。輸入法端的 `SettingsHost` 把每個指令交給和選單相同的 `Shell` setter；`Shell` 在任何設定改變時發程序內通知 `didChangeSettings`，`SettingsHost` 收到就送一份新快照（每次通知都送，拖滑桿也是，所以快照不讀外部狀態）。外部狀態（安全輸入、備份旗標、核心的寫入狀態、更新的通知權限）沒有通知，只在設定程式送 `refreshExternal`（視窗成為 key window 時）與連線剛建立時讀，結果放在 `status`；視窗改備份旗標、診斷紀錄開關或清除之後也立刻重送 `status`。
 
-驗證（`SettingsTests`）：每個控制項改的是和選單同一個 store 與 setter（`testPredictionFromTheWindowReachesStoreAndMenu`、`testAbbreviationFromTheWindowReachesStoreAndMenuAndFollowsPrediction`、`testEnglishFromTheWindowReachesStoreAndMenu`、英文三個選項的案例、`testRerankFromTheWindowReachesMenuAndFollowsDemote`、`testDemoteFromTheWindowReachesStoreAndMenu`、詞包案例、`testBackupSwitchAndClear`）、`testStatusRows`、`testExternalStateIsReadOnRequest`；選單改了 model 跟著變。畫面本身（在設定程式的 target，沒有測試）只能實機看。
+驗證（`SettingsTests`）：每個控制項改的是和選單同一個 store 與 setter（`testEnglishFromTheWindowReachesStoreAndMenu`、英文三個選項的案例、`testRerankFromTheWindowReachesMenuAndFollowsDemote`、`testDemoteFromTheWindowReachesStoreAndMenu`、詞包案例、`testBackupSwitchAndClear`）、`testStatusRows`、`testExternalStateIsReadOnRequest`；選單改了 model 跟著變。畫面本身（在設定程式的 target，沒有測試）只能實機看。
 
 ### 9.4 輸入法與設定程式之間的協定
 
@@ -591,72 +589,30 @@ IMK 對每個 client 各建一個 controller，但引擎只有一個。殼用 `w
 
 實機（要真人或虛擬機）：設定頁、預覽 sheet、剪貼簿內容，終端機開著「加密的鍵盤輸入」時單按 Shift 只多 `toggle`、沒有 `shift`，以及 `flags`：沙盒裡的輸入法讀得到系統計數（單按 Shift 幾次後用 `open -a` 換 App，匯出有那個 App 的 `flags … all`）、在密碼欄打字的那一段沒有 `flags` 行。
 
-## 14. 預測列在背景算
+## 14. 沒有中文預測列
 
-核心可以把預測列留給背景執行緒算（`docs/spec/prediction.md` §12）：按鍵當下只回傳組字結果，列等工作算完再補上。只有 macOS 殼打開它。
+macOS 殼不用核心的中文預測列：畫面上不顯示，核心也不算。接下來的字由灰字（`docs/spec/privacy.md` §12）提供；灰字關著或沒有答案時就什麼都不顯示。核心的預測程式還在，別的平台照用（`docs/spec/prediction.md`）。
 
-### 14.1 開關與核心設定
+### 14.1 送給核心的設定
 
-- 診斷偏好鍵 `predictionAsync`（Bool，UserDefaults，沒有這個鍵算開）。**每次建引擎時讀**（`Shell.setUp`，換版面、換詞包建新引擎時也讀），開就送 `shanjie_engine_set_pred_async(1)`，關就留在核心的同步模式；改了鍵要等下一次建引擎（輸入法重新啟動）才生效。設定視窗不顯示這個鍵，只給量測與回滾用（`defaults write … predictionAsync -bool false`）。
-- 診斷偏好鍵 `predictionModel`（Bool，UserDefaults，沒有這個鍵算關），同樣每次建引擎時讀：背景模式開著而且這個鍵為真時才另外送 `shanjie_engine_set_pred_model(1)`（背景的列由會意排序，`docs/spec/prediction.md` §3.3 第 8 步，`predictionModelOn` 記它回 0）；鍵不存在、為假或同步模式時不送，列維持第 7 步的順序。設定視窗不顯示這個鍵，只給量測用（`defaults write … predictionModel -bool true`）。
-- 沒有預測列（`prediction` 關）時這個設定沒有效果：核心不規劃工作。`Shell` 的建構參數 `predictionAsyncStore` 預設是「關」的記憶體版（其他測試要的同步行為，`predictionModel` 也沒有）；App 傳 `DefaultsPredictionAsyncStore`（`predictionAsync` 沒有鍵算開，`predictionModel` 沒有鍵算關）。
-- 背景模式關著時，殼不取預測列的工作，輸出、畫面與之前逐位元組相同。
+- 每次建引擎時（`Shell.setUp`）送 `shanjie_engine_set_prediction(2)`：只算英文段的列（`docs/spec/prediction.md` §7）。中英混合詞與英文補完照舊，跟著「中英混打」的開關。
+- 不送 `set_abbreviation`、`set_pred_async`、`set_pred_model`，也不取 `pred_take` 的工作：英文段的列在按鍵的呼叫裡就算好。
+- 選單與設定視窗沒有「即時預測」「可省略韻母」「在瀏覽器裡，第一個字不顯示預測」。舊版存的偏好鍵 `prediction`、`abbreviation`、`browserFirstSyllable`、`predictionAsync`、`predictionModel`、`predictionTimingLog`、`predictionTimingLogFile` 不讀也不刪。所以以前關掉即時預測的人，會重新看到英文段的列；要關掉用「中英混打」。
+- `predidx-core.sjpi` 仍要打包：數字層與英文自動判斷也用它。
 
-### 14.2 工作、佇列、套用
+### 14.2 按鍵
 
-- 每次 `Session.apply(_:)` 在決定候選窗之前取預測列的工作（`takePred`，`shanjie_engine_pred_take`）；非 0 碼照 `takeRerank` 處理（清組字區與面板、只記碼）。取到的工作交給 `Shell.enqueuePred`。
-- **佇列**：`QueuePredRunner`，序列佇列 `com.nyanako.inputmethod.shanjie.prediction`，QoS `.userInteractive`（不和語意校正共用佇列，免得預測列排在重排後面）。執行中的工作保留，排隊的只留最新一份，做完用 `DispatchQueue.main.async` 回主執行緒（`PredJob.run` 之後才 `apply`，同 `RerankJob` 的不變式 2）。測試傳 `PredRunner` 的替身，由測試手動完成。
-- **套用**：`Shell.predFinished` 在主執行緒檢查 session 仍是 owner、引擎仍是同一個（弱引用用 `===` 比），再 `shanjie_engine_pred_apply`：回 0 就 `apply(o)` 重畫（組字區與列照一般輸出的規則，列屬於這份工作取走時的那一鍵）；回 5 什麼都不做，也不結束等待（畫面由讓它過期的那個呼叫的輸出決定）；其他碼照 `fail` 處理。
-- 換引擎（`build`、`installIfReady`）時丟掉排隊的工作並結束等待；執行中的工作回來時引擎已經不同，不套用。
-- **重排進行中先留著（`predDeferred`）**：會意排序開著（`set_pred_model` 回 0，`predictionModelOn`）而且語意校正開著時，`Session.apply(_:)` 先取重排工作（只取、計入 `rerankTaken`，面板決定後才交給重排佇列），再取預測列的工作；同一個 session 與引擎有重排工作剛取到、執行中或排隊中時，預測列的工作不交給佇列，先留在殼裡（只留最新一份，舊的直接釋放不執行；排在執行中工作後面的那份也作廢）。重排做完（`rerankFinished`，含錯誤碼與開關已關）時，若沒有下一份重排要跑、session 仍是 owner、引擎沒換，就交給佇列；重排套用回 0 改了組字區時，那次輸出取到的新工作取代舊的，舊的從不執行。等待中的舊列照 §14.3 留著；之後只畫一次列。留著的工作在這些時候丟掉：沒有取到新工作而且核心已不欠列的輸出（例如 Esc）、`fail`、語意校正關掉（核心會清列重算）、換引擎、owner 已不在的 `discardOrphan`。會意排序沒開或語意校正關著時照舊立刻交給佇列。
+候選窗開著、已進入英文段的列，或組字區空的時候，照核心與系統原本的規則。其餘是組字中、沒有東西被選取的時候，灰字開或關都一樣：
 
-### 14.3 等待中的舊列
-
-「等待」從一次 `apply(_:)` 取到新工作開始（每取到一份新工作就重新開始，計時從頭）。
-
-- 等待中，殼不把上一份預測列收起來，照舊畫著，但**不接受點選**：`candidateSelected(at:)` 直接回傳，不送 `pick`（那份列不是引擎現在的列）。進入等待時面板上沒有預測列（沒有列、是候選窗或提示）就照一般輸出畫，等待照樣開始（只為了計時紀錄）。
-- 結束等待的方式：
-  1. **工作套用回 0**：畫上新列。
-  2. **下一次 `apply(o)` 的輸出決定面板**：輸出有列、候選窗或英文段提示時，照輸出重畫；沒有取到新工作而且核心已經不欠列（`shanjie_engine_pred_pending` 為 0，例如清掉列的 Esc）時，照輸出收起。取到新工作時重新進入等待，列照舊留著。
-  3. **100 ms 內前兩者都沒發生**：計時器（`Shell.predSchedule`，測試手動觸發）收起列，並記一次「逾時收起」。之後同一份工作才套用回 0、列又畫上，仍只算那一次逾時收起。
-- **沒有取到新工作、但 `pred_pending` 仍是 1** 的 `apply(o)`（核心吃掉的鍵，例如在未完成音節後的 Option+字母；`set_candidate_vertical` 這類只改外觀的設定）：不重畫列也不收起，組字區照 `o` 畫，繼續等待。手上的工作仍有效，套用後畫上。`pred_pending` 讀失敗（碼 4）時當作沒有欠著。
-- 回 5 不結束等待，也不收列。
-- 面板被任何其他呼叫畫上或收起（`showCandidates`、`showHint`、`hideCandidates`）時等待結束；過期的計時器（等待已結束或已被新工作重新開始）觸發時什麼都不做。
-- 這樣快速打字時列不會在每一鍵之間閃一下消失。
-
-### 14.4 計時紀錄的設定
-
-- 診斷偏好鍵 `predictionTimingLog`（Bool，沒有算關，出貨預設關）打開紀錄；`predictionTimingLogFile`（字串）是附加寫入的檔案路徑，沒有就只存在記憶體（`Shell.predLog.lines`，測試讀它）。兩個鍵都不在設定視窗，只用 `defaults write`；每次建引擎時重讀。
-- 只在開著時記時間；計數 `timeoutHides` 與 `flickers` 不論開關都累計（只有記憶體裡的數字）。
-
-### 14.5 計時紀錄的格式與事件
-
-一行一筆，欄位用 tab 隔開，時間是單調時鐘（`CLOCK_MONOTONIC`）的微秒；欄位只有數字和封閉的幾個字，**不記**打的字、候選、預測列的內容、bundle ID：
-
-| 行 | 意義 |
+| 鍵 | 行為 |
 |---|---|
-| `mode background\|sync\|off` | 每建一個引擎記一行：背景、同步、預測列關 |
-| `key <n> <t>` | 第 n 個送進核心的鍵到達核心 |
-| `marked <n> <t>` | 組字區畫上（鍵的輸出，或工作套用後的輸出） |
-| `row <n> <t> drawn\|hidden` | 第 n 鍵的預測列畫上，或收起 |
-| `delivered <n> <0\|1>` | 下一鍵到達時寫：第 n 鍵有沒有在它之前畫上自己的列 |
-| `timeout <n> <t>` | 逾時收起 |
-| `flicker <n> <t>` | 閃 |
-| `catchups <n> <c>` | 第 n 鍵處理完之後，核心累計的同步補算次數（`shanjie_engine_pred_catch_ups`） |
+| Tab | 依序：畫面上有灰字就接受；開著的英文段有列就進入它；其他情形吃掉，組字不變。答案還沒回來、只有「空白：英文斷開」的提示時也是吃掉 |
+| Shift+Tab | 吃掉，組字與灰字不變 |
+| ↓、開窗的空白 | 開同音候選窗，內容只有詞庫的候選，不夾帶預測。英文段的窗照 `docs/spec/english-mixed.md` |
+| 注音打到一半的 ↓ | 吃掉，組字不變 |
 
-事件定義（對應 `docs/spec/prediction.md` §12 背景計算與本節 §14.3–§14.5）：
-- **逾時收起**：等待中 100 ms 到了，殼收起列。之後同一份工作套用回 0、列又畫上，也算在這一類，不算閃。
-- **閃**：一鍵的區間內（這一鍵的 `apply(o)` 到下一鍵的 `apply(o)` 之間），列因為「等待中的 `apply(o)` 沒取到新工作」而被收起，之後由工作套用回 0 又畫上。實作上：等待中、沒有新工作的 `apply(o)` 收起了畫著的列、而這時還有工作在跑或排隊，就記下；那份工作套用後列又畫上時記一次。照 §14.3（`pred_pending` 仍是 1 就繼續等待），這種事件不會發生，驗收要求次數是 0。
+吃掉的理由：核心對沒有列的 Tab 是送出組字並放行，焦點會跳到下一個欄位，而使用者按 Tab 常是想接受剛好還沒出現的灰字。帶 Caps Lock 的 Tab 也吃掉；帶 Control、Option、Command 的照核心的規則。
 
-### 14.6 驗證
+### 14.3 驗證
 
-`PredictionAsyncTests`（真核心、真模型，在聊天 App；佇列與計時器由測試手動完成）：
-- `testThePreferenceIsReadWhenTheEngineIsBuiltAndAbsentMeansOn`：沒有鍵算開、存了 false 是關，關著時沒有工作、按鍵輸出自己帶列。
-- `testTheKeyDrawsTheCompositionAtOnceAndTheJobDrawsTheRow`、`testWhileWaitingThePreviousRowStaysDrawnAndTheClickIsInert`：列留著、不收起、點選不送 `pick`，新列畫上後點選照常。
-- `testTimeoutThenLateApplyIsOneTimeoutHide`：逾時後才套用 → 一次逾時收起、零閃。
-- `testAnEatenKeyWhileWaitingDoesNotHideTheRow`：等待中核心吃掉的鍵、之後工作套用 → 面板沒有收起過、零逾時收起、零閃。
-- `testTheWaitEndsByARowByTheJobAndNotByACodeFive`、`testAnOutputWithNothingOwedEndsTheWaitAndHidesTheRow`、`testAStaleTimerDoesNothing`：結束等待的方式與過期的計時器。
-- `testTheTimingLogRecordsKeysRowsAndCatchUps`：紀錄的行、封閉的文法、補算次數、預設關。
-
-實機（VM）：三種設定（背景、同步、預測列關）交錯的延遲與零閃驗收，讀 §14.5 的紀錄。
-
+`EnglishRowOnlyTests`（真核心；中文不出現列、Tab 與 Shift+Tab、↓、英文段的列與提示）、`GhostSpikeTests`、核心的 `engine_english_row_only.rs`（模式 2 與模式 1 逐鍵的組字與送出相同、同音候選去掉預測項後順序相同）。

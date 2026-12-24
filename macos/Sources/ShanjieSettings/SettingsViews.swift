@@ -191,8 +191,6 @@ struct SettingsPageForm: View {
     let page: SettingsPage
     @ObservedObject var model: SettingsModel
     let appLabels: AppLabels
-    /// The 可省略韻母 try field's text; not saved.
-    @State private var tryText = ""
     /// Whether the 速度優先 row's ⓘ popover is open.
     @State private var assetModeInfo = false
 
@@ -312,27 +310,7 @@ struct SettingsPageForm: View {
                     Toggle(SettingsModel.candidateForwardTitle, isOn: Binding(get: { model.candidateForward }, set: { model.setCandidateForward($0) }))
                     Text(SettingsModel.candidateForwardNote)
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle(MenuText.prediction, isOn: Binding(get: { model.prediction }, set: { model.setPrediction($0) }))
-                    // docs/spec/prediction.md §9.4: right under 即時預測, greyed (setting kept) while it is off; not in the menu.
-                    Toggle(MenuText.browserFirstSyllable,
-                           isOn: Binding(get: { model.browserFirstSyllable }, set: { model.setBrowserFirstSyllable($0) }))
-                        .disabled(!model.browserFirstSyllableEnabled)
-                    Text(MenuText.browserFirstSyllableNote)
-                        .font(.caption).foregroundStyle(.secondary)
-                    // Greyed while the prediction row is off (docs/spec/prediction.md §6).
-                    if model.showsAbbreviation {
-                        Toggle(MenuText.abbreviation, isOn: Binding(get: { model.abbreviation }, set: { model.setAbbreviation($0) }))
-                            .disabled(!model.abbreviationEnabled)
-                        Text(MenuText.abbreviationNote)
-                            .font(.caption).foregroundStyle(.secondary)
-                        // Fixed lines: they do not move, take no clicks and follow no setting (docs/spec/prediction.md §6).
-                        ForEach(MenuText.abbreviationExamples, id: \.self) { line in
-                            Text(line).font(.caption).foregroundStyle(.secondary)
-                        }
-                        // A plain system text field the input method composes into: typing here is typing with 善解 itself.
-                        TextField(MenuText.abbreviationTry, text: $tryText)
-                    }
-                    // Same place as in the menu (after 即時預測 and 可省略韻母 when shown) (docs/spec/english-mixed.md §1.1, §11).
+                    // (docs/spec/english-mixed.md §1.1, §11).
                     Toggle(MenuText.english, isOn: Binding(get: { model.english }, set: { model.setEnglish($0) }))
                     // docs/spec/english-mixed.md §1.1: one line under the toggle, as the 聊天／書面 note above is written.
                     Text(MenuText.englishDigitsNote)

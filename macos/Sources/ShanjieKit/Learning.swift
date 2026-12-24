@@ -97,10 +97,8 @@ public struct MenuEntry: Equatable, Sendable {
         case clear
         case toggleBackup
         case toggleDemote
-        case togglePrediction
         case toggleSimplifiedOutput
         case toggleEnglish
-        case toggleAbbreviation
         case toggleRerank
         // No menu item carries these since docs/spec/lexicon-and-packs.md §4.2, §4.3 (the switches are in Settings); `perform` keeps them for programmatic use.
         case toggleAcgPack
@@ -261,13 +259,7 @@ extension Session {
         }
         items.append(MenuEntry(title: T.simplifiedOutput, action: .toggleSimplifiedOutput, checked: shell.simplifiedOutputOn))
         items.append(MenuEntry(title: T.demote, action: .toggleDemote, checked: shell.demoteOn))
-        items.append(MenuEntry(title: T.prediction, action: .togglePrediction, checked: shell.predictionOn))
-        // Greyed while the prediction row is off (docs/spec/prediction.md §6).
-        if shell.showsAbbreviation {
-            items.append(MenuEntry(title: T.abbreviation, action: .toggleAbbreviation, checked: shell.abbreviationOn, enabled: shell.abbreviationEnabled))
-        }
-        // docs/spec/english-mixed.md §1.1, §11: after 即時預測 and before 語意校正, where 可省略韻母 sits (shown in the app; a shell built with
-        // showsAbbreviation false has it follow 即時預測 directly).
+        // docs/spec/english-mixed.md §1.1, §11: before 語意校正.
         items.append(MenuEntry(title: T.english, action: .toggleEnglish, checked: shell.englishOn))
         // docs/spec/semantic-rerank.md §8.2, §8.3 (F11): greyed while the demotion table is off or the small model did not load, where the core makes
         // no rerank job.
@@ -307,14 +299,10 @@ extension Session {
             shell.setBackupExcluded(!shell.backupExcluded)
         case .toggleDemote:
             applyDemote(!shell.demoteOn)
-        case .togglePrediction:
-            applyPrediction(!shell.predictionOn)
         case .toggleSimplifiedOutput:
             shell.setSimplifiedOutput(!shell.simplifiedOutputOn)
         case .toggleEnglish:
             applyEnglish(!shell.englishOn)
-        case .toggleAbbreviation:
-            applyAbbreviation(!shell.abbreviationOn)
         case .toggleRerank:
             // To the owner of the composition, not this session: the core re-decodes the owner's composition, so this session
             // could not show the snapshot.

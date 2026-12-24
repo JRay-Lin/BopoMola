@@ -8,7 +8,7 @@ import Foundation
 
 public enum SettingsWire {
     /// Bumped on any change of a message's shape; both programs compile it in, and `hello` carries it.
-    public static let protocolVersion = 4
+    public static let protocolVersion = 5
     /// The longest line the settings program may send (a command is a few dozen bytes).
     public static let maxLineToInputMethod = 4 * 1024
     /// The longest line the input method may send: the diagnostics preview is at most 1000 log lines.
@@ -23,7 +23,7 @@ public enum SettingsPage: String, Codable, CaseIterable, Hashable, Sendable {
 
 /// The on/off settings (one `Shell` setter each).
 public enum BoolSetting: String, CaseIterable, Sendable {
-    case prediction, simplifiedOutput, browserFirstSyllable, abbreviation, english, englishRawPreedit, tone3
+    case simplifiedOutput, english, englishRawPreedit, tone3
     /// 速度優先 (docs/spec/c-abi.md §5.6): the load mode of the engines built from now on.
     case speedFirst
     case englishOverwrite, englishKeyOrder, englishReversalGuard, demote, rerank
@@ -221,10 +221,8 @@ public enum InstallLocation: String, Codable, Sendable {
 /// program used to read from the input method's own bundle (§1.2): the model list, the install location and the display name.
 public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public var bools: [String: Bool] = [:]
-    public var browserFirstSyllableEnabled = true
     public var englishRawPreeditEnabled = false
     public var fuzzyFlags: UInt32 = 0
-    public var abbreviationEnabled = true
     public var englishOverwriteEnabled = false
     public var englishKeyOrderEnabled = false
     public var englishReversalGuardEnabled = false
@@ -239,7 +237,6 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
     public var ghostStrength = 1
     public var profileMode = ProfileMode.auto
     public var appProfiles: [AppProfileRow] = []
-    public var showsAbbreviation = true
     public var acgDataDate: String?
     public var models: [ModelRow] = []
     public var location = InstallLocation.user
