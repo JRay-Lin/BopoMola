@@ -33,7 +33,7 @@ class Pool:
 
     def grow(self, own, goal, cont="", strict=False):
         """own 前後補上別的畫面，直到約 goal 字。strict：補的文字和答案不能有相同的雙字。own 一定整段保留。"""
-        n, front, back, miss = len("\n".join(own)), [], [], 0
+        n, front, back, miss, share = len("\n".join(own)), [], [], 0, R.random()  # share：own 前面占多少，頭中尾一樣常見
         while n < goal - 8 and miss < 25:
             b = R.choice(self.blocks)
             if (strict and grams(cont) & grams("".join(b))) or (cont and cont in "".join(b)):
@@ -46,7 +46,7 @@ class Pool:
                 if n + len("\n".join(b)) > goal:
                     continue
             n += len("\n".join(b)) + 1
-            if R.random() < .5:
+            if R.random() < share:
                 front = b + front
             else:
                 back = back + b
@@ -104,7 +104,7 @@ def gaps(text, n):
 
 
 def split_screen(text, tag):
-    m = re.search(rf"\[畫面\]\s*\n(.*?)\n\s*\[{tag}\]\s*\n(.*)", text, re.S)
+    m = re.search(rf"\[畫面\][：:]?\s*\n(.*?)\n\s*\[{tag}\][：:]?\s*\n(.*)", text, re.S)
     return ([x for x in map(norm, m[1].splitlines()) if x], m[2].strip()) if m else (None, None)
 
 
@@ -133,6 +133,9 @@ def main():
     rows, drop = {k: [] for k in SHARE}, Counter()
 
     def add(bucket, kind, ctx, cont, after, screen, group):
+        if any(cont.endswith(after[:n]) for n in range(1, min(len(cont), len(after)) + 1)):
+            drop["續寫和後文重疊"] += 1  # 會教它把後文再寫一次
+            return
         rows[bucket].append({"kind": kind, "ctx": ctx[-BEFORE:], "after": after[:AFTER], "cont": cont, "screen": screen,
                              "group": hashlib.md5(group.encode()).hexdigest()[:8]})
 
@@ -174,7 +177,7 @@ def main():
             return out
         other = lambda: noise(pool.grow(R.choice(pool.blocks), size(), cont, strict=True))
         x = R.random()
-        return out if x < .4 else [""] if x < .55 else [other()] if x < .7 else [out[0], other()] if x < .85 else [out[0], ""]
+        return out if x < .3 else [""] if x < .4 else [other()] if x < .65 else [out[0], other()] if x < .9 else [other(), ""]
 
     for d, lines, body in drafts:
         body = "\n".join(norm(l) for l in body.splitlines()).strip()

@@ -1,27 +1,31 @@
 """python3 score2.py <題庫.json> <基準.jsonl> [其他.jsonl …] [--show find]：各題型的比例；多份時列出和第一份的配對差距與 95% 區間。"""
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
 from score import clean, copied
+
+HAN = re.compile(r"[\u4e00-\u9fff]")
 
 
 def shown(c, r):
     return clean(r["text"].split("\n")[0].split("</")[0], c["ctx"].split("\n")[-1])
 
 
-def repeats(t, after):
-    """顯示的字把後文已有的開頭又寫了一次。"""
+def repeats(t, after, keys=()):
+    """顯示的字把後文的開頭又寫了一次。「換成小葵｜，小葵經驗多」這種隔著標點再提一次的，是正確答案時不算。"""
+    n = 1 if HAN.match(after) else 2
     a = after.lstrip("，。、！？；：\n ")
-    return any(t.endswith(after[:n]) or t.endswith(a[:n]) for n in range(2, min(len(t), len(a)) + 1)) or (len(a) >= 4 and a[:4] in t)
+    return any(t.endswith(after[:k]) for k in range(n, min(len(t), len(after)) + 1)) or (len(a) >= 3 and a[:3] in t and not any(k in t for k in keys))
 
 
 def joins(c, t):
     """補進去之後接得上：開頭就是可接受的字，多出來的很短，而且沒有重複後文。"""
     k = max((k for k in c["keys"] if 0 <= t.find(k) <= 1), key=len, default="")
     more = 6 if c["after"][0] in "，。、！？；：\n" else 2
-    return bool(k) and len(t) <= len(k) + more and not repeats(t, c["after"])
+    return bool(k) and len(t) <= len(k) + more and not repeats(t, c["after"], c["keys"])
 
 
 def marks(c, r):
@@ -49,7 +53,7 @@ def marks(c, r):
         out[f"　{s} {v}"] = ok
         out[f"　{s} 選了另一個說法"] = near(c["bad"], 4)
     if c["after"]:
-        out["重複後文"] = repeats(t, c["after"])
+        out["重複後文"] = repeats(t, c["after"], c["keys"])
     if not t:
         out["空白（join 以外）"] = True
     else:
