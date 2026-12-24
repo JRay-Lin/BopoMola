@@ -1,4 +1,4 @@
-"""LoRA 訓練。python train.py <模型> <資料目錄> <輸出目錄> [--iters N] [--rank 32] [--lr 1e-4] [--batch 8] [--accumulate 2]"""
+"""LoRA 訓練。python train.py <模型> <資料目錄> <輸出目錄> [--iters N] [--rank 32] [--lr 1e-4] [--batch 4] [--accumulate 4]"""
 import argparse
 import json
 from pathlib import Path
@@ -21,8 +21,8 @@ a.add_argument("--iters", type=int, default=0, help="0＝依 --epochs 計算")
 a.add_argument("--epochs", type=float, default=2)
 a.add_argument("--rank", type=int, default=32)
 a.add_argument("--lr", type=float, default=1e-4)
-a.add_argument("--batch", type=int, default=8)
-a.add_argument("--accumulate", type=int, default=2)
+a.add_argument("--batch", type=int, default=4)
+a.add_argument("--accumulate", type=int, default=4)
 a.add_argument("--longest", type=int, default=1100, help="token 上限，超過的不練")
 a.add_argument("--save", type=int, default=1000)
 a.add_argument("--resume", help="接著練的 LoRA；不要用打字紀錄練出來的")
