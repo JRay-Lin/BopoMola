@@ -1,4 +1,5 @@
 import AppKit
+import ShanjieSettingsKit
 
 // S4 in the shell (docs/spec/learning.md §2, §10): the left context, privacyGate, the
 // learning directory and the menu. R2 holds as in docs/spec/macos-shell.md §6: the context,
@@ -35,6 +36,10 @@ enum LeftContext {
         "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "com.github.wez.wezterm",
         "org.alacritty", "co.zeit.hyper", "com.mitchellh.ghostty", "com.stablyai.orca",
     ]
+
+    /// The terminals that also have ordinary text fields. Their bundle ID does not tell which one is typed into, so the ghost text asks
+    /// (`GhostScreen.field`); until the answer, and for the core always, they are terminals.
+    static let mixed = FieldKind.apps
 
     /// The range to request: at most `maxUTF16` units ending at `insertion`.
     static func range(insertion: Int) -> NSRange {
@@ -97,10 +102,8 @@ public struct MenuEntry: Equatable, Sendable {
         case clear
         case toggleBackup
         case toggleDemote
-        case togglePrediction
         case toggleSimplifiedOutput
         case toggleEnglish
-        case toggleAbbreviation
         case toggleRerank
         // No menu item carries these since docs/spec/lexicon-and-packs.md §4.2, §4.3 (the switches are in Settings); `perform` keeps them for programmatic use.
         case toggleAcgPack
@@ -236,17 +239,19 @@ extension Session {
     ///
     /// Returns what goes to the core (docs/spec/semantic-rerank.md §5.1: `LeftContext.raw`, or `LeftContext.han` for a terminal app; `bundle` is
     /// this client's bundle ID as the gate read it, no second IPC) and, from the same read, the raw last character for cjk-spacing
-    /// (docs/spec/english-mixed.md §9). Only in memory: never stored or logged. Changes no state.
-    func leftContext(bundle: String?) -> (text: String?, last: Character?) {
+    /// (docs/spec/english-mixed.md §9). `line`: in a `LeftContext.mixed` app, what `text` would be if this is no terminal. Only in memory:
+    /// never stored or logged. Changes no state.
+    func leftContext(bundle: String?) -> (text: String?, last: Character?, line: String?) {
         let selected = client.selectedRange(), marked = client.markedRange()
-        guard selected.location != NSNotFound, marked.location == NSNotFound || marked.length == 0 else { return (nil, nil) }
+        guard selected.location != NSNotFound, marked.location == NSNotFound || marked.length == 0 else { return (nil, nil, nil) }
         let range = LeftContext.range(insertion: selected.location)
-        guard range.length > 0, let reply = client.attributedSubstring(from: range)?.string else { return (nil, nil) }
+        guard range.length > 0, let reply = client.attributedSubstring(from: range)?.string else { return (nil, nil, nil) }
         let (text, clamped) = LeftContext.clamp(reply)
         let truncated = clamped || range.location > 0
         let terminal = bundle.map(LeftContext.terminals.contains) ?? false
         let trim = shell.spaceBehavior == .commit  // docs/spec/learning.md §2.2
-        return (terminal ? LeftContext.han(text, truncated: truncated, trimSpaces: trim) : LeftContext.raw(text, truncated: truncated, trimSpaces: trim), text.last)
+        let line = !terminal || bundle.map(LeftContext.mixed.contains) == true ? LeftContext.raw(text, truncated: truncated, trimSpaces: trim) : nil
+        return terminal ? (LeftContext.han(text, truncated: truncated, trimSpaces: trim), text.last, line) : (line, text.last, nil)
     }
 
     /// The menu (docs/spec/macos-shell.md §7 and docs/spec/learning.md §3, §10), in order.
@@ -261,13 +266,7 @@ extension Session {
         }
         items.append(MenuEntry(title: T.simplifiedOutput, action: .toggleSimplifiedOutput, checked: shell.simplifiedOutputOn))
         items.append(MenuEntry(title: T.demote, action: .toggleDemote, checked: shell.demoteOn))
-        items.append(MenuEntry(title: T.prediction, action: .togglePrediction, checked: shell.predictionOn))
-        // Greyed while the prediction row is off (docs/spec/prediction.md §6).
-        if shell.showsAbbreviation {
-            items.append(MenuEntry(title: T.abbreviation, action: .toggleAbbreviation, checked: shell.abbreviationOn, enabled: shell.abbreviationEnabled))
-        }
-        // docs/spec/english-mixed.md §1.1, §11: after 即時預測 and before 語意校正, where 可省略韻母 sits (shown in the app; a shell built with
-        // showsAbbreviation false has it follow 即時預測 directly).
+        // docs/spec/english-mixed.md §1.1, §11: before 語意校正.
         items.append(MenuEntry(title: T.english, action: .toggleEnglish, checked: shell.englishOn))
         // docs/spec/semantic-rerank.md §8.2, §8.3 (F11): greyed while the demotion table is off or the small model did not load, where the core makes
         // no rerank job.
@@ -307,14 +306,10 @@ extension Session {
             shell.setBackupExcluded(!shell.backupExcluded)
         case .toggleDemote:
             applyDemote(!shell.demoteOn)
-        case .togglePrediction:
-            applyPrediction(!shell.predictionOn)
         case .toggleSimplifiedOutput:
             shell.setSimplifiedOutput(!shell.simplifiedOutputOn)
         case .toggleEnglish:
             applyEnglish(!shell.englishOn)
-        case .toggleAbbreviation:
-            applyAbbreviation(!shell.abbreviationOn)
         case .toggleRerank:
             // To the owner of the composition, not this session: the core re-decodes the owner's composition, so this session
             // could not show the snapshot.

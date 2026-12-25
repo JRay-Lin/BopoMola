@@ -13,17 +13,13 @@ final class TrimMemoryTests: XCTestCase {
     private func makeShell(
         resources res: URL? = nil,
         packBuilder: PackBuilder = ImmediatePackBuilder(),
-        predictionAsyncStore: PredictionAsyncStore = MemoryPredictionAsyncStore(),
-        predRunner: PredRunner = QueuePredRunner(),
         rerankRunner: RerankRunner = HeldRerankRunner()
     ) -> Shell {
         Shell(resources: res ?? resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-              abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
+              learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(),
               glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
               rerankStore: MemoryRerankStore(), rerankRunner: rerankRunner, profileModeStore: MemoryProfileModeStore(),
-              appProfileStore: MemoryAppProfileStore(), packBuilder: packBuilder, spacingStore: MemorySpacingStore(),
-              predictionAsyncStore: predictionAsyncStore, predRunner: predRunner)
+              appProfileStore: MemoryAppProfileStore(), packBuilder: packBuilder, spacingStore: MemorySpacingStore())
     }
 
     func testTrimMemoryWhileIdleAllowsSubsequentTyping() throws {
@@ -244,21 +240,16 @@ final class TrimMemoryTests: XCTestCase {
         XCTAssertEqual(onTrimCalls, 1)
     }
 
-    /// (c) Mid-composition or active background work (`rerankRunning`, `predWaiting`, `buildInFlight`,
+    /// (c) Mid-composition or active background work (`rerankRunning`, `buildInFlight`,
     /// `ready != nil`) skips idle trim (`SEC-3B-08`).
     func testIdleTrimSkipsDuringCompositionOrBackgroundWork() {
         let rerankRunner = HeldRerankRunner()
         let packBuilder = HeldPackBuilder()
-        let predRunner = HeldPredRunner()
-        let predTimers = HeldTimers()
         let idleTimers = HeldTimers()
         let shell = makeShell(
             packBuilder: packBuilder,
-            predictionAsyncStore: MemoryPredictionAsyncStore(true),
-            predRunner: predRunner,
             rerankRunner: rerankRunner
         )
-        shell.predSchedule = { ms, fire in predTimers.schedule(ms, fire) }
         shell.idleTrimSchedule = { ms, fire in idleTimers.schedule(ms, fire) }
 
         var onTrimCalls = 0
@@ -274,35 +265,22 @@ final class TrimMemoryTests: XCTestCase {
         idleTimers.fireLast()
         XCTAssertEqual(onTrimCalls, 0)
 
-        // 2. Active `rerankRunning` / `predWaiting` while `!composing`: finish composition while jobs are held.
+        // 2. Active `rerankRunning` while `!composing`: finish composition while a job is held.
         c.press(Keys.enter)
         XCTAssertFalse(shell.composing)
         XCTAssertFalse(rerankRunner.held.isEmpty)
         idleTimers.fireLast()
         XCTAssertEqual(onTrimCalls, 0)
         rerankRunner.drain()
-        predRunner.drain()
-        predTimers.fireAll()
 
-        // 3. `predWaiting` / `predJobComing` alone while `!composing` (no rerank job held):
-        c.type("su3")
-        c.press(Keys.enter)
-        rerankRunner.drain()
-        XCTAssertFalse(shell.composing)
-        XCTAssertTrue(shell.predJobComing || shell.predWaiting)
-        idleTimers.fireLast()
-        XCTAssertEqual(onTrimCalls, 0)
-        predRunner.drain()
-        predTimers.fireAll()
-
-        // 4. `buildInFlight`: start a pack switch build while idle and verify idle trim skips.
+        // 3. `buildInFlight`: start a pack switch build while idle and verify idle trim skips.
         shell.setQuotePack(true)
         XCTAssertEqual(packBuilder.pending, 1)
         shell.armIdleTrim()
         idleTimers.fireLast()
         XCTAssertEqual(onTrimCalls, 0)
 
-        // 5. `ready != nil`: deliver the build while composing, then end composition and fire the
+        // 4. `ready != nil`: deliver the build while composing, then end composition and fire the
         //    armed idle timer synchronously BEFORE `scheduleInstall()` runs on the main queue.
         c.type("su3")
         XCTAssertTrue(shell.composing)
@@ -315,12 +293,10 @@ final class TrimMemoryTests: XCTestCase {
         idleTimers.fireLast()
         XCTAssertEqual(onTrimCalls, 0)
 
-        // Drain the scheduled pack install and any held pred/rerank jobs, then confirm idle trim runs cleanly.
+        // Drain the scheduled pack install and any held rerank job, then confirm idle trim runs cleanly.
         XCTAssertTrue(spin { !shell.hasReady })
         packBuilder.flushDisposed()
         rerankRunner.drain()
-        predRunner.drain()
-        predTimers.fireAll()
         shell.armIdleTrim()
         idleTimers.fireLast()
         XCTAssertEqual(onTrimCalls, 1)

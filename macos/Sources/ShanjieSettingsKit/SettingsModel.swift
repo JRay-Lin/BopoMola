@@ -49,13 +49,9 @@ public final class SettingsModel: ObservableObject {
 
     // MARK: values (read from the snapshot)
 
-    public var prediction: Bool { snapshot.bool(.prediction) }
     public var simplifiedOutput: Bool { snapshot.bool(.simplifiedOutput) }
     /// 速度優先 (docs/spec/c-abi.md §5.6).
     public var speedFirst: Bool { snapshot.bool(.speedFirst) }
-    public var browserFirstSyllable: Bool { snapshot.bool(.browserFirstSyllable) }
-    public var browserFirstSyllableEnabled: Bool { snapshot.browserFirstSyllableEnabled }
-    public var abbreviation: Bool { snapshot.bool(.abbreviation) }
     public var english: Bool { snapshot.bool(.english) }
     public var englishRawPreedit: Bool { snapshot.bool(.englishRawPreedit) }
     public var englishRawPreeditEnabled: Bool { snapshot.englishRawPreeditEnabled }
@@ -64,7 +60,6 @@ public final class SettingsModel: ObservableObject {
     /// The 模糊輸入 flags (docs/spec/decoder.md §6.1): bits 0-3 the four sound pairs, bit 4 the adjacent-key slips, bit 5 the
     /// one-symbol typos, as `shanjie_engine_set_fuzzy`.
     public var fuzzyFlags: UInt32 { snapshot.fuzzyFlags }
-    public var abbreviationEnabled: Bool { snapshot.abbreviationEnabled }
     /// The 變調與口語讀音 checkbox (docs/spec/decoder.md §6.6), default on.
     public var tone3: Bool { snapshot.bool(.tone3) }
     /// The checkbox's title and the sentence about it in the section's note (the settings window shows both; Tone3ShellTests pins them).
@@ -80,8 +75,6 @@ public final class SettingsModel: ObservableObject {
     public var englishReversalGuardEnabled: Bool { snapshot.englishReversalGuardEnabled }
     /// 中英文之間自動加空格 (docs/spec/english-mixed.md §9, §11).
     public var spacing: Bool { snapshot.bool(.spacing) }
-    /// The abbreviation toggle is shown only when the input method offers it.
-    public var showsAbbreviation: Bool { snapshot.showsAbbreviation }
     public var demote: Bool { snapshot.bool(.demote) }
     /// 語意校正 (docs/spec/semantic-rerank.md §8.2) and whether its toggle is enabled, like the menu item.
     public var rerank: Bool { snapshot.bool(.rerank) }
@@ -163,12 +156,9 @@ public final class SettingsModel: ObservableObject {
         diagPreviewID = nil
     }
 
-    public func setPrediction(_ on: Bool) { set(.bool(.prediction, on)) }
-    public func setAbbreviation(_ on: Bool) { set(.bool(.abbreviation, on)) }
     public func setSpacing(_ on: Bool) { set(.bool(.spacing, on)) }
     public func setSimplifiedOutput(_ on: Bool) { set(.bool(.simplifiedOutput, on)) }
     public func setSpeedFirst(_ on: Bool) { set(.bool(.speedFirst, on)) }
-    public func setBrowserFirstSyllable(_ on: Bool) { set(.bool(.browserFirstSyllable, on)) }
     public func setEnglish(_ on: Bool) { set(.bool(.english, on)) }
     public func setEnglishRawPreedit(_ on: Bool) { set(.bool(.englishRawPreedit, on)) }
     /// One checkbox of 模糊輸入: `bit` is a bit of the flags (0-3 the pairs, 4 the adjacent-key slips, 5 the one-symbol typos).

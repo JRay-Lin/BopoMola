@@ -19,7 +19,7 @@ final class VerticalShellTests: XCTestCase {
     private func makeShell(_ store: MemoryCandidateOrientationStore = MemoryCandidateOrientationStore()) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
-                          predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true),
+                          englishStore: MemoryEnglishStore(overwrite: true),
                           acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: store, rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertNotNil(shell.engine)
         return shell
@@ -145,7 +145,7 @@ final class VerticalShellTests: XCTestCase {
     /// setting off it stays 0.
     func testPredictionRowFollowsTheSettingAndTheWindowOverItIsOne() {
         let c = controller(vertical: true)
-        c.type("s")  // ㄋ: the passive row
+        c.type("k", flags: .shift)  // an English run: the passive row
         XCTAssertTrue(c.panel.visible)
         XCTAssertEqual(c.panel.vertical, 2)
         XCTAssertEqual(c.panel.columns, 0)
@@ -158,25 +158,19 @@ final class VerticalShellTests: XCTestCase {
         XCTAssertEqual(c.panel.selected, 1)
         XCTAssertEqual(c.panel.vertical, 2)
         c.press(Keys.esc)
-        c.press(Keys.esc)
-        // 2 -> 1 -> 2: a syllable's row, the window opened over it by Down, the row after a pick.
-        c.type("su3")
-        XCTAssertTrue(c.panel.visible)
-        XCTAssertEqual(c.panel.vertical, 2, "the row after a complete syllable")
-        let rowItems = c.panel.items
+        XCTAssertEqual(c.panel.selected, -1)
+        XCTAssertEqual(c.panel.vertical, 2)
         c.press(down)  // rule 15 on the not-entered row: opens the candidates
         XCTAssertEqual(c.panel.vertical, 1)
         XCTAssertEqual(c.panel.selected, 0)
-        XCTAssertNotEqual(c.panel.items, rowItems)
         XCTAssertTrue(c.session.shell.verticalOpen)
-        c.type("1")  // picks the first row; the window closes
-        XCTAssertFalse(c.panel.visible)
-        c.type("s")
-        XCTAssertTrue(c.panel.visible)
+        c.press(Keys.esc)
+        c.press(Keys.esc)
+        c.type("k", flags: .shift)
         XCTAssertEqual(c.panel.vertical, 2, "the row comes back vertical")
 
         let h = controller(vertical: false)
-        h.type("s")
+        h.type("k", flags: .shift)
         XCTAssertTrue(h.panel.visible)
         XCTAssertEqual(h.panel.vertical, 0)
         h.press(tab)
@@ -189,7 +183,7 @@ final class VerticalShellTests: XCTestCase {
         let c = Controller(makeShell())
         c.session.activate()
         let model = SettingsModel(shell: c.session.shell)
-        c.type("s")
+        c.type("k", flags: .shift)
         XCTAssertEqual(c.panel.vertical, 0)
         let items = c.panel.items
         model.setCandidateVertical(true)
@@ -219,11 +213,10 @@ final class VerticalShellTests: XCTestCase {
         quiet(h, SettingsModel(shell: h.session.shell), "horizontal window")
         XCTAssertEqual(h.panel.vertical, 0)
 
-        // A composition with no candidates on screen (prediction off, so no row either).
+        // A composition with no candidates on screen (no English run, so no row either).
         let n = Controller(makeShell())
         n.session.activate()
         let model = SettingsModel(shell: n.session.shell)
-        model.setPrediction(false)
         n.type("su3")
         XCTAssertFalse(n.panel.visible)
         quiet(n, model, "composition without candidates")
@@ -337,13 +330,13 @@ final class VerticalShellTests: XCTestCase {
                 XCTAssertTrue(c.client.marked.hasSuffix("ㄏ"))
             }),
             ("prediction row entered", true, true, [(pageDown, []), (pageDown, .command)], { c in
-                c.type("s")
+                c.type("k", flags: .shift)
                 c.press(self.tab)
                 XCTAssertEqual(c.panel.selected, 0, "the row is entered")
                 XCTAssertEqual(c.panel.vertical, 2, "a vertical row, which is not the window")
             }),
             ("prediction row, not entered", true, true, [(pageDown, []), (pageDown, .command)], { c in
-                c.type("s")
+                c.type("k", flags: .shift)
                 XCTAssertEqual(c.panel.selected, -1)
                 XCTAssertEqual(c.panel.vertical, 2)
             }),

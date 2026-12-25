@@ -102,11 +102,11 @@ v1.3.1 預設「記憶體優先」：模型與詞庫檔不再映射進記憶體�
 | 項目 | 說明 |
 |---|---|
 | 整句解碼與語意重排 | 內附 7 個本機模型：每鍵依詞庫與 6 張統計模型表即時解碼，停頓時由「會意」看前文重排前 8 名；提供聊天／書面設定並可依 App 自動切換；macOS 與 Windows（Mac 按鍵習慣）皆可開「從游標右側選字」（預設關，空白鍵與 ↓ 從游標右邊的字開始列候選，同 Windows 版微軟注音按鍵習慣的 ↓，詳見 [按鍵規格](docs/spec/keys-and-composition.md#61-候選範圍與排序)） |
-| 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS、Linux（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；兩個平台都可開「未完成音節顯示原始按鍵」（預設關，標準排列混打且未開可省略韻母時生效，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
+| 中英數混打與自動補空格 | 組字區內直接混打英文與數字並一起送出；macOS、Linux（預設關）與 Windows（v1.1.0 起，v1.2.0 起預設開）皆支援單按 Shift（可選左／右／雙側）切換中英，並可開啟中英文自動補空格；兩個平台都可開「未完成音節顯示原始按鍵」（預設關，標準排列混打時生效，Windows、Linux 開著可省略韻母時除外，詳見 [混打規格](docs/spec/english-mixed.md#17-未完成音節顯示原始按鍵)） |
 | 台灣詞庫與主題詞包 | 內建台灣常用詞庫與 8,516 個常見專有名詞（車站、醫院、公司、商場、地名等），並附動漫與遊戲、資訊與 AI、經典台詞、美妝與保養、迷因與實況用語、醫學與藥品、法律與法規、命理與占星、動畫迷因台詞等主題詞包 |
-| 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，以及僅打聲母或無聲調的預測列「可省略韻母」 |
+| 容錯與省略韻母 | 支援三聲變調、口語讀音與輕聲容錯；可開啟四組模糊音、標準排列鄰鍵打錯、單一注音打錯，Windows 與 Linux 另有僅打聲母或無聲調的預測列「可省略韻母」 |
 | 簡體中文輸出 | macOS 可用輸入選單、善解設定或 `⌃⌘G` 切換；Windows 與 Linux 按 `Ctrl+Alt+G` 或在設定切換（預設關，Windows 工作列圖示在簡體時顯示「簡」）。組字與候選仍顯示繁體，送出時才轉成簡體 |
-| 預測列 | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去 |
+| 預測列（Windows、Linux） | 依前文即時列出接下來可能打的詞；選了預測列的詞之後接著預測下一個詞，可以一路按 `Tab` 選下去。macOS 版沒有中文預測列，只有打英文時列出補完與中英混合詞 |
 | 送出與記憶體設定 | 三個平台都可設「Shift + Enter 只確認組字」（預設關，只送出不多一個換行）與「空白鍵」行為（選字／句尾送出並加空格／插入空格）；macOS 與 Windows 另有「速度優先」（預設關：詞庫和模型檔用到才讀取、平常佔的記憶體較少；開啟時常駐記憶體，兩種模式選字結果相同） |
 | 標點符號與空白鍵 | 提供「macOS 注音」與「小麥注音」標點排列，並可自訂常用符號直接輸出半形並留在組字區；macOS 可開「用 Ctrl 打全形標點」（預設關，`Ctrl` 加 `,` `.` `;` `'` `[` `]` 與 `Ctrl+Shift` 加 `1` `/` `;` `[` `]` 打出全形標點，同 Windows 版微軟注音按鍵習慣，詳見 [按鍵規格](docs/spec/keys-and-composition.md#411-按鍵習慣-1-的-m-規則)）；「空白鍵」可改成「句尾送出並加空格」或「插入空格」，改用 ↓ 選字（預設照原有規則選字，[按鍵規格](docs/spec/keys-and-composition.md#414-空白鍵set_space_behavior三種按鍵習慣共用)） |
 | macOS 組字編輯 | 組字時，`Option+Delete` 刪除未完成的尾段或前一個詞。組字區空時由 App 處理。 |
@@ -268,7 +268,7 @@ sudo pacman -Syu bopomola-engine bopomola-settings
 
 | 問題 | 解法 |
 |---|---|
-| 在 Chrome／Edge 開 Threads、Facebook、Messenger 或 Instagram，組字中按 `Tab` 進預測列焦點卻跳走？ | Chromium 在組字中仍會把 `Tab`（`keyCode 229`、`isComposing: true`）交給網頁，Meta 站群的焦點陷阱會把焦點移走並送出組字（Safari 不受影響）。安裝開源使用者腳本即可解決（Tampermonkey／Violentmonkey）：[Greasy Fork 安裝頁](https://greasyfork.org/scripts/604618) 或 [Nanako0129/shanjie-userscripts](https://github.com/Nanako0129/shanjie-userscripts)。新版 Chrome 須在 `chrome://extensions` → Tampermonkey「詳細資料」開啟「允許使用者腳本」。 |
+| 在 Chrome／Edge 開 Threads、Facebook、Messenger 或 Instagram，組字中按 `Tab` 焦點卻跳走？ | Chromium 在組字中仍會把 `Tab`（`keyCode 229`、`isComposing: true`）交給網頁，Meta 站群的焦點陷阱會把焦點移走並送出組字（Safari 不受影響）。安裝開源使用者腳本即可解決（Tampermonkey／Violentmonkey）：[Greasy Fork 安裝頁](https://greasyfork.org/scripts/604618) 或 [Nanako0129/shanjie-userscripts](https://github.com/Nanako0129/shanjie-userscripts)。新版 Chrome 須在 `chrome://extensions` → Tampermonkey「詳細資料」開啟「允許使用者腳本」。 |
 | 選單裡找不到善解，或更新後某個 App 打不出字？ | **macOS**：到「系統設定 → 鍵盤 → 輸入方式」按「+」加入「善解輸入法」（首次裝給「這台 Mac」需先登出再登入）；單一 App 打不出字請 `⌘Q` 完全結束再重開。**Windows**：按 `Win`＋空白鍵切換，必要時到語言選項「新增鍵盤」加入，勿移除微軟注音。 |
 | 為什麼有時善解會反灰、只剩 ABC（macOS）？ | 有程式開啟「安全輸入」（密碼欄、密碼管理器、終端機加密輸入）時，macOS 會暫停個人帳號下的輸入法；重裝並選「這台 Mac」即可在安全輸入時照常使用。 |
 | 改選過一次某個字，之後會一直被搶走嗎？ | 不會。選字記憶依前文分開記錄；macOS 候選窗可按 `⌘⌫` 忘記單詞，macOS／Windows 皆可在選單或設定中全部清除。 |

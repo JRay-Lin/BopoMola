@@ -1864,6 +1864,8 @@ pub struct Engine {
     pred_sel: Option<usize>,
     /// Whether the row is computed at all (default on; `set_prediction`).
     predict_on: bool,
+    /// Whether anything but an open English run has a row (default on; off with `set_prediction_english_only`).
+    predict_chinese: bool,
     /// Orientation the next candidate window opens with (default horizontal; `set_candidate_vertical`).
     cand_vertical: bool,
     /// docs/spec/keys-and-composition.md §6.1: under key scheme 0, Space and Down on a composition open the window over the range rule 15d
@@ -3300,6 +3302,7 @@ impl Engine {
             pred: Vec::new(),
             pred_sel: None,
             predict_on: true,
+            predict_chinese: true,
             cand_vertical: false,
             candidate_forward: false,
             ctrl_punct: false,
@@ -4425,9 +4428,20 @@ impl Engine {
     /// Whether the prediction row is computed (default on, docs/spec/prediction.md §7). Off clears the row (an entered row is left);
     /// on recomputes it, so a row that fits docs/spec/prediction.md §1.2 shows at once. Returns the snapshot.
     pub fn set_prediction(&mut self, on: bool) -> Result<Output, EngineError> {
+        self.set_rows(on, on)
+    }
+
+    /// Only an open English run has a row (docs/spec/prediction.md §3.5): the mixed words and the completions. No Chinese row is computed, on
+    /// the key path or for a job, and the abbreviation composer is off, its units having no other way out. Clears as off does. Returns the
+    /// snapshot.
+    pub fn set_prediction_english_only(&mut self) -> Result<Output, EngineError> {
+        self.set_rows(true, false)
+    }
+
+    fn set_rows(&mut self, on: bool, chinese: bool) -> Result<Output, EngineError> {
         self.setting_changed();
-        self.predict_on = on;
-        if !on {
+        (self.predict_on, self.predict_chinese) = (on, chinese);
+        if !chinese {
             self.drop_units(); // the units' only way out is the row (docs/spec/prediction.md §6)
             self.close_row_window();
             self.clear_pred();
@@ -5743,7 +5757,7 @@ impl Engine {
     /// docs/spec/prediction.md §6: the abbreviation composer's unit rule runs only with the setting on, the row on (it needs a
     /// model to show) and the cursor at the end of the composition.
     fn abbr_composer(&self) -> bool {
-        self.abbr && self.predict_on && self.lm.is_some() && self.cursor == self.syls.len()
+        self.abbr && self.predict_chinese && self.lm.is_some() && self.cursor == self.syls.len()
     }
 
     fn unit_cap(&self) -> usize {
@@ -6273,7 +6287,7 @@ impl Engine {
             return None;
         }
         let n = self.syls.len();
-        let (Some(st), true) = (self.lm.clone(), self.predict_on && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none() && !self.backtick_leader) else {
+        let (Some(st), true) = (self.lm.clone(), self.predict_chinese && self.cursor == n && self.cands.is_none() && self.run.is_empty() && self.pend_tone.is_none() && !self.backtick_leader) else {
             self.pred_chain = false;
             return None;
         };
@@ -6671,7 +6685,7 @@ impl Engine {
         if chain
             && !self.syls.is_empty()
             && self.cursor == self.syls.len()
-            && self.predict_on
+            && self.predict_chinese
             && self.lm.is_some()
         {
             self.pred_chain = true;
@@ -6724,6 +6738,20 @@ impl Engine {
     #[doc(hidden)]
     pub fn pending_units(&self) -> Vec<String> {
         self.pend_prev.iter().chain([&self.pend]).map(|u| u.iter().flatten().collect::<String>()).filter(|u| !u.is_empty()).collect()
+    }
+
+    /// Whether `text` could be what the unfinished units are about to become: each one's symbols begin a one-syllable reading (any the
+    /// lexicon has) of the character in its place. Exact sounds only, whatever `set_fuzzy` says. False with nothing unfinished. Reads only.
+    pub fn unfinished_matches(&self, text: &str) -> bool {
+        let units = self.pending_units();
+        let mut chars = text.chars();
+        !units.is_empty()
+            && units.iter().all(|unit| {
+                let Some(c) = chars.next() else { return false };
+                let mut buf = [0; 4];
+                let word: &str = c.encode_utf8(&mut buf);
+                self.lex.syllables().iter().any(|s| s.trim_start_matches('˙').starts_with(unit.as_str()) && self.lex.syllable_score(s, word).is_some())
+            })
     }
 
     /// Measurement hook (not in the C ABI): hands `f` what `recompute_pred` queries with: the prediction index, the model and the
@@ -10295,6 +10323,17 @@ mod measure_hook_tests {
         }
         e.reset(ResetMode::Discard);
         assert!(e.pending_units().is_empty(), "after a reset");
+    }
+
+    /// With the abbreviation composer each unit is about its own character.
+    #[test]
+    fn unfinished_units_match_character_by_character() {
+        let mut e = engine();
+        typ(&mut e, "ㄋㄔ");
+        assert_eq!(e.pending_units(), ["ㄋ", "ㄔ"]);
+        for (text, want) in [("牛茶", true), ("牛茶好喝", true), ("牛奶", false), ("茶牛", false), ("牛", false)] {
+            assert_eq!(e.unfinished_matches(text), want, "{text}");
+        }
     }
 
     /// After `reset` and `set_left_context` only the cursor start is queried, so for a single-cut input the row is one `predict` call of the hook's parts.

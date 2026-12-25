@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPIKE ghost text and screen context. Adds two things to the development build: 善解灰字.xpc inside the app, which writes the ghost text
-# with the model in data/ghost/ghost-1.7b (docs/spec/models.md), and 善解讀畫面.app, which reads the window being typed into from outside the sandbox.
+# with the model in data/ghost/ghost-1.7b-v3 (docs/spec/models.md), and 善解讀畫面.app, which reads the window being typed into from outside the sandbox.
 #   scripts/spike-screen.sh build    make bundle, then sign it and the helper with this Mac's Apple Development identity
 #   scripts/spike-screen.sh install  run by the user: installs both, starts the helper's launchd service (the permissions: 善解設定, 外觀)
 #   scripts/spike-screen.sh remove   run by the user: stops and deletes the helper (the input method stays)
@@ -13,7 +13,7 @@ ID=com.nyanako.inputmethod.shanjie.dev HID=$ID.screen
 APP="build/善解（開發版）.app" HELPER="build/善解讀畫面.app"
 DEST="$HOME/Applications/善解讀畫面.app" AGENT="$HOME/Library/LaunchAgents/$HID.plist" DOMAIN="gui/$(id -u)"
 PB=/usr/libexec/PlistBuddy
-GID=$ID.ghost GHOST="$APP/Contents/XPCServices/善解灰字.xpc" MODEL=data/ghost/ghost-1.7b KERNELS=build/mlx.metallib
+GID=$ID.ghost GHOST="$APP/Contents/XPCServices/善解灰字.xpc" MODEL=data/ghost/ghost-1.7b-v3 KERNELS=build/mlx.metallib
 
 info() { local p="$1" kv; shift; plutil -create xml1 "$p"; for kv in "$@"; do plutil -insert "${kv%%=*}" -string "${kv#*=}" "$p"; done; }
 

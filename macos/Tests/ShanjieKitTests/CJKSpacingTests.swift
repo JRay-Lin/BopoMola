@@ -48,7 +48,7 @@ final class CJKSpacingShellTests: XCTestCase {
     final class Gate { var secure = false }
 
     private func makeShell(spacing: Bool?, gate: Gate = Gate(), store: MemorySpacingStore? = nil) -> Shell {
-        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { gate.secure }, layoutStore: MemoryLayoutStore(), learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: store ?? MemorySpacingStore(spacing))
+        let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { gate.secure }, layoutStore: MemoryLayoutStore(), learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: store ?? MemorySpacingStore(spacing))
         XCTAssertNotNil(shell.engine)
         return shell
     }
@@ -171,10 +171,12 @@ final class CJKSpacingShellTests: XCTestCase {
         return c
     }
 
-    /// A commit straight from the candidates, with no key in between, follows the last committed character (the e of Claude).
+    /// The next commit of the same composition, picked from the candidates, follows the last committed character (the e of Claude).
     func testPickAfterACommitUsesTheLastCommittedCharacter() {
         let c = afterTheFirstCommitOfOneComposition()
-        XCTAssertTrue(c.session.candidateSelected(at: 0))
+        c.type("83")
+        c.press(125)  // ↓: the candidates
+        XCTAssertTrue(c.panel.visible && c.session.candidateSelected(at: 0))
         c.press(Keys.enter)
         XCTAssertEqual(inserts(c).count, 2)
         XCTAssertTrue(inserts(c).last?.hasPrefix(" ") == true, "\(inserts(c).last ?? "")")
@@ -184,7 +186,9 @@ final class CJKSpacingShellTests: XCTestCase {
     func testPassThroughKeyClearsPBeforeAPick() {
         let c = afterTheFirstCommitOfOneComposition()
         XCTAssertFalse(c.type("c", flags: .command)[0], "Cmd+C is not handled")
-        XCTAssertTrue(c.session.candidateSelected(at: 0))
+        c.type("83")
+        c.press(125)  // ↓: the candidates
+        XCTAssertTrue(c.panel.visible && c.session.candidateSelected(at: 0))
         c.press(Keys.enter)
         XCTAssertEqual(inserts(c).count, 2)
         XCTAssertFalse(inserts(c).last?.hasPrefix(" ") == true, "\(inserts(c).last ?? "")")
@@ -239,8 +243,7 @@ final class CJKSpacingAsciiTests: XCTestCase {
 
     private func makeShell(spacing: Bool?, gate: Gate = Gate()) -> Shell {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { gate.secure }, layoutStore: MemoryLayoutStore(), learningDirectory: nil,
-                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(),
-                          abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
+                          dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(),
                           quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(),
                           rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(),
                           appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(spacing),

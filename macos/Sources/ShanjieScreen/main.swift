@@ -25,6 +25,10 @@ final class Service: NSObject, NSXPCListenerDelegate, ScreenReading, Sendable {
         }
     }
 
+    func field(pid: Int32, reply: @escaping @Sendable (Int) -> Void) {
+        Task { reply(await reader.field(pid: pid).rawValue) }
+    }
+
     /// A running process keeps the screen permission it started with, so a fresh one is asked. Once it is granted this one ends;
     /// launchd starts it again for the next read.
     func permissions(reply: @escaping @Sendable (Bool, Bool) -> Void) {

@@ -24,7 +24,6 @@ final class SymbolMenuShellTests: XCTestCase {
         panel: FakePanel = FakePanel(),
         secure: @escaping @MainActor () -> Bool = { false },
         layout: LayoutStore = MemoryLayoutStore(),
-        abbreviation: AbbreviationStore = MemoryAbbreviationStore(),
         spacing: SpacingStore = MemorySpacingStore(),
         shift: ShiftToggleStore = MemoryShiftToggleStore(true),
         hint: FakeShiftHint = FakeShiftHint(),
@@ -33,7 +32,6 @@ final class SymbolMenuShellTests: XCTestCase {
         let shell = Shell(
             resources: resources, panel: panel, isSecureInput: secure, layoutStore: layout,
             learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
-            predictionStore: MemoryPredictionStore(), abbreviationStore: abbreviation,
             englishStore: MemoryEnglishStore(), acgPackStore: MemoryAcgPackStore(),
             quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(),
             candidateOrientationStore: MemoryCandidateOrientationStore(),
@@ -211,18 +209,15 @@ final class SymbolMenuShellTests: XCTestCase {
             XCTAssertEqual(shell.candidateSelected, -1)
         }
 
-        // 7. toggleAscii() with the abbreviation composer off and on (!asciiOn)
-        for abbr in [false, true] {
+        // 7. toggleAscii()
+        do {
             let panel = FakePanel()
-            let shell = makeShell(
-                store, panel: panel,
-                abbreviation: MemoryAbbreviationStore(abbr)
-            )
+            let shell = makeShell(store, panel: panel)
             let c = Controller(shell)
             c.session.activate()
             openS0(c, panel)
             tapShift(c)
-            XCTAssertFalse(panel.visible, "toggleAscii() must close S0 symbol menu (abbr=\(abbr))")
+            XCTAssertFalse(panel.visible, "toggleAscii() must close S0 symbol menu")
             XCTAssertEqual(shell.candidateSelected, -1)
             XCTAssertTrue(shell.engineAscii)
         }

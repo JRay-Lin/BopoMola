@@ -27,8 +27,6 @@ final class HalfPunctShellTests: XCTestCase {
             learningDirectory: nil,
             dialogs: FakeDialogs(),
             demoteStore: MemoryDemoteStore(),
-            predictionStore: MemoryPredictionStore(),
-            abbreviationStore: MemoryAbbreviationStore(),
             englishStore: MemoryEnglishStore(english),
             acgPackStore: MemoryAcgPackStore(),
             quotePackStore: MemoryQuotePackStore(),

@@ -18,7 +18,7 @@ final class SettingsTests: XCTestCase {
         var shell: Shell
         var model: SettingsModel
         var controller: Controller
-        var layout: MemoryLayoutStore, demote: MemoryDemoteStore, prediction: MemoryPredictionStore, abbreviation: MemoryAbbreviationStore, english: MemoryEnglishStore
+        var layout: MemoryLayoutStore, demote: MemoryDemoteStore, english: MemoryEnglishStore
         var acg: MemoryAcgPackStore, quote: MemoryQuotePackStore, tint: MemoryGlassTintStore, beauty: MemoryBeautyPackStore, meme: MemoryMemePackStore, medical: MemoryMedicalPackStore, legal: MemoryLegalPackStore, astro: MemoryAstroPackStore, acgmeme: MemoryAcgmemePackStore
         var dialogs: FakeDialogs
         var shift: MemoryShiftToggleStore
@@ -26,56 +26,25 @@ final class SettingsTests: XCTestCase {
 
     private func rig(secure: Bool = false, learning: URL? = nil, savedQuote: Bool? = nil) -> Rig {
         let shift = MemoryShiftToggleStore()
-        let layout = MemoryLayoutStore(), demote = MemoryDemoteStore(), prediction = MemoryPredictionStore(), abbreviation = MemoryAbbreviationStore()
+        let layout = MemoryLayoutStore(), demote = MemoryDemoteStore()
         let acg = MemoryAcgPackStore(), quote = MemoryQuotePackStore(savedQuote), beauty = MemoryBeautyPackStore(), meme = MemoryMemePackStore(), medical = MemoryMedicalPackStore(), legal = MemoryLegalPackStore(), astro = MemoryAstroPackStore(), acgmeme = MemoryAcgmemePackStore(), tint = MemoryGlassTintStore(), dialogs = FakeDialogs(), english = MemoryEnglishStore(false)  // saved off: the default is on (docs/spec/english-mixed.md §1.1, §11), the tests below start from off
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: layout,
-                          learningDirectory: learning, dialogs: dialogs, demoteStore: demote, predictionStore: prediction, abbreviationStore: abbreviation, englishStore: english,
+                          learningDirectory: learning, dialogs: dialogs, demoteStore: demote, englishStore: english,
                           acgPackStore: acg, quotePackStore: quote, glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore(), beautyPackStore: beauty, memePackStore: meme, medicalPackStore: medical, legalPackStore: legal, astroPackStore: astro, acgmemePackStore: acgmeme, shiftToggleStore: shift)
         XCTAssertNotNil(shell.engine)
         return Rig(shell: shell, model: SettingsModel(shell: shell), controller: Controller(shell),
-                   layout: layout, demote: demote, prediction: prediction, abbreviation: abbreviation, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, medical: medical, legal: legal, astro: astro, acgmeme: acgmeme, dialogs: dialogs, shift: shift)
+                   layout: layout, demote: demote, english: english, acg: acg, quote: quote, tint: tint, beauty: beauty, meme: meme, medical: medical, legal: legal, astro: astro, acgmeme: acgmeme, dialogs: dialogs, shift: shift)
     }
 
     private func item(_ r: Rig, _ a: MenuEntry.Action) -> MenuEntry? { r.controller.session.menu.first { $0.action == a } }
 
     // MARK: same setters and stores as the menu, both directions
 
-    func testPredictionFromTheWindowReachesStoreAndMenu() {
-        let r = rig()
-        XCTAssertTrue(r.model.prediction)
-        r.model.setPrediction(false)
-        XCTAssertEqual(r.prediction.prediction, false)
-        XCTAssertEqual(item(r, .togglePrediction)?.checked, false)
-        XCTAssertFalse(r.model.prediction)
-        r.controller.session.perform(.togglePrediction)  // the menu, then the model follows
-        XCTAssertTrue(r.model.prediction, "the model did not follow the menu")
-    }
-
-    /// docs/spec/prediction.md §6: the window's "可省略韻母" goes through the same setter and store as the menu item, the two stay in sync,
-    /// and the menu item is greyed (checkmark kept) while the prediction row is off, which is what the window's toggle follows.
-    func testAbbreviationFromTheWindowReachesStoreAndMenuAndFollowsPrediction() {
-        let r = rig()
-        XCTAssertFalse(r.model.abbreviation)
-        r.model.setAbbreviation(true)
-        XCTAssertEqual(r.abbreviation.abbreviation, true)
-        XCTAssertEqual(item(r, .toggleAbbreviation)?.checked, true)
-        r.controller.session.perform(.toggleAbbreviation)
-        XCTAssertFalse(r.model.abbreviation, "the model did not follow the menu")
-        r.model.setAbbreviation(true)
-        r.model.setPrediction(false)
-        XCTAssertEqual(item(r, .toggleAbbreviation)?.enabled, false)
-        XCTAssertEqual(item(r, .toggleAbbreviation)?.checked, true, "greyed, still showing the setting")
-        XCTAssertFalse(r.model.prediction)
-        XCTAssertTrue(r.model.abbreviation)
-        r.model.setPrediction(true)
-        XCTAssertEqual(item(r, .toggleAbbreviation)?.enabled, true)
-    }
-
     /// docs/spec/english-mixed.md §1.1: nothing saved is on; a saved off stays off; the line under the toggle is the spec's. (Its place in the window,
     /// right under the toggle, is in the app target's form, which has no tests: the shipping layout cannot be observed here.)
     func testEnglishMixingDefaultsOnAndTheNoteIsTheSpecsLine() throws {
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
-                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true),
+                          learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(), englishStore: MemoryEnglishStore(overwrite: true),
                           acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertTrue(SettingsModel(shell: shell).english, "nothing saved is on")
         XCTAssertFalse(rig().model.english, "a saved off stays off")
@@ -84,7 +53,7 @@ final class SettingsTests: XCTestCase {
 
     /// docs/spec/english-mixed.md §1.1, §11 / 5.3: the window's 中英混打（實驗） goes through the same setter and store as the menu item, the two stay in
     /// sync, and its enabled state is the menu item's. The toggle's
-    /// place in the window (right after 即時預測, as in the menu) is in the app target's form, which has no tests.
+    /// place in the window (as in the menu) is in the app target's form, which has no tests.
     func testEnglishFromTheWindowReachesStoreAndMenu() {
         let r = rig()
         XCTAssertFalse(r.model.english, "saved off")
@@ -556,7 +525,7 @@ final class SettingsTests: XCTestCase {
 
     func testMenuHasTheSettingsItemBeforeClear() {
         let r = rig()
-        XCTAssertEqual(r.controller.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "即時預測", "可省略韻母", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
+        XCTAssertEqual(r.controller.session.menu.map(\.title), ["簡體中文輸出", "避免把敏感字詞排在前面", "中英混打（實驗）", "語意校正", "這個 App 用聊天設定", "善解設定…", "清除選字記憶…", "不要備份選字記憶"])
         var opened = 0
         r.shell.onOpenSettings = { opened += 1 }
         r.controller.session.perform(.openSettings)
@@ -584,16 +553,16 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(r.model.glassTint, 0)
         let c = r.controller
         c.session.activate()
-        c.type("s")
+        c.type("su3 ")
         XCTAssertEqual(c.panel.glassTints.last, 0)
         r.model.setGlassTint(0.6)
         XCTAssertEqual(r.tint.glassTint, 0.6)
         XCTAssertEqual(r.model.glassTint, 0.6)
-        c.type("3")
+        c.press(125)  // ↓ expands the window
         XCTAssertEqual(c.panel.glassTints.last, 0.6)
         r.model.setGlassTint(0)
         c.press(Keys.esc)
-        c.type("s")
+        c.type(" ")
         XCTAssertEqual(c.panel.glassTints.last, 0, "back to 0 must reach the panel")
     }
 
@@ -627,7 +596,7 @@ final class SettingsTests: XCTestCase {
         let r = rig()
         let c = r.controller
         c.session.activate()
-        c.type("s")
+        c.type("su3 ")
         XCTAssertTrue(c.panel.visible)
         XCTAssertTrue(c.panel.retints.isEmpty)
         r.model.setGlassTint(0.6)
@@ -652,7 +621,7 @@ final class SettingsTests: XCTestCase {
         let tint = MemoryGlassTintStore(0.4)
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { false }, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
-                          predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: tint, candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         XCTAssertEqual(shell.glassTint, 0.4)
         tint.glassTint = 0.9
         XCTAssertEqual(shell.glassTint, 0.4, "the Shell reads the store only at start and on set")
@@ -663,7 +632,7 @@ final class SettingsTests: XCTestCase {
         var secure = false
         let shell = Shell(resources: resources, panel: FakePanel(), isSecureInput: { secure }, layoutStore: MemoryLayoutStore(),
                           learningDirectory: nil, dialogs: FakeDialogs(), demoteStore: MemoryDemoteStore(),
-                          predictionStore: MemoryPredictionStore(), abbreviationStore: MemoryAbbreviationStore(), englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
+                          englishStore: MemoryEnglishStore(overwrite: true), acgPackStore: MemoryAcgPackStore(), quotePackStore: MemoryQuotePackStore(), glassTintStore: MemoryGlassTintStore(), candidateOrientationStore: MemoryCandidateOrientationStore(), rerankStore: MemoryRerankStore(), rerankRunner: HeldRerankRunner(), profileModeStore: MemoryProfileModeStore(), appProfileStore: MemoryAppProfileStore(), spacingStore: MemorySpacingStore())
         let model = SettingsModel(shell: shell)
         secure = true
         shell.changed()
